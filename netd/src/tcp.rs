@@ -230,6 +230,13 @@ pub struct Tcp {
     most_payload: u32,
     scratch: Vec<u8>,
     segment: Vec<u8>,
+    /// Total send-buffer bytes grown past `BUFFER` across all live connections,
+    /// maintained incrementally in O(1).
+    grown: usize,
+    /// Cached soonest TCP timer deadline across all connections (recomputed
+    /// lazily when `deadline_dirty` is set).
+    next_deadline: core::cell::Cell<Option<u64>>,
+    deadline_dirty: core::cell::Cell<bool>,
 }
 
 /// Bytes of a connection's record in the kept page: its peer's address
@@ -315,12 +322,6 @@ fn buffers() -> Option<Buffers<Vec<u8>>> {
     Some(Buffers { send: buffer(BUFFER)?, receive: buffer(BUFFER)? })
 }
 
-/// Send-buffer bytes beyond `BUFFER` that connections hold now (a buffer
-/// shed in TIME-WAIT holds none).
-fn grown(conns: &[Conn]) -> usize {
-    conns.iter().map(|c| c.tcp.send_capacity().saturating_sub(BUFFER)).sum()
-}
-
 /// Whether a connection's send buffer may double now (`SEND_MOST`).
 fn may_grow(tcp: &Connection<Vec<u8>>, grown: usize) -> bool {
     let capacity = tcp.send_capacity();
@@ -365,6 +366,9 @@ impl Tcp {
             most_payload,
             scratch: vec![0; 16 << 10],
             segment: vec![0; segment],
+            grown: 0,
+            next_deadline: core::cell::Cell::new(None),
+            deadline_dirty: core::cell::Cell::new(false),
         }
     }
 
@@ -429,6 +433,7 @@ impl Tcp {
 
     /// Forget connection `i` (closed, or never to be), and its record.
     fn drop_conn(&mut self, i: usize) {
+        self.grown = self.grown.saturating_sub(self.conns[i].tcp.send_capacity().saturating_sub(BUFFER));
         if let (Some(r), Some(records)) = (self.conns[i].record, self.records.as_ref()) {
             records.write32(r * RECORD, 0);
             self.recorded[r] = false;
@@ -439,12 +444,15 @@ impl Tcp {
         if let Some(moved) = self.conns.get(i) {
             self.index.insert(key(&moved.tcp.endpoints()), i);
         }
+        self.deadline_dirty.set(true);
     }
 
     /// Add connection `c` to the table and its index.
     fn add_conn(&mut self, c: Conn) {
+        self.grown += c.tcp.send_capacity().saturating_sub(BUFFER);
         self.index.insert(key(&c.tcp.endpoints()), self.conns.len());
         self.conns.push(c);
+        self.deadline_dirty.set(true);
     }
 
     /// A record for a new connection `c`, if one is free.
@@ -484,6 +492,7 @@ impl Tcp {
             let c = &mut self.conns[i];
             c.tcp.on_segment(now, s);
             c.due = true;
+            self.deadline_dirty.set(true);
             return None;
         }
         if s.has(SYN)
@@ -544,21 +553,35 @@ impl Tcp {
         let smaller = c.tcp.path_mtu(mtu, seq);
         if smaller {
             c.due = true;
+            self.deadline_dirty.set(true);
         }
         smaller
     }
 
-    /// The soonest time a connection waits for.
+    /// The soonest time a connection waits for (cached in O(1) until mutated).
     pub fn deadline(&self) -> Option<u64> {
-        self.conns.iter().filter_map(|c| c.tcp.deadline()).min()
+        if self.deadline_dirty.get() {
+            let d = self.conns.iter().filter_map(|c| c.tcp.deadline()).min();
+            self.next_deadline.set(d);
+            self.deadline_dirty.set(false);
+        }
+        self.next_deadline.get()
     }
 
     pub fn on_time(&mut self, now: u64) {
+        if self.deadline().is_none_or(|d| d > now) {
+            return;
+        }
+        let mut any = false;
         for c in &mut self.conns {
             if c.tcp.deadline().is_some_and(|d| d <= now) {
                 c.tcp.on_time(now);
                 c.due = true;
+                any = true;
             }
+        }
+        if any {
+            self.deadline_dirty.set(true);
         }
     }
 
@@ -584,7 +607,8 @@ impl Tcp {
     /// had no room).
     pub fn pump(&mut self, now: u64, out: &mut dyn Out) -> bool {
         let mut more = false;
-        let mut grown = grown(&self.conns);
+        let mut any_due = false;
+        let mut grown = self.grown;
         let (scratch, segment) = (&mut self.scratch, &mut self.segment);
         // Each pass starts at the next connection: one with much to send
         // near the front does not take the interface's room from the rest
@@ -597,6 +621,7 @@ impl Tcp {
             if !c.due {
                 continue;
             }
+            any_due = true;
             c.due = false;
             if let Some(s) = c.streams.as_mut() {
                 // The program's bytes to TCP.
@@ -702,8 +727,15 @@ impl Tcp {
             // what arrived. (A connection gets there, and its program
             // reads the rest, only by what makes it due.)
             if c.released || c.tcp.readable() == 0 {
+                let before = c.tcp.send_capacity().saturating_sub(BUFFER);
                 let _ = c.tcp.shed();
+                let after = c.tcp.send_capacity().saturating_sub(BUFFER);
+                grown = grown.saturating_sub(before - after);
             }
+        }
+        self.grown = grown;
+        if any_due {
+            self.deadline_dirty.set(true);
         }
         // Done: closed, and let go of (or never accepted).
         let mut i = 0;
@@ -737,7 +769,7 @@ impl Tcp {
     /// stalled (30 s once in 10,000 answers under load).
     pub fn sleep(&mut self) -> bool {
         let mut sleep = true;
-        let grown = grown(&self.conns);
+        let grown = self.grown;
         for c in &mut self.conns {
             let Some(s) = c.streams.as_mut() else { continue };
             let can_take = c.tcp.writable() > 0 || may_grow(&c.tcp, grown);
@@ -868,6 +900,7 @@ impl Tcp {
             }
         }
         self.clients.retain(|c| c.badge != badge);
+        self.deadline_dirty.set(true);
     }
 
     pub fn listen(&mut self, badge: u64, ready: Handle) -> Result<proto::ListenGrantedReply, Error> {
@@ -1015,6 +1048,7 @@ impl Tcp {
         c.released = true;
         c.due = true;
         c.streams = None;
+        self.deadline_dirty.set(true);
         Ok(proto::CloseReply {})
     }
 
@@ -1026,6 +1060,7 @@ impl Tcp {
         c.released = true;
         c.due = true;
         c.streams = None;
+        self.deadline_dirty.set(true);
         Ok(proto::ResetReply {})
     }
 
@@ -1038,6 +1073,7 @@ impl Tcp {
             c.tcp.abort();
             c.due = true;
         }
+        self.deadline_dirty.set(true);
     }
 
     pub fn unlisten(&mut self, badge: u64, listener: u32) -> Result<proto::UnlistenReply, Error> {
@@ -1047,6 +1083,7 @@ impl Tcp {
             c.tcp.abort();
             c.due = true;
         }
+        self.deadline_dirty.set(true);
         Ok(proto::UnlistenReply {})
     }
 

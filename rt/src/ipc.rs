@@ -72,12 +72,17 @@ fn buffer() -> IpcBuffer {
 /// program's own, in a slot of its CapSpace. Dropping it deletes the
 /// capability and returns the slot to the allocator.
 #[derive(Debug)]
-pub struct Handle(Cap);
+pub struct Handle(Cap, Option<sys::ObjectType>);
 
 impl Handle {
     /// Take ownership of the capability in `cap`'s slot.
     pub fn new(cap: Cap) -> Handle {
-        Handle(cap)
+        Handle(cap, None)
+    }
+    /// Take ownership of a capability whose kernel object type is already known
+    /// (from the IPC buffer's `received_types` word).
+    fn with_type(cap: Cap, ty: Option<sys::ObjectType>) -> Handle {
+        Handle(cap, ty)
     }
     /// The slot, to use the capability with `sys` calls while the handle lives.
     pub fn cap(&self) -> Cap {
@@ -104,9 +109,12 @@ impl Drop for Handle {
 
 impl Capability for Handle {
     /// What the kernel says the capability is, so generated decoding
-    /// refuses a `cap<Frame>` that is not a frame.
+    /// refuses a `cap<Frame>` that is not a frame. Uses the kernel-written
+    /// `IPC_RECV_TYPES` byte when the capability arrived via IPC (zero
+    /// syscalls), falling back to `inspect_slot` otherwise.
     fn object_type(&self) -> Option<&str> {
-        Some(match sys::inspect_slot(crate::slots::SPACE, self.0.0).ok()??.ty {
+        let ty = self.1.or_else(|| sys::inspect_slot(crate::slots::SPACE, self.0.0).ok()?.map(|s| s.ty))?;
+        Some(match ty {
             sys::ObjectType::Untyped => "Untyped",
             sys::ObjectType::CapSpace => "CapSpace",
             sys::ObjectType::Thread => "Thread",
@@ -173,17 +181,19 @@ fn give(buf: &IpcBuffer, caps: &mut CapList<Handle>) -> ([u64; MAX_CAPS], usize)
 /// did not reach anyone) was the transport's to release.
 fn given(slots: [u64; MAX_CAPS], n: usize) {
     for s in slots.iter().take(n).filter(|s| **s != 0) {
-        drop(Handle(Cap(*s)));
+        drop(Handle::new(Cap(*s)));
     }
 }
 
 /// The first `arrived` incoming slots now hold capabilities: hand them
 /// over and register fresh slots in their place.
 fn collect(buf: &IpcBuffer, arrived: usize, into: &mut CapList<Handle>) {
+    let types = if arrived > 0 { buf.received_types() } else { 0 };
     for (i, slot) in INCOMING.iter().enumerate().take(arrived) {
         let s = slot.load(Ordering::Relaxed);
         if s != 0 {
-            let _ = into.push(Handle(Cap(s)));
+            let ty = sys::ObjectType::from_u64((types >> (i * 8)) & 0xFF);
+            let _ = into.push(Handle::with_type(Cap(s), ty));
         }
         let fresh = free_slot().unwrap_or(0);
         slot.store(fresh, Ordering::Relaxed);

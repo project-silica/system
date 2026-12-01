@@ -13,6 +13,7 @@ needs = ["silica.net.Tcp:listen=80"]
 # 32 MiB: 8 MiB of it lent to the stack (128 connections), the rest its own.
 memory = 25
 start = "check:http"
+cpu = "any"
 
 [[bin]]
 name = "httpd"
