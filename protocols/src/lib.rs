@@ -157,6 +157,8 @@ pub mod scope {
     /// `silica.net.Tcp`: the port a capability names is a peer's to connect
     /// to, not its own to listen on.
     const TCP_PORT_IS_PEER: u64 = 1 << 17;
+    /// `silica.net.Tcp`: read-only `inspect` snapshot of stack state.
+    pub const TCP_OBSERVE: u64 = 1 << 18;
 
     /// The port `badge`'s `silica.net.Tcp` capability names, whichever use.
     const fn tcp_port(badge: u64) -> Option<u16> {
@@ -205,7 +207,7 @@ pub mod scope {
                 ("delegate", DEVICE_DELEGATE),
             ],
             "silica.block.Partitions" => &[("list", PARTITIONS_LIST), ("open", PARTITIONS_OPEN)],
-            "silica.net.Tcp" => &[("connect", TCP_CONNECT)],
+            "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE)],
             _ => return None,
         })
     }

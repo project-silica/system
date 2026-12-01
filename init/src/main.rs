@@ -260,6 +260,15 @@ struct Manager {
     log: Option<LogSetup>,
     /// The machine's hardware watchdog, once the device manager has it.
     dog: Watchdog,
+    /// Whether remote management mutating authority is currently frozen by
+    /// the local human operator (`silica.system.Manager::policy`).
+    remote_frozen: bool,
+    /// Intermediate parent capability for `remote`'s `device.Manager:list+control`
+    /// grant so `policy(freeze_remote)` can kernel-revoke it in O(1).
+    remote_dev_gate: Option<Handle>,
+    /// Intermediate parent capability for `remote`'s read-only `device.Manager:list`
+    /// grant while frozen so `policy(unfreeze_remote)` can swap it back.
+    remote_dev_ro_gate: Option<Handle>,
 }
 
 struct LogSetup {
@@ -324,6 +333,18 @@ impl Manager {
                 self.endpoints[p].as_ref().ok_or("a provider without an endpoint")?.cap()
             };
             let scopes = s.scopes.get(n).copied().unwrap_or(0) << silica_protocols::scope::SHIFT;
+            if s.name == "remote" && *need == "silica.device.Manager" {
+                let (gate, mask) = if self.remote_frozen {
+                    (
+                        self.remote_dev_ro_gate.as_ref().map_or(ep, Handle::cap),
+                        (s.scopes.get(n).copied().unwrap_or(0) & !scope::DEVICE_CONTROL) << silica_protocols::scope::SHIFT,
+                    )
+                } else {
+                    (self.remote_dev_gate.as_ref().map_or(ep, Handle::cap), scopes)
+                };
+                grants.push(Grant::badged(gate, Rights(Rights::WRITE.0 | Rights::GRANT.0), CONSUMERS | mask | i as u64));
+                continue;
+            }
             grants.push(Grant::badged(ep, Rights(Rights::WRITE.0 | Rights::GRANT.0), CONSUMERS | scopes | i as u64));
         }
         // The archive's files it is given, read-only, after its needs.
@@ -1111,6 +1132,59 @@ impl Manager {
     fn calling(&self) -> Option<&Service> {
         (self.caller & CONSUMERS != 0).then_some(self.caller & 0xFFFF_FFFF).and_then(|i| self.services.get(i as usize))
     }
+
+    /// Refuse mutating calls from `remote` while the local operator has frozen
+    /// remote management (`policy(freeze_remote)`).
+    fn check_not_frozen(&self) -> Result<(), manager::Error> {
+        if self.remote_frozen && self.calling().is_some_and(|s| s.name == "remote") {
+            println!("init: refused mutating call from remote (remote management is frozen)");
+            return Err(manager::Error::Refused);
+        }
+        Ok(())
+    }
+
+    /// Apply a freeze/unfreeze transition on `remote`'s `device.Manager` grant
+    /// via kernel `CapRevoke` + in-place `cap_derive` into `remote`'s CapSpace.
+    fn set_remote_frozen(&mut self, freeze: bool) {
+        if self.remote_frozen == freeze {
+            return;
+        }
+        self.remote_frozen = freeze;
+        // Kernel-enforced O(1) revocation of the outgoing gate capability.
+        let revoke_gate = if freeze { self.remote_dev_gate.as_ref() } else { self.remote_dev_ro_gate.as_ref() };
+        if let Some(g) = revoke_gate {
+            // SAFETY: `g` is `init`'s intermediate gate capability whose only
+            // derived child is `remote`'s `device.Manager` grant slot.
+            #[allow(unsafe_code)]
+            let _ = unsafe { sys::cap_revoke(g.cap()) };
+        }
+        // Re-populate `remote`'s `device.Manager` slot with the replacement
+        // capability (read-only `DEVICE_LIST` when frozen, full declared scopes
+        // when unfrozen) without dropping any active remote sessions.
+        if let Some(r) = self.services.iter().position(|s| s.name == "remote")
+            && let Some(n) = self.services[r].needs.iter().position(|p| *p == "silica.device.Manager")
+            && let Some(child) = &self.running[r].child
+        {
+            let slot = silica_rt::slots::FIRST_GRANT + u64::from(self.endpoints[r].is_some()) + n as u64;
+            let declared = self.services[r].scopes.get(n).copied().unwrap_or(0);
+            let (gate, mask) = if freeze {
+                (self.remote_dev_ro_gate.as_ref(), declared & !scope::DEVICE_CONTROL)
+            } else {
+                (self.remote_dev_gate.as_ref(), declared)
+            };
+            if let Some(g) = gate {
+                let badge = CONSUMERS | (mask << silica_protocols::scope::SHIFT) | r as u64;
+                if let Err(e) = sys::cap_derive(child.space(), slot, g.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), badge) {
+                    println!("ERROR: init: cannot update remote's device.Manager slot {slot}: {e:?}");
+                }
+            }
+        }
+        if freeze {
+            println!("init: remote management frozen (device-control capability kernel-revoked)");
+        } else {
+            println!("init: remote management unfrozen");
+        }
+    }
 }
 
 impl manager::Server<Handle> for Manager {
@@ -1120,6 +1194,7 @@ impl manager::Server<Handle> for Manager {
 
     fn stop(&mut self, name: &str) -> Result<manager::StopReply, manager::Error> {
         self.may(scope::SYSTEM_CONTROL)?;
+        self.check_not_frozen()?;
         let i = self.services.iter().position(|s| s.name == name).ok_or(manager::Error::NoSuchService)?;
         self.reaches(i, false)?;
         if self.services[i].machine || self.running[i].child.is_none() {
@@ -1132,6 +1207,7 @@ impl manager::Server<Handle> for Manager {
 
     fn restart(&mut self, name: &str) -> Result<manager::RestartReply, manager::Error> {
         self.may(scope::SYSTEM_CONTROL)?;
+        self.check_not_frozen()?;
         let i = self.services.iter().position(|s| s.name == name).ok_or(manager::Error::NoSuchService)?;
         self.reaches(i, false)?;
         let child = self.running[i].child.take().ok_or(manager::Error::Refused)?;
@@ -1151,6 +1227,7 @@ impl manager::Server<Handle> for Manager {
 
     fn start(&mut self, name: &str) -> Result<manager::StartReply, manager::Error> {
         self.may(scope::SYSTEM_CONTROL)?;
+        self.check_not_frozen()?;
         let i = self.services.iter().position(|s| s.name == name).ok_or(manager::Error::NoSuchService)?;
         self.reaches(i, false)?;
         if self.running[i].child.is_none() {
@@ -1191,6 +1268,7 @@ impl manager::Server<Handle> for Manager {
     /// other while the machine goes down.
     fn shutdown(&mut self, reboot: bool) -> Result<manager::ShutdownReply, manager::Error> {
         self.may(scope::SYSTEM_POWER)?;
+        self.check_not_frozen()?;
         self.going_down = Some(reboot);
         Ok(manager::ShutdownReply {})
     }
@@ -1203,6 +1281,7 @@ impl manager::Server<Handle> for Manager {
 
     fn program(&mut self, bytes: u64) -> Result<manager::ProgramReply<Handle>, manager::Error> {
         self.may(scope::SYSTEM_UPDATE)?;
+        self.check_not_frozen()?;
         if bytes > MAX_PROGRAM {
             return Err(manager::Error::TooLarge);
         }
@@ -1238,6 +1317,7 @@ impl manager::Server<Handle> for Manager {
 
     fn update(&mut self, name: &str, length: u64) -> Result<manager::UpdateReply, manager::Error> {
         self.may(scope::SYSTEM_UPDATE)?;
+        self.check_not_frozen()?;
         // The memory the caller was lent, the service manager's own again:
         // destroyed with the capability its borrower holds once its first
         // `length` bytes are copied, so what is checked and run is what was
@@ -1288,6 +1368,7 @@ impl manager::Server<Handle> for Manager {
 
     fn revert(&mut self, name: &str) -> Result<manager::RevertReply, manager::Error> {
         self.may(scope::SYSTEM_UPDATE)?;
+        self.check_not_frozen()?;
         let i = self.find(name)?;
         self.reaches(i, true)?;
         if self.running[i].program.is_none() {
@@ -1303,6 +1384,32 @@ impl manager::Server<Handle> for Manager {
             Manager::start(self, i).map_err(|_| manager::Error::Refused)?;
         }
         Ok(manager::RevertReply {})
+    }
+
+    fn policy(&mut self, action: manager::PolicyAction) -> Result<manager::PolicyReply, manager::Error> {
+        match action {
+            manager::PolicyAction::Status => {
+                self.may(scope::SYSTEM_OBSERVE)?;
+                Ok(manager::PolicyReply { remote_frozen: self.remote_frozen })
+            }
+            manager::PolicyAction::FreezeRemote => {
+                self.may(scope::SYSTEM_POWER)?;
+                if self.calling().is_some_and(|s| s.name == "remote") {
+                    return Err(manager::Error::Refused);
+                }
+                self.set_remote_frozen(true);
+                Ok(manager::PolicyReply { remote_frozen: self.remote_frozen })
+            }
+            manager::PolicyAction::UnfreezeRemote => {
+                self.may(scope::SYSTEM_POWER)?;
+                if self.calling().is_some_and(|s| s.name == "remote") {
+                    return Err(manager::Error::Refused);
+                }
+                self.set_remote_frozen(false);
+                Ok(manager::PolicyReply { remote_frozen: self.remote_frozen })
+            }
+            _ => Err(manager::Error::Refused),
+        }
     }
 
     fn add_log(&mut self, name: &str, ring: Handle) -> Result<manager::AddLogReply<Handle>, manager::Error> {
@@ -1585,6 +1692,24 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         })
         .collect();
     let drivers = drivers_archive(root.archive);
+    let (remote_dev_gate, remote_dev_ro_gate) = services
+        .iter()
+        .position(|s| s.provides == Some("silica.device.Manager"))
+        .and_then(|p| endpoints[p].as_ref())
+        .map(|ep| {
+            let make = || {
+                let slot = silica_rt::ipc::free_slot()?;
+                if sys::cap_derive(sys::Cap(libsys::root::SLOT_CAPSPACE), slot, ep.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), 0)
+                    .is_err()
+                {
+                    silica_rt::ipc::release_slot(slot);
+                    return None;
+                }
+                Some(Handle::new(sys::Cap(slot)))
+            };
+            (make(), make())
+        })
+        .unwrap_or((None, None));
     let mut m = Manager {
         root,
         drivers,
@@ -1607,6 +1732,9 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         // The watchdog's notification exists before the device manager is
         // started: it is among that program's grants.
         dog: Watchdog { note: Object::new(ObjectType::Notification, 0).ok(), ..Watchdog::default() },
+        remote_frozen: false,
+        remote_dev_gate,
+        remote_dev_ro_gate,
     };
     let mut listener = Listener::new(m.root.parent.exit);
 
