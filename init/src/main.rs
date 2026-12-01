@@ -371,6 +371,9 @@ impl Manager {
             // What it signals when the watchdog's driver changes: the
             // watchdog's notification, to signal and nothing else.
             grants.push(self.dog.note.as_ref().map_or(Grant::none(), |n| Grant::badged(n.cap(), Rights::WRITE, 1)));
+            // Processor-time authority so the device manager can give each
+            // driver its own scheduling context across secondary CPUs on SMP.
+            grants.push(Grant::lend(sys::Cap(libsys::root::SLOT_SCHED), Rights::WRITE));
             // Of the boot archive, the drivers and their list alone: the
             // archive holds files provisioned for other services (the
             // remote service's machine key), and this program parses what

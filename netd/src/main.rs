@@ -270,7 +270,6 @@ fn use_interface(id: u32, fixed: Option<Lease>, left: Option<Cap>, note: Cap) ->
         defended: 0,
         held: [const { None }; HELD],
         ip_id: (silica_rt::random::u64() & 0xFFFF) as u16,
-        frame: [0; BUFFER],
         out: [0; BUFFER],
         probe: None,
         dropped: Dropped::default(),
@@ -508,8 +507,7 @@ struct Stack {
     defended: u64,
     held: [Option<Held>; HELD],
     ip_id: u16,
-    /// The frame being read (copied out of its buffer) and the one being built.
-    frame: [u8; BUFFER],
+    /// The frame being built.
     out: [u8; BUFFER],
     probe: Option<Probe>,
     dropped: Dropped,
@@ -587,6 +585,7 @@ impl Stack {
         let mut tcp = self.tcp.take().expect("TCP is in its place between turns");
         tcp.on_time(now);
         self.tcp = Some(tcp);
+        let mut rx = [0u8; BUFFER];
         loop {
             let c: Completion = match self.nic.poll() {
                 Ok(Some(c)) => c,
@@ -614,12 +613,12 @@ impl Stack {
             }
             if let Ok(n) = c.result {
                 let n = (n as usize).min(BUFFER);
-                self.m.read_bytes((c.tag as usize - 1) * BUFFER, &mut self.frame[..n]);
+                self.m.read_bytes((c.tag as usize - 1) * BUFFER, &mut rx[..n]);
                 if self.offer(c.tag).is_err() {
                     println!("ERROR: netd: the interface takes no more receive buffers");
                     silica_rt::exit(1);
                 }
-                self.receive(n);
+                self.receive(&rx[..n]);
             } else if self.offer(c.tag).is_err() {
                 println!("ERROR: netd: the interface takes no more receive buffers");
                 silica_rt::exit(1);
@@ -1163,10 +1162,9 @@ impl Stack {
         self.send_ip(router, ipv4::ICMP, &m[..n]);
     }
 
-    /// A frame of `n` bytes in `frame`.
-    fn receive(&mut self, n: usize) {
-        let frame = self.frame;
-        let f = match ether::parse(&frame[..n]) {
+    /// A received Ethernet frame.
+    fn receive(&mut self, frame: &[u8]) {
+        let f = match ether::parse(frame) {
             Ok(f) => f,
             Err(e) => return self.dropped.malformed(e),
         };
