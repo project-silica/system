@@ -24,6 +24,7 @@ use silica_idl_rt::{CallError, TransportError};
 use silica_protocols::console::terminal;
 use silica_protocols::device::{PciAddress, manager as devices};
 use silica_protocols::log::reader as log;
+use silica_protocols::net::tcp as net_tcp;
 use silica_protocols::system::manager as system;
 use silica_rt::alloc::format;
 use silica_rt::alloc::string::String;
@@ -39,10 +40,34 @@ struct Shell {
     system: system::Client<Channel, Handle>,
     devices: devices::Client<Channel, Handle>,
     log: log::Client<Channel, Handle>,
+    net: net_tcp::Client<Channel, Handle>,
     out: String,
 }
 
-const HELP: &str = "commands: services, stop <service>, start <service>, restart <service>, caps <service|device>, log <service>, trace, devices, restart-driver <device>, shutdown, reboot, date, echo <text>, help\n";
+const HELP: &str = "commands: services, memory, partitions, net, policy [status|freeze|unfreeze], stop <service>, start <service>, restart <service>, caps <service|device>, log <service>, logs [source], trace, devices, restart-driver <device>, shutdown, reboot, date, echo <text>, help (append --json for JSON output)\n";
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn ipv4_fmt(ip: u32) -> String {
+    let [a, b, c, d] = ip.to_be_bytes();
+    format!("{a}.{b}.{c}.{d}")
+}
 
 impl Shell {
     fn say(&mut self) -> Result<(), CallError<core::convert::Infallible>> {
@@ -52,7 +77,9 @@ impl Shell {
     }
 
     fn run(&mut self, line: &str) -> Result<(), CallError<core::convert::Infallible>> {
-        let words: Vec<&str> = line.split_whitespace().collect();
+        let raw_words: Vec<&str> = line.split_whitespace().collect();
+        let json = raw_words.contains(&"--json");
+        let words: Vec<&str> = raw_words.into_iter().filter(|w| *w != "--json").collect();
         let Some(&command) = words.first() else { return Ok(()) };
         let arg = words.get(1).copied().unwrap_or("");
         match command {
@@ -63,16 +90,173 @@ impl Shell {
                         silica_rt::time::Source::Network => "a time server",
                         _ => "the firmware's clock",
                     };
-                    let _ = writeln!(self.out, "{} (from {from})", silica_rt::time::Civil::from_unix(w.ns / 1_000_000_000));
+                    if json {
+                        let _ = writeln!(self.out, "{{\"wall_ns\":{},\"source\":\"{from}\"}}", w.ns);
+                    } else {
+                        let _ = writeln!(self.out, "{} (from {from})", silica_rt::time::Civil::from_unix(w.ns / 1_000_000_000));
+                    }
                 }
-                None => self.out.push_str("date: the wall clock is not known\n"),
+                None => {
+                    if json {
+                        self.out.push_str("{\"wall_ns\":0,\"source\":null}\n");
+                    } else {
+                        self.out.push_str("date: the wall clock is not known\n");
+                    }
+                }
             },
             "echo" => {
                 let _ = writeln!(self.out, "{}", line.trim_start().strip_prefix("echo").unwrap_or("").trim());
             }
+            "memory" => match self.system.memory() {
+                Ok(m) => {
+                    if json {
+                        let _ = writeln!(self.out, "{{\"free\":{},\"held\":{}}}", m.free, m.held);
+                    } else {
+                        let _ = writeln!(self.out, "free {} KiB, held by services {} KiB", m.free >> 10, m.held >> 10);
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(self.out, "memory: {e:?}");
+                }
+            },
+            "net" => match self.net.inspect() {
+                Ok(n) => {
+                    let ip = ipv4_fmt(n.ipv4);
+                    let gw = ipv4_fmt(n.router);
+                    if json {
+                        let _ = writeln!(
+                            self.out,
+                            "{{\"ipv4\":\"{ip}\",\"prefix\":{},\"router\":\"{gw}\",\"rx_dropped\":{},\"active_conns\":{},\"time_wait_conns\":{},\"listeners\":{}}}",
+                            n.prefix, n.rx_dropped, n.active_conns, n.time_wait_conns, n.listeners
+                        );
+                    } else {
+                        let _ = writeln!(
+                            self.out,
+                            "ipv4 {ip}/{} router {gw} active {} time-wait {} listeners {} rx_dropped {}",
+                            n.prefix, n.active_conns, n.time_wait_conns, n.listeners, n.rx_dropped
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(self.out, "net: {e:?}");
+                }
+            },
+            "partitions" => {
+                let server = Cap(slots::FIRST_GRANT + 4);
+                let mut parts = silica_block::partitions::Client::<Channel, Handle>::from(Channel::new(server));
+                let mut from = 0u32;
+                let mut first = true;
+                if json {
+                    self.out.push('[');
+                }
+                loop {
+                    match parts.list(from) {
+                        Ok(r) => {
+                            for p in r.partitions.iter() {
+                                if json {
+                                    if !first {
+                                        self.out.push(',');
+                                    }
+                                    first = false;
+                                    let _ = write!(
+                                        self.out,
+                                        "{{\"id\":{},\"disk\":{},\"first\":{},\"blocks\":{},\"name\":",
+                                        p.id, p.disk, p.first, p.blocks
+                                    );
+                                    push_json_str(&mut self.out, p.name);
+                                    self.out.push('}');
+                                } else {
+                                    let _ = writeln!(self.out, "  {:#x} {} ({} blocks from {})", p.id, p.name, p.blocks, p.first);
+                                }
+                            }
+                            if r.next <= from {
+                                break;
+                            }
+                            from = r.next;
+                        }
+                        Err(e) => {
+                            if !json {
+                                let _ = writeln!(self.out, "partitions: {e:?}");
+                            }
+                            break;
+                        }
+                    }
+                }
+                if json {
+                    self.out.push_str("]\n");
+                }
+            }
+            "policy" => {
+                let action = match arg {
+                    "" | "status" => Some(system::PolicyAction::Status),
+                    "freeze" => Some(system::PolicyAction::FreezeRemote),
+                    "unfreeze" => Some(system::PolicyAction::UnfreezeRemote),
+                    _ => None,
+                };
+                match action.map(|a| self.system.policy(a)) {
+                    Some(Ok(r)) => {
+                        if json {
+                            let _ = writeln!(self.out, "{{\"remote_frozen\":{}}}", r.remote_frozen);
+                        } else {
+                            let _ = writeln!(self.out, "policy: remote_frozen={}", r.remote_frozen);
+                        }
+                    }
+                    Some(Err(e)) => {
+                        let _ = writeln!(self.out, "policy: {e:?}");
+                    }
+                    None => self.out.push_str("usage: policy [status|freeze|unfreeze]\n"),
+                }
+            }
+            "logs" => match self.log.read_records(arg, 1, 0, 32) {
+                Ok(r) => {
+                    if json {
+                        self.out.push_str("{\"records\":[");
+                        for (idx, rec) in r.records.iter().enumerate() {
+                            if idx > 0 {
+                                self.out.push(',');
+                            }
+                            let lvl = match rec.level {
+                                log::Level::Debug => "debug",
+                                log::Level::Info => "info",
+                                log::Level::Warn => "warn",
+                                log::Level::Error => "error",
+                                log::Level::Unknown(_) => "unknown",
+                            };
+                            let _ = write!(
+                                self.out,
+                                "{{\"seq\":{},\"mono_ns\":{},\"wall_ns\":{},\"level\":\"{lvl}\",\"source\":",
+                                rec.seq, rec.mono_ns, rec.wall_ns
+                            );
+                            push_json_str(&mut self.out, rec.source);
+                            self.out.push_str(",\"msg\":");
+                            push_json_str(&mut self.out, rec.msg);
+                            self.out.push('}');
+                        }
+                        let _ = writeln!(self.out, "],\"next_seq\":{},\"dropped\":{}}}", r.next_seq, r.dropped);
+                    } else {
+                        for rec in r.records.iter() {
+                            let lvl = match rec.level {
+                                log::Level::Debug => "debug",
+                                log::Level::Info => "info",
+                                log::Level::Warn => "warn",
+                                log::Level::Error => "error",
+                                log::Level::Unknown(_) => "?",
+                            };
+                            let _ = writeln!(self.out, "  [{} {lvl} {}] {}", rec.seq, rec.source, rec.msg);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(self.out, "logs: {e:?}");
+                }
+            },
             "services" => {
                 // Part after part, as the service manager gives them.
                 let mut from = 0;
+                let mut first = true;
+                if json {
+                    self.out.push('[');
+                }
                 loop {
                     match self.system.list(from) {
                         Ok(r) => {
@@ -83,7 +267,19 @@ impl Shell {
                                     system::State::Failed => "failed",
                                     system::State::Unknown(_) => "?",
                                 };
-                                let _ = writeln!(self.out, "  {:<12} {:<8} failures {:<2} {}", s.name, state, s.failures, s.provides);
+                                if json {
+                                    if !first {
+                                        self.out.push(',');
+                                    }
+                                    first = false;
+                                    self.out.push_str("{\"name\":");
+                                    push_json_str(&mut self.out, s.name);
+                                    let _ = write!(self.out, ",\"state\":\"{state}\",\"failures\":{},\"provides\":", s.failures);
+                                    push_json_str(&mut self.out, s.provides);
+                                    let _ = write!(self.out, ",\"updated\":{}}}", s.updated);
+                                } else {
+                                    let _ = writeln!(self.out, "  {:<12} {:<8} failures {:<2} {}", s.name, state, s.failures, s.provides);
+                                }
                             }
                             if r.next <= from {
                                 break;
@@ -91,10 +287,15 @@ impl Shell {
                             from = r.next;
                         }
                         Err(e) => {
-                            let _ = writeln!(self.out, "services: {e:?}");
+                            if !json {
+                                let _ = writeln!(self.out, "services: {e:?}");
+                            }
                             break;
                         }
                     }
+                }
+                if json {
+                    self.out.push_str("]\n");
                 }
             }
             "stop" | "start" | "restart" if !arg.is_empty() => {
@@ -195,6 +396,10 @@ impl Shell {
                 }
             }
             "devices" => {
+                let mut first = true;
+                if json {
+                    self.out.push('[');
+                }
                 for (class, name) in [
                     (devices::Class::Block, "block"),
                     (devices::Class::Network, "network"),
@@ -206,13 +411,31 @@ impl Shell {
                     let mut from = 0;
                     while let Ok(r) = self.devices.list(class, from) {
                         for d in r.devices.iter() {
-                            let _ = writeln!(self.out, "  {} {name:<8} {}", PciAddress(d.id), d.driver);
+                            if json {
+                                if !first {
+                                    self.out.push(',');
+                                }
+                                first = false;
+                                let _ = write!(
+                                    self.out,
+                                    "{{\"id\":{},\"address\":\"{}\",\"class\":\"{name}\",\"driver\":",
+                                    d.id,
+                                    PciAddress(d.id)
+                                );
+                                push_json_str(&mut self.out, d.driver);
+                                self.out.push('}');
+                            } else {
+                                let _ = writeln!(self.out, "  {} {name:<8} {}", PciAddress(d.id), d.driver);
+                            }
                         }
                         if r.next <= from {
                             break;
                         }
                         from = r.next;
                     }
+                }
+                if json {
+                    self.out.push_str("]\n");
                 }
             }
             "restart-driver" if !arg.is_empty() => match arg.parse::<PciAddress>().ok().map(|id| self.devices.restart(id.0)) {
@@ -281,6 +504,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         system: system::Client::from(grant(1)),
         devices: devices::Client::from(grant(2)),
         log: log::Client::from(grant(3)),
+        net: net_tcp::Client::from(grant(5)),
         out: String::new(),
     };
     let _ = shell.term.write("Silica. Type help for the commands.\n");
