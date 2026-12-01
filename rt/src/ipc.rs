@@ -12,10 +12,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, Transport, TransportError};
 
 static BUFFER: AtomicU64 = AtomicU64::new(0);
-/// Slots the allocator manages: one bit each, set while the slot is in use.
+/// Slots the allocator manages: one bit each, set while the slot is free.
+/// Zero-initialized so the bitmap sits in `.bss` (0 bytes in the ELF image).
 /// A CapSpace larger than this has its further slots left to the program.
-const MANAGED: usize = 4096;
-static USED: [AtomicU64; MANAGED / 64] = [const { AtomicU64::new(u64::MAX) }; MANAGED / 64];
+const MANAGED: usize = 16384;
+static FREE: [AtomicU64; MANAGED / 64] = [const { AtomicU64::new(0) }; MANAGED / 64];
 /// The slots registered in the IPC buffer for arriving capabilities.
 static INCOMING: [AtomicU64; MAX_CAPS] = [const { AtomicU64::new(0) }; MAX_CAPS];
 
@@ -38,11 +39,11 @@ pub(crate) fn init(buffer: u64, first_free: u64, slots: u64) {
 /// the caller, or `None` when the CapSpace is full. Give it back with
 /// [`release_slot`], or by dropping the [`Handle`] of the capability put in it.
 pub fn free_slot() -> Option<u64> {
-    for (i, word) in USED.iter().enumerate() {
+    for (i, word) in FREE.iter().enumerate() {
         let mut w = word.load(Ordering::Relaxed);
-        while w != u64::MAX {
-            let bit = (!w).trailing_zeros() as u64;
-            match word.compare_exchange_weak(w, w | 1 << bit, Ordering::Relaxed, Ordering::Relaxed) {
+        while w != 0 {
+            let bit = w.trailing_zeros() as u64;
+            match word.compare_exchange_weak(w, w & !(1 << bit), Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return Some(i as u64 * 64 + bit),
                 Err(now) => w = now,
             }
@@ -53,8 +54,8 @@ pub fn free_slot() -> Option<u64> {
 
 /// Return the empty slot `slot` to the allocator.
 pub fn release_slot(slot: u64) {
-    if let Some(word) = USED.get(slot as usize / 64) {
-        word.fetch_and(!(1 << (slot % 64)), Ordering::Relaxed);
+    if let Some(word) = FREE.get(slot as usize / 64) {
+        word.fetch_or(1 << (slot % 64), Ordering::Relaxed);
     }
 }
 
@@ -220,19 +221,33 @@ fn dispatch(
 /// their clients, with it).
 pub const DRIVER_CALL_LIMIT: u64 = 1_000_000_000;
 
+enum Endpoint {
+    Borrowed(Cap),
+    Owned(Handle),
+}
+
+impl Endpoint {
+    fn cap(&self) -> Cap {
+        match self {
+            Endpoint::Borrowed(c) => *c,
+            Endpoint::Owned(h) => h.cap(),
+        }
+    }
+}
+
 /// The client side of a connection: an endpoint capability to a provider.
 /// Generated clients wrap one (`Client::from(Channel::new(endpoint))`).
 pub struct Channel {
-    endpoint: Cap,
+    endpoint: Endpoint,
     /// The longest a call may take, in nanoseconds (0: no limit).
     limit: u64,
 }
 
 impl Channel {
-    /// A channel through the endpoint capability `endpoint`, which must
-    /// allow sending (and passing capabilities, if the protocol does).
+    /// A channel through the borrowed endpoint capability `endpoint`, which
+    /// must allow sending (and passing capabilities, if the protocol does).
     pub fn new(endpoint: Cap) -> Channel {
-        Channel { endpoint, limit: 0 }
+        Channel { endpoint: Endpoint::Borrowed(endpoint), limit: 0 }
     }
 
     /// As [`Channel::new`], each call ending with `cancelled` if its answer
@@ -242,7 +257,18 @@ impl Channel {
     /// (a service calling a driver) this way, so a provider that hangs
     /// without ending holds it, and its own clients, for no longer.
     pub fn within(endpoint: Cap, limit_ns: u64) -> Channel {
-        Channel { endpoint, limit: limit_ns }
+        Channel { endpoint: Endpoint::Borrowed(endpoint), limit: limit_ns }
+    }
+
+    /// A channel owning `endpoint`: dropping the channel deletes the
+    /// capability and returns its slot to the allocator.
+    pub fn owned(endpoint: Handle) -> Channel {
+        Channel { endpoint: Endpoint::Owned(endpoint), limit: 0 }
+    }
+
+    /// As [`Channel::within`], owning `endpoint` (deleted on drop).
+    pub fn owned_within(endpoint: Handle, limit_ns: u64) -> Channel {
+        Channel { endpoint: Endpoint::Owned(endpoint), limit: limit_ns }
     }
 }
 
@@ -258,11 +284,9 @@ impl Transport<Handle> for Channel {
         let buf = buffer();
         let (slots, sent) = give(&buf, &mut caps);
         let words = pack(&buf, request);
-        let result = if self.limit == 0 {
-            sys::call(self.endpoint, info(len, sent), words)
-        } else {
-            sys::call_within(self.endpoint, info(len, sent), words, self.limit)
-        };
+        let ep = self.endpoint.cap();
+        let result =
+            if self.limit == 0 { sys::call(ep, info(len, sent), words) } else { sys::call_within(ep, info(len, sent), words, self.limit) };
         given(slots, sent);
         let m = result.map_err(|e| match e {
             // The endpoint, or the provider holding the call, went away.

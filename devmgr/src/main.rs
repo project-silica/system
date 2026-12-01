@@ -143,7 +143,7 @@ struct Running<'a> {
     function: usize,
     child: Child,
     /// The endpoint its clients call it on.
-    service: Object,
+    service: OwnedObject,
     /// The driver's events notification (`slots::EVENTS` in it): what
     /// the device manager asks it to end on ([`silica_rt::END`]).
     events: OwnedObject,
@@ -857,11 +857,20 @@ impl Manager {
         }
         let bars = f.bars;
         for bar in bars.iter().flatten() {
+            let (base, bits) = if bar.bits < 12 { (bar.base & !0xFFF, 12) } else { (bar.base, bar.bits) };
             // SAFETY: its driver has ended (above), and the device manager
             // maps no device's registers but the ports' own.
             #[allow(unsafe_code)]
             unsafe {
-                self.memory.release(bar.base, bar.bits)
+                self.memory.release(base, bits)
+            };
+        }
+        if let Some((ring, _wake)) = self.functions[index].log.take() {
+            // SAFETY: the device and its driver are gone; no new driver for
+            // this slot exists until hotplug rediscovers it.
+            #[allow(unsafe_code)]
+            unsafe {
+                ring.destroy()
             };
         }
         self.functions[index].bars = [None; 6];
@@ -1085,11 +1094,12 @@ impl Manager {
             let frame = self.memory.frame(base, bits).map_err(|_| "its registers are not in the machine's device memory")?;
             grants[silica_driver::grant::BAR0 as usize + i] = Grant::lend(frame, RW);
             if let Some(slot) = frames.get_mut(i) {
-                *slot = Some((frame, bar.bits));
+                let page_off = if bar.bits < 12 { (bar.base & 0xFFF) as usize } else { 0 };
+                *slot = Some((frame, bits, page_off));
             }
         }
         let f = &self.functions[index];
-        let service = Object::new(ObjectType::Endpoint, 0).map_err(|_| "no memory for its service endpoint")?;
+        let service = OwnedObject::new(ObjectType::Endpoint, 0).map_err(|_| "no memory for its service endpoint")?;
         // To receive on, and to make capabilities to itself from (a block
         // driver narrows a client's to a partition).
         grants[silica_driver::grant::SERVICE as usize] =
@@ -1149,7 +1159,7 @@ impl Manager {
             let control = registers.read16(msix.cap + 2);
             registers.write16(msix.cap + 2, control | 1 << 15 | 1 << 14);
             match frames.get(msix.bar as usize).copied().flatten() {
-                Some((frame, bits)) => mask_msix_table(frame, bits, msix.offset as usize, msix.vectors as usize)?,
+                Some((frame, bits, page_off)) => mask_msix_table(frame, bits, page_off + msix.offset as usize, msix.vectors as usize)?,
                 None => return Err("its MSI-X table is in no memory BAR"),
             }
             registers.write16(msix.cap + 2, (registers.read16(msix.cap + 2) | 1 << 15) & !(1 << 14));
@@ -1293,11 +1303,7 @@ impl Manager {
             let _ = sys::signal(g.cap());
         }
         self.changed(r.function);
-        // SAFETY: the endpoint was the ended driver's alone.
-        #[allow(unsafe_code)]
-        unsafe {
-            r.service.destroy()
-        };
+        // `r.service` (`OwnedObject`) destroys the endpoint automatically on drop.
         ok
     }
 
