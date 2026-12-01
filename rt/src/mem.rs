@@ -420,10 +420,11 @@ pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
 }
 
 /// Memory of this program's own: a frame of `2^bits` bytes from its
-/// Untyped, mapped readable and writable, zeroed.
+/// Untyped, mapped readable and writable, zeroed. Unmapped and returned to
+/// the program's Untyped when dropped.
 #[derive(Debug)]
 pub struct Memory {
-    frame: Object,
+    frame: Option<Object>,
     addr: usize,
     bits: u8,
 }
@@ -433,7 +434,7 @@ impl Memory {
     pub fn new(bits: u8) -> Result<Memory, Error> {
         let frame = Object::new(ObjectType::Frame, bits)?;
         match map(frame.cap(), bits, sys::Rights(sys::Rights::READ.0 | sys::Rights::WRITE.0)) {
-            Ok(addr) => Ok(Memory { frame, addr, bits }),
+            Ok(addr) => Ok(Memory { frame: Some(frame), addr, bits }),
             Err(e) => {
                 // SAFETY: the frame was never mapped; nothing uses it.
                 #[allow(unsafe_code)]
@@ -481,7 +482,7 @@ impl Memory {
     /// The frame capability: the original, to derive what others are given
     /// from (a device address space maps a copy, a peer gets a derived one).
     pub fn frame(&self) -> Cap {
-        self.frame.cap()
+        self.frame.as_ref().map_or(Cap::NONE, Object::cap)
     }
 
     /// Unmap it and give the memory back.
@@ -491,48 +492,44 @@ impl Memory {
     /// device still told to write there.
     #[allow(unsafe_code)]
     pub unsafe fn free(self) {
-        // SAFETY: the caller's promise.
-        unsafe { self.frame.destroy() }
+        drop(self);
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            // SAFETY: safe code only reaches this mapping via `Mmio`, which
+            // faults once unmapped because `reserve` never reuses VA ranges;
+            // revoking the frame drops all derived peer/device mappings too.
+            #[allow(unsafe_code)]
+            unsafe {
+                frame.destroy()
+            };
+        }
     }
 }
 
 /// Memory of the program's own that is only ever read and written through
 /// [`SharedMemory::shared`] (one access at a time), given back when it is
-/// dropped: rings a program shares with a driver or a service. Safe where
-/// [`Memory::free`] is not because nothing can refer into it but an
-/// [`Mmio`], and an `Mmio` access after the memory is gone faults instead of
-/// reaching anything (its addresses are never mapped again: [`reserve`]).
+/// dropped: rings a program shares with a driver or a service.
 #[derive(Debug)]
-pub struct SharedMemory(Option<Memory>);
+pub struct SharedMemory(Memory);
 
 impl SharedMemory {
     /// New memory of `2^bits` bytes (at least a page), zeroed.
     pub fn new(bits: u8) -> Result<SharedMemory, Error> {
-        Memory::new(bits).map(|m| SharedMemory(Some(m)))
+        Memory::new(bits).map(SharedMemory)
     }
 
     /// The memory, read and written one access at a time.
     pub fn shared(&self) -> Mmio {
-        self.0.as_ref().map(Memory::shared).unwrap_or_else(|| unreachable!("SharedMemory is never empty before it drops"))
+        self.0.shared()
     }
 
     /// The frame capability, to derive what others are given from.
     pub fn frame(&self) -> Cap {
-        self.0.as_ref().map(Memory::frame).unwrap_or(Cap::NONE)
-    }
-}
-
-impl Drop for SharedMemory {
-    fn drop(&mut self) {
-        if let Some(m) = self.0.take() {
-            // SAFETY: nothing refers into it but `Mmio`s, which fault once
-            // it is gone (the type's documentation); a peer or a device that
-            // was lent it loses it with every capability derived from it.
-            #[allow(unsafe_code)]
-            unsafe {
-                m.free()
-            };
-        }
+        self.0.frame()
     }
 }
 

@@ -378,6 +378,9 @@ pub struct Queue {
     common: Mmio,
     /// Event indices were agreed (`F_RING_EVENT_IDX`).
     event_idx: bool,
+    /// Owns the queue's DMA memory when constructed via [`Queue::new`]
+    /// (`None` in host tests/fuzzers built via [`Queue::over`]).
+    _areas: Option<(crate::dma::DmaMemory, crate::dma::DmaMemory)>,
 }
 
 /// The queue has too few free descriptors for the request; take
@@ -412,14 +415,13 @@ impl Queue {
         let (driver, device) = queue_areas(size);
         let driver_area = dma.memory(bits_for(driver), false)?;
         let device_area = dma.memory(bits_for(device), true)?;
-        // Never unmapped (`DmaMemory`), so the views outlive the values.
-        let q = Queue {
-            device_frame: device_area.frame(),
-            driver_frame: driver_area.frame(),
-            ..Queue::over(size, driver_area.shared(), device_area.shared())?
-        };
         let at = driver_area.device_address();
-        Ok((q, [at, at + 16 * size as u64, device_area.device_address()]))
+        let dev_at = device_area.device_address();
+        let mut q = Queue::over(size, driver_area.shared(), device_area.shared())?;
+        q.device_frame = device_area.frame();
+        q.driver_frame = driver_area.frame();
+        q._areas = Some((driver_area, device_area));
+        Ok((q, [at, at + 16 * size as u64, dev_at]))
     }
 
     /// A queue of `size` descriptors (a power of two up to 32768) laid out
@@ -457,6 +459,7 @@ impl Queue {
             #[cfg(feature = "harness")]
             common: notify,
             event_idx: false,
+            _areas: None,
             free: 0,
             free_count: size,
             next,

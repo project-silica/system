@@ -62,9 +62,8 @@ const ADDED: u64 = 4;
 struct Source {
     /// As the directory names it; an entry reused for another name (a log
     /// whose maker ended for good gives its place to a new one) starts a
-    /// new source in its place. Each name is kept once (`Log::names`):
-    /// only the device manager names logs, from a bounded set.
-    name: &'static str,
+    /// new source in its place.
+    name: String,
     ring: Consumer<RECORD>,
     /// Where the ring is mapped: replaced with it.
     _mapped: mem::Lent,
@@ -97,9 +96,6 @@ struct Log {
     /// The page the service manager keeps across this service's restarts
     /// (`slots::KEEP`), with `open` and `cut` and their lines in it.
     keep: Option<silica_rt::mmio::Mmio>,
-    listed: Vec<proto::Source<'static>>,
-    /// Every source name seen, each kept once.
-    names: Vec<&'static str>,
     text: String,
 }
 
@@ -290,15 +286,7 @@ impl Log {
             // Not there (its maker already ended): looked at again with the
             // next change.
             let Some((ring, mapped)) = ring_in(ring_slot(entry)) else { continue };
-            let name = String::from_utf8_lossy(&name[..n]);
-            let name: &'static str = match self.names.iter().find(|k| **k == name) {
-                Some(k) => k,
-                None => {
-                    let k: &'static str = silica_rt::alloc::boxed::Box::leak(name.into_owned().into_boxed_str());
-                    self.names.push(k);
-                    k
-                }
-            };
+            let name = String::from_utf8_lossy(&name[..n]).into_owned();
             match known {
                 // Read on from the new ring under the same source, its text kept.
                 Some(i) if self.sources[i].name == name => {
@@ -331,18 +319,39 @@ impl Log {
     }
 }
 
-impl proto::Server<Handle> for Log {
-    fn sources<'a>(&'a mut self, from: u32) -> SourcesReply<'a, Handle> {
+impl Log {
+    fn answer_sources(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+        use silica_idl_rt::{Status, status_reply};
+        let req = match proto::SourcesRequest::decode_message(request, caps) {
+            Ok(r) => r,
+            Err(e) => {
+                let status = if matches!(e, silica_idl_rt::DecodeError::UnknownField | silica_idl_rt::DecodeError::UnknownValue) {
+                    Status::UnknownField
+                } else {
+                    Status::MalformedRequest
+                };
+                return status_reply(reply, reply_caps, proto::SourcesRequest::ORDINAL, proto::VERSION, status);
+            }
+        };
         self.drain();
-        self.listed.clear();
-        let listed = &mut self.listed;
+        let mut page: Vec<proto::Source<'_>> = Vec::new();
         let next = paging::part(
             &self.sources,
-            from,
+            req.from,
             |s| paging::record(paging::text(s.name.len()) + 8),
-            |s| listed.push(proto::Source { name: s.name, written: s.written }),
+            |s| page.push(proto::Source { name: &s.name, written: s.written }),
         );
-        SourcesReply { sources: Array::new(&self.listed), next }
+        let msg = SourcesReply { sources: Array::new(&page), next };
+        match msg.encode_message(reply, reply_caps) {
+            Ok(n) => n,
+            Err(_) => status_reply(reply, reply_caps, proto::SourcesRequest::ORDINAL, proto::VERSION, Status::ReplyTooLarge),
+        }
+    }
+}
+
+impl proto::Server<Handle> for Log {
+    fn sources<'a>(&'a mut self, _from: u32) -> SourcesReply<'a, Handle> {
+        unreachable!("sources is answered directly by Log::answer_sources")
     }
 
     fn read<'a>(&'a mut self, name: &str, from: u64) -> Result<ReadReply<'a>, Error> {
@@ -361,7 +370,11 @@ impl proto::Server<Handle> for Log {
 
 impl Events for Log {
     fn call(&mut self, _badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
-        proto::dispatch(self, request, caps, reply, reply_caps)
+        if silica_idl_rt::Header::decode(request).is_ok_and(|h| !h.reply && h.ordinal == proto::SourcesRequest::ORDINAL) {
+            self.answer_sources(request, caps, reply, reply_caps)
+        } else {
+            proto::dispatch(self, request, caps, reply, reply_caps)
+        }
     }
 
     fn deadline(&self) -> Option<u64> {
@@ -427,8 +440,6 @@ fn main(info: &'static ProcessInfo) -> i64 {
         open: None,
         cut: None,
         keep: mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok(),
-        listed: Vec::new(),
-        names: Vec::new(),
         text: String::new(),
     };
     // Every ring there is, and what was written before this service

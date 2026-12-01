@@ -48,40 +48,28 @@ struct Part {
     disk: u32,
     first: u64,
     blocks: u64,
-    kind: &'static str,
-    name: &'static str,
+    kind: String,
+    name: String,
 }
 
 struct Server {
     devices: manager::Client<Channel, Handle>,
     parts: Vec<Part>,
-    listed: Vec<Partition<'static>>,
     /// Signalled when a disk gains or loses its driver (`None`: the device
     /// manager could not be asked to): the tables are read again.
     changed: Option<silica_rt::mem::Object>,
     /// Disks whose table could not be read.
     unread: Vec<u32>,
-    /// Every name and kind kept (`keep`).
-    names: Vec<&'static str>,
     /// The badge of the call being answered: its scopes
     /// (`silica_protocols::scope`).
     caller: u64,
 }
 
-/// `s` as a string kept for as long as the service runs: the one kept
-/// already if an equal one was (`names`), so reading tables again keeps
-/// nothing new for names it has seen.
-fn keep(names: &mut Vec<&'static str>, s: String) -> &'static str {
-    if let Some(k) = names.iter().find(|k| **k == s) {
-        return k;
-    }
-    let k: &'static str = silica_rt::alloc::boxed::Box::leak(s.into_boxed_str());
-    names.push(k);
-    k
-}
-
 /// The partitions of disk `id`, from its GPT.
-fn table(id: u32, names: &mut Vec<&'static str>) -> Result<Vec<Part>, &'static str> {
+fn table(id: u32) -> Result<Vec<Part>, &'static str> {
+    if id >> 24 != 0 {
+        return Err("its PCI segment exceeds 255 and cannot be uniquely numbered in u32");
+    }
     let mut disk = Disk::open(DEVICES, id).map_err(|_| "it cannot be opened")?;
     let bs = disk.info().block_size as usize;
     let disk_blocks = disk.info().blocks;
@@ -130,21 +118,14 @@ fn table(id: u32, names: &mut Vec<&'static str>) -> Result<Vec<Part>, &'static s
             Err(_) => return primary.map(|_| Vec::new()),
         },
     };
-    // A partition is named by its disk and its index in a byte.
+    // A partition is named by its disk (segments 0..=255) and its index in a byte.
     for e in parts.iter().filter(|e| e.index > 0xFF) {
         println!("partitions: disk {id:#x}: entry {} left out: only the first 256 entries are numbered", e.index);
     }
     Ok(parts
         .into_iter()
         .filter(|e| e.index <= 0xFF)
-        .map(|e| Part {
-            id: id << 8 | e.index as u32,
-            disk: id,
-            first: e.first,
-            blocks: e.blocks,
-            kind: keep(names, e.kind),
-            name: keep(names, e.name),
-        })
+        .map(|e| Part { id: id << 8 | e.index as u32, disk: id, first: e.first, blocks: e.blocks, kind: e.kind, name: e.name })
         .collect())
 }
 
@@ -157,7 +138,39 @@ impl Server {
             return;
         }
         let disks: Vec<u32> = block_disks(&mut self.devices);
-        (self.parts, self.unread) = read_tables(&disks, &mut self.names);
+        (self.parts, self.unread) = read_tables(&disks);
+    }
+
+    fn answer_list(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+        use silica_idl_rt::{Status, status_reply};
+        let req = match partitions::ListRequest::decode_message(request, caps) {
+            Ok(r) => r,
+            Err(e) => {
+                let status = if matches!(e, silica_idl_rt::DecodeError::UnknownField | silica_idl_rt::DecodeError::UnknownValue) {
+                    Status::UnknownField
+                } else {
+                    Status::MalformedRequest
+                };
+                return status_reply(reply, reply_caps, partitions::ListRequest::ORDINAL, partitions::VERSION, status);
+            }
+        };
+        self.refresh();
+        let mut page: Vec<Partition<'_>> = Vec::new();
+        let next = if scope::has(self.caller, scope::PARTITIONS_LIST) {
+            paging::part(
+                &self.parts,
+                req.from,
+                |p| paging::record(4 + 4 + 8 + 8 + paging::text(p.kind.len()) + paging::text(p.name.len())),
+                |p| page.push(Partition { id: p.id, disk: p.disk, first: p.first, blocks: p.blocks, kind: &p.kind, name: &p.name }),
+            )
+        } else {
+            0
+        };
+        let msg = ListReply { partitions: Array::new(&page), next };
+        match msg.encode_message(reply, reply_caps) {
+            Ok(n) => n,
+            Err(_) => status_reply(reply, reply_caps, partitions::ListRequest::ORDINAL, partitions::VERSION, Status::ReplyTooLarge),
+        }
     }
 }
 
@@ -177,11 +190,11 @@ fn block_disks(devices: &mut manager::Client<Channel, Handle>) -> Vec<u32> {
 
 /// The partitions of disks `disks`, each disk's table read now, and the
 /// disks whose table could not be read.
-fn read_tables(disks: &[u32], names: &mut Vec<&'static str>) -> (Vec<Part>, Vec<u32>) {
+fn read_tables(disks: &[u32]) -> (Vec<Part>, Vec<u32>) {
     let mut parts = Vec::new();
     let mut unread = Vec::new();
     for &id in disks {
-        match table(id, names) {
+        match table(id) {
             Ok(t) => {
                 println!("partitions: disk {id:#x}: {} partitions", t.len());
                 parts.extend(t);
@@ -196,21 +209,8 @@ fn read_tables(disks: &[u32], names: &mut Vec<&'static str>) -> (Vec<Part>, Vec<
 }
 
 impl partitions::Server<Handle> for Server {
-    fn list<'a>(&'a mut self, from: u32) -> ListReply<'a, Handle> {
-        self.refresh();
-        self.listed.clear();
-        // Nothing to a caller not given `list`.
-        if !scope::has(self.caller, scope::PARTITIONS_LIST) {
-            return ListReply { partitions: Array::new(&self.listed), next: 0 };
-        }
-        let listed = &mut self.listed;
-        let next = paging::part(
-            &self.parts,
-            from,
-            |p| paging::record(4 + 4 + 8 + 8 + paging::text(p.kind.len()) + paging::text(p.name.len())),
-            |p| listed.push(Partition { id: p.id, disk: p.disk, first: p.first, blocks: p.blocks, kind: p.kind, name: p.name }),
-        );
-        ListReply { partitions: Array::new(&self.listed), next }
+    fn list<'a>(&'a mut self, _from: u32) -> ListReply<'a, Handle> {
+        unreachable!("list is answered directly by Server::answer_list")
     }
 
     fn open(&mut self, id: u32, gone: Option<Handle>) -> Result<OpenReply<Handle>, Error> {
@@ -223,7 +223,7 @@ impl partitions::Server<Handle> for Server {
         // partitions are on their way, not missing.
         let disk = id >> 8;
         if !self.parts.iter().any(|p| p.id == id) && self.unread.contains(&disk) {
-            let t = table(disk, &mut self.names).map_err(|_| Error::Gone)?;
+            let t = table(disk).map_err(|_| Error::Gone)?;
             self.unread.retain(|d| *d != disk);
             self.parts.extend(t);
         }
@@ -234,7 +234,7 @@ impl partitions::Server<Handle> for Server {
         // (`silica.device.Manager`'s `open_for`).
         let client = silica_protocols::driver_badge::consumer_of_caller(self.caller).ok_or(Error::Refused)? as u32;
         let driver = self.devices.open_for(p.disk, client, gone).map_err(|_| Error::Gone)?.driver;
-        let mut control = device::Client::<Channel, Handle>::from(Channel::within(driver.cap(), silica_rt::ipc::DRIVER_CALL_LIMIT));
+        let mut control = device::Client::<Channel, Handle>::from(Channel::owned_within(driver, silica_rt::ipc::DRIVER_CALL_LIMIT));
         let narrowed = control.narrow(p.first, p.blocks).map_err(|_| Error::Gone)?.device;
         Ok(OpenReply { device: narrowed })
     }
@@ -259,16 +259,19 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     }
     let disks: Vec<u32> = block_disks(&mut devices);
-    let mut names = Vec::new();
-    let (parts, unread) = read_tables(&disks, &mut names);
+    let (parts, unread) = read_tables(&disks);
     #[cfg(feature = "harness")]
     if silica_rt::option("hostile_delegate").is_some() {
         hostile_delegate(&disks);
     }
-    let mut server = Server { devices, parts, listed: Vec::new(), changed, unread, names, caller: 0 };
+    let mut server = Server { devices, parts, changed, unread, caller: 0 };
     serve(ENDPOINT, |badge, request, caps: CapList<Handle>, reply, reply_caps| {
         server.caller = badge;
-        partitions::dispatch(&mut server, request, caps, reply, reply_caps)
+        if silica_idl_rt::Header::decode(request).is_ok_and(|h| !h.reply && h.ordinal == partitions::ListRequest::ORDINAL) {
+            server.answer_list(request, caps, reply, reply_caps)
+        } else {
+            partitions::dispatch(&mut server, request, caps, reply, reply_caps)
+        }
     })
 }
 

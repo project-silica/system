@@ -169,7 +169,7 @@ struct Running {
     /// the trial.
     trial: Option<Option<Vec<u8>>>,
     /// The BLAKE2s-256 of its program, once asked for (`list`).
-    hash: Option<&'static [u8; 32]>,
+    hash: Option<[u8; 32]>,
     /// The boot archive's files it is given (`files=`), each in a frame of
     /// its own made once.
     files: Vec<Option<silica_rt::mem::Memory>>,
@@ -242,8 +242,6 @@ struct Manager {
     options: Vec<Vec<u8>>,
     /// The order services were started in, for stopping them in reverse.
     order: Vec<usize>,
-    /// What `list` answers with, rebuilt for each call.
-    listed: Vec<manager::Service<'static>>,
     /// What `describe` answers with.
     described: String,
     /// The badge of the call being answered.
@@ -256,10 +254,6 @@ struct Manager {
     /// manager's own frame, taken back by `update`, by the next `program`
     /// and when the service ends.
     lent: Vec<(u64, u8, Object)>,
-    /// Every program hash `list` has shown, each kept once: what a
-    /// service's `hash` points at (a reply borrows it). One per distinct
-    /// program the system ran, 32 bytes each.
-    hashes: Vec<&'static [u8; 32]>,
     /// The log: the service that provides it (whose events notification
     /// its writers signal), a ring per service (`silica_rt::log`), and the
     /// places for the logs services give their programs.
@@ -660,7 +654,8 @@ impl Manager {
         }
         // The device manager parses what devices say: a call to it has a
         // time limit, as every call to something trusted less does.
-        self.dog.devices = Some(devices::Client::from(Channel::within(sys::Cap(slot), silica_rt::ipc::DRIVER_CALL_LIMIT)));
+        self.dog.devices =
+            Some(devices::Client::from(Channel::owned_within(Handle::new(sys::Cap(slot)), silica_rt::ipc::DRIVER_CALL_LIMIT)));
     }
 
     /// The device manager signalled: take the watchdog it has, if any, say
@@ -700,8 +695,7 @@ impl Manager {
                 return;
             }
         };
-        let mut driver = watchdog::Client::from(Channel::within(opened.driver.cap(), silica_rt::ipc::DRIVER_CALL_LIMIT));
-        core::mem::forget(opened.driver);
+        let mut driver = watchdog::Client::from(Channel::owned_within(opened.driver, silica_rt::ipc::DRIVER_CALL_LIMIT));
         let info = match driver.info() {
             Ok(i) => i,
             Err(e) => {
@@ -789,7 +783,13 @@ impl Manager {
         }
         if m.badge >= CONSUMERS && m.badge & FAULT_BADGE == 0 {
             self.caller = m.badge;
-            listener.answer(&m, |request, caps, reply, reply_caps| manager::dispatch(self, request, caps, reply, reply_caps));
+            listener.answer(&m, |request, caps, reply, reply_caps| {
+                if silica_idl_rt::Header::decode(request).is_ok_and(|h| !h.reply && h.ordinal == manager::ListRequest::ORDINAL) {
+                    self.answer_list(request, caps, reply, reply_caps)
+                } else {
+                    manager::dispatch(self, request, caps, reply, reply_caps)
+                }
+            });
             // Asked for and answered: now the machine goes down, its caller
             // stopped or asked to end like every other service.
             if let Some(reboot) = self.going_down.take() {
@@ -939,8 +939,8 @@ impl Manager {
         }
     }
 
-    /// The hash of the program service `i` runs (or will), computed once.
-    fn hash(&mut self, i: usize) -> &'static [u8; 32] {
+    /// Compute and cache the BLAKE2s-256 hash of service `i`'s current program.
+    fn hash(&mut self, i: usize) -> [u8; 32] {
         if let Some(h) = self.running[i].hash {
             return h;
         }
@@ -949,16 +949,69 @@ impl Manager {
             None => ramdisk::find(self.root.archive, self.services[i].program).unwrap_or(&[]),
         };
         let h = silica_formats::blake2s::Blake2s::new().update(image).finish();
-        let h = match self.hashes.iter().find(|k| ***k == h) {
-            Some(k) => *k,
-            None => {
-                let k: &'static [u8; 32] = silica_rt::alloc::boxed::Box::leak(silica_rt::alloc::boxed::Box::new(h));
-                self.hashes.push(k);
-                k
-            }
-        };
         self.running[i].hash = Some(h);
         h
+    }
+
+    fn answer_list(
+        &mut self,
+        request: &[u8],
+        caps: silica_idl_rt::CapList<Handle>,
+        reply: &mut [u8],
+        reply_caps: &mut silica_idl_rt::CapList<Handle>,
+    ) -> usize {
+        use silica_idl_rt::{Status, status_reply};
+        let req = match manager::ListRequest::decode_message(request, caps) {
+            Ok(r) => r,
+            Err(e) => {
+                let status = if matches!(e, silica_idl_rt::DecodeError::UnknownField | silica_idl_rt::DecodeError::UnknownValue) {
+                    Status::UnknownField
+                } else {
+                    Status::MalformedRequest
+                };
+                return status_reply(reply, reply_caps, manager::ListRequest::ORDINAL, manager::VERSION, status);
+            }
+        };
+        let mut page: Vec<manager::Service<'_>> = Vec::new();
+        let next = if self.may(scope::SYSTEM_OBSERVE).is_ok() {
+            for i in 0..self.services.len() {
+                let _ = self.hash(i);
+            }
+            let mut all: Vec<manager::Service<'_>> = Vec::with_capacity(self.services.len());
+            for (s, r) in self.services.iter().zip(&self.running) {
+                let state = if r.child.is_some() {
+                    manager::State::Running
+                } else if s.restart && r.restarts.due != 0 && !r.stopped {
+                    manager::State::Failed
+                } else {
+                    manager::State::Stopped
+                };
+                all.push(manager::Service {
+                    name: s.name,
+                    state,
+                    failures: r.restarts.total,
+                    provides: s.provides.unwrap_or(""),
+                    program: r.hash.as_ref().map_or(&[][..], |h| &h[..]),
+                    updated: r.program.is_some(),
+                });
+            }
+            silica_protocols::paging::part(
+                all,
+                req.from,
+                |s| {
+                    use silica_protocols::paging::{record, text};
+                    record(text(s.name.len()) + 4 + 4 + text(s.provides.len()) + text(s.program.len()) + 1)
+                },
+                |s| page.push(s),
+            )
+        } else {
+            0
+        };
+        let msg = manager::ListReply { services: silica_idl_rt::Array::new(&page), next };
+        match msg.encode_message(reply, reply_caps) {
+            Ok(n) => n,
+            Err(_) => status_reply(reply, reply_caps, manager::ListRequest::ORDINAL, manager::VERSION, Status::ReplyTooLarge),
+        }
     }
 
     fn find(&self, name: &str) -> Result<usize, manager::Error> {
@@ -1058,45 +1111,8 @@ impl Manager {
 }
 
 impl manager::Server<Handle> for Manager {
-    fn list<'a>(&'a mut self, from: u32) -> manager::ListReply<'a, Handle> {
-        self.listed.clear();
-        // Nothing to a caller not given `observe`.
-        if self.may(scope::SYSTEM_OBSERVE).is_err() {
-            return manager::ListReply { services: silica_idl_rt::Array::new(&self.listed), next: 0 };
-        }
-        for i in 0..self.services.len() {
-            let program = self.hash(i);
-            let (s, r) = (&self.services[i], &self.running[i]);
-            let state = if r.child.is_some() {
-                manager::State::Running
-            } else if s.restart && r.restarts.due != 0 && !r.stopped {
-                // Failed, and waiting to be started again.
-                manager::State::Failed
-            } else {
-                manager::State::Stopped
-            };
-            self.listed.push(manager::Service {
-                name: s.name,
-                state,
-                failures: r.restarts.total,
-                provides: s.provides.unwrap_or(""),
-                program,
-                updated: r.program.is_some(),
-            });
-        }
-        // The part asked for, of every service made above.
-        let all = core::mem::take(&mut self.listed);
-        let listed = &mut self.listed;
-        let next = silica_protocols::paging::part(
-            all,
-            from,
-            |s| {
-                use silica_protocols::paging::{record, text};
-                record(text(s.name.len()) + 4 + 4 + text(s.provides.len()) + text(s.program.len()) + 1)
-            },
-            |s| listed.push(s),
-        );
-        manager::ListReply { services: silica_idl_rt::Array::new(&self.listed), next }
+    fn list<'a>(&'a mut self, _from: u32) -> manager::ListReply<'a, Handle> {
+        unreachable!("list is answered directly by Manager::answer_list")
     }
 
     fn stop(&mut self, name: &str) -> Result<manager::StopReply, manager::Error> {
@@ -1152,7 +1168,7 @@ impl manager::Server<Handle> for Manager {
         self.described.clear();
         let mut next = 0;
         for (n, line) in all.lines().enumerate().skip(from as usize) {
-            if self.described.len() + line.len() + 1 > 3000 {
+            if !self.described.is_empty() && self.described.len() + line.len() + 1 > 3000 {
                 next = n as u32;
                 break;
             }
@@ -1580,12 +1596,10 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         time,
         options,
         order: order.clone(),
-        listed: Vec::new(),
         described: String::new(),
         caller: 0,
         going_down: None,
         lent: Vec::new(),
-        hashes: Vec::new(),
         log,
         // The watchdog's notification exists before the device manager is
         // started: it is among that program's grants.

@@ -57,8 +57,12 @@ impl DeviceMemory {
         if !(12..=46).contains(&bits) || base & ((1 << bits) - 1) != 0 {
             return Err(Error::BadArg);
         }
+        let Some(end) = base.checked_add(1u64 << bits) else {
+            return Err(Error::BadArg);
+        };
         loop {
-            let covers = |p: &Piece| p.kind != Kind::Halved && p.base <= base && base + (1 << bits) <= p.base + (1 << p.bits);
+            let covers =
+                |p: &Piece| p.kind != Kind::Halved && p.base <= base && p.base.checked_add(1u64 << p.bits).is_some_and(|pe| end <= pe);
             let i = self.pieces.iter().position(covers).ok_or(Error::BadArg)?;
             let p = self.pieces[i];
             match p.kind {
@@ -71,12 +75,30 @@ impl DeviceMemory {
                     return Ok(Cap(slot));
                 }
                 _ => {
-                    // Halve it: the lower half is made first, so it is the
-                    // one at the Untyped's start.
+                    // Halve it atomically: allocate both slots first and roll
+                    // back the first half if the second retype fails, so `p`
+                    // never ends up partially split.
                     self.pieces.try_reserve(2).map_err(|_| Error::NoMemory)?;
-                    for half in 0..2u64 {
-                        let slot = free_slot().ok_or(Error::NoMemory)?;
-                        sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, slot, 1).inspect_err(|_| release_slot(slot))?;
+                    let s0 = free_slot().ok_or(Error::NoMemory)?;
+                    let Some(s1) = free_slot() else {
+                        release_slot(s0);
+                        return Err(Error::NoMemory);
+                    };
+                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s0, 1) {
+                        release_slot(s0);
+                        release_slot(s1);
+                        return Err(e);
+                    }
+                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s1, 1) {
+                        // SAFETY: `s0` was just retyped from `p.cap` and has
+                        // not been handed out or recorded anywhere.
+                        #[allow(unsafe_code)]
+                        let _ = unsafe { sys::cap_revoke(p.cap) };
+                        release_slot(s0);
+                        release_slot(s1);
+                        return Err(e);
+                    }
+                    for (half, slot) in [(0u64, s0), (1u64, s1)] {
                         self.pieces.push(Piece {
                             base: p.base + (half << (p.bits - 1)),
                             bits: p.bits - 1,

@@ -146,15 +146,15 @@ fn write64(regs: &Mmio, at: usize, value: u64) {
 /// Queue pair `id` of `entries` entries in new DMA memory, with its
 /// doorbells, and the device addresses of its submission and completion
 /// queues.
-fn queue(dma: &Dma, regs: &Mmio, stride: usize, id: u16, entries: u16) -> Result<(Queue, u64, u64), DeviceError> {
+fn queue(dma: &Dma, regs: &Mmio, stride: usize, id: u16, entries: u16) -> Result<(Queue, (DmaMemory, DmaMemory), u64, u64), DeviceError> {
     let bell = |n: usize| regs.part(DOORBELLS + n * stride, 4).ok_or(DeviceError::Missing("a doorbell inside BAR 0"));
     // The device only reads its submissions; only completions are its to write.
-    // Never unmapped (`DmaMemory`): the views outlive the values.
     let sq = dma.memory(bits_for(entries as usize * 64), false)?;
     let cq = dma.memory(bits_for(entries as usize * 16), true)?;
     let q = Queue::over(id, entries, sq.shared(), cq.shared(), bell(2 * id as usize)?, bell(2 * id as usize + 1)?)
         .ok_or(DeviceError::Missing("a queue of at least two entries"))?;
-    Ok((q, sq.device_address(), cq.device_address()))
+    let (sq_at, cq_at) = (sq.device_address(), cq.device_address());
+    Ok((q, (sq, cq), sq_at, cq_at))
 }
 
 /// The controller during bring-up, when the driver waits for one thing at a time.
@@ -165,6 +165,7 @@ struct Controller {
     /// The driver's notification, where the admin queue's interrupt arrives.
     listen: Cap,
     admin: Queue,
+    admin_mem: (DmaMemory, DmaMemory),
     cid: u16,
     /// Every bit its admin waits took from that notification: it is the
     /// driver's one notification, so they took its parent's
@@ -337,6 +338,8 @@ struct Disk {
     shutdown_ns: u64,
     // Kept alive for as long as the controller may use them.
     _admin: Queue,
+    _admin_mem: (DmaMemory, DmaMemory),
+    _io_mem: (DmaMemory, DmaMemory),
     _interrupts: (Interrupt, Option<Interrupt>),
 }
 
@@ -550,12 +553,13 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
     let stride = 4usize << (cap >> 32 & 0xF);
     let version = regs.read32(VS);
 
-    let (admin, asq, acq) = queue(&dma, &regs, stride, 0, ADMIN_ENTRIES)?;
+    let (admin, admin_mem, asq, acq) = queue(&dma, &regs, stride, 0, ADMIN_ENTRIES)?;
     let mut ctl = Controller {
         regs: regs.part(0, regs.len()).ok_or(DeviceError::Missing("BAR 0"))?,
         ready_ns: (cap >> 24 & 0xFF).max(1) * 500_000_000,
         listen: signals.listen(),
         admin,
+        admin_mem,
         cid: 0,
         taken: 0,
     };
@@ -625,7 +629,7 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
     c[0] = ADMIN_SET_FEATURES;
     c[10] = FEATURE_QUEUES;
     ctl.admin(c, "Set Features (Number of Queues)")?;
-    let (io, sq, cq) = queue(&dma, &regs, stride, 1, io_entries)?;
+    let (io, io_mem, sq, cq) = queue(&dma, &regs, stride, 1, io_entries)?;
     let vector = io_irq.is_some() as u32;
     // Physically contiguous, interrupts on, on `vector`.
     ctl.create_queue(ADMIN_CREATE_CQ, &io, cq, vector << 16 | 3, "Create I/O Completion Queue")?;
@@ -670,6 +674,8 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         shutdown_ns,
         io,
         _admin: ctl.admin,
+        _admin_mem: ctl.admin_mem,
+        _io_mem: io_mem,
         _interrupts: (admin_irq, io_irq),
     };
     // What the admin waits took that was not theirs goes back on the
