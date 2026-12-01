@@ -1,19 +1,54 @@
 # system
 
-Silica's core userspace: what runs between the kernel and everything else.
+Silica's userspace runtime, core services, modular drivers, storage/networking stacks, and in-OS test workloads. Depends only on `idl` and `kernel/{libsys,silica-formats}`.
 
-| Crate | What it is |
-| --- | --- |
-| `rt` (`silica-rt`) | The native runtime every program links: the start-up record, program entry and exit, the debug console, panics. |
-| `proc` (`silica-proc`) | Starting a program: from an ELF image and a memory budget to a running thread in its own address space and CapSpace, holding exactly the capabilities it was granted. |
-| `init` | The root task: takes what the kernel hands over and starts the system from the ramdisk. |
-| `hello` | The smallest program, started by `init` in the M2 bring-up test. |
+## Workspace Crates
 
-A program's whole world is its CapSpace. `silica_rt::slots` says what a new
-program finds in it; everything else it was explicitly granted.
+### Runtime, Process & Shared Libraries
+- `rt` (`silica-rt`): process entry, panic handler, IPC buffer/server loops, memory/buddy/heap allocator, MMIO, lock-free rings, logging, ChaCha20 RNG.
+- `proc` (`silica-proc`): ELF loader & capability-scoped process spawner, lent-memory zero-page fault absorption, restart backoff.
+- `protocols`: compiled `silica.*` IDL bindings, capability scope/badge bitmasks, wire pagination helpers.
+- `queue`: zero-copy `silica_queue` shared-memory submission/completion ring client & provider.
+- `crypto`: audited `no_std` ChaCha20-Poly1305, X25519, BLAKE2s, and Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`).
+- `inet`: zero-alloc Ethernet/ARP/IPv4/ICMP/UDP/DHCP/SNTP/TCP wire parsers & TCP state machine (`inet/fuzz/`).
+- `net`: `silica.net.Device` class framework & `silica.net.Tcp` client library (`net/fuzz/`).
+- `storage/block`: `silica.block.Device` class framework & block client library.
+- `console/grid`: terminal cell grid & text rendering logic.
+- `remote/proto`: Noise IK session framing & owner key parsing.
+- `init/manifest`: service manifest parser, dependency sort, and `controls=` scope resolver.
 
-Built for the Silica target by `tools/` in the workshop (`./tools/boot.sh
---system`). Depends on the kernel repository's `libsys` and `silica-formats`
-by path: the workshop layout is the build layout.
+### Core System Services
+- `init`: root task, manifest service manager (`silica.system.Manager`), live ELF `update`/rollback, orderly shutdown & watchdog petting.
+- `devmgr`: ACPI/PCIe ECAM enumerator, BAR/MSI-X/hotplug manager, IOMMU-confined driver supervisor (`silica.device.Manager`, `devmgr/fuzz/`).
+- `storage/partitions`: GPT parser (primary + backup) handing out narrowed partition capabilities (`silica.block.Partitions`).
+- `netd`: userspace TCP/IP/DHCP/SNTP stack (`silica.net.Tcp`).
+- `logd`: per-service lock-free log ring collector & reader (`silica.log.Reader`).
+- `entropy`: hardware RNG collector & ChaCha20 reseed service (`silica.entropy.Source`).
+- `console`: local framebuffer/keyboard/serial terminal multiplexer (`silica.console.Terminal`).
+- `shell`: interactive local management shell.
+- `remote`: Noise IK remote management server forwarding `silica.system.Manager` & `silica.log.Reader` (`silica.remote.Session`).
+- `httpd`: HTTP/1.1 workload server over `silica.net.Tcp`.
+
+### Userspace Drivers
+- `drivers/framework`: shared DMA/IOMMU, interrupt watch/quiet, register-settle, and virtio transport helpers.
+- `drivers/virtio-blk`, `drivers/virtio-net`, `drivers/virtio-console`, `drivers/virtio-input`, `drivers/virtio-rng`: virtio class drivers.
+- `drivers/nvme`: native NVMe block driver (`< 3k` LOC).
+- `drivers/e1000e`: Intel 82574L Ethernet driver.
+- `drivers/fbdisplay`: GOP framebuffer display driver.
+- `drivers/watchdog-esb`: Intel 6300ESB hardware watchdog driver.
+- `drivers/virtio-rogue`: hostile driver for IOMMU DMA & interrupt-remapping confinement tests (`harness`).
+
+### Test & Benchmark Workloads
+- `hello`, `echo-server`, `echo-client`, `trial-server`, `trial-client`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
+- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`: storage, network, fault-recovery, restart, and adversarial workload tests.
+
+## Local Checks
+
+```sh
+./tools/boot.sh --system                                          # boot system image in QEMU
+./tools/test.sh --guest <name>                                    # run one system guest test (e.g. net, remote, partitions)
+./tools/test.sh --fast --repo system                              # host tests, clippy, builds, fast system guests
+./tools/fuzz.sh --repo system                                     # fuzz rt, proc, devmgr, inet, net
+```
 
 License: MIT OR Apache-2.0.
