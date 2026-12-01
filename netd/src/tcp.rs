@@ -1087,6 +1087,21 @@ impl Tcp {
         Ok(proto::UnlistenReply {})
     }
 
+    /// Counts of active connections, TIME-WAIT connections, and active listeners
+    /// for `silica.net.Tcp::inspect`.
+    pub fn stats(&self) -> (u32, u32, u32) {
+        let mut active = 0u32;
+        let mut time_wait = 0u32;
+        for c in &self.conns {
+            if c.tcp.state() == State::TimeWait {
+                time_wait += 1;
+            } else if !c.tcp.is_closed() {
+                active += 1;
+            }
+        }
+        (active, time_wait, self.listeners.len() as u32)
+    }
+
     /// A segment of `segment`, from `local` to `remote`: the reset that
     /// answers one nothing took.
     pub fn reset(&mut self, local: Ipv4, remote: Ipv4, h: &Header, out: &mut dyn Out) {

@@ -43,13 +43,19 @@ silica_rt::main!(main);
 
 /// Bytes of each service's text kept for `read`.
 const KEPT: usize = 32 * 1024;
+/// Structured log ring byte ceiling (fits comfortably in `logd`'s 4 MiB budget).
+const MAX_RECORD_BYTES: usize = 256 * 1024;
+/// Longest single structured log line kept per record.
+const MAX_RECORD_LINE: usize = 512;
 /// The longest line put on the console in one piece; a longer one goes in parts.
 const LINE: usize = 220;
 /// The kept page (`slots::KEEP`): a mark, then `open` and `cut`, each its
-/// source's directory entry + 1 (0: none), its line's length and its line.
+/// source's directory entry + 1 (0: none), its line's length and its line,
+/// followed by the monotonic structured-record sequence counter (`KEPT_SEQ`).
 const KEPT_MAGIC: u64 = 0x3170_6565_6B64_676F; // "ogdkeep1"
 const KEPT_OPEN: usize = 8;
 const KEPT_CUT: usize = KEPT_OPEN + 8 + LINE;
+const KEPT_SEQ: usize = KEPT_CUT + 8 + LINE;
 /// The writer [`Log::emit`] knows this service's own lines by.
 const OWN: usize = usize::MAX;
 /// Rounds of taking text (a ring's worth of each source) between looking
@@ -74,6 +80,8 @@ struct Source {
     /// Its text since its last newline: what is shown again when another
     /// source's line cut it short.
     partial: Vec<u8>,
+    /// Line accumulator for structured log records (`read_records`).
+    line_buf: Vec<u8>,
     /// Its directory entry, and that entry's generation when its ring was
     /// taken: a new one names a replacement ring (the program that made
     /// the old one was started again), taken from the same slot.
@@ -81,8 +89,42 @@ struct Source {
     generation: u32,
 }
 
+/// One structured log record synthesized by `logd` from a completed line.
+struct OwnedRecord {
+    seq: u64,
+    mono_ns: u64,
+    wall_ns: u64,
+    instance_gen: u32,
+    level: proto::Level,
+    source: String,
+    msg: String,
+}
+
+impl OwnedRecord {
+    fn approx_bytes(&self) -> usize {
+        64 + self.source.len() + self.msg.len()
+    }
+}
+
+fn infer_level(msg: &str) -> proto::Level {
+    if msg.starts_with("ERROR:") || msg.contains("ERROR:") || msg.contains("panic") || msg.contains("faulted") {
+        proto::Level::Error
+    } else if msg.starts_with("WARN:") || msg.contains("WARN:") || msg.contains("warning") {
+        proto::Level::Warn
+    } else if msg.starts_with("DEBUG:") {
+        proto::Level::Debug
+    } else {
+        proto::Level::Info
+    }
+}
+
 struct Log {
     sources: Vec<Source>,
+    /// Global ring of structured records across all sources (bounded by `MAX_RECORD_BYTES`).
+    records: VecDeque<OwnedRecord>,
+    record_bytes: usize,
+    next_seq: u64,
+    dropped_records: u64,
     /// The ring directory, and how many entries (and ring slots) there are.
     directory: silica_rt::mmio::Mmio,
     entries: usize,
@@ -138,6 +180,9 @@ impl Log {
             k.write32(at + 4, line.len() as u32);
             k.write_bytes(at + 8, line);
         }
+        if KEPT_SEQ + 8 <= k.len() {
+            k.write64(KEPT_SEQ, self.next_seq);
+        }
         k.write64(0, KEPT_MAGIC);
     }
 
@@ -147,6 +192,12 @@ impl Log {
         let Some(k) = &self.keep else { return };
         if k.read64(0) != KEPT_MAGIC {
             return;
+        }
+        if KEPT_SEQ + 8 <= k.len() {
+            let seq = k.read64(KEPT_SEQ);
+            if seq > self.next_seq {
+                self.next_seq = seq;
+            }
         }
         let mut kept = [None, None];
         for (n, at) in [KEPT_OPEN, KEPT_CUT].into_iter().enumerate() {
@@ -210,8 +261,47 @@ impl Log {
         if let Some(n) = notice {
             self.emit(OWN, n.as_bytes());
         }
+        self.ingest_records(i, &out);
         self.emit(i, &out);
         more
+    }
+
+    /// Synthesize structured log records from completed lines in `out` for source `i`.
+    fn ingest_records(&mut self, i: usize, out: &[u8]) {
+        if out.is_empty() {
+            return;
+        }
+        let mono_ns = silica_rt::clock().now();
+        let wall_ns = silica_rt::time::now().map_or(0, |w| w.ns);
+        let (source_name, instance_gen) = (self.sources[i].name.clone(), self.sources[i].generation);
+        let mut completed: Vec<String> = Vec::new();
+        {
+            let buf = &mut self.sources[i].line_buf;
+            for &b in out {
+                if b == b'\n' {
+                    if !buf.is_empty() {
+                        let raw = String::from_utf8_lossy(buf);
+                        completed.push(String::from(silica_rt::text::printable(&raw)));
+                        buf.clear();
+                    }
+                } else if b != b'\r' && buf.len() < MAX_RECORD_LINE {
+                    buf.push(b);
+                }
+            }
+        }
+        for msg in completed {
+            self.next_seq += 1;
+            let level = infer_level(&msg);
+            let rec = OwnedRecord { seq: self.next_seq, mono_ns, wall_ns, instance_gen, level, source: source_name.clone(), msg };
+            self.record_bytes += rec.approx_bytes();
+            self.records.push_back(rec);
+            while self.record_bytes > MAX_RECORD_BYTES
+                && let Some(old) = self.records.pop_front()
+            {
+                self.record_bytes = self.record_bytes.saturating_sub(old.approx_bytes());
+                self.dropped_records += 1;
+            }
+        }
     }
 
     /// Put `out`, text of source `from` (or [`OWN`]), on the console:
@@ -306,6 +396,7 @@ impl Log {
                         written: 0,
                         broken: false,
                         partial: Vec::new(),
+                        line_buf: Vec::new(),
                         entry,
                         generation,
                     });
@@ -347,11 +438,79 @@ impl Log {
             Err(_) => status_reply(reply, reply_caps, proto::SourcesRequest::ORDINAL, proto::VERSION, Status::ReplyTooLarge),
         }
     }
+
+    fn answer_records(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+        use silica_idl_rt::{Status, encode_error_reply, status_reply};
+        let req = match proto::ReadRecordsRequest::decode_message(request, caps) {
+            Ok(r) => r,
+            Err(e) => {
+                let status = if matches!(e, silica_idl_rt::DecodeError::UnknownField | silica_idl_rt::DecodeError::UnknownValue) {
+                    Status::UnknownField
+                } else {
+                    Status::MalformedRequest
+                };
+                return status_reply(reply, reply_caps, proto::ReadRecordsRequest::ORDINAL, proto::VERSION, status);
+            }
+        };
+        self.drain();
+        if !req.source.is_empty() && self.source(req.source).is_err() {
+            return encode_error_reply(reply, reply_caps, proto::ReadRecordsRequest::ORDINAL, proto::VERSION, &Error::NoSuchSource)
+                .unwrap_or(0);
+        }
+        let max_count = if req.max == 0 { 64 } else { req.max.min(128) as usize };
+        let mut page: Vec<proto::Record<'_>> = Vec::new();
+        let mut used = 64usize;
+        let mut next_seq = req.from_seq;
+        for r in &self.records {
+            if r.seq < req.from_seq {
+                continue;
+            }
+            if !req.source.is_empty() && r.source != req.source {
+                continue;
+            }
+            if req.min_level != 0 && r.level.raw() < req.min_level {
+                continue;
+            }
+            let cost = paging::record(8 + 8 + 8 + 4 + 4 + paging::text(r.source.len()) + paging::text(r.msg.len()));
+            if !page.is_empty() && (page.len() >= max_count || used + cost > 3600) {
+                break;
+            }
+            used += cost;
+            next_seq = r.seq + 1;
+            page.push(proto::Record {
+                seq: r.seq,
+                mono_ns: r.mono_ns,
+                wall_ns: r.wall_ns,
+                instance_gen: r.instance_gen,
+                level: r.level,
+                source: &r.source,
+                msg: &r.msg,
+            });
+        }
+        if page.is_empty() && next_seq <= self.next_seq {
+            next_seq = self.next_seq + 1;
+        }
+        let msg = proto::ReadRecordsReply { records: Array::new(&page), next_seq, dropped: self.dropped_records };
+        match msg.encode_message(reply, reply_caps) {
+            Ok(n) => n,
+            Err(_) => status_reply(reply, reply_caps, proto::ReadRecordsRequest::ORDINAL, proto::VERSION, Status::ReplyTooLarge),
+        }
+    }
 }
 
 impl proto::Server<Handle> for Log {
     fn sources<'a>(&'a mut self, _from: u32) -> SourcesReply<'a, Handle> {
         unreachable!("sources is answered directly by Log::answer_sources")
+    }
+
+    fn read_records<'a>(
+        &'a mut self,
+        _source: &str,
+        _from_seq: u64,
+        _min_level: u32,
+        _max: u32,
+    ) -> Result<proto::ReadRecordsReply<'a, Handle>, Error> {
+        unreachable!("read_records is answered directly by Log::answer_records")
     }
 
     fn read<'a>(&'a mut self, name: &str, from: u64) -> Result<ReadReply<'a>, Error> {
@@ -370,11 +529,17 @@ impl proto::Server<Handle> for Log {
 
 impl Events for Log {
     fn call(&mut self, _badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
-        if silica_idl_rt::Header::decode(request).is_ok_and(|h| !h.reply && h.ordinal == proto::SourcesRequest::ORDINAL) {
-            self.answer_sources(request, caps, reply, reply_caps)
-        } else {
-            proto::dispatch(self, request, caps, reply, reply_caps)
+        if let Ok(h) = silica_idl_rt::Header::decode(request)
+            && !h.reply
+        {
+            if h.ordinal == proto::SourcesRequest::ORDINAL {
+                return self.answer_sources(request, caps, reply, reply_caps);
+            }
+            if h.ordinal == proto::ReadRecordsRequest::ORDINAL {
+                return self.answer_records(request, caps, reply, reply_caps);
+            }
         }
+        proto::dispatch(self, request, caps, reply, reply_caps)
     }
 
     fn deadline(&self) -> Option<u64> {
@@ -434,6 +599,10 @@ fn main(info: &'static ProcessInfo) -> i64 {
     };
     let mut log = Log {
         sources: Vec::new(),
+        records: VecDeque::new(),
+        record_bytes: 0,
+        next_seq: 0,
+        dropped_records: 0,
         directory,
         entries: (info.args[0] as usize).min(directory::ENTRIES),
         more: false,

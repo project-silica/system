@@ -51,10 +51,12 @@
 use silica_crypto::noise::{self, Keypair, Responder, Transport};
 use silica_idl_rt::{CapList, Transport as _, TransportError};
 use silica_net::tcp::{Read, Stream, Tcp};
+use silica_protocols::device::manager as devices;
+use silica_protocols::net::tcp as net_tcp;
 use silica_protocols::remote::session;
 use silica_protocols::scope;
 use silica_protocols::system::manager;
-use silica_remote::{Floor, Frames, MAX_FRAME, MAX_MESSAGE, PROLOGUE, Stamp, Status, TAG};
+use silica_remote::{Floor, Frames, MAX_FRAME, MAX_MESSAGE, PROLOGUE, Policy, Stamp, Status, TAG};
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{Channel, Handle};
@@ -67,11 +69,12 @@ silica_rt::main!(main);
 const TCP: u64 = slots::FIRST_GRANT;
 const MANAGER: u64 = slots::FIRST_GRANT + 1;
 const LOG: u64 = slots::FIRST_GRANT + 2;
-const OWNERS_FILE: u64 = slots::FIRST_GRANT + 3;
-const KEY: u64 = slots::FIRST_GRANT + 4;
+const DEVICES: u64 = slots::FIRST_GRANT + 3;
+const OWNERS_FILE: u64 = slots::FIRST_GRANT + 4;
+const KEY: u64 = slots::FIRST_GRANT + 5;
 
-/// The protocols a session carries, on channels 1 and 2.
-const PROTOCOLS: [&str; 2] = [manager::NAME, silica_protocols::log::reader::NAME];
+/// The protocols a session carries, on channels 1..=4.
+const PROTOCOLS: [&str; 4] = [manager::NAME, silica_protocols::log::reader::NAME, devices::NAME, net_tcp::NAME];
 /// Owners' sessions at once; a connection past them is closed at once.
 const MAX_SESSIONS: usize = 8;
 /// Connections not yet proven an owner's (no handshake, or one answered
@@ -128,17 +131,25 @@ struct Session {
     done: bool,
 }
 
+struct OwnerInfo {
+    key: [u8; 32],
+    name: String,
+    may: u64,
+    idle: u64,
+    controls: String,
+    policy: Policy,
+}
+
 /// What the service holds for every session.
 struct Machine {
     key: Keypair,
-    /// Each owner's key, name, what of the service manager it may use
-    /// (`silica_protocols::scope`), how long its sessions may stay without
-    /// a whole message ([`IDLE`], or its line's `idle=`), and which
-    /// services its `control` and `update` reach (its line's `controls=`;
-    /// the service manager bounds them by this service's own declaration).
-    owners: Vec<([u8; 32], String, u64, u64, String)>,
+    /// Each owner's key, name, scopes, idle timeout, `controls=` reach, and
+    /// configured autonomy policy (`remote.owners`).
+    owners: Vec<OwnerInfo>,
     manager: Channel,
     log: Channel,
+    devices: Channel,
+    net: Channel,
     /// The program each owner is sending (`send`), held here until that
     /// owner's `update` takes it or its last session ends: at most
     /// [`MAX_PROGRAM`] bytes an owner, and no more than this service's own
@@ -229,9 +240,11 @@ fn main(_info: &'static ProcessInfo) -> i64 {
             println!("ERROR: remote: the service manager did not list its services, which remote.owners names; remote management is off");
             return 1;
         };
-        for o in silica_remote::owners(&text) {
+        for o in silica_remote::parse_owners(&text) {
             match o {
-                Ok((k, name, spec, controls, idle, line)) => {
+                Ok(entry) => {
+                    let (k, name, spec, controls, idle, policy, line) =
+                        (entry.key, entry.name, entry.scopes, entry.controls, entry.idle, entry.policy, entry.line);
                     let all = scope::SYSTEM_OBSERVE | scope::SYSTEM_CONTROL | scope::SYSTEM_UPDATE | scope::SYSTEM_POWER;
                     let Ok(may) = scope::parse(manager::NAME, spec) else {
                         println!(
@@ -267,13 +280,14 @@ fn main(_info: &'static ProcessInfo) -> i64 {
                         );
                         return 1;
                     }
-                    owners.push((
-                        k,
-                        String::from(name),
-                        may & all,
-                        idle.map_or(IDLE, |s| s.saturating_mul(1_000_000_000)),
-                        String::from(controls.unwrap_or("")),
-                    ));
+                    owners.push(OwnerInfo {
+                        key: k,
+                        name: String::from(name),
+                        may: may & all,
+                        idle: idle.map_or(IDLE, |s| s.saturating_mul(1_000_000_000)),
+                        controls: String::from(controls.unwrap_or("")),
+                        policy,
+                    });
                 }
                 Err(silica_remote::BadLine(n)) => {
                     println!(
@@ -315,7 +329,18 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     let keep = silica_rt::mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
     let (newest, floor) = Machine::kept(keep.as_ref(), owners.len());
     let sending = owners.iter().map(|_| silica_remote::Sending::default()).collect();
-    let mut m = Machine { key, owners, manager: Channel::new(Cap(MANAGER)), log: Channel::new(Cap(LOG)), sending, newest, floor, keep };
+    let mut m = Machine {
+        key,
+        owners,
+        manager: Channel::new(Cap(MANAGER)),
+        log: Channel::new(Cap(LOG)),
+        devices: Channel::within(Cap(DEVICES), silica_rt::ipc::DRIVER_CALL_LIMIT),
+        net: Channel::new(Cap(TCP)),
+        sending,
+        newest,
+        floor,
+        keep,
+    };
     // The clock as it reads at the start, before any time server could step
     // it back (`Floor`).
     let _ = m.judging_clock();
@@ -371,7 +396,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
             if sessions[i].done {
                 let s = sessions.swap_remove(i);
                 if let Some(o) = s.owner {
-                    println!("remote: {}'s session from {} ended after {} calls", m.owners[o].1, s.peer, s.calls);
+                    println!("remote: {}'s session from {} ended after {} calls", m.owners[o].name, s.peer, s.calls);
                     // What the owner was sending goes with its last session.
                     if !sessions.iter().any(|other| other.owner == Some(o)) {
                         m.sending[o] = silica_remote::Sending::default();
@@ -458,7 +483,7 @@ fn make_room(sessions: &mut [Session], now: u64) -> bool {
 impl Session {
     /// How long this session may stay without a whole message: its owner's.
     fn idle(&self, m: &Machine) -> u64 {
-        self.owner.map_or(IDLE, |o| m.owners[o].3)
+        self.owner.map_or(IDLE, |o| m.owners[o].idle)
     }
 
     fn deadline(&self, m: &Machine) -> u64 {
@@ -578,7 +603,7 @@ impl Session {
     }
 
     fn who<'m>(&self, m: &'m Machine) -> &'m str {
-        self.owner.map_or("?", |o| m.owners[o].1.as_str())
+        self.owner.map_or("?", |o| m.owners[o].name.as_str())
     }
 
     fn send(&mut self, frame: &[u8]) {
@@ -594,7 +619,7 @@ impl Session {
                 return self.close();
             }
         };
-        let Some(o) = m.owners.iter().position(|(k, ..)| silica_crypto::equal(k, r.peer())) else {
+        let Some(o) = m.owners.iter().position(|owner| silica_crypto::equal(&owner.key, r.peer())) else {
             println!(
                 "remote: a connection from {} closed: its key {} is no owner's",
                 self.peer,
@@ -623,7 +648,7 @@ impl Session {
             Stamp::Replayed => {
                 println!(
                     "remote: a connection from {} closed: a handshake of {} made no later than the last taken from them (replayed, or their clock went back)",
-                    self.peer, m.owners[o].1
+                    self.peer, m.owners[o].name
                 );
                 return self.close();
             }
@@ -631,7 +656,7 @@ impl Session {
                 println!(
                     "remote: a connection from {} closed: a handshake of {} made {} s before this machine's clock (replayed, or their clock is behind)",
                     self.peer,
-                    m.owners[o].1,
+                    m.owners[o].name,
                     behind / 1_000_000_000
                 );
                 return self.close();
@@ -670,22 +695,32 @@ impl Session {
         let (status, n) = match channel {
             silica_remote::SESSION => {
                 let mut none = silica_remote::Sending::default();
-                let (may, program) = match self.owner {
-                    Some(o) => (m.owners[o].2, &mut m.sending[o]),
-                    None => (0, &mut none),
+                let (owner_name, may, controls, policy, program) = match self.owner {
+                    Some(o) => {
+                        (m.owners[o].name.as_str(), m.owners[o].may, m.owners[o].controls.as_str(), m.owners[o].policy, &mut m.sending[o])
+                    }
+                    None => ("", 0, "", Policy::ReadOnly, &mut none),
                 };
-                (Status::Reply, session::dispatch(&mut SessionServer { may, program }, request, CapList::new(), reply, &mut caps))
+                let frozen = remote_is_frozen();
+                let mut srv = SessionServer { owner: owner_name, may, controls, policy, frozen, program };
+                (Status::Reply, session::dispatch(&mut srv, request, CapList::new(), reply, &mut caps))
             }
             1 => {
                 let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
-                let may = self.owner.map_or(0, |o| m.owners[o].2);
+                let (may, policy) = self.owner.map_or((0, Policy::ReadOnly), |o| (m.owners[o].may, m.owners[o].policy));
                 let refuse = |reply: &mut [u8], caps: &mut CapList<Handle>| {
                     silica_idl_rt::encode_error_reply(reply, caps, ordinal, manager::VERSION, &manager::Error::Refused).unwrap_or(0)
                 };
                 if scope_of(ordinal).is_none_or(|need| may & need != need) {
                     // Not what this owner may do (`remote.owners`), or not a
-                    // call the remote service makes for anyone (`add_log`).
+                    // call the remote service makes for anyone (`add_log`, `policy`).
                     println!("remote: {} may not make call {ordinal} of the service manager", self.who(m));
+                    let n = refuse(reply, &mut caps);
+                    answer[1] = Status::Reply as u8;
+                    return Some(2 + n);
+                }
+                if changes(ordinal).is_some() && policy != Policy::Autonomous {
+                    println!("remote: {} refused call {ordinal} by owner policy ({policy:?})", self.who(m));
                     let n = refuse(reply, &mut caps);
                     answer[1] = Status::Reply as u8;
                     return Some(2 + n);
@@ -695,7 +730,7 @@ impl Session {
                 // held to its own line here; the service manager holds this
                 // service to its declaration.
                 if let Some(target) = target_in(request)
-                    && !self.owner.is_some_and(|o| silica_remote::controls(&m.owners[o].4, target))
+                    && !self.owner.is_some_and(|o| silica_remote::controls(&m.owners[o].controls, target))
                 {
                     println!("remote: {} may not control the service {}", self.who(m), inert(target));
                     let n = refuse(reply, &mut caps);
@@ -725,8 +760,42 @@ impl Session {
                 }
             }
             // The log is what `observe` lets an owner see.
-            2 if self.owner.is_some_and(|o| m.owners[o].2 & scope::SYSTEM_OBSERVE != 0) => forward(&mut m.log, request, reply),
+            2 if self.owner.is_some_and(|o| m.owners[o].may & scope::SYSTEM_OBSERVE != 0) => forward(&mut m.log, request, reply),
             2 => (Status::Revoked, 0),
+            // Device manager: cap-free `list`/`describe` (`observe`) and `restart` (`control` + autonomous).
+            3 => {
+                let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
+                let (may, policy) = self.owner.map_or((0, Policy::ReadOnly), |o| (m.owners[o].may, m.owners[o].policy));
+                let allowed = match ordinal {
+                    devices::ListRequest::ORDINAL | devices::DescribeRequest::ORDINAL => may & scope::SYSTEM_OBSERVE != 0,
+                    devices::RestartRequest::ORDINAL => may & scope::SYSTEM_CONTROL != 0 && policy == Policy::Autonomous,
+                    _ => false,
+                };
+                if !allowed {
+                    println!("remote: {} may not make call {ordinal} of the device manager", self.who(m));
+                    let n = silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, devices::VERSION, &devices::Error::Refused)
+                        .unwrap_or(0);
+                    answer[1] = Status::Reply as u8;
+                    return Some(2 + n);
+                }
+                if ordinal == devices::RestartRequest::ORDINAL {
+                    println!("remote: {} asks the device manager to restart a driver", self.who(m));
+                }
+                forward(&mut m.devices, request, reply)
+            }
+            // Network stack: read-only `inspect` (`observe`) only.
+            4 => {
+                let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
+                let may = self.owner.map_or(0, |o| m.owners[o].may);
+                if ordinal != net_tcp::InspectRequest::ORDINAL || may & scope::SYSTEM_OBSERVE == 0 {
+                    println!("remote: {} may not make call {ordinal} of the network stack", self.who(m));
+                    let n = silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, net_tcp::VERSION, &net_tcp::Error::NotGranted)
+                        .unwrap_or(0);
+                    answer[1] = Status::Reply as u8;
+                    return Some(2 + n);
+                }
+                forward(&mut m.net, request, reply)
+            }
             _ => (Status::NoChannel, 0),
         };
         answer[1] = status as u8;
@@ -864,10 +933,20 @@ fn lend_program(program: &silica_remote::Sending, request: &[u8]) -> Result<(), 
     Ok(())
 }
 
-/// A session's own calls: `may` is what its owner may do, `program` what
-/// that owner is sending.
+/// Query whether the local operator has frozen remote mutating authority.
+fn remote_is_frozen() -> bool {
+    let mut system = manager::Client::<Channel, Handle>::from(Channel::new(Cap(MANAGER)));
+    system.policy(manager::PolicyAction::Status).is_ok_and(|r| r.remote_frozen)
+}
+
+/// A session's own calls: owner identity, scopes, reach, policy, freeze status,
+/// and the program that owner is sending.
 struct SessionServer<'a> {
+    owner: &'a str,
     may: u64,
+    controls: &'a str,
+    policy: Policy,
+    frozen: bool,
     program: &'a mut silica_remote::Sending,
 }
 
@@ -877,8 +956,11 @@ impl session::Server<Handle> for SessionServer<'_> {
     }
 
     fn send(&mut self, at: u64, data: &[u8]) -> Result<session::SendReply, session::Error> {
-        if self.may & scope::SYSTEM_UPDATE == 0 {
+        if self.may & scope::SYSTEM_UPDATE == 0 || self.policy == Policy::ReadOnly || self.frozen {
             return Err(session::Error::NotAllowed);
+        }
+        if self.policy == Policy::ApproveMutations {
+            return Err(session::Error::ApprovalRequired);
         }
         if at == 0 {
             // Another program: the last one's memory goes first.
@@ -894,6 +976,17 @@ impl session::Server<Handle> for SessionServer<'_> {
             Err(silica_remote::NotKept::TooLarge) => Err(session::Error::TooLarge),
             Err(silica_remote::NotKept::NoRoom) => Err(session::Error::NoRoom),
         }
+    }
+
+    fn whoami<'a>(&'a mut self) -> session::WhoamiReply<'a> {
+        let policy = match self.policy {
+            Policy::Autonomous => session::PolicyMode::Autonomous,
+            Policy::ApproveMutations => session::PolicyMode::ApproveMutations,
+            Policy::ReadOnly => session::PolicyMode::ReadOnly,
+        };
+        let avail = silica_rt::mem::available().saturating_sub(RESERVE);
+        let max_program = (self.program.room() as u64).saturating_add(avail).min(MAX_PROGRAM);
+        session::WhoamiReply { owner: self.owner, scopes: self.may, controls: self.controls, policy, frozen: self.frozen, max_program }
     }
 }
 

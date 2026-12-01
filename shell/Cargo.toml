@@ -9,7 +9,7 @@ publish.workspace = true
 # How the service manager runs it (init documents the fields).
 [package.metadata.silica.service]
 controls = ["*", "devmgr"]
-needs = ["silica.console.Terminal", "silica.system.Manager:observe+control+update+power", "silica.device.Manager:list+control", "silica.log.Reader", "silica.block.Partitions:list+open"]
+needs = ["silica.console.Terminal", "silica.system.Manager:observe+control+update+power", "silica.device.Manager:list+control", "silica.log.Reader", "silica.block.Partitions:list+open", "silica.net.Tcp:observe"]
 memory = 22
 start = "boot"
 restart = "always"

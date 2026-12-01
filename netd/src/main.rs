@@ -1412,6 +1412,20 @@ impl proto::Server<Handle> for Stack {
         let badge = self.caller;
         self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.unlisten(badge, listener)
     }
+
+    fn inspect(&mut self) -> Result<proto::InspectReply, proto::Error> {
+        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_OBSERVE) {
+            return Err(proto::Error::NotGranted);
+        }
+        let (ipv4, prefix, router) = match self.lease {
+            Some(l) => (l.address.to_u32(), l.prefix, l.router.map_or(0, |r| r.to_u32())),
+            None => (0, 0, 0),
+        };
+        let rx_dropped =
+            self.dropped.malformed.iter().sum::<u64>() + self.dropped.not_ours + self.dropped.unresolved + self.dropped.no_slot;
+        let (active_conns, time_wait_conns, listeners) = self.tcp.as_ref().map_or((0, 0, 0), tcp::Tcp::stats);
+        Ok(proto::InspectReply { ipv4, prefix, router, rx_dropped, active_conns, time_wait_conns, listeners })
+    }
 }
 
 /// How a time server is named to `ntp::Steps`: its address and port.

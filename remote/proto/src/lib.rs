@@ -310,12 +310,84 @@ impl Sending {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BadLine(pub usize);
 
+/// Operator autonomy mode configured for an owner in `remote.owners`
+/// (`policy=autonomous|approve-mutations|read-only`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Policy {
+    #[default]
+    Autonomous,
+    ApproveMutations,
+    ReadOnly,
+}
+
+impl Policy {
+    pub fn parse(s: &str) -> Option<Policy> {
+        Some(match s {
+            "autonomous" => Policy::Autonomous,
+            "approve-mutations" => Policy::ApproveMutations,
+            "read-only" => Policy::ReadOnly,
+            _ => return None,
+        })
+    }
+}
+
+/// An owner entry parsed by [`parse_owners`], including its autonomy policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerEntry<'a> {
+    pub key: [u8; 32],
+    pub name: &'a str,
+    pub scopes: &'a str,
+    pub controls: Option<&'a str>,
+    pub idle: Option<u64>,
+    pub policy: Policy,
+    pub line: usize,
+}
+
 /// An owner an owners file names: its key, its name, what it may do (the
 /// scopes), which services its `control` and `update` reach (`None`: the
 /// line names none), and how long its sessions may stay without a whole
 /// message, in seconds (`None`: the service's own bound), and its line
 /// (from 1).
 pub type Owner<'a> = ([u8; 32], &'a str, &'a str, Option<&'a str>, Option<u64>, usize);
+
+/// Parse an owners file including optional `policy=autonomous|approve-mutations|read-only`
+/// (defaults to [`Policy::Autonomous`]).
+pub fn parse_owners(text: &str) -> impl Iterator<Item = Result<OwnerEntry<'_>, BadLine>> {
+    text.lines().enumerate().filter_map(|(n, line)| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            return None;
+        }
+        let mut words = line.split_ascii_whitespace();
+        let key = words.next().and_then(parse_key);
+        let name = words.next();
+        let mut rest = words.peekable();
+        let scopes = rest.next_if(|w| !w.contains('='));
+        let controls = rest.next_if(|w| w.starts_with("controls=")).map(|w| &w[9..]);
+        let idle = rest.next_if(|w| w.starts_with("idle=")).map(|w| w[5..].parse::<u64>().ok().filter(|s| *s > 0));
+        let policy = rest.next_if(|w| w.starts_with("policy=")).map(|w| Policy::parse(&w[7..]));
+        // Every item of a list names something: an empty one (`controls=`,
+        // `controls=,`, `controls=httpd,`) is a mistyped line.
+        if controls.is_some_and(|c| c.split(',').any(str::is_empty)) {
+            return Some(Err(BadLine(n + 1)));
+        }
+        Some(match (key, name, scopes, controls, idle, policy, rest.next()) {
+            (Some(key), Some(name), Some(scopes), controls, None, None, None) => {
+                Ok(OwnerEntry { key, name, scopes, controls, idle: None, policy: Policy::Autonomous, line: n + 1 })
+            }
+            (Some(key), Some(name), Some(scopes), controls, Some(Some(i)), None, None) => {
+                Ok(OwnerEntry { key, name, scopes, controls, idle: Some(i), policy: Policy::Autonomous, line: n + 1 })
+            }
+            (Some(key), Some(name), Some(scopes), controls, None, Some(Some(policy)), None) => {
+                Ok(OwnerEntry { key, name, scopes, controls, idle: None, policy, line: n + 1 })
+            }
+            (Some(key), Some(name), Some(scopes), controls, Some(Some(i)), Some(Some(policy)), None) => {
+                Ok(OwnerEntry { key, name, scopes, controls, idle: Some(i), policy, line: n + 1 })
+            }
+            _ => Err(BadLine(n + 1)),
+        })
+    })
+}
 
 /// The owners an owners file names: each line a public key, space, the
 /// owner's name (no spaces in it), what the owner may do
@@ -331,29 +403,7 @@ pub type Owner<'a> = ([u8; 32], &'a str, &'a str, Option<&'a str>, Option<u64>, 
 /// that is none of these is an error naming it (from 1), so that a
 /// mistyped key, scope or bound is never silently nobody's or nothing.
 pub fn owners(text: &str) -> impl Iterator<Item = Result<Owner<'_>, BadLine>> {
-    text.lines().enumerate().filter_map(|(n, line)| {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            return None;
-        }
-        let mut words = line.split_ascii_whitespace();
-        let key = words.next().and_then(parse_key);
-        let name = words.next();
-        let mut rest = words.peekable();
-        let scopes = rest.next_if(|w| !w.contains('='));
-        let controls = rest.next_if(|w| w.starts_with("controls=")).map(|w| &w[9..]);
-        let idle = rest.next_if(|w| w.starts_with("idle=")).map(|w| w[5..].parse::<u64>().ok().filter(|s| *s > 0));
-        // Every item of a list names something: an empty one (`controls=`,
-        // `controls=,`, `controls=httpd,`) is a mistyped line.
-        if controls.is_some_and(|c| c.split(',').any(str::is_empty)) {
-            return Some(Err(BadLine(n + 1)));
-        }
-        Some(match (key, name, scopes, controls, idle, rest.next()) {
-            (Some(k), Some(name), Some(s), c, None, None) => Ok((k, name, s, c, None, n + 1)),
-            (Some(k), Some(name), Some(s), c, Some(Some(i)), None) => Ok((k, name, s, c, Some(i), n + 1)),
-            _ => Err(BadLine(n + 1)),
-        })
-    })
+    parse_owners(text).map(|r| r.map(|o| (o.key, o.name, o.scopes, o.controls, o.idle, o.line)))
 }
 
 /// The service that runs the sessions: reached by its name alone.
@@ -522,6 +572,18 @@ mod tests {
         let mut no_name = a.clone();
         no_name.insert(0, '\n');
         assert_eq!(owners(&no_name).next(), Some(Err(BadLine(2))));
+    }
+
+    #[test]
+    fn owners_policy_modes() {
+        let a = "00".repeat(32);
+        let p = |rest: &str| parse_owners(&std::format!("{a} bot {rest}\n")).next().unwrap().map(|o| o.policy);
+        assert_eq!(p("observe"), Ok(Policy::Autonomous));
+        assert_eq!(p("observe+control controls=* policy=autonomous"), Ok(Policy::Autonomous));
+        assert_eq!(p("observe+control controls=* policy=approve-mutations"), Ok(Policy::ApproveMutations));
+        assert_eq!(p("observe+control controls=* idle=60 policy=read-only"), Ok(Policy::ReadOnly));
+        assert_eq!(p("observe policy=bogus"), Err(BadLine(1)));
+        assert_eq!(p("observe policy=read-only idle=60"), Err(BadLine(1)));
     }
 
     /// An owner is given what its line says and nothing it does not: a line
