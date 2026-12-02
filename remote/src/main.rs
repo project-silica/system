@@ -21,23 +21,25 @@
 //!
 //! After the handshake every call a session makes is the same IDL request
 //! a program here would make, and goes on to the provider unchanged:
-//! channel 1 is the service manager (`silica.system.Manager`), channel 2
-//! the log (`silica.log.Reader`). The service holds a capability to each,
-//! badged as itself and scoped to what owners may do through it; each
-//! owner may do what its line of `remote.owners` says (`observe`,
-//! `control`, `update`, `power`, joined with `+`, which every line names:
-//! a line without them is no owner, and turns remote management off), to
-//! the services its `controls=` names (`*`: every one this service may
-//! control; required with `control` or `update`), and a call beyond it is
-//! refused here and said in the log. The service manager holds this
-//! service to the services its own declaration's `controls=` names. The
-//! providers check every request as they check a local one: nothing a
-//! session sends is trusted here beyond its framing. A program an owner
-//! sends (`send`, a piece a call) is held here, in this service's own
-//! memory, one for each owner, until that owner's `update`: the service
-//! manager then lends memory for it (`program`), this service writes the
-//! program there and passes the `update` on. The service manager holds
-//! nothing an owner sent before that, and no owner waits for another.
+//! channel 1 is the service manager (`silica.system.Manager`), 2 the log
+//! (`silica.log.Reader`), 3 the device manager, 4 the network stack. Each
+//! goes through a capability the service manager minted for that owner
+//! alone from their line of `remote.owners` (`owners=` in this service's
+//! declaration): what they may do (`observe`, `control`, `update`, `power`,
+//! or a role: `observer`, `operator`, `deployer`), to which services
+//! (`controls=`, within this declaration's), under which policy
+//! (`policy=`), and whether the local operator froze remote management. The
+//! providers hold each owner to it; this service holds no capability to
+//! them of its own, so a program run in its place holds no more than its
+//! owners were given (`remote-rogue`), and nothing a session sends is
+//! trusted here beyond its framing. A call whose answer is a capability
+//! (`program`) is not made: a session carries none. A program an owner
+//! sends (`send`, a piece a call, up to 64 KiB of calls ahead of their
+//! answers) is held here, in this service's own memory, one for each
+//! owner, until that owner's `update`: the service manager then lends that
+//! owner memory for it (`program`), this service writes the program there
+//! and passes the `update` on. The service manager holds nothing an owner
+//! sent before that, and no owner waits for another.
 //!
 //! The log names who did what: every session's start and end with its
 //! owner's name and address, and every call that changes the system
