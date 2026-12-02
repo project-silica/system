@@ -92,7 +92,10 @@ fn run() -> Result<(), String> {
     let n = owners()?;
     let mut all = managers(n);
     if n != 1 || all.len() != 1 {
-        return Err(format!("{n} owners named and {} service manager capabilities minted for them; this check wants one of each", all.len()));
+        return Err(format!(
+            "{n} owners named and {} service manager capabilities minted for them; this check wants one of each",
+            all.len()
+        ));
     }
     for m in all.iter_mut() {
         refused("restart logd", m.restart("logd"))?;

@@ -329,7 +329,11 @@ fn owners_of(archive: &[u8], services: &[Service]) -> Vec<Owner> {
         out.push(Owner { name: String::from(e.name), line, controls: String::from(e.controls.unwrap_or("")), policy: e.policy });
     }
     if out.len() > silica_remote::MAX_OWNERS {
-        println!("ERROR: init: {} names more than {} owners; no owner is given anything", silica_remote::OWNERS_FILE, silica_remote::MAX_OWNERS);
+        println!(
+            "ERROR: init: {} names more than {} owners; no owner is given anything",
+            silica_remote::OWNERS_FILE,
+            silica_remote::MAX_OWNERS
+        );
         return Vec::new();
     }
     out
@@ -1255,11 +1259,7 @@ impl Manager {
         let protocol = s.owners[p];
         let scopes = silica_remote::owner_scopes(protocol, owner.line, owner.policy, self.remote_frozen)?;
         // Within what the declaration gives owners.
-        let scopes = if scope::names(protocol).is_some() {
-            Some(scopes & s.owner_scopes[p]).filter(|b| *b != 0)?
-        } else {
-            0
-        };
+        let scopes = if scope::names(protocol).is_some() { Some(scopes & s.owner_scopes[p]).filter(|b| *b != 0)? } else { 0 };
         let gate = self.gates.iter().find(|(g, _)| *g == protocol)?.1.cap();
         Some((gate, CONSUMERS | scope::owner_bits(o as u64 + 1) | scopes << scope::SHIFT | i as u64))
     }

@@ -277,7 +277,9 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     // Owners the service manager minted nothing for: it refused the file
     // (its log says which line and why), or names more than it mints.
     if owners.len() > silica_remote::MAX_OWNERS || (0..owners.len()).all(|o| (0..PROTOCOLS.len()).all(|c| owner_slot(o, c).is_none())) {
-        println!("ERROR: remote: the service manager gave the owners of remote.owners no capability (its log says why); remote management is off");
+        println!(
+            "ERROR: remote: the service manager gave the owners of remote.owners no capability (its log says why); remote management is off"
+        );
         return 1;
     }
     let mut tcp = match Tcp::on(Cap(TCP), 20, slots::EVENTS, 32, 1) {
@@ -307,14 +309,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     let keep = silica_rt::mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
     let (newest, floor) = Machine::kept(keep.as_ref(), owners.len());
     let sending = owners.iter().map(|_| silica_remote::Sending::default()).collect();
-    let mut m = Machine {
-        key,
-        owners,
-        sending,
-        newest,
-        floor,
-        keep,
-    };
+    let mut m = Machine { key, owners, sending, newest, floor, keep };
     // The clock as it reads at the start, before any time server could step
     // it back (`Floor`).
     let _ = m.judging_clock();
@@ -704,11 +699,14 @@ impl Session {
                 // would leave it lent to nobody: not made. This service makes
                 // it for the owner's `update` (`lend_program`).
                 if channel == 0 && ordinal == manager::ProgramRequest::ORDINAL {
-                    let n = silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, manager::VERSION, &manager::Error::Refused).unwrap_or(0);
+                    let n = silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, manager::VERSION, &manager::Error::Refused)
+                        .unwrap_or(0);
                     answer[1] = Status::Reply as u8;
                     return Some(2 + n);
                 }
-                if channel == 0 && let Some(what) = changes(ordinal) {
+                if channel == 0
+                    && let Some(what) = changes(ordinal)
+                {
                     let name = name_in(request).unwrap_or("?");
                     println!("remote: {} asks the service manager to {what} {}", self.who(m), inert(name));
                 }
