@@ -189,14 +189,10 @@ impl silica_net::service::Device for Nic {
 
     fn kick(&mut self) {
         // Notify TX first so an RX refill doorbell never sits on the TX
-        // latency critical path; defer RX notify when the device already holds
-        // plenty of receive buffers (avoiding an MFENCE + device-area read on
-        // every single-frame refill while still notifying promptly when low).
+        // latency critical path; always call rx.notify() (which checks the
+        // device's NO_NOTIFY flag) so vhost-net never sleeps on a refilled ring.
         self.tx.notify();
-        let rx_offered = self.rx_slots.len().saturating_sub(self.rx_free.len());
-        if rx_offered <= 8 || self.rx.pending() >= 8 {
-            self.rx.notify();
-        }
+        self.rx.notify();
     }
 
     fn signals(&mut self, bits: u64, done: &mut Completions<'_>, link: &mut dyn FnMut(bool)) {

@@ -79,14 +79,12 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     let mut conns: Vec<Conn> = Vec::new();
     let mut buf = [0u8; 16384];
     // The body's bytes from any offset, as one slice: the pattern repeats
-    // every 251 bytes. Computing them per write cost a division a byte,
-    // spent again on every wake-up that found the stream with little room
-    // (a reader paced to 50 MB/s kept a processor 74% busy, 2026-11-24).
-    let pattern: Vec<u8> = (0..251 + buf.len()).map(|i| (i % 251) as u8).collect();
+    // every 251 bytes. Sized for a full 32 KiB stream refill in one write.
+    let pattern: Vec<u8> = (0..251 + 32768).map(|i| (i % 251) as u8).collect();
     let mut served = 0u64;
     loop {
         let mut progress = false;
-        loop {
+        while tcp.accept_ready() {
             match tcp.accept(listener) {
                 Ok(Some(s)) => {
                     progress = true;

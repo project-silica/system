@@ -223,7 +223,15 @@ impl Tcp {
         let ready = lend(self.note.cap(), Rights::WRITE, self.ready_bit())?;
         let r = self.stack.listen_granted(ready)?;
         self.listening.push(Listening { id: r.listener });
+        self.announced = true;
         Ok((self.listening.len() as u32 - 1, r.port))
+    }
+
+    /// Whether a listener was signalled (or newly set up) so [`Tcp::accept`]
+    /// may find a waiting connection. Callers using [`Tcp::wait`] can skip
+    /// calling `accept` while this is `false` to avoid idle IPC round trips.
+    pub fn accept_ready(&self) -> bool {
+        self.announced
     }
 
     /// The next connection waiting on `listener`, if one is.
@@ -377,6 +385,7 @@ impl Tcp {
                 && let Ok(r) = self.stack.listen_granted(ready)
             {
                 self.listening[i].id = r.listener;
+                self.announced = true;
             }
         }
         true

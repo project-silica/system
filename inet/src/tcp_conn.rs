@@ -228,6 +228,41 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Ring<S> {
         n
     }
 
+    /// Fill up to `max` free bytes directly into the ring's contiguous tail
+    /// slices via `fill`, avoiding an intermediate copy.
+    fn push_from<E>(&mut self, max: usize, mut fill: impl FnMut(&mut [u8]) -> Result<usize, E>) -> Result<usize, E> {
+        let cap = self.cap();
+        let want = max.min(self.free());
+        if want == 0 {
+            return Ok(0);
+        }
+        let mut total = 0;
+        while total < want {
+            let pos = (self.start + self.len) % cap;
+            let run = (want - total).min(cap - pos);
+            let n = fill(&mut self.buf.as_mut()[pos..pos + run])?;
+            self.len += n;
+            total += n;
+            if n < run {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Up to two contiguous slices holding `len` bytes starting at `at`.
+    fn slices(&self, at: usize, len: usize) -> (&[u8], &[u8]) {
+        let cap = self.cap();
+        let n = len.min(self.len.saturating_sub(at));
+        if n == 0 || cap == 0 {
+            return (&[], &[]);
+        }
+        let pos = (self.start + at) % cap;
+        let first = n.min(cap - pos);
+        let buf = self.buf.as_ref();
+        (&buf[pos..pos + first], &buf[..n - first])
+    }
+
     /// Copy out up to `out.len()` bytes from `at` bytes in, leaving them.
     fn peek(&self, at: usize, out: &mut [u8]) -> usize {
         let cap = self.cap();
@@ -394,6 +429,14 @@ pub struct Connection<S> {
     /// first in the next acknowledgement's SACK blocks (a DSACK, RFC 2883),
     /// which tells the peer its retransmission was not needed.
     dsack: Option<(u32, u32)>,
+}
+
+/// A planned outgoing TCP segment: header, options, and optional `(offset, len)`
+/// slice within the connection's send ring.
+struct EmitPlan {
+    header: Header,
+    options: Options,
+    data: Option<(usize, usize)>,
 }
 
 impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
@@ -721,6 +764,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         self.send.push(data)
     }
 
+    /// Take up to `max` bytes directly into the send buffer via `fill`,
+    /// avoiding an intermediate bounce buffer.
+    pub fn send_from<E>(&mut self, max: usize, fill: impl FnMut(&mut [u8]) -> Result<usize, E>) -> Result<usize, E> {
+        if self.fin_queued || !self.can_send_data() {
+            return Ok(0);
+        }
+        self.send.push_from(max, fill)
+    }
+
     /// Read up to `out.len()` bytes in order; returns how many.
     pub fn recv(&mut self, out: &mut [u8]) -> usize {
         let n = self.receive.peek(0, out);
@@ -929,13 +981,40 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
     /// and return its length, or `None` when nothing is due. Called until
     /// it says `None`; `out` must hold a header of 60 bytes and a segment.
     pub fn poll(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
+        let plan = self.poll_plan(now, out.len())?;
+        self.emit(out, plan.header, &plan.options, plan.data)
+    }
+
+    /// Like [`Connection::poll`] when checksum offload is enabled: writes the
+    /// TCP header (with partial pseudo-header checksum) into `head` and returns
+    /// `(header_len, data_part1, data_part2)` directly referencing the send
+    /// buffer, eliminating the intermediate segment copy.
+    pub fn poll_partial<'a>(&'a mut self, now: u64, head: &mut [u8; 60], max_len: usize) -> Option<(usize, &'a [u8], &'a [u8])> {
+        debug_assert!(self.checksum_offload);
+        let plan = self.poll_plan(now, max_len)?;
+        if plan.header.flags & ACK != 0 {
+            self.ack_due = false;
+        }
+        let n = tcp::header(head, &plan.header, &plan.options)?;
+        let (offset, len) = plan.data.unwrap_or((0, 0));
+        let end = n + len;
+        if end > max_len {
+            return None;
+        }
+        tcp::seal_partial_header(&mut head[..n], end, self.ends.local, self.ends.remote);
+        let (p1, p2) = self.send.slices(offset, len);
+        debug_assert_eq!(p1.len() + p2.len(), len);
+        Some((n, p1, p2))
+    }
+
+    fn poll_plan(&mut self, now: u64, max_len: usize) -> Option<EmitPlan> {
         if let Some((seq, with_ack)) = self.reset.take() {
             let mut h = self.header(seq, if with_ack { RST | ACK } else { RST });
             if !with_ack {
                 h.ack = 0;
             }
             h.window = 0;
-            return self.emit(out, h, &Options::default(), None);
+            return Some(EmitPlan { header: h, options: Options::default(), data: None });
         }
         match self.state {
             State::Closed => return None,
@@ -954,25 +1033,25 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
                     self.note_ts_sent(val);
                 }
                 self.sent(now, 1);
-                return self.emit(out, h, &o, None);
+                return Some(EmitPlan { header: h, options: o, data: None });
             }
             State::SynSent | State::SynReceived => {
                 // Nothing goes before the handshake is done but its acks.
-                return self.pure_ack(now, out);
+                return self.pure_ack_plan(now);
             }
             _ => {}
         }
-        if let Some(n) = self.poll_data(now, out) {
-            return Some(n);
+        if let Some(plan) = self.poll_data_plan(now, max_len) {
+            return Some(plan);
         }
         // Whatever is in flight is timed, always.
         if self.snd_una != self.snd_max && self.retransmit_at.is_none() {
             self.retransmit_at = Some(now + self.rto);
         }
-        self.pure_ack(now, out)
+        self.pure_ack_plan(now)
     }
 
-    fn pure_ack(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
+    fn pure_ack_plan(&mut self, now: u64) -> Option<EmitPlan> {
         if !self.ack_due || self.state == State::SynSent {
             return None;
         }
@@ -981,19 +1060,19 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         // would be behind the peer's window and refused.
         let h = self.header(self.snd_max, ACK);
         let o = self.options(now);
-        self.emit(out, h, &o, None)
+        Some(EmitPlan { header: h, options: o, data: None })
     }
 
     /// The next data or FIN segment allowed, if any: a segment taken for
     /// lost first, then a tail loss probe that is due, then new data, each
     /// as the windows allow.
-    fn poll_data(&mut self, now: u64, out: &mut [u8]) -> Option<usize> {
+    fn poll_data_plan(&mut self, now: u64, max_len: usize) -> Option<EmitPlan> {
         let pipe = self.pipe();
         if let Some(k) = (0..self.segs_len).find(|&k| self.seg(k).flags & LOST != 0)
             && (self.first_repair || pipe < self.cwnd)
         {
             self.first_repair = false;
-            return self.resend(now, out, k);
+            return self.resend_plan(now, k);
         }
         let start = self.snd_nxt;
         let base = self.send_base();
@@ -1010,7 +1089,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
             // that shows what was lost at the tail.
             let new = (waiting > 0 || fin_waits) && peer_room > 0 && self.segs_len < SEGS;
             if !new && self.segs_len > 0 {
-                return self.resend(now, out, self.segs_len - 1);
+                return self.resend_plan(now, self.segs_len - 1);
             }
         }
         if waiting == 0 && !fin_waits {
@@ -1037,11 +1116,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
             self.retransmit_at = Some(now + self.rto);
             let h = self.header(self.snd_una.wrapping_sub(1), ACK);
             let o = self.options(now);
-            return self.emit(out, h, &o, None);
+            return Some(EmitPlan { header: h, options: o, data: None });
         }
         // What the caller's buffer holds behind the longest TCP header, too:
         // the segment is counted as sent before it is written.
-        let fits = out.len().saturating_sub(60) as u32;
+        let fits = max_len.saturating_sub(60) as u32;
         let n = (waiting as u32).min(self.burst()).min(room).min(fits);
         let fin = fin_waits && n as usize == waiting && (n < room || waiting == 0);
         if n == 0 && !fin {
@@ -1076,11 +1155,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
             }
         }
         self.sent(now, len);
-        self.emit(out, h, &o, Some((offset, n as usize)))
+        Some(EmitPlan { header: h, options: o, data: Some((offset, n as usize)) })
     }
 
     /// Send segment `k` of the scoreboard again, as it went the first time.
-    fn resend(&mut self, now: u64, out: &mut [u8], k: usize) -> Option<usize> {
+    fn resend_plan(&mut self, now: u64, k: usize) -> Option<EmitPlan> {
         let start = self.seg_start(k);
         // Larger than segments are now (the path said so): cut, the rest
         // left as its own record, lost too.
@@ -1115,7 +1194,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         if self.retransmit_at.is_none() {
             self.retransmit_at = Some(now + self.rto);
         }
-        self.emit(out, h, &o, Some((offset, n as usize)))
+        Some(EmitPlan { header: h, options: o, data: Some((offset, n as usize)) })
     }
 
     fn seg(&self, k: usize) -> &Sent {

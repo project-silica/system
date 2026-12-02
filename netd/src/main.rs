@@ -265,7 +265,7 @@ fn use_interface(id: u32, settings: Settings, said: &str, left: Option<Cap>, not
         devices: manager::Client::<Channel, Handle>::from(Channel::new(DEVICES)),
         m: memory.shared(),
         mac,
-        free: (1 << SLOTS) - 1,
+        free: u32::MAX >> (32 - SLOTS),
         bursts: burst_memory.as_ref().map(|m| m.shared()),
         bursts_free: (1 << BURSTS) - 1,
         dhcp,
@@ -275,6 +275,7 @@ fn use_interface(id: u32, settings: Settings, said: &str, left: Option<Cap>, not
         defended: 0,
         held: [const { None }; HELD],
         ip_id: (silica_rt::random::u64() & 0xFFFF) as u16,
+        rx_buf: silica_rt::alloc::vec![0u8; BUFFER],
         out: [0; BUFFER],
         probe: None,
         dropped: Dropped::default(),
@@ -492,6 +493,8 @@ struct Stack {
     defended: u64,
     held: [Option<Held>; HELD],
     ip_id: u16,
+    /// Scratch buffer for received frames copied out of shared DMA memory.
+    rx_buf: Vec<u8>,
     /// The frame being built.
     out: [u8; BUFFER],
     probe: Option<Probe>,
@@ -570,7 +573,7 @@ impl Stack {
         let mut tcp = self.tcp.take().expect("TCP is in its place between turns");
         tcp.on_time(now);
         self.tcp = Some(tcp);
-        let mut rx = [0u8; BUFFER];
+        let mut rx = core::mem::take(&mut self.rx_buf);
         loop {
             let c: Completion = match self.nic.poll() {
                 Ok(Some(c)) => c,
@@ -609,6 +612,7 @@ impl Stack {
                 silica_rt::exit(1);
             }
         }
+        self.rx_buf = rx;
         self.send_resets(now);
         self.ask_time(now);
         let mut tcp = self.tcp.take().expect("TCP is in its place between turns");
@@ -1025,6 +1029,10 @@ impl Stack {
     /// held as any packet; one to cut is dropped and counted (TCP sends it
     /// again), as is one with no buffer free.
     fn send_tcp(&mut self, dst: Ipv4, segment: &[u8], mss: u16) {
+        self.send_tcp_parts(silica_rt::clock().now(), dst, segment, &[], &[], mss);
+    }
+
+    fn send_tcp_parts(&mut self, now: u64, dst: Ipv4, tcp_head: &[u8], p1: &[u8], p2: &[u8], mss: u16) {
         let Some(l) = self.lease else { return };
         let hop = if l.address.same_subnet(dst, l.prefix) {
             dst
@@ -1034,26 +1042,29 @@ impl Stack {
             self.dropped.unresolved += 1;
             return;
         };
-        let header = usize::from(segment[12] >> 4) * 4;
-        let cut = segment.len() - header > usize::from(mss);
-        let Some(mac) = self.neighbour(hop, silica_rt::clock().now()) else {
-            if cut || segment.len() > BUFFER - ether::HEADER - ipv4::HEADER {
+        let seg_len = tcp_head.len() + p1.len() + p2.len();
+        let header = usize::from(tcp_head[12] >> 4) * 4;
+        let cut = seg_len - header > usize::from(mss);
+        let Some(mac) = self.neighbour(hop, now) else {
+            if cut || seg_len > BUFFER - ether::HEADER - ipv4::HEADER {
                 self.dropped.unresolved += 1;
                 return;
             }
             let mut whole = [0u8; BUFFER];
-            let s = &mut whole[..segment.len()];
-            s.copy_from_slice(segment);
+            let s = &mut whole[..seg_len];
+            s[..tcp_head.len()].copy_from_slice(tcp_head);
+            s[tcp_head.len()..tcp_head.len() + p1.len()].copy_from_slice(p1);
+            s[tcp_head.len() + p1.len()..].copy_from_slice(p2);
             silica_inet::tcp::seal(s, l.address, dst);
             return self.send_ip(dst, ipv4::TCP, s);
         };
         let mut head = [0u8; ether::HEADER + ipv4::HEADER];
         let id = self.next_id();
         let _ = ether::header(&mut head, mac, self.mac, ether::IPV4);
-        if ipv4::header_only(&mut head[ether::HEADER..], l.address, dst, ipv4::TCP, id, segment.len()).is_none() {
+        if ipv4::header_only(&mut head[ether::HEADER..], l.address, dst, ipv4::TCP, id, seg_len).is_none() {
             return;
         }
-        let len = head.len() + segment.len();
+        let len = head.len() + seg_len;
         let (memory, at, tag, m) = if len <= BUFFER && !cut {
             if self.free == 0 {
                 self.dropped.no_slot += 1;
@@ -1072,7 +1083,16 @@ impl Stack {
             (1, burst * BURST, SENT + (SLOTS + burst) as u64, m)
         };
         m.write_bytes(at, &head);
-        m.write_bytes(at + head.len(), segment);
+        let mut off = at + head.len();
+        m.write_bytes(off, tcp_head);
+        off += tcp_head.len();
+        if !p1.is_empty() {
+            m.write_bytes(off, p1);
+            off += p1.len();
+        }
+        if !p2.is_empty() {
+            m.write_bytes(off, p2);
+        }
         // The shortest frame: zeros behind, which add nothing to the sum.
         let length = len.max(ether::MIN_FRAME);
         if length > len {
@@ -1305,6 +1325,10 @@ impl tcp::Out for Stack {
         } else {
             self.send_ip(remote, ipv4::TCP, segment);
         }
+    }
+
+    fn send_parts(&mut self, now: u64, remote: Ipv4, head: &[u8], p1: &[u8], p2: &[u8], mss: u16) {
+        self.send_tcp_parts(now, remote, head, p1, p2, mss);
     }
 }
 
