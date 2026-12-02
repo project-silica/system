@@ -145,6 +145,12 @@ impl Interface {
         Ok(self.queue.kick_wait(deadline)?.into())
     }
 
+    /// The next completion or link record already in the ring, without making
+    /// a system call when empty (`silica_queue::client::Queue::take_ready`).
+    pub fn take_ready(&mut self) -> Result<Option<Completion>, Error> {
+        Ok(self.queue.take_ready()?.map(Completion::from))
+    }
+
     /// The next completion or link record, if one is there.
     pub fn poll(&mut self) -> Result<Option<Completion>, Error> {
         Ok(self.queue.poll()?.map(Completion::from))

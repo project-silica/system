@@ -320,6 +320,8 @@ pub struct Queue<C: Control> {
     memories: Vec<Option<(Cap, bool)>>,
     /// Requests sent and not yet completed, by tag.
     in_flight: InFlight,
+    /// Requests pushed to the current ring since the driver was last woken.
+    pending: bool,
     /// Completions taken from a driver's ring and not yet returned.
     ready: VecDeque<Completion>,
     /// When the driver last ended (monotonic ns; 0: not since connecting),
@@ -409,6 +411,7 @@ impl<C: Control> Queue<C> {
             generation: 0,
             memories,
             in_flight: InFlight::new()?,
+            pending: false,
             ready: VecDeque::new(),
             lost_at: 0,
             reconnected_at: 0,
@@ -463,12 +466,15 @@ impl<C: Control> Queue<C> {
                 link.control.add_memory(id as u32, lend(frame, rights, 0)?, writable)?;
             }
         }
+        let mut pushed = false;
         for r in self.in_flight.iter() {
             if !self.ready.iter().any(|c| c.tag == tag_of(r)) {
                 link.requests.push(r).map_err(|_| Error::Protocol)?;
+                pushed = true;
             }
         }
         self.link = Some(link);
+        self.pending = pushed;
         self.kick();
         Ok(())
     }
@@ -476,6 +482,7 @@ impl<C: Control> Queue<C> {
     /// Keep published results before dropping the consumer. Their tags
     /// remain in use until the caller takes them, including across reconnect.
     fn disconnect(&mut self) {
+        self.pending = false;
         if let Some(mut link) = self.link.take() {
             if self.lost_at == 0 {
                 self.lost_at = silica_rt::clock().now();
@@ -692,11 +699,16 @@ impl<C: Control> Queue<C> {
         }
         self.link()?.requests.push(request).map_err(|_| Error::Full)?;
         self.in_flight.insert(*request);
+        self.pending = true;
         Ok(())
     }
 
     /// Tell the driver about submitted requests, if it sleeps.
     pub fn kick(&mut self) {
+        if !self.pending {
+            return;
+        }
+        self.pending = false;
         let Some(link) = self.link.as_mut() else { return };
         if link.requests.wake_needed() && sys::signal(link.wake.cap()).is_err() {
             // Its notification is gone with it: the death notice follows.
@@ -751,6 +763,14 @@ impl<C: Control> Queue<C> {
         Ok(None)
     }
 
+    /// The next completion (or provider's event) already in the ring, without
+    /// making a system call when empty. Callers using this in a drain loop
+    /// must still wait via [`Queue::wait`] or [`Queue::kick_wait`] (or call
+    /// [`Queue::poll`]) so driver death notices are observed.
+    pub fn take_ready(&mut self) -> Result<Option<Completion>, Error> {
+        self.take()
+    }
+
     /// The next completion if one is there, connecting again first if the
     /// driver ended.
     fn take(&mut self) -> Result<Option<Completion>, Error> {
@@ -778,7 +798,9 @@ impl<C: Control> Queue<C> {
                     if self.in_flight.remove(c.tag).is_none() {
                         continue;
                     }
-                    self.recovered(silica_rt::clock().now());
+                    if self.lost_at != 0 {
+                        self.recovered(silica_rt::clock().now());
+                    }
                     return Ok(Some(c));
                 }
                 Ok(None) => break,
@@ -794,10 +816,9 @@ impl<C: Control> Queue<C> {
     /// at once, and the processor is not shared with a client about to
     /// wait. What a request and its answer cost the processor.
     pub fn kick_wait(&mut self, deadline: Option<u64>) -> Result<Completion, Error> {
-        let mut kick = true;
         loop {
             if let Some(c) = self.take()? {
-                if kick {
+                if self.pending {
                     self.kick();
                 }
                 return Ok(c);
@@ -810,8 +831,12 @@ impl<C: Control> Queue<C> {
             if !asleep {
                 continue;
             }
-            let w = self.link.as_ref().filter(|l| kick && l.requests.wake_needed()).map_or(Cap::NONE, |l| l.wake.cap());
-            kick = false;
+            let w = if self.pending {
+                self.pending = false;
+                self.link.as_ref().filter(|l| l.requests.wake_needed()).map_or(Cap::NONE, |l| l.wake.cap())
+            } else {
+                Cap::NONE
+            };
             match sys::signal_recv(w, self.note, Cap::NONE, deadline.map_or(Wait::Forever, Wait::Until)) {
                 Ok(m) if m.badge & self.bits.gone(self.generation) != 0 => self.disconnect(),
                 Ok(_) => {}

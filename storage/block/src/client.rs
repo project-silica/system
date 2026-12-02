@@ -280,6 +280,12 @@ impl Disk {
         Ok(self.seen(c))
     }
 
+    /// The next completion already in the ring, without making a system call
+    /// when empty (`silica_queue::client::Queue::take_ready`).
+    pub fn take_ready(&mut self) -> Result<Option<Completion>, Error> {
+        Ok(self.queue.take_ready()?.map(Completion::from).map(|c| self.seen(c)))
+    }
+
     /// The next completion, if one is there.
     pub fn poll(&mut self) -> Result<Option<Completion>, Error> {
         Ok(self.queue.poll()?.map(Completion::from).map(|c| self.seen(c)))

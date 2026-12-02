@@ -32,7 +32,7 @@ use silica_driver::dma::{Dma, DmaMemory, Shared};
 use silica_driver::inject;
 use silica_driver::irq::{Interrupt, Signals};
 use silica_driver::oldest::Oldest;
-use silica_driver::virtio::{Buffer, Queue, Transport};
+use silica_driver::virtio::{Buffer, F_RING_EVENT_IDX, Queue, Transport};
 use silica_driver::{Device, DeviceError, grant, granted};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::serve_events;
@@ -81,6 +81,8 @@ struct Disk {
     info: Info,
     /// 512-byte sectors in a block.
     sectors_per_block: u64,
+    /// Cached timestamp for the current submission batch (reset in `kick`).
+    batch_now: u64,
 }
 
 impl Disk {
@@ -141,7 +143,13 @@ impl silica_block::service::Device for Disk {
             self.free.push(slot);
             return Err(Refusal::Busy);
         }
-        let now = silica_rt::clock().now();
+        let now = if self.batch_now != 0 {
+            self.batch_now
+        } else {
+            let t = silica_rt::clock().now();
+            self.batch_now = t;
+            t
+        };
         let wants = if r.op == Op::Read { r.blocks as u64 * self.info.block_size as u64 + 1 } else { 0 };
         self.slots[at] = Some((ticket, now, wants));
         let slots = &self.slots;
@@ -150,6 +158,7 @@ impl silica_block::service::Device for Disk {
     }
 
     fn kick(&mut self) {
+        self.batch_now = 0;
         self.queue.notify();
     }
 
@@ -223,7 +232,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let device = Device::take(info)?;
     let dma = Dma::new(&device)?;
     let transport = Transport::new(&device)?;
-    let features = transport.negotiate(&dma, F_RO | F_BLK_SIZE | F_FLUSH, 0)?;
+    let features = transport.negotiate(&dma, F_RO | F_BLK_SIZE | F_FLUSH | F_RING_EVENT_IDX, 0)?;
     let signals = Signals::new()?;
     let interrupt = Interrupt::bind_to(&device, 0, signals.sender(INTERRUPT)?)?;
     #[cfg(feature = "harness")]
@@ -267,6 +276,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
             max_blocks: MAX_BYTES / block_size,
         },
         sectors_per_block,
+        batch_now: 0,
         transport,
         dma,
         queue,

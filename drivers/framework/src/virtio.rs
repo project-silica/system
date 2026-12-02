@@ -29,7 +29,9 @@ pub const F_VERSION_1: u64 = 1 << 32;
 pub const F_ACCESS_PLATFORM: u64 = 1 << 33;
 /// Event indices (virtio 1.2, 2.7.10): the driver says which completion it
 /// wants an interrupt for, the device which request it wants a doorbell
-/// for. Taken whenever the device offers it; the queue uses it unseen.
+/// for. Opt-in via `Transport::negotiate`'s `wanted`: when not negotiated,
+/// [`Queue::watch`] enables `Interrupt::quiet` (`VRING_AVAIL_F_NO_INTERRUPT`)
+/// so the device suppresses interrupts while a processor watches the queue.
 pub const F_RING_EVENT_IDX: u64 = 1 << 29;
 
 const STATUS_ACKNOWLEDGE: u8 = 1;
@@ -229,7 +231,7 @@ impl Transport {
                 "a feature the driver requires"
             }));
         }
-        let agreed = offered & (wanted | required | F_ACCESS_PLATFORM | F_RING_EVENT_IDX);
+        let agreed = offered & (wanted | required | F_ACCESS_PLATFORM);
         self.event_idx.set(agreed & F_RING_EVENT_IDX != 0);
         for half in 0..2 {
             self.common.write32(DRIVER_FEATURE_SELECT, half);
@@ -484,6 +486,11 @@ impl Queue {
     /// How many descriptors are free: a request needs one per buffer.
     pub fn room(&self) -> u16 {
         self.free_count
+    }
+
+    /// Requests added since the last [`Queue::notify`].
+    pub fn pending(&self) -> u16 {
+        self.pending
     }
 
     /// Offer the device one request made of `buffers`, in order: those it
