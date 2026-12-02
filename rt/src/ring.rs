@@ -379,6 +379,11 @@ impl StreamConsumer {
         Some(StreamConsumer { s, head })
     }
 
+    /// Capacity of the stream in bytes.
+    pub fn capacity(&self) -> usize {
+        self.s.capacity as usize
+    }
+
     /// Bytes waiting now.
     pub fn available(&self) -> Result<usize, Broken> {
         let tail = self.s.word(STREAM_TAIL).load(Ordering::Acquire);

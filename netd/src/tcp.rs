@@ -203,6 +203,9 @@ pub trait Out {
     /// holds only the pseudo-header's sum, for the interface to finish, and
     /// one carrying more than `mss` bytes of data is for it to cut.
     fn send(&mut self, remote: Ipv4, segment: &[u8], partial: bool, mss: u16);
+    /// Send a partial-checksum TCP segment split into `head` + `p1` + `p2`
+    /// directly into a transmit buffer without an intermediate bounce copy.
+    fn send_parts(&mut self, now: u64, remote: Ipv4, head: &[u8], p1: &[u8], p2: &[u8], mss: u16);
 }
 
 pub struct Tcp {
@@ -638,21 +641,25 @@ impl Tcp {
                             grown += capacity;
                         }
                     }
-                    let room = c.tcp.writable().min(scratch.len());
+                    let room = c.tcp.writable();
                     if room == 0 {
                         break;
                     }
-                    match s.tx.read(&mut scratch[..room]) {
-                        Ok(Read::Bytes(n)) => {
-                            c.tcp.send(&scratch[..n]);
-                            took = true;
-                        }
-                        Ok(Read::Empty) => break,
+                    let mut closed_or_broken = None;
+                    let moved = c.tcp.send_from(room, |dst| match s.tx.read(dst) {
+                        Ok(Read::Bytes(n)) => Ok(n),
+                        Ok(Read::Empty) => Ok(0),
                         Ok(Read::Closed(_)) => {
-                            c.tcp.close();
-                            s.tx_closed = true;
+                            closed_or_broken = Some(false);
+                            Ok(0)
                         }
                         Err(_) => {
+                            closed_or_broken = Some(true);
+                            Err(())
+                        }
+                    });
+                    match (moved, closed_or_broken) {
+                        (_, Some(true)) => {
                             // A broken stream: the connection cannot go on.
                             c.tcp.abort();
                             s.tx_closed = true;
@@ -661,7 +668,19 @@ impl Tcp {
                                 s.rx_closed = true;
                                 gave = true;
                             }
+                            break;
                         }
+                        (Ok(n), Some(false)) => {
+                            if n > 0 {
+                                took = true;
+                            }
+                            c.tcp.close();
+                            s.tx_closed = true;
+                        }
+                        (Ok(n), None) if n > 0 => {
+                            took = true;
+                        }
+                        _ => break,
                     }
                 }
                 // TCP's bytes to the program.
@@ -682,13 +701,11 @@ impl Tcp {
                 // The last of a finished stream taken: its program may be
                 // waiting to close it (`close` answered `would_block`).
                 let drained = took && s.tx.ended().is_some() && s.tx.available() == Ok(0);
-                // Each side's flag is asked only after this pass changed that
-                // stream: asking takes the flag, so asking on every pass woke
-                // a program waiting for its next request every time the stack
-                // looked, and its wake-up made the stack look again (httpd and
-                // netd kept a processor busy between them while a connection
-                // was open and quiet, 2026-11-24).
-                let woken = (took && (s.tx.room_needed() || drained)) | (gave && s.rx.wake_needed());
+                // Wake the producer for TX room once the stack still has send
+                // buffer room or at least three-quarters of the stream ring is
+                // free (or drained), coalescing small-ACK wakeups during bulk sends.
+                let tx_ready = drained || c.tcp.writable() > 0 || s.tx.available().is_ok_and(|a| a <= s.tx.capacity() / 4);
+                let woken = (took && tx_ready && (s.tx.room_needed() || drained)) | (gave && s.rx.wake_needed());
                 if woken {
                     let _ = sys::signal(s.wake.cap.cap());
                 }
@@ -705,10 +722,23 @@ impl Tcp {
                 }
             }
             // Its segments, while there is room for them.
-            while out.room() {
-                match c.tcp.poll(now, segment) {
-                    Some(n) => out.send(c.tcp.endpoints().remote, &segment[..n], self.checksum_offload, c.tcp.mss() as u16),
-                    None => break,
+            let remote = c.tcp.endpoints().remote;
+            if self.checksum_offload {
+                let max_len = segment.len();
+                let mut head = [0u8; 60];
+                while out.room() {
+                    let mss = c.tcp.mss() as u16;
+                    match c.tcp.poll_partial(now, &mut head, max_len) {
+                        Some((hl, p1, p2)) => out.send_parts(now, remote, &head[..hl], p1, p2, mss),
+                        None => break,
+                    }
+                }
+            } else {
+                while out.room() {
+                    match c.tcp.poll(now, segment) {
+                        Some(n) => out.send(remote, &segment[..n], false, c.tcp.mss() as u16),
+                        None => break,
+                    }
                 }
             }
             if !out.room() {
@@ -774,9 +804,11 @@ impl Tcp {
             let Some(s) = c.streams.as_mut() else { continue };
             let can_take = c.tcp.writable() > 0 || may_grow(&c.tcp, grown);
             if !s.tx_closed && can_take && !s.tx.sleep() {
+                c.due = true;
                 sleep = false;
             }
             if !s.rx_closed && c.tcp.readable() > 0 && !s.rx.sleep_for_room() {
+                c.due = true;
                 sleep = false;
             }
         }

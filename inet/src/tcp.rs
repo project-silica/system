@@ -227,8 +227,14 @@ pub fn seal(seg: &mut [u8], src: Ipv4, dst: Ipv4) {
 /// complemented, as the device adds the segment's bytes and complements.
 /// `len` is the whole segment's TCP length, also when the device cuts it.
 pub fn seal_partial(seg: &mut [u8], src: Ipv4, dst: Ipv4) {
-    let sum = !Sum::new().pseudo(src, dst, crate::ipv4::TCP, seg.len() as u16).finish();
-    seg[16..18].copy_from_slice(&sum.to_be_bytes());
+    seal_partial_header(seg, seg.len(), src, dst);
+}
+
+/// Write the pseudo-header checksum into `head[16..18]` for a TCP segment
+/// whose total length (header + payload) is `total_len` bytes.
+pub fn seal_partial_header(head: &mut [u8], total_len: usize, src: Ipv4, dst: Ipv4) {
+    let sum = !Sum::new().pseudo(src, dst, crate::ipv4::TCP, total_len as u16).finish();
+    head[16..18].copy_from_slice(&sum.to_be_bytes());
 }
 
 /// Write a whole segment carrying `data`; returns its length.
