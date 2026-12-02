@@ -132,6 +132,7 @@ dependencies = [
  "silica-manifest",
  "silica-proc",
  "silica-protocols",
+ "silica-remote",
  "silica-rt",
 ]
 
@@ -231,6 +232,16 @@ dependencies = [
  "silica-crypto",
  "silica-idl-rt",
  "silica-net",
+ "silica-protocols",
+ "silica-remote",
+ "silica-rt",
+]
+
+[[package]]
+name = "remote-rogue"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
  "silica-protocols",
  "silica-remote",
  "silica-rt",
@@ -340,6 +351,7 @@ name = "silica-remote"
 version = "0.0.0"
 dependencies = [
  "silica-crypto",
+ "silica-protocols",
 ]
 
 [[package]]

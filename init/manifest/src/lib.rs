@@ -6,7 +6,7 @@
 //! <name> [program=<binary>] [memory=<bits>] [provides=<protocol>]
 //!        [needs=<protocol>,<protocol>...] [machine] [start=boot|check:<check>]
 //!        [restart=always|never] [seed] [keeps] [ends] [sets_time] [secrets] [key] [files=<name>,...]
-//!        [logs=<n>] [controls=<service>,...|*]
+//!        [logs=<n>] [controls=<service>,...|*] [owners=<protocol>,...]
 //! ```
 //!
 //! - `provides`: the protocol it serves; the service manager makes its
@@ -105,6 +105,18 @@
 //!   everything its target holds. A service given either scope names
 //!   them, each name a declared service, or the list is refused. A
 //!   `machine` service is never updated or reverted, whoever names it.
+//! - `owners=<protocol>[:<scope>+<scope>],...`: it serves the owners the
+//!   boot archive's `remote.owners` names (the remote management service).
+//!   It holds no capability to these protocols of its own: for each owner,
+//!   in the file's order, the service manager mints one capability to each,
+//!   badged with that owner's number (`silica_protocols::scope::owner`) and
+//!   the scopes that owner's line gives (`silica_remote::owner_scopes`),
+//!   within the scopes named here, and gives them as a block of grants after
+//!   its key (an empty slot for a protocol the owner is given none of). So
+//!   each provider holds each owner to their own line, and the service
+//!   holds no union of them. An owner's `control` and `update` reach what
+//!   both the owner's `controls=` and this declaration's reach. No TCP port
+//!   is given to an owner.
 
 #![no_std]
 
@@ -161,6 +173,25 @@ pub struct Service {
     /// neither the machine's (`machine`) nor holding secrets (`secrets`).
     /// None: they reach no service.
     pub controls: Option<&'static str>,
+    /// It serves the owners of `remote.owners` (`owners=`): the protocols
+    /// each owner is given a capability to, minted by the service manager
+    /// for that owner alone, and the most of each protocol's scopes any
+    /// owner may be given (what an owner's line gives, within these).
+    pub owners: Vec<&'static str>,
+    pub owner_scopes: Vec<u64>,
+}
+
+/// A need (`<protocol>` or `<protocol>:<scope>+<scope>`): its protocol and
+/// scope bits.
+fn need_of(need: &'static str) -> Result<(&'static str, u64), &'static str> {
+    let (protocol, spec) = need.split_once(':').unwrap_or((need, ""));
+    let scopes = match (silica_protocols::scope::names(protocol), spec) {
+        (None, "") => 0,
+        (None, _) => return Err("a need gives scopes to a protocol that has none"),
+        (Some(_), "") => return Err("a need of a protocol with scopes does not say which (`<protocol>:<scope>+<scope>`)"),
+        (Some(_), spec) => silica_protocols::scope::parse(protocol, spec).map_err(|_| "a need names a scope its protocol does not have")?,
+    };
+    Ok((protocol, scopes))
 }
 
 /// The services the list declares, or what is wrong with a line.
@@ -189,6 +220,8 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
             restart: false,
             cpu: Cpu::Fixed(0),
             controls: None,
+            owners: Vec::new(),
+            owner_scopes: Vec::new(),
         };
         for w in words {
             let (key, value) = w.split_once('=').unwrap_or((w, ""));
@@ -200,16 +233,7 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
                 ("provides", p) if !p.is_empty() => s.provides = Some(p),
                 ("needs", n) => {
                     for need in n.split(',').filter(|p| !p.is_empty()) {
-                        let (protocol, spec) = need.split_once(':').unwrap_or((need, ""));
-                        let scopes = match (silica_protocols::scope::names(protocol), spec) {
-                            (None, "") => 0,
-                            (None, _) => return Err("a need gives scopes to a protocol that has none"),
-                            (Some(_), "") => {
-                                return Err("a need of a protocol with scopes does not say which (`<protocol>:<scope>+<scope>`)");
-                            }
-                            (Some(_), spec) => silica_protocols::scope::parse(protocol, spec)
-                                .map_err(|_| "a need names a scope its protocol does not have")?,
-                        };
+                        let (protocol, scopes) = need_of(need)?;
                         // A need's restart is bit n of the events notification,
                         // below `silica_rt::END`.
                         if s.needs.len() == 31 {
@@ -217,6 +241,22 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
                         }
                         s.needs.push(protocol);
                         s.scopes.push(scopes);
+                    }
+                }
+                ("owners", n) => {
+                    for need in n.split(',').filter(|p| !p.is_empty()) {
+                        let (protocol, scopes) = need_of(need)?;
+                        // No owner listens or connects: a port is the service's own.
+                        if protocol == "silica.net.Tcp"
+                            && silica_protocols::scope::tcp_port(scopes << silica_protocols::scope::SHIFT).is_some()
+                        {
+                            return Err("a service's owners= gives owners a TCP port");
+                        }
+                        if s.owners.contains(&protocol) {
+                            return Err("a service's owners= names a protocol twice");
+                        }
+                        s.owners.push(protocol);
+                        s.owner_scopes.push(scopes);
                     }
                 }
                 ("machine", "") => s.machine = true,
@@ -272,7 +312,7 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
     }
     // Every protocol needed has a provider, and none is provided twice.
     for s in &out {
-        for n in &s.needs {
+        for n in s.needs.iter().chain(&s.owners) {
             if *n != ROOT_PROTOCOL && !out.iter().any(|p| p.provides == Some(*n)) {
                 return Err("a service needs a protocol no service provides");
             }
@@ -291,7 +331,14 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
     // the audit's M1.)
     for s in &out {
         let reaching = silica_protocols::scope::SYSTEM_CONTROL | silica_protocols::scope::SYSTEM_UPDATE;
-        let manager = s.needs.iter().zip(&s.scopes).filter(|(n, _)| **n == ROOT_PROTOCOL).fold(0, |a, (_, b)| a | b);
+        // An owner's reach is within the declaration's (`owners=`).
+        let manager = s
+            .needs
+            .iter()
+            .zip(&s.scopes)
+            .chain(s.owners.iter().zip(&s.owner_scopes))
+            .filter(|(n, _)| **n == ROOT_PROTOCOL)
+            .fold(0, |a, (_, b)| a | b);
         if manager & reaching != 0 && s.controls.is_none() {
             return Err("a service that may control or update services does not name them (`controls=`)");
         }
@@ -342,7 +389,7 @@ pub fn governs(s: &Service) -> bool {
         || s.controls.is_some()
         || s.logs != 0
         || s.provides.is_some()
-        || s.needs.iter().any(|n| GOVERNING.contains(n))
+        || s.needs.iter().chain(&s.owners).any(|n| GOVERNING.contains(n))
 }
 
 /// Whether `caller`'s `control` (`update`: its `update` and `revert`)
@@ -383,6 +430,7 @@ pub fn order(services: &[Service]) -> Result<Vec<usize>, &'static str> {
             let ready = s
                 .needs
                 .iter()
+                .chain(&s.owners)
                 .all(|n| *n == ROOT_PROTOCOL || services.iter().enumerate().any(|(j, p)| p.provides == Some(*n) && done.contains(&j)));
             if ready {
                 done.push(i);
@@ -430,6 +478,35 @@ vault key
         assert_eq!(parse("a files=remote.owners,machine.secret\n").err(), refused);
         let s = parse("a files=remote.owners key\n").unwrap();
         assert_eq!((s[0].files.clone(), s[0].key), (alloc::vec!["remote.owners"], true));
+    }
+
+    /// What a service gives its owners is declared like a need, checked as
+    /// one (a provider, scopes the protocol has), and counts as governing
+    /// and as reaching services: an owners= with control names the services
+    /// (`controls=`), and no owner is given a port.
+    #[test]
+    fn owners_are_declared_like_needs_and_checked_as_authority() {
+        let base = "netd provides=silica.net.Tcp\nlog provides=silica.log.Reader\n";
+        let with = |line: &str| parse(alloc::format!("{base}{line}\n").leak());
+        let s = with("remote needs=silica.net.Tcp:listen=22 owners=silica.system.Manager:observe+control,silica.log.Reader controls=*")
+            .unwrap();
+        let r = by_name(&s, "remote");
+        assert_eq!(r.owners, alloc::vec!["silica.system.Manager", "silica.log.Reader"]);
+        let both = silica_protocols::scope::SYSTEM_OBSERVE | silica_protocols::scope::SYSTEM_CONTROL;
+        assert_eq!(r.owner_scopes, alloc::vec![both, 0]);
+        assert!(governs(r));
+        assert_eq!(
+            with("remote owners=silica.system.Manager:observe+update").err(),
+            Some("a service that may control or update services does not name them (`controls=`)")
+        );
+        assert_eq!(with("remote owners=silica.net.Tcp:listen=80").err(), Some("a service's owners= gives owners a TCP port"));
+        assert_eq!(with("remote owners=silica.net.Tcp:connect=80").err(), Some("a service's owners= gives owners a TCP port"));
+        assert_eq!(with("remote owners=silica.log.Reader,silica.log.Reader").err(), Some("a service's owners= names a protocol twice"));
+        assert_eq!(with("remote owners=silica.block.Partitions:list").err(), Some("a service needs a protocol no service provides"));
+        assert_eq!(with("remote owners=silica.system.Manager:root").err(), Some("a need names a scope its protocol does not have"));
+        // Started after what its owners are given.
+        let s = parse("remote owners=silica.log.Reader\nlog provides=silica.log.Reader\n").unwrap();
+        assert_eq!(order(&s), Ok(alloc::vec![1, 0]));
     }
 
     #[test]

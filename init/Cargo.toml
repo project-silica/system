@@ -27,6 +27,7 @@ silica-formats = { workspace = true }
 silica-crypto = { workspace = true }
 silica-rt = { workspace = true }
 silica-proc = { workspace = true }
+silica-remote = { workspace = true }
 
 [lints]
 workspace = true

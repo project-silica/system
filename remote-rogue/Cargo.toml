@@ -1,0 +1,40 @@
+[package]
+name = "remote-rogue"
+description = "A compromised remote management service: the test of what remote can do beyond its owners."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields). It serves the
+# owners as `remote` does (`owners`, `controls`, `files`: the same words), so
+# it holds what a compromised `remote` holds, and needs the service manager
+# for itself, to observe, for the check of what an owner may not see. Never
+# in a machine's image (`check:`).
+[package.metadata.silica.service]
+needs = ["silica.system.Manager:observe"]
+owners = [
+    "silica.system.Manager:observe+control+update+power",
+    "silica.log.Reader",
+    "silica.device.Manager:list+control",
+    "silica.net.Tcp:observe",
+]
+controls = ["*", "netd"]
+files = ["remote.owners"]
+memory = 22
+start = "check:remote-rogue"
+
+[[bin]]
+name = "remote-rogue"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-remote = { workspace = true }
+
+[lints]
+workspace = true

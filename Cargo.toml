@@ -33,6 +33,7 @@ members = [
     "logd",
     "httpd",
     "remote",
+    "remote-rogue",
     "entropy",
     "entropycheck",
     "drivers/framework",

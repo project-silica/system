@@ -10,23 +10,23 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `protocols`: compiled `silica.*` IDL bindings, capability scope/badge bitmasks, wire pagination helpers.
 - `queue`: zero-copy `silica_queue` shared-memory submission/completion ring client & provider.
 - `crypto`: audited `no_std` ChaCha20-Poly1305, X25519, BLAKE2s, and Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`).
-- `inet`: zero-alloc Ethernet/ARP/IPv4/ICMP/UDP/DHCP/SNTP/TCP wire parsers & TCP state machine (`inet/fuzz/`).
+- `inet`: zero-alloc Ethernet/ARP/IPv4/ICMP/UDP/DHCP/SNTP/TCP wire parsers, TCP state machine, and `net.config` settings parser (`inet/fuzz/`).
 - `net`: `silica.net.Device` class framework & `silica.net.Tcp` client library (`net/fuzz/`).
 - `storage/block`: `silica.block.Device` class framework & block client library.
 - `console/grid`: terminal cell grid & text rendering logic.
-- `remote/proto`: Noise IK session framing & owner key parsing.
-- `init/manifest`: service manifest parser, dependency sort, and `controls=` scope resolver.
+- `remote/proto`: Noise IK session framing, owners file parsing, and the owner line → per-protocol scope mapping init mints from.
+- `init/manifest`: service manifest parser, dependency sort, `controls=` scope resolver and `owners=` per-owner grants.
 
 ### Core System Services
 - `init`: root task, manifest service manager (`silica.system.Manager`), live ELF `update`/rollback, orderly shutdown & watchdog petting.
 - `devmgr`: ACPI/PCIe ECAM enumerator, BAR/MSI-X/hotplug manager, IOMMU-confined driver supervisor (`silica.device.Manager`, `devmgr/fuzz/`).
 - `storage/partitions`: GPT parser (primary + backup) handing out narrowed partition capabilities (`silica.block.Partitions`).
-- `netd`: userspace TCP/IP/DHCP/SNTP stack (`silica.net.Tcp`).
+- `netd`: userspace TCP/IP/DHCP/SNTP stack (`silica.net.Tcp`); a provisioned `net.config` (address, router, dns, ntp) replaces DHCP.
 - `logd`: per-service lock-free log ring collector & reader (`silica.log.Reader`).
 - `entropy`: hardware RNG collector & ChaCha20 reseed service (`silica.entropy.Source`).
 - `console`: local framebuffer/keyboard/serial terminal multiplexer (`silica.console.Terminal`).
 - `shell`: interactive local management shell.
-- `remote`: Noise IK remote management server forwarding `silica.system.Manager` & `silica.log.Reader` (`silica.remote.Session`).
+- `remote`: Noise IK remote management router (`silica.remote.Session`): forwards each owner's calls to `silica.system.Manager`, `silica.log.Reader`, `silica.device.Manager` and `silica.net.Tcp` through capabilities `init` mints per owner (`owners=`); holds no authority of its own.
 - `httpd`: HTTP/1.1 workload server over `silica.net.Tcp`.
 
 ### Userspace Drivers
@@ -37,6 +37,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `drivers/fbdisplay`: GOP framebuffer display driver.
 - `drivers/watchdog-esb`: Intel 6300ESB hardware watchdog driver.
 - `drivers/virtio-rogue`: hostile driver for IOMMU DMA & interrupt-remapping confinement tests (`harness`).
+- `remote-rogue`: hostile stand-in for `remote` (`check:`), proving a compromised remote holds only its owners' minted authority.
 
 ### Test & Benchmark Workloads
 - `hello`, `echo-server`, `echo-client`, `trial-server`, `trial-client`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.

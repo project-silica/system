@@ -19,6 +19,9 @@ cpu = "any"
 keeps = true
 # Its time-server client sets the wall clock (slots::TIME, writable).
 sets_time = true
+# The owner's settings for this machine's network, if provisioned (address,
+# router, dns, ntp: silica_inet::config); without it, DHCP.
+files = ["net.config"]
 
 [[bin]]
 name = "netd"
