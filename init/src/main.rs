@@ -119,6 +119,9 @@ const SECOND: u64 = 1_000_000_000;
 const CONSUMERS: u64 = 1 << 32;
 /// Service `i` runs with the program identifier `SERVICE_IDS + i`.
 const SERVICE_IDS: u64 = 1000;
+/// What an owner capability lets its holder do with the endpoint: call it, and
+/// pass it on in a call (as every need's capability).
+const OWNER_RIGHTS: Rights = Rights(Rights::WRITE.0 | Rights::GRANT.0);
 
 /// The bit of the watchdog's notification service `i`'s program under an
 /// update's trial signals when it serves (`silica_rt::serving`): 1 + `i`,
@@ -261,14 +264,75 @@ struct Manager {
     /// The machine's hardware watchdog, once the device manager has it.
     dog: Watchdog,
     /// Whether remote management mutating authority is currently frozen by
-    /// the local human operator (`silica.system.Manager::policy`).
+    /// the local human operator (`silica.system.Manager::policy`): every
+    /// owner is minted as if read-only.
     remote_frozen: bool,
-    /// Intermediate parent capability for `remote`'s `device.Manager:list+control`
-    /// grant so `policy(freeze_remote)` can kernel-revoke it in O(1).
-    remote_dev_gate: Option<Handle>,
-    /// Intermediate parent capability for `remote`'s read-only `device.Manager:list`
-    /// grant while frozen so `policy(unfreeze_remote)` can swap it back.
-    remote_dev_ro_gate: Option<Handle>,
+    /// The owners of `remote.owners`, in the file's order (owner `o` is
+    /// badge owner `o + 1`), read once at boot: what each is minted by the
+    /// service that serves them (`owners=`).
+    owners: Vec<Owner>,
+    /// For each protocol some service gives its owners, a capability to its
+    /// provider that every owner capability to it is derived from: revoked,
+    /// every owner capability goes at once (`set_remote_frozen`).
+    gates: Vec<(&'static str, Handle)>,
+}
+
+/// An owner of `remote.owners`, as the service manager holds them to their line.
+struct Owner {
+    name: String,
+    /// The line's scopes (`silica_remote::line_scopes`).
+    line: u64,
+    /// The line's `controls=` (empty: none).
+    controls: String,
+    policy: silica_remote::Policy,
+}
+
+/// The owners the boot archive's `remote.owners` names, or none, said why,
+/// when one line is not an owner, gives a scope no session passes on
+/// (`logs`), lets an owner control or update without naming the services
+/// (`controls=`) or names one that is not declared, or when there are more
+/// owners than a block of grants holds. With none, the remote service is
+/// given no owner capability and turns remote management off.
+fn owners_of(archive: &[u8], services: &[Service]) -> Vec<Owner> {
+    let Some(bytes) = ramdisk::find(archive, silica_remote::OWNERS_FILE) else {
+        return Vec::new();
+    };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        println!("ERROR: init: {} is not text; no owner is given anything", silica_remote::OWNERS_FILE);
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in silica_remote::parse_owners(text) {
+        let Ok(e) = entry else {
+            println!("ERROR: init: a line of {} is not an owner; no owner is given anything", silica_remote::OWNERS_FILE);
+            return Vec::new();
+        };
+        let refuse = |why: &str| {
+            println!("ERROR: init: line {} of {} {why}; no owner is given anything", e.line, silica_remote::OWNERS_FILE);
+            Vec::new()
+        };
+        let passed = scope::SYSTEM_OBSERVE | scope::SYSTEM_CONTROL | scope::SYSTEM_UPDATE | scope::SYSTEM_POWER;
+        let line = match silica_remote::line_scopes(e.scopes) {
+            Ok(l) if l & !passed == 0 => l,
+            Ok(_) => return refuse("gives a scope no session passes on (only observe, control, update and power)"),
+            Err(_) => return refuse("names a scope the service manager does not have"),
+        };
+        // Scopes that reach a service reach the services the line names, and
+        // none it does not; each name is a declared service (a mistyped one
+        // is said now, not a reach that silently matches nothing).
+        if line & (scope::SYSTEM_CONTROL | scope::SYSTEM_UPDATE) != 0 && e.controls.is_none() {
+            return refuse("lets its owner control or update services but names none (controls=)");
+        }
+        if e.controls.is_some_and(|c| c.split(',').any(|n| n != "*" && !services.iter().any(|s| s.name == n))) {
+            return refuse("names a service that is not declared (controls=)");
+        }
+        out.push(Owner { name: String::from(e.name), line, controls: String::from(e.controls.unwrap_or("")), policy: e.policy });
+    }
+    if out.len() > silica_remote::MAX_OWNERS {
+        println!("ERROR: init: {} names more than {} owners; no owner is given anything", silica_remote::OWNERS_FILE, silica_remote::MAX_OWNERS);
+        return Vec::new();
+    }
+    out
 }
 
 struct LogSetup {
@@ -333,18 +397,6 @@ impl Manager {
                 self.endpoints[p].as_ref().ok_or("a provider without an endpoint")?.cap()
             };
             let scopes = s.scopes.get(n).copied().unwrap_or(0) << silica_protocols::scope::SHIFT;
-            if s.name == "remote" && *need == "silica.device.Manager" {
-                let (gate, mask) = if self.remote_frozen {
-                    (
-                        self.remote_dev_ro_gate.as_ref().map_or(ep, Handle::cap),
-                        (s.scopes.get(n).copied().unwrap_or(0) & !scope::DEVICE_CONTROL) << silica_protocols::scope::SHIFT,
-                    )
-                } else {
-                    (self.remote_dev_gate.as_ref().map_or(ep, Handle::cap), scopes)
-                };
-                grants.push(Grant::badged(gate, Rights(Rights::WRITE.0 | Rights::GRANT.0), CONSUMERS | mask | i as u64));
-                continue;
-            }
             grants.push(Grant::badged(ep, Rights(Rights::WRITE.0 | Rights::GRANT.0), CONSUMERS | scopes | i as u64));
         }
         // The archive's files it is given, read-only, after its needs.
@@ -357,6 +409,18 @@ impl Manager {
         // Its key, read-only, after its files.
         if s.key {
             grants.push(self.running[i].key.as_ref().map_or(Grant::none(), |m| Grant::lend(m.frame(), Rights::READ)));
+        }
+        // Its owners' capabilities, after its key: for each owner, one to
+        // each protocol of its `owners=`, each that owner's alone
+        // (`owner_cap`; `owner_block` says where they start).
+        debug_assert!(s.owners.is_empty() || grants.len() == self.owner_block(i));
+        for o in 0..if s.owners.is_empty() { 0 } else { self.owners.len() } {
+            for p in 0..s.owners.len() {
+                grants.push(match self.owner_cap(i, o, p) {
+                    Some((gate, badge)) => Grant::badged(gate, OWNER_RIGHTS, badge),
+                    None => Grant::none(),
+                });
+            }
         }
         if let Some(log) = self.log.as_ref().filter(|l| l.service == i) {
             // The notification its writers signal (its own events, where it
@@ -506,7 +570,8 @@ impl Manager {
     /// device registers in the device manager and its drivers), for the
     /// next instance; then its memory comes back.
     fn end(&mut self, i: usize, child: Child) {
-        self.take_lent(i as u64);
+        // The service's and every one of its owners'.
+        self.take_lent_if(|c| c & 0xFFFF_FFFF == i as u64);
         let name = self.services[i].name;
         let given = core::mem::take(&mut self.running[i].given);
         for &(at, slot) in &given {
@@ -528,13 +593,21 @@ impl Manager {
     /// The service whose call this is, as what `program` lends to: a
     /// declared service (`refused` for any other caller).
     fn borrower(&self) -> Result<u64, manager::Error> {
-        (self.caller & CONSUMERS != 0).then_some(self.caller & 0xFFFF_FFFF).ok_or(manager::Error::Refused)
+        // An owner's capability borrows apart from its service's other owners:
+        // one owner's `program` never takes back another's memory.
+        let id = 0xFFFF_FFFF | scope::owner_bits(scope::MAX_OWNERS);
+        (self.caller & CONSUMERS != 0).then_some(self.caller & id).ok_or(manager::Error::Refused)
     }
 
     /// Take back the memory service `caller` was lent for a program
     /// (`program`), if any: its borrower's capability goes with the frame.
     fn take_lent(&mut self, caller: u64) {
-        while let Some(k) = self.lent.iter().position(|(c, _, _)| *c == caller) {
+        self.take_lent_if(|c| c == caller);
+    }
+
+    /// Take back the memory lent to every borrower `which` says.
+    fn take_lent_if(&mut self, which: impl Fn(u64) -> bool) {
+        while let Some(k) = self.lent.iter().position(|(c, _, _)| which(*c)) {
             let (_, _, frame) = self.lent.swap_remove(k);
             // SAFETY: never mapped here outside `copy_out`.
             #[allow(unsafe_code)]
@@ -1065,7 +1138,15 @@ impl Manager {
     /// Whether the current caller's capability carries `want`
     /// (`silica_protocols::scope`): `refused` when it does not.
     fn may(&self, want: u64) -> Result<(), manager::Error> {
-        if scope::has(self.caller, want) { Ok(()) } else { Err(manager::Error::Refused) }
+        if scope::has(self.caller, want) {
+            return Ok(());
+        }
+        // An owner's refusal is said with their name: what the remote
+        // service passed on was the owner's call, and the owner's line refused it.
+        if let Some(owner) = self.owner() {
+            println!("init: owner {} may not make that call (scopes {:#x})", owner.name, scope::of(self.caller));
+        }
+        Err(manager::Error::Refused)
     }
 
     /// Stop every service, in the reverse of the order they started, then
@@ -1120,12 +1201,28 @@ impl Manager {
 
     /// Whether the caller's `control` (`update`: its `update` and `revert`)
     /// reaches service `i`, by its declaration's `controls=`
-    /// (`manifest::reaches`, which states the rule). A scope says what a
+    /// (`manifest::reaches`, which states the rule), and for an owner's
+    /// capability by that owner's `controls=` too
+    /// (`silica_remote::controls`): both must reach it. A scope says what a
     /// caller may do; this says to whom (before, every service by name: the
     /// audit's M1).
     fn reaches(&self, i: usize, update: bool) -> Result<(), manager::Error> {
         let caller = self.calling().ok_or(manager::Error::Refused)?;
-        if manifest::reaches(caller, &self.services[i], update) { Ok(()) } else { Err(manager::Error::Refused) }
+        if !manifest::reaches(caller, &self.services[i], update) {
+            return Err(manager::Error::Refused);
+        }
+        match scope::owner(self.caller) {
+            None => Ok(()),
+            Some(_) => {
+                let owner = self.owner().ok_or(manager::Error::Refused)?;
+                if silica_remote::controls(&owner.controls, self.services[i].name) {
+                    Ok(())
+                } else {
+                    println!("init: owner {} may not control the service {}", owner.name, self.services[i].name);
+                    Err(manager::Error::Refused)
+                }
+            }
+        }
     }
 
     /// The service the current caller is (its capability's badge holds its
@@ -1134,54 +1231,87 @@ impl Manager {
         (self.caller & CONSUMERS != 0).then_some(self.caller & 0xFFFF_FFFF).and_then(|i| self.services.get(i as usize))
     }
 
-    /// Refuse mutating calls from `remote` while the local operator has frozen
-    /// remote management (`policy(freeze_remote)`).
+    /// The owner the current caller's capability was minted for, if it was.
+    fn owner(&self) -> Option<&Owner> {
+        let o = scope::owner(self.caller)?;
+        self.calling().filter(|s| !s.owners.is_empty())?;
+        self.owners.get(o as usize - 1)
+    }
+
+    /// Where service `i`'s owner block starts among its grants: after its
+    /// endpoint, needs, files and key (`grants`).
+    fn owner_block(&self, i: usize) -> usize {
+        let s = &self.services[i];
+        usize::from(self.endpoints[i].is_some()) + s.needs.len() + self.running[i].files.len() + usize::from(s.key)
+    }
+
+    /// The capability service `i` is given for its owner `o` (from 0) to the
+    /// `p`th protocol of its `owners=`: the gate it is derived from and its
+    /// badge, or `None` for none (the owner's line gives nothing of it, or
+    /// remote management is frozen and it would change something).
+    fn owner_cap(&self, i: usize, o: usize, p: usize) -> Option<(sys::Cap, u64)> {
+        let s = &self.services[i];
+        let owner = self.owners.get(o)?;
+        let protocol = s.owners[p];
+        let scopes = silica_remote::owner_scopes(protocol, owner.line, owner.policy, self.remote_frozen)?;
+        // Within what the declaration gives owners.
+        let scopes = if scope::names(protocol).is_some() {
+            Some(scopes & s.owner_scopes[p]).filter(|b| *b != 0)?
+        } else {
+            0
+        };
+        let gate = self.gates.iter().find(|(g, _)| *g == protocol)?.1.cap();
+        Some((gate, CONSUMERS | scope::owner_bits(o as u64 + 1) | scopes << scope::SHIFT | i as u64))
+    }
+
+    /// Refuse mutating calls through an owner's capability while the local
+    /// operator has frozen remote management (`policy(freeze_remote)`). The
+    /// owners' capabilities were minted again read-only then; this is said
+    /// of any made before.
     fn check_not_frozen(&self) -> Result<(), manager::Error> {
-        if self.remote_frozen && self.calling().is_some_and(|s| s.name == "remote") {
-            println!("init: refused mutating call from remote (remote management is frozen)");
+        if self.remote_frozen && scope::owner(self.caller).is_some() {
+            println!("init: refused a mutating call of an owner's (remote management is frozen)");
             return Err(manager::Error::Refused);
         }
         Ok(())
     }
 
-    /// Apply a freeze/unfreeze transition on `remote`'s `device.Manager` grant
-    /// via kernel `CapRevoke` + in-place `cap_derive` into `remote`'s CapSpace.
+    /// Freeze or unfreeze remote management: every owner capability is
+    /// revoked at once (kernel `CapRevoke` on each protocol's gate, which
+    /// every one is derived from) and minted again in place, in the same
+    /// slots, as the owners' lines allow now (read-only while frozen), so
+    /// the sessions stay open.
     fn set_remote_frozen(&mut self, freeze: bool) {
         if self.remote_frozen == freeze {
             return;
         }
         self.remote_frozen = freeze;
-        // Kernel-enforced O(1) revocation of the outgoing gate capability.
-        let revoke_gate = if freeze { self.remote_dev_gate.as_ref() } else { self.remote_dev_ro_gate.as_ref() };
-        if let Some(g) = revoke_gate {
-            // SAFETY: `g` is `init`'s intermediate gate capability whose only
-            // derived child is `remote`'s `device.Manager` grant slot.
+        for (_, g) in &self.gates {
+            // SAFETY: a gate of this program's whose only derived children are
+            // owner capabilities in the CapSpaces of services that serve
+            // owners, all minted again below.
             #[allow(unsafe_code)]
             let _ = unsafe { sys::cap_revoke(g.cap()) };
         }
-        // Re-populate `remote`'s `device.Manager` slot with the replacement
-        // capability (read-only `DEVICE_LIST` when frozen, full declared scopes
-        // when unfrozen) without dropping any active remote sessions.
-        if let Some(r) = self.services.iter().position(|s| s.name == "remote")
-            && let Some(n) = self.services[r].needs.iter().position(|p| *p == "silica.device.Manager")
-            && let Some(child) = &self.running[r].child
-        {
-            let slot = silica_rt::slots::FIRST_GRANT + u64::from(self.endpoints[r].is_some()) + n as u64;
-            let declared = self.services[r].scopes.get(n).copied().unwrap_or(0);
-            let (gate, mask) = if freeze {
-                (self.remote_dev_ro_gate.as_ref(), declared & !scope::DEVICE_CONTROL)
-            } else {
-                (self.remote_dev_gate.as_ref(), declared)
+        for i in 0..self.services.len() {
+            let Some(child) = self.running[i].child.as_ref().filter(|_| !self.services[i].owners.is_empty()) else {
+                continue;
             };
-            if let Some(g) = gate {
-                let badge = CONSUMERS | (mask << silica_protocols::scope::SHIFT) | r as u64;
-                if let Err(e) = sys::cap_derive(child.space(), slot, g.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), badge) {
-                    println!("ERROR: init: cannot update remote's device.Manager slot {slot}: {e:?}");
+            let first = silica_rt::slots::FIRST_GRANT + self.owner_block(i) as u64;
+            let width = self.services[i].owners.len();
+            for o in 0..self.owners.len() {
+                for p in 0..width {
+                    if let Some((gate, badge)) = self.owner_cap(i, o, p) {
+                        let slot = first + (o * width + p) as u64;
+                        if let Err(e) = sys::cap_derive(child.space(), slot, gate, OWNER_RIGHTS, badge) {
+                            println!("ERROR: init: cannot mint {}'s owner capability in slot {slot}: {e:?}", self.services[i].name);
+                        }
+                    }
                 }
             }
         }
         if freeze {
-            println!("init: remote management frozen (device-control capability kernel-revoked)");
+            println!("init: remote management frozen (every owner capability kernel-revoked, minted again read-only)");
         } else {
             println!("init: remote management unfrozen");
         }
@@ -1242,6 +1372,14 @@ impl manager::Server<Handle> for Manager {
     fn describe<'a>(&'a mut self, name: &str, from: u32) -> Result<manager::DescribeReply<'a>, manager::Error> {
         self.may(scope::SYSTEM_OBSERVE)?;
         let i = self.services.iter().position(|s| s.name == name).ok_or(manager::Error::NoSuchService)?;
+        // What a service that holds keys or secrets holds, and how, is not
+        // shown to an owner on another machine: the local console sees it.
+        if let Some(owner) = self.owner()
+            && (self.services[i].secrets || self.services[i].key)
+        {
+            println!("init: owner {} may not describe {}, which holds secrets", owner.name, self.services[i].name);
+            return Err(manager::Error::Refused);
+        }
         let child = self.running[i].child.as_ref().ok_or(manager::Error::Refused)?;
         let mut all = String::new();
         silica_proc::report(&mut all, self.services[i].name, child.space()).map_err(|_| manager::Error::Refused)?;
@@ -1395,7 +1533,8 @@ impl manager::Server<Handle> for Manager {
             }
             manager::PolicyAction::FreezeRemote => {
                 self.may(scope::SYSTEM_POWER)?;
-                if self.calling().is_some_and(|s| s.name == "remote") {
+                // The kill-switch is the local operator's: no owner's.
+                if scope::owner(self.caller).is_some() {
                     return Err(manager::Error::Refused);
                 }
                 self.set_remote_frozen(true);
@@ -1403,7 +1542,7 @@ impl manager::Server<Handle> for Manager {
             }
             manager::PolicyAction::UnfreezeRemote => {
                 self.may(scope::SYSTEM_POWER)?;
-                if self.calling().is_some_and(|s| s.name == "remote") {
+                if scope::owner(self.caller).is_some() {
                     return Err(manager::Error::Refused);
                 }
                 self.set_remote_frozen(false);
@@ -1568,6 +1707,9 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             },
         })
         .collect();
+    // The owners the remote management service serves, read before the
+    // file is wiped: what each is minted (`Manager::owner_cap`).
+    let owners = if services.iter().any(|s| !s.owners.is_empty()) { owners_of(root.archive, &services) } else { Vec::new() };
     // Then the files and the machine's secret are wiped from the boot
     // archive, and this program's copy of the secret: each service's frame
     // is the only copy left of what it was given (lent read-only at every
@@ -1693,24 +1835,26 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         })
         .collect();
     let drivers = drivers_archive(root.archive);
-    let (remote_dev_gate, remote_dev_ro_gate) = services
-        .iter()
-        .position(|s| s.provides == Some("silica.device.Manager"))
-        .and_then(|p| endpoints[p].as_ref())
-        .map(|ep| {
-            let make = || {
-                let slot = silica_rt::ipc::free_slot()?;
-                if sys::cap_derive(sys::Cap(libsys::root::SLOT_CAPSPACE), slot, ep.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), 0)
-                    .is_err()
-                {
-                    silica_rt::ipc::release_slot(slot);
-                    return None;
-                }
-                Some(Handle::new(sys::Cap(slot)))
-            };
-            (make(), make())
-        })
-        .unwrap_or((None, None));
+    // A gate for each protocol a service gives its owners (`owners=`): every
+    // owner capability to it is derived from it, so revoking it takes them
+    // all at once (`set_remote_frozen`).
+    let mut gates: Vec<(&'static str, Handle)> = Vec::new();
+    for protocol in services.iter().flat_map(|s| s.owners.iter().copied()) {
+        if gates.iter().any(|(p, _)| *p == protocol) {
+            continue;
+        }
+        let ep = if protocol == manifest::ROOT_PROTOCOL {
+            Some(root.parent.exit)
+        } else {
+            services.iter().position(|s| s.provides == Some(protocol)).and_then(|p| endpoints[p].as_ref()).map(Object::cap)
+        };
+        let Some(ep) = ep else { fail!("no endpoint for the owners' {protocol}") };
+        let slot = silica_rt::ipc::free_slot().unwrap_or_else(|| fail!("no slot for the owners' gate to {protocol}"));
+        if sys::cap_derive(sys::Cap(libsys::root::SLOT_CAPSPACE), slot, ep, OWNER_RIGHTS, 0).is_err() {
+            fail!("cannot make the owners' gate to {protocol}");
+        }
+        gates.push((protocol, Handle::new(sys::Cap(slot))));
+    }
     let mut m = Manager {
         root,
         drivers,
@@ -1734,8 +1878,8 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         // started: it is among that program's grants.
         dog: Watchdog { note: Object::new(ObjectType::Notification, 0).ok(), ..Watchdog::default() },
         remote_frozen: false,
-        remote_dev_gate,
-        remote_dev_ro_gate,
+        owners,
+        gates,
     };
     let mut listener = Listener::new(m.root.parent.exit);
 

@@ -65,16 +65,24 @@ use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// Grants, in the order the declaration's needs, files and key give them.
+/// Grants, in the order the declaration's needs, files, key and owners give
+/// them: after the key, for each owner of `remote.owners` in the file's
+/// order, a capability to each of [`PROTOCOLS`] the service manager minted
+/// for that owner (an empty slot where their line gives none of it).
 const TCP: u64 = slots::FIRST_GRANT;
-const MANAGER: u64 = slots::FIRST_GRANT + 1;
-const LOG: u64 = slots::FIRST_GRANT + 2;
-const DEVICES: u64 = slots::FIRST_GRANT + 3;
-const OWNERS_FILE: u64 = slots::FIRST_GRANT + 4;
-const KEY: u64 = slots::FIRST_GRANT + 5;
+const OWNERS_FILE: u64 = slots::FIRST_GRANT + 1;
+const KEY: u64 = slots::FIRST_GRANT + 2;
+const OWNER_BLOCK: u64 = slots::FIRST_GRANT + 3;
 
-/// The protocols a session carries, on channels 1..=4.
+/// The protocols a session carries, on channels 1..=4: the declaration's
+/// `owners=`, in its order.
 const PROTOCOLS: [&str; 4] = [manager::NAME, silica_protocols::log::reader::NAME, devices::NAME, net_tcp::NAME];
+
+/// Owner `o`'s capability to `PROTOCOLS[c]`, if the service manager minted one.
+fn owner_slot(o: usize, c: usize) -> Option<Cap> {
+    let slot = OWNER_BLOCK + (o * PROTOCOLS.len() + c) as u64;
+    matches!(sys::inspect_slot(slots::SPACE, slot), Ok(Some(_))).then_some(Cap(slot))
+}
 /// Owners' sessions at once; a connection past them is closed at once.
 const MAX_SESSIONS: usize = 8;
 /// Connections not yet proven an owner's (no handshake, or one answered
@@ -144,12 +152,10 @@ struct OwnerInfo {
 struct Machine {
     key: Keypair,
     /// Each owner's key, name, scopes, idle timeout, `controls=` reach, and
-    /// configured autonomy policy (`remote.owners`).
+    /// configured autonomy policy (`remote.owners`): what this service says
+    /// of them (`whoami`) and judges its own `send` by. What an owner may do
+    /// on each channel is what the provider holds their capability to.
     owners: Vec<OwnerInfo>,
-    manager: Channel,
-    log: Channel,
-    devices: Channel,
-    net: Channel,
     /// The program each owner is sending (`send`), held here until that
     /// owner's `update` takes it or its last session ends: at most
     /// [`MAX_PROGRAM`] bytes an owner, and no more than this service's own
@@ -234,59 +240,19 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     };
     let mut owners = Vec::new();
     if let Some(text) = read_file(OWNERS_FILE) {
-        // The services an owner's `controls=` may name: those this machine
-        // runs, as the service manager lists them (`observe`).
-        let Some(known) = service_names() else {
-            println!("ERROR: remote: the service manager did not list its services, which remote.owners names; remote management is off");
-            return 1;
-        };
+        // The service manager read the same file at boot, checked every line
+        // (scopes, `controls=`) and minted each owner's capabilities from it;
+        // here it gives keys, names, bounds and what `whoami` says.
         for o in silica_remote::parse_owners(&text) {
             match o {
                 Ok(entry) => {
-                    let (k, name, spec, controls, idle, policy, line) =
-                        (entry.key, entry.name, entry.scopes, entry.controls, entry.idle, entry.policy, entry.line);
-                    let all = scope::SYSTEM_OBSERVE | scope::SYSTEM_CONTROL | scope::SYSTEM_UPDATE | scope::SYSTEM_POWER;
-                    let Ok(may) = scope::parse(manager::NAME, spec) else {
-                        println!(
-                            "ERROR: remote: line {line} of remote.owners gives {name} a scope the service manager does not have; remote management is off"
-                        );
-                        return 1;
-                    };
-                    // A scope the service manager has that no session uses
-                    // (`logs`): named, it would be given nothing.
-                    if may & !all != 0 {
-                        println!(
-                            "ERROR: remote: line {line} of remote.owners gives {name} a scope this service does not pass on (only observe, control, update and power); remote management is off"
-                        );
-                        return 1;
-                    }
-                    // Scopes that reach a service reach the services the
-                    // line names, and none it does not.
-                    if may & (scope::SYSTEM_CONTROL | scope::SYSTEM_UPDATE) != 0 && controls.is_none() {
-                        println!(
-                            "ERROR: remote: line {line} of remote.owners lets {name} control or update services but names none (controls=); remote management is off"
-                        );
-                        return 1;
-                    }
-                    // Each name a service this machine runs: a mistyped one
-                    // is the owner's mistake, said now, not a reach that
-                    // silently matches nothing.
-                    if let Some(c) = controls
-                        && let Some(bad) = c.split(',').find(|n| *n != "*" && !known.iter().any(|k| k == n))
-                    {
-                        println!(
-                            "ERROR: remote: line {line} of remote.owners names {}, which is no service here (controls=); remote management is off",
-                            inert(bad)
-                        );
-                        return 1;
-                    }
                     owners.push(OwnerInfo {
-                        key: k,
-                        name: String::from(name),
-                        may: may & all,
-                        idle: idle.map_or(IDLE, |s| s.saturating_mul(1_000_000_000)),
-                        controls: String::from(controls.unwrap_or("")),
-                        policy,
+                        key: entry.key,
+                        name: String::from(entry.name),
+                        may: silica_remote::line_scopes(entry.scopes).unwrap_or(0),
+                        idle: entry.idle.map_or(IDLE, |s| s.saturating_mul(1_000_000_000)),
+                        controls: String::from(entry.controls.unwrap_or("")),
+                        policy: entry.policy,
                     });
                 }
                 Err(silica_remote::BadLine(n)) => {
@@ -301,6 +267,12 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     if owners.is_empty() {
         println!("remote: no owners (the boot archive's remote.owners): remote management is off");
         return 0;
+    }
+    // Owners the service manager minted nothing for: it refused the file
+    // (its log says which line and why), or names more than it mints.
+    if owners.len() > silica_remote::MAX_OWNERS || (0..owners.len()).all(|o| (0..PROTOCOLS.len()).all(|c| owner_slot(o, c).is_none())) {
+        println!("ERROR: remote: the service manager gave the owners of remote.owners no capability (its log says why); remote management is off");
+        return 1;
     }
     let mut tcp = match Tcp::on(Cap(TCP), 20, slots::EVENTS, 32, 1) {
         Ok(t) => t,
@@ -332,10 +304,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     let mut m = Machine {
         key,
         owners,
-        manager: Channel::new(Cap(MANAGER)),
-        log: Channel::new(Cap(LOG)),
-        devices: Channel::within(Cap(DEVICES), silica_rt::ipc::DRIVER_CALL_LIMIT),
-        net: Channel::new(Cap(TCP)),
         sending,
         newest,
         floor,
@@ -701,100 +669,52 @@ impl Session {
                     }
                     None => ("", 0, "", Policy::ReadOnly, &mut none),
                 };
-                let frozen = remote_is_frozen();
+                let frozen = remote_is_frozen(self.owner);
                 let mut srv = SessionServer { owner: owner_name, may, controls, policy, frozen, program };
                 (Status::Reply, session::dispatch(&mut srv, request, CapList::new(), reply, &mut caps))
             }
-            1 => {
-                let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
-                let (may, policy) = self.owner.map_or((0, Policy::ReadOnly), |o| (m.owners[o].may, m.owners[o].policy));
-                let refuse = |reply: &mut [u8], caps: &mut CapList<Handle>| {
-                    silica_idl_rt::encode_error_reply(reply, caps, ordinal, manager::VERSION, &manager::Error::Refused).unwrap_or(0)
+            // The machine's protocols: the call goes on unchanged through the
+            // capability the service manager minted for this owner to it, and
+            // its provider holds the owner to their line (scopes, `controls=`,
+            // policy, the local operator's freeze). Nothing is checked here
+            // that a provider does not check: this service holds no authority
+            // of its own to lend an owner, and none to refuse them.
+            c @ 1..=4 => {
+                let channel = usize::from(c) - 1;
+                let Some(o) = self.owner else {
+                    answer[1] = Status::Revoked as u8;
+                    return Some(2);
                 };
-                if scope_of(ordinal).is_none_or(|need| may & need != need) {
-                    // Not what this owner may do (`remote.owners`), or not a
-                    // call the remote service makes for anyone (`add_log`, `policy`).
-                    println!("remote: {} may not make call {ordinal} of the service manager", self.who(m));
-                    let n = refuse(reply, &mut caps);
-                    answer[1] = Status::Reply as u8;
-                    return Some(2 + n);
-                }
-                if changes(ordinal).is_some() && policy != Policy::Autonomous {
-                    println!("remote: {} refused call {ordinal} by owner policy ({policy:?})", self.who(m));
-                    let n = refuse(reply, &mut caps);
-                    answer[1] = Status::Reply as u8;
-                    return Some(2 + n);
-                }
-                // A call that names a service: one the owner's line says its
-                // `control` and `update` reach (`controls=`). Each owner is
-                // held to its own line here; the service manager holds this
-                // service to its declaration.
-                if let Some(target) = target_in(request)
-                    && !self.owner.is_some_and(|o| silica_remote::controls(&m.owners[o].controls, target))
-                {
-                    println!("remote: {} may not control the service {}", self.who(m), inert(target));
-                    let n = refuse(reply, &mut caps);
-                    answer[1] = Status::Reply as u8;
-                    return Some(2 + n);
-                }
-                if let Some(what) = changes(ordinal) {
+                let Some(cap) = owner_slot(o, channel) else {
+                    // Their line gives none of it.
+                    answer[1] = Status::Revoked as u8;
+                    return Some(2);
+                };
+                let mut to = if channel == 2 { Channel::within(cap, silica_rt::ipc::DRIVER_CALL_LIMIT) } else { Channel::new(cap) };
+                let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
+                if channel == 0 && let Some(what) = changes(ordinal) {
                     let name = name_in(request).unwrap_or("?");
                     println!("remote: {} asks the service manager to {what} {}", self.who(m), inert(name));
                 }
+                if channel == 2 && ordinal == devices::RestartRequest::ORDINAL {
+                    println!("remote: {} asks the device manager to restart a driver", self.who(m));
+                }
                 // An update runs what this owner sent: written into memory
-                // the service manager lends for it, in this one turn, so no
-                // other session's update comes between the two calls. What
-                // was sent is let go of whatever the answer.
-                let lent = match self.owner {
-                    Some(o) if ordinal == manager::UpdateRequest::ORDINAL => {
-                        let program = core::mem::take(&mut m.sending[o]);
-                        lend_program(&program, request)
-                    }
-                    _ => Ok(()),
+                // the service manager lends this owner for it, in this one
+                // turn, so no other session's update comes between the two
+                // calls. What was sent is let go of whatever the answer.
+                let lent = if channel == 0 && ordinal == manager::UpdateRequest::ORDINAL {
+                    let program = core::mem::take(&mut m.sending[o]);
+                    lend_program(cap, &program, request)
+                } else {
+                    Ok(())
                 };
                 match lent {
-                    Ok(()) => forward(&mut m.manager, request, reply),
+                    Ok(()) => forward(&mut to, request, reply),
                     Err(e) => {
                         (Status::Reply, silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, manager::VERSION, &e).unwrap_or(0))
                     }
                 }
-            }
-            // The log is what `observe` lets an owner see.
-            2 if self.owner.is_some_and(|o| m.owners[o].may & scope::SYSTEM_OBSERVE != 0) => forward(&mut m.log, request, reply),
-            2 => (Status::Revoked, 0),
-            // Device manager: cap-free `list`/`describe` (`observe`) and `restart` (`control` + autonomous).
-            3 => {
-                let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
-                let (may, policy) = self.owner.map_or((0, Policy::ReadOnly), |o| (m.owners[o].may, m.owners[o].policy));
-                let allowed = match ordinal {
-                    devices::ListRequest::ORDINAL | devices::DescribeRequest::ORDINAL => may & scope::SYSTEM_OBSERVE != 0,
-                    devices::RestartRequest::ORDINAL => may & scope::SYSTEM_CONTROL != 0 && policy == Policy::Autonomous,
-                    _ => false,
-                };
-                if !allowed {
-                    println!("remote: {} may not make call {ordinal} of the device manager", self.who(m));
-                    let n = silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, devices::VERSION, &devices::Error::Refused)
-                        .unwrap_or(0);
-                    answer[1] = Status::Reply as u8;
-                    return Some(2 + n);
-                }
-                if ordinal == devices::RestartRequest::ORDINAL {
-                    println!("remote: {} asks the device manager to restart a driver", self.who(m));
-                }
-                forward(&mut m.devices, request, reply)
-            }
-            // Network stack: read-only `inspect` (`observe`) only.
-            4 => {
-                let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
-                let may = self.owner.map_or(0, |o| m.owners[o].may);
-                if ordinal != net_tcp::InspectRequest::ORDINAL || may & scope::SYSTEM_OBSERVE == 0 {
-                    println!("remote: {} may not make call {ordinal} of the network stack", self.who(m));
-                    let n = silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, net_tcp::VERSION, &net_tcp::Error::NotGranted)
-                        .unwrap_or(0);
-                    answer[1] = Status::Reply as u8;
-                    return Some(2 + n);
-                }
-                forward(&mut m.net, request, reply)
             }
             _ => (Status::NoChannel, 0),
         };
@@ -814,19 +734,6 @@ fn forward(to: &mut Channel, request: &[u8], reply: &mut [u8]) -> (Status, usize
         Err(TransportError::Revoked) => (Status::Revoked, 0),
         Err(_) => (Status::PeerGone, 0),
     }
-}
-
-/// What an owner must be given to make the service manager call
-/// `ordinal` (`remote.owners`); `None` for a call no owner makes through
-/// this service.
-fn scope_of(ordinal: u32) -> Option<u64> {
-    Some(match ordinal {
-        manager::ListRequest::ORDINAL | manager::DescribeRequest::ORDINAL | manager::MemoryRequest::ORDINAL => scope::SYSTEM_OBSERVE,
-        manager::StartRequest::ORDINAL | manager::StopRequest::ORDINAL | manager::RestartRequest::ORDINAL => scope::SYSTEM_CONTROL,
-        manager::StageRequest::ORDINAL | manager::UpdateRequest::ORDINAL | manager::RevertRequest::ORDINAL => scope::SYSTEM_UPDATE,
-        manager::ShutdownRequest::ORDINAL => scope::SYSTEM_POWER,
-        _ => return None,
-    })
 }
 
 /// The verb of a service manager call that changes the system, for the log.
@@ -857,43 +764,11 @@ fn name_in(request: &[u8]) -> Option<&str> {
     (ordinal == manager::ShutdownRequest::ORDINAL).then_some("the machine")
 }
 
-/// The names of the services the service manager runs (`list`, every part);
-/// `None` when it does not answer.
-fn service_names() -> Option<Vec<String>> {
-    let mut system = manager::Client::<Channel, Handle>::from(Channel::new(Cap(MANAGER)));
-    let (mut names, mut from) = (Vec::new(), 0);
-    loop {
-        let r = system.list(from).ok()?;
-        names.extend(r.services.iter().map(|s| String::from(s.name)));
-        if r.next <= from {
-            return Some(names);
-        }
-        from = r.next;
-    }
-}
-
 /// A name a session sent, as it is shown in the log: every control
 /// character, line ends among them, as `?`, so that no name ends a log line
 /// or starts a forged one, or reaches a terminal as anything but text.
 fn inert(name: &str) -> String {
     name.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
-}
-
-/// The service a call that controls or updates one names (`control`,
-/// `update`: start, stop, restart, update, revert); `None` for any other
-/// call. A request of those methods that does not decode names "", which
-/// no `controls=` list reaches.
-fn target_in(request: &[u8]) -> Option<&str> {
-    let ordinal = silica_idl_rt::request_ordinal(request).ok()?;
-    matches!(
-        ordinal,
-        manager::StopRequest::ORDINAL
-            | manager::StartRequest::ORDINAL
-            | manager::RestartRequest::ORDINAL
-            | manager::UpdateRequest::ORDINAL
-            | manager::RevertRequest::ORDINAL
-    )
-    .then(|| name_in(request).unwrap_or(""))
 }
 
 /// The largest program an owner sends: the largest the service manager
@@ -908,14 +783,14 @@ const RESERVE: u64 = 1 << 20;
 /// (`program`), for the `update` that follows to run. `too_large` when the
 /// owner sent fewer; a request that is no `update` is the service
 /// manager's to refuse.
-fn lend_program(program: &silica_remote::Sending, request: &[u8]) -> Result<(), manager::Error> {
+fn lend_program(owners_manager: Cap, program: &silica_remote::Sending, request: &[u8]) -> Result<(), manager::Error> {
     let ordinal = manager::UpdateRequest::ORDINAL;
     let Ok(update) = silica_idl_rt::decode_request::<Handle, manager::UpdateRequest<'_>>(request, CapList::new(), ordinal) else {
         return Ok(());
     };
     let length = usize::try_from(update.length).map_err(|_| manager::Error::TooLarge)?;
     let parts = program.parts(length).ok_or(manager::Error::TooLarge)?;
-    let mut system = manager::Client::<Channel, Handle>::from(Channel::new(Cap(MANAGER)));
+    let mut system = manager::Client::<Channel, Handle>::from(Channel::new(owners_manager));
     let memory = match system.program(update.length) {
         Ok(r) => r.memory,
         Err(silica_idl_rt::CallError::Error(e)) => return Err(e),
@@ -933,9 +808,12 @@ fn lend_program(program: &silica_remote::Sending, request: &[u8]) -> Result<(), 
     Ok(())
 }
 
-/// Query whether the local operator has frozen remote mutating authority.
-fn remote_is_frozen() -> bool {
-    let mut system = manager::Client::<Channel, Handle>::from(Channel::new(Cap(MANAGER)));
+/// Whether the local operator has frozen remote mutating authority, as owner
+/// `o`'s capability to the service manager can ask (`observe`; without
+/// it, the owner changes nothing anyway, and it is said unfrozen).
+fn remote_is_frozen(o: Option<usize>) -> bool {
+    let Some(cap) = o.and_then(|o| owner_slot(o, 0)) else { return false };
+    let mut system = manager::Client::<Channel, Handle>::from(Channel::new(cap));
     system.policy(manager::PolicyAction::Status).is_ok_and(|r| r.remote_frozen)
 }
 

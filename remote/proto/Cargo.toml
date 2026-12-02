@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 silica-crypto = { workspace = true }
+silica-protocols = { workspace = true }
 
 [lints]
 workspace = true

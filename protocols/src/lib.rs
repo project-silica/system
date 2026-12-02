@@ -103,6 +103,29 @@ pub mod scope {
         of(badge) & want == want
     }
 
+    /// The owner field of a consumer's badge, between the consumer's number
+    /// (below bit 32, then the consumer bit) and the scopes: a capability the
+    /// service manager minted for one owner of `remote.owners` (from 1) and
+    /// gave to the service that serves the owners (`owners=`), so each
+    /// provider holds each owner to that owner's line, whatever that service
+    /// does. 0: a service's own capability.
+    pub const OWNER_SHIFT: u32 = 33;
+    /// The most owners a badge can name.
+    pub const MAX_OWNERS: u64 = (1 << (SHIFT - OWNER_SHIFT)) - 1;
+
+    /// The owner `badge` was minted for (from 1), if any.
+    pub const fn owner(badge: u64) -> Option<u64> {
+        match (badge >> OWNER_SHIFT) & MAX_OWNERS {
+            0 => None,
+            o => Some(o),
+        }
+    }
+
+    /// The bits of a badge that name the owner `o` (from 1).
+    pub const fn owner_bits(o: u64) -> u64 {
+        (o & MAX_OWNERS) << OWNER_SHIFT
+    }
+
     /// `silica.system.Manager`: `list`, `describe` and `memory`.
     pub const SYSTEM_OBSERVE: u64 = 1 << 0;
     /// `silica.system.Manager`: `start`, `stop` and `restart`.
@@ -161,7 +184,7 @@ pub mod scope {
     pub const TCP_OBSERVE: u64 = 1 << 18;
 
     /// The port `badge`'s `silica.net.Tcp` capability names, whichever use.
-    const fn tcp_port(badge: u64) -> Option<u16> {
+    pub const fn tcp_port(badge: u64) -> Option<u16> {
         match (of(badge) >> TCP_PORT_SHIFT) as u16 {
             0 => None,
             port => Some(port),
@@ -244,6 +267,23 @@ pub mod scope {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// The owner field sits between the consumer's number and the scopes
+        /// and disturbs neither: a provider that reads a caller's number
+        /// (the low 32 bits) or scopes reads the same with or without it.
+        #[test]
+        fn the_owner_field_leaves_the_consumer_and_its_scopes_alone() {
+            let consumer = 1u64 << 32 | 7;
+            let scopes = (SYSTEM_OBSERVE | SYSTEM_CONTROL) << SHIFT;
+            for o in 1..=MAX_OWNERS {
+                let b = consumer | scopes | owner_bits(o);
+                assert_eq!(owner(b), Some(o));
+                assert_eq!(of(b), SYSTEM_OBSERVE | SYSTEM_CONTROL);
+                assert_eq!(b & 0xFFFF_FFFF, 7);
+            }
+            assert_eq!(owner(consumer | scopes), None);
+            assert_eq!(MAX_OWNERS, 127);
+        }
 
         #[test]
         fn a_tcp_capability_carries_one_port_and_connect_only_when_given() {

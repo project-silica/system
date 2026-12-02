@@ -406,6 +406,62 @@ pub fn owners(text: &str) -> impl Iterator<Item = Result<Owner<'_>, BadLine>> {
     parse_owners(text).map(|r| r.map(|o| (o.key, o.name, o.scopes, o.controls, o.idle, o.line)))
 }
 
+/// The owners a machine takes (`remote.owners`): the service manager mints
+/// capabilities for each, in a block of the remote service's grants, so a
+/// file with more turns remote management off.
+pub const MAX_OWNERS: usize = 16;
+
+/// The boot archive's file that names the owners.
+pub const OWNERS_FILE: &str = "remote.owners";
+
+/// What an owner's line says it may do, as `silica.system.Manager` scope
+/// bits: the scope names a service declaration uses (`observe+control`), or
+/// a role (`observer`: observe; `operator`: observe and control; `deployer`:
+/// observe, control and update). `power` is never part of a role: it is
+/// named. The first name that is neither is the error.
+pub fn line_scopes(spec: &str) -> Result<u64, &str> {
+    use silica_protocols::scope::{SYSTEM_CONTROL as C, SYSTEM_OBSERVE as O, SYSTEM_UPDATE as U};
+    let mut bits = 0;
+    for name in spec.split('+') {
+        bits |= match name {
+            "observer" => O,
+            "operator" => O | C,
+            "deployer" => O | C | U,
+            _ => silica_protocols::scope::parse("silica.system.Manager", name)?,
+        };
+    }
+    Ok(bits)
+}
+
+/// The scopes of `protocol` an owner whose line gives `line` (as
+/// [`line_scopes`] reads it) is minted, under `policy` (`frozen`: the local
+/// operator froze remote management, and every owner is as read-only).
+/// `None`: no capability to it at all. A protocol without scopes is given
+/// as `Some(0)`, the capability being the whole of it.
+///
+/// - `silica.system.Manager`: the line's scopes; only `observe` unless the
+///   owner is autonomous (approval tokens are not made yet, so a mutation
+///   that wants one is refused, as one a read-only owner asks).
+/// - `silica.log.Reader`: with `observe`.
+/// - `silica.device.Manager`: `list` with `observe`, and `control` (restart
+///   a driver) for an autonomous owner with `control`.
+/// - `silica.net.Tcp`: `observe` (`inspect`) with `observe`; never a port.
+pub fn owner_scopes(protocol: &str, line: u64, policy: Policy, frozen: bool) -> Option<u64> {
+    use silica_protocols::scope as s;
+    let line = if policy == Policy::Autonomous && !frozen { line } else { line & s::SYSTEM_OBSERVE };
+    let observe = line & s::SYSTEM_OBSERVE != 0;
+    let bits = match protocol {
+        "silica.system.Manager" => line & (s::SYSTEM_OBSERVE | s::SYSTEM_CONTROL | s::SYSTEM_UPDATE | s::SYSTEM_POWER),
+        "silica.log.Reader" => return observe.then_some(0),
+        "silica.device.Manager" => {
+            (if observe { s::DEVICE_LIST } else { 0 }) | if line & s::SYSTEM_CONTROL != 0 { s::DEVICE_CONTROL } else { 0 }
+        }
+        "silica.net.Tcp" if observe => s::TCP_OBSERVE,
+        _ => 0,
+    };
+    (bits != 0).then_some(bits)
+}
+
 /// The service that runs the sessions: reached by its name alone.
 pub const SELF: &str = "remote";
 
@@ -420,6 +476,43 @@ pub fn controls(list: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What each owner is minted follows from their line alone: an
+    /// observer changes nothing anywhere, a non-autonomous owner and every
+    /// owner of a frozen machine are as an observer, and no owner is given a
+    /// port or a protocol their line does not reach.
+    #[test]
+    fn each_owner_is_minted_their_line_and_no_more() {
+        use silica_protocols::scope as s;
+        let (m, l, d, t) = ("silica.system.Manager", "silica.log.Reader", "silica.device.Manager", "silica.net.Tcp");
+        let all = line_scopes("observe+control+update+power").unwrap();
+        let watcher = line_scopes("observer").unwrap();
+        assert_eq!(watcher, s::SYSTEM_OBSERVE);
+        assert_eq!(line_scopes("operator"), Ok(s::SYSTEM_OBSERVE | s::SYSTEM_CONTROL));
+        assert_eq!(line_scopes("deployer"), Ok(s::SYSTEM_OBSERVE | s::SYSTEM_CONTROL | s::SYSTEM_UPDATE));
+        assert_eq!(line_scopes("deployer+power"), Ok(all));
+        assert_eq!(line_scopes("observe+root"), Err("root"));
+        assert_eq!(line_scopes("observe+logs").map(|b| b & s::SYSTEM_LOGS), Ok(s::SYSTEM_LOGS), "parsed; refused by the caller");
+
+        let auto = Policy::Autonomous;
+        assert_eq!(owner_scopes(m, watcher, auto, false), Some(s::SYSTEM_OBSERVE));
+        assert_eq!(owner_scopes(l, watcher, auto, false), Some(0));
+        assert_eq!(owner_scopes(d, watcher, auto, false), Some(s::DEVICE_LIST));
+        assert_eq!(owner_scopes(t, watcher, auto, false), Some(s::TCP_OBSERVE));
+        assert_eq!(owner_scopes(m, all, auto, false), Some(all));
+        assert_eq!(owner_scopes(d, all, auto, false), Some(s::DEVICE_LIST | s::DEVICE_CONTROL));
+        for (policy, frozen) in [(Policy::ReadOnly, false), (Policy::ApproveMutations, false), (auto, true)] {
+            assert_eq!(owner_scopes(m, all, policy, frozen), Some(s::SYSTEM_OBSERVE), "{policy:?} frozen={frozen}");
+            assert_eq!(owner_scopes(d, all, policy, frozen), Some(s::DEVICE_LIST), "{policy:?} frozen={frozen}");
+        }
+        // An owner who may not observe reads no log, lists nothing, inspects nothing.
+        let ops = line_scopes("control").unwrap();
+        assert_eq!(owner_scopes(l, ops, auto, false), None);
+        assert_eq!(owner_scopes(t, ops, auto, false), None);
+        assert_eq!(owner_scopes(d, ops, auto, false), Some(s::DEVICE_CONTROL));
+        assert_eq!(owner_scopes(m, ops, Policy::ReadOnly, false), None, "nothing left to mint");
+        assert_eq!(owner_scopes("silica.block.Partitions", all, auto, false), None);
+    }
 
     /// A step back of the machine's clock (up to 1000 s from one time
     /// server's answer) does not let a recording older than the window be

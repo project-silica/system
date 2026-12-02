@@ -7,23 +7,26 @@ license.workspace = true
 publish.workspace = true
 
 # How the service manager runs it (init documents the fields). It needs the
-# network stack, the service manager and the log, in that order (channels 1
-# and 2 of a session are the last two), is given its owners from the boot
-# archive, as provisioned for this machine, and a key of its own that lasts
-# across boots (`key`: made on the machine from its secret, on no disk): the
-# machine's key. Without either it says so and ends: remote management is
-# off.
+# network stack, to listen on port 22, and serves the owners the boot
+# archive names (`files`, as provisioned for this machine): the service
+# manager mints each owner, from their line, a capability of their own to
+# each protocol of `owners`, in that order (a session's channels 1 to 4),
+# and this service holds no capability to them of its own. It has a key of
+# its own that lasts across boots (`key`: made on the machine from its
+# secret, on no disk): the machine's key. Without either it says so and
+# ends: remote management is off.
 [package.metadata.silica.service]
-needs = [
-    "silica.net.Tcp:listen=22+observe",
+needs = ["silica.net.Tcp:listen=22"]
+owners = [
     "silica.system.Manager:observe+control+update+power",
     "silica.log.Reader",
     "silica.device.Manager:list+control",
+    "silica.net.Tcp:observe",
 ]
-# What its owners' control and update reach: an update hands on what its
-# target holds, so netd (the stack, updated in place by its owners) is named;
-# remote itself is not: updating it is holding its key and every scope, which
-# no owner is given until each has a capability of its own (S4).
+# What its owners' control and update reach, each within their own line's
+# `controls=`: an update hands on what its target holds, so netd (the stack,
+# updated in place by its owners) is named; remote itself is not: updating it
+# is holding its key, which no owner's line can be given.
 controls = ["*", "netd"]
 files = ["remote.owners"]
 key = true
