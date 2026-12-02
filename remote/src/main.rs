@@ -692,6 +692,15 @@ impl Session {
                 };
                 let mut to = if channel == 2 { Channel::within(cap, silica_rt::ipc::DRIVER_CALL_LIMIT) } else { Channel::new(cap) };
                 let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
+                // A session carries no capability either way, so a call whose
+                // answer is one (`program`: memory the service manager lends)
+                // would leave it lent to nobody: not made. This service makes
+                // it for the owner's `update` (`lend_program`).
+                if channel == 0 && ordinal == manager::ProgramRequest::ORDINAL {
+                    let n = silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, manager::VERSION, &manager::Error::Refused).unwrap_or(0);
+                    answer[1] = Status::Reply as u8;
+                    return Some(2 + n);
+                }
                 if channel == 0 && let Some(what) = changes(ordinal) {
                     let name = name_in(request).unwrap_or("?");
                     println!("remote: {} asks the service manager to {what} {}", self.who(m), inert(name));
