@@ -33,6 +33,7 @@
 #![no_main]
 
 use silica_idl_rt::CapList;
+use silica_inet::config::Settings;
 use silica_inet::dhcp_client::{self, Client, Event, Lease, To};
 use silica_inet::neighbours::{NEIGHBOURS, Neighbours};
 use silica_inet::{Ipv4, Mac, Malformed, arp, dhcp, ether, icmp, ipv4, ntp, udp};
@@ -40,6 +41,7 @@ use silica_net::client::Interface;
 use silica_net::{Completion, LINK, Op, Request};
 use silica_protocols::device::manager;
 use silica_protocols::net::tcp as proto;
+use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::Events;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
@@ -57,6 +59,8 @@ const SECOND: u64 = 1_000_000_000;
 /// device manager: its second.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 1);
+/// The owner's `net.config` (`files=`): an empty slot when the image has none.
+const CONFIG: Cap = Cap(slots::FIRST_GRANT + 2);
 /// Receive buffers kept offered (tags 1 to `BUFFERS`), each `BUFFER` bytes
 /// from the start of the memory; then `SLOTS` transmit buffers.
 const BUFFERS: u64 = 16;
@@ -151,7 +155,7 @@ impl Devices {
 
 fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
     // Options that do not parse stop the stack, rather than have it guess.
-    let fixed = fixed_lease()?;
+    let (settings, said) = settings()?;
     // One notification for everything, for as long as the stack runs: the
     // interface's bits, the device manager's, then the programs' (`tcp`).
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
@@ -159,21 +163,22 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
     // The page the program before this one left, when this is the first
     // instance of a new one: the service manager's last grant, beyond the
     // two every instance has. Looked at once.
-    let mut left = (start.grants > 2).then(|| Cap(slots::FIRST_GRANT + start.grants - 1));
+    let mut left = (start.grants > 3).then(|| Cap(slots::FIRST_GRANT + start.grants - 1));
     loop {
         let id = devices.interface()?;
         // An interface whose driver cannot be talked to (failing, or not
         // keeping to its protocol) is not the stack's to give up on: the
         // device manager restarts a failing driver, and a change is waited
         // for before the interface is tried again.
-        let Err(why) = use_interface(id, fixed, left.take(), note.cap());
+        let Err(why) = use_interface(id, settings, said, left.take(), note.cap());
         println!("netd: interface {id:#x}: {why}; waiting for its driver to change");
         devices.wait()?;
     }
 }
 
 /// Run the stack on the interface `id` until it cannot be used.
-fn use_interface(id: u32, fixed: Option<Lease>, left: Option<Cap>, note: Cap) -> Result<core::convert::Infallible, &'static str> {
+fn use_interface(id: u32, settings: Settings, said: &str, left: Option<Cap>, note: Cap) -> Result<core::convert::Infallible, &'static str> {
+    let fixed = settings.lease;
     let mut nic = Interface::open_on(DEVICES, id, note, 0).map_err(|e| match e {
         silica_net::client::Error::Refused(silica_queue::Refused::Busy) => "another program has it",
         silica_net::client::Error::Gone => "its driver ended",
@@ -278,7 +283,7 @@ fn use_interface(id: u32, fixed: Option<Lease>, left: Option<Cap>, note: Cap) ->
         resets_until: 0,
         resets_next: 0,
         resets_from,
-        time: TimeClient::new(clock, now),
+        time: TimeClient::new(clock, now, settings.ntp),
         caller: 0,
         more: true,
     };
@@ -288,7 +293,7 @@ fn use_interface(id: u32, fixed: Option<Lease>, left: Option<Cap>, note: Cap) ->
     if let Some(l) = lease {
         if fixed.is_some() {
             println!(
-                "netd: {}/{} as the boot options say{}",
+                "netd: {}/{} as {said}{}",
                 l.address,
                 l.prefix,
                 l.router.map(|r| silica_rt::alloc::format!(", router {r}")).unwrap_or_default()
@@ -338,14 +343,8 @@ struct TimeClient {
 }
 
 impl TimeClient {
-    fn new(page: Option<Mmio>, now: u64) -> TimeClient {
-        let configured = silica_rt::option("ntp").and_then(|v| {
-            let (a, port) = v.split_once(':').unwrap_or((v, "123"));
-            Some((a.parse::<Ipv4>().ok()?, port.parse::<u16>().ok()?))
-        });
-        if silica_rt::option("ntp").is_some() && configured.is_none() {
-            println!("ERROR: netd: the ntp option is not <address>[:<port>]");
-        }
+    /// `configured`: the time server the settings name (`ntp=`), if any.
+    fn new(page: Option<Mmio>, now: u64, configured: Option<(Ipv4, u16)>) -> TimeClient {
         let set = page.as_ref().is_some_and(|p| silica_rt::time::read(p).1 != silica_rt::time::Source::None);
         TimeClient { page, configured, asked: None, next: now, tries: 0, poll: 64, set, steps: ntp::Steps::new() }
     }
@@ -380,46 +379,32 @@ impl TimeClient {
 /// The mark of a lease in the page kept across restarts.
 const KEPT_LEASE: u64 = 0x4553_4145_4c5f_4454; // "TD_LEASE"
 
-/// The address this program's options give it, as a lease that never
-/// ends: `address=<address>/<prefix>`, with `router=<address>` and
-/// `dns=<address>,...` (at most three) if the network has them. Only a test
-/// image's service manager gives a service options from the boot command
-/// line (`netd.address=...`); a machine's gives none, so there the address
-/// comes from DHCP. (A server on a network without DHCP is owed its address
-/// as a provisioned file of its own, as the remote service is given its
-/// owners, never the unsigned line.) `Err` for options that do not parse,
-/// which stops the stack rather than guess.
-fn fixed_lease() -> Result<Option<Lease>, &'static str> {
-    let Some(a) = silica_rt::option("address") else {
-        if silica_rt::option("router").is_some() || silica_rt::option("dns").is_some() {
-            return Err("the router and dns options need an address option");
-        }
-        return Ok(None);
-    };
-    let (address, prefix) = a.split_once('/').ok_or("the address option is not <address>/<prefix>")?;
-    let address = address.parse::<Ipv4>().map_err(|_| "the address option is not <address>/<prefix>")?;
-    let prefix = prefix.parse::<u8>().ok().filter(|p| (1..=32).contains(p)).ok_or("the address option's prefix is not 1 to 32")?;
-    let router = match silica_rt::option("router") {
-        Some(r) => Some(r.parse::<Ipv4>().map_err(|_| "the router option is not an address")?),
-        None => None,
-    };
-    let mut dns = [Ipv4::from_u32(0); 3];
-    for (k, d) in silica_rt::option("dns").unwrap_or("").split(',').filter(|d| !d.is_empty()).enumerate() {
-        *dns.get_mut(k).ok_or("the dns option names more than three servers")? =
-            d.parse::<Ipv4>().map_err(|_| "the dns option is not addresses")?;
+/// The stack's settings (`silica_inet::config`): the owner's `net.config`,
+/// provisioned for this machine in the boot archive and given as a file
+/// (`files=`), when it has one; else, on a test image, the boot command
+/// line's `netd.<key>=` words (a machine's service manager gives a service
+/// none: the unsigned line is not the owner's). Nothing: DHCP and the
+/// lease's time servers. `Err` for settings that do not parse, which stops
+/// the stack rather than guess. Also says where they came from.
+fn settings() -> Result<(Settings, &'static str), &'static str> {
+    if let Some(info) = sys::inspect_slot(slots::SPACE, CONFIG.0).ok().flatten() {
+        let region = silica_rt::mem::peer(CONFIG, info.bits, Rights::READ).map_err(|_| "net.config cannot be read")?;
+        let mut bytes = silica_rt::alloc::vec![0u8; region.len()];
+        region.read_bytes(0, &mut bytes);
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        let text = core::str::from_utf8(&bytes[..end]).map_err(|_| "net.config is not text")?;
+        return Ok((silica_inet::config::parse(text)?, "net.config says"));
     }
-    Ok(Some(Lease {
-        address,
-        prefix,
-        router,
-        dns,
-        ntp: [Ipv4::UNSPECIFIED; 3],
-        server: Ipv4::from_u32(0),
-        seconds: u32::MAX,
-        renew_at: u64::MAX,
-        rebind_at: u64::MAX,
-        expires_at: u64::MAX,
-    }))
+    let mut words = String::new();
+    for key in ["address", "router", "dns", "ntp"] {
+        if let Some(v) = silica_rt::option(key) {
+            words.push_str(key);
+            words.push('=');
+            words.push_str(v);
+            words.push(' ');
+        }
+    }
+    Ok((silica_inet::config::parse(&words)?, "the boot options say"))
 }
 
 /// The lease an earlier instance kept in `k`, if there is one, for the

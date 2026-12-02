@@ -20,6 +20,7 @@
 
 pub mod arp;
 pub mod checksum;
+pub mod config;
 pub mod dhcp;
 pub mod dhcp_client;
 pub mod ether;
