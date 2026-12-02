@@ -85,6 +85,10 @@ fn owner_slot(o: usize, c: usize) -> Option<Cap> {
 }
 /// Owners' sessions at once; a connection past them is closed at once.
 const MAX_SESSIONS: usize = 8;
+/// The bytes of calls a session may send before their answers (version 4),
+/// and of answers it may leave unread before it is read no more: a bound on
+/// each peer, in this service's own memory (eight sessions, some 1 MiB).
+const WINDOW: usize = 64 << 10;
 /// Connections not yet proven an owner's (no handshake, or one answered
 /// that no authenticated message has followed) at once, and from one
 /// address: a new one past them takes the place of the oldest, so nobody
@@ -501,11 +505,11 @@ impl Session {
             self.close();
             return true;
         }
-        // Read only while no answer waits to be sent: a peer that does not
-        // read its answers is not served more.
-        if self.output.is_empty() {
+        // Read only while fewer than a window of answers wait to be sent: a
+        // peer that does not read its answers is not served more.
+        if self.output.len() < WINDOW {
             let mut buf = [0u8; 4096];
-            let room = (2 + MAX_FRAME).saturating_sub(self.input.len()).min(buf.len());
+            let room = (WINDOW + 2 + MAX_FRAME).saturating_sub(self.input.len()).min(buf.len());
             match self.s.read(&mut buf[..room]) {
                 Ok(Read::Bytes(n)) => {
                     // Bytes alone keep nothing open: only a whole message that
@@ -520,10 +524,11 @@ impl Session {
                 }
             }
         }
-        // One whole message at a time: the owner waits for each answer.
-        if self.output.is_empty() {
+        // Each whole message, in order, its answer after the last's: an owner
+        // may send calls before their answers come (version 4), up to a window.
+        while self.output.len() < WINDOW && !self.closing {
             match Frames::next(&self.input) {
-                Ok(None) => {}
+                Ok(None) => break,
                 Ok(Some((range, used))) => {
                     let mut frame = [0u8; MAX_FRAME];
                     let n = range.len();
