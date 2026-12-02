@@ -346,6 +346,7 @@ fn check(mut disk: Disk, driver: &str, prefix: &str, memory: &Memory) -> Result<
     let (depth, total) = (32u64, 20000u64);
     let (mut sent, mut done) = (0u64, 0u64);
     let start = clock.now();
+    let qd_deadline = Some(start + 10 * SECOND);
     while done < total {
         while sent < total && sent - done < depth {
             let block = (sent * 2654435761) % span;
@@ -353,11 +354,20 @@ fn check(mut disk: Disk, driver: &str, prefix: &str, memory: &Memory) -> Result<
                 .map_err(|e| why(e, "the request ring is full"))?;
             sent += 1;
         }
-        let c = disk.kick_wait(deadline()).map_err(|e| why(e, "a measured read did not complete"))?;
-        if c.status.is_err() {
-            return Err("a measured read failed");
+        let mut c = disk.kick_wait(qd_deadline).map_err(|e| why(e, "a measured read did not complete"))?;
+        loop {
+            if c.status.is_err() {
+                return Err("a measured read failed");
+            }
+            done += 1;
+            if done >= total {
+                break;
+            }
+            match disk.take_ready().map_err(|e| why(e, "a measured read did not complete"))? {
+                Some(next) => c = next,
+                None => break,
+            }
         }
-        done += 1;
     }
     let ns = clock.now() - start;
     println!("BENCH {prefix}_read4k_qd32 {} ops/s", total * SECOND / ns.max(1));

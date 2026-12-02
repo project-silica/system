@@ -949,7 +949,7 @@ impl<D: Device> Events for Service<D> {
         if bits & silica_rt::END != 0 {
             self.begin_end();
         }
-        self.after_event();
+        self.after_event(bits & CLIENT != 0 || self.session.has_stalled());
     }
 
     fn deadline(&self) -> Option<u64> {
@@ -967,7 +967,7 @@ impl<D: Device> Events for Service<D> {
 
     fn timer(&mut self) {
         self.device_event(None);
-        self.after_event();
+        self.after_event(true);
     }
 }
 
@@ -975,10 +975,10 @@ impl<D: Device> Service<D> {
     /// After the device spoke or a deadline passed: an ending driver takes
     /// its next step and no new request; any other takes what its clients
     /// have ready.
-    fn after_event(&mut self) {
+    fn after_event(&mut self, pump: bool) {
         if self.ending.is_some() {
             self.end_step();
-        } else {
+        } else if pump {
             self.pump();
         }
         self.wake = self.session.flush();

@@ -242,7 +242,9 @@ impl<D: Device> Events for Service<D> {
         if bits & !CLIENT != 0 {
             self.device_event(Some(bits & !CLIENT));
         }
-        self.pump();
+        if bits & CLIENT != 0 || self.session.has_stalled() {
+            self.pump();
+        }
         self.wake = self.session.flush();
     }
 

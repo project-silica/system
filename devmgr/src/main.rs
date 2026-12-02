@@ -182,8 +182,6 @@ struct Manager {
     /// The next interrupt line to hand out.
     next_line: u32,
     next_id: u64,
-    /// Next secondary CPU index for round-robin driver placement on SMP.
-    next_cpu: usize,
     /// What `list` answers with, rebuilt for each call.
     listing: Vec<manager::Device<'static>>,
     /// What `describe` answers with, one part of it.
@@ -1183,20 +1181,13 @@ impl Manager {
             silence(&config);
             "no memory for its driver's notification"
         })?;
-        // Give each driver its own scheduling context so it has an isolated
-        // CPU and global-lock budget; on SMP machines spread drivers across
-        // secondary CPUs (1..cpus) so CPU 0 stays clear for control-plane IPC.
-        let sched = OwnedObject::new(ObjectType::SchedContext, 0).ok().and_then(|sc| {
-            let cpus = self.info.cpus as usize;
-            let cpu = if cpus > 1 {
-                let c = 1 + (self.next_cpu % (cpus - 1));
-                self.next_cpu += 1;
-                c
-            } else {
-                0
-            };
-            sys::sched_fair(sc.cap(), sys::SCHED_DEFAULT_WEIGHT, cpu, granted(GRANT_SCHED)).ok().map(|()| sc)
-        });
+        // Give each driver its own scheduling context on CPU 0 so every driver
+        // has an isolated CPU and global-lock budget while keeping zero-IPI
+        // local handoff with CPU-0 clients (while network/HTTP services run on
+        // secondary CPUs via manifest `cpu = "any"`).
+        let sched = OwnedObject::new(ObjectType::SchedContext, 0)
+            .ok()
+            .and_then(|sc| sys::sched_fair(sc.cap(), sys::SCHED_DEFAULT_WEIGHT, 0, granted(GRANT_SCHED)).ok().map(|()| sc));
         let program = Program {
             grants: &grants,
             args: [
@@ -1210,6 +1201,8 @@ impl Manager {
                 display[2],
             ],
             aspace_bits: 18,
+            space_bits: 10,
+            stack_bits: 18,
             events: Some(events.cap()),
             sched: sched.as_ref().map(OwnedObject::cap),
             log,
@@ -1516,7 +1509,6 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
         next_line: info.msi_first as u32,
         free_lines: Vec::new(),
         next_id: 0,
-        next_cpu: 0,
         listing: Vec::new(),
         described: silica_rt::alloc::string::String::new(),
         ports: Vec::new(),

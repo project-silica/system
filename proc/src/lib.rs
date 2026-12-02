@@ -25,8 +25,7 @@ pub mod root;
 pub const INFO_VADDR: usize = 0x7F00_0000_0000;
 /// Where a child's first IPC buffer is mapped.
 pub const IPC_VADDR: usize = 0x7F00_0001_0000;
-/// The lowest address of a child's first stack (256 KiB: a generated
-/// protocol client alone takes 8 KiB).
+/// The lowest address of a child's first stack.
 pub const STACK_VADDR: usize = 0x7F00_0010_0000;
 const STACK_BITS: u8 = 18;
 /// Slots in a child's CapSpace, in bits, unless the program says otherwise.
@@ -353,6 +352,12 @@ pub struct Program<'a> {
     /// (`silica_rt::serving`). What the service manager asks of a program
     /// an update installed.
     pub says_serving: Option<(Cap, u64)>,
+    /// Size of the child's initial stack in bits (default 18 = 256 KiB;
+    /// small helper programs may pass as low as 12 = 4 KiB).
+    pub stack_bits: u8,
+    /// Optional pre-loaded read-only image (`Prepared::new`) to share immutable
+    /// `.text`/`.rodata` frames across spawns without copying them.
+    pub prepared: Option<&'a Prepared<'a>>,
 }
 
 impl<'a> Program<'a> {
@@ -375,6 +380,8 @@ impl<'a> Program<'a> {
             sched: None,
             isolated: false,
             says_serving: None,
+            stack_bits: STACK_BITS,
+            prepared: None,
         }
     }
 }
@@ -390,27 +397,146 @@ pub const MAX_SEGMENTS: usize = 16;
 /// range, in file order. What the service manager checks a program sent
 /// to it with before it ends the program it replaces (`update`), and what
 /// `spawn` loads by; fuzzed (`system/proc/fuzz`, target `image`).
-pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
+struct CheckedImage<'a> {
+    elf: Elf<'a>,
+    pages: [(u64, u64); MAX_SEGMENTS],
+    count: usize,
+}
+
+/// Stack-allocated segment page ranges returned by [`check_image_elf`].
+fn check_image_elf<'a>(image: &'a [u8]) -> Result<CheckedImage<'a>, SpawnError> {
     let elf = Elf::parse(image, EM_NATIVE).map_err(SpawnError::Image)?;
-    let mut pages: Vec<(u64, u64)> = Vec::new();
+    let mut pages = [(0u64, 0u64); MAX_SEGMENTS];
+    let mut count = 0usize;
     for seg in elf.segments() {
         if seg.flags & PF_W != 0 && seg.flags & PF_X != 0 {
             return Err(SpawnError::Segment);
         }
         let start = seg.vaddr & !0xFFF;
         let end = seg.vaddr.checked_add(seg.memsz).and_then(|e| e.checked_add(0xFFF)).ok_or(SpawnError::Segment)? & !0xFFF;
-        if end > INFO_VADDR as u64 || pages.len() == MAX_SEGMENTS {
+        if end > INFO_VADDR as u64 || count == MAX_SEGMENTS {
             return Err(SpawnError::Segment);
         }
-        if pages.iter().any(|&(s, e)| start < e && s < end) {
+        if pages[..count].iter().any(|&(s, e)| start < e && s < end) {
             return Err(SpawnError::Segment);
         }
-        pages.push((start, end));
+        pages[count] = (start, end);
+        count += 1;
     }
-    if pages.is_empty() {
+    if count == 0 {
         return Err(SpawnError::Segment);
     }
-    Ok(pages)
+    Ok(CheckedImage { elf, pages, count })
+}
+
+pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
+    let checked = check_image_elf(image)?;
+    Ok(checked.pages[..checked.count].to_vec())
+}
+
+/// Pre-validated ELF image with immutable read-only segments (`.text`,
+/// `.rodata`) loaded once into frames shared read-only across spawns. Keep
+/// `Prepared` alive while children spawned from it run.
+pub struct Prepared<'a> {
+    entry: usize,
+    shared: Vec<SharedFrame>,
+    writable: Vec<WritableChunk<'a>>,
+}
+
+struct SharedFrame {
+    frame: Object,
+    vaddr: usize,
+    rights: Rights,
+}
+
+struct WritableChunk<'a> {
+    vaddr: usize,
+    bits: u8,
+    rights: Rights,
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Prepared<'a> {
+    /// Validate `image` and load its read-only segments once into frames owned
+    /// by this `Prepared`. Writable segments are recorded for per-child copy.
+    pub fn new(p: &Parent, image: &'a [u8]) -> Result<Prepared<'a>, SpawnError> {
+        let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let mut prep = Prepared { entry: elf.entry as usize, shared: Vec::new(), writable: Vec::new() };
+        for (seg, &(start, end)) in elf.segments().zip(&pages[..page_count]) {
+            let writable = seg.flags & PF_W != 0;
+            let rights = Rights(
+                Rights::READ.0 | if writable { Rights::WRITE.0 } else { 0 } | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
+            );
+            let mut at = start;
+            while at < end {
+                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
+                let size = 1u64 << bits;
+                let from = at.max(seg.vaddr);
+                let off = (from - seg.vaddr) as usize;
+                let (data, offset) = if off < seg.data.len() {
+                    let n = (seg.data.len() - off).min((at + size - from) as usize);
+                    (&seg.data[off..off + n], (from - at) as usize)
+                } else {
+                    (&[][..], 0)
+                };
+                if writable {
+                    prep.writable.push(WritableChunk { vaddr: at as usize, bits, rights, data, offset });
+                } else {
+                    let frame = Object::new(ObjectType::Frame, bits)?;
+                    if !data.is_empty() {
+                        if let Err(e) = sys::map(p.aspace, frame.cap(), p.scratch, rw) {
+                            // SAFETY: `frame` was not mapped.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                frame.destroy()
+                            };
+                            return Err(e.into());
+                        }
+                        copy(data, p.scratch + offset);
+                        // SAFETY: nothing else used the scratch mapping.
+                        #[allow(unsafe_code)]
+                        let unmap = unsafe { sys::unmap(frame.cap()) };
+                        if let Err(e) = unmap {
+                            // SAFETY: cleanup on unmap error.
+                            #[allow(unsafe_code)]
+                            unsafe {
+                                frame.destroy()
+                            };
+                            return Err(e.into());
+                        }
+                    }
+                    prep.shared.push(SharedFrame { frame, vaddr: at as usize, rights });
+                }
+                at += size;
+            }
+        }
+        Ok(prep)
+    }
+}
+
+impl Drop for Prepared<'_> {
+    fn drop(&mut self) {
+        for sf in self.shared.drain(..) {
+            // SAFETY: unmapped from the parent when created; destroying it
+            // revokes any derived read-only mappings in children.
+            #[allow(unsafe_code)]
+            unsafe {
+                sf.frame.destroy()
+            };
+        }
+    }
+}
+
+impl core::fmt::Debug for Prepared<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("entry", &self.entry)
+            .field("shared", &self.shared.len())
+            .field("writable", &self.writable.len())
+            .finish()
+    }
 }
 
 /// Start `prog`: its first thread runs from its first instruction, on
@@ -419,7 +545,7 @@ pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
 /// the duration of this call.
 pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     let Program { image, mem_bits, .. } = *prog;
-    if !(8..=20).contains(&prog.space_bits) || prog.options.len() > silica_rt::OPTIONS_MAX {
+    if !(8..=20).contains(&prog.space_bits) || !(12..=20).contains(&prog.stack_bits) || prog.options.len() > silica_rt::OPTIONS_MAX {
         return Err(SpawnError::Kernel(Error::BadArg));
     }
     // Three slots for the child's objects and two to work with.
@@ -460,9 +586,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
 }
 
 fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Program) -> Result<(), SpawnError> {
-    let Program { mem_bits, id, grants, args, space_bits, aspace_bits, isolated, .. } = *prog;
-    let pages = check_image(image)?;
-    let elf = Elf::parse(image, EM_NATIVE).map_err(SpawnError::Image)?;
+    let Program { mem_bits, id, grants, args, space_bits, aspace_bits, isolated, stack_bits, prepared, .. } = *prog;
     // The image's slots follow the grants, from slot 64 at the lowest: the
     // slots from FIRST_GRANT to 64 a parent did not fill stay empty, for
     // capabilities given to the program later (as a supervisor does).
@@ -481,54 +605,108 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
     }
     sys::retype(c.untyped, ObjectType::Thread, 0, p.space, c.thread.0, 1)?;
 
-    // A frame of `bits` filled by `fill` (given the address it is mapped at
-    // in the parent), mapped at `vaddr` in the child, its capability left in
-    // the child's CapSpace at `slot`.
+    // A frame of `bits`, optionally filled via the parent's scratch mapping,
+    // mapped at `vaddr` in the child, its capability left in the child's
+    // CapSpace at `slot`. Zero-only frames (stack, pure BSS) skip parent map/unmap.
     let next_slot = core::cell::Cell::new(first_image_slot);
-    let place = |bits: u8, vaddr: usize, rights: Rights, slot: Option<u64>, fill: &mut dyn FnMut(usize)| -> Result<(), SpawnError> {
-        sys::retype(c.untyped, ObjectType::Frame, bits, p.space, tmp.0, 1)?;
-        sys::map(p.aspace, tmp, p.scratch, rw)?;
-        fill(p.scratch);
-        // SAFETY: nothing but `fill`, which has returned, used the mapping.
-        #[allow(unsafe_code)]
-        unsafe {
-            sys::unmap(tmp)?
+    let place =
+        |bits: u8, vaddr: usize, rights: Rights, slot: Option<u64>, fill: Option<&mut dyn FnMut(usize)>| -> Result<(), SpawnError> {
+            sys::retype(c.untyped, ObjectType::Frame, bits, p.space, tmp.0, 1)?;
+            if let Some(fill) = fill {
+                sys::map(p.aspace, tmp, p.scratch, rw)?;
+                fill(p.scratch);
+                // SAFETY: nothing but `fill`, which has returned, used the mapping.
+                #[allow(unsafe_code)]
+                unsafe {
+                    sys::unmap(tmp)?
+                };
+            }
+            sys::map(c.aspace, tmp, vaddr, rights)
+                .map_err(|e| if e == Error::Overlap || e == Error::BadArg { SpawnError::Segment } else { e.into() })?;
+            let to = slot.unwrap_or_else(|| next_slot.replace(next_slot.get() + 1));
+            if to >= 1 << space_bits {
+                return Err(SpawnError::TooMany);
+            }
+            sys::cap_move(c.space, to, tmp)?;
+            Ok(())
         };
-        sys::map(c.aspace, tmp, vaddr, rights)
-            .map_err(|e| if e == Error::Overlap || e == Error::BadArg { SpawnError::Segment } else { e.into() })?;
-        let to = slot.unwrap_or_else(|| next_slot.replace(next_slot.get() + 1));
-        if to >= 1 << space_bits {
-            return Err(SpawnError::TooMany);
-        }
-        sys::cap_move(c.space, to, tmp)?;
-        Ok(())
-    };
 
-    for (seg, (start, end)) in elf.segments().zip(pages) {
-        let rights = Rights(
-            Rights::READ.0
-                | if seg.flags & PF_W != 0 { Rights::WRITE.0 } else { 0 }
-                | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
-        );
-        // Cover [start, end) with frames: the largest power of two that
-        // fits what is left, up to 1 MiB each.
-        let mut at = start;
-        while at < end {
-            let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
-            let size = 1u64 << bits;
-            place(bits, at as usize, rights, None, &mut |mapped| {
-                // The part of the segment's file bytes that falls in this frame.
+    let entry = if let Some(prep) = prepared {
+        for sf in &prep.shared {
+            let to = next_slot.replace(next_slot.get() + 1);
+            if to >= 1 << space_bits {
+                return Err(SpawnError::TooMany);
+            }
+            sys::cap_derive(p.space, tmp.0, sf.frame.cap(), sf.rights, 0)?;
+            if let Err(e) = sys::map(c.aspace, tmp, sf.vaddr, sf.rights) {
+                // SAFETY: `tmp` holds the derived capability above.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = sys::cap_delete(tmp);
+                }
+                return Err(if e == Error::Overlap || e == Error::BadArg { SpawnError::Segment } else { e.into() });
+            }
+            if let Err(e) = sys::cap_move(c.space, to, tmp) {
+                // SAFETY: `tmp` still holds the derived capability.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = sys::cap_delete(tmp);
+                }
+                return Err(e.into());
+            }
+        }
+        for wc in &prep.writable {
+            if !wc.data.is_empty() {
+                place(
+                    wc.bits,
+                    wc.vaddr,
+                    wc.rights,
+                    None,
+                    Some(&mut |mapped| {
+                        copy(wc.data, mapped + wc.offset);
+                    }),
+                )?;
+            } else {
+                place(wc.bits, wc.vaddr, wc.rights, None, None)?;
+            }
+        }
+        prep.entry
+    } else {
+        let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
+        for (seg, &(start, end)) in elf.segments().zip(&pages[..page_count]) {
+            let rights = Rights(
+                Rights::READ.0
+                    | if seg.flags & PF_W != 0 { Rights::WRITE.0 } else { 0 }
+                    | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
+            );
+            // Cover [start, end) with frames: the largest power of two that
+            // fits what is left, up to 1 MiB each.
+            let mut at = start;
+            while at < end {
+                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
+                let size = 1u64 << bits;
                 let from = at.max(seg.vaddr);
                 let off = (from - seg.vaddr) as usize;
                 if off < seg.data.len() {
                     let n = (seg.data.len() - off).min((at + size - from) as usize);
-                    copy(&seg.data[off..off + n], mapped + (from - at) as usize);
+                    place(
+                        bits,
+                        at as usize,
+                        rights,
+                        None,
+                        Some(&mut |mapped| {
+                            copy(&seg.data[off..off + n], mapped + (from - at) as usize);
+                        }),
+                    )?;
+                } else {
+                    place(bits, at as usize, rights, None, None)?;
                 }
-            })?;
-            at += size;
+                at += size;
+            }
         }
-    }
-    place(STACK_BITS, STACK_VADDR, rw, None, &mut |_| {})?;
+        elf.entry as usize
+    };
+    place(stack_bits, STACK_VADDR, rw, None, None)?;
     // The record itself takes the next slot.
     let first_free = next_slot.get();
     let info = ProcessInfo {
@@ -547,36 +725,44 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
     // random number generator from it and overwrites it (`silica_rt::random`).
     let mut seed = [0u8; 32];
     silica_rt::random::fill(&mut seed);
-    place(12, INFO_VADDR, rw, None, &mut |mapped| {
-        write_info(&info, mapped);
-        write_seed(&seed, mapped + silica_rt::random::SEED_OFFSET);
-        write_options(prog.options, mapped + silica_rt::OPTIONS_OFFSET);
-    })?;
+    place(
+        12,
+        INFO_VADDR,
+        rw,
+        None,
+        Some(&mut |mapped| {
+            write_info(&info, mapped);
+            write_seed(&seed, mapped + silica_rt::random::SEED_OFFSET);
+            write_options(prog.options, mapped + silica_rt::OPTIONS_OFFSET);
+        }),
+    )?;
     seed.fill(0);
 
-    // The IPC buffer: the thread is configured with it while the
-    // capability is still the parent's to name.
+    // The IPC buffer and (optional) badged fault endpoint: configure the
+    // thread in one call while both capabilities are in the parent's slots.
     sys::retype(c.untyped, ObjectType::Frame, 12, p.space, tmp.0, 1)?;
     sys::map(c.aspace, tmp, IPC_VADDR, rw)?;
-    sys::thread_configure(c.thread, c.space, c.aspace, Cap::NONE, tmp)?;
-    sys::cap_move(c.space, slots::IPC_BUFFER.0, tmp)?;
-    // Its faults go to the parent's fault endpoint, badged with its id. The
-    // thread keeps a capability of its own; the working one goes again.
-    if p.fault != Cap::NONE {
-        sys::cap_derive(p.space, tmp.0, p.fault, Rights::WRITE, id | FAULT_BADGE)?;
-        sys::thread_configure(c.thread, Cap::KEEP, Cap::KEEP, tmp, Cap::KEEP)?;
+    sys::cap_move(c.space, slots::UNTYPED.0, own)?;
+    let fault_cap = if p.fault != Cap::NONE {
+        sys::cap_derive(p.space, own.0, p.fault, Rights::WRITE, id | FAULT_BADGE)?;
+        own
+    } else {
+        Cap::NONE
+    };
+    sys::thread_configure(c.thread, c.space, c.aspace, fault_cap, tmp)?;
+    if fault_cap != Cap::NONE {
         // SAFETY: a capability made two lines up, used by nothing else.
         #[allow(unsafe_code)]
         unsafe {
-            sys::cap_delete(tmp)?
+            sys::cap_delete(own)?
         };
     }
+    sys::cap_move(c.space, slots::IPC_BUFFER.0, tmp)?;
 
     // What every program starts with, then what this one was granted.
     sys::cap_duplicate(c.space, slots::THREAD.0, c.thread, Rights::ALL, 0)?;
     sys::cap_duplicate(c.space, slots::SPACE.0, c.space, Rights::ALL, 0)?;
     sys::cap_duplicate(c.space, slots::ASPACE.0, c.aspace, Rights::ALL, 0)?;
-    sys::cap_move(c.space, slots::UNTYPED.0, own)?;
     sys::cap_derive(c.space, slots::PARENT.0, p.exit, Rights::WRITE, id)?;
     if p.debug != Cap::NONE {
         sys::cap_derive(c.space, slots::DEBUG.0, p.debug, Rights::ALL, 0)?;
@@ -624,7 +810,7 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
         // address space, on the stack just mapped there.
         #[allow(unsafe_code)]
         unsafe {
-            sys::thread_start(c.thread, elf.entry as usize, STACK_VADDR + (1 << STACK_BITS), INFO_VADDR as u64, true)
+            sys::thread_start(c.thread, entry, STACK_VADDR + (1 << stack_bits), INFO_VADDR as u64, true)
         }
     })();
     if result.is_err() {

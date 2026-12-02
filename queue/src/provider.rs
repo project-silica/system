@@ -438,6 +438,12 @@ impl<M> Session<M> {
         Ok(())
     }
 
+    /// Whether any connection holds a request that stalled because the
+    /// device was full.
+    pub fn has_stalled(&self) -> bool {
+        self.connections.iter().flatten().any(|c| c.stalled.is_some())
+    }
+
     /// Take requests from every client's ring and start each with `start`,
     /// until the rings are empty (and their clients told this side sleeps)
     /// or `start` says the device is full. `start` is given the record,

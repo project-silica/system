@@ -475,6 +475,7 @@ impl Manager {
             mem_bits: s.memory,
             space_bits: if s.machine { 13 } else { 10 },
             aspace_bits: 18,
+            stack_bits: 18,
             isolated: s.secrets,
             // A program an update installed says when it serves, by a signal
             // on bit 1 + i of the notification this program listens on beside
@@ -1882,11 +1883,25 @@ fn spawn_bench(root: &Root) {
     let parent = &root.parent;
     let Some(image) = ramdisk::find(root.archive, "hello") else { fail!("the ramdisk has no program named hello") };
     let clock = silica_rt::clock();
+    let prepared = match silica_proc::Prepared::new(parent, image) {
+        Ok(p) => p,
+        Err(e) => fail!("cannot prepare hello: {e:?}"),
+    };
     let mut took = Vec::with_capacity(SPAWNS);
     for n in 0..SPAWNS + WARMUP {
         let id = 100;
         let start = clock.now();
-        let child = match spawn(parent, &Program { args: [0, 1, 0, 0, 0, 0, 0, 0], ..Program::new(image, id) }) {
+        let child = match spawn(
+            parent,
+            &Program {
+                args: [0, 1, 0, 0, 0, 0, 0, 0],
+                space_bits: 8,
+                aspace_bits: 15,
+                stack_bits: 14,
+                prepared: Some(&prepared),
+                ..Program::new(image, id)
+            },
+        ) {
             Ok(c) => c,
             Err(e) => fail!("cannot start hello: {e:?}"),
         };

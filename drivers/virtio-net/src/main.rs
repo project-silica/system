@@ -188,35 +188,46 @@ impl silica_net::service::Device for Nic {
     }
 
     fn kick(&mut self) {
-        self.rx.notify();
+        // Notify TX first so an RX refill doorbell never sits on the TX
+        // latency critical path; defer RX notify when the device already holds
+        // plenty of receive buffers (avoiding an MFENCE + device-area read on
+        // every single-frame refill while still notifying promptly when low).
         self.tx.notify();
+        let rx_offered = self.rx_slots.len().saturating_sub(self.rx_free.len());
+        if rx_offered <= 8 || self.rx.pending() >= 8 {
+            self.rx.notify();
+        }
     }
 
     fn signals(&mut self, bits: u64, done: &mut Completions<'_>, link: &mut dyn FnMut(bool)) {
-        loop {
-            match self.rx.pop() {
-                Ok(Some((token, written))) => {
-                    let Some(ticket) = self.rx_slots.get_mut(token as usize).and_then(Option::take) else { continue };
-                    self.rx_free.push(token as u16);
-                    // The header, then the frame; anything shorter is no frame.
-                    match written.checked_sub(HEADER) {
-                        Some(n) if n >= silica_net::HEADER => done(ticket, Ok(n)),
-                        _ => done(ticket, Err(Status::Io)),
+        if bits == 0 || bits & RX != 0 {
+            loop {
+                match self.rx.pop() {
+                    Ok(Some((token, written))) => {
+                        let Some(ticket) = self.rx_slots.get_mut(token as usize).and_then(Option::take) else { continue };
+                        self.rx_free.push(token as u16);
+                        // The header, then the frame; anything shorter is no frame.
+                        match written.checked_sub(HEADER) {
+                            Some(n) if n >= silica_net::HEADER => done(ticket, Ok(n)),
+                            _ => done(ticket, Err(Status::Io)),
+                        }
                     }
+                    Ok(None) => break,
+                    Err(e) => self.give_up(e),
                 }
-                Ok(None) => break,
-                Err(e) => self.give_up(e),
             }
         }
-        loop {
-            match self.tx.pop() {
-                Ok(Some((token, _))) => {
-                    let Some((ticket, _)) = self.tx_slots.get_mut(token as usize).and_then(Option::take) else { continue };
-                    self.tx_free.push(token as u16);
-                    done(ticket, Ok(0));
+        if bits == 0 || bits & TX != 0 {
+            loop {
+                match self.tx.pop() {
+                    Ok(Some((token, _))) => {
+                        let Some((ticket, _)) = self.tx_slots.get_mut(token as usize).and_then(Option::take) else { continue };
+                        self.tx_free.push(token as u16);
+                        done(ticket, Ok(0));
+                    }
+                    Ok(None) => break,
+                    Err(e) => self.give_up(e),
                 }
-                Ok(None) => break,
-                Err(e) => self.give_up(e),
             }
         }
         if bits & CONFIG != 0 {

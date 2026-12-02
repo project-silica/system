@@ -364,17 +364,29 @@ fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
     let clock = silica_rt::clock();
     // virtio-net's are the gated `net_*`; another driver's are named after it.
     let prefix = if driver == "virtio-net" { "net" } else { driver };
+    // Pre-fill the constant 14-byte Ethernet header once; only the 4-byte
+    // sequence number at offset 14 changes per probe.
+    c.put(o, &[0xFF; 6]);
+    c.put(o + 6, &c.mac);
+    c.put(o + 12, &ECHO);
+    let mac0 = u32::from_le_bytes([c.mac[0], c.mac[1], c.mac[2], c.mac[3]]);
+    let mac1 = u16::from_le_bytes([c.mac[4], c.mac[5]]);
+    let echo_ty = u16::from_le_bytes(ECHO);
     let echo = |c: &mut Check, seq: u32| -> Result<(), &'static str> {
-        c.put(o, &[0xFF; 6]);
-        c.put(o + 6, &c.mac);
-        c.put(o + 12, &ECHO);
-        c.put(o + 14, &seq.to_le_bytes());
+        c.m.write16(o + 14, seq as u16);
+        c.m.write16(o + 16, (seq >> 16) as u16);
         c.send(60)
     };
     let back = |seq: u32| {
+        let lo = seq as u16;
+        let hi = (seq >> 16) as u16;
         move |c: &Check, at: usize, n: usize| -> bool {
-            let f = c.get(at, n.min(18));
-            n >= 18 && f[0..6] == c.mac && f[12..14] == ECHO && f[14..18] == seq.to_le_bytes()
+            n >= 18
+                && c.m.read16(at + 14) == lo
+                && c.m.read16(at + 16) == hi
+                && c.m.read16(at + 12) == echo_ty
+                && c.m.read32(at) == mac0
+                && c.m.read16(at + 4) == mac1
         }
     };
     echo(c, 0)?;
@@ -382,13 +394,13 @@ fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
         println!("netcheck: no benchmark echo on this network");
         return Ok(());
     }
-    let mut times = Vec::new();
+    let mut times = Vec::with_capacity(20_000);
     // When each measured round trip started, for where the slow ones fall.
-    let mut starts = Vec::new();
+    let mut starts = Vec::with_capacity(20_000);
     for seq in 1..=22_000u32 {
         let t = clock.now();
         echo(c, seq)?;
-        c.receive(clock.now() + SECOND, &mut back(seq))?;
+        c.receive(t + SECOND, &mut back(seq))?;
         if seq > 2000 {
             times.push(clock.now() - t);
             starts.push(t);
@@ -428,8 +440,9 @@ fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
     let (mut sent, mut done) = (0u64, 0u64);
     let start = clock.now();
     let end = start + SECOND;
-    while clock.now() < end || done < sent {
-        while sent - done < 128 && clock.now() < end {
+    let mut now = start;
+    while now < end || done < sent {
+        while sent - done < 128 && now < end {
             sent += 1;
             let r = Request {
                 op: Op::Transmit,
@@ -441,13 +454,20 @@ fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
             };
             c.nic.submit(&r).map_err(|e| why(e, "cannot send"))?;
         }
-        let got = c.nic.kick_wait(Some(end + SECOND)).map_err(|e| why(e, "a frame was not sent in time"))?;
-        if got.tag > SENT + c.sent {
-            got.result.map_err(|e| why(e, "a frame could not be sent"))?;
-            done += 1;
-        } else if got.tag <= BUFFERS {
-            c.offer(got.tag)?;
+        let mut got = c.nic.kick_wait(Some(end + SECOND)).map_err(|e| why(e, "a frame was not sent in time"))?;
+        loop {
+            if got.tag > SENT + c.sent {
+                got.result.map_err(|e| why(e, "a frame could not be sent"))?;
+                done += 1;
+            } else if got.tag <= BUFFERS {
+                c.offer(got.tag)?;
+            }
+            match c.nic.take_ready().map_err(|e| why(e, "a frame was not sent in time"))? {
+                Some(next) => got = next,
+                None => break,
+            }
         }
+        now = clock.now();
     }
     let ns = clock.now() - start;
     println!("BENCH {prefix}_tx {} frames/s", done * SECOND / ns.max(1));
