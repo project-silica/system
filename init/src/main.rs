@@ -48,7 +48,7 @@
 
 use silica_manifest as manifest;
 
-use libsys::root::{KIND_DEVICE, KIND_FIRMWARE, RootInfo, SLOT_DEVICES, SLOT_FIRST_UNTYPED, SLOT_INFO, SLOT_IRQS};
+use libsys::root::{KIND_DEVICE, KIND_FIRMWARE, RootInfo, SLOT_DEVICES, SLOT_FIRST_UNTYPED, SLOT_INFO, SLOT_IRQS, SLOT_KLOG};
 use libsys::{self as sys, ObjectType, Rights, Wait};
 use manifest::{Cpu, Service, Start};
 use silica_formats::ramdisk;
@@ -149,6 +149,17 @@ enum End {
     Again,
 }
 
+/// Last recorded fault or abnormal exit of a service (`last_crash`, M4-04).
+#[derive(Clone)]
+struct CrashInfo {
+    mono_ns: u64,
+    instance_gen: u32,
+    cause: u32,
+    ip: u64,
+    addr: u64,
+    summary: String,
+}
+
 /// A service and what it is now.
 struct Running {
     child: Option<Child>,
@@ -179,6 +190,8 @@ struct Running {
     /// Its key (`key`): made at boot from the machine's secret and its
     /// name, lent read-only at every start; `None` without either.
     key: Option<silica_rt::mem::Memory>,
+    /// Last recorded fault or non-zero exit for `last_crash`.
+    last_crash: Option<CrashInfo>,
 }
 
 /// The machine's hardware watchdog (`silica.watchdog.Device`), which the
@@ -448,6 +461,11 @@ impl Manager {
                 });
             }
             args[0] = (log.rings.len() + log.given.len()) as u64;
+            // Read-only kernel log ring frame (`SLOT_KLOG`, C30), if present.
+            if matches!(sys::inspect_slot(sys::Cap(libsys::root::SLOT_CAPSPACE), SLOT_KLOG), Ok(Some(_))) {
+                args[1] = grants.len() as u64;
+                grants.push(Grant::lend(sys::Cap(SLOT_KLOG), Rights::READ));
+            }
         }
         if s.machine {
             let info = self.info;
@@ -642,6 +660,24 @@ impl Manager {
         // Memory a peer lent it and took back: it carries on, on zeros.
         if fault && self.running[i].child.as_mut().is_some_and(|c| c.answer_peer_fault(m)) {
             return None;
+        }
+        if fault {
+            let cause = m.info.label().saturating_sub(sys::FAULT_LABEL) as u32;
+            let ip = m.words[0];
+            let addr = m.words[1];
+            let mono_ns = silica_rt::clock().now();
+            let inst_gen = self.running[i].starts as u32;
+            let summary = silica_rt::alloc::format!("fault cause={cause} ip={ip:#x} addr={addr:#x}");
+            println!("AUDIT: init crash service={} gen={} {}", self.services[i].name, inst_gen, summary);
+            self.running[i].last_crash = Some(CrashInfo { mono_ns, instance_gen: inst_gen, cause, ip, addr, summary });
+        } else if let End::Status(s) = how
+            && s != 0
+        {
+            let mono_ns = silica_rt::clock().now();
+            let inst_gen = self.running[i].starts as u32;
+            let summary = silica_rt::alloc::format!("exit status={s}");
+            println!("AUDIT: init crash service={} gen={} {}", self.services[i].name, inst_gen, summary);
+            self.running[i].last_crash = Some(CrashInfo { mono_ns, instance_gen: inst_gen, cause: s as u32, ip: 0, addr: 0, summary });
         }
         let child = self.running[i].child.take()?;
         self.end(i, child);
@@ -1312,8 +1348,10 @@ impl Manager {
         }
         if freeze {
             println!("init: remote management frozen (every owner capability kernel-revoked, minted again read-only)");
+            println!("AUDIT: init policy freeze_remote");
         } else {
             println!("init: remote management unfrozen");
+            println!("AUDIT: init policy unfreeze_remote");
         }
     }
 }
@@ -1333,6 +1371,7 @@ impl manager::Server<Handle> for Manager {
         }
         self.stop(i);
         println!("init: {name} stopped, as asked");
+        println!("AUDIT: init stop service={name}");
         Ok(manager::StopReply {})
     }
 
@@ -1345,6 +1384,7 @@ impl manager::Server<Handle> for Manager {
         self.end(i, child);
         Manager::start(self, i).map_err(|_| manager::Error::Refused)?;
         println!("init: {name} restarted, as asked");
+        println!("AUDIT: init restart service={name}");
         Ok(manager::RestartReply {})
     }
 
@@ -1365,6 +1405,7 @@ impl manager::Server<Handle> for Manager {
             self.running[i].stopped = false;
             Manager::start(self, i).map_err(|_| manager::Error::Refused)?;
             println!("init: {name} started, as asked");
+            println!("AUDIT: init start service={name}");
         }
         Ok(manager::StartReply {})
     }
@@ -1552,6 +1593,25 @@ impl manager::Server<Handle> for Manager {
         }
     }
 
+    fn last_crash<'a>(&'a mut self, name: &str) -> Result<manager::LastCrashReply<'a>, manager::Error> {
+        self.may(scope::SYSTEM_OBSERVE)?;
+        let i = self.services.iter().position(|s| s.name == name).ok_or(manager::Error::NoSuchService)?;
+        let svc_name = self.services[i].name;
+        let record = match &self.running[i].last_crash {
+            Some(c) => manager::CrashRecord {
+                name: svc_name,
+                mono_ns: c.mono_ns,
+                instance_gen: c.instance_gen,
+                cause: c.cause,
+                ip: c.ip,
+                addr: c.addr,
+                summary: &c.summary,
+            },
+            None => manager::CrashRecord { name: svc_name, mono_ns: 0, instance_gen: 0, cause: 0, ip: 0, addr: 0, summary: "" },
+        };
+        Ok(manager::LastCrashReply { record })
+    }
+
     fn add_log(&mut self, name: &str, ring: Handle) -> Result<manager::AddLogReply<Handle>, manager::Error> {
         self.may(scope::SYSTEM_LOGS)?;
         let c = (self.caller & 0xFFFF_FFFF) as usize;
@@ -1696,6 +1756,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             program: None,
             trial: None,
             hash: None,
+            last_crash: None,
             files: s.files.iter().map(|f| file_frame(root.archive, s.name, f)).collect(),
             key: if !s.key {
                 None

@@ -207,6 +207,39 @@ impl Shell {
                     None => self.out.push_str("usage: policy [status|freeze|unfreeze]\n"),
                 }
             }
+            "crash" => {
+                if arg.is_empty() {
+                    self.out.push_str("usage: crash <service>\n");
+                } else {
+                    match self.system.last_crash(arg) {
+                        Ok(r) => {
+                            let c = r.record;
+                            if json {
+                                let _ = write!(self.out, "{{\"name\":",);
+                                push_json_str(&mut self.out, c.name);
+                                let _ = write!(
+                                    self.out,
+                                    ",\"mono_ns\":{},\"instance_gen\":{},\"cause\":{},\"ip\":{},\"addr\":{},\"summary\":",
+                                    c.mono_ns, c.instance_gen, c.cause, c.ip, c.addr
+                                );
+                                push_json_str(&mut self.out, c.summary);
+                                self.out.push_str("}\n");
+                            } else if c.mono_ns == 0 {
+                                let _ = writeln!(self.out, "{}: no crash recorded", c.name);
+                            } else {
+                                let _ = writeln!(
+                                    self.out,
+                                    "{}: gen={} mono_ns={} cause={} ip={:#x} addr={:#x} ({})",
+                                    c.name, c.instance_gen, c.mono_ns, c.cause, c.ip, c.addr, c.summary
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let _ = writeln!(self.out, "crash: {e:?}");
+                        }
+                    }
+                }
+            }
             "logs" => match self.log.read_records(arg, 1, 0, 32) {
                 Ok(r) => {
                     if json {

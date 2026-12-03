@@ -27,6 +27,7 @@
 #![no_std]
 #![no_main]
 
+use libsys::root::{KLOG_BITS, KLOG_DATA, KLOG_HEADER, KLOG_MAGIC};
 use silica_idl_rt::{Array, CapList};
 use silica_protocols::log::reader::{self as proto, Error, ReadReply, SourcesReply};
 use silica_protocols::paging;
@@ -118,8 +119,48 @@ fn infer_level(msg: &str) -> proto::Level {
     }
 }
 
+struct Synthetic {
+    name: &'static str,
+    kept: VecDeque<u8>,
+    written: u64,
+    line_buf: Vec<u8>,
+}
+
+impl Synthetic {
+    fn new(name: &'static str) -> Self {
+        Self { name, kept: VecDeque::new(), written: 0, line_buf: Vec::new() }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.written = self.written.saturating_add(bytes.len() as u64);
+        for &b in bytes {
+            if self.kept.len() == KEPT {
+                self.kept.pop_front();
+            }
+            self.kept.push_back(b);
+        }
+    }
+}
+
+fn hex8(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(16);
+    for &b in &bytes[..8] {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0xf) as usize] as char);
+    }
+    s
+}
+
 struct Log {
     sources: Vec<Source>,
+    /// Read-only kernel log ring (`SLOT_KLOG`, C30) and our byte cursor.
+    klog: Option<(silica_rt::mmio::Mmio, u64)>,
+    kernel_src: Synthetic,
+    /// Tamper-evident hash-chained audit ring (writable only by trusted `init`/`remote` `AUDIT:` lines).
+    audit_src: Synthetic,
+    audit_prev: [u8; 32],
+    audit_seq: u64,
     /// Global ring of structured records across all sources (bounded by `MAX_RECORD_BYTES`).
     records: VecDeque<OwnedRecord>,
     record_bytes: usize,
@@ -148,6 +189,7 @@ impl Log {
     /// service starts on a fresh line, as the kernel does for its writers
     /// (to the kernel, all of this is one writer).
     fn drain(&mut self) {
+        self.drain_klog();
         // A round takes at most a ring's worth from each source, so one
         // that writes without pause cannot keep the others waiting, and a
         // few rounds at a time, so it cannot keep callers (the
@@ -164,6 +206,89 @@ impl Log {
             }
         }
         self.save();
+    }
+
+    /// Drain new bytes from the read-only kernel log ring (`SLOT_KLOG`) into
+    /// the synthetic `"kernel"` source without echoing back to serial console.
+    fn drain_klog(&mut self) {
+        let Some((mmio, tail)) = &mut self.klog else { return };
+        if mmio.read64(0) != KLOG_MAGIC {
+            return;
+        }
+        let cap = (mmio.read32(8) as usize).min(KLOG_DATA);
+        if cap == 0 {
+            return;
+        }
+        let head = mmio.read64(16);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        if head <= *tail {
+            return;
+        }
+        let start = (*tail).max(head.saturating_sub(cap as u64));
+        let mut rem = (head - start) as usize;
+        let mut pos = start;
+        let mut out = Vec::with_capacity(rem.min(4096));
+        let mut chunk_buf = [0u8; 512];
+        while rem > 0 {
+            let off = (pos % cap as u64) as usize;
+            let n = rem.min(cap - off).min(chunk_buf.len());
+            mmio.read_bytes(KLOG_HEADER + off, &mut chunk_buf[..n]);
+            out.extend_from_slice(&chunk_buf[..n]);
+            pos = pos.wrapping_add(n as u64);
+            rem -= n;
+        }
+        *tail = head;
+        self.kernel_src.push_bytes(&out);
+        let mono_ns = silica_rt::clock().now();
+        let wall_ns = silica_rt::time::now().map_or(0, |w| w.ns);
+        let mut completed = Vec::new();
+        for &b in &out {
+            if b == b'\n' {
+                if !self.kernel_src.line_buf.is_empty() {
+                    let raw = String::from_utf8_lossy(&self.kernel_src.line_buf);
+                    completed.push(String::from(silica_rt::text::printable(&raw)));
+                    self.kernel_src.line_buf.clear();
+                }
+            } else if b != b'\r' && self.kernel_src.line_buf.len() < MAX_RECORD_LINE {
+                self.kernel_src.line_buf.push(b);
+            }
+        }
+        for msg in completed {
+            let level = infer_level(&msg);
+            self.push_structured(mono_ns, wall_ns, 1, level, String::from("kernel"), msg);
+        }
+    }
+
+    fn push_structured(&mut self, mono_ns: u64, wall_ns: u64, instance_gen: u32, level: proto::Level, source: String, msg: String) {
+        self.next_seq += 1;
+        let rec = OwnedRecord { seq: self.next_seq, mono_ns, wall_ns, instance_gen, level, source, msg };
+        self.record_bytes += rec.approx_bytes();
+        self.records.push_back(rec);
+        while self.record_bytes > MAX_RECORD_BYTES
+            && let Some(old) = self.records.pop_front()
+        {
+            self.record_bytes = self.record_bytes.saturating_sub(old.approx_bytes());
+            self.dropped_records += 1;
+        }
+    }
+
+    /// Append a tamper-evident, BLAKE2s-256 hash-chained audit record.
+    /// Only called for `AUDIT: ` lines emitted by trusted system sources (`init`, `remote`).
+    fn record_audit(&mut self, origin: &str, event: &str, mono_ns: u64, wall_ns: u64) {
+        self.audit_seq += 1;
+        let hash = silica_crypto::blake2s::hash(&[
+            &self.audit_prev,
+            &self.audit_seq.to_le_bytes(),
+            &mono_ns.to_le_bytes(),
+            origin.as_bytes(),
+            event.as_bytes(),
+        ]);
+        let line =
+            silica_rt::alloc::format!("seq={} prev={} hash={} [{}] {}", self.audit_seq, hex8(&self.audit_prev), hex8(&hash), origin, event);
+        self.audit_prev = hash;
+        self.audit_src.push_bytes(line.as_bytes());
+        self.audit_src.push_bytes(b"\n");
+        self.push_structured(mono_ns, wall_ns, 1, proto::Level::Info, String::from("audit"), line);
     }
 
     /// Keep `open` and `cut`, and their lines, in the kept page: what the
@@ -290,17 +415,13 @@ impl Log {
             }
         }
         for msg in completed {
-            self.next_seq += 1;
-            let level = infer_level(&msg);
-            let rec = OwnedRecord { seq: self.next_seq, mono_ns, wall_ns, instance_gen, level, source: source_name.clone(), msg };
-            self.record_bytes += rec.approx_bytes();
-            self.records.push_back(rec);
-            while self.record_bytes > MAX_RECORD_BYTES
-                && let Some(old) = self.records.pop_front()
+            if (source_name == "init" || source_name == "remote")
+                && let Some(event) = msg.strip_prefix("AUDIT: ")
             {
-                self.record_bytes = self.record_bytes.saturating_sub(old.approx_bytes());
-                self.dropped_records += 1;
+                self.record_audit(&source_name, event, mono_ns, wall_ns);
             }
+            let level = infer_level(&msg);
+            self.push_structured(mono_ns, wall_ns, instance_gen, level, source_name.clone(), msg);
         }
     }
 
@@ -377,6 +498,10 @@ impl Log {
             // next change.
             let Some((ring, mapped)) = ring_in(ring_slot(entry)) else { continue };
             let name = String::from_utf8_lossy(&name[..n]).into_owned();
+            // Never allow any service ring to shadow the reserved kernel or audit sources.
+            if name == "kernel" || name == "audit" {
+                continue;
+            }
             match known {
                 // Read on from the new ring under the same source, its text kept.
                 Some(i) if self.sources[i].name == name => {
@@ -405,8 +530,19 @@ impl Log {
         }
     }
 
-    fn source(&self, name: &str) -> Result<&Source, Error> {
-        self.sources.iter().find(|s| s.name == name).ok_or(Error::NoSuchSource)
+    fn source_exists(&self, name: &str) -> bool {
+        (name == "kernel" && self.klog.is_some()) || name == "audit" || self.sources.iter().any(|s| s.name == name)
+    }
+
+    fn source_kept(&self, name: &str) -> Result<(&VecDeque<u8>, u64), Error> {
+        if name == "kernel" && self.klog.is_some() {
+            return Ok((&self.kernel_src.kept, self.kernel_src.written));
+        }
+        if name == "audit" {
+            return Ok((&self.audit_src.kept, self.audit_src.written));
+        }
+        let s = self.sources.iter().find(|s| s.name == name).ok_or(Error::NoSuchSource)?;
+        Ok((&s.kept, s.written))
     }
 }
 
@@ -425,12 +561,20 @@ impl Log {
             }
         };
         self.drain();
+        let mut all: Vec<(&str, u64)> = Vec::with_capacity(self.sources.len() + 2);
+        if self.klog.is_some() {
+            all.push((self.kernel_src.name, self.kernel_src.written));
+        }
+        all.push((self.audit_src.name, self.audit_src.written));
+        for s in &self.sources {
+            all.push((&s.name, s.written));
+        }
         let mut page: Vec<proto::Source<'_>> = Vec::new();
         let next = paging::part(
-            &self.sources,
+            &all,
             req.from,
-            |s| paging::record(paging::text(s.name.len()) + 8),
-            |s| page.push(proto::Source { name: &s.name, written: s.written }),
+            |&(name, _)| paging::record(paging::text(name.len()) + 8),
+            |&(name, written)| page.push(proto::Source { name, written }),
         );
         let msg = SourcesReply { sources: Array::new(&page), next };
         match msg.encode_message(reply, reply_caps) {
@@ -453,7 +597,7 @@ impl Log {
             }
         };
         self.drain();
-        if !req.source.is_empty() && self.source(req.source).is_err() {
+        if !req.source.is_empty() && !self.source_exists(req.source) {
             return encode_error_reply(reply, reply_caps, proto::ReadRecordsRequest::ORDINAL, proto::VERSION, &Error::NoSuchSource)
                 .unwrap_or(0);
         }
@@ -515,12 +659,12 @@ impl proto::Server<Handle> for Log {
 
     fn read<'a>(&'a mut self, name: &str, from: u64) -> Result<ReadReply<'a>, Error> {
         self.drain();
-        let s = self.source(name)?;
-        let oldest = s.written - s.kept.len() as u64;
-        let start = from.clamp(oldest, s.written);
+        let (kept, written) = self.source_kept(name)?;
+        let oldest = written - kept.len() as u64;
+        let start = from.clamp(oldest, written);
         let skip = (start - oldest) as usize;
         const PAGE_BYTES: usize = 3000;
-        let bytes: Vec<u8> = s.kept.iter().skip(skip).take(PAGE_BYTES + 3).copied().collect();
+        let bytes: Vec<u8> = kept.iter().skip(skip).take(PAGE_BYTES + 3).copied().collect();
         silica_rt::log::read_text(&bytes, PAGE_BYTES, &mut self.text);
         let next = start + self.text.len() as u64;
         Ok(ReadReply { text: &self.text, next })
@@ -597,8 +741,14 @@ fn main(info: &'static ProcessInfo) -> i64 {
             return 1;
         }
     };
+    let klog = if info.args[1] != 0 { mem::peer(grant(info.args[1]), KLOG_BITS, Rights::READ).ok().map(|m| (m, 0u64)) } else { None };
     let mut log = Log {
         sources: Vec::new(),
+        klog,
+        kernel_src: Synthetic::new("kernel"),
+        audit_src: Synthetic::new("audit"),
+        audit_prev: [0u8; 32],
+        audit_seq: 0,
         records: VecDeque::new(),
         record_bytes: 0,
         next_seq: 0,
