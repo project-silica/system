@@ -7,8 +7,13 @@ use silica_rt::mmio::Mmio;
 
 /// The vendor ID a function that is not there reads as.
 pub const NO_DEVICE: u16 = 0xFFFF;
+/// Capability ID: MSI (PCI 3.0 §6.8.1).
+pub const CAP_MSI: u8 = 0x05;
 /// Capability ID: MSI-X.
 pub const CAP_MSIX: u8 = 0x11;
+/// Signal bit delivered on `slots::EVENTS` when `devmgr` binds a single-vector
+/// PCI MSI interrupt (for devices without MSI-X, such as ICH9 AHCI).
+pub const MSI_SIGNAL: u64 = 1 << 1;
 /// Capability ID: vendor-specific (virtio's structures).
 pub const CAP_VENDOR: u8 = 0x09;
 /// Capability ID: PCI Express.
@@ -31,6 +36,15 @@ pub struct Bar {
     pub base: u64,
     /// Size in bits.
     pub bits: u8,
+}
+
+/// Where a function's MSI capability is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Msi {
+    /// Offset of the capability in configuration space.
+    pub cap: usize,
+    /// Whether the capability carries a 64-bit message address.
+    pub is_64bit: bool,
 }
 
 /// Where a function's MSI-X table is.
@@ -103,6 +117,15 @@ impl Config {
             at = self.0.read8(here + 1) as usize & !3;
             Some((id, here))
         })
+    }
+
+    /// The function's MSI capability (PCI 3.0 §6.8.1), if present and in bounds.
+    pub fn msi(&self) -> Option<Msi> {
+        let (_, cap) = self.capabilities().find(|(id, at)| *id == CAP_MSI && at + 12 <= self.0.len())?;
+        let ctrl = self.0.read16(cap + 2);
+        let is_64bit = ctrl & (1 << 7) != 0;
+        let need = if is_64bit { 16 } else { 12 };
+        (cap + need <= self.0.len()).then_some(Msi { cap, is_64bit })
     }
 
     /// The function's MSI-X capability, if it has one whose eight bytes lie

@@ -107,7 +107,10 @@
 //! turns off) is ended here: the service flushes the device's write cache
 //! with a request of its own, then calls [`Device::shutdown`] and exits 0.
 
-use crate::device::{self, AddMemoryReply, ConnectReply, Error, Info, InfoReply, NarrowReply, RemoveMemoryReply, TraceReply};
+use crate::device::{
+    self, AddMemoryReply, ConnectReply, Error, Info, InfoReply, NamespacesReply, NarrowReply, OpenNamespaceReply, RemoveMemoryReply,
+    TraceReply,
+};
 use crate::{Op, Request, Status};
 use silica_idl_rt::CapList;
 use silica_queue::Refused;
@@ -146,8 +149,26 @@ pub trait Device {
     /// What a mapping of a client's frame is to the driver.
     type Mapping;
 
-    /// What the device is.
+    /// What the device is (its default/primary namespace).
     fn info(&self) -> Info;
+
+    /// Active namespace identifiers exposed by this controller.
+    /// Single-namespace block devices return `&[1]`.
+    fn namespaces(&self) -> &[u32] {
+        &[1]
+    }
+
+    /// Geometry and properties of namespace `nsid`.
+    fn namespace_info(&self, nsid: u32) -> Option<Info> {
+        (nsid == 1).then(|| self.info())
+    }
+
+    /// Start `request` on namespace `nsid` (already checked against that
+    /// namespace's geometry and the client's window). Single-namespace drivers
+    /// implement [`Device::start`] and inherit this default.
+    fn start_ns(&mut self, _nsid: u32, request: &Request, address: u64, ticket: Ticket) -> Result<(), Refusal> {
+        self.start(request, address, ticket)
+    }
 
     /// Let the device reach `frame` (`2^bits` bytes of a client's memory),
     /// for writing too with `writable`. Returns the address the device
@@ -204,7 +225,7 @@ impl<D: Device> Mapper for Map<'_, D> {
             Error::BadMemory => Refused::BadMemory,
             Error::InUse => Refused::InUse,
             Error::Outside => Refused::Outside,
-            Error::NoRoom | Error::NoSuchRequest | Error::Unknown(_) => Refused::NoRoom,
+            Error::NoRoom | Error::NoSuchRequest | Error::NoSuchNamespace | Error::Unknown(_) => Refused::NoRoom,
         })
     }
     fn unmap(&mut self, mapping: D::Mapping) {
@@ -308,6 +329,8 @@ struct Window {
     owner: u64,
     first: u64,
     blocks: u64,
+    /// Namespace identifier this window addresses.
+    nsid: u32,
     /// The first window it lies under (`None`: it is one).
     under: Option<usize>,
     /// A first window: how many windows lie under it now.
@@ -353,6 +376,15 @@ impl Windows {
         }
         let at = usize::try_from(badge - NARROWED).ok();
         at.and_then(|k| self.all.get(k)).and_then(Option::as_ref).map_or((0, 0), |w| (w.first, w.blocks))
+    }
+
+    /// Namespace ID addressed by `badge` (`default_nsid` for whole-device badges).
+    fn nsid(&self, badge: u64, default_nsid: u32) -> u32 {
+        if badge < NARROWED {
+            return default_nsid;
+        }
+        let at = usize::try_from(badge - NARROWED).ok();
+        at.and_then(|k| self.all.get(k)).and_then(Option::as_ref).map_or(default_nsid, |w| w.nsid)
     }
 }
 
@@ -451,14 +483,14 @@ impl<D: Device> Service<D> {
         self.next_flush();
         let (session, device, windows, flushes) = (&mut self.session, &mut self.device, &self.windows, &mut self.flushes);
         let (traces, next_trace) = (&mut self.traces, &mut self.next_trace);
-        let info = device.info();
+        let default_nsid = device.namespaces().first().copied().unwrap_or(1);
         let clock = silica_rt::clock();
         let broken = session.take(|raw, ticket, region, client| {
             let traced = ticket.tag() & TRACED != 0;
             if traced {
                 traces[*next_trace] = Trace { client, tag: ticket.tag(), ticket: None, taken: clock.now(), started: 0, done: 0 };
             }
-            let r = Service::<D>::check_and_start(device, windows, flushes, &info, raw, ticket, region, client);
+            let r = Service::<D>::check_and_start(device, windows, flushes, default_nsid, raw, ticket, region, client);
             if traced {
                 if let Ok(t) = r {
                     traces[*next_trace].started = clock.now();
@@ -482,7 +514,7 @@ impl<D: Device> Service<D> {
         device: &mut D,
         windows: &Windows,
         flushes: &mut Flushes,
-        info: &Info,
+        default_nsid: u32,
         raw: &silica_queue::Raw,
         ticket: Ticket,
         region: Option<provider::Region>,
@@ -490,7 +522,9 @@ impl<D: Device> Service<D> {
     ) -> Result<Ticket, provider::Refusal> {
         let invalid = provider::Refusal::Fail(Status::Invalid as u32);
         let r = Request::decode(raw).ok_or(invalid)?;
-        let (first, blocks) = windows.reach(client, info);
+        let nsid = windows.nsid(client, default_nsid);
+        let info = device.namespace_info(nsid).ok_or(invalid)?;
+        let (first, blocks) = windows.reach(client, &info);
         if r.op == Op::Flush {
             // A flush uses no memory, and reaches the whole device's cache:
             // the device is asked only when a write needs it (`Flushes`).
@@ -510,7 +544,7 @@ impl<D: Device> Service<D> {
                 }
                 return Ok(ticket);
             }
-            device.start(&r, 0, ticket)?;
+            device.start_ns(nsid, &r, 0, ticket)?;
             flushes.on_device = Some(ticket);
             flushes.dirty = false;
             return Ok(ticket);
@@ -530,7 +564,7 @@ impl<D: Device> Service<D> {
         let ticket = if r.op == Op::Write { ticket.marked() } else { ticket };
         // The device's own numbering.
         let on_device = Request { block: first + r.block, ..r };
-        device.start(&on_device, m.address + r.offset as u64, ticket)?;
+        device.start_ns(nsid, &on_device, m.address + r.offset as u64, ticket)?;
         Ok(ticket)
     }
 
@@ -812,20 +846,59 @@ impl<D: Device> Service<D> {
     }
 
     /// A capability derived from window `k`'s, for its next holder.
-    fn give_window(&self, k: usize) -> Result<NarrowReply<Handle>, Error> {
+    fn give_window(&self, k: usize) -> Result<Handle, Error> {
         let keep = self.windows.all[k].as_ref().ok_or(Error::NoRoom)?.keep.cap();
         let slot = free_slot().ok_or(Error::NoRoom)?;
         if sys::cap_derive(slots::SPACE, slot, keep, Rights(Rights::WRITE.0 | Rights::GRANT.0), 0).is_err() {
             release_slot(slot);
             return Err(Error::NoRoom);
         }
-        Ok(NarrowReply { device: Handle::new(Cap(slot)) })
+        Ok(Handle::new(Cap(slot)))
+    }
+
+    fn alloc_window(&mut self, owner: u64, first: u64, blocks: u64, nsid: u32, under: Option<usize>) -> Result<Handle, Error> {
+        self.room(owner, 1)?;
+        let k = match self.windows.all.iter().position(Option::is_none) {
+            Some(k) => k,
+            None if self.windows.all.len() < WINDOWS_MOST => {
+                self.windows.all.try_reserve(1).map_err(|_| Error::NoRoom)?;
+                self.windows.all.push(None);
+                self.windows.all.len() - 1
+            }
+            None => {
+                if !self.give_back(|_| true) {
+                    return Err(Error::NoRoom);
+                }
+                self.windows.all.iter().position(Option::is_none).ok_or(Error::NoRoom)?
+            }
+        };
+        let keep = match free_slot() {
+            Some(s) => s,
+            None => {
+                self.give_back(|_| true);
+                free_slot().ok_or(Error::NoRoom)?
+            }
+        };
+        let badge = NARROWED + k as u64;
+        if sys::cap_derive(slots::SPACE, keep, self.endpoint, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge).is_err() {
+            release_slot(keep);
+            return Err(Error::NoRoom);
+        }
+        self.windows.all[k] = Some(Window { owner, first, blocks, nsid, under, inner: 0, keep: Handle::new(Cap(keep)) });
+        if let Some(f) = under
+            && let Some(w) = self.windows.all[f].as_mut()
+        {
+            w.inner += 1;
+        }
+        self.give_window(k)
     }
 }
 
 impl<D: Device> device::Server<Handle> for Service<D> {
     fn info(&mut self) -> InfoReply {
-        let mut info = self.device.info();
+        let default_nsid = self.device.namespaces().first().copied().unwrap_or(1);
+        let nsid = self.windows.nsid(self.caller, default_nsid);
+        let mut info = self.device.namespace_info(nsid).unwrap_or_else(|| self.device.info());
         info.blocks = self.windows.reach(self.caller, &info).1;
         InfoReply { info }
     }
@@ -854,8 +927,10 @@ impl<D: Device> device::Server<Handle> for Service<D> {
     /// table runs out, windows nobody holds are given back whoever's they
     /// were.
     fn narrow(&mut self, first: u64, blocks: u64) -> Result<NarrowReply<Handle>, Error> {
-        let info = self.device.info();
+        let default_nsid = self.device.namespaces().first().copied().unwrap_or(1);
         let caller = self.caller;
+        let nsid = self.windows.nsid(caller, default_nsid);
+        let info = self.device.namespace_info(nsid).ok_or(Error::Outside)?;
         let (base, reach) = self.windows.reach(caller, &info);
         if blocks == 0 || first.checked_add(blocks).is_none_or(|end| end > reach) {
             return Err(Error::Outside);
@@ -873,41 +948,27 @@ impl<D: Device> device::Server<Handle> for Service<D> {
                 return Err(Error::NoRoom);
             }
         }
-        self.room(owner, 1)?;
-        // A free index, else a new one, else one nobody holds any more.
-        let k = match self.windows.all.iter().position(Option::is_none) {
-            Some(k) => k,
-            None if self.windows.all.len() < WINDOWS_MOST => {
-                self.windows.all.try_reserve(1).map_err(|_| Error::NoRoom)?;
-                self.windows.all.push(None);
-                self.windows.all.len() - 1
-            }
-            None => {
-                if !self.give_back(|_| true) {
-                    return Err(Error::NoRoom);
-                }
-                self.windows.all.iter().position(Option::is_none).ok_or(Error::NoRoom)?
-            }
-        };
-        let keep = match free_slot() {
-            Some(s) => s,
-            None => {
-                self.give_back(|_| true);
-                free_slot().ok_or(Error::NoRoom)?
-            }
-        };
-        let badge = NARROWED + k as u64;
-        if sys::cap_derive(slots::SPACE, keep, self.endpoint, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge).is_err() {
-            release_slot(keep);
-            return Err(Error::NoRoom);
+        let device = self.alloc_window(owner, first, blocks, nsid, under)?;
+        Ok(NarrowReply { device })
+    }
+
+    fn namespaces(&mut self) -> NamespacesReply<'_> {
+        if self.caller >= NARROWED {
+            return NamespacesReply { ids: silica_idl_rt::Array::new(&[]) };
         }
-        self.windows.all[k] = Some(Window { owner, first, blocks, under, inner: 0, keep: Handle::new(Cap(keep)) });
-        if let Some(f) = under
-            && let Some(w) = self.windows.all[f].as_mut()
-        {
-            w.inner += 1;
+        NamespacesReply { ids: silica_idl_rt::Array::new(self.device.namespaces()) }
+    }
+
+    fn open_namespace(&mut self, nsid: u32) -> Result<OpenNamespaceReply<Handle>, Error> {
+        // A capability already narrowed to a partition or namespace cannot
+        // escape to another namespace on the controller.
+        if self.caller >= NARROWED {
+            return Err(Error::Outside);
         }
-        self.give_window(k)
+        let info = self.device.namespace_info(nsid).ok_or(Error::NoSuchNamespace)?;
+        let owner = self.windows.owner(self.caller);
+        let device = self.alloc_window(owner, 0, info.blocks, nsid, None)?;
+        Ok(OpenNamespaceReply { device })
     }
 
     fn connect(&mut self, rings: Handle, completions: Handle) -> Result<ConnectReply<Handle>, Error> {

@@ -1,0 +1,32 @@
+[package]
+name = "tpm2"
+description = "TPM 2.0 CRB MMIO driver: PCR measurement, hardware RNG, sealing, and attestation as silica.tpm.Device."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.silica]
+drivers = ["acpi TPM2"]
+dma = false
+
+[lib]
+path = "src/lib.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "tpm2"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-driver = { workspace = true }
+silica-protocols = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-crypto = { workspace = true }
+
+[lints]
+workspace = true

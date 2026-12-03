@@ -68,6 +68,11 @@ pub mod watchdog {
     include!(concat!(env!("OUT_DIR"), "/silica_watchdog_device.rs"));
 }
 
+/// `silica.tpm.Device`.
+pub mod tpm {
+    include!(concat!(env!("OUT_DIR"), "/silica_tpm_device.rs"));
+}
+
 /// `silica.net.Tcp`.
 pub mod net {
     include!(concat!(env!("OUT_DIR"), "/silica_net_tcp.rs"));
@@ -159,6 +164,8 @@ pub mod scope {
     /// partitions for its clients so each client's use of a disk is its
     /// own at the driver, not the block server's for all of them together.
     pub const DEVICE_DELEGATE: u64 = 1 << 9;
+    /// `silica.device.Manager`: `list`, `open` and `watch` of TPM 2.0 devices.
+    pub const DEVICE_TPM: u64 = 1 << 10;
 
     /// `silica.block.Partitions`: `list`.
     pub const PARTITIONS_LIST: u64 = 1 << 0;

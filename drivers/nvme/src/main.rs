@@ -315,7 +315,10 @@ struct Disk {
     info: Info,
     regs: Mmio,
     nsid: u32,
-    block_bits: u32,
+    /// Active namespace IDs served by this controller (first is the default).
+    ns_ids: Vec<u32>,
+    /// Per-namespace geometry `(nsid, block_bits, Info)`.
+    ns_list: Vec<(u32, u32, Info)>,
     io: Queue,
     /// One PRP list per command identifier, read by the device.
     prp: DmaMemory,
@@ -346,11 +349,11 @@ struct Disk {
 impl Disk {
     /// The PRP entries of `blocks` blocks at device address `address`, the
     /// list (if one is needed) written in command `cid`'s place.
-    fn prps(&self, cid: u16, address: u64, blocks: u32) -> Option<(u64, u64)> {
-        if blocks == 0 || blocks > self.info.max_blocks || address & 3 != 0 {
+    fn prps(&self, cid: u16, address: u64, blocks: u32, max_blocks: u32, block_bits: u32) -> Option<(u64, u64)> {
+        if blocks == 0 || blocks > max_blocks || address & 3 != 0 {
             return None;
         }
-        let end = address.checked_add((blocks as u64) << self.block_bits)?;
+        let end = address.checked_add((blocks as u64) << block_bits)?;
         let second = (address | (PAGE - 1)).checked_add(1)?;
         if end <= second {
             return Some((address, 0));
@@ -385,6 +388,14 @@ impl BlockDevice for Disk {
         self.info.clone()
     }
 
+    fn namespaces(&self) -> &[u32] {
+        &self.ns_ids
+    }
+
+    fn namespace_info(&self, nsid: u32) -> Option<Info> {
+        self.ns_list.iter().find(|(id, _, _)| *id == nsid).map(|(_, _, info)| info.clone())
+    }
+
     fn map(&mut self, frame: Cap, bits: u8, writable: bool) -> Result<(u64, Shared), Error> {
         let s = self.dma.share(frame, bits, writable).map_err(|_| Error::NoRoom)?;
         Ok((s.address, s))
@@ -395,13 +406,21 @@ impl BlockDevice for Disk {
     }
 
     fn start(&mut self, request: &Request, address: u64, ticket: Ticket) -> Result<(), Refusal> {
+        self.start_ns(self.nsid, request, address, ticket)
+    }
+
+    fn start_ns(&mut self, nsid: u32, request: &Request, address: u64, ticket: Ticket) -> Result<(), Refusal> {
+        let Some(&(_, block_bits, ref info)) = self.ns_list.iter().find(|(id, _, _)| *id == nsid) else {
+            return Err(Refusal::Fail(Status::Invalid));
+        };
+        let max_blocks = info.max_blocks;
         if self.io.full() {
             return Err(Refusal::Busy);
         }
         let Some(cid) = self.free.pop() else { return Err(Refusal::Busy) };
         let (opcode, prp1, prp2) = match request.op {
             Op::Flush => (IO_FLUSH, 0, 0),
-            Op::Read | Op::Write => match self.prps(cid, address, request.blocks) {
+            Op::Read | Op::Write => match self.prps(cid, address, request.blocks, max_blocks, block_bits) {
                 Some((a, b)) => (if matches!(request.op, Op::Read) { IO_READ } else { IO_WRITE }, a, b),
                 None => {
                     self.free.push(cid);
@@ -411,7 +430,7 @@ impl BlockDevice for Disk {
         };
         let mut c = [0u32; 16];
         c[0] = opcode | (cid as u32) << 16;
-        c[1] = self.nsid;
+        c[1] = nsid;
         c[6] = prp1 as u32;
         c[7] = (prp1 >> 32) as u32;
         c[8] = prp2 as u32;
@@ -601,28 +620,37 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         };
     }
 
-    // The first active namespace this driver can serve; the others said.
-    let mut served: Option<Namespace> = None;
+    // All active namespaces this driver can serve; the first is the default.
+    let mut max_bytes = MAX_TRANSFER;
+    if mdts != 0 && mdts < 32 {
+        max_bytes = max_bytes.min(PAGE << mdts);
+    }
+    let mut ns_ids: Vec<u32> = Vec::new();
+    let mut ns_list: Vec<(u32, u32, Info)> = Vec::new();
     for nsid in active_namespaces(&mut ctl, &buffer, version, namespaces)? {
         match namespace(&mut ctl, &buffer, nsid)? {
-            Ok(ns) if served.is_none() => served = Some(ns),
-            Ok(ns) => println!(
-                "nvme: namespace {}: {} blocks of {} bytes, not served: one disk per controller",
-                ns.id,
-                ns.blocks,
-                1u32 << ns.block_bits
-            ),
+            Ok(ns) => {
+                let max_blocks = (max_bytes >> ns.block_bits) as u32;
+                if max_blocks == 0 {
+                    println!("nvme: namespace {nsid}: not served: block size exceeds controller max transfer");
+                    continue;
+                }
+                let info_ns = Info { block_size: 1 << ns.block_bits, blocks: ns.blocks, read_only: ns.read_only, write_cache, max_blocks };
+                ns_ids.push(ns.id);
+                ns_list.push((ns.id, ns.block_bits, info_ns));
+            }
             // Before NVMe 1.1 the identifiers tried include inactive ones.
             Err(why) if version < 0x0001_0100 && why == NO_BLOCKS => {}
             Err(why) => println!("nvme: namespace {nsid}: not served: {why}"),
         }
     }
-    let Some(ns) = served else {
+    let Some(&(default_nsid, _, ref default_info)) = ns_list.first() else {
         // Nothing here this driver will ever serve: ending well leaves the
         // controller alone, where a failure would have it started again.
         println!("nvme: no namespace this driver can serve; leaving the controller alone");
         silica_rt::exit(0)
     };
+    let info_out = default_info.clone();
 
     // One I/O queue pair (zero-based counts of submission and completion queues).
     let mut c = [0u32; 16];
@@ -635,19 +663,10 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
     ctl.create_queue(ADMIN_CREATE_CQ, &io, cq, vector << 16 | 3, "Create I/O Completion Queue")?;
     ctl.create_queue(ADMIN_CREATE_SQ, &io, sq, (io.id as u32) << 16 | 1, "Create I/O Submission Queue")?;
 
-    let mut max_bytes = MAX_TRANSFER;
-    if mdts != 0 && mdts < 32 {
-        max_bytes = max_bytes.min(PAGE << mdts);
-    }
-    let max_blocks = (max_bytes >> ns.block_bits) as u32;
-    if max_blocks == 0 {
-        return Err(DeviceError::Missing("transfers of at least one block"));
-    }
-    let info_out = Info { block_size: 1 << ns.block_bits, blocks: ns.blocks, read_only: ns.read_only, write_cache, max_blocks };
     println!(
         "nvme: {}: namespace {}, {} blocks of {} bytes, {} I/O entries, MSI-X {}, write cache {}, max {} blocks per request",
         core::str::from_utf8(&model).unwrap_or("?").trim_end(),
-        ns.id,
+        default_nsid,
         info_out.blocks,
         info_out.block_size,
         io_entries,
@@ -655,14 +674,18 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         if write_cache { "on" } else { "off" },
         info_out.max_blocks,
     );
+    for &(id, _, ref info_ns) in &ns_list[1..] {
+        println!("nvme: namespace {id}: {} blocks of {} bytes, served", info_ns.blocks, info_ns.block_size);
+    }
 
     let prp = dma.memory(bits_for(io_entries as usize * PRP_LIST_BYTES), false)?;
     let disk = Disk {
         dma,
         info: info_out,
         regs,
-        nsid: ns.id,
-        block_bits: ns.block_bits,
+        nsid: default_nsid,
+        ns_ids,
+        ns_list,
         prp_mem: prp.shared(),
         prp,
         tickets: (0..io_entries).map(|_| None).collect(),
