@@ -499,7 +499,7 @@ impl Log {
 }
 
 impl proto::Server<Handle> for Log {
-    fn sources<'a>(&'a mut self, _from: u32) -> SourcesReply<'a, Handle> {
+    fn sources<'a>(&'a mut self, _from: u32) -> SourcesReply<'a> {
         unreachable!("sources is answered directly by Log::answer_sources")
     }
 
@@ -509,7 +509,7 @@ impl proto::Server<Handle> for Log {
         _from_seq: u64,
         _min_level: u32,
         _max: u32,
-    ) -> Result<proto::ReadRecordsReply<'a, Handle>, Error> {
+    ) -> Result<proto::ReadRecordsReply<'a>, Error> {
         unreachable!("read_records is answered directly by Log::answer_records")
     }
 

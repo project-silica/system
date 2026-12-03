@@ -209,7 +209,7 @@ fn read_tables(disks: &[u32]) -> (Vec<Part>, Vec<u32>) {
 }
 
 impl partitions::Server<Handle> for Server {
-    fn list<'a>(&'a mut self, _from: u32) -> ListReply<'a, Handle> {
+    fn list<'a>(&'a mut self, _from: u32) -> ListReply<'a> {
         unreachable!("list is answered directly by Server::answer_list")
     }
 

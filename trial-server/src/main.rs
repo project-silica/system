@@ -25,8 +25,8 @@ impl echo::Server<Handle> for Provider {
 
     fn echo_records<'a>(
         &'a mut self,
-        records: Array<'a, echo::Record<'a, Handle>, Handle>,
-    ) -> Result<echo::EchoRecordsReply<'a, Handle>, echo::EchoError> {
+        records: Array<'a, echo::Record<'a>>,
+    ) -> Result<echo::EchoRecordsReply<'a>, echo::EchoError> {
         if records.is_empty() {
             return Err(echo::EchoError::Empty);
         }

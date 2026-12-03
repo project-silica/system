@@ -1319,7 +1319,7 @@ impl Manager {
 }
 
 impl manager::Server<Handle> for Manager {
-    fn list<'a>(&'a mut self, _from: u32) -> manager::ListReply<'a, Handle> {
+    fn list<'a>(&'a mut self, _from: u32) -> manager::ListReply<'a> {
         unreachable!("list is answered directly by Manager::answer_list")
     }
 
