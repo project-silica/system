@@ -25,9 +25,11 @@ test = false
 bench = false
 
 [dependencies]
+libsys = { workspace = true }
 silica-rt = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
+silica-crypto = { workspace = true }
 
 [lints]
 workspace = true

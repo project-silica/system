@@ -143,6 +143,8 @@ struct Session {
     /// Closing: nothing more is read; it ends once its output is sent.
     closing: bool,
     done: bool,
+    /// Single-use human-approved `plan_hash` awaiting the next matching mutating call.
+    approved_plan: Option<[u8; 32]>,
 }
 
 struct OwnerInfo {
@@ -152,6 +154,8 @@ struct OwnerInfo {
     idle: u64,
     controls: String,
     policy: Policy,
+    approver: Option<[u8; 32]>,
+    last_approve_nonce: u64,
 }
 
 /// What the service holds for every session.
@@ -259,6 +263,8 @@ fn main(_info: &'static ProcessInfo) -> i64 {
                         idle: entry.idle.map_or(IDLE, |s| s.saturating_mul(1_000_000_000)),
                         controls: String::from(entry.controls.unwrap_or("")),
                         policy: entry.policy,
+                        approver: entry.approver,
+                        last_approve_nonce: 0,
                     });
                 }
                 Err(silica_remote::BadLine(n)) => {
@@ -339,6 +345,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
                         calls: 0,
                         closing: false,
                         done: false,
+                        approved_plan: None,
                     };
                     if sessions.iter().filter(|s| s.proven && !s.closing).count() >= MAX_SESSIONS {
                         println!("remote: a connection from {} closed: {MAX_SESSIONS} sessions are open", session.peer);
@@ -557,6 +564,7 @@ impl Session {
                 if !self.proven {
                     self.proven = true;
                     println!("remote: {} connected from {}", self.who(m), self.peer);
+                    println!("AUDIT: remote auth-ok owner={} peer={}", self.who(m), self.peer);
                 }
                 let mut answer = [0u8; MAX_FRAME];
                 let Some(len) = self.call(m, &frame[..n], &mut answer) else {
@@ -595,6 +603,7 @@ impl Session {
                 self.peer,
                 core::str::from_utf8(&silica_remote::key_text(r.peer())).unwrap_or("?")
             );
+            println!("AUDIT: remote auth-fail peer={}", self.peer);
             return self.close();
         };
         // Made after every first message taken from this owner: one seen
@@ -665,14 +674,40 @@ impl Session {
         let (status, n) = match channel {
             silica_remote::SESSION => {
                 let mut none = silica_remote::Sending::default();
-                let (owner_name, may, controls, policy, program) = match self.owner {
+                let mut dummy_nonce = 0u64;
+                let dummy_key = [0u8; 32];
+                let (owner_name, owner_key, may, controls, policy, approver, last_approve_nonce, program) = match self.owner {
                     Some(o) => {
-                        (m.owners[o].name.as_str(), m.owners[o].may, m.owners[o].controls.as_str(), m.owners[o].policy, &mut m.sending[o])
+                        let info = &mut m.owners[o];
+                        (
+                            info.name.as_str(),
+                            &info.key,
+                            info.may,
+                            info.controls.as_str(),
+                            info.policy,
+                            info.approver,
+                            &mut info.last_approve_nonce,
+                            &mut m.sending[o],
+                        )
                     }
-                    None => ("", 0, "", Policy::ReadOnly, &mut none),
+                    None => ("", &dummy_key, 0, "", Policy::ReadOnly, None, &mut dummy_nonce, &mut none),
                 };
                 let frozen = remote_is_frozen(self.owner);
-                let mut srv = SessionServer { owner: owner_name, may, controls, policy, frozen, program };
+                let req_plan_hash = silica_remote::plan_hash(silica_remote::SESSION, request);
+                let mut srv = SessionServer {
+                    owner: owner_name,
+                    owner_key,
+                    machine_secret: &m.key.secret,
+                    may,
+                    controls,
+                    policy,
+                    approver,
+                    last_approve_nonce,
+                    approved_plan: &mut self.approved_plan,
+                    req_plan_hash,
+                    frozen,
+                    program,
+                };
                 (Status::Reply, session::dispatch(&mut srv, request, CapList::new(), reply, &mut caps))
             }
             // The machine's protocols: the call goes on unchanged through the
@@ -709,9 +744,37 @@ impl Session {
                 {
                     let name = name_in(request).unwrap_or("?");
                     println!("remote: {} asks the service manager to {what} {}", self.who(m), inert(name));
+                    if m.owners[o].policy == Policy::ApproveMutations {
+                        let ph = silica_remote::plan_hash(c, request);
+                        if self.approved_plan == Some(ph) {
+                            self.approved_plan = None;
+                            println!("AUDIT: remote approve-consume owner={} action={what} service={}", self.who(m), inert(name));
+                        } else {
+                            println!("AUDIT: remote approval-required owner={} action={what} service={}", self.who(m), inert(name));
+                            let n =
+                                silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, manager::VERSION, &manager::Error::Refused)
+                                    .unwrap_or(0);
+                            answer[1] = Status::Reply as u8;
+                            return Some(2 + n);
+                        }
+                    }
                 }
                 if channel == 2 && ordinal == devices::RestartRequest::ORDINAL {
                     println!("remote: {} asks the device manager to restart a driver", self.who(m));
+                    if m.owners[o].policy == Policy::ApproveMutations {
+                        let ph = silica_remote::plan_hash(c, request);
+                        if self.approved_plan == Some(ph) {
+                            self.approved_plan = None;
+                            println!("AUDIT: remote approve-consume owner={} action=device-restart", self.who(m));
+                        } else {
+                            println!("AUDIT: remote approval-required owner={} action=device-restart", self.who(m));
+                            let n =
+                                silica_idl_rt::encode_error_reply(reply, &mut caps, ordinal, devices::VERSION, &devices::Error::Refused)
+                                    .unwrap_or(0);
+                            answer[1] = Status::Reply as u8;
+                            return Some(2 + n);
+                        }
+                    }
                 }
                 // An update runs what this owner sent: written into memory
                 // the service manager lends this owner for it, in this one
@@ -835,9 +898,15 @@ fn remote_is_frozen(o: Option<usize>) -> bool {
 /// and the program that owner is sending.
 struct SessionServer<'a> {
     owner: &'a str,
+    owner_key: &'a [u8; 32],
+    machine_secret: &'a [u8; 32],
     may: u64,
     controls: &'a str,
     policy: Policy,
+    approver: Option<[u8; 32]>,
+    last_approve_nonce: &'a mut u64,
+    approved_plan: &'a mut Option<[u8; 32]>,
+    req_plan_hash: [u8; 32],
     frozen: bool,
     program: &'a mut silica_remote::Sending,
 }
@@ -852,7 +921,12 @@ impl session::Server<Handle> for SessionServer<'_> {
             return Err(session::Error::NotAllowed);
         }
         if self.policy == Policy::ApproveMutations {
-            return Err(session::Error::ApprovalRequired);
+            if *self.approved_plan == Some(self.req_plan_hash) {
+                *self.approved_plan = None;
+            } else {
+                println!("AUDIT: remote approval-required owner={} action=send", self.owner);
+                return Err(session::Error::ApprovalRequired);
+            }
         }
         if at == 0 {
             // Another program: the last one's memory goes first.
@@ -879,6 +953,33 @@ impl session::Server<Handle> for SessionServer<'_> {
         let avail = silica_rt::mem::available().saturating_sub(RESERVE);
         let max_program = (self.program.room() as u64).saturating_add(avail).min(MAX_PROGRAM);
         session::WhoamiReply { owner: self.owner, scopes: self.may, controls: self.controls, policy, frozen: self.frozen, max_program }
+    }
+
+    fn approve(&mut self, plan_hash: &[u8], nonce: u64, signature: &[u8]) -> Result<session::ApproveReply, session::Error> {
+        if self.policy == Policy::ReadOnly || self.frozen {
+            println!("AUDIT: remote approve-rejected owner={} reason=read-only-or-frozen", self.owner);
+            return Err(session::Error::NotAllowed);
+        }
+        let Some(approver_pub) = self.approver else {
+            println!("AUDIT: remote approve-rejected owner={} reason=no-approver", self.owner);
+            return Err(session::Error::NotAllowed);
+        };
+        let Ok(ph): Result<[u8; 32], _> = plan_hash.try_into() else {
+            println!("AUDIT: remote approve-rejected owner={} reason=bad-hash-len", self.owner);
+            return Err(session::Error::NotAllowed);
+        };
+        if nonce <= *self.last_approve_nonce {
+            println!("AUDIT: remote approve-rejected owner={} reason=replay nonce={nonce}", self.owner);
+            return Err(session::Error::NotAllowed);
+        }
+        if !silica_remote::verify_approval(self.machine_secret, &approver_pub, self.owner_key, &ph, nonce, signature) {
+            println!("AUDIT: remote approve-rejected owner={} reason=bad-signature", self.owner);
+            return Err(session::Error::NotAllowed);
+        }
+        *self.last_approve_nonce = nonce;
+        *self.approved_plan = Some(ph);
+        println!("AUDIT: remote approve-accepted owner={} nonce={nonce}", self.owner);
+        Ok(session::ApproveReply {})
     }
 }
 

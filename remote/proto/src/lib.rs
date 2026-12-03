@@ -331,7 +331,8 @@ impl Policy {
     }
 }
 
-/// An owner entry parsed by [`parse_owners`], including its autonomy policy.
+/// An owner entry parsed by [`parse_owners`], including its autonomy policy
+/// and optional human approver X25519 public key (`approver=<64hex>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerEntry<'a> {
     pub key: [u8; 32],
@@ -340,6 +341,7 @@ pub struct OwnerEntry<'a> {
     pub controls: Option<&'a str>,
     pub idle: Option<u64>,
     pub policy: Policy,
+    pub approver: Option<[u8; 32]>,
     pub line: usize,
 }
 
@@ -366,23 +368,30 @@ pub fn parse_owners(text: &str) -> impl Iterator<Item = Result<OwnerEntry<'_>, B
         let controls = rest.next_if(|w| w.starts_with("controls=")).map(|w| &w[9..]);
         let idle = rest.next_if(|w| w.starts_with("idle=")).map(|w| w[5..].parse::<u64>().ok().filter(|s| *s > 0));
         let policy = rest.next_if(|w| w.starts_with("policy=")).map(|w| Policy::parse(&w[7..]));
+        let approver = rest.next_if(|w| w.starts_with("approver=")).map(|w| parse_key(&w[9..]));
         // Every item of a list names something: an empty one (`controls=`,
         // `controls=,`, `controls=httpd,`) is a mistyped line.
         if controls.is_some_and(|c| c.split(',').any(str::is_empty)) {
             return Some(Err(BadLine(n + 1)));
         }
-        Some(match (key, name, scopes, controls, idle, policy, rest.next()) {
-            (Some(key), Some(name), Some(scopes), controls, None, None, None) => {
-                Ok(OwnerEntry { key, name, scopes, controls, idle: None, policy: Policy::Autonomous, line: n + 1 })
-            }
-            (Some(key), Some(name), Some(scopes), controls, Some(Some(i)), None, None) => {
-                Ok(OwnerEntry { key, name, scopes, controls, idle: Some(i), policy: Policy::Autonomous, line: n + 1 })
-            }
-            (Some(key), Some(name), Some(scopes), controls, None, Some(Some(policy)), None) => {
-                Ok(OwnerEntry { key, name, scopes, controls, idle: None, policy, line: n + 1 })
-            }
-            (Some(key), Some(name), Some(scopes), controls, Some(Some(i)), Some(Some(policy)), None) => {
-                Ok(OwnerEntry { key, name, scopes, controls, idle: Some(i), policy, line: n + 1 })
+        let idle = match idle {
+            None => None,
+            Some(Some(i)) => Some(i),
+            Some(None) => return Some(Err(BadLine(n + 1))),
+        };
+        let policy = match policy {
+            None => Policy::Autonomous,
+            Some(Some(p)) => p,
+            Some(None) => return Some(Err(BadLine(n + 1))),
+        };
+        let approver = match approver {
+            None => None,
+            Some(Some(k)) => Some(k),
+            Some(None) => return Some(Err(BadLine(n + 1))),
+        };
+        Some(match (key, name, scopes, rest.next()) {
+            (Some(key), Some(name), Some(scopes), None) => {
+                Ok(OwnerEntry { key, name, scopes, controls, idle, policy, approver, line: n + 1 })
             }
             _ => Err(BadLine(n + 1)),
         })
@@ -439,16 +448,16 @@ pub fn line_scopes(spec: &str) -> Result<u64, &str> {
 /// `None`: no capability to it at all. A protocol without scopes is given
 /// as `Some(0)`, the capability being the whole of it.
 ///
-/// - `silica.system.Manager`: the line's scopes; only `observe` unless the
-///   owner is autonomous (approval tokens are not made yet, so a mutation
-///   that wants one is refused, as one a read-only owner asks).
+/// - `silica.system.Manager`: the line's scopes when autonomous or
+///   `approve-mutations` (where `remote` requires a human-signed approval token
+///   before forwarding any mutation); only `observe` when `read-only` or frozen.
 /// - `silica.log.Reader`: with `observe`.
 /// - `silica.device.Manager`: `list` with `observe`, and `control` (restart
-///   a driver) for an autonomous owner with `control`.
+///   a driver) when not `read-only` and not frozen.
 /// - `silica.net.Tcp`: `observe` (`inspect`) with `observe`; never a port.
 pub fn owner_scopes(protocol: &str, line: u64, policy: Policy, frozen: bool) -> Option<u64> {
     use silica_protocols::scope as s;
-    let line = if policy == Policy::Autonomous && !frozen { line } else { line & s::SYSTEM_OBSERVE };
+    let line = if policy != Policy::ReadOnly && !frozen { line } else { line & s::SYSTEM_OBSERVE };
     let observe = line & s::SYSTEM_OBSERVE != 0;
     let bits = match protocol {
         "silica.system.Manager" => line & (s::SYSTEM_OBSERVE | s::SYSTEM_CONTROL | s::SYSTEM_UPDATE | s::SYSTEM_POWER),
@@ -460,6 +469,49 @@ pub fn owner_scopes(protocol: &str, line: u64, policy: Policy, frozen: bool) -> 
         _ => 0,
     };
     (bits != 0).then_some(bits)
+}
+
+/// Compute the 32-byte `plan_hash` binding a mutating remote call on `channel`
+/// and its exact IDL `request` payload.
+pub fn plan_hash(channel: u8, request: &[u8]) -> [u8; 32] {
+    silica_crypto::blake2s::hash(&[b"silica.plan.v1", &[channel], request])
+}
+
+/// Sign a human approval token for `owner_pub`, `plan_hash`, and `nonce` using
+/// the human approver's X25519 secret key and the target machine's X25519
+/// public key.
+pub fn sign_approval(
+    approver_secret: &[u8; 32],
+    machine_pub: &[u8; 32],
+    owner_pub: &[u8; 32],
+    plan_hash: &[u8; 32],
+    nonce: u64,
+) -> Option<[u8; 32]> {
+    let mut shared = silica_crypto::x25519::exchange(approver_secret, machine_pub).ok()?;
+    let mac = silica_crypto::blake2s::hmac(&shared, &[b"silica.approve.v1", owner_pub, plan_hash, &nonce.to_le_bytes()]);
+    silica_crypto::wipe(&mut shared);
+    Some(mac)
+}
+
+/// Verify a human approval token on the machine using the machine's X25519
+/// secret key and the owner's configured human approver public key.
+pub fn verify_approval(
+    machine_secret: &[u8; 32],
+    approver_pub: &[u8; 32],
+    owner_pub: &[u8; 32],
+    plan_hash: &[u8; 32],
+    nonce: u64,
+    signature: &[u8],
+) -> bool {
+    if signature.len() != 32 {
+        return false;
+    }
+    let Ok(mut shared) = silica_crypto::x25519::exchange(machine_secret, approver_pub) else {
+        return false;
+    };
+    let expected = silica_crypto::blake2s::hmac(&shared, &[b"silica.approve.v1", owner_pub, plan_hash, &nonce.to_le_bytes()]);
+    silica_crypto::wipe(&mut shared);
+    silica_crypto::equal(&expected, signature)
 }
 
 /// The service that runs the sessions: reached by its name alone.
@@ -501,7 +553,9 @@ mod tests {
         assert_eq!(owner_scopes(t, watcher, auto, false), Some(s::TCP_OBSERVE));
         assert_eq!(owner_scopes(m, all, auto, false), Some(all));
         assert_eq!(owner_scopes(d, all, auto, false), Some(s::DEVICE_LIST | s::DEVICE_CONTROL));
-        for (policy, frozen) in [(Policy::ReadOnly, false), (Policy::ApproveMutations, false), (auto, true)] {
+        assert_eq!(owner_scopes(m, all, Policy::ApproveMutations, false), Some(all));
+        assert_eq!(owner_scopes(d, all, Policy::ApproveMutations, false), Some(s::DEVICE_LIST | s::DEVICE_CONTROL));
+        for (policy, frozen) in [(Policy::ReadOnly, false), (Policy::ApproveMutations, true), (auto, true)] {
             assert_eq!(owner_scopes(m, all, policy, frozen), Some(s::SYSTEM_OBSERVE), "{policy:?} frozen={frozen}");
             assert_eq!(owner_scopes(d, all, policy, frozen), Some(s::DEVICE_LIST), "{policy:?} frozen={frozen}");
         }
@@ -677,6 +731,40 @@ mod tests {
         assert_eq!(p("observe+control controls=* idle=60 policy=read-only"), Ok(Policy::ReadOnly));
         assert_eq!(p("observe policy=bogus"), Err(BadLine(1)));
         assert_eq!(p("observe policy=read-only idle=60"), Err(BadLine(1)));
+        let appr = "11".repeat(32);
+        let line = std::format!("{a} bot observe+control controls=* policy=approve-mutations approver={appr}\n");
+        let parsed = parse_owners(&line).next().unwrap().unwrap();
+        assert_eq!(parsed.policy, Policy::ApproveMutations);
+        assert_eq!(parsed.approver, Some([0x11; 32]));
+        assert_eq!(p("observe policy=approve-mutations approver=nothex"), Err(BadLine(1)));
+    }
+
+    #[test]
+    fn approval_tokens_bind_owner_plan_machine_and_nonce() {
+        let machine_sec = [0x21u8; 32];
+        let machine_pub = silica_crypto::x25519::public(&machine_sec);
+        let approver_sec = [0x31u8; 32];
+        let approver_pub = silica_crypto::x25519::public(&approver_sec);
+        let rogue_sec = [0x41u8; 32];
+        let owner_pub = [0x51u8; 32];
+        let other_owner = [0x52u8; 32];
+        let ph = plan_hash(1, b"restart httpd");
+        let other_ph = plan_hash(1, b"stop netd");
+
+        let sig = sign_approval(&approver_sec, &machine_pub, &owner_pub, &ph, 7).unwrap();
+        assert!(verify_approval(&machine_sec, &approver_pub, &owner_pub, &ph, 7, &sig));
+
+        // Attack 1: rogue signer cannot forge token.
+        let forged = sign_approval(&rogue_sec, &machine_pub, &owner_pub, &ph, 7).unwrap();
+        assert!(!verify_approval(&machine_sec, &approver_pub, &owner_pub, &ph, 7, &forged));
+        // Attack 2: token bound to another owner is rejected.
+        assert!(!verify_approval(&machine_sec, &approver_pub, &other_owner, &ph, 7, &sig));
+        // Attack 3: token bound to a different plan/command is rejected.
+        assert!(!verify_approval(&machine_sec, &approver_pub, &owner_pub, &other_ph, 7, &sig));
+        // Attack 4: token with altered nonce is rejected.
+        assert!(!verify_approval(&machine_sec, &approver_pub, &owner_pub, &ph, 8, &sig));
+        // Attack 5: truncated signature is rejected.
+        assert!(!verify_approval(&machine_sec, &approver_pub, &owner_pub, &ph, 7, &sig[..16]));
     }
 
     /// An owner is given what its line says and nothing it does not: a line
