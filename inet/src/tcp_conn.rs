@@ -429,6 +429,13 @@ pub struct Connection<S> {
     /// first in the next acknowledgement's SACK blocks (a DSACK, RFC 2883),
     /// which tells the peer its retransmission was not needed.
     dsack: Option<(u32, u32)>,
+    // Keepalive (RFC 9293 §3.8.4): optional idle probe timer.
+    keepalive_idle: u64,
+    keepalive_interval: u64,
+    keepalive_max: u8,
+    keepalive_probes: u8,
+    keepalive_at: Option<u64>,
+    keepalive_due: bool,
 }
 
 /// A planned outgoing TCP segment: header, options, and optional `(offset, len)`
@@ -519,7 +526,26 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
             answered_invalid_at: None,
             probe_due: false,
             dsack: None,
+            keepalive_idle: 0,
+            keepalive_interval: 0,
+            keepalive_max: 0,
+            keepalive_probes: 0,
+            keepalive_at: None,
+            keepalive_due: false,
         }
+    }
+
+    /// Enable TCP keepalive probing (RFC 9293 §3.8.4): after `idle_ns` of
+    /// silence in `Established` with nothing in flight, send up to `max_probes`
+    /// probes spaced by `interval_ns` before timing out the connection.
+    /// Pass `idle_ns == 0` to disable.
+    pub fn set_keepalive(&mut self, idle_ns: u64, interval_ns: u64, max_probes: u8, now: u64) {
+        self.keepalive_idle = idle_ns;
+        self.keepalive_interval = interval_ns.max(SECOND);
+        self.keepalive_max = max_probes.max(1);
+        self.keepalive_probes = 0;
+        self.keepalive_due = false;
+        self.keepalive_at = if idle_ns != 0 && self.state == State::Established { Some(now.saturating_add(idle_ns)) } else { None };
     }
 
     /// Open a connection to `ends.remote`: its SYN goes out on the next
@@ -831,11 +857,28 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
 
     /// When [`Connection::on_time`] wants to run next.
     pub fn deadline(&self) -> Option<u64> {
-        [self.retransmit_at, self.time_wait_until, self.reorder_at, self.probe_at].into_iter().flatten().min()
+        [self.retransmit_at, self.time_wait_until, self.reorder_at, self.probe_at, self.keepalive_at].into_iter().flatten().min()
     }
 
     /// The time is `now`: retransmit, probe or give up if it is time.
     pub fn on_time(&mut self, now: u64) {
+        if self.keepalive_at.is_some_and(|t| now >= t) {
+            if self.state != State::Established || self.keepalive_idle == 0 {
+                self.keepalive_at = None;
+            } else if self.snd_una != self.snd_max {
+                // Data is already in flight; normal retransmission probes the peer.
+                self.keepalive_probes = 0;
+                self.keepalive_at = Some(now.saturating_add(self.keepalive_idle));
+            } else if self.keepalive_probes >= self.keepalive_max {
+                self.keepalive_at = None;
+                self.end(Some(Error::TimedOut));
+                return;
+            } else {
+                self.keepalive_probes += 1;
+                self.keepalive_due = true;
+                self.keepalive_at = Some(now.saturating_add(self.keepalive_interval));
+            }
+        }
         if self.time_wait_until.is_some_and(|t| now >= t) {
             // TIME-WAIT is over; or FIN-WAIT-2 heard nothing from the peer
             // for `FIN_WAIT_2_IDLE`, and gives up on its FIN.
@@ -1047,6 +1090,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         // Whatever is in flight is timed, always.
         if self.snd_una != self.snd_max && self.retransmit_at.is_none() {
             self.retransmit_at = Some(now + self.rto);
+        }
+        if core::mem::take(&mut self.keepalive_due) && self.state == State::Established {
+            // RFC 9293 §3.8.4 keepalive probe: seq = SND.UNA - 1, ACK, 0 payload bytes.
+            let h = self.header(self.snd_una.wrapping_sub(1), ACK);
+            let o = self.options(now);
+            return Some(EmitPlan { header: h, options: o, data: None });
         }
         self.pure_ack_plan(now)
     }
@@ -1494,7 +1543,13 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         match self.state {
             State::Closed => {}
             State::SynSent => self.on_syn_sent(now, s),
-            _ => self.on_synchronized(now, s),
+            _ => {
+                self.on_synchronized(now, s);
+                if self.state == State::Established && self.keepalive_idle != 0 {
+                    self.keepalive_probes = 0;
+                    self.keepalive_at = Some(now.saturating_add(self.keepalive_idle));
+                }
+            }
         }
     }
 
@@ -1957,5 +2012,59 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
             self.holes.copy_within(i + 1..self.holes_len, i);
             self.holes_len -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_probes_idle_peer_and_times_out_silent_peer() {
+        let ends_c = Endpoints { local: Ipv4([10, 0, 0, 1]), local_port: 1000, remote: Ipv4([10, 0, 0, 2]), remote_port: 80 };
+        let ends_s = Endpoints { local: Ipv4([10, 0, 0, 2]), local_port: 80, remote: Ipv4([10, 0, 0, 1]), remote_port: 1000 };
+        let mut c = Connection::connect(ends_c, 1000, 1, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
+        let mut buf = [0u8; 2048];
+        let n = c.poll(0, &mut buf).unwrap();
+        let syn = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let mut s = Connection::accept(ends_s, &syn, 2000, 2, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
+        let n = s.poll(1, &mut buf).unwrap();
+        let synack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        c.on_segment(2, &synack);
+        let n = c.poll(2, &mut buf).unwrap();
+        let ack = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        s.on_segment(3, &ack);
+        assert_eq!(c.state(), State::Established);
+        assert_eq!(s.state(), State::Established);
+
+        // Enable keepalive: idle=10s, interval=2s, max_probes=2.
+        c.set_keepalive(10 * SECOND, 2 * SECOND, 2, 3);
+        assert_eq!(c.deadline(), Some(3 + 10 * SECOND));
+
+        // Probe 1 at t = 3 + 10s.
+        let t1 = 3 + 10 * SECOND;
+        c.on_time(t1);
+        let n = c.poll(t1, &mut buf).expect("keepalive probe 1 emitted");
+        let p1 = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        assert!(p1.has(ACK) && p1.data.is_empty());
+        // Peer responds: resets keepalive timer!
+        s.on_segment(t1 + 1, &p1);
+        let n = s.poll(t1 + 1, &mut buf).expect("peer ACK to keepalive");
+        let reply = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        c.on_segment(t1 + 2, &reply);
+        assert_eq!(c.state(), State::Established);
+        assert_eq!(c.deadline(), Some(t1 + 2 + 10 * SECOND));
+
+        // Now peer goes silent: 2 probes then TimedOut.
+        let mut t = t1 + 2 + 10 * SECOND;
+        c.on_time(t);
+        assert!(c.poll(t, &mut buf).is_some());
+        t += 2 * SECOND;
+        c.on_time(t);
+        assert!(c.poll(t, &mut buf).is_some());
+        t += 2 * SECOND;
+        c.on_time(t);
+        assert_eq!(c.state(), State::Closed);
+        assert_eq!(c.error(), Some(Error::TimedOut));
     }
 }

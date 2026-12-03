@@ -57,7 +57,7 @@ use silica_driver::irq::{Interrupt, Signals};
 use silica_driver::{Device, DeviceError, grant, granted};
 use silica_net::device::{Error, Info};
 use silica_net::service::{CLIENT, Completions, Refusal, Service, Ticket};
-use silica_net::{Op, Request, Status};
+use silica_net::{OFFLOAD_CHECKSUM, OFFLOAD_TCP4_SEGMENT, Op, Request, Status};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::serve_events;
 use silica_rt::mmio::Mmio;
@@ -267,8 +267,23 @@ impl silica_net::service::Device for Nic {
                 if !self.info.link_up {
                     return Err(Refusal::Fail(Status::Io));
                 }
-                let length = u16::try_from(r.length).map_err(|_| Refusal::Fail(Status::Invalid))?;
-                if !self.tx.add(address, length, TX_EOP | TX_IFCS | TX_RS, ticket, now()) {
+                let ok = if r.offload.checksum {
+                    self.tx.add_offload(
+                        address,
+                        r.length,
+                        r.offload.checksum_start,
+                        r.offload.checksum_offset,
+                        r.offload.segmentation,
+                        r.offload.header_bytes,
+                        r.offload.segment,
+                        ticket,
+                        now(),
+                    )
+                } else {
+                    let length = u16::try_from(r.length).map_err(|_| Refusal::Fail(Status::Invalid))?;
+                    self.tx.add(address, length, TX_EOP | TX_IFCS | TX_RS, ticket, now())
+                };
+                if !ok {
                     return Err(Refusal::Busy);
                 }
                 // A device that stops seeing transmits, or resets itself as
@@ -491,9 +506,14 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     regs.write32(IMS, INT_RXQ0 | INT_TXQ0 | INT_OTHER | INT_LSC);
 
     let mut nic = Nic {
-        // No offloads yet: its TSO and checksum context descriptors are owed
-        // (spec/MILESTONES.md, M4).
-        info: Info { address, mtu: 1500, link_up: false, receive_bytes: RECEIVE_BYTES, offloads: 0, segment_bytes: 0 },
+        info: Info {
+            address,
+            mtu: 1500,
+            link_up: false,
+            receive_bytes: RECEIVE_BYTES,
+            offloads: OFFLOAD_CHECKSUM | OFFLOAD_TCP4_SEGMENT,
+            segment_bytes: 65535,
+        },
         regs,
         dma,
         rx,
