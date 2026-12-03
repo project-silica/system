@@ -1093,11 +1093,12 @@ impl Stack {
         if !p2.is_empty() {
             m.write_bytes(off, p2);
         }
-        // The shortest frame: zeros behind, which add nothing to the sum.
-        let length = len.max(ether::MIN_FRAME);
-        if length > len {
-            m.write_bytes(at + len, &[0u8; ether::MIN_FRAME][..length - len]);
-        }
+        // Do not pad behind a checksum-offloaded TCP frame: NICs that derive
+        // the L4 length from the descriptor length (such as 82574L/e1000e with
+        // TUCSE=0) would include trailing pad bytes in the pseudo-header length,
+        // and hardware (TCTL.PSP / virtio) pads short Ethernet frames on the wire
+        // after checksum insertion.
+        let length = len;
         let start = head.len() as u16;
         let offload = silica_net::Offload {
             checksum: true,

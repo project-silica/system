@@ -56,9 +56,123 @@ pub fn build(out: &mut [u8], a: &Arp) -> Option<usize> {
     Some(LEN)
 }
 
+/// Write an RFC 5227 §2.1.1 ARP probe (sender IP `0.0.0.0`, target IP `candidate`).
+pub fn probe(out: &mut [u8], sender_mac: Mac, candidate: Ipv4) -> Option<usize> {
+    build(out, &Arp { op: REQUEST, sender_mac, sender_ip: Ipv4([0, 0, 0, 0]), target_mac: Mac::ZERO, target_ip: candidate })
+}
+
+/// Write an RFC 5227 §2.3 ARP announcement (gratuitous ARP: sender IP == target IP == `ip`).
+pub fn announce(out: &mut [u8], mac: Mac, ip: Ipv4) -> Option<usize> {
+    build(out, &Arp { op: REQUEST, sender_mac: mac, sender_ip: ip, target_mac: Mac::ZERO, target_ip: ip })
+}
+
+/// Whether `pkt` signals an RFC 5227 §2.1.1 address conflict for `candidate`:
+/// another host already owns `candidate` (`sender_ip == candidate`) or is
+/// simultaneously probing for it (`sender_ip == 0.0.0.0 && target_ip == candidate`).
+pub fn is_conflict(pkt: &Arp, our_mac: Mac, candidate: Ipv4) -> bool {
+    if pkt.sender_mac == our_mac {
+        return false;
+    }
+    pkt.sender_ip == candidate || (pkt.sender_ip == Ipv4([0, 0, 0, 0]) && pkt.target_ip == candidate)
+}
+
+/// RFC 5227 Duplicate Address Detection (DAD) state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DadState {
+    Probing { sent: u8, next_at: u64 },
+    Confirmed,
+    Conflict { by: Mac },
+}
+
+/// Action requested by [`Dad::poll`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DadAction {
+    SendProbe,
+    SendAnnounce,
+}
+
+/// Probes a candidate IPv4 address with [`Dad::PROBES`] ARP probes before
+/// confirming it and sending an ARP announcement (RFC 5227).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dad {
+    pub candidate: Ipv4,
+    pub state: DadState,
+}
+
+impl Dad {
+    pub const PROBES: u8 = 3;
+    pub const INTERVAL_NS: u64 = 200_000_000; // 200 ms
+
+    pub const fn new(candidate: Ipv4, now: u64) -> Self {
+        Self { candidate, state: DadState::Probing { sent: 0, next_at: now } }
+    }
+
+    pub const fn deadline(&self) -> Option<u64> {
+        match self.state {
+            DadState::Probing { next_at, .. } => Some(next_at),
+            DadState::Confirmed | DadState::Conflict { .. } => None,
+        }
+    }
+
+    /// Inspect an incoming ARP packet; transitions to [`DadState::Conflict`] if
+    /// another host claims or simultaneously probes `self.candidate`.
+    pub fn on_arp(&mut self, pkt: &Arp, our_mac: Mac) -> bool {
+        if is_conflict(pkt, our_mac, self.candidate) {
+            self.state = DadState::Conflict { by: pkt.sender_mac };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advance the probe timer at `now`.
+    pub fn poll(&mut self, now: u64) -> Option<DadAction> {
+        let DadState::Probing { sent, next_at } = self.state else { return None };
+        if now < next_at {
+            return None;
+        }
+        if sent < Self::PROBES {
+            self.state = DadState::Probing { sent: sent + 1, next_at: now.saturating_add(Self::INTERVAL_NS) };
+            Some(DadAction::SendProbe)
+        } else {
+            self.state = DadState::Confirmed;
+            Some(DadAction::SendAnnounce)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dad_probes_and_detects_conflicts() {
+        let me = Mac([0x52, 0x54, 0, 0, 0, 1]);
+        let other = Mac([0x52, 0x54, 0, 0, 0, 2]);
+        let ip = Ipv4([10, 0, 2, 15]);
+        let mut dad = Dad::new(ip, 100);
+        for k in 0..Dad::PROBES {
+            assert_eq!(dad.poll(100 + u64::from(k) * Dad::INTERVAL_NS), Some(DadAction::SendProbe));
+        }
+        // Self-echoed probe is ignored.
+        let mut raw = [0u8; LEN];
+        probe(&mut raw, me, ip).unwrap();
+        assert!(!dad.on_arp(&parse(&raw).unwrap(), me));
+        assert_eq!(dad.poll(100 + u64::from(Dad::PROBES) * Dad::INTERVAL_NS), Some(DadAction::SendAnnounce));
+        assert_eq!(dad.state, DadState::Confirmed);
+
+        // Simultaneous probe from another host triggers conflict.
+        let mut dad2 = Dad::new(ip, 0);
+        probe(&mut raw, other, ip).unwrap();
+        assert!(dad2.on_arp(&parse(&raw).unwrap(), me));
+        assert_eq!(dad2.state, DadState::Conflict { by: other });
+
+        // Reply from existing owner triggers conflict.
+        let mut dad3 = Dad::new(ip, 0);
+        announce(&mut raw, other, ip).unwrap();
+        assert!(dad3.on_arp(&parse(&raw).unwrap(), me));
+        assert_eq!(dad3.state, DadState::Conflict { by: other });
+    }
 
     #[test]
     fn requests_and_replies_round_trip_and_other_kinds_are_refused() {
