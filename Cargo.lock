@@ -116,6 +116,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsd"
+version = "0.0.0"
+dependencies = [
+ "silica-block",
+ "silica-fs",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "hello"
 version = "0.0.0"
 dependencies = [
@@ -300,6 +311,13 @@ dependencies = [
 [[package]]
 name = "silica-formats"
 version = "0.0.0"
+
+[[package]]
+name = "silica-fs"
+version = "0.0.0"
+dependencies = [
+ "silica-crypto",
+]
 
 [[package]]
 name = "silica-idl-rt"

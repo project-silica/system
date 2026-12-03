@@ -17,6 +17,8 @@ fn main() {
         "remote/session.idl",
         "watchdog/device.idl",
         "tpm/device.idl",
+        "fs/directory.idl",
+        "fs/file.idl",
     ]
     .iter()
     .map(|f| root.join(f))

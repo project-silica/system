@@ -16,6 +16,8 @@ members = [
     "protocols",
     "storage/block",
     "storage/partitions",
+    "storage/fs",
+    "storage/fsd",
     "net",
     "inet",
     "crypto",
@@ -87,6 +89,7 @@ silica-remote = { path = "remote/proto" }
 silica-protocols = { path = "protocols" }
 silica-manifest = { path = "init/manifest" }
 silica-block = { path = "storage/block" }
+silica-fs = { path = "storage/fs" }
 
 [profile.dev]
 panic = "abort"
