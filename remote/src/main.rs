@@ -843,7 +843,7 @@ struct SessionServer<'a> {
 }
 
 impl session::Server<Handle> for SessionServer<'_> {
-    fn protocols<'a>(&'a mut self) -> session::ProtocolsReply<'a, Handle> {
+    fn protocols<'a>(&'a mut self) -> session::ProtocolsReply<'a> {
         session::ProtocolsReply { names: silica_idl_rt::Array::new(&PROTOCOLS) }
     }
 

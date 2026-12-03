@@ -17,10 +17,7 @@ impl echo::Server<Handle> for Echo {
         echo::EchoReply { data }
     }
 
-    fn echo_records<'a>(
-        &'a mut self,
-        records: Array<'a, echo::Record<'a, Handle>, Handle>,
-    ) -> Result<echo::EchoRecordsReply<'a, Handle>, echo::EchoError> {
+    fn echo_records<'a>(&'a mut self, records: Array<'a, echo::Record<'a>>) -> Result<echo::EchoRecordsReply<'a>, echo::EchoError> {
         match records.len() {
             0 => Err(echo::EchoError::Empty),
             1..=8 => Ok(echo::EchoRecordsReply { records }),

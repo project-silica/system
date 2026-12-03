@@ -295,7 +295,7 @@ fn class_of(f: &Function) -> Option<manager::Class> {
 }
 
 impl manager::Server<Handle> for Manager {
-    fn list<'a>(&'a mut self, class: manager::Class, from: u32) -> manager::ListReply<'a, Handle> {
+    fn list<'a>(&'a mut self, class: manager::Class, from: u32) -> manager::ListReply<'a> {
         self.listing.clear();
         if !may_see(self.caller, class) {
             return manager::ListReply { devices: silica_idl_rt::Array::new(&self.listing), next: 0 };
