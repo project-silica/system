@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "ahci"
+version = "0.0.0"
+dependencies = [
+ "silica-block",
+ "silica-driver",
+ "silica-rt",
+]
+
+[[package]]
 name = "blkcheck"
 version = "0.0.0"
 dependencies = [
@@ -398,6 +407,17 @@ dependencies = [
 name = "tcphog"
 version = "0.0.0"
 dependencies = [
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "tpm2"
+version = "0.0.0"
+dependencies = [
+ "silica-crypto",
+ "silica-driver",
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",

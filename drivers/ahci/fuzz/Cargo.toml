@@ -1,0 +1,26 @@
+[package]
+name = "ahci-fuzz"
+description = "Coverage-guided fuzz target for AHCI IDENTIFY, FIS, and PRDT parsing (run by tools/fuzz.sh)."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ahci = { path = ".." }
+
+[[bin]]
+name = "ahci_device"
+path = "fuzz_targets/ahci_device.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug = 1

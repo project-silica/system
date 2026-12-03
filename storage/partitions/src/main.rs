@@ -138,7 +138,16 @@ impl Server {
             return;
         }
         let disks: Vec<u32> = block_disks(&mut self.devices);
-        (self.parts, self.unread) = read_tables(&disks);
+        self.parts.retain(|p| disks.contains(&p.disk));
+        self.unread.retain(|d| disks.contains(d));
+        let to_read: Vec<u32> = disks.into_iter().filter(|d| !self.parts.iter().any(|p| p.disk == *d)).collect();
+        let (added, unread) = read_tables(&to_read);
+        self.parts.extend(added);
+        for d in unread {
+            if !self.unread.contains(&d) {
+                self.unread.push(d);
+            }
+        }
     }
 
     fn answer_list(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {

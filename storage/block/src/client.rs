@@ -71,7 +71,7 @@ impl From<device::Error> for client::Error {
             device::Error::NoRoom => Refused::NoRoom,
             device::Error::InUse => Refused::InUse,
             device::Error::Outside => Refused::Outside,
-            device::Error::NoSuchRequest | device::Error::Unknown(_) => return client::Error::Protocol,
+            device::Error::NoSuchRequest | device::Error::NoSuchNamespace | device::Error::Unknown(_) => return client::Error::Protocol,
         })
     }
 }

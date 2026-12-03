@@ -227,7 +227,14 @@ struct Manager {
     /// The badge of the call being answered: whose capability, and its
     /// scopes (`silica_protocols::scope`).
     caller: u64,
+    /// Physical base of ACPI TPM2 CRB MMIO window (4 KiB), if present.
+    tpm_mmio: Option<u64>,
+    /// Running TPM 2.0 platform driver `(service_endpoint, child, program_name)`.
+    tpm: Option<(OwnedObject, Child, &'static str)>,
 }
+
+/// Synthetic device ID for the platform ACPI TPM 2.0 device.
+const TPM_DEVICE_ID: u32 = 0x00FF_0000;
 
 /// Whether `caller` may see the devices of `class` (`list`, `watch`): with
 /// the class's scope, or with `list` for any class but the watchdog. Seeing
@@ -247,6 +254,7 @@ fn scope_of(class: manager::Class) -> u64 {
         manager::Class::Input => scope::DEVICE_INPUT,
         manager::Class::Entropy => scope::DEVICE_ENTROPY,
         manager::Class::Watchdog => scope::DEVICE_WATCHDOG,
+        manager::Class::Tpm => scope::DEVICE_TPM,
         _ => 0,
     }
 }
@@ -268,7 +276,7 @@ fn function_of(id: u32, config: Config, config_frame: Cap) -> Function {
         device: config.device(),
         class: config.class(),
         bars,
-        vectors: config.msix().map_or(0, |m| m.vectors),
+        vectors: config.msix().map_or_else(|| u16::from(config.msi().is_some()), |m| m.vectors),
         lines: None,
         starts: 0,
         restarts: Restarts::default(),
@@ -300,6 +308,14 @@ impl manager::Server<Handle> for Manager {
         if !may_see(self.caller, class) {
             return manager::ListReply { devices: silica_idl_rt::Array::new(&self.listing), next: 0 };
         }
+        if class == manager::Class::Tpm {
+            if let Some((_, _, driver)) = &self.tpm
+                && from == 0
+            {
+                self.listing.push(manager::Device { id: TPM_DEVICE_ID, class, driver });
+            }
+            return manager::ListReply { devices: silica_idl_rt::Array::new(&self.listing), next: 0 };
+        }
         let functions = &self.functions;
         let of_class = self.running.iter().map(|r| (&functions[r.function], r.name)).filter(|(f, _)| class_of(f) == Some(class));
         // The service manager asked what watchdog there is, and there is
@@ -318,6 +334,23 @@ impl manager::Server<Handle> for Manager {
     }
 
     fn open(&mut self, id: u32, gone: Option<Handle>) -> Result<manager::OpenReply<Handle>, manager::Error> {
+        if id == TPM_DEVICE_ID {
+            if !scope::has(self.caller, scope::DEVICE_TPM) {
+                return Err(manager::Error::Refused);
+            }
+            let Some((ep, _, _)) = &self.tpm else {
+                return Err(manager::Error::NoSuchDevice);
+            };
+            let _ = gone;
+            let slot = free_slot().ok_or(manager::Error::NoRoom)?;
+            // Forward the caller's upper scope bits into the TPM endpoint badge.
+            let badge = self.caller;
+            if sys::cap_derive(slots::SPACE, slot, ep.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), badge).is_err() {
+                release_slot(slot);
+                return Err(manager::Error::NoRoom);
+            }
+            return Ok(manager::OpenReply { driver: Handle::new(Cap(slot)) });
+        }
         let consumer = silica_protocols::driver_badge::consumer_of_caller(self.caller).ok_or(manager::Error::Refused)?;
         self.open_charged(id, gone, |opens| silica_protocols::driver_badge::of(consumer, opens)).map(|driver| manager::OpenReply { driver })
     }
@@ -480,6 +513,7 @@ fn inject_plan(driver: &str) -> u32 {
 enum Match {
     Id(u16, u16),
     Class(u8, u8, u8),
+    Acpi([u8; 4]),
 }
 
 /// The drivers the boot archive offers, in its order.
@@ -527,13 +561,17 @@ fn driver_line(line: &'static str) -> Option<(Match, &'static str, bool)> {
             let mut p = c.split('.');
             Match::Class(hex8(p.next()?)?, hex8(p.next()?)?, hex8(p.next()?)?)
         }
+        ("acpi", tag) if tag.len() == 4 => {
+            let b = tag.as_bytes();
+            Match::Acpi([b[0], b[1], b[2], b[3]])
+        }
         _ => return None,
     };
     let program = w.next()?;
     let rest: Vec<&str> = w.collect();
     let configs = rest.iter().filter(|x| x.starts_with("config=")).count();
     let no_dma = rest.iter().filter(|x| **x == "nodma").count();
-    if configs + no_dma != rest.len() || configs > 1 || no_dma > 1 || (no_dma == 1 && !matches!(m, Match::Id(..))) {
+    if configs + no_dma != rest.len() || configs > 1 || no_dma > 1 || (no_dma == 1 && !matches!(m, Match::Id(..) | Match::Acpi(..))) {
         return None;
     }
     Some((m, program, no_dma == 1))
@@ -1009,7 +1047,55 @@ impl Manager {
             ok
         });
         self.bridges = bridges;
+        // Discover ACPI TPM2 table (TCG ACPI Spec Table 7: ControlAreaAddress @40, StartMethod @48).
+        let mut read_tpm = |a: u64, b: &mut [u8]| self.read(a, b);
+        if let Some((tpm_addr, tpm_len)) = acpi::find_table(&mut read_tpm, rsdp, b"TPM2")
+            && tpm_len >= 52
+        {
+            let mut hdr = [0u8; 52];
+            if self.read(tpm_addr, &mut hdr) {
+                let ctrl_area = u64::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43], hdr[44], hdr[45], hdr[46], hdr[47]]);
+                let start_method = u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]]);
+                if (start_method == 7 || start_method == 8) && ctrl_area != 0 {
+                    self.tpm_mmio = Some(ctrl_area & !0xFFF);
+                }
+            }
+        }
         Ok(())
+    }
+
+    fn start_tpm(&mut self) {
+        let Some(base) = self.tpm_mmio else { return };
+        let Some(&(_, driver)) = self.table.iter().find(|(m, _)| matches!(m, Match::Acpi(t) if t == b"TPM2")) else { return };
+        let Some(image) = ramdisk::find(self.archive, driver) else { return };
+        let Ok(frame) = self.memory.frame(base, 12) else {
+            println!("ERROR: devmgr: acpi TPM2 at {base:#x} is not in device memory");
+            return;
+        };
+        let Ok(service) = OwnedObject::new(ObjectType::Endpoint, 0) else { return };
+        let Ok(events) = OwnedObject::new(ObjectType::Notification, 0) else { return };
+        let mut grants = [Grant::none(); silica_driver::grant::COUNT];
+        grants[silica_driver::grant::BAR0 as usize] = Grant::lend(frame, RW);
+        grants[silica_driver::grant::SERVICE as usize] =
+            Grant::lend(service.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0));
+        self.next_id += 1;
+        let program = Program {
+            grants: &grants,
+            args: [TPM_DEVICE_ID as u64, 0, 0, 0, 0, 0, 0, 0],
+            aspace_bits: 18,
+            space_bits: 10,
+            stack_bits: 18,
+            events: Some(events.cap()),
+            isolated: true,
+            ..Program::new(image, self.next_id)
+        };
+        match spawn(&self.parent, &program) {
+            Ok(child) => {
+                println!("devmgr: acpi TPM2 at {base:#x}: {driver}");
+                self.tpm = Some((service, child, driver));
+            }
+            Err(e) => println!("ERROR: devmgr: acpi TPM2 driver {driver} failed to start: {e:?}"),
+        }
     }
 
     /// Start the driver `driver` for function number `index`. Whatever
@@ -1181,6 +1267,32 @@ impl Manager {
             silence(&config);
             "no memory for its driver's notification"
         })?;
+        // For PCI devices with MSI but no MSI-X (e.g. ICH9 AHCI), bind MSI
+        // vector 0 to `events` (badge `pci::MSI_SIGNAL`) while devmgr holds
+        // writable config space, keeping config space read-only for the driver.
+        if config.msix().is_none()
+            && let Some(msi) = config.msi()
+            && lines > 0
+            && let Some(msi_slot) = free_slot()
+        {
+            if sys::cap_derive(slots::SPACE, msi_slot, events.cap(), Rights::WRITE, pci::MSI_SIGNAL).is_ok() {
+                let msi_handle = Handle::new(Cap(msi_slot));
+                if let Ok((addr, data)) = sys::irq_bind_msi(granted(GRANT_IRQS), first_line, msi_handle.cap(), granted(GRANT_DEVICES), id) {
+                    let ctrl = registers.read16(msi.cap + 2) & !(0b111 << 4);
+                    registers.write16(msi.cap + 2, ctrl & !1);
+                    registers.write32(msi.cap + 4, addr as u32);
+                    if msi.is_64bit {
+                        registers.write32(msi.cap + 8, (addr >> 32) as u32);
+                        registers.write16(msi.cap + 12, data as u16);
+                    } else {
+                        registers.write16(msi.cap + 8, data as u16);
+                    }
+                    registers.write16(msi.cap + 2, ctrl | 1);
+                }
+            } else {
+                release_slot(msi_slot);
+            }
+        }
         // Give each driver its own scheduling context on CPU 0 so every driver
         // has an isolated CPU and global-lock budget while keeping zero-IPI
         // local handoff with CPU-0 clients (while network/HTTP services run on
@@ -1525,6 +1637,8 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
         watchdog_news: true,
         watchdog_told: false,
         caller: 0,
+        tpm_mmio: None,
+        tpm: None,
     };
     m.enumerate()?;
     let table = m.table.clone();
@@ -1563,6 +1677,7 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
             failed = true;
         }
     }
+    m.start_tpm();
     if failed {
         println!("ERROR: devmgr: not every device has its driver");
     }
@@ -1772,6 +1887,9 @@ fn silence(config: &Config) {
     registers.write16(4, registers.read16(4) & !pci::COMMAND_MASTER);
     if let Some(msix) = config.msix() {
         registers.write16(msix.cap + 2, registers.read16(msix.cap + 2) & !(1 << 15));
+    }
+    if let Some(msi) = config.msi() {
+        registers.write16(msi.cap + 2, registers.read16(msi.cap + 2) & !1);
     }
     if registers.read16(4) & pci::COMMAND_MASTER != 0 {
         println!("ERROR: devmgr: a device kept bus mastering after it was switched off");

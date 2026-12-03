@@ -42,6 +42,8 @@ members = [
     "drivers/e1000e",
     "drivers/virtio-rogue",
     "drivers/nvme",
+    "drivers/ahci",
+    "drivers/tpm2",
     "drivers/virtio-input",
     "drivers/virtio-rng",
     "drivers/watchdog-esb",

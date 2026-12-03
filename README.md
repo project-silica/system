@@ -32,7 +32,8 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 ### Userspace Drivers
 - `drivers/framework`: shared DMA/IOMMU, interrupt watch/quiet, register-settle, and virtio transport helpers.
 - `drivers/virtio-blk`, `drivers/virtio-net`, `drivers/virtio-console`, `drivers/virtio-input`, `drivers/virtio-rng`: virtio class drivers.
-- `drivers/nvme`: native NVMe block driver (`< 3k` LOC).
+- `drivers/nvme`, `drivers/ahci`: native NVMe (multi-namespace) and SATA AHCI 1.3.1 block drivers (`< 3k` LOC each).
+- `drivers/tpm2`: TPM 2.0 CRB MMIO driver (`ASPACE_ISOLATED`, `silica.tpm.Device`).
 - `drivers/e1000e`: Intel 82574L Ethernet driver.
 - `drivers/fbdisplay`: GOP framebuffer display driver.
 - `drivers/watchdog-esb`: Intel 6300ESB hardware watchdog driver.

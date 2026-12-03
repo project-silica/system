@@ -16,6 +16,7 @@ fn main() {
         "net/tcp.idl",
         "remote/session.idl",
         "watchdog/device.idl",
+        "tpm/device.idl",
     ]
     .iter()
     .map(|f| root.join(f))

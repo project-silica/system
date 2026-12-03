@@ -121,16 +121,31 @@ fn run() -> Result<(), &'static str> {
     // the attacks after them (taken once: a program's memory is not given
     // back piece by piece).
     let memory = Memory::new(20).map_err(|e| why(e, "no memory"))?;
+    let mut checked_any = None;
     for (id, driver) in found.iter().cloned() {
         println!("blkcheck: disk {id:#x}, driven by {driver}");
-        let disk = Disk::open(Cap(slots::FIRST_GRANT), id).map_err(|e| why(e, "cannot open the disk"))?;
+        let disk = match Disk::open(Cap(slots::FIRST_GRANT), id) {
+            Ok(d) => d,
+            // An empty controller driver (e.g. AHCI with no SATA media) can
+            // exit cleanly between `list` and `open`; skip it if another disk
+            // is present.
+            Err(Error::Gone) if checked_any.is_some() || found.len() > 1 => {
+                println!("blkcheck: disk {id:#x} ({driver}) exited before open; skipping");
+                continue;
+            }
+            Err(e) => return Err(why(e, "cannot open the disk")),
+        };
         // The gated block benchmarks are virtio-blk's (blk_*); another
         // driver's are named after it.
         let prefix = if driver == "virtio-blk" { "blk" } else { driver.as_str() };
         check(disk, &driver, prefix, &memory)?;
+        if checked_any.is_none() {
+            checked_any = Some(id);
+        }
     }
+    let primary = checked_any.ok_or("cannot open the disk")?;
     // After the disks' checks, so an injected fault lands where it did.
-    hostile(&mut devices, found[0].0, &memory)?;
+    hostile(&mut devices, primary, &memory)?;
     Ok(())
 }
 
