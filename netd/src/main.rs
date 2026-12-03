@@ -1139,6 +1139,11 @@ impl Stack {
                 self.frame_out(mac, &h.packet[..h.len]);
             }
         }
+        // Any kept connections waiting for this hop's Ethernet address can be
+        // reset immediately instead of waiting a full second for resets_next.
+        if !self.resets.is_empty() {
+            self.resets_next = 0;
+        }
     }
 
     /// Ask who has `ip`: its answer is believed (`Neighbours`).
