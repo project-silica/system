@@ -238,6 +238,16 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     }
     let dma = Dma::new(&device)?;
 
+    // Quick probe before HBA reset: if no implemented port has a connected
+    // SATA device, exit immediately so we don't stall on empty q35 ICH9 AHCI.
+    let pi_pre = regs.read32(PI);
+    let any_present =
+        (0..32).any(|p| pi_pre & (1 << p) != 0 && port_reg(p, PX_CI) + 4 <= regs.len() && port_present(regs.read32(port_reg(p, PX_SSTS))));
+    if !any_present {
+        println!("ahci: no active SATA disk found; leaving controller alone");
+        silica_rt::exit(0)
+    }
+
     // Enable AHCI mode and perform HBA reset.
     regs.write32(GHC, regs.read32(GHC) | GHC_AE);
     regs.write32(GHC, regs.read32(GHC) | GHC_HR);
