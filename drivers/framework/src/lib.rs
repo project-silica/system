@@ -318,6 +318,28 @@ impl Device {
         })
     }
 
+    /// The registers of a device no bus describes (the firmware's tables
+    /// do: the TPM), for the driver the device manager started for it: its
+    /// one grant of registers ([`grant::BAR0`]), mapped. Such a device has
+    /// no configuration space, no interrupt line and no DMA; all its driver
+    /// is told beside is how many were started for it before
+    /// ([`Device::starts`]).
+    pub fn platform(info: &ProcessInfo) -> Result<(Mmio, u32), DeviceError> {
+        if (info.grants as usize) < grant::COUNT {
+            return Err(DeviceError::NotADriver);
+        }
+        let bits = match sys::inspect_slot(slots::SPACE, granted(grant::BAR0).0) {
+            Ok(Some(s)) if s.ty == ObjectType::Frame => s.bits,
+            _ => return Err(DeviceError::NotADriver),
+        };
+        let at = mem::map(granted(grant::BAR0), bits, Rights(Rights::READ.0 | Rights::WRITE.0))?;
+        // SAFETY: the device's registers, just mapped, for as long as the
+        // program runs.
+        #[allow(unsafe_code)]
+        let registers = unsafe { Mmio::new(at, 1 << bits) };
+        Ok((registers, info.args[4] as u32))
+    }
+
     /// A device whose configuration space is `config` (4 KiB) and whose
     /// BARs are `bars`, with `lines` interrupt lines, unconfined, not given
     /// by the device manager: how a test or a fuzzer plays a device against

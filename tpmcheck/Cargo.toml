@@ -1,0 +1,28 @@
+[package]
+name = "tpmcheck"
+description = "Checks the TPM as its clients and its attackers meet it: random bits, PCRs, a secret sealed to them, blobs changed, a quote a verifier outside can check, the driver restarted, and who may open it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields).
+[package.metadata.silica.service]
+needs = ["silica.device.Manager:tpm+control", "silica.device.Manager:block+list"]
+memory = 22
+start = "check:tpm"
+
+[[bin]]
+name = "tpmcheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-crypto = { workspace = true }
+
+[lints]
+workspace = true

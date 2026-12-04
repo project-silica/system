@@ -446,6 +446,17 @@ version = "0.0.0"
 dependencies = [
  "silica-crypto",
  "silica-driver",
+ "silica-formats",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "tpmcheck"
+version = "0.0.0"
+dependencies = [
+ "silica-crypto",
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",

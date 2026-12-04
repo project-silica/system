@@ -4,14 +4,14 @@
 //! # What is on disk
 //!
 //! Every item (an object's metadata, a directory entry, where a file's
-//! block lies) lives in one B+tree ([`tree`]). Each block of the volume
+//! block lies) lives in one B+tree (`tree`). Each block of the volume
 //! except the two superblocks is sealed with ChaCha20-Poly1305 under a
-//! nonce no other write shares ([`crypt`]), and its tag is kept by the
+//! nonce no other write shares (`crypt`), and its tag is kept by the
 //! block that points to it: the superblock's pointer to the root answers
 //! for every byte, so a block that was changed, moved, or put back as it
 //! once was is [`Error::Corrupt`] when read, never data. Which blocks are
 //! in use is a bitmap in fixed places, replaced as a whole with the tree
-//! ([`space`]).
+//! (`space`).
 //!
 //! # How a change becomes durable
 //!
@@ -20,7 +20,7 @@
 //! writes a superblock that points at them. That is two flushes and a
 //! handful of blocks, so a checkpoint is not what `sync` usually does.
 //! Instead the superblock carries a log of the items changed since the
-//! checkpoint ([`sb::Op`]): a `sync` writes the file data to free blocks
+//! checkpoint (`sb::Op`): a `sync` writes the file data to free blocks
 //! and one superblock whose log says where the data is, and flushes once.
 //! Mounting applies the log to the checkpoint's tree. When the log
 //! outgrows the superblock it continues in a chain of blocks, and when the

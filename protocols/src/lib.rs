@@ -252,6 +252,7 @@ pub mod scope {
                 ("control", DEVICE_CONTROL),
                 ("list", DEVICE_LIST),
                 ("delegate", DEVICE_DELEGATE),
+                ("tpm", DEVICE_TPM),
             ],
             "silica.block.Partitions" => &[("list", PARTITIONS_LIST), ("open", PARTITIONS_OPEN)],
             "silica.fs.Directory" => {

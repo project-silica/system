@@ -229,10 +229,31 @@ struct Manager {
     caller: u64,
     /// Physical base of ACPI TPM2 CRB MMIO window (4 KiB), if present.
     tpm_mmio: Option<u64>,
-    /// Running TPM 2.0 platform driver `(service_endpoint, child, program_name)`.
-    tpm: Option<(OwnedObject, Child, &'static str)>,
+    /// The machine's TPM and its driver.
+    tpm: Option<Tpm>,
 }
 
+/// The machine's TPM 2.0: a device the firmware's tables describe, with
+/// one page of registers, no interrupt and no DMA. Its driver is watched
+/// like any other: one that fails is started again (`Restarts`).
+struct Tpm {
+    base: u64,
+    driver: &'static str,
+    /// What its clients call, kept across its driver's restarts: the
+    /// driver holds nothing between calls (the TPM does), so a call made
+    /// while it is being started again waits for the new one and is
+    /// answered; a client has nothing to open again.
+    service: OwnedObject,
+    /// The driver running, and the identifier its exit and faults carry.
+    child: Option<(Child, u64)>,
+    restarts: Restarts,
+    waiting: bool,
+    /// How many drivers were started for it.
+    starts: u32,
+}
+
+/// Every scope of `silica.tpm.Device`: read, extend, seal, random.
+const TPM_SCOPES: u64 = 0xF;
 /// Synthetic device ID for the platform ACPI TPM 2.0 device.
 const TPM_DEVICE_ID: u32 = 0x00FF_0000;
 
@@ -309,10 +330,13 @@ impl manager::Server<Handle> for Manager {
             return manager::ListReply { devices: silica_idl_rt::Array::new(&self.listing), next: 0 };
         }
         if class == manager::Class::Tpm {
-            if let Some((_, _, driver)) = &self.tpm
+            // Listed while it is driven: one whose driver cannot be
+            // started is no device to wait on.
+            if let Some(tpm) = &self.tpm
+                && tpm.child.is_some()
                 && from == 0
             {
-                self.listing.push(manager::Device { id: TPM_DEVICE_ID, class, driver });
+                self.listing.push(manager::Device { id: TPM_DEVICE_ID, class, driver: tpm.driver });
             }
             return manager::ListReply { devices: silica_idl_rt::Array::new(&self.listing), next: 0 };
         }
@@ -338,14 +362,18 @@ impl manager::Server<Handle> for Manager {
             if !scope::has(self.caller, scope::DEVICE_TPM) {
                 return Err(manager::Error::Refused);
             }
-            let Some((ep, _, _)) = &self.tpm else {
+            let Some(tpm) = &self.tpm else {
                 return Err(manager::Error::NoSuchDevice);
             };
+            // Nothing to signal: the capability outlives the driver.
             let _ = gone;
             let slot = free_slot().ok_or(manager::Error::NoRoom)?;
-            // Forward the caller's upper scope bits into the TPM endpoint badge.
-            let badge = self.caller;
-            if sys::cap_derive(slots::SPACE, slot, ep.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), badge).is_err() {
+            // Whoever may open the TPM may use all of it: the scopes of
+            // `silica.tpm.Device`, not this protocol's (before, the
+            // caller's device-manager scopes went into the badge, and the
+            // driver read `block` as `read`, `display` as `extend`).
+            let badge = TPM_SCOPES << scope::SHIFT | (self.caller & 0xFFFF_FFFF);
+            if sys::cap_derive(slots::SPACE, slot, tpm.service.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), badge).is_err() {
                 release_slot(slot);
                 return Err(manager::Error::NoRoom);
             }
@@ -373,6 +401,17 @@ impl manager::Server<Handle> for Manager {
     fn restart(&mut self, id: u32) -> Result<manager::RestartReply, manager::Error> {
         if !scope::has(self.caller, scope::DEVICE_CONTROL) {
             return Err(manager::Error::Refused);
+        }
+        if id == TPM_DEVICE_ID {
+            let tpm = self.tpm.as_mut().ok_or(manager::Error::NoSuchDevice)?;
+            println!("devmgr: restarting {} for the TPM, as asked", tpm.driver);
+            if let Some((child, _)) = tpm.child.take()
+                && child.destroy().is_err()
+            {
+                println!("ERROR: devmgr: cannot take back the memory of {}", tpm.driver);
+            }
+            self.spawn_tpm();
+            return Ok(manager::RestartReply {});
         }
         let at = self.running.iter().position(|r| self.functions[r.function].id == id).ok_or(manager::Error::NoSuchDevice)?;
         let r = self.running.remove(at);
@@ -975,7 +1014,11 @@ impl Manager {
                 self.start_again(index, driver);
             }
         }
-        self.functions.iter().filter(|f| f.waiting.is_some()).map(|f| f.restarts.due).min()
+        if self.tpm.as_ref().is_some_and(|t| t.waiting && t.restarts.due <= now) {
+            self.spawn_tpm();
+        }
+        let tpm = self.tpm.as_ref().filter(|t| t.waiting).map(|t| t.restarts.due);
+        self.functions.iter().filter(|f| f.waiting.is_some()).map(|f| f.restarts.due).chain(tpm).min()
     }
 
     /// Find every function on `bus` and behind its bridges.
@@ -1064,43 +1107,113 @@ impl Manager {
         Ok(())
     }
 
+    /// The TPM the firmware's tables describe, if a driver for it is in
+    /// the archive: its endpoint is made and its driver started.
     fn start_tpm(&mut self) {
         let Some(base) = self.tpm_mmio else { return };
         let Some(&(_, driver)) = self.table.iter().find(|(m, _)| matches!(m, Match::Acpi(t) if t == b"TPM2")) else { return };
-        let Some(image) = ramdisk::find(self.archive, driver) else { return };
-        let Ok(frame) = self.memory.frame(base, 12) else {
-            println!("ERROR: devmgr: acpi TPM2 at {base:#x} is not in device memory");
+        let Ok(service) = OwnedObject::new(ObjectType::Endpoint, 0) else {
+            println!("ERROR: devmgr: no memory for the TPM's endpoint");
             return;
         };
-        let Ok(service) = OwnedObject::new(ObjectType::Endpoint, 0) else { return };
-        let Ok(events) = OwnedObject::new(ObjectType::Notification, 0) else { return };
-        let mut grants = [Grant::none(); silica_driver::grant::COUNT];
-        grants[silica_driver::grant::BAR0 as usize] = Grant::lend(frame, RW);
-        grants[silica_driver::grant::SERVICE as usize] =
-            Grant::lend(service.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0));
-        self.next_id += 1;
-        let program = Program {
-            grants: &grants,
-            args: [TPM_DEVICE_ID as u64, 0, 0, 0, 0, 0, 0, 0],
-            aspace_bits: 18,
-            space_bits: 10,
-            stack_bits: 18,
-            events: Some(events.cap()),
-            isolated: true,
-            ..Program::new(image, self.next_id)
+        self.tpm = Some(Tpm { base, driver, service, child: None, restarts: Restarts::default(), waiting: false, starts: 0 });
+        self.spawn_tpm();
+    }
+
+    /// Start the TPM's driver; one that cannot be started is tried again
+    /// like one that failed.
+    fn spawn_tpm(&mut self) {
+        let Some((base, driver, service, starts)) = self.tpm.as_ref().map(|t| (t.base, t.driver, t.service.cap(), t.starts)) else {
+            return;
         };
-        match spawn(&self.parent, &program) {
+        self.next_id += 1;
+        let id = self.next_id;
+        let started = (|| {
+            let image = ramdisk::find(self.archive, driver).ok_or("its driver is not in the boot archive")?;
+            let frame = self.memory.frame(base, 12).map_err(|_| "its registers are not in the machine's device memory")?;
+            let events = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| "no memory for its events")?;
+            let mut grants = [Grant::none(); silica_driver::grant::COUNT];
+            grants[silica_driver::grant::BAR0 as usize] = Grant::lend(frame, RW);
+            grants[silica_driver::grant::SERVICE as usize] =
+                Grant::lend(service, Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0));
+            let program = Program {
+                grants: &grants,
+                args: [TPM_DEVICE_ID as u64, 0, 0, 0, starts as u64, 0, 0, 0],
+                aspace_bits: 18,
+                space_bits: 10,
+                stack_bits: 18,
+                events: Some(events.cap()),
+                // What is sealed and unsealed passes through its memory.
+                isolated: true,
+                ..Program::new(image, id)
+            };
+            spawn(&self.parent, &program).map_err(|_| "it could not be started")
+        })();
+        let now = silica_rt::clock().now();
+        let Some(tpm) = self.tpm.as_mut() else { return };
+        match started {
             Ok(child) => {
-                println!("devmgr: acpi TPM2 at {base:#x}: {driver}");
-                self.tpm = Some((service, child, driver));
+                println!("devmgr: the TPM at {base:#x}: {driver}");
+                tpm.child = Some((child, id));
+                tpm.starts += 1;
+                tpm.restarts.started(now);
+                tpm.waiting = false;
+                self.watchers.retain(|(_, c, n)| *c != manager::Class::Tpm || sys::signal(n.cap()).is_ok());
             }
-            Err(e) => println!("ERROR: devmgr: acpi TPM2 driver {driver} failed to start: {e:?}"),
+            Err(e) => {
+                let due = tpm.restarts.failed(now);
+                tpm.waiting = true;
+                println!(
+                    "ERROR: devmgr: the TPM at {base:#x} is not driven: {e}; tried again in {} ms",
+                    due.saturating_sub(now) / 1_000_000
+                );
+            }
         }
     }
 
-    /// Start the driver `driver` for function number `index`. Whatever
-    /// keeps it from starting, its device is left silenced ([`silence`]):
-    /// no bus mastering, no message interrupts.
+    /// A message from the TPM's driver, if `msg` is one: its end or its
+    /// fault. Returns whether it was.
+    fn tpm_report(&mut self, msg: &sys::Message) -> bool {
+        let Some(tpm) = self.tpm.as_mut() else { return false };
+        let Some((child, id)) = tpm.child.as_mut() else { return false };
+        if msg.badge & !FAULT_BADGE != *id {
+            return false;
+        }
+        let fault = msg.badge & FAULT_BADGE != 0;
+        let label = msg.info.label();
+        if fault && child.answer_peer_fault(msg) {
+            return true;
+        }
+        if fault {
+            println!("devmgr: {} for the TPM faulted: address {:#x}, instruction {:#x}", tpm.driver, msg.words[1], msg.words[0]);
+        } else if label == EXIT_LABEL {
+            println!("devmgr: {} for the TPM ended with status {}", tpm.driver, msg.words[0] as i64);
+        } else {
+            return true;
+        }
+        if let Some((child, _)) = tpm.child.take()
+            && child.destroy().is_err()
+        {
+            println!("ERROR: devmgr: cannot take back the memory of {}", tpm.driver);
+        }
+        // A driver of the TPM never ends well: it serves until the machine
+        // does.
+        let now = silica_rt::clock().now();
+        let due = tpm.restarts.failed(now);
+        if due > now {
+            println!(
+                "devmgr: {} for the TPM has failed {} times in a row; started again in {} ms",
+                tpm.driver,
+                tpm.restarts.streak,
+                (due - now) / 1_000_000
+            );
+            tpm.waiting = true;
+        } else {
+            self.spawn_tpm();
+        }
+        true
+    }
+
     fn start(&mut self, index: usize, driver: &'static str) -> Result<(), &'static str> {
         let config = self.functions[index].config;
         let r = self.start_driver(index, driver);
@@ -1779,6 +1892,9 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
         }
         // A fault report carries the driver's identifier plus FAULT_BADGE,
         // which no program can send itself.
+        if m.tpm_report(&msg) {
+            continue;
+        }
         let fault = msg.badge & FAULT_BADGE != 0;
         let Some(at) = m.running.iter().position(|r| msg.badge & !FAULT_BADGE == r.id) else { continue };
         let label = msg.info.label();
