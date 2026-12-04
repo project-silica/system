@@ -13,7 +13,7 @@ use crate::ring::Producer;
 use crate::slots;
 use crate::sys::{self, ObjectType, Rights};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 mod reader;
 pub use reader::read_text;
@@ -36,17 +36,24 @@ struct Cell(UnsafeCell<Option<Log>>);
 unsafe impl Sync for Cell {}
 
 static LOG: Cell = Cell(UnsafeCell::new(None));
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// Who has the log: 0, or the thread pointer (with bit 0 set) of the
+/// thread writing.
+static BUSY: AtomicUsize = AtomicUsize::new(0);
 
-/// `f` with the log, unless someone has it (a panic while writing): `None`.
+/// `f` with the log once another thread is done with it; `None` when this
+/// thread has it already (a panic while writing).
 fn with<R>(f: impl FnOnce(&mut Option<Log>) -> R) -> Option<R> {
-    if BUSY.swap(true, Ordering::Acquire) {
-        return None;
+    let me = sys::block::thread_pointer() | 1;
+    while let Err(owner) = BUSY.compare_exchange_weak(0, me, Ordering::Acquire, Ordering::Relaxed) {
+        if owner == me {
+            return None;
+        }
+        sys::yield_now();
     }
     // SAFETY: BUSY is held: nobody else has the value.
     #[allow(unsafe_code)]
     let r = f(unsafe { &mut *LOG.0.get() });
-    BUSY.store(false, Ordering::Release);
+    BUSY.store(0, Ordering::Release);
     Some(r)
 }
 

@@ -145,6 +145,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostedcheck"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-proc",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "httpd"
 version = "0.0.0"
 dependencies = [
@@ -359,6 +369,16 @@ dependencies = [
  "silica-crypto",
  "silica-fs",
  "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "silica-hosted"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-net",
  "silica-protocols",
  "silica-rt",
 ]

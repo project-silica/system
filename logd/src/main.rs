@@ -372,8 +372,12 @@ impl Log {
                     // Its writer broke the ring: what it held is lost, and
                     // reading goes on from what the writer (or the next
                     // one: a driver started again) writes next. Said once
-                    // until the ring makes sense again.
-                    if !s.broken {
+                    // until the ring makes sense again. A ring that is
+                    // gone (its maker ended, and its memory with it: the
+                    // kernel emptied the slot) reads as zeros, which is no
+                    // writer's doing: nothing is said of it.
+                    let gone = !matches!(sys::inspect_slot(slots::SPACE, ring_slot(s.entry).0), Ok(Some(_)));
+                    if !s.broken && !gone {
                         notice =
                             Some(silica_rt::alloc::format!("logd: the log ring of {} made no sense; what it held is skipped\n", s.name));
                         s.broken = true;
