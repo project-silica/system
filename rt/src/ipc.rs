@@ -88,6 +88,25 @@ impl Handle {
     pub fn cap(&self) -> Cap {
         self.0
     }
+    /// Take back what was handed on: every capability derived from this
+    /// one (`sys::cap_derive`) is deleted, in whatever program holds it,
+    /// at once; this one stays. For capabilities to endpoints and
+    /// notifications, where nothing a program runs on can go with them
+    /// (`WrongType` for any other: revoking memory is `unsafe`,
+    /// `sys::cap_revoke`).
+    pub fn revoke(&self) -> Result<(), Error> {
+        let ty = sys::inspect_slot(crate::slots::SPACE, self.0.0)?.ok_or(Error::BadCap)?.ty;
+        if !matches!(ty, sys::ObjectType::Endpoint | sys::ObjectType::Notification) {
+            return Err(Error::WrongType);
+        }
+        // SAFETY: a capability derived from an endpoint or notification
+        // capability is one to that object: no memory, address space or
+        // thread is removed from under running code.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cap_revoke(self.0)
+        }
+    }
     /// Give up ownership without deleting: the capability stays in its slot.
     pub fn into_cap(self) -> Cap {
         let cap = self.0;

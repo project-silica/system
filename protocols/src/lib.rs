@@ -180,6 +180,17 @@ pub mod scope {
     /// `open` returns, not this).
     pub const PARTITIONS_OPEN: u64 = 1 << 1;
 
+    /// `silica.fs.Directory`: its scopes, as the protocol numbers them.
+    pub const FS_READ: u64 = 1 << 0;
+    /// `silica.fs.Directory`: change files and sync.
+    pub const FS_WRITE: u64 = 1 << 1;
+    /// `silica.fs.Directory`: make files and directories.
+    pub const FS_CREATE: u64 = 1 << 2;
+    /// `silica.fs.Directory`: remove and rename.
+    pub const FS_DELETE: u64 = 1 << 3;
+    /// `silica.fs.Directory`: maintain the volume.
+    pub const FS_ADMIN: u64 = 1 << 4;
+
     /// `silica.net.Tcp`: `connect`, to any address and port.
     pub const TCP_CONNECT: u64 = 1 << 0;
     /// `silica.net.Tcp`: the one port a capability names, in these 16 bits
@@ -243,6 +254,9 @@ pub mod scope {
                 ("delegate", DEVICE_DELEGATE),
             ],
             "silica.block.Partitions" => &[("list", PARTITIONS_LIST), ("open", PARTITIONS_OPEN)],
+            "silica.fs.Directory" => {
+                &[("read", FS_READ), ("write", FS_WRITE), ("create", FS_CREATE), ("delete", FS_DELETE), ("admin", FS_ADMIN)]
+            }
             "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE)],
             _ => return None,
         })

@@ -1,0 +1,28 @@
+[package]
+name = "fscheck"
+description = "Checks the filesystem service as its clients and its attackers meet it: files, names, attenuation, revocation, restart under load, a full volume, and what a second boot finds."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields).
+[package.metadata.silica.service]
+controls = ["fsd"]
+needs = ["silica.fs.Directory:read+write+create+delete+admin", "silica.fs.Directory:read", "silica.system.Manager:control"]
+memory = 24
+start = "check:fs"
+
+[[bin]]
+name = "fscheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+
+[lints]
+workspace = true

@@ -48,10 +48,76 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     out
 }
 
+/// Lanes of the wide kernel: eight blocks of key stream at a time, each
+/// word of the state held eight across so the compiler turns every step
+/// into one vector operation (AVX2 on x86-64-v3, NEON pairs on AArch64).
+const WIDE: usize = 8;
+
+#[inline(always)]
+fn quarter_wide(s: &mut [[u32; WIDE]; 16], a: usize, b: usize, c: usize, d: usize) {
+    for l in 0..WIDE {
+        s[a][l] = s[a][l].wrapping_add(s[b][l]);
+        s[d][l] = (s[d][l] ^ s[a][l]).rotate_left(16);
+        s[c][l] = s[c][l].wrapping_add(s[d][l]);
+        s[b][l] = (s[b][l] ^ s[c][l]).rotate_left(12);
+        s[a][l] = s[a][l].wrapping_add(s[b][l]);
+        s[d][l] = (s[d][l] ^ s[a][l]).rotate_left(8);
+        s[c][l] = s[c][l].wrapping_add(s[d][l]);
+        s[b][l] = (s[b][l] ^ s[c][l]).rotate_left(7);
+    }
+}
+
+/// Add the key stream of blocks `counter .. counter + 8` on to `data`.
+fn apply_wide(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8; 64 * WIDE]) {
+    let mut init = [[0u32; WIDE]; 16];
+    for (i, c) in [0x6170_7865u32, 0x3320_646e, 0x7962_2d32, 0x6b20_6574].into_iter().enumerate() {
+        init[i] = [c; WIDE];
+    }
+    for i in 0..8 {
+        init[4 + i] = [word(key, i); WIDE];
+    }
+    for (l, c) in init[12].iter_mut().enumerate() {
+        *c = counter.wrapping_add(l as u32);
+    }
+    for i in 0..3 {
+        init[13 + i] = [word(nonce, i); WIDE];
+    }
+    let mut s = init;
+    for _ in 0..10 {
+        quarter_wide(&mut s, 0, 4, 8, 12);
+        quarter_wide(&mut s, 1, 5, 9, 13);
+        quarter_wide(&mut s, 2, 6, 10, 14);
+        quarter_wide(&mut s, 3, 7, 11, 15);
+        quarter_wide(&mut s, 0, 5, 10, 15);
+        quarter_wide(&mut s, 1, 6, 11, 12);
+        quarter_wide(&mut s, 2, 7, 8, 13);
+        quarter_wide(&mut s, 3, 4, 9, 14);
+    }
+    for l in 0..WIDE {
+        for i in 0..16 {
+            let at = 64 * l + 4 * i;
+            let k = s[i][l].wrapping_add(init[i][l]);
+            let d = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) ^ k;
+            data[at..at + 4].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+    for w in init.iter_mut().chain(s.iter_mut()) {
+        crate::wipe_words(w);
+    }
+}
+
 /// Add the key stream from block `counter` on to `data` in place: the same
 /// call encrypts and decrypts. The counter does not wrap: `data` may be at
 /// most 2^32 - `counter` blocks long, as RFC 8439 requires.
 pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    let (wide, data) = data.as_chunks_mut::<{ 64 * WIDE }>();
+    let mut counter = counter;
+    for chunk in wide {
+        // The last block of the eight must exist: the counter does not wrap.
+        counter.checked_add(WIDE as u32 - 1).expect("ChaCha20's block counter would wrap");
+        apply_wide(key, counter, nonce, chunk);
+        counter = counter.wrapping_add(WIDE as u32);
+    }
     for (n, chunk) in data.chunks_mut(64).enumerate() {
         let counter = counter.checked_add(n as u32).expect("ChaCha20's block counter would wrap");
         let mut ks = block(key, counter, nonce);
@@ -91,5 +157,32 @@ mod tests {
                         07ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab7793736
                         5af90bbf74a35be6b40b8eedf2785e42874d");
         assert_eq!(text[..], want[..text.len()]);
+    }
+}
+
+#[cfg(test)]
+mod wide_tests {
+    use super::*;
+
+    #[test]
+    fn wide_kernel_is_the_block_function() {
+        let key: [u8; 32] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+        let nonce: [u8; 12] = core::array::from_fn(|i| (i * 31 + 1) as u8);
+        // Every length around the wide kernel's 512 bytes, and counters
+        // near where the low word carries.
+        for len in [0usize, 1, 63, 64, 511, 512, 513, 1024, 1100, 4096] {
+            for counter in [0u32, 1, 0xffff_fff0 - 80] {
+                let mut data: [u8; 4096] = core::array::from_fn(|i| (i * 13) as u8);
+                let mut want = data;
+                apply(&key, counter, &nonce, &mut data[..len]);
+                for (n, chunk) in want[..len].chunks_mut(64).enumerate() {
+                    let ks = block(&key, counter + n as u32, &nonce);
+                    for (d, k) in chunk.iter_mut().zip(ks.iter()) {
+                        *d ^= k;
+                    }
+                }
+                assert_eq!(data[..], want[..], "len {len} counter {counter}");
+            }
+        }
     }
 }

@@ -116,10 +116,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fscheck"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "fsd"
 version = "0.0.0"
 dependencies = [
  "silica-block",
+ "silica-crypto",
  "silica-fs",
  "silica-idl-rt",
  "silica-protocols",

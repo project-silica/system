@@ -26,6 +26,7 @@ members = [
     "blkcheck",
     "blkload",
     "svcload",
+    "fscheck",
     "netcheck",
     "netd",
     "netload",
@@ -66,7 +67,7 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("silica"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("silica"))', 'cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"
