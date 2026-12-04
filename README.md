@@ -7,6 +7,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 ### Runtime, Process & Shared Libraries
 - `rt` (`silica-rt`): process entry, panic handler, IPC buffer/server loops, memory/buddy/heap allocator, MMIO, lock-free rings, logging, ChaCha20 RNG.
 - `proc` (`silica-proc`): ELF loader & capability-scoped process spawner, lent-memory zero-page fault absorption, restart backoff.
+- `hosted` (`silica-hosted`): the hosted runtime, one object (`silica.o`, built by `tools/lib/build.sh`) a program built for another system links with: Rust's own unmodified `std` (target `<arch>-silica-hosted`, std's Hermit platform layer: the `sys_*` functions) and C (`include/silica.h`, the `silica_*` functions). Files and directories are the directory capabilities the program was granted (option `dirs=<name>:<grant>,...`; `/<name>/...`, relative paths in `cwd=` or the first; `..` never leaves a grant), threads are kernel threads on the program's scheduling context, futexes wait on a per-thread notification, options are the environment. No global namespace, no `fork`, no `exec`, no `ioctl`.
 - `protocols`: compiled `silica.*` IDL bindings, capability scope/badge bitmasks, wire pagination helpers.
 - `queue`: zero-copy `silica_queue` shared-memory submission/completion ring client & provider.
 - `crypto`: audited `no_std` ChaCha20-Poly1305, X25519, BLAKE2s, SHA-256/HMAC, and Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`).
@@ -49,7 +50,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 
 ### Test & Benchmark Workloads
 - `hello`, `echo-server`, `echo-client`, `trial-server`, `trial-client`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
-- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`, `fscheck`, `tpmcheck`, `volcheck`, `pkgcheck`: storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
+- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`, `fscheck`, `tpmcheck`, `volcheck`, `pkgcheck`, `hostedcheck` (runs `hosted/programs`: an unmodified Rust std program and a C program, sandboxed, with a directory revoked mid-run): storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
 
 ## Local Checks
 

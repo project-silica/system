@@ -11,28 +11,21 @@ use crate::sys::{self, Cap, Error, IpcBuffer, MsgInfo, Pass, Wait};
 use core::sync::atomic::{AtomicU64, Ordering};
 use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, Transport, TransportError};
 
-static BUFFER: AtomicU64 = AtomicU64::new(0);
 /// Slots the allocator manages: one bit each, set while the slot is free.
 /// Zero-initialized so the bitmap sits in `.bss` (0 bytes in the ELF image).
 /// A CapSpace larger than this has its further slots left to the program.
 const MANAGED: usize = 16384;
 static FREE: [AtomicU64; MANAGED / 64] = [const { AtomicU64::new(0) }; MANAGED / 64];
-/// The slots registered in the IPC buffer for arriving capabilities.
-static INCOMING: [AtomicU64; MAX_CAPS] = [const { AtomicU64::new(0) }; MAX_CAPS];
-
-/// Tell the transport where this thread's IPC buffer is mapped and which
-/// slots of the CapSpace are free. Called by the runtime's start-up.
+/// Tell the transport where the first thread's IPC buffer is mapped and
+/// which slots of the CapSpace are free. Called by the runtime's start-up.
+/// Each thread registers slots for arriving capabilities in its own buffer
+/// (`thread`).
 pub(crate) fn init(buffer: u64, first_free: u64, slots: u64) {
-    BUFFER.store(buffer, Ordering::Relaxed);
+    crate::thread::start_main(buffer);
     for s in first_free..slots.min(MANAGED as u64) {
         release_slot(s);
     }
-    let buf = self::buffer();
-    for (i, slot) in INCOMING.iter().enumerate() {
-        let s = free_slot().unwrap_or(0);
-        slot.store(s, Ordering::Relaxed);
-        buf.accept(i, s);
-    }
+    crate::thread::accept_all(&self::buffer());
 }
 
 /// A slot of this program's CapSpace that nothing uses, now reserved for
@@ -60,12 +53,7 @@ pub fn release_slot(slot: u64) {
 }
 
 fn buffer() -> IpcBuffer {
-    // SAFETY: the address the parent mapped this program's first IPC buffer
-    // at, taken from the start-up record; the mapping lasts as long as the program.
-    #[allow(unsafe_code)]
-    unsafe {
-        IpcBuffer::new(BUFFER.load(Ordering::Relaxed) as usize)
-    }
+    crate::thread::ipc_buffer()
 }
 
 /// A capability that arrived in, or is to be sent in, an IDL message: the
@@ -208,15 +196,13 @@ fn given(slots: [u64; MAX_CAPS], n: usize) {
 /// over and register fresh slots in their place.
 fn collect(buf: &IpcBuffer, arrived: usize, into: &mut CapList<Handle>) {
     let types = if arrived > 0 { buf.received_types() } else { 0 };
-    for (i, slot) in INCOMING.iter().enumerate().take(arrived) {
-        let s = slot.load(Ordering::Relaxed);
+    for i in 0..arrived.min(MAX_CAPS) {
+        let s = buf.accepted(i);
         if s != 0 {
             let ty = sys::ObjectType::from_u64((types >> (i * 8)) & 0xFF);
             let _ = into.push(Handle::with_type(Cap(s), ty));
         }
-        let fresh = free_slot().unwrap_or(0);
-        slot.store(fresh, Ordering::Relaxed);
-        buf.accept(i, fresh);
+        buf.accept(i, free_slot().unwrap_or(0));
     }
 }
 

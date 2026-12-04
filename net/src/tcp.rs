@@ -344,6 +344,20 @@ impl Tcp {
             Ok(m) => m.badge,
             Err(_) => 0,
         };
+        self.signalled(bits)
+    }
+
+    /// The notification [`Tcp::wait`] waits on: for a program whose
+    /// threads share one `Tcp` and so cannot hold it while they wait. One
+    /// thread receives on it with the `Tcp` let go of, then hands the bits
+    /// to [`Tcp::signalled`].
+    pub fn note(&self) -> Cap {
+        self.note.cap()
+    }
+
+    /// What [`Tcp::wait`] does with the bits it received (`bits`, those of
+    /// a receive on [`Tcp::note`]): returns them.
+    pub fn signalled(&mut self, bits: u64) -> u64 {
         if bits & self.ready_bit() != 0 {
             self.announced = true;
         }
