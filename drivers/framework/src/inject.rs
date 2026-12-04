@@ -21,7 +21,7 @@
 //! | `generation` | virtio: its configuration's generation changes on every read, from bring-up on |
 //! | `short` | virtio-blk: completes a read saying it wrote only the status byte, not the data |
 //! | `unplugged` | e1000e: holds every transmit while its link is down, as an 82574 does |
-//! | `slow_start` | NVMe: answers the first admin command 3 s late, so whatever the driver is told while it comes up arrives during an admin wait |
+//! | `slow_start` | NVMe: answers the first admin command 3 s late, so whatever the driver is told while it comes up arrives during an admin wait; e1000e: takes 3 s to reset, so its clients ask before it serves |
 //! | `end_faults` | virtio-rogue: does nothing until asked to end, then reads a page a peer took back, a new one each time, for ever: a driver the device manager must still end on its time |
 //!
 //! The virtio queue ([`crate::virtio`]) commits all six (`broken` by

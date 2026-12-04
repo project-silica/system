@@ -415,6 +415,14 @@ fn reset(regs: &Mmio) -> Result<(), DeviceError> {
     regs.write32(TCTL, 0);
     let _ = regs.read32(STATUS);
     regs.write32(CTRL, regs.read32(CTRL) | CTRL_RST);
+    // An injected fault: the reset takes 3 s to finish, the driver's
+    // bring-up with it (a loaded host, a device slow to come back), so that
+    // whoever is told of the interface asks while the driver cannot answer.
+    #[cfg(feature = "harness")]
+    if inject::planned() == Some(Fault::SlowStart) && inject::due() == Some(Fault::SlowStart) && inject::pending(Fault::SlowStart) {
+        let late = silica_rt::clock().now() + 3_000_000_000;
+        let _ = silica_driver::settle(2 * 3_000_000_000, "the injected slow reset", || Ok(silica_rt::clock().now() >= late));
+    }
     silica_driver::settle(RESET_TIMEOUT_NS, "the reset to finish (CTRL.RST to clear)", || match regs.read32(CTRL) {
         u32::MAX => Err(DeviceError::Protocol("the registers read as all ones: the device is gone")),
         c => Ok(c & CTRL_RST == 0),

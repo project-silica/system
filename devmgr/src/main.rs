@@ -44,6 +44,16 @@
 //! client of a driver that was started again finds out on its next call
 //! and opens the new one.
 //!
+//! A class's watchers are told when a driver starts, and again when it
+//! first serves (`silica_rt::serving`, which it signals on a bit of this
+//! program's events notification of its own, [`SERVING`]). A client's call
+//! to a driver is bounded (`silica_rt::ipc::DRIVER_CALL_LIMIT`: one that
+//! does not answer has hung), and a driver's bring-up is not (its device's
+//! specification bounds each step): a client that asked a driver still
+//! bringing its device up and gave up on it hears when to ask again.
+//! Before, it waited for a change of driver that never came (the network
+//! stack, beside an 82574 slow to reset on a loaded host).
+//!
 //! One endpoint carries everything the device manager hears, each kind by
 //! its badge: a client's calls (badges from [`CLIENTS`] up; whoever starts
 //! the device manager hands those out), and its drivers' exit reports and
@@ -163,7 +173,19 @@ struct Running<'a> {
     /// their badges (`silica_protocols::driver_badge`), never reused while
     /// it runs.
     opens: u64,
+    /// The bit of [`SERVING`] it signals when it first serves; 0 once it
+    /// has (or when it was started with every bit taken: its watchers then
+    /// hear of it at its start alone, as before drivers said so).
+    starting: u64,
 }
+
+/// The bits of this program's events notification its drivers signal when
+/// each first serves, one each among those still bringing their devices
+/// up (more at once than there are bits is a machine of many devices
+/// starting together: the rest are taken as serving from their start).
+/// Bits 31 to 33 are [`silica_rt::END`], [`power::BUTTON`] and
+/// [`hotplug::HOTPLUG`].
+const SERVING: u64 = ((1 << 23) - 1) << 40;
 
 struct Manager {
     info: &'static RootInfo,
@@ -1413,6 +1435,10 @@ impl Manager {
         let sched = OwnedObject::new(ObjectType::SchedContext, 0)
             .ok()
             .and_then(|sc| sys::sched_fair(sc.cap(), sys::SCHED_DEFAULT_WEIGHT, 0, granted(GRANT_SCHED)).ok().map(|()| sc));
+        // The bit it says it serves with: one no other driver still
+        // starting has.
+        let free = SERVING & !self.running.iter().fold(0, |taken, r| taken | r.starting);
+        let starting = free.isolate_lowest_one();
         let program = Program {
             grants: &grants,
             args: [
@@ -1431,6 +1457,7 @@ impl Manager {
             events: Some(events.cap()),
             sched: sched.as_ref().map(OwnedObject::cap),
             log,
+            says_serving: (starting != 0).then_some((slots::EVENTS, starting)),
             ..Program::new(image, self.next_id)
         };
         let child = spawn(&self.parent, &program).map_err(|e| {
@@ -1474,9 +1501,24 @@ impl Manager {
             gone: Vec::new(),
             opened: false,
             opens: 0,
+            starting,
         });
         self.changed(index);
         Ok(())
+    }
+
+    /// The drivers that signalled `bits` of [`SERVING`] serve: their
+    /// classes' watchers are told, so a client that gave up on one while
+    /// it was coming up asks it again.
+    fn serving(&mut self, bits: u64) {
+        let mut now = Vec::new();
+        for r in self.running.iter_mut().filter(|r| r.starting & bits != 0) {
+            r.starting = 0;
+            now.push(r.function);
+        }
+        for index in now {
+            self.changed(index);
+        }
     }
 }
 
@@ -1766,6 +1808,29 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
     if info.dma_top == 0 {
         println!("devmgr: this machine cannot confine DMA: no driver that does DMA is started (only a test image runs one unconfined)");
     }
+    // What happens to the machine: the power button and the hot-plug slots,
+    // each a bit (from 32 up) of its events notification, where the service
+    // manager asks it to end (`silica_rt::END`). The button is armed before
+    // any driver starts, so that a press while they bring their devices up
+    // is heard (before, one then was cleared).
+    let happened = slots::EVENTS;
+    let sender = |bits: u64| -> Result<Cap, &'static str> {
+        let slot = free_slot().ok_or("no capability slots left")?;
+        sys::cap_derive(slots::SPACE, slot, happened, Rights::WRITE, bits).map_err(|_| "cannot make a notification sender")?;
+        Ok(Cap(slot))
+    };
+    let button = match power::Button::new(&mut m, granted(GRANT_PORTS), granted(GRANT_IRQS), sender(power::BUTTON)?) {
+        Ok(b) => {
+            // From here a press is heard; one before was cleared with the
+            // button's old status (a machine keeps the press that turned it on).
+            println!("devmgr: the power button is armed");
+            Some(b)
+        }
+        Err(e) => {
+            println!("devmgr: no power button: {e}");
+            None
+        }
+    };
     // Say what there is, then start the drivers.
     let mut failed = false;
     let mut wanted = Vec::new();
@@ -1794,27 +1859,6 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
     if failed {
         println!("ERROR: devmgr: not every device has its driver");
     }
-    // What happens to the machine: the power button and the hot-plug slots,
-    // each a bit (from 32 up) of its events notification, where the service
-    // manager asks it to end (`silica_rt::END`).
-    let happened = slots::EVENTS;
-    let sender = |bits: u64| -> Result<Cap, &'static str> {
-        let slot = free_slot().ok_or("no capability slots left")?;
-        sys::cap_derive(slots::SPACE, slot, happened, Rights::WRITE, bits).map_err(|_| "cannot make a notification sender")?;
-        Ok(Cap(slot))
-    };
-    let button = match power::Button::new(&mut m, granted(GRANT_PORTS), granted(GRANT_IRQS), sender(power::BUTTON)?) {
-        Ok(b) => {
-            // From here a press is heard; one before was cleared with the
-            // button's old status (a machine keeps the press that turned it on).
-            println!("devmgr: the power button is armed");
-            Some(b)
-        }
-        Err(e) => {
-            println!("devmgr: no power button: {e}");
-            None
-        }
-    };
     m.arm_ports(sender(hotplug::HOTPLUG)?);
     // A device that arrived before the slots could tell.
     m.slots_changed();
@@ -1860,6 +1904,9 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
             }
             if bits & hotplug::HOTPLUG != 0 {
                 m.slots_changed();
+            }
+            if bits & SERVING != 0 {
+                m.serving(bits & SERVING);
             }
             if bits & power::BUTTON != 0
                 && let Some(b) = &button
