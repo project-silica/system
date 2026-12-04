@@ -21,6 +21,7 @@ fn main() {
         "fs/file.idl",
         "fs/volumes.idl",
         "pkg/store.idl",
+        "system/slots.idl",
     ]
     .iter()
     .map(|f| root.join(f))

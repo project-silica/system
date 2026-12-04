@@ -12,6 +12,9 @@
 //! - `log <service>`: what a service printed (the last 32 KiB);
 //! - `trace`: one read of the first partition's block 0, traced through the
 //!   block server, the client and the driver;
+//! - `system`: the system as it is installed, its two slots;
+//! - `install <disk> [erase]`: make another disk an installed disk of this
+//!   system, which boots on its own (`install` alone lists the disks);
 //! - `shutdown`, `reboot`;
 //! - `echo <text>`, `help`.
 //!
@@ -26,6 +29,7 @@ use silica_protocols::device::{PciAddress, manager as devices};
 use silica_protocols::log::reader as log;
 use silica_protocols::net::tcp as net_tcp;
 use silica_protocols::system::manager as system;
+use silica_protocols::system::slots as installed;
 use silica_rt::alloc::format;
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -41,10 +45,11 @@ struct Shell {
     devices: devices::Client<Channel, Handle>,
     log: log::Client<Channel, Handle>,
     net: net_tcp::Client<Channel, Handle>,
+    slots: installed::Client<Channel, Handle>,
     out: String,
 }
 
-const HELP: &str = "commands: services, memory, partitions, net, policy [status|freeze|unfreeze], stop <service>, start <service>, restart <service>, caps <service|device>, log <service>, logs [source], trace, devices, restart-driver <device>, shutdown, reboot, date, echo <text>, help (append --json for JSON output)\n";
+const HELP: &str = "commands: services, memory, partitions, net, policy [status|freeze|unfreeze], stop <service>, start <service>, restart <service>, caps <service|device>, log <service>, logs [source], trace, devices, restart-driver <device>, system, install <disk> [erase], shutdown, reboot, date, echo <text>, help (append --json for JSON output)\n";
 
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -106,6 +111,70 @@ impl Shell {
             },
             "echo" => {
                 let _ = writeln!(self.out, "{}", line.trim_start().strip_prefix("echo").unwrap_or("").trim());
+            }
+            "system" => match self.slots.status() {
+                Ok(r) => {
+                    for (i, s) in r.slots.iter().enumerate() {
+                        let mut what = String::new();
+                        if i == usize::from(r.running) {
+                            what.push_str(" runs");
+                        }
+                        if i == usize::from(r.active) {
+                            what.push_str(" active");
+                        } else if r.trial {
+                            let _ = write!(what, " on trial, {} boots left", r.tries);
+                        }
+                        match s.system {
+                            true => {
+                                let _ =
+                                    writeln!(self.out, "  slot {i}: epoch {}, {} of {} MiB{what}", s.epoch, s.bytes >> 20, s.size >> 20);
+                            }
+                            false => {
+                                let _ = writeln!(self.out, "  slot {i}: no system, {} MiB{what}", s.size >> 20);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = writeln!(self.out, "system: {e:?}");
+                }
+            },
+            "install" => {
+                let mut words = arg.split_ascii_whitespace();
+                let disk = words.next().and_then(|d| match d.strip_prefix("0x") {
+                    Some(h) => u32::from_str_radix(h, 16).ok(),
+                    None => d.parse().ok(),
+                });
+                let erase = words.next() == Some("erase");
+                match disk {
+                    None => {
+                        let _ = writeln!(self.out, "install <disk> [erase]: the disks are");
+                        let mut from = 0;
+                        while let Ok(r) = self.devices.list(devices::Class::Block, from) {
+                            for d in r.devices.iter() {
+                                let _ = writeln!(self.out, "  {:#x} ({}) {}", d.id, PciAddress(d.id), d.driver);
+                            }
+                            if r.next == 0 || r.next <= from {
+                                break;
+                            }
+                            from = r.next;
+                        }
+                    }
+                    Some(d) => match self.slots.install(d, erase) {
+                        Ok(_) => {
+                            let _ = writeln!(self.out, "install: disk {d:#x} is an installed disk of this system; it boots on its own");
+                        }
+                        Err(CallError::Error(installed::Error::NotBlank)) => {
+                            let _ = writeln!(
+                                self.out,
+                                "install: disk {d:#x} is not there, is this system's own, or holds something (`install {d:#x} erase` writes over it)"
+                            );
+                        }
+                        Err(e) => {
+                            let _ = writeln!(self.out, "install: {e:?}");
+                        }
+                    },
+                }
             }
             "memory" => match self.system.memory() {
                 Ok(m) => {
@@ -538,6 +607,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         devices: devices::Client::from(grant(2)),
         log: log::Client::from(grant(3)),
         net: net_tcp::Client::from(grant(5)),
+        slots: installed::Client::from(grant(6)),
         out: String::new(),
     };
     let _ = shell.term.write("Silica. Type help for the commands.\n");

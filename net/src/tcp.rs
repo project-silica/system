@@ -326,6 +326,13 @@ impl Tcp {
         }
     }
 
+    /// Streams let go of ([`Tcp::close`]) whose last bytes the stack has
+    /// not taken yet: a program that ends with none sent everything it
+    /// wrote, and its peers have their FIN (ending with some resets them).
+    pub fn closing(&self) -> usize {
+        self.closing.len()
+    }
+
     /// Wait until the stack signals (a connection changed, or one is
     /// waiting to be accepted), or until `deadline` (monotonic ns).
     /// Returns the notification's bits that were signalled (the program's

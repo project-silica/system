@@ -454,6 +454,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "slots"
+version = "0.0.0"
+dependencies = [
+ "silica-block",
+ "silica-formats",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "stress"
 version = "0.0.0"
 dependencies = [
