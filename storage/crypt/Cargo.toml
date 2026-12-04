@@ -1,0 +1,13 @@
+[package]
+name = "silica-crypt"
+description = "Block-layer AEAD full-disk encryption (ChaCha20-Poly1305 + BLAKE2s-256 KDF + TPM2 PCR sealing)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-crypto = { workspace = true }
+
+[lints]
+workspace = true

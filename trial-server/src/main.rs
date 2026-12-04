@@ -23,10 +23,7 @@ impl echo::Server<Handle> for Provider {
         echo::EchoReply { data }
     }
 
-    fn echo_records<'a>(
-        &'a mut self,
-        records: Array<'a, echo::Record<'a>>,
-    ) -> Result<echo::EchoRecordsReply<'a>, echo::EchoError> {
+    fn echo_records<'a>(&'a mut self, records: Array<'a, echo::Record<'a>>) -> Result<echo::EchoRecordsReply<'a>, echo::EchoError> {
         if records.is_empty() {
             return Err(echo::EchoError::Empty);
         }
@@ -36,12 +33,7 @@ impl echo::Server<Handle> for Provider {
         Ok(echo::EchoRecordsReply { records })
     }
 
-    fn echo_caps(
-        &mut self,
-        frame: Handle,
-        peer: Option<Handle>,
-        any: Handle,
-    ) -> echo::EchoCapsReply<Handle> {
+    fn echo_caps(&mut self, frame: Handle, peer: Option<Handle>, any: Handle) -> echo::EchoCapsReply<Handle> {
         echo::EchoCapsReply { frame, peer, any }
     }
 }

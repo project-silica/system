@@ -18,6 +18,8 @@ members = [
     "storage/partitions",
     "storage/fs",
     "storage/fsd",
+    "storage/crypt",
+    "storage/cryptblk",
     "net",
     "inet",
     "crypto",
@@ -56,7 +58,7 @@ members = [
     "shell",
 ]
 # The libraries also build on the host, for clippy; the programs need the Silica target.
-default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "storage/block", "net", "inet", "crypto", "remote/proto", "drivers/framework", "console/grid"]
+default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "storage/block", "storage/fs", "storage/crypt", "net", "inet", "crypto", "remote/proto", "drivers/framework", "console/grid"]
 
 [workspace.package]
 version = "0.0.0"
@@ -90,6 +92,7 @@ silica-protocols = { path = "protocols" }
 silica-manifest = { path = "init/manifest" }
 silica-block = { path = "storage/block" }
 silica-fs = { path = "storage/fs" }
+silica-crypt = { path = "storage/crypt" }
 
 [profile.dev]
 panic = "abort"

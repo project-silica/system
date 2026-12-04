@@ -1,0 +1,21 @@
+[package]
+name = "silica-crypt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+silica-crypt = { path = ".." }
+
+[[bin]]
+name = "crypt_image"
+path = "fuzz_targets/crypt_image.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

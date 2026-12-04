@@ -1,0 +1,24 @@
+[package]
+name = "cryptblk"
+description = "Isolated block-layer AEAD FDE filter service speaking silica.block.Device."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cryptblk"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-block = { workspace = true }
+silica-crypt = { workspace = true }
+silica-crypto = { workspace = true }
+silica-protocols = { workspace = true }
+silica-idl-rt = { workspace = true }
+
+[lints]
+workspace = true

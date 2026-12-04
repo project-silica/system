@@ -852,6 +852,7 @@ mod tests {
     }
 
     #[derive(Clone)]
+    #[allow(clippy::large_enum_variant)]
     enum Op {
         Write(u64, [u8; BLOCK_SIZE]),
         Flush,

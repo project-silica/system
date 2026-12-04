@@ -47,6 +47,18 @@ name = "console-grid"
 version = "0.0.0"
 
 [[package]]
+name = "cryptblk"
+version = "0.0.0"
+dependencies = [
+ "silica-block",
+ "silica-crypt",
+ "silica-crypto",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "devmgr"
 version = "0.0.0"
 dependencies = [
@@ -292,6 +304,13 @@ dependencies = [
  "silica-protocols",
  "silica-queue",
  "silica-rt",
+]
+
+[[package]]
+name = "silica-crypt"
+version = "0.0.0"
+dependencies = [
+ "silica-crypto",
 ]
 
 [[package]]
