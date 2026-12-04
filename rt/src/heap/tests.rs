@@ -23,8 +23,12 @@ struct Fake {
 impl Fake {
     fn new(limit: usize) -> Fake {
         let layout = std::alloc::Layout::from_size_align(1 << BITS, 1 << CHUNK_MAX_BITS).unwrap();
+        // Address space, not memory: `map` zeroes each frame it hands out,
+        // so nothing is written here (zeroing 1 GiB for each test, the
+        // tests at once, took more memory than the harness allows a run
+        // on a busy host, which ended the whole run).
         // SAFETY: a non-zero layout; the arena is leaked (tests are short).
-        let arena = unsafe { std::alloc::alloc_zeroed(layout) } as usize;
+        let arena = unsafe { std::alloc::alloc(layout) } as usize;
         assert_ne!(arena, 0);
         Fake { arena, live: BTreeMap::new(), limit, made: 0, unmapped: 0 }
     }

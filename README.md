@@ -9,7 +9,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `proc` (`silica-proc`): ELF loader & capability-scoped process spawner, lent-memory zero-page fault absorption, restart backoff.
 - `protocols`: compiled `silica.*` IDL bindings, capability scope/badge bitmasks, wire pagination helpers.
 - `queue`: zero-copy `silica_queue` shared-memory submission/completion ring client & provider.
-- `crypto`: audited `no_std` ChaCha20-Poly1305, X25519, BLAKE2s, and Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`).
+- `crypto`: audited `no_std` ChaCha20-Poly1305, X25519, BLAKE2s, SHA-256/HMAC, and Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`).
 - `inet`: zero-alloc Ethernet/ARP/IPv4/ICMP/UDP/DHCP/SNTP/TCP wire parsers, TCP state machine, and `net.config` settings parser (`inet/fuzz/`).
 - `net`: `silica.net.Device` class framework & `silica.net.Tcp` client library (`net/fuzz/`).
 - `storage/block`: `silica.block.Device` class framework & block client library.
@@ -35,7 +35,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `drivers/framework`: shared DMA/IOMMU, interrupt watch/quiet, register-settle, and virtio transport helpers.
 - `drivers/virtio-blk`, `drivers/virtio-net`, `drivers/virtio-console`, `drivers/virtio-input`, `drivers/virtio-rng`: virtio class drivers.
 - `drivers/nvme`, `drivers/ahci`: native NVMe (multi-namespace) and SATA AHCI 1.3.1 block drivers (`< 3k` LOC each).
-- `drivers/tpm2`: TPM 2.0 CRB MMIO driver (`ASPACE_ISOLATED`, `silica.tpm.Device`).
+- `drivers/tpm2`: TPM 2.0 driver over the command/response buffer interface (`silica.tpm.Device`, isolated address space): PCRs, random bits, secrets sealed in the TPM to a PCR policy, quotes signed by a key of the TPM's endorsement hierarchy. Holds no key and nothing loaded between calls; restarted by `devmgr` under its clients, whose capabilities stay good.
 - `drivers/e1000e`: Intel 82574L Ethernet driver.
 - `drivers/fbdisplay`: GOP framebuffer display driver.
 - `drivers/watchdog-esb`: Intel 6300ESB hardware watchdog driver.
@@ -44,7 +44,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 
 ### Test & Benchmark Workloads
 - `hello`, `echo-server`, `echo-client`, `trial-server`, `trial-client`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
-- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`, `fscheck`: storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
+- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`, `fscheck`, `tpmcheck`: storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
 
 ## Local Checks
 

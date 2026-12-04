@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-tpm2 = { path = ".." }
+silica-formats = { path = "../../../../kernel/formats" }
 
 [[bin]]
 name = "tpm2_proto"

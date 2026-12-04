@@ -8,6 +8,8 @@
 //!   [`poly1305`].
 //! - [`blake2s`]: BLAKE2s-256 (RFC 7693, the kernel's own), with HMAC and
 //!   Noise's HKDF.
+//! - [`sha256`]: SHA-256 and HMAC (FIPS 180-4, RFC 2104), for the peers
+//!   that speak nothing else: a TPM, UEFI's measurements.
 //! - [`noise`]: the Noise IK handshake (revision 34) and the transport
 //!   it leaves: how the owner's machine and a Silica machine that knows its
 //!   key agree on keys in one round trip, each proving who it is.
@@ -24,6 +26,7 @@ pub mod blake2s;
 pub mod chacha20;
 pub mod noise;
 pub mod poly1305;
+pub mod sha256;
 pub mod x25519;
 
 /// Whether `a` and `b` are equal, in time that depends only on their

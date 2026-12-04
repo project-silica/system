@@ -27,6 +27,7 @@ members = [
     "blkload",
     "svcload",
     "fscheck",
+    "tpmcheck",
     "netcheck",
     "netd",
     "netload",
@@ -57,7 +58,7 @@ members = [
     "shell",
 ]
 # The libraries also build on the host, for clippy; the programs need the Silica target.
-default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "storage/block", "net", "inet", "crypto", "remote/proto", "drivers/framework", "console/grid"]
+default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "storage/block", "net", "inet", "crypto", "remote/proto", "drivers/framework", "console/grid", "storage/fs"]
 
 [workspace.package]
 version = "0.0.0"
@@ -94,6 +95,15 @@ silica-fs = { path = "storage/fs" }
 
 [profile.dev]
 panic = "abort"
+
+# Host tests of the filesystem engine seal and open every block they
+# write: unoptimized, they took 40 s of the fast tier (two minutes on the
+# four processors of a check's runner). Checks stay on (overflow, debug
+# assertions): only the speed changes.
+[profile.dev.package.silica-crypto]
+opt-level = 3
+[profile.dev.package.silica-fs]
+opt-level = 3
 
 [profile.release]
 panic = "abort"
