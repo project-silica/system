@@ -61,6 +61,10 @@ const DEVICES: Cap = Cap(slots::FIRST_GRANT + 2);
 const KEY: u64 = slots::FIRST_GRANT + 3;
 
 const NO_PARTITION: &str = "no disk has a Silica data partition";
+const LOCKED: &str = "the volume on the data partition is sealed to another key; it is left as it is";
+/// The key slots of a volume: the machine's, and its recovery key's.
+const MACHINE_SLOT: usize = 0;
+const RECOVERY_SLOT: usize = 1;
 
 /// The GPT type of a Silica data partition.
 const DATA: &str = "53494c49-4341-4653-8000-646174615f31";
@@ -160,6 +164,8 @@ struct Server {
     /// Directories watched, and whom to signal.
     watchers: Vec<(u64, Handle)>,
     buf: Vec<u8>,
+    /// `buf` holds a key just returned: wiped before the next call.
+    key_in_buf: bool,
 }
 
 impl Server {
@@ -336,6 +342,42 @@ impl dir::Server<Handle> for Server {
         let a = self.dir()?.audit(data).map_err(dir_error)?;
         Ok(dir::CheckReply { files: a.files, directories: a.directories, data_blocks: a.data_blocks, tree_blocks: a.tree_blocks })
     }
+
+    fn recovery_key(&mut self) -> Result<dir::RecoveryKeyReply<'_>, DirError> {
+        let fs = self.fs.as_mut().ok_or(DirError::NoVolume)?;
+        let (mut key, mut nonce) = ([0u8; 32], [0u8; 12]);
+        silica_rt::random::fill(&mut key);
+        silica_rt::random::fill(&mut nonce);
+        // Both superblocks carry the new slot before the key leaves: a
+        // key returned always opens, and the one before it no longer does.
+        let set = fs.set_slot(RECOVERY_SLOT, Some(Access::Kek(&key, nonce)));
+        self.buf.clear();
+        self.buf.extend_from_slice(&key);
+        silica_crypto::wipe(&mut key);
+        self.key_in_buf = true;
+        set.map_err(dir_error)?;
+        println!("fsd: the volume has a new recovery key");
+        Ok(dir::RecoveryKeyReply { key: &self.buf })
+    }
+
+    fn recover(&mut self, key: &[u8]) -> Result<dir::RecoverReply, DirError> {
+        if self.fs.is_some() {
+            return Err(DirError::AlreadyExists);
+        }
+        let key: &[u8; 32] = key.try_into().map_err(|_| DirError::WrongKey)?;
+        match volume(Some(key)) {
+            Ok(fs) => {
+                self.fs = Some(fs);
+                self.changed(ROOT);
+                Ok(dir::RecoverReply {})
+            }
+            Err(LOCKED) => Err(DirError::WrongKey),
+            Err(why) => {
+                println!("fsd: no volume to recover: {why}");
+                Err(DirError::NoVolume)
+            }
+        }
+    }
 }
 
 impl file::Server<Handle> for Server {
@@ -435,8 +477,11 @@ fn data_partition() -> Result<u32, &'static str> {
 }
 
 /// Mount the machine's volume, making it first on a partition that never
-/// held one.
-fn volume() -> Result<Fs<Store>, &'static str> {
+/// held one. With `recovery`: the volume there, which the machine's key
+/// does not open, opened with its recovery key and sealed to the
+/// machine's key from now on (the key it was sealed to before no longer
+/// opens it).
+fn volume(recovery: Option<&[u8; 32]>) -> Result<Fs<Store>, &'static str> {
     let id = data_partition()?;
     let disk = Disk::open_partition(PARTITIONS, id).map_err(|_| "the data partition cannot be opened")?;
     let mut store = Store::new(disk)?;
@@ -464,7 +509,22 @@ fn volume() -> Result<Fs<Store>, &'static str> {
         (Some(key), None) => Access::Kek(key, nonce),
         (None, None) => return Err("the machine has no secret to seal a volume with (clear=1 makes one anyone can read)"),
     };
-    let fs = if blank {
+    let fs = if let Some(recovery) = recovery {
+        if blank {
+            return Err("the data partition holds no volume");
+        }
+        let mut again = [0u8; 12];
+        silica_rt::random::fill(&mut again);
+        let mut fs = Fs::mount(store, Access::Kek(recovery, again), cfg).map_err(|e| match e {
+            FsError::Locked => LOCKED,
+            FsError::Io => "the data partition cannot be read",
+            _ => "the volume on the data partition is damaged; it is left as it is",
+        })?;
+        fs.set_slot(MACHINE_SLOT, Some(access))
+            .map_err(|_| "the volume cannot be sealed to this machine: the data partition cannot be written")?;
+        println!("fsd: the volume was opened with its recovery key and is sealed to this machine now");
+        fs
+    } else if blank {
         let mut volume = [0u8; 32];
         let mut uuid = [0u8; 16];
         silica_rt::random::fill(&mut volume);
@@ -476,7 +536,7 @@ fn volume() -> Result<Fs<Store>, &'static str> {
         fs
     } else {
         Fs::mount(store, access, cfg).map_err(|e| match e {
-            FsError::Locked => "the volume on the data partition is sealed to another key; it is left as it is",
+            FsError::Locked => LOCKED,
             FsError::Io => "the data partition cannot be read",
             FsError::Corrupt => "the volume on the data partition is damaged; it is left as it is",
             _ => "the data partition holds no volume and is not empty; it is left as it is",
@@ -492,6 +552,9 @@ fn volume() -> Result<Fs<Store>, &'static str> {
 
 impl Events for Server {
     fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+        if core::mem::take(&mut self.key_in_buf) {
+            silica_crypto::wipe(&mut self.buf);
+        }
         let who = Who::of(badge);
         self.who = who;
         let caller = Caller(who.scopes);
@@ -527,7 +590,7 @@ impl Server {
     /// are still on their way has none yet, which is said only when
     /// `first`; whoever watches the root hears when it comes.
     fn mount(&mut self, first: bool) {
-        match volume() {
+        match volume(None) {
             Ok(fs) => {
                 self.fs = Some(fs);
                 self.changed(ROOT);
@@ -554,7 +617,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     }
     let endpoint = sys::inspect_slot(slots::SPACE, ENDPOINT.0).ok().flatten().map_or(0, |s| s.object);
-    let mut server = Server { fs: None, who: Who::of(0), endpoint, watchers: Vec::new(), buf: Vec::new() };
+    let mut server = Server { fs: None, who: Who::of(0), endpoint, watchers: Vec::new(), buf: Vec::new(), key_in_buf: false };
     server.mount(true);
     serve_events(ENDPOINT, changed.cap(), &mut server)
 }

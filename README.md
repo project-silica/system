@@ -22,7 +22,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `devmgr`: ACPI/PCIe ECAM enumerator, BAR/MSI-X/hotplug manager, IOMMU-confined driver supervisor (`silica.device.Manager`, `devmgr/fuzz/`).
 - `storage/partitions`: GPT parser (primary + backup) handing out narrowed partition capabilities (`silica.block.Partitions`).
 - `storage/fs`: the native filesystem engine: one copy-on-write B+tree whose every block is sealed (ChaCha20-Poly1305) under the pointer that names it, so the superblock authenticates the whole volume (integrity, replay and encryption in one structure); a `sync` is the data and one superblock carrying a redo log, one flush (`storage/fs/fuzz/`).
-- `storage/fsd`: that volume on the machine's data partition, sealed to the machine's secret, as `silica.fs.{Directory,File}`: a capability's badge is the object and the rights, so the service keeps no table of open files and capabilities outlive its restarts.
+- `storage/fsd`: that volume on the machine's data partition, sealed to the machine's secret (key slot 0) and, once an administrator has asked for one, to a recovery key (slot 1; `recovery_key` gives it once and keeps nothing, `recover` opens the volume with it in another machine and makes it that machine's), as `silica.fs.{Directory,File}`: a capability's badge is the object and the rights, so the service keeps no table of open files and capabilities outlive its restarts.
 - `netd`: userspace TCP/IP/DHCP/SNTP stack (`silica.net.Tcp`); a provisioned `net.config` (address, router, dns, ntp) replaces DHCP.
 - `logd`: per-service lock-free log ring collector & reader (`silica.log.Reader`).
 - `entropy`: hardware RNG collector & ChaCha20 reseed service (`silica.entropy.Source`).
