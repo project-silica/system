@@ -73,10 +73,16 @@ pub mod tpm {
     include!(concat!(env!("OUT_DIR"), "/silica_tpm_device.rs"));
 }
 
-/// `silica.fs.Directory` and `silica.fs.File`.
+/// `silica.fs.Directory`, `silica.fs.File` and `silica.fs.Volumes`.
 pub mod fs {
     include!(concat!(env!("OUT_DIR"), "/silica_fs_directory.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_fs_file.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_fs_volumes.rs"));
+}
+
+/// `silica.pkg.Store`.
+pub mod pkg {
+    include!(concat!(env!("OUT_DIR"), "/silica_pkg_store.rs"));
 }
 
 /// `silica.net.Tcp`.
@@ -191,6 +197,23 @@ pub mod scope {
     /// `silica.fs.Directory`: maintain the volume.
     pub const FS_ADMIN: u64 = 1 << 4;
 
+    /// `silica.fs.Volumes`: its scopes, as the protocol numbers them: `list`.
+    pub const VOLUMES_LIST: u64 = 1 << 0;
+    /// `silica.fs.Volumes`: `open`, for directories that read.
+    pub const VOLUMES_READ: u64 = 1 << 1;
+    /// `silica.fs.Volumes`: `open` with any rights.
+    pub const VOLUMES_WRITE: u64 = 1 << 2;
+    /// `silica.fs.Volumes`: `close`.
+    pub const VOLUMES_CLOSE: u64 = 1 << 3;
+
+    /// `silica.pkg.Store`: its scopes, as the protocol numbers them: `list`,
+    /// `open` and `verify`.
+    pub const PKG_READ: u64 = 1 << 0;
+    /// `silica.pkg.Store`: take a bundle in.
+    pub const PKG_IMPORT: u64 = 1 << 1;
+    /// `silica.pkg.Store`: `remove` and `collect`.
+    pub const PKG_REMOVE: u64 = 1 << 2;
+
     /// `silica.net.Tcp`: `connect`, to any address and port.
     pub const TCP_CONNECT: u64 = 1 << 0;
     /// `silica.net.Tcp`: the one port a capability names, in these 16 bits
@@ -258,6 +281,8 @@ pub mod scope {
             "silica.fs.Directory" => {
                 &[("read", FS_READ), ("write", FS_WRITE), ("create", FS_CREATE), ("delete", FS_DELETE), ("admin", FS_ADMIN)]
             }
+            "silica.fs.Volumes" => &[("list", VOLUMES_LIST), ("read", VOLUMES_READ), ("write", VOLUMES_WRITE), ("close", VOLUMES_CLOSE)],
+            "silica.pkg.Store" => &[("read", PKG_READ), ("import", PKG_IMPORT), ("remove", PKG_REMOVE)],
             "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE)],
             _ => return None,
         })

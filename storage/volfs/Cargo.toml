@@ -1,0 +1,31 @@
+[package]
+name = "volfs"
+description = "One foreign volume's process: a FAT, exFAT, ext4 or ISO 9660 volume on the one partition it is given, served as silica.fs.Directory and silica.fs.File."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "volfs"
+path = "src/main.rs"
+test = false
+bench = false
+
+[features]
+# A test image's build: what a volume's names can ask of it (`harness.rs`).
+# No image a machine runs is built with it.
+harness = []
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-block = { workspace = true }
+silica-queue = { workspace = true }
+silica-fs = { workspace = true }
+silica-fs-serve = { workspace = true }
+silica-interop = { workspace = true }
+silica-protocols = { workspace = true }
+silica-idl-rt = { workspace = true }
+
+[lints]
+workspace = true

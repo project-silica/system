@@ -22,6 +22,10 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `devmgr`: ACPI/PCIe ECAM enumerator, BAR/MSI-X/hotplug manager, IOMMU-confined driver supervisor (`silica.device.Manager`, `devmgr/fuzz/`).
 - `storage/partitions`: GPT parser (primary + backup) handing out narrowed partition capabilities (`silica.block.Partitions`).
 - `storage/fs`: the native filesystem engine: one copy-on-write B+tree whose every block is sealed (ChaCha20-Poly1305) under the pointer that names it, so the superblock authenticates the whole volume (integrity, replay and encryption in one structure); a `sync` is the data and one superblock carrying a redo log, one flush (`storage/fs/fuzz/`).
+- `storage/serve`: the one server of `silica.fs.{Directory,File}` over whatever implements `silica_fs::Volume`: what `fsd` and each foreign volume's process run.
+- `storage/interop`: other systems' volumes read as hostile input: FAT12/16/32 and exFAT (read-write), ext2/3/4 and ISO 9660 with Rock Ridge and Joliet (read-only), each a `silica_fs::Volume` over a byte-addressed medium; host-tested against the systems' own tools and fuzzed.
+- `storage/volumes`, `storage/volfs`: `silica.fs.Volumes`. The service starts one `volfs` process per volume, which holds that partition and nothing else of the machine, and reads none of the volume itself; a root's capability is a capability to the process's endpoint, which is the service's object, so `close`, the process's end and its fault all revoke every capability to the volume in one step.
+- `storage/pkg`, `pkgstore`: a bundle's manifest (every file by path, length and BLAKE2s-256; its own digest is the bundle's identity) and the package store (`silica.pkg.Store`): bundles signed by the machine's keys (`pkg.keys`, Ed25519 and ML-DSA-87 together) are taken in file by file, each checked against the manifest, kept once by digest on the native volume and served as directories that only read.
 - `storage/fsd`: that volume on the machine's data partition, sealed to the machine's secret (key slot 0) and, once an administrator has asked for one, to a recovery key (slot 1; `recovery_key` gives it once and keeps nothing, `recover` opens the volume with it in another machine and makes it that machine's), as `silica.fs.{Directory,File}`: a capability's badge is the object and the rights, so the service keeps no table of open files and capabilities outlive its restarts.
 - `netd`: userspace TCP/IP/DHCP/SNTP stack (`silica.net.Tcp`); a provisioned `net.config` (address, router, dns, ntp) replaces DHCP.
 - `logd`: per-service lock-free log ring collector & reader (`silica.log.Reader`).
@@ -44,7 +48,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 
 ### Test & Benchmark Workloads
 - `hello`, `echo-server`, `echo-client`, `trial-server`, `trial-client`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
-- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`, `fscheck`, `tpmcheck`: storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
+- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`, `fscheck`, `tpmcheck`, `volcheck`, `pkgcheck`: storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
 
 ## Local Checks
 

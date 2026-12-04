@@ -131,6 +131,7 @@ dependencies = [
  "silica-block",
  "silica-crypto",
  "silica-fs",
+ "silica-fs-serve",
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",
@@ -258,6 +259,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkgcheck"
+version = "0.0.0"
+dependencies = [
+ "silica-formats",
+ "silica-idl-rt",
+ "silica-pkg",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "pkgstore"
+version = "0.0.0"
+dependencies = [
+ "silica-formats",
+ "silica-idl-rt",
+ "silica-pkg",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "remote"
 version = "0.0.0"
 dependencies = [
@@ -330,6 +353,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-fs-serve"
+version = "0.0.0"
+dependencies = [
+ "silica-crypto",
+ "silica-fs",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "silica-idl-rt"
 version = "0.0.0"
 
@@ -342,6 +376,13 @@ name = "silica-inet"
 version = "0.0.0"
 dependencies = [
  "silica-crypto",
+]
+
+[[package]]
+name = "silica-interop"
+version = "0.0.0"
+dependencies = [
+ "silica-fs",
 ]
 
 [[package]]
@@ -360,6 +401,14 @@ dependencies = [
  "silica-protocols",
  "silica-queue",
  "silica-rt",
+]
+
+[[package]]
+name = "silica-pkg"
+version = "0.0.0"
+dependencies = [
+ "silica-formats",
+ "silica-fs",
 ]
 
 [[package]]
@@ -533,6 +582,42 @@ name = "virtio-rogue"
 version = "0.0.0"
 dependencies = [
  "silica-driver",
+ "silica-rt",
+]
+
+[[package]]
+name = "volcheck"
+version = "0.0.0"
+dependencies = [
+ "silica-block",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "volfs"
+version = "0.0.0"
+dependencies = [
+ "silica-block",
+ "silica-fs",
+ "silica-fs-serve",
+ "silica-idl-rt",
+ "silica-interop",
+ "silica-protocols",
+ "silica-queue",
+ "silica-rt",
+]
+
+[[package]]
+name = "volumes"
+version = "0.0.0"
+dependencies = [
+ "silica-block",
+ "silica-fs-serve",
+ "silica-idl-rt",
+ "silica-proc",
+ "silica-protocols",
  "silica-rt",
 ]
 

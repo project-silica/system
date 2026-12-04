@@ -1186,3 +1186,42 @@ impl<D: Disk> Fs<D> {
         Ok(found)
     }
 }
+
+impl<D: Disk> crate::Volume for Fs<D> {
+    fn stat(&mut self, id: u64) -> Result<Stat, Error> {
+        Fs::stat(self, id)
+    }
+    fn lookup(&mut self, dir: u64, name: &str) -> Result<(u64, Kind), Error> {
+        Fs::lookup(self, dir, name)
+    }
+    fn list(&mut self, dir: u64, cursor: u64, budget: usize) -> Result<(Vec<Entry>, u64), Error> {
+        Fs::list(self, dir, cursor, budget)
+    }
+    fn read_with(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error> {
+        Fs::read_with(self, id, offset, len, to)
+    }
+    fn usage(&mut self) -> Usage {
+        Fs::usage(self)
+    }
+    fn create(&mut self, dir: u64, name: &str, kind: Kind, now: u64) -> Result<u64, Error> {
+        Fs::create(self, dir, name, kind, now)
+    }
+    fn unlink(&mut self, dir: u64, name: &str, now: u64) -> Result<(), Error> {
+        Fs::unlink(self, dir, name, now)
+    }
+    fn rename(&mut self, from: u64, old: &str, to: u64, new: &str, now: u64) -> Result<(), Error> {
+        Fs::rename(self, from, old, to, new, now)
+    }
+    fn write(&mut self, id: u64, offset: u64, data: &[u8], now: u64) -> Result<(), Error> {
+        Fs::write(self, id, offset, data, now)
+    }
+    fn truncate(&mut self, id: u64, size: u64, now: u64) -> Result<(), Error> {
+        Fs::truncate(self, id, size, now)
+    }
+    fn sync(&mut self) -> Result<(), Error> {
+        Fs::sync(self)
+    }
+    fn failed(&self) -> bool {
+        Fs::failed(self)
+    }
+}

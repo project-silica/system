@@ -31,6 +31,7 @@ silica-rt = { workspace = true }
 silica-block = { workspace = true }
 silica-crypto = { workspace = true }
 silica-fs = { workspace = true }
+silica-fs-serve = { workspace = true }
 silica-protocols = { workspace = true }
 silica-idl-rt = { workspace = true }
 

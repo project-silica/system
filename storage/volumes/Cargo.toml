@@ -1,0 +1,37 @@
+[package]
+name = "volumes"
+description = "The volumes service: other systems' volumes (FAT, exFAT, ext4, ISO 9660), each in a process of its own that holds one partition, as silica.fs.Volumes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields). It opens
+# partitions through the block server and whole disks through the device
+# manager, for the volumes' processes, which it starts from its own
+# memory: 2 MiB each, so three at once. `volfs` is their program, a file
+# of the boot archive.
+[package.metadata.silica.service]
+provides = "silica.fs.Volumes"
+needs = ["silica.block.Partitions:open", "silica.device.Manager:block"]
+memory = 24
+start = "boot"
+restart = "always"
+files = ["volfs"]
+
+[[bin]]
+name = "volumes"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-proc = { workspace = true }
+silica-block = { workspace = true }
+silica-fs-serve = { workspace = true }
+silica-protocols = { workspace = true }
+silica-idl-rt = { workspace = true }
+
+[lints]
+workspace = true

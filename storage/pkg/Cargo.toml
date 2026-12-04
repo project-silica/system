@@ -1,0 +1,14 @@
+[package]
+name = "silica-pkg"
+description = "A bundle's manifest: the files of an immutable bundle, each by its BLAKE2s-256, read as untrusted input."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-fs = { workspace = true }
+silica-formats = { workspace = true }
+
+[lints]
+workspace = true

@@ -52,6 +52,7 @@ mod volume;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 
 pub use volume::{Config, Fs};
 
@@ -92,6 +93,9 @@ pub enum Error {
     Locked,
     /// An offset or length outside what a file can have.
     Invalid,
+    /// Whoever serves the volume can keep track of no more of its objects
+    /// (volumes of other systems, whose objects have no numbers).
+    NoRoom,
 }
 
 /// The device a volume lies on, in blocks of [`BLOCK`] bytes.
@@ -163,6 +167,49 @@ pub fn valid_name(name: &str) -> Result<(), Error> {
         return Err(Error::InvalidName);
     }
     Ok(())
+}
+
+/// A volume as the filesystem service serves one: this engine's, and the
+/// volumes of other systems (`silica-interop`), behind one set of calls,
+/// so one service's code answers `silica.fs` for all of them.
+///
+/// Objects are numbers; [`ROOT`] is the root directory. A volume that
+/// takes no changes leaves the changing calls as they are here.
+pub trait Volume {
+    fn stat(&mut self, id: u64) -> Result<Stat, Error>;
+    /// The object `name` is in directory `dir`.
+    fn lookup(&mut self, dir: u64, name: &str) -> Result<(u64, Kind), Error>;
+    /// Entries of `dir` from `cursor` on (0: the first), as many as have
+    /// names of `budget` bytes together and one at least, and the cursor
+    /// for the rest (0: that was all).
+    fn list(&mut self, dir: u64, cursor: u64, budget: usize) -> Result<(Vec<Entry>, u64), Error>;
+    /// Up to `len` bytes of file `id` from `offset`, handed to `to` in
+    /// pieces with where each lies in what was asked for; how many.
+    fn read_with(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error>;
+    fn usage(&mut self) -> Usage;
+    fn create(&mut self, _dir: u64, _name: &str, _kind: Kind, _now: u64) -> Result<u64, Error> {
+        Err(Error::ReadOnly)
+    }
+    fn unlink(&mut self, _dir: u64, _name: &str, _now: u64) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn rename(&mut self, _from: u64, _old: &str, _to: u64, _new: &str, _now: u64) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn write(&mut self, _id: u64, _offset: u64, _data: &[u8], _now: u64) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    fn truncate(&mut self, _id: u64, _size: u64, _now: u64) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
+    /// Make every change so far durable.
+    fn sync(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Whether the device failed under a write: nothing more is written.
+    fn failed(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) fn zeroed() -> Box<[u8; BLOCK]> {

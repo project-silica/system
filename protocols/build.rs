@@ -19,6 +19,8 @@ fn main() {
         "tpm/device.idl",
         "fs/directory.idl",
         "fs/file.idl",
+        "fs/volumes.idl",
+        "pkg/store.idl",
     ]
     .iter()
     .map(|f| root.join(f))

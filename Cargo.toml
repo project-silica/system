@@ -17,7 +17,13 @@ members = [
     "storage/block",
     "storage/partitions",
     "storage/fs",
+    "storage/interop",
+    "storage/serve",
+    "storage/pkg",
     "storage/fsd",
+    "storage/volfs",
+    "storage/volumes",
+    "pkgstore",
     "net",
     "inet",
     "crypto",
@@ -27,6 +33,8 @@ members = [
     "blkload",
     "svcload",
     "fscheck",
+    "volcheck",
+    "pkgcheck",
     "tpmcheck",
     "netcheck",
     "netd",
@@ -92,6 +100,9 @@ silica-protocols = { path = "protocols" }
 silica-manifest = { path = "init/manifest" }
 silica-block = { path = "storage/block" }
 silica-fs = { path = "storage/fs" }
+silica-interop = { path = "storage/interop" }
+silica-fs-serve = { path = "storage/serve" }
+silica-pkg = { path = "storage/pkg" }
 
 [profile.dev]
 panic = "abort"

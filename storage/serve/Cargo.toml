@@ -1,0 +1,17 @@
+[package]
+name = "silica-fs-serve"
+description = "A volume served as silica.fs.Directory and silica.fs.File: what the filesystem service and each foreign volume's process share."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-crypto = { workspace = true }
+silica-fs = { workspace = true }
+silica-protocols = { workspace = true }
+silica-idl-rt = { workspace = true }
+
+[lints]
+workspace = true

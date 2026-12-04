@@ -1,0 +1,26 @@
+[package]
+name = "interop-fuzz"
+description = "Coverage-guided fuzz target for other systems' volumes: real volumes of every format with arbitrary bytes changed, mounted, walked and written to (run by tools/fuzz.sh)."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+silica-interop = { path = ".." }
+
+[[bin]]
+name = "interop_volume"
+path = "fuzz_targets/interop_volume.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug = 1
