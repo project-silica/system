@@ -124,7 +124,9 @@ impl Devices {
     }
 
     /// The first network interface with a driver, waited for (no wake-ups
-    /// while there is none).
+    /// while there is none). A machine without one is as up as its stack
+    /// gets: waiting, the stack says it serves (`silica_rt::serving`: the
+    /// system came up, an update's trial ends), and its callers wait with it.
     fn interface(&mut self) -> Result<u32, &'static str> {
         let mut said = false;
         loop {
@@ -136,6 +138,7 @@ impl Devices {
             if !said {
                 println!("netd: no network interface yet; waiting for one");
                 said = true;
+                silica_rt::serving();
             }
             self.wait()?;
         }

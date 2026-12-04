@@ -5,7 +5,7 @@
 //! ```text
 //! <name> [program=<binary>] [memory=<bits>] [provides=<protocol>]
 //!        [needs=<protocol>,<protocol>...] [machine] [start=boot|check:<check>]
-//!        [restart=always|never] [seed] [keeps] [ends] [sets_time] [secrets] [key] [files=<name>,...]
+//!        [restart=always|never] [seed] [keeps] [ends] [sets_time] [secrets] [key] [up] [files=<name>,...]
 //!        [logs=<n>] [controls=<service>,...|*] [owners=<protocol>,...]
 //! ```
 //!
@@ -60,6 +60,11 @@
 //!   service is ended at once, last started first. A service stopped,
 //!   restarted, updated or reverted while the machine runs is ended at
 //!   once, whatever it declares.
+//! - `up`: it is told when the system came up: `silica_rt::UP` on its
+//!   events notification once every service started at boot that provides
+//!   a protocol has served (`silica_rt::serving`), and at each of its later
+//!   starts when that is so (the slots service, which ends an update's
+//!   trial on it).
 //! - `sets_time`: its time page (`slots::TIME`, which every service can
 //!   read) is writable: it may set the wall clock (the network stack's
 //!   time-server client).
@@ -157,6 +162,8 @@ pub struct Service {
     pub keeps: bool,
     pub ends: bool,
     pub sets_time: bool,
+    /// It is told when the system came up (`up`).
+    pub up: bool,
     /// It holds secrets: its address space is isolated against speculation.
     pub secrets: bool,
     pub files: Vec<&'static str>,
@@ -212,6 +219,7 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
             keeps: false,
             ends: false,
             sets_time: false,
+            up: false,
             secrets: false,
             files: Vec::new(),
             key: false,
@@ -235,9 +243,9 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
                     for need in n.split(',').filter(|p| !p.is_empty()) {
                         let (protocol, scopes) = need_of(need)?;
                         // A need's restart is bit n of the events notification,
-                        // below `silica_rt::END`.
-                        if s.needs.len() == 31 {
-                            return Err("a service needs more than 31 protocols");
+                        // below `silica_rt::UP` and `silica_rt::END`.
+                        if s.needs.len() == 30 {
+                            return Err("a service needs more than 30 protocols");
                         }
                         s.needs.push(protocol);
                         s.scopes.push(scopes);
@@ -264,6 +272,7 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
                 ("keeps", "") => s.keeps = true,
                 ("ends", "") => s.ends = true,
                 ("sets_time", "") => s.sets_time = true,
+                ("up", "") => s.up = true,
                 ("secrets", "") => s.secrets = true,
                 ("controls", c) if !c.is_empty() => s.controls = Some(c),
                 ("key", "") => s.key = true,
@@ -473,6 +482,14 @@ vault key
     /// The loader's secret (`machine.secret`, in the boot archive in memory
     /// until the service manager has made the keys) is given to no service
     /// as a file: every key on the machine is made from it. Only `key`.
+    #[test]
+    fn a_service_told_the_system_came_up_says_so_and_needs_leave_it_its_bit() {
+        let s = parse("slots provides=silica.system.Slots up\nother\n").unwrap();
+        assert!(s[0].up && !s[1].up);
+        let many: alloc::string::String = (0..31).map(|i| alloc::format!("p{i}.P,")).collect();
+        assert_eq!(parse(alloc::format!("a needs={many}\n").leak()).err(), Some("a service needs more than 30 protocols"));
+    }
+
     #[test]
     fn no_service_is_given_the_machines_secret_as_a_file() {
         let refused = Some("a service's files name machine.secret, the loader's secret: a service is given a key made from it (`key`)");

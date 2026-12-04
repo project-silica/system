@@ -24,6 +24,7 @@ members = [
     "storage/volfs",
     "storage/volumes",
     "pkgstore",
+    "slots",
     "net",
     "inet",
     "crypto",

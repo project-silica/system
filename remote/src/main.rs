@@ -22,7 +22,8 @@
 //! After the handshake every call a session makes is the same IDL request
 //! a program here would make, and goes on to the provider unchanged:
 //! channel 1 is the service manager (`silica.system.Manager`), 2 the log
-//! (`silica.log.Reader`), 3 the device manager, 4 the network stack. Each
+//! (`silica.log.Reader`), 3 the device manager, 4 the network stack, 5 the
+//! system as it is installed (`silica.system.Slots`). Each
 //! goes through a capability the service manager minted for that owner
 //! alone from their line of `remote.owners` (`owners=` in this service's
 //! declaration): what they may do (`observe`, `control`, `update`, `power`,
@@ -39,11 +40,15 @@
 //! owner, until that owner's `update`: the service manager then lends that
 //! owner memory for it (`program`), this service writes the program there
 //! and passes the `update` on. The service manager holds nothing an owner
-//! sent before that, and no owner waits for another.
+//! sent before that, and no owner waits for another. A new system is sent
+//! the same way, a piece of it at a time: a `silica.system.Slots` `write`
+//! from a session, whose frame no session can carry, is written from what
+//! its owner sent, in a frame this service makes for that one call.
 //!
 //! The log names who did what: every session's start and end with its
 //! owner's name and address, and every call that changes the system
-//! (stop, start, restart, update, revert, shutdown).
+//! (stop, start, restart, update, revert, shutdown; a new system put on
+//! trial, the one before put back).
 //!
 //! Without a key or an owner, it says so and ends: remote management is
 //! off on a machine that was not provisioned for it.
@@ -58,6 +63,7 @@ use silica_protocols::net::tcp as net_tcp;
 use silica_protocols::remote::session;
 use silica_protocols::scope;
 use silica_protocols::system::manager;
+use silica_protocols::system::slots as system_slots;
 use silica_remote::{Floor, Frames, MAX_FRAME, MAX_MESSAGE, PROLOGUE, Policy, Stamp, Status, TAG};
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -76,9 +82,9 @@ const OWNERS_FILE: u64 = slots::FIRST_GRANT + 1;
 const KEY: u64 = slots::FIRST_GRANT + 2;
 const OWNER_BLOCK: u64 = slots::FIRST_GRANT + 3;
 
-/// The protocols a session carries, on channels 1..=4: the declaration's
+/// The protocols a session carries, on channels 1..=5: the declaration's
 /// `owners=`, in its order.
-const PROTOCOLS: [&str; 4] = [manager::NAME, silica_protocols::log::reader::NAME, devices::NAME, net_tcp::NAME];
+const PROTOCOLS: [&str; 5] = [manager::NAME, silica_protocols::log::reader::NAME, devices::NAME, net_tcp::NAME, system_slots::NAME];
 
 /// Owner `o`'s capability to `PROTOCOLS[c]`, if the service manager minted one.
 fn owner_slot(o: usize, c: usize) -> Option<Cap> {
@@ -320,10 +326,22 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     // it back (`Floor`).
     let _ = m.judging_clock();
     let mut sessions: Vec<Session> = Vec::new();
+    // Asked to end (the machine goes down): every session's answers are
+    // sent, then its FIN, before this service exits, so the owner who
+    // asked for the shutdown hears the answer and the end of the session
+    // instead of waiting on a connection nobody will end.
+    let mut ending = false;
     loop {
         let now = silica_rt::clock().now();
         let mut progress = false;
+        if ending && sessions.is_empty() && tcp.closing() == 0 {
+            println!("remote: every session ended in order");
+            return 0;
+        }
         loop {
+            if ending {
+                break;
+            }
             match tcp.accept(listener) {
                 Ok(Some(s)) => {
                     progress = true;
@@ -405,7 +423,13 @@ fn main(_info: &'static ProcessInfo) -> i64 {
             }
         }
         if may_sleep {
-            let _ = tcp.wait((deadline != u64::MAX).then_some(deadline));
+            let bits = tcp.wait((deadline != u64::MAX).then_some(deadline));
+            if bits & silica_rt::END != 0 && !ending {
+                ending = true;
+                for s in sessions.iter_mut() {
+                    s.close();
+                }
+            }
         }
     }
 }
@@ -716,7 +740,7 @@ impl Session {
             // policy, the local operator's freeze). Nothing is checked here
             // that a provider does not check: this service holds no authority
             // of its own to lend an owner, and none to refuse them.
-            c @ 1..=4 => {
+            c @ 1..=5 => {
                 let channel = usize::from(c) - 1;
                 let Some(o) = self.owner else {
                     answer[1] = Status::Revoked as u8;
@@ -758,6 +782,37 @@ impl Session {
                             return Some(2 + n);
                         }
                     }
+                }
+                if channel == 4
+                    && let Some(what) = system_changes(ordinal)
+                {
+                    println!("remote: {} asks to {what}", self.who(m));
+                    if m.owners[o].policy == Policy::ApproveMutations {
+                        let ph = silica_remote::plan_hash(c, request);
+                        if self.approved_plan == Some(ph) {
+                            self.approved_plan = None;
+                            println!("AUDIT: remote approve-consume owner={} action=system-{}", self.who(m), ordinal);
+                        } else {
+                            println!("AUDIT: remote approval-required owner={} action=system-{}", self.who(m), ordinal);
+                            let n = silica_idl_rt::encode_error_reply(
+                                reply,
+                                &mut caps,
+                                ordinal,
+                                system_slots::VERSION,
+                                &system_slots::Error::NotReady,
+                            )
+                            .unwrap_or(0);
+                            answer[1] = Status::Reply as u8;
+                            return Some(2 + n);
+                        }
+                    }
+                }
+                // A new system's piece: written from what this owner sent.
+                if channel == 4 && ordinal == system_slots::WriteRequest::<Handle>::ORDINAL {
+                    let sent = core::mem::take(&mut m.sending[o]);
+                    let (status, n) = write_slot(cap, &sent, request, reply);
+                    answer[1] = status as u8;
+                    return Some(2 + n);
                 }
                 if channel == 2 && ordinal == devices::RestartRequest::ORDINAL {
                     println!("remote: {} asks the device manager to restart a driver", self.who(m));
@@ -824,6 +879,63 @@ fn changes(ordinal: u32) -> Option<&'static str> {
         manager::ShutdownRequest::ORDINAL => "shut down",
         _ => return None,
     })
+}
+
+/// What a `silica.system.Slots` call that changes the system does, for the
+/// log: putting a new system on trial or the one before back.
+fn system_changes(ordinal: u32) -> Option<&'static str> {
+    Some(match ordinal {
+        system_slots::CommitRequest::ORDINAL => "put a new system on trial",
+        system_slots::RevertRequest::ORDINAL => "put the system before back on trial",
+        system_slots::InstallRequest::ORDINAL => "install the system on another disk",
+        _ => return None,
+    })
+}
+
+/// A session's `silica.system.Slots` `write` (`request`): its frame, which
+/// the session could not carry, is a frame made here holding the first
+/// `len` bytes the owner sent (`sent`), and the call goes on through the
+/// owner's capability (`owners_slots`) with it. Its reply into `reply`.
+fn write_slot(owners_slots: Cap, sent: &silica_remote::Sending, request: &[u8], reply: &mut [u8]) -> (Status, usize) {
+    let ordinal = system_slots::WriteRequest::<Handle>::ORDINAL;
+    let mut caps = CapList::new();
+    let refuse = |reply: &mut [u8], caps: &mut CapList<Handle>, e: system_slots::Error| {
+        (Status::Reply, silica_idl_rt::encode_error_reply(reply, caps, ordinal, system_slots::VERSION, &e).unwrap_or(0))
+    };
+    // The frame: as large as what the owner sent, read-only to the slots
+    // service. The request names it as its first capability, and is decoded
+    // with it there.
+    let bits = (sent.len().max(1) as u64).next_power_of_two().trailing_zeros().max(12) as u8;
+    let Ok(memory) = silica_rt::mem::Memory::new(bits) else { return refuse(reply, &mut caps, system_slots::Error::TooLarge) };
+    let Some(slot) = silica_rt::ipc::free_slot() else { return refuse(reply, &mut caps, system_slots::Error::TooLarge) };
+    if sys::cap_derive(slots::SPACE, slot, memory.frame(), Rights::READ, 0).is_err() {
+        silica_rt::ipc::release_slot(slot);
+        return refuse(reply, &mut caps, system_slots::Error::TooLarge);
+    }
+    let mut frame = CapList::new();
+    let _ = frame.push(Handle::new(Cap(slot)));
+    let Ok(w) = silica_idl_rt::decode_request::<Handle, system_slots::WriteRequest<Handle>>(request, frame, ordinal) else {
+        return refuse(reply, &mut caps, system_slots::Error::Invalid);
+    };
+    let Some(parts) = sent.parts(w.len as usize) else { return refuse(reply, &mut caps, system_slots::Error::Invalid) };
+    for (off, part) in parts {
+        memory.shared().write_bytes(off, part);
+    }
+    let mut to = system_slots::Client::<Channel, Handle>::from(Channel::new(owners_slots));
+    let r = to.write(w.at, w.frame, w.len);
+    let e = match r {
+        Ok(_) => None,
+        Err(silica_idl_rt::CallError::Error(e)) => Some(e),
+        Err(silica_idl_rt::CallError::Transport(TransportError::Revoked)) => return (Status::Revoked, 0),
+        Err(_) => return (Status::PeerGone, 0),
+    };
+    match e {
+        None => {
+            let n = silica_idl_rt::encode_reply(reply, &mut caps, ordinal, system_slots::VERSION, system_slots::WriteReply {});
+            (Status::Reply, n.unwrap_or(0))
+        }
+        Some(e) => refuse(reply, &mut caps, e),
+    }
 }
 
 /// The service a call names: each of those methods' first parameter is the
@@ -917,7 +1029,7 @@ impl session::Server<Handle> for SessionServer<'_> {
     }
 
     fn send(&mut self, at: u64, data: &[u8]) -> Result<session::SendReply, session::Error> {
-        if self.may & scope::SYSTEM_UPDATE == 0 || self.policy == Policy::ReadOnly || self.frozen {
+        if self.may & (scope::SYSTEM_UPDATE | silica_remote::LINE_SYSTEM) == 0 || self.policy == Policy::ReadOnly || self.frozen {
             return Err(session::Error::NotAllowed);
         }
         if self.policy == Policy::ApproveMutations {

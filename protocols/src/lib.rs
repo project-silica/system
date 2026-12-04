@@ -4,6 +4,8 @@
 //!   devices of a class that have a running driver and opens one's driver;
 //! - [`system::manager`]: `silica.system.Manager`, the services of the
 //!   system and the machine's power, provided by the service manager;
+//! - [`system::slots`]: `silica.system.Slots`, the system as it is
+//!   installed on a disk: its two slots, updates and installing;
 //! - [`input::device`]: `silica.input.Device`, the input device class;
 //! - [`display::device`]: `silica.display.Device`, the display device
 //!   class;
@@ -30,9 +32,10 @@ pub mod device {
     pub use address::PciAddress;
 }
 
-/// `silica.system.Manager`.
+/// `silica.system.Manager` and `silica.system.Slots`.
 pub mod system {
     include!(concat!(env!("OUT_DIR"), "/silica_system_manager.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_system_slots.rs"));
 }
 
 /// `silica.input.Device`.
@@ -214,6 +217,15 @@ pub mod scope {
     /// `silica.pkg.Store`: `remove` and `collect`.
     pub const PKG_REMOVE: u64 = 1 << 2;
 
+    /// `silica.system.Slots`: its scopes, as the protocol numbers them:
+    /// `status`.
+    pub const SLOTS_READ: u64 = 1 << 0;
+    /// `silica.system.Slots`: write an update into the slot that does not
+    /// run, and put it on trial; `revert`.
+    pub const SLOTS_UPDATE: u64 = 1 << 1;
+    /// `silica.system.Slots`: make another disk an installed disk.
+    pub const SLOTS_INSTALL: u64 = 1 << 2;
+
     /// `silica.net.Tcp`: `connect`, to any address and port.
     pub const TCP_CONNECT: u64 = 1 << 0;
     /// `silica.net.Tcp`: the one port a capability names, in these 16 bits
@@ -283,6 +295,7 @@ pub mod scope {
             }
             "silica.fs.Volumes" => &[("list", VOLUMES_LIST), ("read", VOLUMES_READ), ("write", VOLUMES_WRITE), ("close", VOLUMES_CLOSE)],
             "silica.pkg.Store" => &[("read", PKG_READ), ("import", PKG_IMPORT), ("remove", PKG_REMOVE)],
+            "silica.system.Slots" => &[("read", SLOTS_READ), ("update", SLOTS_UPDATE), ("install", SLOTS_INSTALL)],
             "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE)],
             _ => return None,
         })

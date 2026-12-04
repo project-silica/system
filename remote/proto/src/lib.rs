@@ -427,7 +427,8 @@ pub const OWNERS_FILE: &str = "remote.owners";
 /// bits: the scope names a service declaration uses (`observe+control`), or
 /// a role (`observer`: observe; `operator`: observe and control; `deployer`:
 /// observe, control and update). `power` is never part of a role: it is
-/// named. The first name that is neither is the error.
+/// named; nor is `system` ([`LINE_SYSTEM`]). The first name that is neither
+/// is the error.
 pub fn line_scopes(spec: &str) -> Result<u64, &str> {
     use silica_protocols::scope::{SYSTEM_CONTROL as C, SYSTEM_OBSERVE as O, SYSTEM_UPDATE as U};
     let mut bits = 0;
@@ -436,11 +437,19 @@ pub fn line_scopes(spec: &str) -> Result<u64, &str> {
             "observer" => O,
             "operator" => O | C,
             "deployer" => O | C | U,
+            "system" => LINE_SYSTEM,
             _ => silica_protocols::scope::parse("silica.system.Manager", name)?,
         };
     }
     Ok(bits)
 }
+
+/// A line's `system`: its owner updates the system as it is installed
+/// (`silica.system.Slots`' `update`: a whole new system into the slot that
+/// does not run, put on trial; `revert`). No service manager scope: an
+/// update of the system replaces every service, so `update` with a
+/// `controls=` that names some of them is not it, and no role includes it.
+pub const LINE_SYSTEM: u64 = 1 << 16;
 
 /// The scopes of `protocol` an owner whose line gives `line` (as
 /// [`line_scopes`] reads it) is minted, under `policy` (`frozen`: the local
@@ -455,6 +464,8 @@ pub fn line_scopes(spec: &str) -> Result<u64, &str> {
 /// - `silica.device.Manager`: `list` with `observe`, and `control` (restart
 ///   a driver) when not `read-only` and not frozen.
 /// - `silica.net.Tcp`: `observe` (`inspect`) with `observe`; never a port.
+/// - `silica.system.Slots`: `read` with `observe`, `update` with `system`
+///   ([`LINE_SYSTEM`]) when not `read-only` and not frozen.
 pub fn owner_scopes(protocol: &str, line: u64, policy: Policy, frozen: bool) -> Option<u64> {
     use silica_protocols::scope as s;
     let line = if policy != Policy::ReadOnly && !frozen { line } else { line & s::SYSTEM_OBSERVE };
@@ -466,6 +477,7 @@ pub fn owner_scopes(protocol: &str, line: u64, policy: Policy, frozen: bool) -> 
             (if observe { s::DEVICE_LIST } else { 0 }) | if line & s::SYSTEM_CONTROL != 0 { s::DEVICE_CONTROL } else { 0 }
         }
         "silica.net.Tcp" if observe => s::TCP_OBSERVE,
+        "silica.system.Slots" => (if observe { s::SLOTS_READ } else { 0 }) | if line & LINE_SYSTEM != 0 { s::SLOTS_UPDATE } else { 0 },
         _ => 0,
     };
     (bits != 0).then_some(bits)
@@ -566,6 +578,18 @@ mod tests {
         assert_eq!(owner_scopes(d, ops, auto, false), Some(s::DEVICE_CONTROL));
         assert_eq!(owner_scopes(m, ops, Policy::ReadOnly, false), None, "nothing left to mint");
         assert_eq!(owner_scopes("silica.block.Partitions", all, auto, false), None);
+        // The system as installed: read with observe, updated only by a line
+        // that names `system`, which no role and no `update` gives.
+        let y = "silica.system.Slots";
+        let system = line_scopes("observe+system").unwrap();
+        assert_eq!(line_scopes("deployer+power").map(|b| b & LINE_SYSTEM), Ok(0));
+        assert_eq!(owner_scopes(y, all, auto, false), Some(s::SLOTS_READ));
+        assert_eq!(owner_scopes(y, system, auto, false), Some(s::SLOTS_READ | s::SLOTS_UPDATE));
+        assert_eq!(owner_scopes(y, system, Policy::ApproveMutations, false), Some(s::SLOTS_READ | s::SLOTS_UPDATE));
+        assert_eq!(owner_scopes(y, system, Policy::ReadOnly, false), Some(s::SLOTS_READ));
+        assert_eq!(owner_scopes(y, system, auto, true), Some(s::SLOTS_READ));
+        assert_eq!(owner_scopes(y, LINE_SYSTEM, Policy::ReadOnly, false), None);
+        assert_eq!(owner_scopes(m, system, auto, false), Some(s::SYSTEM_OBSERVE));
     }
 
     /// A step back of the machine's clock (up to 1000 s from one time
