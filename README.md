@@ -21,6 +21,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `init`: root task, manifest service manager (`silica.system.Manager`), live ELF `update`/rollback, orderly shutdown & watchdog petting.
 - `devmgr`: ACPI/PCIe ECAM enumerator, BAR/MSI-X/hotplug manager, IOMMU-confined driver supervisor (`silica.device.Manager`, `devmgr/fuzz/`).
 - `storage/partitions`: GPT parser (primary + backup) handing out narrowed partition capabilities (`silica.block.Partitions`).
+- `storage/fs`, `storage/fsd`: CoW BLAKE2s-256 checksummed native filesystem engine and capability-scoped service (`silica.fs.{Directory,File}`).
 - `netd`: userspace TCP/IP/DHCP/SNTP stack (`silica.net.Tcp`); a provisioned `net.config` (address, router, dns, ntp) replaces DHCP.
 - `logd`: per-service lock-free log ring collector & reader (`silica.log.Reader`).
 - `entropy`: hardware RNG collector & ChaCha20 reseed service (`silica.entropy.Source`).

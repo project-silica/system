@@ -73,6 +73,12 @@ pub mod tpm {
     include!(concat!(env!("OUT_DIR"), "/silica_tpm_device.rs"));
 }
 
+/// `silica.fs.Directory` and `silica.fs.File`.
+pub mod fs {
+    include!(concat!(env!("OUT_DIR"), "/silica_fs_directory.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_fs_file.rs"));
+}
+
 /// `silica.net.Tcp`.
 pub mod net {
     include!(concat!(env!("OUT_DIR"), "/silica_net_tcp.rs"));

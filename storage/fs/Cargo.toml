@@ -1,0 +1,13 @@
+[package]
+name = "silica-fs"
+description = "Copy-on-write, BLAKE2s-256 checksummed, crash-consistent native filesystem engine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-crypto = { workspace = true }
+
+[lints]
+workspace = true
