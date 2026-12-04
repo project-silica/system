@@ -1,6 +1,6 @@
 [package]
 name = "fs-fuzz"
-description = "Coverage-guided fuzz target for on-disk CoW filesystem superblock, metadata, and data block parsing (run by tools/fuzz.sh)."
+description = "Coverage-guided fuzz targets for the filesystem engine: operations with cuts of power against a model, and volumes with arbitrary bytes in any block (run by tools/fuzz.sh)."
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
@@ -12,6 +12,13 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 silica-fs = { path = ".." }
+
+[[bin]]
+name = "fs_ops"
+path = "fuzz_targets/fs_ops.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "fs_image"

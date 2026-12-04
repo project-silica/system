@@ -1,10 +1,24 @@
 [package]
 name = "fsd"
-description = "Capability-native CoW checksummed filesystem service speaking silica.fs.{Directory,File}."
+description = "The filesystem service: the machine's data volume, sealed to the machine, served as silica.fs.Directory and silica.fs.File."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+# How the service manager runs it (init documents the fields). It reaches
+# the data partition through the block server, holds the volume's key
+# (`secrets`: its address space is isolated) and has a key of its own that
+# lasts across boots to wrap it under (`key`: from the machine's secret, on
+# no disk).
+[package.metadata.silica.service]
+provides = "silica.fs.Directory"
+needs = ["silica.block.Partitions:list+open", "silica.device.Manager:list"]
+memory = 24
+start = "boot"
+restart = "always"
+secrets = true
+key = true
 
 [[bin]]
 name = "fsd"
@@ -15,6 +29,7 @@ bench = false
 [dependencies]
 silica-rt = { workspace = true }
 silica-block = { workspace = true }
+silica-crypto = { workspace = true }
 silica-fs = { workspace = true }
 silica-protocols = { workspace = true }
 silica-idl-rt = { workspace = true }

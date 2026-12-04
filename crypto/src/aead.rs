@@ -30,6 +30,24 @@ fn mac(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], ciphertext: &[u8]) -> [u8; 1
     p.finish()
 }
 
+/// Encrypt `text` in place and return its tag: [`seal`] for a caller that
+/// keeps the tag elsewhere (a filesystem keeps a block's tag in the block
+/// that points to it, so a block of plaintext is a block of ciphertext).
+pub fn seal_detached(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], text: &mut [u8]) -> [u8; TAG] {
+    chacha20::apply(key, 1, nonce, text);
+    mac(key, nonce, ad, text)
+}
+
+/// Check `tag` over `text` and decrypt it in place. On [`Forged`] `text` is
+/// left as it came.
+pub fn open_detached(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], text: &mut [u8], tag: &[u8; TAG]) -> Result<(), Forged> {
+    if !crate::equal(&mac(key, nonce, ad, text), tag) {
+        return Err(Forged);
+    }
+    chacha20::apply(key, 1, nonce, text);
+    Ok(())
+}
+
 /// Encrypt `buf[..buf.len() - TAG]` in place and write its tag into the
 /// last [`TAG`] bytes.
 pub fn seal(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], buf: &mut [u8]) {
@@ -74,6 +92,13 @@ mod tests {
         assert_eq!(buf[..114], want[..114]);
         assert_eq!(buf[114..], hex("1ae10b594f09e26a7e902ecbd0600691")[..16]);
         assert_eq!(open(&key, &nonce, ad, &mut buf), Ok(114));
+        let mut detached = *text;
+        let tag = seal_detached(&key, &nonce, ad, &mut detached);
+        assert_eq!(detached[..], want[..114]);
+        assert_eq!(tag[..], hex("1ae10b594f09e26a7e902ecbd0600691")[..16]);
+        assert_eq!(open_detached(&key, &nonce, ad, &mut detached, &[0; 16]), Err(Forged));
+        assert_eq!(open_detached(&key, &nonce, ad, &mut detached, &tag), Ok(()));
+        assert_eq!(detached, *text);
         assert_eq!(&buf[..114], &text[..]);
     }
 
@@ -104,5 +129,38 @@ mod tests {
         assert_eq!(open(&key, &[2; 12], b"ad", &mut b), Err(Forged));
         let mut short = [0u8; 15];
         assert_eq!(open(&key, &nonce, b"", &mut short), Err(Forged));
+    }
+}
+
+#[cfg(test)]
+mod cost {
+    extern crate std;
+
+    /// Not a test: `cargo test -p silica-crypto --release -- --ignored --nocapture cost`
+    #[test]
+    #[ignore]
+    fn cost() {
+        use std::time::Instant;
+        let key = [7u8; 32];
+        let mut block = [3u8; 4096];
+        let n = 100_000u32;
+        let t = Instant::now();
+        for i in 0..n {
+            crate::chacha20::apply(&key, 1, &[i as u8; 12], &mut block);
+        }
+        std::eprintln!("chacha20 4K  {:>6.0} ns", t.elapsed().as_nanos() as f64 / n as f64);
+        let t = Instant::now();
+        let mut acc = 0u8;
+        for i in 0..n {
+            let mut p = crate::poly1305::Poly1305::new(&[i as u8 | 1; 32]);
+            p.update(&block);
+            acc ^= p.finish()[0];
+        }
+        std::eprintln!("poly1305 4K  {:>6.0} ns ({acc})", t.elapsed().as_nanos() as f64 / n as f64);
+        let t = Instant::now();
+        for i in 0..n {
+            acc ^= super::seal_detached(&key, &[i as u8; 12], &[], &mut block)[0];
+        }
+        std::eprintln!("seal 4K      {:>6.0} ns ({acc})", t.elapsed().as_nanos() as f64 / n as f64);
     }
 }

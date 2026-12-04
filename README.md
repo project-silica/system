@@ -21,7 +21,8 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `init`: root task, manifest service manager (`silica.system.Manager`), live ELF `update`/rollback, orderly shutdown & watchdog petting.
 - `devmgr`: ACPI/PCIe ECAM enumerator, BAR/MSI-X/hotplug manager, IOMMU-confined driver supervisor (`silica.device.Manager`, `devmgr/fuzz/`).
 - `storage/partitions`: GPT parser (primary + backup) handing out narrowed partition capabilities (`silica.block.Partitions`).
-- `storage/fs`, `storage/fsd`: CoW BLAKE2s-256 checksummed native filesystem engine and capability-scoped service (`silica.fs.{Directory,File}`).
+- `storage/fs`: the native filesystem engine: one copy-on-write B+tree whose every block is sealed (ChaCha20-Poly1305) under the pointer that names it, so the superblock authenticates the whole volume (integrity, replay and encryption in one structure); a `sync` is the data and one superblock carrying a redo log, one flush (`storage/fs/fuzz/`).
+- `storage/fsd`: that volume on the machine's data partition, sealed to the machine's secret, as `silica.fs.{Directory,File}`: a capability's badge is the object and the rights, so the service keeps no table of open files and capabilities outlive its restarts.
 - `netd`: userspace TCP/IP/DHCP/SNTP stack (`silica.net.Tcp`); a provisioned `net.config` (address, router, dns, ntp) replaces DHCP.
 - `logd`: per-service lock-free log ring collector & reader (`silica.log.Reader`).
 - `entropy`: hardware RNG collector & ChaCha20 reseed service (`silica.entropy.Source`).
@@ -43,7 +44,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 
 ### Test & Benchmark Workloads
 - `hello`, `echo-server`, `echo-client`, `trial-server`, `trial-client`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
-- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`: storage, network, fault-recovery, restart, and adversarial workload tests.
+- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`, `fscheck`: storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
 
 ## Local Checks
 

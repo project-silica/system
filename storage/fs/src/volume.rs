@@ -1,0 +1,1188 @@
+//! A mounted volume: objects, directories and file data over the tree,
+//! and the commits that make them durable.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::crypt::{self, Dev, Keys, Ptr};
+use crate::node::{Key, MAX_VAL};
+use crate::sb::{self, CHAIN_ROOM, FLUSHED, LOG_ROOM, Op, SLOTS, Slot, Super};
+use crate::space::Space;
+use crate::tree::Tree;
+use crate::{Access, BLOCK, Disk, Entry, Error, Kind, MAX_SIZE, ROOT, Stat, Usage, valid_name};
+
+/// An object's metadata: [`Inode`].
+const INODE: u8 = 0;
+/// A directory's entries whose names hash to the key's offset.
+const DIRENT: u8 = 1;
+/// Where the file's block number `off` lies: a [`Ptr`].
+const EXTENT: u8 = 2;
+
+/// Blocks of log chain after which a `sync` is a checkpoint: what bounds
+/// the reads a mount takes.
+const CHAIN_MAX: usize = 64;
+/// Log, beyond what a superblock holds, a commit may have to move to the
+/// chain; changes past it are not logged and the next commit is a
+/// checkpoint.
+const SPILL: usize = 4 * CHAIN_ROOM;
+/// Tree changes one operation makes at most, each of which can bring a
+/// path into memory and split every node on it.
+const OP_ITEMS: u64 = 8;
+
+/// How much memory a volume may use.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// Tree nodes kept as read from disk.
+    pub nodes: usize,
+    /// File blocks kept as read from disk.
+    pub pages: usize,
+    /// File blocks written and not yet on disk, past which they are
+    /// written out (durable only with the next `sync`).
+    pub dirty_pages: usize,
+    /// Tree nodes changed since the last checkpoint, past which the next
+    /// commit is one.
+    pub dirty_nodes: usize,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config { nodes: 2048, pages: 4096, dirty_pages: 1024, dirty_nodes: 4096 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Inode {
+    kind: Kind,
+    size: u64,
+    modified_ns: u64,
+    generation: u64,
+    parent: u64,
+}
+
+impl Inode {
+    const LEN: usize = 33;
+
+    fn encode(&self) -> [u8; Inode::LEN] {
+        let mut b = [0u8; Inode::LEN];
+        b[0] = self.kind as u8;
+        b[1..9].copy_from_slice(&self.size.to_le_bytes());
+        b[9..17].copy_from_slice(&self.modified_ns.to_le_bytes());
+        b[17..25].copy_from_slice(&self.generation.to_le_bytes());
+        b[25..33].copy_from_slice(&self.parent.to_le_bytes());
+        b
+    }
+
+    fn decode(b: &[u8]) -> Result<Inode, Error> {
+        let w = |at: usize| b.get(at..at + 8).and_then(|s| s.try_into().ok()).map(u64::from_le_bytes).ok_or(Error::Corrupt);
+        if b.len() != Inode::LEN {
+            return Err(Error::Corrupt);
+        }
+        let kind = match b[0] {
+            1 => Kind::File,
+            2 => Kind::Directory,
+            _ => return Err(Error::Corrupt),
+        };
+        Ok(Inode { kind, size: w(1)?, modified_ns: w(9)?, generation: w(17)?, parent: w(25)? })
+    }
+}
+
+/// The entries of one directory item: each an object number (8), its kind
+/// (1), the name's length (1) and the name.
+fn entries(group: &[u8]) -> impl Iterator<Item = Result<(u64, Kind, &str, core::ops::Range<usize>), Error>> {
+    let mut at = 0;
+    core::iter::from_fn(move || {
+        if at == group.len() {
+            return None;
+        }
+        let parse = || {
+            let head = group.get(at..at + 10)?;
+            let id = u64::from_le_bytes(head[..8].try_into().ok()?);
+            let kind = match head[8] {
+                1 => Kind::File,
+                2 => Kind::Directory,
+                _ => return None,
+            };
+            let end = at + 10 + head[9] as usize;
+            let name = core::str::from_utf8(group.get(at + 10..end)?).ok()?;
+            valid_name(name).ok()?;
+            Some((id, kind, name, at..end))
+        };
+        match parse() {
+            Some(e) => {
+                at = e.3.end;
+                Some(Ok(e))
+            }
+            None => {
+                at = group.len();
+                Some(Err(Error::Corrupt))
+            }
+        }
+    })
+}
+
+fn find(group: &[u8], name: &str) -> Result<Option<(u64, Kind, core::ops::Range<usize>)>, Error> {
+    for e in entries(group) {
+        let (id, kind, n, range) = e?;
+        if n == name {
+            return Ok(Some((id, kind, range)));
+        }
+    }
+    Ok(None)
+}
+
+struct Page {
+    data: Box<[u8; BLOCK]>,
+    dirty: bool,
+    /// Which of its places in the queue of clean pages counts: the last.
+    stamp: u64,
+}
+
+/// A mounted volume on a [`Disk`].
+pub struct Fs<D: Disk> {
+    dev: Dev<D>,
+    volume: Secret,
+    uuid: [u8; 16],
+    slots: [Slot; SLOTS],
+    tree: Tree,
+    space: Space,
+    /// The transaction being built: the number its commit will have, and
+    /// the number in the nonce of every block written until then.
+    txg: u64,
+    /// The superblock that moves this session past every transaction
+    /// number an earlier one may have used is durable.
+    writing: bool,
+    /// The last checkpoint: its tree, its bitmap, and its free blocks.
+    ckpt: (Ptr, Ptr, u64),
+    next_obj: u64,
+    /// The log the next superblock carries.
+    log: Vec<Op>,
+    log_bytes: usize,
+    /// More changed than the log holds: the next commit is a checkpoint.
+    overflow: bool,
+    chain: Ptr,
+    chain_blocks: Vec<u64>,
+    /// File blocks no longer pointed at: free when the next commit is
+    /// durable.
+    freed_data: Vec<u64>,
+    /// Tree and chain blocks no longer pointed at: free when the next
+    /// checkpoint is durable.
+    freed_nodes: Vec<u64>,
+    pages: BTreeMap<(u64, u64), Page>,
+    dirty: BTreeSet<(u64, u64)>,
+    /// Clean pages, longest clean first, each with the page's stamp when
+    /// it was added: an entry whose page has another stamp (or is gone) is
+    /// left over from an earlier time the page was clean.
+    clean: VecDeque<((u64, u64), u64)>,
+    stamp: u64,
+    /// Something changed since the last commit.
+    changed: bool,
+    /// The operation under way changed the tree.
+    touched: bool,
+    /// The log is being applied: what it allocated and freed is summed
+    /// here, block by block, and brought to the bitmap when all of it is
+    /// known. The log holds the last change to each item, not the
+    /// order of changes to different items: a block one item gave up and
+    /// another took may be met as taken first.
+    replaying: Option<BTreeMap<u64, i32>>,
+    failed: bool,
+    /// Blocks kept back for operations that free blocks.
+    hold: u64,
+    cfg: Config,
+}
+
+/// The volume key, wiped when dropped.
+struct Secret([u8; 32]);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        silica_crypto::wipe(&mut self.0);
+    }
+}
+
+fn unlock(slots: &[Slot; SLOTS], uuid: &[u8; 16], access: &Access) -> Option<[u8; 32]> {
+    slots.iter().find_map(|slot| match (slot, access) {
+        (Slot::Clear(key), Access::Clear) => Some(*key),
+        (Slot::Wrapped(nonce, wrapped), Access::Kek(kek, _)) => crypt::unwrap(kek, nonce, uuid, wrapped),
+        _ => None,
+    })
+}
+
+fn make_slot(volume: &[u8; 32], uuid: &[u8; 16], access: &Access) -> Slot {
+    match access {
+        Access::Clear => Slot::Clear(*volume),
+        Access::Kek(kek, nonce) => Slot::Wrapped(*nonce, crypt::wrap(kek, nonce, uuid, volume)),
+    }
+}
+
+impl<D: Disk> Fs<D> {
+    fn empty(dev: Dev<D>, volume: [u8; 32], uuid: [u8; 16], slots: [Slot; SLOTS], tree: Tree, space: Space, cfg: Config) -> Fs<D> {
+        let hold = ((space.total() - Space::start_of(space.total()).unwrap_or(0)) / 32).clamp(8, 512);
+        Fs {
+            dev,
+            volume: Secret(volume),
+            uuid,
+            slots,
+            tree,
+            space,
+            txg: 1,
+            writing: false,
+            ckpt: (Ptr::NULL, Ptr::NULL, 0),
+            next_obj: ROOT + 1,
+            log: Vec::new(),
+            log_bytes: 0,
+            overflow: false,
+            chain: Ptr::NULL,
+            chain_blocks: Vec::new(),
+            freed_data: Vec::new(),
+            freed_nodes: Vec::new(),
+            pages: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            clean: VecDeque::new(),
+            stamp: 0,
+            changed: false,
+            touched: false,
+            replaying: None,
+            failed: false,
+            hold,
+            cfg,
+        }
+    }
+
+    /// Make an empty volume on `disk`, whatever it held, with the volume
+    /// key `volume` (32 bytes nobody can guess: every block is sealed
+    /// under keys made from it) opened by `access`.
+    pub fn format(disk: D, uuid: [u8; 16], volume: [u8; 32], access: Access, cfg: Config) -> Result<Fs<D>, Error> {
+        let total = disk.blocks().min(crypt::LIMIT - 1);
+        let space = Space::new(total).ok_or(Error::NoSpace)?;
+        let dev = Dev { disk, keys: Keys::derive(&volume), total };
+        let mut slots = [Slot::Empty; SLOTS];
+        slots[0] = make_slot(&volume, &uuid, &access);
+        let mut fs = Fs::empty(dev, volume, uuid, slots, Tree::new(cfg.nodes), space, cfg);
+        let root = Inode { kind: Kind::Directory, size: 0, modified_ns: 0, generation: 1, parent: ROOT };
+        fs.tree.put(&mut fs.dev, &mut fs.freed_nodes, &Key::new(ROOT, INODE, 0), &root.encode())?;
+        // Both superblocks: one left from an earlier volume would be found
+        // by the next mount.
+        fs.checkpoint()?;
+        fs.changed = true;
+        fs.delta()?;
+        fs.writing = true;
+        Ok(fs)
+    }
+
+    /// Mount the volume on `disk`. Nothing is written until something
+    /// changes.
+    pub fn mount(disk: D, access: Access, cfg: Config) -> Result<Fs<D>, Error> {
+        let blocks = disk.blocks();
+        let mut dev = Dev { disk, keys: Keys::derive(&[0; 32]), total: 0 };
+        let mut found: Vec<(Super, [u8; 32])> = Vec::new();
+        let mut locked = false;
+        for at in 0..2 {
+            let mut b = crate::zeroed();
+            if dev.disk.read(at, &mut b).is_err() {
+                continue;
+            }
+            let Some(head) = Super::header(&b) else { continue };
+            let Some(volume) = unlock(&head.slots, &head.uuid, &access) else {
+                locked = true;
+                continue;
+            };
+            if let Ok(sb) = head.open(&Keys::derive(&volume), at, &b) {
+                found.push((sb, volume));
+            }
+        }
+        found.sort_by_key(|(sb, _)| core::cmp::Reverse(sb.txg));
+        let mut last = if locked { Error::Locked } else { Error::Corrupt };
+        for (sb, volume) in found {
+            dev.keys = Keys::derive(&volume);
+            dev.total = sb.total;
+            if sb.total > blocks {
+                continue;
+            }
+            match Fs::load(dev, sb, volume, cfg) {
+                Ok(fs) => return Ok(fs),
+                // The newest superblock reached the disk and what was
+                // written with it did not: the one before stands.
+                Err((back, e, true)) => {
+                    dev = back;
+                    last = e;
+                }
+                Err((_, e, false)) => return Err(e),
+            }
+        }
+        Err(last)
+    }
+
+    /// The volume as superblock `sb` says. The flag in the error: `sb` is
+    /// one whose transaction went out in a single flush, and a block of it
+    /// is not there.
+    fn load(mut dev: Dev<D>, sb: Super, volume: [u8; 32], cfg: Config) -> Result<Fs<D>, (Dev<D>, Error, bool)> {
+        let atomic = sb.flags & FLUSHED == 0;
+        // The chain, newest block first.
+        let mut chain = Vec::new();
+        let mut chain_blocks = Vec::new();
+        let mut at = sb.chain;
+        while !at.is_null() {
+            if chain.len() > CHAIN_MAX {
+                return Err((dev, Error::Corrupt, false));
+            }
+            let page = match dev.read(&at) {
+                Ok(page) => page,
+                Err(e) => return Err((dev, e, atomic && at.txg == sb.txg)),
+            };
+            let parsed = sb::chain_parse(&page).and_then(|(prev, log)| Ok((prev, Op::decode_all(log)?)));
+            match parsed {
+                Ok((prev, ops)) => {
+                    chain.push(ops);
+                    chain_blocks.push(at.addr);
+                    at = prev;
+                }
+                Err(e) => return Err((dev, e, false)),
+            }
+        }
+        chain.reverse();
+        chain_blocks.reverse();
+        let log = match Op::decode_all(&sb.log) {
+            Ok(log) => log,
+            Err(e) => return Err((dev, e, false)),
+        };
+        if atomic {
+            for op in chain.iter().flatten().chain(&log) {
+                let Op::Put(key, val) = op else { continue };
+                if key.kind != EXTENT || val.len() != Ptr::LEN {
+                    continue;
+                }
+                let ptr = Ptr::decode(val);
+                if ptr.txg == sb.txg
+                    && let Err(e) = dev.read(&ptr)
+                {
+                    return Err((dev, e, true));
+                }
+            }
+        }
+        let space = match Space::load(&mut dev, sb.total, sb.space, sb.free) {
+            Ok(space) => space,
+            Err(e) => return Err((dev, e, false)),
+        };
+        if sb.tree.is_null() || sb.next_obj <= ROOT {
+            return Err((dev, Error::Corrupt, false));
+        }
+        let mut fs = Fs::empty(dev, volume, sb.uuid, sb.slots, Tree::at(sb.tree, cfg.nodes), space, cfg);
+        fs.ckpt = (sb.tree, sb.space, sb.free);
+        fs.next_obj = sb.next_obj;
+        fs.chain = sb.chain;
+        // An odd step: the first superblock of this session goes where the
+        // one mounted is not. Past anything written and lost: a session
+        // writes with numbers at most one beyond its last durable
+        // superblock, which is this one or the one after.
+        fs.txg = sb.txg + 3;
+        fs.replaying = Some(chain_blocks.iter().map(|addr| (*addr, 1)).collect());
+        let replay: Result<(), Error> = (|| {
+            for op in chain.into_iter().flatten().chain(log.iter().cloned()) {
+                fs.apply(op)?;
+            }
+            // Nothing is written while the log is applied, so a block it
+            // freed is free at once: the superblock that freed it is the
+            // one mounted.
+            for (addr, net) in fs.replaying.take().unwrap_or_default() {
+                match net {
+                    0 => {}
+                    1 => fs.space.mark(&mut fs.dev, addr)?,
+                    -1 => fs.space.release(&mut fs.dev, addr)?,
+                    _ => return Err(Error::Corrupt),
+                }
+            }
+            Ok(())
+        })();
+        fs.replaying = None;
+        fs.chain_blocks = chain_blocks;
+        fs.log_bytes = log.iter().map(Op::len).sum();
+        fs.log = log;
+        match replay {
+            Ok(()) => Ok(fs),
+            Err(e) => {
+                let Fs { dev, .. } = fs;
+                Err((dev, e, false))
+            }
+        }
+    }
+
+    /// The device, for whoever mounts it next.
+    pub fn into_disk(self) -> D {
+        let Fs { dev, .. } = self;
+        dev.disk
+    }
+}
+
+/// Commits.
+impl<D: Disk> Fs<D> {
+    /// Change the tree as `op` says, with the blocks that follows for.
+    fn apply(&mut self, op: Op) -> Result<(), Error> {
+        self.touched = true;
+        match &op {
+            Op::Put(key, val) => {
+                if key.kind == EXTENT {
+                    if val.len() != Ptr::LEN {
+                        return Err(Error::Corrupt);
+                    }
+                    self.forget(key)?;
+                    if let Some(net) = self.replaying.as_mut() {
+                        *net.entry(Ptr::decode(val).addr).or_default() += 1;
+                    }
+                }
+                self.tree.put(&mut self.dev, &mut self.freed_nodes, key, val)?;
+            }
+            Op::Del(key) => {
+                if key.kind == EXTENT {
+                    self.forget(key)?;
+                }
+                self.tree.del(&mut self.dev, &mut self.freed_nodes, key)?;
+            }
+            Op::DelRange(from, to) => {
+                while let Some((key, _)) = self.tree.seek(&mut self.dev, from)?.filter(|(key, _)| key < to) {
+                    if key.kind == EXTENT {
+                        self.forget(&key)?;
+                    }
+                    self.tree.del(&mut self.dev, &mut self.freed_nodes, &key)?;
+                }
+            }
+        }
+        if self.replaying.is_none() {
+            self.record(op);
+        }
+        Ok(())
+    }
+
+    /// The block the extent `key` points at, if any, is no longer pointed
+    /// at.
+    fn forget(&mut self, key: &Key) -> Result<(), Error> {
+        let old = self.tree.get(&mut self.dev, key, |v| (v.len() == Ptr::LEN).then(|| Ptr::decode(v)))?;
+        match old {
+            None => Ok(()),
+            Some(None) => Err(Error::Corrupt),
+            Some(Some(ptr)) => {
+                match self.replaying.as_mut() {
+                    Some(net) => *net.entry(ptr.addr).or_default() -= 1,
+                    None => self.freed_data.push(ptr.addr),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Add `op` to the log the next superblock carries. A change to an
+    /// item replaces an earlier one to the same item (so a block written
+    /// and synced a thousand times is in the log once), unless a range
+    /// deleted since covers it: operations on different items may be
+    /// applied in any order, those on one item may not.
+    fn record(&mut self, op: Op) {
+        self.changed = true;
+        if self.overflow {
+            return;
+        }
+        if let Op::Put(key, _) | Op::Del(key) = &op {
+            for old in self.log.iter_mut().rev() {
+                match old {
+                    Op::DelRange(from, to) if *from <= *key && *key < *to => break,
+                    Op::Put(k, _) | Op::Del(k) if k == key => {
+                        self.log_bytes = self.log_bytes - old.len() + op.len();
+                        *old = op;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.log_bytes += op.len();
+        self.log.push(op);
+        if self.log_bytes > LOG_ROOM + SPILL {
+            self.overflow = true;
+            self.log.clear();
+            self.log_bytes = 0;
+        }
+    }
+
+    fn usable(&self) -> Result<(), Error> {
+        if self.failed { Err(Error::Io) } else { Ok(()) }
+    }
+
+    /// Write the superblock that puts this session's transaction numbers
+    /// past any an earlier session used, before anything else is written.
+    fn start_writing(&mut self) -> Result<(), Error> {
+        if self.writing {
+            return Ok(());
+        }
+        self.write_super(FLUSHED)?;
+        self.txg += 1;
+        self.writing = true;
+        Ok(())
+    }
+
+    fn write_super(&mut self, flags: u32) -> Result<(), Error> {
+        let mut log = Vec::with_capacity(self.log_bytes);
+        for op in &self.log {
+            op.encode(&mut log);
+        }
+        let sb = Super {
+            uuid: self.uuid,
+            txg: self.txg,
+            total: self.space.total(),
+            slots: self.slots,
+            tree: self.ckpt.0,
+            space: self.ckpt.1,
+            next_obj: self.next_obj,
+            free: self.ckpt.2,
+            flags,
+            chain: self.chain,
+            chain_len: self.chain_blocks.len() as u32,
+            log,
+        };
+        let block = sb.encode(&self.dev.keys);
+        self.dev.disk.write(self.txg & 1, &block)?;
+        self.dev.disk.flush()
+    }
+
+    /// Write every file block changed in memory to a free block and point
+    /// the file at it. Durable with the next commit.
+    fn writeback(&mut self) -> Result<(), Error> {
+        while let Some((obj, block)) = self.dirty.pop_first() {
+            let Some(page) = self.pages.get_mut(&(obj, block)) else { continue };
+            page.dirty = false;
+            let mut sealed = page.data.clone();
+            self.stamp += 1;
+            page.stamp = self.stamp;
+            self.clean.push_back(((obj, block), self.stamp));
+            let addr = self.space.alloc(&mut self.dev)?;
+            let ptr = self.dev.write(addr, self.txg, &mut sealed)?;
+            let mut val = [0u8; Ptr::LEN];
+            ptr.encode(&mut val);
+            self.apply(Op::Put(Key::new(obj, EXTENT, block), val.to_vec()))?;
+        }
+        self.evict();
+        Ok(())
+    }
+
+    fn evict(&mut self) {
+        while self.pages.len() > self.cfg.pages + self.dirty.len() {
+            let Some((key, stamp)) = self.clean.pop_front() else { break };
+            if self.pages.get(&key).is_some_and(|p| !p.dirty && p.stamp == stamp) {
+                self.pages.remove(&key);
+            }
+        }
+        // Entries left over are dropped when met; when most of the queue
+        // is left over, all at once.
+        if self.clean.len() > 2 * self.pages.len() + 64 {
+            let pages = &self.pages;
+            self.clean.retain(|(key, stamp)| pages.get(key).is_some_and(|p| !p.dirty && p.stamp == *stamp));
+        }
+    }
+
+    fn commit(&mut self, checkpoint: bool) -> Result<(), Error> {
+        let r = (|| {
+            self.start_writing()?;
+            self.writeback()?;
+            let full = self.overflow || self.chain_blocks.len() >= CHAIN_MAX || self.tree.dirty() > self.cfg.dirty_nodes;
+            if checkpoint || full { self.checkpoint() } else { self.delta() }
+        })();
+        // What reached the device is unknown: nothing more is written, and
+        // the next mount finds the last commit that did.
+        self.failed |= r.is_err();
+        r
+    }
+
+    /// One flush: the log goes out in the superblock, beside the data it
+    /// points at.
+    fn delta(&mut self) -> Result<(), Error> {
+        while self.log_bytes > LOG_ROOM {
+            let mut bytes = Vec::with_capacity(CHAIN_ROOM);
+            let mut n = 0;
+            for op in &self.log {
+                if bytes.len() + op.len() > CHAIN_ROOM {
+                    break;
+                }
+                op.encode(&mut bytes);
+                n += 1;
+            }
+            let addr = self.space.alloc(&mut self.dev)?;
+            let mut page = sb::chain_block(&self.chain, &bytes);
+            self.chain = self.dev.write(addr, self.txg, &mut page)?;
+            self.chain_blocks.push(addr);
+            self.log.drain(..n);
+            self.log_bytes -= bytes.len();
+        }
+        self.write_super(0)?;
+        for addr in core::mem::take(&mut self.freed_data) {
+            self.space.release(&mut self.dev, addr)?;
+        }
+        self.txg += 1;
+        self.changed = false;
+        Ok(())
+    }
+
+    /// Two flushes: the tree and the bitmap go to free blocks, then the
+    /// superblock that points at them; the log starts empty.
+    fn checkpoint(&mut self) -> Result<(), Error> {
+        self.freed_nodes.append(&mut self.chain_blocks);
+        self.chain = Ptr::NULL;
+        let txg = self.txg;
+        let space = &mut self.space;
+        let root = self.tree.flush(&mut self.dev, txg, &mut |dev| space.alloc(dev))?;
+        // Free from here on, and nothing is allocated before the
+        // superblock that says so is durable.
+        for addr in self.freed_data.drain(..).chain(self.freed_nodes.drain(..)) {
+            self.space.release(&mut self.dev, addr)?;
+        }
+        let bitmap = self.space.persist(&mut self.dev, txg)?;
+        self.dev.disk.flush()?;
+        self.ckpt = (root, bitmap, self.space.free());
+        self.log.clear();
+        self.log_bytes = 0;
+        self.overflow = false;
+        self.write_super(FLUSHED)?;
+        self.txg += 1;
+        self.changed = false;
+        Ok(())
+    }
+
+    /// Make room for an operation that writes `pages` file blocks, or
+    /// refuse it before it changes anything. Every tree node in memory and
+    /// every unwritten file block needs a free block when it is written;
+    /// an operation is let in only when that still holds after it.
+    fn reserve(&mut self, pages: u64, freeing: bool) -> Result<(), Error> {
+        self.usable()?;
+        self.start_writing().inspect_err(|_| self.failed = true)?;
+        let hold = if freeing { 0 } else { self.hold };
+        let enough = |fs: &Fs<D>| {
+            let op = OP_ITEMS * (2 * fs.tree.depth() as u64 + 2) + SPILL.div_ceil(CHAIN_ROOM) as u64 + 2;
+            fs.space.free() >= fs.tree.dirty() as u64 + fs.dirty.len() as u64 + pages + op + hold
+        };
+        if enough(self) {
+            return Ok(());
+        }
+        // Blocks freed since the last checkpoint come back with the next.
+        if !self.freed_data.is_empty() || !self.freed_nodes.is_empty() || !self.chain_blocks.is_empty() {
+            self.commit(true)?;
+            if enough(self) {
+                return Ok(());
+            }
+        }
+        Err(Error::NoSpace)
+    }
+
+    /// Run an operation that changes the volume. One that fails after it
+    /// changed the tree leaves the tree half changed: nothing more is
+    /// committed, and the volume is as the last commit left it.
+    fn change<R>(&mut self, f: impl FnOnce(&mut Fs<D>) -> Result<R, Error>) -> Result<R, Error> {
+        self.usable()?;
+        self.touched = false;
+        let r = f(self);
+        self.failed |= r.is_err() && self.touched;
+        r
+    }
+
+    /// Make everything done so far durable.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        self.usable()?;
+        if !self.changed && self.dirty.is_empty() {
+            return Ok(());
+        }
+        self.commit(false)
+    }
+
+    /// [`Fs::sync`], as a checkpoint: the log is empty after it, so the
+    /// next mount has nothing to apply.
+    pub fn checkpoint_now(&mut self) -> Result<(), Error> {
+        self.usable()?;
+        self.commit(true)
+    }
+
+    /// Replace key slot `slot`: with `Some`, whoever `access` names may
+    /// open the volume from now on; with `None`, whoever the slot named no
+    /// longer can. Both superblocks are rewritten before this returns, so
+    /// no copy of the old slot is left.
+    pub fn set_slot(&mut self, slot: usize, access: Option<Access>) -> Result<(), Error> {
+        self.usable()?;
+        let new = access.map_or(Slot::Empty, |a| make_slot(&self.volume.0, &self.uuid, &a));
+        let mut slots = self.slots;
+        *slots.get_mut(slot).ok_or(Error::Invalid)? = new;
+        if slots.iter().all(|s| *s == Slot::Empty) {
+            return Err(Error::Invalid);
+        }
+        self.slots = slots;
+        for _ in 0..2 {
+            self.changed = true;
+            self.commit(false)?;
+        }
+        Ok(())
+    }
+
+    /// The device failed under a write: the volume takes no more changes
+    /// and is to be mounted again, as its last commit left it.
+    pub fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub fn usage(&self) -> Usage {
+        // Blocks waiting for the next checkpoint are free to whatever
+        // needs them: `reserve` makes that checkpoint when room is short.
+        let waiting = (self.freed_data.len() + self.freed_nodes.len() + self.chain_blocks.len()) as u64;
+        Usage {
+            total_blocks: self.space.total(),
+            free_blocks: self.space.free() + waiting,
+            generation: self.txg - if self.writing { 1 } else { 3 },
+        }
+    }
+
+    pub fn uuid(&self) -> [u8; 16] {
+        self.uuid
+    }
+}
+
+/// Objects, directories and files.
+impl<D: Disk> Fs<D> {
+    fn inode(&mut self, id: u64) -> Result<Inode, Error> {
+        self.tree.get(&mut self.dev, &Key::new(id, INODE, 0), Inode::decode)?.ok_or(Error::NotFound)?
+    }
+
+    fn put_inode(&mut self, id: u64, inode: &Inode) -> Result<(), Error> {
+        self.apply(Op::Put(Key::new(id, INODE, 0), inode.encode().to_vec()))
+    }
+
+    fn dir(&mut self, id: u64) -> Result<Inode, Error> {
+        let inode = self.inode(id)?;
+        if inode.kind == Kind::Directory { Ok(inode) } else { Err(Error::NotADirectory) }
+    }
+
+    fn file(&mut self, id: u64) -> Result<Inode, Error> {
+        let inode = self.inode(id)?;
+        if inode.kind == Kind::File { Ok(inode) } else { Err(Error::NotAFile) }
+    }
+
+    fn group(&mut self, dir: u64, name: &str) -> Result<(Key, Vec<u8>), Error> {
+        let key = Key::new(dir, DIRENT, self.dev.keys.name_hash(dir, name.as_bytes()));
+        let group = self.tree.get(&mut self.dev, &key, <[u8]>::to_vec)?.unwrap_or_default();
+        Ok((key, group))
+    }
+
+    /// Add the entry `name` to `dir`. The caller has checked it is not
+    /// there.
+    fn link(&mut self, dir: u64, name: &str, id: u64, kind: Kind) -> Result<(), Error> {
+        let (key, mut group) = self.group(dir, name)?;
+        group.extend_from_slice(&id.to_le_bytes());
+        group.push(kind as u8);
+        group.push(name.len() as u8);
+        group.extend_from_slice(name.as_bytes());
+        self.apply(Op::Put(key, group))
+    }
+
+    /// Whether `name` can be added to `dir`: names that hash alike share
+    /// one item, which holds three of the longest.
+    fn linkable(&mut self, dir: u64, name: &str) -> Result<(), Error> {
+        let (_, group) = self.group(dir, name)?;
+        if group.len() + 10 + name.len() > MAX_VAL { Err(Error::NoSpace) } else { Ok(()) }
+    }
+
+    fn unlink_entry(&mut self, dir: u64, name: &str) -> Result<(), Error> {
+        let (key, mut group) = self.group(dir, name)?;
+        let (_, _, range) = find(&group, name)?.ok_or(Error::Corrupt)?;
+        group.drain(range);
+        self.apply(if group.is_empty() { Op::Del(key) } else { Op::Put(key, group) })
+    }
+
+    /// Everything of object `id` goes: its metadata, and its blocks.
+    fn destroy(&mut self, id: u64) -> Result<(), Error> {
+        self.drop_pages(id, 0);
+        self.apply(Op::DelRange(Key::new(id, 0, 0), Key::new(id + 1, 0, 0)))
+    }
+
+    fn drop_pages(&mut self, id: u64, from: u64) {
+        let gone: Vec<(u64, u64)> = self.pages.range((id, from)..=(id, u64::MAX)).map(|(k, _)| *k).collect();
+        for key in gone {
+            self.pages.remove(&key);
+            self.dirty.remove(&key);
+        }
+    }
+
+    /// `dir` has `by` more entries (or fewer) and changed at `now`.
+    fn touch_dir(&mut self, dir: u64, by: i64, now: u64) -> Result<(), Error> {
+        let mut inode = self.dir(dir)?;
+        inode.size = inode.size.checked_add_signed(by).ok_or(Error::Corrupt)?;
+        inode.modified_ns = now;
+        inode.generation = self.txg;
+        self.put_inode(dir, &inode)
+    }
+
+    pub fn stat(&mut self, id: u64) -> Result<Stat, Error> {
+        let inode = self.inode(id)?;
+        Ok(Stat { id, kind: inode.kind, size: inode.size, generation: inode.generation, modified_ns: inode.modified_ns })
+    }
+
+    /// The object `name` is in directory `dir`.
+    pub fn lookup(&mut self, dir: u64, name: &str) -> Result<(u64, Kind), Error> {
+        valid_name(name)?;
+        self.dir(dir)?;
+        let (_, group) = self.group(dir, name)?;
+        find(&group, name)?.map(|(id, kind, _)| (id, kind)).ok_or(Error::NotFound)
+    }
+
+    /// Entries of `dir` from `cursor` on (0: the first), as many as have
+    /// names of `budget` bytes together and one at least, and the cursor
+    /// for the rest (0: that was all). Entries added or removed between
+    /// calls are seen or not; none is seen twice.
+    pub fn list(&mut self, dir: u64, cursor: u64, budget: usize) -> Result<(Vec<Entry>, u64), Error> {
+        self.dir(dir)?;
+        let mut out = Vec::new();
+        let mut used = 0;
+        let mut at = cursor;
+        loop {
+            let found = self.tree.seek(&mut self.dev, &Key::new(dir, DIRENT, at))?;
+            let Some((key, group)) = found.filter(|(k, _)| k.obj == dir && k.kind == DIRENT) else { return Ok((out, 0)) };
+            if !out.is_empty() && used + group.len() > budget {
+                return Ok((out, key.off));
+            }
+            used += group.len();
+            for e in entries(&group) {
+                let (id, kind, name, _) = e?;
+                let size = self.inode(id).map_err(|_| Error::Corrupt)?.size;
+                out.push(Entry { name: String::from(name), id, kind, size });
+            }
+            match key.off.checked_add(1) {
+                Some(next) => at = next,
+                None => return Ok((out, 0)),
+            }
+        }
+    }
+
+    /// Make an empty file or directory `name` in `dir`.
+    pub fn create(&mut self, dir: u64, name: &str, kind: Kind, now: u64) -> Result<u64, Error> {
+        valid_name(name)?;
+        self.dir(dir)?;
+        let (_, group) = self.group(dir, name)?;
+        if find(&group, name)?.is_some() {
+            return Err(Error::AlreadyExists);
+        }
+        self.linkable(dir, name)?;
+        self.reserve(0, false)?;
+        self.change(|fs| {
+            let id = fs.next_obj;
+            fs.next_obj += 1;
+            fs.link(dir, name, id, kind)?;
+            fs.put_inode(id, &Inode { kind, size: 0, modified_ns: now, generation: fs.txg, parent: dir })?;
+            fs.touch_dir(dir, 1, now)?;
+            Ok(id)
+        })
+    }
+
+    /// Remove the file or empty directory `name` from `dir`. Whoever still
+    /// names the object by number finds it gone.
+    pub fn unlink(&mut self, dir: u64, name: &str, now: u64) -> Result<(), Error> {
+        let (id, kind) = self.lookup(dir, name)?;
+        if kind == Kind::Directory && self.inode(id)?.size != 0 {
+            return Err(Error::NotEmpty);
+        }
+        self.reserve(0, true)?;
+        self.change(|fs| {
+            fs.unlink_entry(dir, name)?;
+            fs.destroy(id)?;
+            fs.touch_dir(dir, -1, now)
+        })
+    }
+
+    /// Move the entry `old` of `from` to be `new` of `to`, replacing a
+    /// file or empty directory that has that name. All of it or none of it
+    /// survives a crash.
+    pub fn rename(&mut self, from: u64, old: &str, to: u64, new: &str, now: u64) -> Result<(), Error> {
+        valid_name(new)?;
+        let (id, kind) = self.lookup(from, old)?;
+        self.dir(to)?;
+        if from == to && old == new {
+            return Ok(());
+        }
+        let target = match self.lookup(to, new) {
+            Ok(t) => Some(t),
+            Err(Error::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        match (kind, target) {
+            (_, None) => self.linkable(to, new)?,
+            (Kind::File, Some((_, Kind::File))) => {}
+            (Kind::File, Some((_, Kind::Directory))) => return Err(Error::NotAFile),
+            (Kind::Directory, Some((_, Kind::File))) => return Err(Error::NotADirectory),
+            (Kind::Directory, Some((t, Kind::Directory))) => {
+                if self.inode(t)?.size != 0 {
+                    return Err(Error::NotEmpty);
+                }
+            }
+        }
+        if kind == Kind::Directory && from != to {
+            // A directory moved under itself would be reachable from
+            // nowhere.
+            let mut at = to;
+            let mut steps = 0u32;
+            while at != ROOT {
+                if at == id {
+                    return Err(Error::Invalid);
+                }
+                at = self.dir(at).map_err(|_| Error::Corrupt)?.parent;
+                steps += 1;
+                if steps > 1 << 16 {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
+        self.reserve(0, true)?;
+        self.change(|fs| {
+            if let Some((t, _)) = target {
+                fs.unlink_entry(to, new)?;
+                fs.destroy(t)?;
+                fs.touch_dir(to, -1, now)?;
+            }
+            fs.unlink_entry(from, old)?;
+            fs.link(to, new, id, kind)?;
+            if from == to {
+                fs.touch_dir(from, 0, now)?;
+            } else {
+                fs.touch_dir(from, -1, now)?;
+                fs.touch_dir(to, 1, now)?;
+                let mut inode = fs.inode(id)?;
+                inode.parent = to;
+                inode.generation = fs.txg;
+                fs.put_inode(id, &inode)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Block `block` of file `obj`, in memory. With `fill` it starts as
+    /// what is on disk; without, as zeros (the caller overwrites all of
+    /// it, or it lies past the end).
+    fn page(&mut self, obj: u64, block: u64, fill: bool) -> Result<&mut Page, Error> {
+        if !self.pages.contains_key(&(obj, block)) {
+            let ptr = if fill {
+                let found =
+                    self.tree.get(&mut self.dev, &Key::new(obj, EXTENT, block), |v| (v.len() == Ptr::LEN).then(|| Ptr::decode(v)))?;
+                match found {
+                    Some(None) => return Err(Error::Corrupt),
+                    Some(Some(ptr)) => Some(ptr),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let data = match ptr {
+                Some(ptr) => self.dev.read(&ptr)?,
+                None => crate::zeroed(),
+            };
+            self.stamp += 1;
+            self.pages.insert((obj, block), Page { data, dirty: false, stamp: self.stamp });
+            self.clean.push_back(((obj, block), self.stamp));
+            self.evict();
+        }
+        self.pages.get_mut(&(obj, block)).ok_or(Error::Corrupt)
+    }
+
+    /// Read `len` bytes from `offset` of file `id`, or as many as the file
+    /// has there, handing them to `to` piece by piece (where the piece
+    /// goes in what was asked for, and the piece).
+    pub fn read_with(&mut self, id: u64, offset: u64, len: usize, mut to: impl FnMut(usize, &[u8])) -> Result<usize, Error> {
+        let size = self.file(id)?.size;
+        if offset >= size {
+            return Ok(0);
+        }
+        let len = (len as u64).min(size - offset) as usize;
+        let mut done = 0;
+        while done < len {
+            let at = offset + done as u64;
+            let within = (at % BLOCK as u64) as usize;
+            let n = (BLOCK - within).min(len - done);
+            let page = self.page(id, at / BLOCK as u64, true)?;
+            to(done, &page.data[within..within + n]);
+            done += n;
+        }
+        Ok(len)
+    }
+
+    /// Read from `offset` of file `id` into `out`: as many bytes as the
+    /// file has there.
+    pub fn read(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        self.read_with(id, offset, out.len(), |at, piece| out[at..at + piece.len()].copy_from_slice(piece))
+    }
+
+    /// Write `data` at `offset` of file `id`, which grows to hold it.
+    /// Durable with the next [`Fs::sync`].
+    pub fn write(&mut self, id: u64, offset: u64, data: &[u8], now: u64) -> Result<(), Error> {
+        let mut inode = self.file(id)?;
+        let end = offset.checked_add(data.len() as u64).filter(|end| *end <= MAX_SIZE).ok_or(Error::Invalid)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let first = offset / BLOCK as u64;
+        self.reserve((end - 1) / BLOCK as u64 - first + 1, false)?;
+        self.change(|fs| {
+            let mut done = 0;
+            while done < data.len() {
+                let at = offset + done as u64;
+                let within = (at % BLOCK as u64) as usize;
+                let n = (BLOCK - within).min(data.len() - done);
+                let block = at / BLOCK as u64;
+                // What is there matters when part of the block stays and
+                // the block is within the file.
+                let fill = n < BLOCK && block * (BLOCK as u64) < inode.size;
+                let page = fs.page(id, block, fill)?;
+                page.data[within..within + n].copy_from_slice(&data[done..done + n]);
+                page.dirty = true;
+                fs.dirty.insert((id, block));
+                done += n;
+            }
+            inode.size = inode.size.max(end);
+            inode.modified_ns = now;
+            inode.generation = fs.txg;
+            fs.put_inode(id, &inode)?;
+            if fs.dirty.len() > fs.cfg.dirty_pages {
+                fs.writeback()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Make file `id` `size` bytes long: what lies past it goes, what is
+    /// added reads as zeros.
+    pub fn truncate(&mut self, id: u64, size: u64, now: u64) -> Result<(), Error> {
+        let mut inode = self.file(id)?;
+        if size > MAX_SIZE {
+            return Err(Error::Invalid);
+        }
+        self.reserve(1, size <= inode.size)?;
+        self.change(|fs| {
+            if size < inode.size {
+                let keep = size.div_ceil(BLOCK as u64);
+                fs.drop_pages(id, keep);
+                fs.apply(Op::DelRange(Key::new(id, EXTENT, keep), Key::new(id, EXTENT + 1, 0)))?;
+                let within = (size % BLOCK as u64) as usize;
+                if within != 0 {
+                    // The rest of the last block must read as zeros if the
+                    // file grows again.
+                    let block = size / BLOCK as u64;
+                    let page = fs.page(id, block, true)?;
+                    page.data[within..].fill(0);
+                    page.dirty = true;
+                    fs.dirty.insert((id, block));
+                }
+            }
+            inode.size = size;
+            inode.modified_ns = now;
+            inode.generation = fs.txg;
+            fs.put_inode(id, &inode)
+        })
+    }
+}
+
+/// What [`Fs::audit`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Audit {
+    pub files: u64,
+    pub directories: u64,
+    /// Blocks of file data.
+    pub data_blocks: u64,
+    /// Blocks of tree.
+    pub tree_blocks: u64,
+}
+
+impl<D: Disk> Fs<D> {
+    /// Check the whole volume against itself: every tree block and, with
+    /// `data`, every file block is read and is what was written; every
+    /// block pointed at is in use, by one pointer only; no block is in use
+    /// that nothing points at; every entry names an object of its kind
+    /// whose parent is the directory it is in, every object is in one
+    /// directory, and every directory has as many entries as it says.
+    pub fn audit(&mut self, data: bool) -> Result<Audit, Error> {
+        use crate::tree::Visit;
+        let mut blocks: Vec<u64> = Vec::new();
+        let mut extents: Vec<Ptr> = Vec::new();
+        // Object: kind, size, parent; then what was found of it.
+        let mut objects: BTreeMap<u64, (Inode, u64, u64)> = BTreeMap::new();
+        let mut links: Vec<(u64, u64, Kind)> = Vec::new();
+        let mut found = Audit { files: 0, directories: 0, data_blocks: 0, tree_blocks: 0 };
+        let mut tree = core::mem::replace(&mut self.tree, Tree::new(0));
+        let walked = tree.walk(&mut self.dev, &mut |v| {
+            match v {
+                Visit::Block(addr) => {
+                    blocks.push(addr);
+                    found.tree_blocks += 1;
+                }
+                Visit::Item(key, val) => match key.kind {
+                    INODE if key.off == 0 => {
+                        objects.insert(key.obj, (Inode::decode(val)?, 0, 0));
+                    }
+                    DIRENT => {
+                        for e in entries(val) {
+                            let (id, kind, _, _) = e?;
+                            links.push((key.obj, id, kind));
+                        }
+                    }
+                    EXTENT if val.len() == Ptr::LEN => {
+                        let (inode, _, last) = objects.get_mut(&key.obj).ok_or(Error::Corrupt)?;
+                        if inode.kind != Kind::File || key.off >= inode.size.div_ceil(BLOCK as u64) {
+                            return Err(Error::Corrupt);
+                        }
+                        *last = key.off;
+                        extents.push(Ptr::decode(val));
+                    }
+                    _ => return Err(Error::Corrupt),
+                },
+            }
+            Ok(())
+        });
+        self.tree = tree;
+        walked?;
+        for (dir, id, kind) in links {
+            let (parent, _, _) = objects.get_mut(&dir).ok_or(Error::Corrupt)?;
+            if parent.kind != Kind::Directory {
+                return Err(Error::Corrupt);
+            }
+            parent.size = parent.size.checked_sub(1).ok_or(Error::Corrupt)?;
+            let (inode, linked, _) = objects.get_mut(&id).ok_or(Error::Corrupt)?;
+            if inode.kind != kind || inode.parent != dir || id == ROOT {
+                return Err(Error::Corrupt);
+            }
+            *linked += 1;
+        }
+        for (id, (inode, linked, _)) in &objects {
+            let entries_left = if inode.kind == Kind::Directory { inode.size } else { 0 };
+            if entries_left != 0 || *linked != u64::from(*id != ROOT) || *id >= self.next_obj {
+                return Err(Error::Corrupt);
+            }
+            match inode.kind {
+                Kind::File => found.files += 1,
+                Kind::Directory => found.directories += 1,
+            }
+        }
+        if !objects.contains_key(&ROOT) {
+            return Err(Error::Corrupt);
+        }
+        found.data_blocks = extents.len() as u64;
+        for ptr in &extents {
+            blocks.push(ptr.addr);
+            if data {
+                self.dev.read(ptr)?;
+            }
+        }
+        blocks.extend_from_slice(&self.chain_blocks);
+        blocks.extend_from_slice(&self.freed_data);
+        blocks.extend_from_slice(&self.freed_nodes);
+        blocks.sort_unstable();
+        if blocks.windows(2).any(|w| w[0] == w[1]) {
+            return Err(Error::Corrupt);
+        }
+        for addr in &blocks {
+            if !self.space.used(&mut self.dev, *addr)? {
+                return Err(Error::Corrupt);
+            }
+        }
+        if self.space.capacity() - self.space.free() != blocks.len() as u64 {
+            return Err(Error::Corrupt);
+        }
+        Ok(found)
+    }
+}
