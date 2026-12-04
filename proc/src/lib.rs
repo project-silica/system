@@ -358,6 +358,12 @@ pub struct Program<'a> {
     /// Optional pre-loaded read-only image (`Prepared::new`) to share immutable
     /// `.text`/`.rodata` frames across spawns without copying them.
     pub prepared: Option<&'a Prepared<'a>>,
+    /// A quarter of its memory more to allocate from, as an Untyped in the
+    /// slot after its grants (counted among them), which the child adds
+    /// itself (`silica_rt::mem::add_source`, `2^(mem_bits - 2)` bytes). For
+    /// a child whose tables, stack and what it writes of its image fit in
+    /// the last quarter: one of a shared image.
+    pub more: bool,
 }
 
 impl<'a> Program<'a> {
@@ -382,6 +388,7 @@ impl<'a> Program<'a> {
             says_serving: None,
             stack_bits: STACK_BITS,
             prepared: None,
+            more: false,
         }
     }
 }
@@ -590,14 +597,22 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
     // The image's slots follow the grants, from slot 64 at the lowest: the
     // slots from FIRST_GRANT to 64 a parent did not fill stay empty, for
     // capabilities given to the program later (as a supervisor does).
-    let first_image_slot = (slots::FIRST_GRANT + grants.len() as u64).max(FIRST_IMAGE_SLOT);
+    let granted = grants.len() as u64 + prog.more as u64;
+    let first_image_slot = (slots::FIRST_GRANT + granted).max(FIRST_IMAGE_SLOT);
     if grants.len() > MAX_GRANTS || first_image_slot >= 1 << space_bits {
         return Err(SpawnError::TooMany);
     }
     let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
     // The child's own allocatable memory comes first: half the budget.
     sys::retype(c.untyped, ObjectType::Untyped, mem_bits - 1, p.space, own.0, 1)?;
+    // Then the quarter more, where it wastes nothing: right after the half.
+    if prog.more {
+        sys::retype(c.untyped, ObjectType::Untyped, mem_bits - 2, p.space, tmp.0, 1)?;
+    }
     sys::retype(c.untyped, ObjectType::CapSpace, space_bits, p.space, c.space.0, 1)?;
+    if prog.more {
+        sys::cap_move(c.space, slots::FIRST_GRANT + grants.len() as u64, tmp)?;
+    }
     if isolated {
         sys::retype_isolated_space(c.untyped, aspace_bits, p.space, c.aspace.0)?;
     } else {
@@ -715,7 +730,7 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
         capspace_slots: 1 << space_bits,
         first_free_slot: first_free + 1,
         untyped_bits: mem_bits as u64 - 1,
-        grants: grants.len() as u64,
+        grants: granted,
         cpus: p.cpus,
         clock: p.clock,
         args,

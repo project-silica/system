@@ -1,0 +1,33 @@
+[package]
+name = "pkgcheck"
+description = "Checks the package store as its clients and its attackers meet it: signed bundles taken in, files that are not the manifest's, bundles nobody signed, directories that only read, shared files, removal and what a second boot finds."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields). Its files
+# are what the test's harness made on the host: two bundles' manifests and
+# signatures, and a signature of the first by a signer the machine was not
+# given.
+[package.metadata.silica.service]
+needs = ["silica.pkg.Store:read+import+remove", "silica.pkg.Store:read"]
+memory = 23
+start = "check:pkg"
+files = ["pkg.m1", "pkg.s1", "pkg.m2", "pkg.s2", "pkg.sx"]
+
+[[bin]]
+name = "pkgcheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-pkg = { workspace = true }
+silica-formats = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+
+[lints]
+workspace = true

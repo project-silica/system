@@ -1,0 +1,481 @@
+//! A volume served as `silica.fs.Directory` and `silica.fs.File`: the one
+//! server the filesystem service (the machine's own volume) and each
+//! foreign volume's process (`volfs`) run over whatever implements
+//! [`silica_fs::Volume`].
+//!
+//! # Capabilities are the handles
+//!
+//! A capability to a directory or a file is a capability to the server's
+//! endpoint whose badge says which object and which rights ([`Who`]); the
+//! server keeps nothing for it. So there is no table of open files to
+//! fill, a capability costs its holder a slot and the server nothing, and
+//! a capability handed out before the server was restarted names the same
+//! object after. Only the server (and whoever made its endpoint: the
+//! service manager, a volume's supervisor) badges that endpoint, and the
+//! kernel badges an unbadged capability once, so a holder cannot make
+//! itself a capability to another object or with more rights. Taking one
+//! back is the kernel's `CapRevoke`, by whoever handed it on.
+#![no_std]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use silica_fs::{Error as FsError, Kind, ROOT, Volume};
+use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, status_reply};
+use silica_protocols::fs::directory::{self as dir, Error as DirError};
+use silica_protocols::fs::file::{self as file, Error as FileError};
+use silica_protocols::scope;
+use silica_rt::ipc::{Handle, free_slot, release_slot};
+use silica_rt::mem::Lent;
+use silica_rt::slots;
+use silica_rt::sys::{self, Cap, ObjectType, Rights};
+
+/// Most bytes of a file one `read_frame` or `write_frame` moves: a call
+/// that asks for more is answered with this much, and asks again, so no
+/// caller holds the server for longer than this takes.
+const CALL_MAX: usize = 1 << 20;
+/// Directories watched for changes, for all clients together.
+const WATCHERS: usize = 64;
+
+/// Whom a capability's badge says the caller is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Who {
+    /// The object's number.
+    pub id: u64,
+    /// Whether it is a file or a directory.
+    pub kind: Kind,
+    /// What the holder may do with it (`silica.fs.Directory`'s scopes; a
+    /// file has the first two).
+    pub scopes: u64,
+}
+
+impl Who {
+    /// Bit 63: one of the server's own badges. Below it, the object's
+    /// number (57 bits), whether it is a file, and five bits of scopes.
+    const OWN: u64 = 1 << 63;
+    const ID_MAX: u64 = (1 << 57) - 1;
+
+    /// The root with `scopes`: what a volume's supervisor hands out.
+    pub const fn root(scopes: u64) -> Who {
+        Who { id: ROOT, kind: Kind::Directory, scopes: scopes & 0x1f }
+    }
+
+    /// Whom `badge` names.
+    pub fn of(badge: u64) -> Who {
+        if badge & Who::OWN == 0 {
+            // The service manager's capability for a consumer: the root,
+            // with the scopes the consumer declared (none: none).
+            return Who::root(scope::of(badge));
+        }
+        let kind = if badge >> 5 & 1 == 1 { Kind::File } else { Kind::Directory };
+        Who { id: badge >> 6 & Who::ID_MAX, kind, scopes: badge & 0x1f }
+    }
+
+    /// The badge that says this (`None`: the object's number does not fit
+    /// one).
+    pub fn badge(&self) -> Option<u64> {
+        (self.id <= Who::ID_MAX).then_some(Who::OWN | self.id << 6 | u64::from(self.kind == Kind::File) << 5 | self.scopes & 0x1f)
+    }
+
+    /// A capability to `endpoint` that says this.
+    pub fn mint(&self, endpoint: Cap) -> Option<Handle> {
+        let badge = self.badge()?;
+        let slot = free_slot()?;
+        if sys::cap_duplicate(slots::SPACE, slot, endpoint, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge).is_err() {
+            release_slot(slot);
+            return None;
+        }
+        Some(Handle::new(Cap(slot)))
+    }
+}
+
+/// An engine's error, as a directory's caller sees it.
+pub fn dir_error(e: FsError) -> DirError {
+    match e {
+        FsError::NotFound => DirError::NotFound,
+        FsError::AlreadyExists => DirError::AlreadyExists,
+        FsError::NotADirectory => DirError::NotADirectory,
+        FsError::NotAFile => DirError::NotAFile,
+        FsError::NotEmpty => DirError::NotEmpty,
+        FsError::InvalidName => DirError::InvalidName,
+        FsError::NoSpace => DirError::NoSpace,
+        FsError::Io | FsError::Locked => DirError::Io,
+        FsError::Corrupt => DirError::Corrupt,
+        FsError::ReadOnly => DirError::ReadOnly,
+        FsError::Invalid => DirError::Invalid,
+        FsError::NoRoom => DirError::NoRoom,
+    }
+}
+
+fn file_error(e: FsError) -> FileError {
+    match e {
+        FsError::NotFound => FileError::Gone,
+        FsError::NoSpace => FileError::NoSpace,
+        FsError::Io | FsError::Locked => FileError::Io,
+        FsError::Corrupt => FileError::Corrupt,
+        FsError::ReadOnly => FileError::ReadOnly,
+        FsError::NoRoom => FileError::NoRoom,
+        _ => FileError::Invalid,
+    }
+}
+
+/// Why there is no volume, as a file's caller sees it.
+fn no_file(e: DirError) -> FileError {
+    match e {
+        DirError::Corrupt => FileError::Corrupt,
+        DirError::Io => FileError::Io,
+        DirError::Invalid => FileError::Invalid,
+        _ => FileError::NoVolume,
+    }
+}
+
+fn wire(kind: Kind) -> dir::EntryKind {
+    match kind {
+        Kind::File => dir::EntryKind::File,
+        Kind::Directory => dir::EntryKind::Directory,
+    }
+}
+
+/// When a change is made, for the object's metadata: the wall clock when
+/// the machine knows the time, else time since boot.
+fn now() -> u64 {
+    silica_rt::time::now().map_or_else(|| silica_rt::clock().now(), |wall| wall.ns)
+}
+
+/// What a [`Server`] serves: a volume, when there is one, and what only
+/// some volumes can do.
+pub trait Host {
+    /// The volume's engine.
+    type Volume: Volume + ?Sized;
+
+    /// The volume, or what every call is answered while there is none
+    /// (`no_volume`; `corrupt`, `io` or `invalid` when one was found and
+    /// could not be mounted).
+    fn volume(&mut self) -> Result<&mut Self::Volume, DirError>;
+
+    /// `silica.fs.Directory`'s `check`.
+    fn check(&mut self, _data: bool) -> Result<dir::CheckReply, DirError> {
+        Err(DirError::Invalid)
+    }
+
+    /// `recovery_key`: the new key, appended to `key` (which the server
+    /// wipes once the reply has gone).
+    fn recovery_key(&mut self, _key: &mut Vec<u8>) -> Result<(), DirError> {
+        Err(DirError::Invalid)
+    }
+
+    /// `recover`.
+    fn recover(&mut self, _key: &[u8]) -> Result<(), DirError> {
+        Err(DirError::Invalid)
+    }
+}
+
+/// The server of one volume.
+pub struct Server<H: Host> {
+    /// What it serves.
+    pub host: H,
+    /// The endpoint its capabilities are made of.
+    endpoint: Cap,
+    /// What every capability to that endpoint has for `object`.
+    object: u64,
+    who: Who,
+    /// Directories watched, and whom to signal.
+    watchers: Vec<(u64, Handle)>,
+    buf: Vec<u8>,
+    /// `buf` holds a key just returned: wiped before the next call.
+    key_in_buf: bool,
+}
+
+impl<H: Host> Server<H> {
+    /// A server of `host` whose clients call `endpoint`.
+    pub fn new(host: H, endpoint: Cap) -> Server<H> {
+        let object = sys::inspect_slot(slots::SPACE, endpoint.0).ok().flatten().map_or(0, |s| s.object);
+        Server { host, endpoint, object, who: Who::of(0), watchers: Vec::new(), buf: Vec::new(), key_in_buf: false }
+    }
+
+    /// Directory `id` changed: tell whoever watches it. A watcher whose
+    /// notification is gone is forgotten.
+    pub fn changed(&mut self, id: u64) {
+        self.watchers.retain(|(dir, note)| *dir != id || sys::signal(note.cap()).is_ok());
+    }
+
+    /// Answer the request that arrived through a capability with `badge`
+    /// (what `silica_rt::ipc::Events::call` is given): returns the reply's
+    /// length.
+    pub fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+        if core::mem::take(&mut self.key_in_buf) {
+            silica_crypto::wipe(&mut self.buf);
+        }
+        let who = Who::of(badge);
+        self.who = who;
+        let caller = Caller(who.scopes);
+        match who.kind {
+            Kind::Directory => {
+                let entries = Header::decode(request).is_ok_and(|h| !h.reply && h.ordinal == dir::EntriesRequest::ORDINAL);
+                if entries && who.scopes & dir::scope::READ != 0 {
+                    self.answer_entries(request, caps, reply, reply_caps)
+                } else {
+                    dir::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
+                }
+            }
+            Kind::File => file::dispatch_scoped(self, caller, request, caps, reply, reply_caps),
+        }
+    }
+
+    fn file(&mut self) -> Result<&mut H::Volume, FileError> {
+        self.host.volume().map_err(no_file)
+    }
+
+    /// A frame a caller lent, mapped; and how much of `len` from `at` lies
+    /// in it and in one call.
+    fn lent(frame: &Handle, at: u32, len: u32, rights: Rights) -> Result<(Lent, usize), FileError> {
+        let slot = sys::inspect_slot(slots::SPACE, frame.cap().0).ok().flatten().ok_or(FileError::Invalid)?;
+        if slot.ty != ObjectType::Frame {
+            return Err(FileError::Invalid);
+        }
+        let lent = Lent::map(frame.cap(), slot.bits, rights).map_err(|_| FileError::Invalid)?;
+        let end = (at as usize).checked_add(len as usize).ok_or(FileError::Invalid)?;
+        if end > lent.region().len() {
+            return Err(FileError::Invalid);
+        }
+        Ok((lent, (len as usize).min(CALL_MAX)))
+    }
+
+    fn answer_entries(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+        let fail = |reply: &mut [u8], reply_caps: &mut CapList<Handle>, status| {
+            status_reply(reply, reply_caps, dir::EntriesRequest::ORDINAL, dir::VERSION, status)
+        };
+        let req = match dir::EntriesRequest::decode_message(request, caps) {
+            Ok(r) => r,
+            Err(_) => return fail(reply, reply_caps, Status::MalformedRequest),
+        };
+        let id = self.who.id;
+        // What fits a message beside its framing: names, and 28 bytes an
+        // entry.
+        let listed = self.host.volume().and_then(|fs| fs.list(id, req.cursor, 2400).map_err(dir_error));
+        let encoded = match &listed {
+            Ok((entries, next)) => {
+                let page: Vec<dir::DirEntry<'_>> =
+                    entries.iter().map(|e| dir::DirEntry { name: &e.name, id: e.id, kind: wire(e.kind), size: e.size }).collect();
+                dir::EntriesReply { entries: Array::new(&page), next: *next }.encode_message(reply, reply_caps)
+            }
+            Err(e) => encode_error_reply(reply, reply_caps, dir::EntriesRequest::ORDINAL, dir::VERSION, e),
+        };
+        encoded.unwrap_or_else(|_| fail(reply, reply_caps, Status::ReplyTooLarge))
+    }
+}
+
+impl<H: Host> dir::Server<Handle> for Server<H> {
+    fn stat(&mut self) -> Result<dir::StatReply, DirError> {
+        let id = self.who.id;
+        let s = self.host.volume()?.stat(id).map_err(dir_error)?;
+        Ok(dir::StatReply {
+            stat: dir::Stat { id: s.id, kind: wire(s.kind), size: s.size, generation: s.generation, modified_ns: s.modified_ns },
+        })
+    }
+
+    fn open_file(&mut self, name: &str, rights: u32) -> Result<dir::OpenFileReply<Handle>, DirError> {
+        let who = self.who;
+        let (id, kind) = self.host.volume()?.lookup(who.id, name).map_err(dir_error)?;
+        if kind != Kind::File {
+            return Err(DirError::NotAFile);
+        }
+        let file = Who { id, kind, scopes: who.scopes & u64::from(rights) & 0b11 }.mint(self.endpoint).ok_or(DirError::NoRoom)?;
+        Ok(dir::OpenFileReply { file })
+    }
+
+    fn open_dir(&mut self, name: &str, rights: u32) -> Result<dir::OpenDirReply<Handle>, DirError> {
+        let who = self.who;
+        let (id, kind) = self.host.volume()?.lookup(who.id, name).map_err(dir_error)?;
+        if kind != Kind::Directory {
+            return Err(DirError::NotADirectory);
+        }
+        let dir = Who { id, kind, scopes: who.scopes & u64::from(rights) }.mint(self.endpoint).ok_or(DirError::NoRoom)?;
+        Ok(dir::OpenDirReply { dir })
+    }
+
+    fn create_file(&mut self, name: &str) -> Result<dir::CreateFileReply<Handle>, DirError> {
+        let who = self.who;
+        let id = self.host.volume()?.create(who.id, name, Kind::File, now()).map_err(dir_error)?;
+        self.changed(who.id);
+        let file = Who { id, kind: Kind::File, scopes: who.scopes & 0b11 }.mint(self.endpoint).ok_or(DirError::NoRoom)?;
+        Ok(dir::CreateFileReply { file })
+    }
+
+    fn create_dir(&mut self, name: &str) -> Result<dir::CreateDirReply<Handle>, DirError> {
+        let who = self.who;
+        let id = self.host.volume()?.create(who.id, name, Kind::Directory, now()).map_err(dir_error)?;
+        self.changed(who.id);
+        let dir = Who { id, kind: Kind::Directory, scopes: who.scopes }.mint(self.endpoint).ok_or(DirError::NoRoom)?;
+        Ok(dir::CreateDirReply { dir })
+    }
+
+    fn unlink(&mut self, name: &str) -> Result<dir::UnlinkReply, DirError> {
+        let id = self.who.id;
+        self.host.volume()?.unlink(id, name, now()).map_err(dir_error)?;
+        self.changed(id);
+        Ok(dir::UnlinkReply {})
+    }
+
+    fn rename(&mut self, old_name: &str, new_name: &str) -> Result<dir::RenameReply, DirError> {
+        let id = self.who.id;
+        self.host.volume()?.rename(id, old_name, id, new_name, now()).map_err(dir_error)?;
+        self.changed(id);
+        Ok(dir::RenameReply {})
+    }
+
+    fn sync(&mut self) -> Result<dir::SyncReply, DirError> {
+        self.host.volume()?.sync().map_err(dir_error)?;
+        Ok(dir::SyncReply {})
+    }
+
+    fn stats(&mut self) -> Result<dir::StatsReply, DirError> {
+        let u = self.host.volume()?.usage();
+        Ok(dir::StatsReply { total_blocks: u.total_blocks, free_blocks: u.free_blocks, generation: u.generation })
+    }
+
+    fn entries(&mut self, _cursor: u64) -> Result<dir::EntriesReply<'_>, DirError> {
+        unreachable!("entries is answered by Server::answer_entries")
+    }
+
+    fn rename_to(&mut self, name: &str, to: Handle, new_name: &str) -> Result<dir::RenameToReply, DirError> {
+        // What the caller passed must be one of this server's own
+        // capabilities, to a directory, that lets its holder add to it.
+        let slot = sys::inspect_slot(slots::SPACE, to.cap().0).ok().flatten().ok_or(DirError::Invalid)?;
+        if slot.ty != ObjectType::Endpoint || slot.object != self.object {
+            return Err(DirError::Invalid);
+        }
+        let target = Who::of(slot.badge);
+        if target.kind != Kind::Directory || target.scopes & dir::scope::CREATE == 0 {
+            return Err(DirError::Invalid);
+        }
+        let from = self.who.id;
+        self.host.volume()?.rename(from, name, target.id, new_name, now()).map_err(dir_error)?;
+        self.changed(from);
+        self.changed(target.id);
+        Ok(dir::RenameToReply {})
+    }
+
+    fn restrict(&mut self, rights: u32) -> Result<dir::RestrictReply<Handle>, DirError> {
+        let who = self.who;
+        let dir = Who { scopes: who.scopes & u64::from(rights), ..who }.mint(self.endpoint).ok_or(DirError::NoRoom)?;
+        Ok(dir::RestrictReply { dir })
+    }
+
+    fn watch(&mut self, changed: Handle) -> Result<dir::WatchReply, DirError> {
+        let id = self.who.id;
+        // The root is watched with no volume too: for the volume.
+        match self.host.volume() {
+            Ok(fs) => {
+                fs.stat(id).map_err(dir_error)?;
+            }
+            Err(e) if id != ROOT => return Err(e),
+            Err(_) => {}
+        }
+        if self.watchers.len() >= WATCHERS {
+            // Those whose notification is gone make room.
+            self.watchers.retain(|(_, note)| sys::inspect_slot(slots::SPACE, note.cap().0).ok().flatten().is_some());
+        }
+        if self.watchers.len() >= WATCHERS {
+            return Err(DirError::NoRoom);
+        }
+        self.watchers.push((id, changed));
+        Ok(dir::WatchReply {})
+    }
+
+    fn check(&mut self, data: bool) -> Result<dir::CheckReply, DirError> {
+        self.host.check(data)
+    }
+
+    fn recovery_key(&mut self) -> Result<dir::RecoveryKeyReply<'_>, DirError> {
+        self.buf.clear();
+        // Wiped before the next call whether or not the key was set: the
+        // host may have written it before it failed.
+        self.key_in_buf = true;
+        self.host.recovery_key(&mut self.buf)?;
+        Ok(dir::RecoveryKeyReply { key: &self.buf })
+    }
+
+    fn recover(&mut self, key: &[u8]) -> Result<dir::RecoverReply, DirError> {
+        self.host.recover(key)?;
+        self.changed(ROOT);
+        Ok(dir::RecoverReply {})
+    }
+}
+
+impl<H: Host> file::Server<Handle> for Server<H> {
+    fn stat(&mut self) -> Result<file::StatReply, FileError> {
+        let id = self.who.id;
+        let s = self.file()?.stat(id).map_err(file_error)?;
+        Ok(file::StatReply { stat: file::Stat { id: s.id, size: s.size, generation: s.generation, modified_ns: s.modified_ns } })
+    }
+
+    fn read(&mut self, offset: u64, len: u32) -> Result<file::ReadReply<'_>, FileError> {
+        let id = self.who.id;
+        let len = (len as usize).min(3584);
+        self.buf.resize(len, 0);
+        let buf = &mut self.buf;
+        let fs = self.host.volume().map_err(no_file)?;
+        let n = fs.read_with(id, offset, len, &mut |at, piece| buf[at..at + piece.len()].copy_from_slice(piece)).map_err(file_error)?;
+        Ok(file::ReadReply { data: &self.buf[..n] })
+    }
+
+    fn write(&mut self, offset: u64, data: &[u8]) -> Result<file::WriteReply, FileError> {
+        let id = self.who.id;
+        self.file()?.write(id, offset, data, now()).map_err(file_error)?;
+        Ok(file::WriteReply { written: data.len() as u32 })
+    }
+
+    fn read_frame(&mut self, offset: u64, frame: Handle, frame_offset: u32, len: u32) -> Result<file::ReadFrameReply, FileError> {
+        let id = self.who.id;
+        let (lent, len) = Self::lent(&frame, frame_offset, len, Rights(Rights::READ.0 | Rights::WRITE.0))?;
+        let region = lent.region();
+        let read = self
+            .file()?
+            .read_with(id, offset, len, &mut |at, piece| region.write_bytes(frame_offset as usize + at, piece))
+            .map_err(file_error)?;
+        Ok(file::ReadFrameReply { read: read as u32 })
+    }
+
+    fn write_frame(&mut self, offset: u64, frame: Handle, frame_offset: u32, len: u32) -> Result<file::WriteFrameReply, FileError> {
+        let id = self.who.id;
+        let (lent, len) = Self::lent(&frame, frame_offset, len, Rights::READ)?;
+        let fs = self.host.volume().map_err(no_file)?;
+        // The caller can change its frame while it is read: what is
+        // written is what was copied out, piece by piece.
+        let stamp = now();
+        self.buf.resize(1 << 16, 0);
+        let mut done = 0;
+        while done < len {
+            let n = self.buf.len().min(len - done);
+            lent.region().read_bytes(frame_offset as usize + done, &mut self.buf[..n]);
+            fs.write(id, offset + done as u64, &self.buf[..n], stamp).map_err(file_error)?;
+            done += n;
+        }
+        Ok(file::WriteFrameReply { written: done as u32 })
+    }
+
+    fn truncate(&mut self, size: u64) -> Result<file::TruncateReply, FileError> {
+        let id = self.who.id;
+        self.file()?.truncate(id, size, now()).map_err(file_error)?;
+        Ok(file::TruncateReply {})
+    }
+
+    fn sync(&mut self) -> Result<file::SyncReply, FileError> {
+        self.file()?.sync().map_err(file_error)?;
+        Ok(file::SyncReply {})
+    }
+
+    fn restrict(&mut self, rights: u32) -> Result<file::RestrictReply<Handle>, FileError> {
+        let who = self.who;
+        let file = Who { scopes: who.scopes & u64::from(rights) & 0b11, ..who }.mint(self.endpoint).ok_or(FileError::NoRoom)?;
+        Ok(file::RestrictReply { file })
+    }
+}
+
+/// Label of the message a foreign volume's process sends its parent (as it
+/// sends its exit) once it has tried to mount its volume, before its first
+/// wait for calls: word 0 is the volume's format as `silica.fs.Volumes`
+/// numbers it, or 0 when there is none to serve (its directory then says
+/// why to every call).
+pub const MOUNT_LABEL: u64 = 16;

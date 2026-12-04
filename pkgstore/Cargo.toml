@@ -1,0 +1,35 @@
+[package]
+name = "pkgstore"
+description = "The package store: immutable bundles of files kept by what they hold, signed, served as read-only directories (silica.pkg.Store)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields). It keeps the
+# bundles on the machine's volume, through the filesystem service, and is
+# given the keys bundles must be signed by: `pkg.keys`, a file of the boot
+# archive (which is signed and measured as a whole).
+[package.metadata.silica.service]
+provides = "silica.pkg.Store"
+needs = ["silica.fs.Directory:read+write+create+delete"]
+memory = 23
+start = "boot"
+restart = "always"
+files = ["pkg.keys"]
+
+[[bin]]
+name = "pkgstore"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-pkg = { workspace = true }
+silica-formats = { workspace = true }
+silica-protocols = { workspace = true }
+silica-idl-rt = { workspace = true }
+
+[lints]
+workspace = true

@@ -370,8 +370,10 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
 
 /// Protocols whose capabilities govern other services or the machine's
 /// devices and disks: the service manager's, the device manager's, the
-/// partitions' and the console's (a person's keyboard and screen).
-const GOVERNING: [&str; 4] = ["silica.system.Manager", "silica.device.Manager", "silica.block.Partitions", "silica.console.Terminal"];
+/// partitions', the foreign volumes' (the firmware's system partition is
+/// one) and the console's (a person's keyboard and screen).
+const GOVERNING: [&str; 5] =
+    ["silica.system.Manager", "silica.device.Manager", "silica.block.Partitions", "silica.fs.Volumes", "silica.console.Terminal"];
 
 /// Whether service `s` holds authority over more than itself: the machine
 /// (`machine`), secrets, a key of its own (`key`), the wall clock, files of
@@ -478,6 +480,20 @@ vault key
         assert_eq!(parse("a files=remote.owners,machine.secret\n").err(), refused);
         let s = parse("a files=remote.owners key\n").unwrap();
         assert_eq!((s[0].files.clone(), s[0].key), (alloc::vec!["remote.owners"], true));
+    }
+
+    /// A capability to other systems' volumes reaches the firmware's system
+    /// partition: its holder is no service `update` reaches through `*`.
+    /// One that reads bundles governs nothing.
+    #[test]
+    fn the_volumes_govern_and_reading_bundles_does_not() {
+        let s = parse(
+            "volumes provides=silica.fs.Volumes\npkgstore provides=silica.pkg.Store\ninstaller needs=silica.fs.Volumes:read+write\napp needs=silica.pkg.Store:read\n",
+        )
+        .unwrap();
+        assert!(governs(by_name(&s, "installer")));
+        assert!(!governs(by_name(&s, "app")));
+        assert!(parse("volumes provides=silica.fs.Volumes\nx needs=silica.fs.Volumes:mount\n").is_err());
     }
 
     /// What a service gives its owners is declared like a need, checked as

@@ -1,0 +1,13 @@
+[package]
+name = "silica-interop"
+description = "Other systems' volumes, read as untrusted input: FAT and exFAT (read-write), ext4 and ISO 9660 (read-only)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-fs = { workspace = true }
+
+[lints]
+workspace = true

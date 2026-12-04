@@ -1,0 +1,27 @@
+[package]
+name = "pkg-fuzz"
+description = "Coverage-guided fuzz target for bundle manifests: arbitrary bytes parsed, and what parses walked as the tree it says it is (run by tools/fuzz.sh)."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+silica-pkg = { path = ".." }
+silica-fs = { path = "../../fs" }
+
+[[bin]]
+name = "pkg_manifest"
+path = "fuzz_targets/pkg_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug = 1
