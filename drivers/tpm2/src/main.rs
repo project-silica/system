@@ -29,7 +29,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use silica_driver::{Device, DeviceError, grant, granted};
-use silica_formats::tpm2::{self as cmd, Command, Response};
+use silica_formats::tpm2::{self as cmd, Command};
 use silica_idl_rt::CapList;
 use silica_protocols::tpm::device::{
     self as tpm, AttestationKeyReply, Error, GetRandomReply, Info, InfoReply, PcrExtendReply, PcrReadReply, QuoteReply, SealReply,
@@ -52,27 +52,15 @@ const DATA_SIZE: usize = 0x1000 - DATA;
 /// How long the TPM has for a command: the specification's longest
 /// (TPM2_CreatePrimary may make a key), judged because the TPM is hardware.
 const TIMEOUT_NS: u64 = 10_000_000_000;
-
-/// What a sealed blob starts with: its format and the PCRs of its policy.
-const BLOB: [u8; 4] = *b"TPM2";
-
-struct Tpm {
+/// The TPM's registers: how commands reach it.
+struct Crb {
     mmio: Mmio,
-    info: Info,
-    out: Vec<u8>,
-    sig: [u8; 64],
-    point: [u8; 64],
-    rsp: [u8; cmd::MAX],
+    /// Why the last command did not come back, when it did not.
+    failed: Option<Error>,
 }
 
-fn refused(e: cmd::Error) -> Error {
-    if e.policy() { Error::PolicyMismatch } else { Error::Hardware }
-}
-
-impl Tpm {
-    /// Send a command and wait for its response, which is `self.rsp[..n]`.
-    fn run(&mut self, mut command: Command) -> Result<usize, Error> {
-        let bytes = command.finish().map_err(|_| Error::Invalid)?;
+impl Crb {
+    fn exchange(&mut self, bytes: &[u8], answer: &mut [u8; cmd::MAX]) -> Result<usize, Error> {
         if bytes.len() > DATA_SIZE || self.mmio.read32(CTRL_STS) & 1 != 0 {
             return Err(Error::Hardware);
         }
@@ -86,35 +74,76 @@ impl Tpm {
         if self.mmio.read32(CTRL_STS) & 1 != 0 {
             return Err(Error::Hardware);
         }
-        for i in 0..10 {
-            self.rsp[i] = self.mmio.read8(DATA + i);
+        for (i, b) in answer.iter_mut().enumerate().take(10) {
+            *b = self.mmio.read8(DATA + i);
         }
         // The size is the TPM's word: nothing past the buffers is read.
-        let size = u32::from_be_bytes([self.rsp[2], self.rsp[3], self.rsp[4], self.rsp[5]]) as usize;
+        let size = u32::from_be_bytes([answer[2], answer[3], answer[4], answer[5]]) as usize;
         if !(10..=cmd::MAX.min(DATA_SIZE)).contains(&size) {
             return Err(Error::Hardware);
         }
-        for i in 10..size {
-            self.rsp[i] = self.mmio.read8(DATA + i);
+        for (i, b) in answer.iter_mut().enumerate().take(size).skip(10) {
+            *b = self.mmio.read8(DATA + i);
         }
         Ok(size)
+    }
+}
+
+impl cmd::Transport for Crb {
+    fn run(&mut self, command: &[u8], answer: &mut [u8; cmd::MAX]) -> Result<usize, cmd::Error> {
+        self.failed = None;
+        self.exchange(command, answer).map_err(|e| {
+            self.failed = Some(e);
+            cmd::Error::Malformed
+        })
+    }
+}
+
+struct Tpm {
+    /// Sealing and unsealing are `silica_formats`' own: the loader seals
+    /// the machine's secret with the same code.
+    tpm: cmd::Tpm<Crb>,
+    info: Info,
+    out: Vec<u8>,
+    sig: [u8; 64],
+    point: [u8; 64],
+}
+
+fn refused(e: cmd::Error) -> Error {
+    if e.policy() { Error::PolicyMismatch } else { Error::Hardware }
+}
+
+impl Tpm {
+    /// Why a command failed, for a client: the registers' reason when the
+    /// command did not come back, `or` when the TPM answered.
+    fn why(&mut self, or: Error) -> Error {
+        self.tpm.transport.failed.take().unwrap_or(or)
+    }
+
+    /// Send a command and wait for its response, which is
+    /// `self.tpm.answer[..n]`.
+    fn run(&mut self, command: Command) -> Result<usize, Error> {
+        match self.tpm.run(command) {
+            Ok(n) => Ok(n),
+            Err(cmd::Error::TooLarge) => Err(Error::Invalid),
+            Err(_) => Err(self.why(Error::Hardware)),
+        }
     }
 
     /// A command whose response has nothing to read but its success.
     fn done(&mut self, command: Command, tag: u16) -> Result<(), cmd::Error> {
-        let n = self.run(command).map_err(|_| cmd::Error::Malformed)?;
-        Response::new(&self.rsp[..n], tag, 0).map(|_| ())
+        self.tpm.done(command, tag)
     }
 
     fn flush(&mut self, handle: u32) {
-        let _ = self.done(cmd::flush_context(handle), cmd::ST_NO_SESSIONS);
+        self.tpm.flush(handle);
     }
 
     /// A key derived from a hierarchy's seed, loaded: its handle, and its
     /// public point in `self.point`.
     fn primary(&mut self, hierarchy: u32, sign: bool) -> Result<u32, Error> {
         let n = self.run(cmd::create_primary(hierarchy, sign))?;
-        let (handle, public) = cmd::parse_create_primary(&self.rsp[..n]).map_err(refused)?;
+        let (handle, public) = cmd::parse_create_primary(&self.tpm.answer[..n]).map_err(refused)?;
         match cmd::ecc_point(public) {
             Ok((x, y)) => {
                 self.point[..32].copy_from_slice(&x);
@@ -126,58 +155,6 @@ impl Tpm {
                 Err(Error::Hardware)
             }
         }
-    }
-
-    /// A session whose policy is "the PCRs in `mask` are as they are now".
-    fn session(&mut self, trial: bool, mask: u32) -> Result<u32, Error> {
-        let mut nonce = [0u8; 16];
-        silica_rt::random::fill(&mut nonce);
-        let n = self.run(cmd::start_session(trial, &nonce))?;
-        let session = cmd::parse_start_session(&self.rsp[..n]).map_err(refused)?;
-        if let Err(e) = self.done(cmd::policy_pcr(session, mask), cmd::ST_NO_SESSIONS) {
-            self.flush(session);
-            return Err(refused(e));
-        }
-        Ok(session)
-    }
-
-    fn seal_under(&mut self, parent: u32, mask: u32, secret: &[u8]) -> Result<(), Error> {
-        let trial = self.session(true, mask)?;
-        let digest = self.run(cmd::policy_get_digest(trial)).and_then(|n| cmd::parse_policy_get_digest(&self.rsp[..n]).map_err(refused));
-        self.flush(trial);
-        let n = self.run(cmd::create_sealed(parent, &digest?, secret))?;
-        let (private, public) = cmd::parse_create(&self.rsp[..n]).map_err(refused)?;
-        self.out.clear();
-        self.out.extend_from_slice(&BLOB);
-        self.out.extend_from_slice(&mask.to_le_bytes());
-        for part in [private, public] {
-            self.out.extend_from_slice(&(part.len() as u16).to_le_bytes());
-            self.out.extend_from_slice(part);
-        }
-        Ok(())
-    }
-
-    fn unseal_under(&mut self, parent: u32, mask: u32, private: &[u8], public: &[u8]) -> Result<(), Error> {
-        let n = self.run(cmd::load(parent, private, public))?;
-        // A blob the TPM does not take as its own was not sealed by it.
-        let object = cmd::parse_load(&self.rsp[..n]).map_err(|_| Error::PolicyMismatch)?;
-        let r = self.session(false, mask).and_then(|session| {
-            let r = self.run(cmd::unseal(object, session)).and_then(|n| {
-                let secret = cmd::parse_unseal(&self.rsp[..n]).map_err(refused)?;
-                self.out.clear();
-                self.out.extend_from_slice(secret);
-                Ok(())
-            });
-            // The session ended with a command that used it; one that
-            // was refused left it.
-            if r.is_err() {
-                self.flush(session);
-            }
-            r
-        });
-        self.flush(object);
-        silica_crypto::wipe(&mut self.rsp);
-        r
     }
 }
 
@@ -198,7 +175,7 @@ impl tpm::Server<Handle> for Tpm {
         // A TPM may give fewer bytes than asked.
         while self.out.len() < count as usize {
             let n = self.run(cmd::get_random((count as usize - self.out.len()) as u16))?;
-            let bytes = cmd::parse_get_random(&self.rsp[..n]).map_err(refused)?;
+            let bytes = cmd::parse_get_random(&self.tpm.answer[..n]).map_err(refused)?;
             if bytes.is_empty() || bytes.len() > count as usize - self.out.len() {
                 return Err(Error::Hardware);
             }
@@ -212,7 +189,7 @@ impl tpm::Server<Handle> for Tpm {
             return Err(Error::Invalid);
         }
         let n = self.run(cmd::pcr_read(pcr))?;
-        let digest = cmd::parse_pcr_read(&self.rsp[..n]).map_err(refused)?;
+        let digest = cmd::parse_pcr_read(&self.tpm.answer[..n]).map_err(refused)?;
         self.out.clear();
         self.out.extend_from_slice(&digest);
         Ok(PcrReadReply { digest: &self.out })
@@ -228,31 +205,38 @@ impl tpm::Server<Handle> for Tpm {
     }
 
     fn seal(&mut self, pcr_mask: u32, secret: &[u8]) -> Result<SealReply<'_>, Error> {
-        if secret.is_empty() || secret.len() > 128 || !mask_ok(pcr_mask) {
+        if secret.is_empty() || secret.len() > cmd::SECRET_MAX || !mask_ok(pcr_mask) {
             return Err(Error::Invalid);
         }
-        let parent = self.primary(cmd::RH_OWNER, false)?;
-        let r = self.seal_under(parent, pcr_mask, secret);
-        self.flush(parent);
-        r?;
-        Ok(SealReply { blob: &self.out })
+        let mut nonce = [0u8; 16];
+        silica_rt::random::fill(&mut nonce);
+        self.out.clear();
+        self.out.resize(cmd::MAX, 0);
+        match self.tpm.seal(pcr_mask, secret, &nonce, &mut self.out) {
+            Ok(n) => {
+                self.out.truncate(n);
+                Ok(SealReply { blob: &self.out })
+            }
+            Err(e) => Err(self.why(refused(e))),
+        }
     }
 
     fn unseal(&mut self, blob: &[u8]) -> Result<UnsealReply<'_>, Error> {
-        let mut r = Blob(blob);
-        if r.take(4)? != BLOB {
-            return Err(Error::Invalid);
+        let mut nonce = [0u8; 16];
+        silica_rt::random::fill(&mut nonce);
+        self.out.clear();
+        self.out.resize(cmd::SECRET_MAX, 0);
+        match self.tpm.unseal(blob, &nonce, &mut self.out) {
+            Ok(n) => {
+                self.out.truncate(n);
+                Ok(UnsealReply { secret: &self.out })
+            }
+            // A blob the TPM does not take as its own was not sealed by
+            // it; one it will not open is not for the machine as it is.
+            Err(cmd::Error::Tpm(_)) => Err(Error::PolicyMismatch),
+            Err(cmd::Error::TooLarge) => Err(Error::Invalid),
+            Err(cmd::Error::Malformed) => Err(self.why(Error::Invalid)),
         }
-        let mask = u32::from_le_bytes(r.take(4)?.try_into().map_err(|_| Error::Invalid)?);
-        let (private, public) = (r.sized()?, r.sized()?);
-        if !r.0.is_empty() || !mask_ok(mask) {
-            return Err(Error::Invalid);
-        }
-        let parent = self.primary(cmd::RH_OWNER, false)?;
-        let r = self.unseal_under(parent, mask, private, public);
-        self.flush(parent);
-        r?;
-        Ok(UnsealReply { secret: &self.out })
     }
 
     fn quote(&mut self, pcr_mask: u32, nonce: &[u8]) -> Result<QuoteReply<'_>, Error> {
@@ -261,7 +245,7 @@ impl tpm::Server<Handle> for Tpm {
         }
         let key = self.primary(cmd::RH_ENDORSEMENT, true)?;
         let r = self.run(cmd::quote(key, nonce, pcr_mask)).and_then(|n| {
-            let cmd::Quote { attest, r, s } = cmd::parse_quote(&self.rsp[..n]).map_err(refused)?;
+            let cmd::Quote { attest, r, s } = cmd::parse_quote(&self.tpm.answer[..n]).map_err(refused)?;
             if r.len() > 32 || s.len() > 32 {
                 return Err(Error::Hardware);
             }
@@ -282,22 +266,6 @@ impl tpm::Server<Handle> for Tpm {
         let key = self.primary(cmd::RH_ENDORSEMENT, true)?;
         self.flush(key);
         Ok(AttestationKeyReply { point: &self.point })
-    }
-}
-
-/// A sealed blob being read: lengths are a client's, and checked.
-struct Blob<'a>(&'a [u8]);
-
-impl<'a> Blob<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let (head, tail) = self.0.split_at_checked(n).ok_or(Error::Invalid)?;
-        self.0 = tail;
-        Ok(head)
-    }
-
-    fn sized(&mut self) -> Result<&'a [u8], Error> {
-        let n = self.take(2)?;
-        self.take(u16::from_le_bytes([n[0], n[1]]) as usize)
     }
 }
 
@@ -338,12 +306,11 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     // it: its answer is no one's, and the next command waits for it.
     silica_driver::settle(TIMEOUT_NS, "the command of the driver before", || Ok(mmio.read32(CTRL_START) & 1 == 0))?;
     let mut tpm = Tpm {
-        mmio,
+        tpm: cmd::Tpm::new(Crb { mmio, failed: None }),
         info: Info { manufacturer: 0, pcr_count: cmd::PCRS, interface: 1 },
         out: Vec::new(),
         sig: [0; 64],
         point: [0; 64],
-        rsp: [0; cmd::MAX],
     };
     // The firmware has started the TPM on any machine that measures its
     // boot; one it has not is started here.
@@ -357,7 +324,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     for kind in [cmd::HT_TRANSIENT, cmd::HT_LOADED_SESSION] {
         for _ in 0..8 {
             let Ok(n) = tpm.run(cmd::handles(kind)) else { break };
-            let Ok((handles, count)) = cmd::parse_handles(&tpm.rsp[..n]) else { break };
+            let Ok((handles, count)) = cmd::parse_handles(&tpm.tpm.answer[..n]) else { break };
             if count == 0 {
                 break;
             }
@@ -367,7 +334,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         }
     }
     if let Ok(n) = tpm.run(cmd::get_property(cmd::PT_MANUFACTURER))
-        && let Ok(m) = cmd::parse_get_property(&tpm.rsp[..n])
+        && let Ok(m) = cmd::parse_get_property(&tpm.tpm.answer[..n])
     {
         tpm.info.manufacturer = m;
     }

@@ -11,6 +11,13 @@
 //! are as they were left, every record said committed is there, the volume
 //! fills to a clean `no_space` and empties again.
 //!
+//! The recovery key (the harness's `boot_secret`):
+//! `fscheck.recovery=make` leaves a file, has a recovery key made twice
+//! and prints both; `fscheck.recover=<key>` (with `fscheck.old=<key>`), on
+//! a machine whose secret does not open the volume, finds no volume, is
+//! refused with a wrong key, a short one, the key made first, and without
+//! `admin`, opens the volume with the key, and finds the file.
+//!
 //! Grants: 0 the volume's root with every scope, 1 the root to read only,
 //! 2 the service manager (to restart `fsd`).
 #![no_std]
@@ -665,10 +672,98 @@ fn second_boot(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     Ok(())
 }
 
+const WITNESS: &[u8] = b"kept through the loss of the machine it was sealed to";
+
+fn hex(bytes: &[u8]) -> String {
+    use core::fmt::Write;
+    let mut s = String::new();
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn unhex(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return Err(format!("not a key in hexadecimal: {s}"));
+    }
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| format!("not a key in hexadecimal: {s}"))).collect()
+}
+
+/// `fscheck.recovery=make`: a file to find again, and the volume's
+/// recovery key, made twice (the first is then worth nothing).
+fn recovery(root: &mut Dir) -> Result<(), String> {
+    let mut f = as_file(root.create_file("recovery-witness").map_err(|e| format!("create_file: {e:?}"))?.file);
+    f.write(0, WITNESS).map_err(|e| format!("write: {e:?}"))?;
+    root.sync().map_err(|e| format!("sync: {e:?}"))?;
+    denied("recovery_key without admin", dir_at(grant(1)).recovery_key())?;
+    let first = root.recovery_key().map_err(|e| format!("recovery_key: {e:?}"))?.key.to_vec();
+    let second = root.recovery_key().map_err(|e| format!("recovery_key: {e:?}"))?.key.to_vec();
+    if first.len() != 32 || second.len() != 32 || first == second || first == [0; 32] {
+        return Err(String::from("a recovery key is not 32 new random bytes each time"));
+    }
+    expect("recover on a volume that is mounted", root.recover(&second), DirError::AlreadyExists)?;
+    println!("fscheck: old recovery key {}", hex(&first));
+    println!("fscheck: recovery key {}", hex(&second));
+    pass("recovery_key");
+    Ok(())
+}
+
+/// `fscheck.recover=<key>`: on a machine whose secret does not open the
+/// volume.
+fn recover(root: &mut Dir, key: &str) -> Result<(), String> {
+    let key = unhex(key)?;
+    // The service says what it found once the disk is there: until then
+    // there is no volume for another reason.
+    let deadline = now() + 30 * SECOND;
+    let pause = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
+    if key.len() != 32 {
+        return Err(String::from("a recovery key is 32 bytes"));
+    }
+    let mut wrong = key.clone();
+    wrong[7] ^= 0x10;
+    loop {
+        match root.recover(&wrong) {
+            Err(CallError::Error(DirError::WrongKey)) => break,
+            // No disk yet: asked again in a tenth of a second (nothing
+            // tells this program of disks; the bound is the test's).
+            Err(CallError::Error(DirError::NoVolume)) if now() < deadline => {
+                let _ = sys::recv(pause.cap(), Wait::Until(now() + SECOND / 10));
+            }
+            Ok(_) => return Err(String::from("a key with one bit changed opened the volume")),
+            Err(e) => return Err(format!("recover with a wrong key: {e:?}")),
+        }
+    }
+    expect("the root of a volume sealed to another machine", root.stat(), DirError::NoVolume)?;
+    expect("recover with a short key", root.recover(&key[..31]), DirError::WrongKey)?;
+    expect("recover with no key", root.recover(&[]), DirError::WrongKey)?;
+    if let Some(old) = silica_rt::option("old") {
+        expect("recover with the recovery key made before the last", root.recover(&unhex(old)?), DirError::WrongKey)?;
+    }
+    denied("recover without admin", dir_at(grant(1)).recover(&key))?;
+    expect("the root after refused keys", root.stat(), DirError::NoVolume)?;
+    root.recover(&key).map_err(|e| format!("recover with the volume's recovery key: {e:?}"))?;
+    expect("recover on a volume that is mounted", root.recover(&key), DirError::AlreadyExists)?;
+    let mut f =
+        as_file(root.open_file("recovery-witness", READ).map_err(|e| format!("the file left before the machine was lost: {e:?}"))?.file);
+    let r = f.read(0, 200).map_err(|e| format!("read: {e:?}"))?;
+    if r.data != WITNESS {
+        return Err(String::from("the file left before the machine was lost is not what was written"));
+    }
+    pass("recovered");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let mut root = dir_at(grant(0));
+    if let Some(key) = silica_rt::option("recover") {
+        return recover(&mut root, key);
+    }
     volume(&mut root)?;
     pass("volume");
+    if silica_rt::option("recovery").is_some() {
+        return recovery(&mut root);
+    }
     let mover = Mover { memory: Memory::new(FRAME_BITS).map_err(|_| "no memory for a frame")? };
     match root.open_dir("fscheck", ALL) {
         Err(CallError::Error(DirError::NotFound)) => first_boot(&mut root, &mover),

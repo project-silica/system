@@ -3,6 +3,10 @@
 //! meets it.
 //!
 //! - `device`: the device manager lists it; it says what it is.
+//! - `measured`: the PCRs the loader extends (8: the command line, 9: the
+//!   signed statement of what booted, 11: closed behind the machine's
+//!   secret) are not as the firmware left them; printed, for the harness
+//!   to compare with the image.
 //! - `random`: bits that differ; counts outside 1..=64 are refused.
 //! - `extend`: a PCR after `pcr_extend` is SHA-256(before || digest); a PCR
 //!   or a digest that is not one is refused.
@@ -137,6 +141,19 @@ fn run() -> Result<(), String> {
         return Err(String::from("not a TPM 2.0 with 24 PCRs behind a command/response buffer"));
     }
     pass("device");
+
+    // What the loader measured (a machine with a TPM boots measured): the
+    // command line, the signed statement of what booted, and the door it
+    // closed behind the machine's secret. Printed for the test harness,
+    // which knows what each must be.
+    for pcr in [8, 9, 11] {
+        let value = read(&mut t, pcr)?;
+        if value == [0; 32] {
+            return Err(format!("PCR {pcr} is as the firmware left it: the loader measured nothing into it"));
+        }
+        println!("tpmcheck: pcr {pcr} {}", hex(&value));
+    }
+    pass("measured");
 
     let mut seen: Vec<Vec<u8>> = Vec::new();
     for count in [1u32, 32, 64, 64, 64] {

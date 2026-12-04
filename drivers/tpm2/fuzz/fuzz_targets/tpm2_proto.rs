@@ -38,4 +38,31 @@ fuzz_target!(|data: &[u8]| {
         let _ = cmd::create_sealed(u32::from(b), &[b; 32], rest).finish();
         let _ = cmd::load(u32::from(b), rest, rest).finish();
     }
+    // Sealing and unsealing against a TPM that answers whatever the input
+    // says (each answer after its length), and a blob that is the input:
+    // the loader does this with a secret at stake, before any kernel.
+    let mut tpm = cmd::Tpm::new(Replay(data));
+    let mut blob = [0u8; cmd::MAX];
+    if let Ok(n) = tpm.seal(1 << 7, b"a secret", &[0; 16], &mut blob) {
+        assert!((12..=cmd::MAX).contains(&n) && blob[..4] == cmd::BLOB_MAGIC);
+    }
+    let mut secret = [0u8; cmd::SECRET_MAX];
+    for blob in [data, &blob[..]] {
+        if let Ok(n) = cmd::Tpm::new(Replay(data)).unseal(blob, &[0; 16], &mut secret) {
+            assert!(n <= cmd::SECRET_MAX);
+        }
+    }
 });
+
+/// A TPM whose answers are the input's.
+struct Replay<'a>(&'a [u8]);
+
+impl cmd::Transport for Replay<'_> {
+    fn run(&mut self, _command: &[u8], answer: &mut [u8; cmd::MAX]) -> Result<usize, cmd::Error> {
+        let (n, rest) = self.0.split_first_chunk::<2>().ok_or(cmd::Error::Malformed)?;
+        let (bytes, rest) = rest.split_at_checked(u16::from_le_bytes(*n) as usize % (cmd::MAX + 1)).ok_or(cmd::Error::Malformed)?;
+        self.0 = rest;
+        answer[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+}
