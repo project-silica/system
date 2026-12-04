@@ -96,6 +96,15 @@ silica-fs = { path = "storage/fs" }
 [profile.dev]
 panic = "abort"
 
+# Host tests of the filesystem engine seal and open every block they
+# write: unoptimized, they took 40 s of the fast tier (two minutes on the
+# four processors of a check's runner). Checks stay on (overflow, debug
+# assertions): only the speed changes.
+[profile.dev.package.silica-crypto]
+opt-level = 3
+[profile.dev.package.silica-fs]
+opt-level = 3
+
 [profile.release]
 panic = "abort"
 opt-level = 3
