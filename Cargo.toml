@@ -49,6 +49,7 @@ members = [
     "netload",
     "netfault",
     "tcphog",
+    "endhog",
     "partcheck",
     "logd",
     "httpd",
