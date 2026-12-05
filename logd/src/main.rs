@@ -676,15 +676,22 @@ impl proto::Server<Handle> for Log {
 }
 
 impl Events for Log {
-    fn call(&mut self, _badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    fn call(
+        &mut self,
+        _badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         if let Ok(h) = silica_idl_rt::Header::decode(request)
             && !h.reply
         {
             if h.ordinal == proto::SourcesRequest::ORDINAL {
-                return self.answer_sources(request, caps, reply, reply_caps);
+                return self.answer_sources(request, caps, reply.buf(), reply_caps);
             }
             if h.ordinal == proto::ReadRecordsRequest::ORDINAL {
-                return self.answer_records(request, caps, reply, reply_caps);
+                return self.answer_records(request, caps, reply.buf(), reply_caps);
             }
         }
         proto::dispatch(self, request, caps, reply, reply_caps)

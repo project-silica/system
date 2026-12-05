@@ -122,7 +122,10 @@ pub fn judge_stamp(made: u64, newest: u64, wall: Option<u64>) -> Stamp {
     }
 }
 
-/// The largest IDL message (`silica_idl_rt::MAX_MESSAGE`).
+/// The largest IDL message a session carries: 4000 bytes, as every owner's
+/// tool of this protocol version takes (a machine's own messages may be
+/// longer, `silica_idl_rt::MAX_MESSAGE`; a reply that is arrives as
+/// `malformed_reply`, and no protocol a session reaches makes one).
 pub const MAX_MESSAGE: usize = 4000;
 /// The largest plaintext: an answer's channel and status, then a message.
 pub const MAX_PLAIN: usize = 2 + MAX_MESSAGE;

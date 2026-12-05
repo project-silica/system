@@ -9,7 +9,7 @@ publish.workspace = true
 # How the service manager runs it (init documents the fields). It opens
 # partitions through the block server and whole disks through the device
 # manager, for the volumes' processes, which it starts from its own
-# memory: 2 MiB each, so three at once. `volfs` is their program, a file
+# memory: 4 MiB each, so three at once. `volfs` is their program, a file
 # of the boot archive.
 [package.metadata.silica.service]
 provides = "silica.fs.Volumes"

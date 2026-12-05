@@ -949,3 +949,43 @@ fn the_fuzz_corpus_still_passes() {
         }
     }
 }
+
+/// A volume of version 2 (whose names are placed by BLAKE2s) mounts, finds
+/// every name it has, takes new ones and stays version 2; a new volume is
+/// version 3.
+#[test]
+fn a_version_2_volume_is_mounted_as_it_is() {
+    let version = |ram: &Ram| -> Vec<u32> { ram.image()[..2].iter().map(|b| u32::from_le_bytes([b[8], b[9], b[10], b[11]])).collect() };
+    let (ram, mut fs) = format(512);
+    assert_eq!(version(&ram), [crate::sb::VERSION; 2]);
+    // As the engine before version 3 wrote it: names placed by BLAKE2s,
+    // and both superblocks saying 2.
+    fs.write_as_version(2);
+    let names: Vec<String> = (0..200).map(|i| format!("f{i}")).collect();
+    let dir = fs.create(ROOT, "d", Kind::Directory, 1).unwrap();
+    for name in &names {
+        fs.create(dir, name, Kind::File, 2).unwrap();
+    }
+    fs.checkpoint_now().unwrap();
+    fs.create(dir, "last", Kind::File, 2).unwrap();
+    fs.sync().unwrap();
+    assert_eq!(version(&ram), [2, 2]);
+    let key = fs.names_key();
+    assert_ne!(crate::name_hash(&key, 2, dir, b"f0"), crate::name_hash(&key, 3, dir, b"f0"));
+    drop(fs);
+    for round in 0..2 {
+        let mut fs = mount(&ram).unwrap();
+        for name in &names[round..] {
+            assert!(fs.lookup(dir, name).is_ok(), "{name} in round {round}");
+        }
+        fs.audit(true).unwrap();
+        fs.create(dir, &format!("new{round}"), Kind::File, 3).unwrap();
+        fs.unlink(dir, &names[round], 3).unwrap();
+        fs.checkpoint_now().unwrap();
+        fs.audit(true).unwrap();
+    }
+    assert_eq!(version(&ram), [2, 2]);
+    let mut fs = mount(&ram).unwrap();
+    assert!(fs.lookup(dir, "new0").is_ok() && fs.lookup(dir, "new1").is_ok());
+    assert_eq!(fs.lookup(dir, &names[0]), Err(Error::NotFound));
+}

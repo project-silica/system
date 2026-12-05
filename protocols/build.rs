@@ -20,6 +20,7 @@ fn main() {
         "fs/directory.idl",
         "fs/file.idl",
         "fs/volumes.idl",
+        "fs/seal.idl",
         "pkg/store.idl",
         "system/slots.idl",
     ]

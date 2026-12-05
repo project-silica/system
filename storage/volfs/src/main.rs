@@ -49,8 +49,8 @@ use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// Grants: the endpoint to serve, what opens the partition, and half as
-/// much memory again as the program starts with (`Program::more`).
+/// Grants: the endpoint to serve, what opens the partition, and a quarter of
+/// its budget more to allocate from (`Program::more`).
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const PARTITION: Cap = Cap(slots::FIRST_GRANT + 1);
 const MORE: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -95,8 +95,10 @@ fn mount() -> Result<(Format, Box<dyn Volume>), DirError> {
 }
 
 fn main(info: &'static ProcessInfo) -> i64 {
-    if info.grants > 2 {
-        silica_rt::mem::add_source(MORE, info.untyped_bits as u8 - 1);
+    if info.grants > 2
+        && let Ok(Some(more)) = sys::inspect_slot(slots::SPACE, MORE.0)
+    {
+        silica_rt::mem::add_source(MORE, more.bits);
     }
     let mounted = mount();
     // Its parent hears which volume this is, or why it is none, before

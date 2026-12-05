@@ -7,18 +7,15 @@ license.workspace = true
 publish.workspace = true
 
 # How the service manager runs it (init documents the fields). It reaches
-# the data partition through the block server, holds the volume's key
-# (`secrets`: its address space is isolated) and has a key of its own that
-# lasts across boots to wrap it under (`key`: from the machine's secret, on
-# no disk).
+# the data partition through the block server, and the volume's key
+# through `fskey`, which holds it in an isolated address space: this one,
+# which every program's calls enter, holds no key and is not isolated.
 [package.metadata.silica.service]
 provides = "silica.fs.Directory"
-needs = ["silica.block.Partitions:list+open", "silica.device.Manager:list"]
+needs = ["silica.block.Partitions:list+open", "silica.device.Manager:list", "silica.fs.Seal:seal"]
 memory = 24
 start = "boot"
 restart = "always"
-secrets = true
-key = true
 
 [[bin]]
 name = "fsd"

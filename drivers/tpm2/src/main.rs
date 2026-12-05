@@ -270,7 +270,14 @@ impl tpm::Server<Handle> for Tpm {
 }
 
 impl Events for Tpm {
-    fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         let caller = silica_idl_rt::Caller(silica_protocols::scope::of(badge));
         let n = tpm::dispatch_scoped(self, caller, request, caps, reply, reply_caps);
         // What was unsealed is in the reply now, and nowhere else here.

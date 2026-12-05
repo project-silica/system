@@ -31,7 +31,7 @@ type Place = (Rc<RefCell<Dir>>, String);
 type Held = (Rc<RefCell<Dir>>, u8);
 
 /// The most a message carries of a file's bytes.
-const CHUNK: usize = 3072;
+const CHUNK: usize = 4096;
 /// The directory service's scopes.
 const READ: u32 = 1;
 const WRITE: u32 = 2;

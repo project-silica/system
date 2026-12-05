@@ -37,7 +37,7 @@ const READ: u32 = 1;
 const WRITE: u32 = 2;
 const ALL: u32 = 0x1f;
 /// The most a message carries of a file's bytes.
-pub const CHUNK: usize = 3072;
+pub const CHUNK: usize = 4096;
 
 pub const O_ACCMODE: i32 = 3;
 pub const O_RDONLY: i32 = 0;

@@ -21,6 +21,7 @@ members = [
     "storage/serve",
     "storage/pkg",
     "storage/fsd",
+    "storage/fskey",
     "storage/volfs",
     "storage/volumes",
     "pkgstore",
@@ -37,6 +38,7 @@ members = [
     "blkload",
     "svcload",
     "fscheck",
+    "fsbench",
     "volcheck",
     "hostedcheck",
     "wasicheck",
@@ -122,12 +124,38 @@ opt-level = 3
 [profile.dev.package.silica-fs]
 opt-level = 3
 
+# Size first: the kernel and the programs a machine starts at boot share
+# 2 MiB of code (spec/INVARIANTS.md section 2; tools/size.sh measures
+# core-text.bin). At opt-level 3 the programs alone were 2.22 MB; at "s",
+# 1.51 MB. The loops whose time is the hardware's (ciphers, hashes,
+# checksums, the shared-memory rings, the drivers that move every block
+# and frame) keep opt-level 3, below.
 [profile.release]
 panic = "abort"
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 debug = "line-tables-only"
 # Arithmetic that overflows stops the program (it restarts) instead of
 # wrapping into a wrong length, time or offset: checked as the kernel is.
 overflow-checks = true
+[profile.release.package.silica-crypto]
+opt-level = 3
+[profile.release.package.silica-formats]
+opt-level = 3
+[profile.release.package.silica-queue]
+opt-level = 3
+[profile.release.package.virtio-blk]
+opt-level = 3
+[profile.release.package.virtio-net]
+opt-level = 3
+[profile.release.package.nvme]
+opt-level = 3
+[profile.release.package.ahci]
+opt-level = 3
+[profile.release.package.e1000e]
+opt-level = 3
+[profile.release.package.fsd]
+opt-level = 3
+[profile.release.package.fsbench]
+opt-level = 3

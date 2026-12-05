@@ -316,14 +316,7 @@ impl Store {
     /// A capability to directory `node` of the manifest kept in place `i`.
     fn mint(&self, i: usize, node: Node) -> Option<Handle> {
         let badge = OWN | (i as u64) << 48 | u64::from(self.views[i].filled) << 32 | u64::from(node.first) << 16 | u64::from(node.depth);
-        let slot = free_slot()?;
-        if node.first > 0xFFFF
-            || sys::cap_duplicate(slots::SPACE, slot, ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge).is_err()
-        {
-            release_slot(slot);
-            return None;
-        }
-        Some(Handle::new(Cap(slot)))
+        (node.first <= 0xFFFF).then(|| Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge))
     }
 
     /// The directory `badge` names, if its manifest is still kept.

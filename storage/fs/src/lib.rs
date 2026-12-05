@@ -54,6 +54,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub use crypt::{Keeper, Keys, Local, Ptr, name_hash, unwrap, wrap};
+pub use sb::{SLOTS, Slot};
 pub use volume::{Config, Fs};
 
 /// Bytes in a block of the volume.
@@ -186,6 +188,16 @@ pub trait Volume {
     /// Up to `len` bytes of file `id` from `offset`, handed to `to` in
     /// pieces with where each lies in what was asked for; how many.
     fn read_with(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error>;
+    /// Whether [`Volume::read_in_place`] answers.
+    fn reads_in_place(&self) -> bool {
+        false
+    }
+    /// What [`Volume::read_with`] would hand over for bytes that lie in one
+    /// block (`offset % BLOCK + len <= BLOCK`), where the volume keeps
+    /// them: no copy. `None`: this volume does not.
+    fn read_in_place(&mut self, _id: u64, _offset: u64, _len: usize) -> Result<Option<&[u8]>, Error> {
+        Ok(None)
+    }
     fn usage(&mut self) -> Usage;
     fn create(&mut self, _dir: u64, _name: &str, _kind: Kind, _now: u64) -> Result<u64, Error> {
         Err(Error::ReadOnly)

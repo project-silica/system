@@ -1,0 +1,26 @@
+[package]
+name = "fsbench"
+description = "Measures the filesystem service as a program sees it, by the sequences the Linux baseline runs on ext4 (os/bench/linux/init.c): a small file opened, read and closed; 4 KiB written and made durable; files created, renamed and removed."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.silica.service]
+needs = ["silica.fs.Directory:read+write+create+delete"]
+memory = 23
+start = "check:fsbench"
+
+[[bin]]
+name = "fsbench"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+
+[lints]
+workspace = true

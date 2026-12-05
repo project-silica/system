@@ -116,6 +116,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fsbench"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "fscheck"
 version = "0.0.0"
 dependencies = [
@@ -132,6 +141,17 @@ dependencies = [
  "silica-crypto",
  "silica-fs",
  "silica-fs-serve",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "fskey"
+version = "0.0.0"
+dependencies = [
+ "silica-crypto",
+ "silica-fs",
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",

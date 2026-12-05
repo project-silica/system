@@ -86,8 +86,8 @@ impl Thread {
     pub unsafe fn start(entry: extern "C" fn(usize) -> !, arg: usize, stack_top: usize, tp: usize) -> Result<Thread, Error> {
         let object = Object::new(ObjectType::Thread, 0)?;
         let mut t = Thread { object: Some(object), ipc: None };
-        let ipc = Memory::new(sys::PAGE_BITS)?;
-        // SAFETY: the page was just mapped, for this thread alone.
+        let ipc = Memory::new(sys::IPC_BUFFER_BITS)?;
+        // SAFETY: the buffer was just mapped, for this thread alone.
         let buf = unsafe { IpcBuffer::new(ipc.addr()) };
         accept_all(&buf);
         let (cap, frame, at) = (t.cap(), ipc.frame(), ipc.addr());
