@@ -27,7 +27,8 @@
 //!   the first was mapped where the first was.
 //! - `BLOCKS`: takes blocks of `2^args[1]` bytes from its memory (`silica_rt::mem`) until
 //!   refused, gives them all back, then takes blocks of `2^args[2]` bytes until refused; exits 0
-//!   if the large blocks hold what the small ones did (memory given back at one size serves another).
+//!   if the large blocks hold what the small ones did (memory given back at one size serves another);
+//!   4 if it started with less than `args[3]` bytes free.
 //! - `CHURN`: `args[1]` rounds of `args[2]` bytes (0: 45% of its free memory) of the heap at a time,
 //!   as 2 KiB pieces, then 32 KiB blocks, then 256 KiB blocks, each
 //!   written and checked and given back; exits 0 if every request was
@@ -82,7 +83,7 @@ fn main(info: &'static ProcessInfo) -> i64 {
         }
         BORROWER => borrower(info.args[1], info.args[2] as u8),
         CHURN => churn(info.args[1], info.args[2] as usize),
-        BLOCKS => blocks(info.args[1] as u8, info.args[2] as u8),
+        BLOCKS => blocks(info.args[1] as u8, info.args[2] as u8, info.args[3]),
         CACHE => cache(info.args[1], info.args[2] != 0),
         ONE_CALL => match sys::call(grant, MsgInfo::new(PING, 1), [41, 0, 0, 0]) {
             Ok(_) => 0,
@@ -283,7 +284,7 @@ fn churn(rounds: u64, bytes: usize) -> i64 {
 }
 
 /// See `BLOCKS` in the module's documentation.
-fn blocks(small: u8, large: u8) -> i64 {
+fn blocks(small: u8, large: u8, least: u64) -> i64 {
     use silica_rt::mem;
     let mut held: [Option<sys::Cap>; 512] = [None; 512];
     let take = |bits: u8, held: &mut [Option<sys::Cap>; 512]| {
@@ -313,6 +314,11 @@ fn blocks(small: u8, large: u8) -> i64 {
     // spare chunk and its records (512 KiB, here): before, the heap kept
     // every chunk it made.
     let start = mem::available();
+    // As much as the parent says the program holds, at the least.
+    if start < least {
+        println!("stress blocks: {start} bytes free, {least} expected");
+        return 4;
+    }
     {
         use silica_rt::alloc::vec::Vec;
         let mut v: Vec<Vec<u8>> = Vec::new();

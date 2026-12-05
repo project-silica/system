@@ -242,6 +242,10 @@ pub struct ProcessInfo {
     /// keeps the program from then on (a new program that ends badly before
     /// it has served is the update's failure).
     pub says_serving: u64,
+    /// Not 0: a second Untyped of `untyped_bits`, in this slot. A parent
+    /// that has no free block of a program's whole budget gives its own
+    /// half as two (`silica_proc::spawn`); the runtime allocates from both.
+    pub untyped_more: u64,
 }
 
 /// Where in the start-up page (after the [`ProcessInfo`] at its start) the
@@ -454,6 +458,9 @@ pub fn start(info: &'static ProcessInfo, main: fn(&'static ProcessInfo) -> i64) 
     log::start();
     ipc::init(info.ipc_buffer, info.first_free_slot, info.capspace_slots);
     mem::add_source(slots::UNTYPED, info.untyped_bits as u8);
+    if info.untyped_more != 0 {
+        mem::add_source(Cap(info.untyped_more), info.untyped_bits as u8);
+    }
     exit(main(info))
 }
 

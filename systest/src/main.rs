@@ -12,7 +12,7 @@ use silica_proc::root::{self, Root, finish};
 use silica_proc::{Child, FAULT_BADGE, Grant, Program, report, spawn};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{free_slot, release_slot};
-use silica_rt::mem::Object;
+use silica_rt::mem::{self, Object};
 use silica_rt::{EXIT_LABEL, print, println};
 
 // The roles of `stress` (its first argument).
@@ -439,6 +439,86 @@ impl Tests {
         }
     }
 
+    /// A program's memory need not be in one piece: with no free block of
+    /// its whole budget but two of half, it starts, and allocates from all
+    /// of its own memory (the block program takes every 64 KiB block it
+    /// has, then every 1 MiB one, and checks it got as much as it holds).
+    /// Before, `spawn` failed with `NoMemory` however much was free (the
+    /// service manager of the http_e1000e check, 2026-12-05: 60 MB free,
+    /// no 32 MiB block for httpd).
+    fn a_program_starts_from_memory_in_pieces(&mut self) -> Outcome {
+        const BITS: u8 = 23;
+        let mut held: Vec<(Cap, u8)> = Vec::new();
+        let outcome = (|| {
+            // Every free block of the budget, and every one of half: what
+            // is left free is smaller.
+            let mut whole = Vec::new();
+            while let Ok(b) = mem::alloc(BITS) {
+                whole.push(b);
+            }
+            while let Ok(b) = mem::alloc(BITS - 1) {
+                held.push((b, BITS - 1));
+            }
+            if whole.len() < 2 {
+                return Err("the machine has too little memory for the test");
+            }
+            // Each whole block given back and taken again as its two
+            // halves; then one half of each goes back. Its buddy is held,
+            // so no two free halves make a whole block.
+            let mut free_later = Vec::new();
+            for b in whole {
+                // SAFETY: nothing was made from it.
+                #[allow(unsafe_code)]
+                unsafe {
+                    mem::free(b, BITS)
+                };
+                let one = mem::alloc(BITS - 1).map_err(|_| "a block given back did not serve its halves")?;
+                let two = mem::alloc(BITS - 1).map_err(|_| "a block given back did not serve its halves")?;
+                held.push((one, BITS - 1));
+                free_later.push(two);
+            }
+            for b in free_later {
+                // SAFETY: nothing was made from it.
+                #[allow(unsafe_code)]
+                unsafe {
+                    mem::free(b, BITS - 1)
+                };
+            }
+            if let Ok(b) = mem::alloc(BITS) {
+                held.push((b, BITS));
+                return Err("a whole block was still free: the test does not build the case");
+            }
+            let sched = self.time_on(0)?;
+            self.next_id += 1;
+            let id = self.next_id;
+            let place = self.children.iter_mut().find(|c| c.is_none()).ok_or("a test starts too many programs")?;
+            let prog = Program {
+                args: [BLOCKS, 16, 20, 3 << 20, 0, 0, 0, 0],
+                sched: Some(sched),
+                mem_bits: BITS,
+                ..Program::new(self.stress, id)
+            };
+            let child = spawn(&self.root.parent, &prog).map_err(|e| {
+                println!("systest:   spawn failed: {e:?} ({} bytes free)", mem::available());
+                "a program was not started from two halves of its budget"
+            })?;
+            place.insert(child);
+            match self.next_exit(60 * SECOND)? {
+                (who, 0) if who == id => Ok(()),
+                (who, _) if who == id => Err("a program started from two halves did not get all of its memory"),
+                _ => Err("something other than the block program ended"),
+            }
+        })();
+        for (b, bits) in held {
+            // SAFETY: nothing was made from them.
+            #[allow(unsafe_code)]
+            unsafe {
+                mem::free(b, bits)
+            };
+        }
+        outcome
+    }
+
     fn failed_spawn_returns_grants(&mut self) -> Outcome {
         let endpoint = self.endpoint()?;
         let memory = self.object(ObjectType::Untyped, 12)?;
@@ -597,7 +677,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     };
     let mut failed = false;
     type Test = fn(&mut Tests) -> Outcome;
-    let tests: [(&str, Test); 15] = [
+    let tests: [(&str, Test); 16] = [
         ("lent_memory_taken_back_any_number_of_times", Tests::lent_memory_taken_back_any_number_of_times),
         ("memory_freed_at_one_size_serves_another", Tests::heap_churn),
         ("blocks_given_back_serve_any_size", Tests::blocks_given_back_serve_any_size),
@@ -605,6 +685,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         ("runtime_allocates_capspace_storage", Tests::object_storage),
         ("time_reader_survives_its_writer", Tests::abandoned_time_page),
         ("failed_spawn_returns_grants", Tests::failed_spawn_returns_grants),
+        ("a_program_starts_from_memory_in_pieces", Tests::a_program_starts_from_memory_in_pieces),
         ("a_million_round_trips_on_one_processor", |t| t.round_trips(1, 1_000_000, |_| (1, 1))),
         ("a_million_round_trips_across_processors", |t| t.round_trips(1, 1_000_000, |_| (1, 2))),
         ("four_pairs_on_eight_processors", |t| t.round_trips(4, 250_000, |i| (2 * i, 2 * i + 1))),
