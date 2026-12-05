@@ -81,6 +81,9 @@ struct Source {
     /// Its text since its last newline: what is shown again when another
     /// source's line cut it short.
     partial: Vec<u8>,
+    /// The start of a write whose last record has not come yet: held, so
+    /// that a write reaches the console whole.
+    held: Vec<u8>,
     /// Line accumulator for structured log records (`read_records`).
     line_buf: Vec<u8>,
     /// Its directory entry, and that entry's generation when its ring was
@@ -341,7 +344,10 @@ impl Log {
     /// console. Returns whether it has more.
     fn drain_one(&mut self, i: usize) -> bool {
         let s = &mut self.sources[i];
-        let mut out: Vec<u8> = Vec::new();
+        // A write held back for its last record goes on from where it
+        // stopped; what goes out ends where a write ended.
+        let mut out: Vec<u8> = core::mem::take(&mut s.held);
+        let mut whole = 0;
         let (mut more, mut taken, mut notice) = (false, 0, None);
         let ring = &mut s.ring;
         loop {
@@ -362,6 +368,9 @@ impl Log {
                         s.kept.push_back(b);
                     }
                     out.extend_from_slice(text);
+                    if !silica_rt::log::more(&r) {
+                        whole = out.len();
+                    }
                 }
                 Ok(None) => {
                     if ring.sleep() {
@@ -384,9 +393,17 @@ impl Log {
                     }
                     ring.skip();
                     taken += 1;
+                    // The write it was in the middle of is not coming.
+                    whole = out.len();
                 }
             }
         }
+        // A writer that says more follows and does not send it holds back
+        // its own text only, and no more than its ring holds.
+        if out.len() - whole > RECORDS as usize * (RECORD - 1) {
+            whole = out.len();
+        }
+        self.sources[i].held = out.split_off(whole);
         if let Some(n) = notice {
             self.emit(OWN, n.as_bytes());
         }
@@ -474,6 +491,14 @@ impl Log {
         }
     }
 
+    /// Put out what source `i` held back of a write whose end will not
+    /// come (its writer was replaced, or this service ends).
+    fn release(&mut self, i: usize) {
+        let held = core::mem::take(&mut self.sources[i].held);
+        self.ingest_records(i, &held);
+        self.emit(i, &held);
+    }
+
     /// Put source `i`'s unfinished line on the console again, if it was
     /// kept whole.
     fn show_partial(&self, i: usize) -> bool {
@@ -509,12 +534,16 @@ impl Log {
             match known {
                 // Read on from the new ring under the same source, its text kept.
                 Some(i) if self.sources[i].name == name => {
+                    // A write the program before left unfinished: as far
+                    // as it got.
+                    self.release(i);
                     let s = &mut self.sources[i];
                     (s.ring, s._mapped, s.broken, s.generation) = (ring, mapped, false, generation);
                 }
                 // The entry is another log's now: a new source in its place.
                 known => {
                     if let Some(i) = known {
+                        self.release(i);
                         self.sources.swap_remove(i);
                     }
                     self.sources.push(Source {
@@ -524,6 +553,7 @@ impl Log {
                         kept: VecDeque::new(),
                         written: 0,
                         broken: false,
+                        held: Vec::new(),
                         partial: Vec::new(),
                         line_buf: Vec::new(),
                         entry,
@@ -719,6 +749,9 @@ impl Events for Log {
                     break;
                 }
                 self.drain();
+            }
+            for i in 0..self.sources.len() {
+                self.release(i);
             }
             self.save();
             silica_rt::exit(0);
