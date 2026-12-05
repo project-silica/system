@@ -502,7 +502,7 @@ impl Tests {
                 println!("systest:   spawn failed: {e:?} ({} bytes free)", mem::available());
                 "a program was not started from two halves of its budget"
             })?;
-            place.insert(child);
+            *place = Some(child);
             match self.next_exit(60 * SECOND)? {
                 (who, 0) if who == id => Ok(()),
                 (who, _) if who == id => Err("a program started from two halves did not get all of its memory"),
