@@ -87,6 +87,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "endhog"
+version = "0.0.0"
+dependencies = [
+ "silica-rt",
+]
+
+[[package]]
 name = "entropy"
 version = "0.0.0"
 dependencies = [

@@ -53,7 +53,7 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 
 ### Test & Benchmark Workloads
 - `hello`, `echo-server`, `echo-client`, `trial-server`, `trial-client`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
-- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `svcload`, `entropycheck`, `fscheck`, `fsbench` (the filesystem as a program sees it, by the Linux baseline's sequences: `fs_*` in `tools/bench.sh`), `tpmcheck`, `volcheck`, `pkgcheck`, `hostedcheck` (runs `hosted/programs`: an unmodified Rust std program and a C program, sandboxed, with a directory revoked mid-run), `wasicheck` (runs `wasi/programs` under `wasi`: escapes, read-only grants, revocation mid-run, memory exhaustion, forged handles): storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
+- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `endhog` (asked to end, faults for ever: the service manager still ends it on its time), `svcload`, `entropycheck`, `fscheck`, `fsbench` (the filesystem as a program sees it, by the Linux baseline's sequences: `fs_*` in `tools/bench.sh`), `tpmcheck`, `volcheck`, `pkgcheck`, `hostedcheck` (runs `hosted/programs`: an unmodified Rust std program and a C program, sandboxed, with a directory revoked mid-run), `wasicheck` (runs `wasi/programs` under `wasi`: escapes, read-only grants, revocation mid-run, memory exhaustion, forged handles): storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
 
 ## Local Checks
 
