@@ -474,6 +474,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-wasm"
+version = "0.0.0"
+
+[[package]]
 name = "slots"
 version = "0.0.0"
 dependencies = [
@@ -646,6 +650,26 @@ version = "0.0.0"
 dependencies = [
  "silica-block",
  "silica-fs-serve",
+ "silica-idl-rt",
+ "silica-proc",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "wasi"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+ "silica-wasm",
+]
+
+[[package]]
+name = "wasicheck"
+version = "0.0.0"
+dependencies = [
  "silica-idl-rt",
  "silica-proc",
  "silica-protocols",

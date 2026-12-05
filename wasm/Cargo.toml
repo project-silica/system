@@ -1,0 +1,12 @@
+[package]
+name = "silica-wasm"
+description = "A WebAssembly interpreter: a module is read, validated and turned into code it runs in a sandbox of its own memory, table and globals, calling only the host functions it was linked to. No unsafe, no allocation the module can make unbounded, every fault a trap."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

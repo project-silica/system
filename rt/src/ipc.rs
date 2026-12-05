@@ -7,6 +7,7 @@
 //! sender gives them away, and they arrive in fresh slots of the receiver's
 //! CapSpace, owned by a [`Handle`] each.
 
+use crate::slots;
 use crate::sys::{self, Cap, Error, IpcBuffer, MsgInfo, Pass, Wait};
 use core::sync::atomic::{AtomicU64, Ordering};
 use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, Transport, TransportError};
@@ -304,7 +305,11 @@ impl Transport<Handle> for Channel {
             if self.limit == 0 { sys::call(ep, info(len, sent), words) } else { sys::call_within(ep, info(len, sent), words, self.limit) };
         given(slots, sent);
         let m = result.map_err(|e| match e {
-            // The endpoint, or the provider holding the call, went away.
+            // The endpoint, or the provider holding the call, went away:
+            // the provider, unless this capability is gone from its slot
+            // (revoked while the call was held, which the kernel reports
+            // as the call's end, Gone).
+            Error::Gone if matches!(sys::inspect_slot(slots::SPACE, ep.0), Ok(None)) => TransportError::Revoked,
             Error::Gone => TransportError::PeerGone,
             // Its time limit passed: the call is given up.
             Error::Timeout => TransportError::Cancelled,

@@ -1,0 +1,22 @@
+[package]
+name = "wasi"
+description = "The WASI host: runs a WebAssembly program (silica-wasm) with WASI 0.2's interfaces, each resource one of the capabilities its parent granted (a directory, a file of one) and nothing else."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wasi"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-wasm = { path = "../wasm" }
+
+[lints]
+workspace = true
