@@ -20,6 +20,13 @@
 //! The machine is turned off only when a holder of the `power` scope asks
 //! (`shutdown`).
 //!
+//! The system is up when every service started at boot that provides a
+//! protocol has served: each says so itself, once per start, by a signal on
+//! its bit of the notification init listens on (`silica_rt::serving`). Init
+//! says it on the console and tells the services declared `up`
+//! (`silica_rt::UP`): the slots service ends an update's trial on it. No
+//! clock judges it; a system that never comes up is the watchdog's to reset.
+//!
 //! The boot command line is not a service's to read on a machine's image
 //! (spec/ARCHITECTURE.md, invariant 10): nothing signs it, and whoever last
 //! wrote the boot volume wrote it. So only a test image's init gives a
@@ -288,6 +295,11 @@ struct Manager {
     /// provider that every owner capability to it is derived from: revoked,
     /// every owner capability goes at once (`set_remote_frozen`).
     gates: Vec<(&'static str, Handle)>,
+    /// The services that served since boot, by `serving_bit`.
+    served: u64,
+    /// Whether the system came up (every service started at boot that
+    /// provides a protocol served); `up_note`.
+    up: bool,
 }
 
 /// An owner of `remote.owners`, as the service manager holds them to their line.
@@ -324,10 +336,11 @@ fn owners_of(archive: &[u8], services: &[Service]) -> Vec<Owner> {
             println!("ERROR: init: line {} of {} {why}; no owner is given anything", e.line, silica_remote::OWNERS_FILE);
             Vec::new()
         };
-        let passed = scope::SYSTEM_OBSERVE | scope::SYSTEM_CONTROL | scope::SYSTEM_UPDATE | scope::SYSTEM_POWER;
+        let passed =
+            scope::SYSTEM_OBSERVE | scope::SYSTEM_CONTROL | scope::SYSTEM_UPDATE | scope::SYSTEM_POWER | silica_remote::LINE_SYSTEM;
         let line = match silica_remote::line_scopes(e.scopes) {
             Ok(l) if l & !passed == 0 => l,
-            Ok(_) => return refuse("gives a scope no session passes on (only observe, control, update and power)"),
+            Ok(_) => return refuse("gives a scope no session passes on (only observe, control, update, power and system)"),
             Err(_) => return refuse("names a scope the service manager does not have"),
         };
         // Scopes that reach a service reach the services the line names, and
@@ -563,11 +576,15 @@ impl Manager {
             aspace_bits: 18,
             stack_bits: 18,
             isolated: s.secrets,
-            // A program an update installed says when it serves, by a signal
-            // on bit 1 + i of the notification this program listens on beside
-            // its endpoint (bit 0 is the device manager's watchdog news): its
-            // trial's end.
-            says_serving: self.running[i].trial.as_ref().and(self.dog.note.as_ref()).map(|n| (n.cap(), serving_bit(i))),
+            // A program that provides a protocol, or that an update
+            // installed, says when it serves, by a signal on bit 1 + i of the
+            // notification this program listens on beside its endpoint (bit 0
+            // is the device manager's watchdog news): the system coming up,
+            // and an update's trial's end.
+            says_serving: (self.running[i].trial.is_some() || s.provides.is_some())
+                .then_some(self.dog.note.as_ref())
+                .flatten()
+                .map(|n| (n.cap(), serving_bit(i))),
             ..Program::new(image, SERVICE_IDS + i as u64)
         };
         let child = spawn(&self.root.parent, &program).map_err(|e| {
@@ -691,11 +708,52 @@ impl Manager {
         if self.running[i].child.is_some() && self.running[i].trial.take().is_some() {
             println!("init: {}'s new program serves; it is kept", self.services[i].name);
         }
+        self.served |= serving_bit(i);
+        self.check_up();
+    }
+
+    /// Whether the system came up now: every service started at boot that
+    /// provides a protocol and is not stopped served. If so, it is said, and
+    /// the services declared `up` are told.
+    fn check_up(&mut self) {
+        if self.up {
+            return;
+        }
+        let waiting = (0..self.services.len()).any(|i| {
+            let s = &self.services[i];
+            s.start == Start::Boot && s.provides.is_some() && !self.running[i].stopped && self.served & serving_bit(i) == 0
+        });
+        if waiting {
+            return;
+        }
+        self.up = true;
+        println!("init: the system is up: every service started at boot serves");
+        for i in 0..self.services.len() {
+            if self.services[i].up && self.running[i].child.is_some() {
+                self.tell_up(i);
+            }
+        }
+    }
+
+    /// Signal `silica_rt::UP` on service `i`'s events notification.
+    fn tell_up(&self, i: usize) {
+        let Some(slot) = silica_rt::ipc::free_slot() else { return };
+        let made = sys::cap_derive(sys::Cap(libsys::root::SLOT_CAPSPACE), slot, self.events[i].0.cap(), Rights::WRITE, silica_rt::UP);
+        if made.and_then(|()| sys::signal(sys::Cap(slot))).is_err() {
+            println!("init: cannot tell {} the system is up", self.services[i].name);
+        }
+        // SAFETY: made here for this one signal.
+        #[allow(unsafe_code)]
+        let _ = unsafe { sys::cap_delete(sys::Cap(slot)) };
+        silica_rt::ipc::release_slot(slot);
     }
 
     /// Publish a new instance to its running consumers once spawn succeeds.
     fn start(&mut self, p: usize) -> Result<(), &'static str> {
         self.spawn(p)?;
+        if self.up && self.services[p].up {
+            self.tell_up(p);
+        }
         let Some(protocol) = self.services[p].provides else { return Ok(()) };
         for (c, s) in self.services.iter().enumerate() {
             if c == p || self.running[c].child.is_none() {
@@ -1941,6 +1999,8 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         remote_frozen: false,
         owners,
         gates,
+        served: 0,
+        up: false,
     };
     let mut listener = Listener::new(m.root.parent.exit);
 
@@ -1976,6 +2036,8 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     }
     // The machine's watchdog, petted from here on.
     m.watch_watchdog();
+    // A system with no service to wait for is up at once.
+    m.check_up();
     #[cfg(feature = "harness")]
     run_checks(&mut m, &mut listener, &checks, &order, cmdline);
     // The system stays up, and its services are looked after.

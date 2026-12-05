@@ -22,6 +22,7 @@ owners = [
     "silica.log.Reader",
     "silica.device.Manager:list+control",
     "silica.net.Tcp:observe",
+    "silica.system.Slots:read+update",
 ]
 # What its owners' control and update reach, each within their own line's
 # `controls=`: an update hands on what its target holds, so netd (the stack,
@@ -35,6 +36,9 @@ memory = 23
 start = "boot"
 restart = "always"
 secrets = true
+# Asked to end as the machine goes down: it sends its sessions' last
+# answers (a shutdown's own) and ends them before it exits.
+ends = true
 
 [[bin]]
 name = "remote"

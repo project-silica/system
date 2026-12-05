@@ -1,0 +1,45 @@
+[package]
+name = "slots"
+description = "The system as it is installed on a disk: its two slots, which one boots, an update into the one that does not run, the end of an update's trial, and installing (silica.system.Slots)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields). It reaches the
+# machine's disks whole, through the device manager: the disk the system
+# booted from (its slots and boot state) and the disk an install writes. The
+# loader tells it which slot booted, from which disk, and the keys it boots
+# by (`boot.slot` and `boot.keys`, entries the loader adds to the boot
+# archive). It is told when the system came up (`up`): an update's trial
+# ends then.
+[package.metadata.silica.service]
+provides = "silica.system.Slots"
+needs = ["silica.device.Manager:block"]
+memory = 22
+start = "boot"
+restart = "always"
+up = true
+files = ["boot.slot", "boot.keys"]
+
+[[bin]]
+name = "slots"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-block = { workspace = true }
+silica-formats = { workspace = true }
+
+[features]
+# Test images only (os/tools/lib/build.sh): `slots.never_up` on a test
+# image's command line keeps the service from ending a trial when the
+# system comes up, as a system that never comes up would (`slots_never_up`).
+harness = []
+
+[lints]
+workspace = true

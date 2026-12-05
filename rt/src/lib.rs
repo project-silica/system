@@ -207,6 +207,14 @@ pub const AGAIN_LABEL: u64 = 4;
 /// other bits (a need started again) are the ones below it.
 pub const END: u64 = 1 << 31;
 
+/// The bit of [`slots::EVENTS`] the service manager signals to a service
+/// declared `up` once every service started at boot that provides a
+/// protocol has served (has waited for its first request: [`serving`]),
+/// and at every later start of the service when that is so: the system came
+/// up. Learnt from the services themselves, never from a clock (the slots
+/// service ends an update's trial on it). The need bits are below it.
+pub const UP: u64 = 1 << 30;
+
 /// What a program is told when it starts. Read-only, mapped by the parent.
 #[repr(C)]
 pub struct ProcessInfo {
