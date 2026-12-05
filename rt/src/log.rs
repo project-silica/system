@@ -4,7 +4,9 @@
 //!
 //! The ring (`crate::ring`, [`RECORDS`] records of [`RECORD`] bytes in a
 //! frame of 2^[`BITS`] bytes) carries text: each record is a byte of
-//! length, then up to 55 bytes. The log service (`silica.log.Log`) takes it
+//! length (and [`MORE`]), then up to 55 bytes. One write is the records of
+//! its text, each but the last marked [`MORE`]: a reader shows a write
+//! whole, so one program's line is never split by another's. The log service (`silica.log.Log`) takes it
 //! out, keeps it, and puts it on the console. Writing never waits: a text
 //! that does not fit whole is lost, and the bytes lost are counted and said
 //! in the log as soon as there is room again.
@@ -20,6 +22,8 @@ pub use reader::read_text;
 
 /// Bytes in a record: one of length, up to 55 of text.
 pub const RECORD: usize = 56;
+/// In a record's length byte: more records of the same write follow.
+pub const MORE: u8 = 0x80;
 /// Records in the ring.
 pub const RECORDS: u32 = 256;
 /// Size of the ring's frame in bits.
@@ -72,13 +76,20 @@ pub(crate) fn start() {
 /// The text of a record as a reader takes it out of the ring: its length
 /// byte is the writer's, so it is clamped to the record.
 pub fn text(record: &[u8; RECORD]) -> &[u8] {
-    &record[1..1 + (record[0] as usize).min(RECORD - 1)]
+    &record[1..1 + ((record[0] & !MORE) as usize).min(RECORD - 1)]
+}
+
+/// Whether more records of the write `record` is part of follow it (the
+/// writer's word: a reader bounds what it holds back for it).
+pub fn more(record: &[u8; RECORD]) -> bool {
+    record[0] & MORE != 0
 }
 
 fn push(ring: &mut Producer<RECORD>, text: &[u8]) {
-    for chunk in text.chunks(RECORD - 1) {
+    let last = text.len().saturating_sub(1) / (RECORD - 1);
+    for (i, chunk) in text.chunks(RECORD - 1).enumerate() {
         let mut r = [0u8; RECORD];
-        r[0] = chunk.len() as u8;
+        r[0] = chunk.len() as u8 | if i < last { MORE } else { 0 };
         r[1..1 + chunk.len()].copy_from_slice(chunk);
         let _ = ring.push(&r);
     }
@@ -181,5 +192,44 @@ pub mod directory {
         let n = (directory.read32(at + 4) as usize).min(NAME);
         directory.read_bytes(at + 8, &mut name[..n]);
         (generation, n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::{MORE, RECORD, RECORDS, more, push, text};
+    use crate::mmio::Mmio;
+    use crate::ring::{Consumer, Producer, size};
+    use std::vec::Vec;
+
+    /// A write of every length up to four records' worth comes out as
+    /// records each but the last of which says more follows, and their
+    /// texts together are the write.
+    #[test]
+    fn a_write_says_where_it_ends() {
+        let bytes = size(RECORDS, RECORD);
+        let words: &'static mut [u64] = Vec::leak(std::vec![0u64; bytes.div_ceil(8)]);
+        // SAFETY: leaked memory of the test's own, never freed, holding only
+        // integers.
+        #[allow(unsafe_code)]
+        let m = unsafe { Mmio::new(words.as_mut_ptr() as usize, bytes) };
+        let (mut p, mut c) = (Producer::<RECORD>::new(m, RECORDS).unwrap(), Consumer::<RECORD>::new(m, RECORDS).unwrap());
+        let write: Vec<u8> = (0..4 * (RECORD - 1) as u32).map(|i| b'a' + (i % 26) as u8).collect();
+        for len in 1..write.len() {
+            push(&mut p, &write[..len]);
+            let mut got = Vec::new();
+            let mut records = Vec::new();
+            while let Ok(Some(r)) = c.pop() {
+                got.extend_from_slice(text(&r));
+                records.push(r);
+            }
+            assert_eq!(got, &write[..len], "length {len}");
+            assert_eq!(records.len(), len.div_ceil(RECORD - 1), "length {len}");
+            for (k, r) in records.iter().enumerate() {
+                assert_eq!(more(r), k + 1 < records.len(), "length {len}, record {k}");
+                assert!(r[0] & !MORE <= (RECORD - 1) as u8);
+            }
+        }
     }
 }
