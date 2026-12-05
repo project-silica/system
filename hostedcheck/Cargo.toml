@@ -1,0 +1,29 @@
+[package]
+name = "hostedcheck"
+description = "Runs the hosted programs (an unmodified Rust std program and a C program over silica.h) in a sandbox of two directories, one read-only, and takes the writable one away while they run."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.silica.service]
+needs = ["silica.fs.Directory:read+write+create+delete", "silica.system.Manager:logs", "silica.net.Tcp:listen=7"]
+logs = 2
+files = ["hosted-std", "hosted-c"]
+memory = 25
+start = "check:hosted"
+
+[[bin]]
+name = "hostedcheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-proc = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+
+[lints]
+workspace = true

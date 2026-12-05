@@ -7,32 +7,27 @@
 //! sender gives them away, and they arrive in fresh slots of the receiver's
 //! CapSpace, owned by a [`Handle`] each.
 
+use crate::slots;
 use crate::sys::{self, Cap, Error, IpcBuffer, MsgInfo, Pass, Wait};
-use core::sync::atomic::{AtomicU64, Ordering};
-use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, Transport, TransportError};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, ReplyBuf, Transport, TransportError};
 
-static BUFFER: AtomicU64 = AtomicU64::new(0);
 /// Slots the allocator manages: one bit each, set while the slot is free.
 /// Zero-initialized so the bitmap sits in `.bss` (0 bytes in the ELF image).
 /// A CapSpace larger than this has its further slots left to the program.
 const MANAGED: usize = 16384;
 static FREE: [AtomicU64; MANAGED / 64] = [const { AtomicU64::new(0) }; MANAGED / 64];
-/// The slots registered in the IPC buffer for arriving capabilities.
-static INCOMING: [AtomicU64; MAX_CAPS] = [const { AtomicU64::new(0) }; MAX_CAPS];
-
-/// Tell the transport where this thread's IPC buffer is mapped and which
-/// slots of the CapSpace are free. Called by the runtime's start-up.
+/// Tell the transport where the first thread's IPC buffer is mapped and
+/// which slots of the CapSpace are free. Called by the runtime's start-up.
+/// Each thread registers slots for arriving capabilities in its own buffer
+/// (`thread`).
 pub(crate) fn init(buffer: u64, first_free: u64, slots: u64) {
-    BUFFER.store(buffer, Ordering::Relaxed);
+    crate::thread::start_main(buffer);
     for s in first_free..slots.min(MANAGED as u64) {
         release_slot(s);
     }
-    let buf = self::buffer();
-    for (i, slot) in INCOMING.iter().enumerate() {
-        let s = free_slot().unwrap_or(0);
-        slot.store(s, Ordering::Relaxed);
-        buf.accept(i, s);
-    }
+    crate::thread::accept_all(&self::buffer());
 }
 
 /// A slot of this program's CapSpace that nothing uses, now reserved for
@@ -59,30 +54,109 @@ pub fn release_slot(slot: u64) {
     }
 }
 
-fn buffer() -> IpcBuffer {
-    // SAFETY: the address the parent mapped this program's first IPC buffer
-    // at, taken from the start-up record; the mapping lasts as long as the program.
-    #[allow(unsafe_code)]
-    unsafe {
-        IpcBuffer::new(BUFFER.load(Ordering::Relaxed) as usize)
+/// A client's message buffer (`Transport::Message` of [`Channel`]):
+/// [`MAX_MESSAGE`] bytes from a pool the program keeps, given back to it
+/// when the client goes. A client is a few words, then, and making one
+/// clears nothing: a buffer is written before it is read (the request,
+/// then the reply over it), and what an earlier client left in it is the
+/// program's own. A client that held a secret wipes it (`wipe`) before it
+/// goes, as it would have to anyway.
+pub struct Message(Option<alloc::boxed::Box<[u8; MAX_MESSAGE]>>);
+
+/// Buffers kept for the next clients: two, so a program that makes a
+/// client per call (one per file opened) reuses one, and one that had
+/// many at once does not keep their memory: a buffer kept holds its heap
+/// chunk, which the program's other allocations then cannot have whole
+/// (with sixteen, a package check's 150 kB allocation and a 32 MiB
+/// service failed for want of an unbroken block).
+const POOLED: usize = 2;
+
+struct Pool {
+    lock: AtomicBool,
+    free: UnsafeCell<[Option<alloc::boxed::Box<[u8; MAX_MESSAGE]>>; POOLED]>,
+}
+
+// SAFETY: `free` is reached only with `lock` held (`Pool::with`).
+#[allow(unsafe_code)]
+unsafe impl Sync for Pool {}
+
+static POOL: Pool = Pool { lock: AtomicBool::new(false), free: UnsafeCell::new([const { None }; POOLED]) };
+
+impl Pool {
+    fn with<R>(&self, f: impl FnOnce(&mut [Option<alloc::boxed::Box<[u8; MAX_MESSAGE]>>; POOLED]) -> R) -> R {
+        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        // SAFETY: the lock is held; nothing else reaches `free` until it is
+        // let go below, and `f` cannot keep the reference.
+        #[allow(unsafe_code)]
+        let r = f(unsafe { &mut *self.free.get() });
+        self.lock.store(false, Ordering::Release);
+        r
     }
+}
+
+impl Message {
+    fn take() -> Message {
+        let kept = POOL.with(|free| free.iter_mut().find_map(Option::take));
+        Message(Some(kept.unwrap_or_else(|| {
+            alloc::vec![0u8; MAX_MESSAGE].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!("MAX_MESSAGE bytes"))
+        })))
+    }
+}
+
+impl AsMut<[u8]> for Message {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.0.as_deref_mut().map_or(&mut [], |b| &mut b[..])
+    }
+}
+
+impl Drop for Message {
+    fn drop(&mut self) {
+        let Some(b) = self.0.take() else { return };
+        // Not kept when the pool is full: freed here, outside the lock.
+        let _spare = POOL.with(|free| match free.iter_mut().find(|s| s.is_none()) {
+            Some(slot) => {
+                *slot = Some(b);
+                None
+            }
+            None => Some(b),
+        });
+    }
+}
+fn buffer() -> IpcBuffer {
+    crate::thread::ipc_buffer()
 }
 
 /// A capability that arrived in, or is to be sent in, an IDL message: the
 /// program's own, in a slot of its CapSpace. Dropping it deletes the
-/// capability and returns the slot to the allocator.
+/// capability and returns the slot to the allocator. Or one to be made as
+/// the message carrying it is delivered ([`Handle::mint`]), which has no
+/// slot.
 #[derive(Debug)]
-pub struct Handle(Cap, Option<sys::ObjectType>);
+pub struct Handle(Cap, Option<sys::ObjectType>, Option<(sys::Rights, u64)>);
 
 impl Handle {
     /// Take ownership of the capability in `cap`'s slot.
     pub fn new(cap: Cap) -> Handle {
-        Handle(cap, None)
+        Handle(cap, None, None)
     }
     /// Take ownership of a capability whose kernel object type is already known
     /// (from the IPC buffer's `received_types` word).
     fn with_type(cap: Cap, ty: Option<sys::ObjectType>) -> Handle {
-        Handle(cap, ty)
+        Handle(cap, ty, None)
+    }
+    /// A capability beside `from` with only `rights` and `badge`, made by
+    /// the kernel as the message carrying it is delivered (`Pass::Mint`):
+    /// what `sys::cap_duplicate` into a slot and sending that would pass,
+    /// without the slot or the two system calls. A server hands out its
+    /// badged capabilities so. It has no slot of its own: [`Handle::cap`]
+    /// is `from`, which stays the program's, and dropping it unsent (or
+    /// sending it to someone who takes nothing) deletes nothing. A message
+    /// that cannot carry it (a badge on a capability that has one) arrives
+    /// without it.
+    pub fn mint(from: Cap, rights: sys::Rights, badge: u64) -> Handle {
+        Handle(from, None, Some((rights, badge)))
     }
     /// The slot, to use the capability with `sys` calls while the handle lives.
     pub fn cap(&self) -> Cap {
@@ -95,6 +169,9 @@ impl Handle {
     /// (`WrongType` for any other: revoking memory is `unsafe`,
     /// `sys::cap_revoke`).
     pub fn revoke(&self) -> Result<(), Error> {
+        if self.2.is_some() {
+            return Err(Error::BadCap);
+        }
         let ty = sys::inspect_slot(crate::slots::SPACE, self.0.0)?.ok_or(Error::BadCap)?.ty;
         if !matches!(ty, sys::ObjectType::Endpoint | sys::ObjectType::Notification) {
             return Err(Error::WrongType);
@@ -117,6 +194,9 @@ impl Handle {
 
 impl Drop for Handle {
     fn drop(&mut self) {
+        if self.2.is_some() {
+            return;
+        }
         // SAFETY: the handle owns the capability and nothing else names its slot.
         #[allow(unsafe_code)]
         unsafe {
@@ -146,6 +226,36 @@ impl Capability for Handle {
             sys::ObjectType::Vcpu => "Vcpu",
         })
     }
+}
+
+/// A reply written in the IPC buffer itself, where the kernel takes it
+/// from: the copy [`pack`] makes from a buffer of the program's own is not
+/// made. The buffer is handed out only when the reply is written, after
+/// the handler's own calls (which use the IPC buffer) are over.
+struct InPlace(IpcBuffer);
+
+impl ReplyBuf for InPlace {
+    fn buf(&mut self) -> &mut [u8] {
+        // SAFETY: the slice lives while the reply is encoded into it, and
+        // encoding makes no system call and touches the buffer no other
+        // way; it is dead before [`in_place`] reads the words back.
+        #[allow(unsafe_code)]
+        unsafe {
+            &mut self.0.message_bytes()[..MAX_MESSAGE]
+        }
+    }
+}
+
+/// The register words of an `n`-byte reply written in place ([`InPlace`]),
+/// its last word padded with zeros as the transport contract says.
+fn in_place(buf: &IpcBuffer, n: usize) -> [u64; 4] {
+    let n = n.min(MAX_MESSAGE);
+    if !n.is_multiple_of(8) {
+        let last = n / 8;
+        let keep = (n % 8) * 8;
+        buf.set_word(last, buf.word(last) & ((1u64 << keep) - 1));
+    }
+    core::array::from_fn(|i| if i * 8 < n { buf.word(i) } else { 0 })
 }
 
 /// The message words in registers for `bytes`; the rest goes to the buffer.
@@ -181,15 +291,19 @@ fn unpack(buf: &IpcBuffer, m: &sys::Message, out: &mut [u8]) -> Option<usize> {
     Some(len)
 }
 
-/// List the capabilities of `caps` for sending (they move). Returns the
-/// slots they are in.
+/// List the capabilities of `caps` for sending (they move, or are minted).
+/// Returns the slots of those that move.
 fn give(buf: &IpcBuffer, caps: &mut CapList<Handle>) -> ([u64; MAX_CAPS], usize) {
     let n = caps.len();
     let mut slots = [0; MAX_CAPS];
     for (i, slot) in slots.iter_mut().enumerate().take(n) {
-        if let Some(h) = caps.take(i) {
-            *slot = h.into_cap().0;
-            buf.pass(i, Cap(*slot), Pass::Give);
+        match caps.take(i) {
+            Some(Handle(from, _, Some((rights, badge)))) => buf.pass(i, from, Pass::Mint(rights, badge)),
+            Some(h) => {
+                *slot = h.into_cap().0;
+                buf.pass(i, Cap(*slot), Pass::Give);
+            }
+            None => {}
         }
     }
     (slots, n)
@@ -197,10 +311,16 @@ fn give(buf: &IpcBuffer, caps: &mut CapList<Handle>) -> ([u64; MAX_CAPS], usize)
 
 /// The message that listed `given` has been sent, or could not be: the
 /// slots are the allocator's again. A capability still there (the message
-/// did not reach anyone) was the transport's to release.
-fn given(slots: [u64; MAX_CAPS], n: usize) {
-    for s in slots.iter().take(n).filter(|s| **s != 0) {
-        drop(Handle::new(Cap(*s)));
+/// did not reach anyone, or its receiver had no slot for it) was the
+/// transport's to release; the kernel cleared the entry of each that went,
+/// so those cost no system call.
+fn given(buf: &IpcBuffer, slots: [u64; MAX_CAPS], n: usize) {
+    for (i, s) in slots.iter().enumerate().take(n).filter(|(_, s)| **s != 0) {
+        if buf.kept(i) {
+            drop(Handle::new(Cap(*s)));
+        } else {
+            release_slot(*s);
+        }
     }
 }
 
@@ -208,15 +328,13 @@ fn given(slots: [u64; MAX_CAPS], n: usize) {
 /// over and register fresh slots in their place.
 fn collect(buf: &IpcBuffer, arrived: usize, into: &mut CapList<Handle>) {
     let types = if arrived > 0 { buf.received_types() } else { 0 };
-    for (i, slot) in INCOMING.iter().enumerate().take(arrived) {
-        let s = slot.load(Ordering::Relaxed);
+    for i in 0..arrived.min(MAX_CAPS) {
+        let s = buf.accepted(i);
         if s != 0 {
             let ty = sys::ObjectType::from_u64((types >> (i * 8)) & 0xFF);
             let _ = into.push(Handle::with_type(Cap(s), ty));
         }
-        let fresh = free_slot().unwrap_or(0);
-        slot.store(fresh, Ordering::Relaxed);
-        buf.accept(i, fresh);
+        buf.accept(i, free_slot().unwrap_or(0));
     }
 }
 
@@ -224,13 +342,13 @@ fn info(bytes: usize, caps: usize) -> MsgInfo {
     MsgInfo::with_caps(bytes as u64, bytes.div_ceil(8), caps)
 }
 
-fn dispatch(
+fn dispatch<R: ReplyBuf + ?Sized>(
     buf: &IpcBuffer,
     m: &sys::Message,
     request: &mut [u8],
-    reply: &mut [u8],
+    reply: &mut R,
     reply_caps: &mut CapList<Handle>,
-    handle: impl FnOnce(&[u8], CapList<Handle>, &mut [u8], &mut CapList<Handle>) -> usize,
+    handle: impl FnOnce(&[u8], CapList<Handle>, &mut R, &mut CapList<Handle>) -> usize,
 ) -> usize {
     let mut caps = CapList::new();
     collect(buf, m.info.caps(), &mut caps);
@@ -238,7 +356,7 @@ fn dispatch(
         Some(len) => handle(&request[..len], caps, reply, reply_caps).min(MAX_MESSAGE),
         None => {
             let ordinal = if m.info.words() >= 1 && m.info.label() >= 4 { m.words[0] as u32 } else { 0 };
-            silica_idl_rt::status_reply(reply, reply_caps, ordinal, 0, silica_idl_rt::Status::MalformedRequest)
+            silica_idl_rt::status_reply(reply.buf(), reply_caps, ordinal, 0, silica_idl_rt::Status::MalformedRequest)
         }
     }
 }
@@ -302,6 +420,12 @@ impl Channel {
 }
 
 impl Transport<Handle> for Channel {
+    type Message = Message;
+
+    fn message() -> Message {
+        Message::take()
+    }
+
     fn call(
         &mut self,
         message: &mut [u8],
@@ -316,9 +440,13 @@ impl Transport<Handle> for Channel {
         let ep = self.endpoint.cap();
         let result =
             if self.limit == 0 { sys::call(ep, info(len, sent), words) } else { sys::call_within(ep, info(len, sent), words, self.limit) };
-        given(slots, sent);
+        given(&buf, slots, sent);
         let m = result.map_err(|e| match e {
-            // The endpoint, or the provider holding the call, went away.
+            // The endpoint, or the provider holding the call, went away:
+            // the provider, unless this capability is gone from its slot
+            // (revoked while the call was held, which the kernel reports
+            // as the call's end, Gone).
+            Error::Gone if matches!(sys::inspect_slot(slots::SPACE, ep.0), Ok(None)) => TransportError::Revoked,
             Error::Gone => TransportError::PeerGone,
             // Its time limit passed: the call is given up.
             Error::Timeout => TransportError::Cancelled,
@@ -385,7 +513,7 @@ fn serve_loop<const WIPE: bool>(
         let (slots, sent) = give(&buf, &mut reply_caps);
         let mut words = if WIPE { pack_wiped(&buf, &reply[..n]) } else { pack(&buf, &reply[..n]) };
         next = sys::reply_recv(endpoint, info(n, sent), words);
-        given(slots, sent);
+        given(&buf, slots, sent);
         if WIPE {
             // The next request is in the IPC buffer's words up to its own
             // length: every message word past it goes, the reply's and what
@@ -439,7 +567,14 @@ pub trait Events {
     /// A request arrived through a capability with `badge`: write the reply
     /// and return its length, as for [`serve`] (normally a call to a
     /// generated `dispatch`).
-    fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize;
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize;
     /// The notification was signalled: `signals` are the badges of the
     /// capabilities it was signalled through, ORed together (an interrupt's
     /// line, a client's wake-up).
@@ -478,7 +613,6 @@ pub trait Events {
 pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events) -> ! {
     let buf = buffer();
     let mut request = [0u8; MAX_MESSAGE];
-    let mut reply = [0u8; MAX_MESSAGE];
     let wait = |d: Option<u64>| d.map_or(Wait::Forever, Wait::Until);
     crate::serving();
     // The wait, with the handler's wake-up of a peer given first. A peer
@@ -511,13 +645,17 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
             continue;
         }
         let mut reply_caps = CapList::new();
-        let n =
-            dispatch(&buf, &m, &mut request, &mut reply, &mut reply_caps, |req, caps, out, rc| handler.call(m.badge, req, caps, out, rc));
+        let n = dispatch(&buf, &m, &mut request, &mut InPlace(buf), &mut reply_caps, |req, caps, out, rc| {
+            handler.call(m.badge, req, caps, out, rc)
+        });
+        // The reply is in the buffer, and stays there through what is done
+        // before it is sent: a signal delivers no message, and the
+        // capabilities it names are in the buffer's capability area.
+        let words = in_place(&buf, n);
         if let Some(w) = handler.take_wake() {
             let _ = sys::signal(w);
         }
         let (slots, sent) = give(&buf, &mut reply_caps);
-        let words = pack(&buf, &reply[..n]);
         // A receive with a deadline does not fit beside a reply in one
         // system call: with a deadline pending, two.
         next = match handler.deadline() {
@@ -527,7 +665,7 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
                 sys::recv_listening(endpoint, notification, Wait::Until(t))
             }
         };
-        given(slots, sent);
+        given(&buf, slots, sent);
     }
 }
 
@@ -566,12 +704,12 @@ impl Listener {
     pub fn answer(&mut self, m: &sys::Message, handle: impl FnOnce(&[u8], CapList<Handle>, &mut [u8], &mut CapList<Handle>) -> usize) {
         let buf = buffer();
         let mut reply_caps = CapList::new();
-        let n = dispatch(&buf, m, &mut self.request, &mut self.reply, &mut reply_caps, handle);
+        let n = dispatch(&buf, m, &mut self.request, &mut self.reply[..], &mut reply_caps, handle);
         let (slots, sent) = give(&buf, &mut reply_caps);
         let words = pack(&buf, &self.reply[..n]);
         // A caller that has gone is nobody to answer.
         let _ = sys::reply(info(n, sent), words);
-        given(slots, sent);
+        given(&buf, slots, sent);
     }
 }
 
@@ -636,7 +774,7 @@ impl Parked {
         let (slots, sent) = give(&buf, &mut caps);
         let words = pack(&buf, reply);
         let _ = sys::answer(self.note, info(reply.len(), sent), words);
-        given(slots, sent);
+        given(&buf, slots, sent);
         free_park(self.index);
         core::mem::forget(self);
     }
@@ -720,7 +858,7 @@ pub fn serve_parked(endpoint: Cap, notification: Cap, handler: &mut impl Waiting
                 let (slots, sent) = give(&buf, &mut reply_caps);
                 let words = pack(&buf, &reply[..n]);
                 let _ = sys::reply(info(n, sent), words);
-                given(slots, sent);
+                given(&buf, slots, sent);
             }
         }
     }
@@ -732,11 +870,11 @@ mod tests {
 
     #[test]
     fn inconsistent_receive_extent_leaves_destination_untouched() {
-        let mut page = [0u64; 512];
+        let mut page = [0u64; 1024];
         // SAFETY: the aligned test page is exclusive and outlives the buffer.
         #[allow(unsafe_code)]
         let buf = unsafe { IpcBuffer::new(page.as_mut_ptr() as usize) };
-        for (bytes, words) in [(33, 4), (8, 2), (4001, 500), (72, 9)] {
+        for (bytes, words) in [(33, 4), (8, 2), (8001, 1000), (72, 9)] {
             let msg = sys::Message { badge: 0, info: MsgInfo::new(bytes, words), words: [0; 4] };
             let mut out = [0x55; 64];
             assert_eq!(unpack(&buf, &msg, &mut out), None);
@@ -750,7 +888,7 @@ mod tests {
 
     #[test]
     fn outgoing_words_contain_only_message_bytes_and_zero_padding() {
-        let mut page = [u64::MAX; 512];
+        let mut page = [u64::MAX; 1024];
         // SAFETY: this test owns the aligned page for the life of the buffer.
         #[allow(unsafe_code)]
         let buf = unsafe { IpcBuffer::new(page.as_mut_ptr() as usize) };

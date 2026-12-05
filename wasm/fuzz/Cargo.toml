@@ -1,0 +1,27 @@
+[package]
+name = "silica-wasm-fuzz"
+description = "Coverage-guided fuzz target for the WebAssembly interpreter: any bytes, read, validated, instantiated and every export run (run by tools/fuzz.sh)."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+silica-wasm = { path = ".." }
+
+[[bin]]
+name = "module"
+path = "fuzz_targets/module.rs"
+test = false
+doc = false
+bench = false
+
+# Not part of the system workspace: cargo-fuzz builds it on its own.
+[workspace]
+
+[profile.release]
+debug = 1

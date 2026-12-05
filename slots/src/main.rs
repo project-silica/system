@@ -641,7 +641,14 @@ impl proto::Server<Handle> for Slots {
 }
 
 impl Events for Slots {
-    fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         proto::dispatch_scoped(self, Caller(scope::of(badge)), request, caps, reply, reply_caps)
     }
 

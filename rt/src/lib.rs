@@ -107,6 +107,7 @@
 
 pub extern crate alloc;
 
+mod arch;
 pub mod heap;
 pub mod ipc;
 pub mod log;
@@ -115,6 +116,7 @@ pub mod mmio;
 pub mod random;
 pub mod ring;
 pub mod text;
+pub mod thread;
 pub mod time;
 
 pub use libsys as sys;
@@ -242,6 +244,14 @@ pub struct ProcessInfo {
     /// keeps the program from then on (a new program that ends badly before
     /// it has served is the update's failure).
     pub says_serving: u64,
+    /// Not 0: the first of [`ProcessInfo::untyped_extra`] more Untypeds,
+    /// in the slots from this one, each of whatever size its slot says. A
+    /// program's own memory is all of its budget its objects do not take,
+    /// in as many blocks as its parent had it in (`silica_proc::spawn`);
+    /// the runtime allocates from all of them.
+    pub untyped_more: u64,
+    /// How many Untypeds there are from [`ProcessInfo::untyped_more`].
+    pub untyped_extra: u64,
 }
 
 /// Where in the start-up page (after the [`ProcessInfo`] at its start) the
@@ -454,6 +464,15 @@ pub fn start(info: &'static ProcessInfo, main: fn(&'static ProcessInfo) -> i64) 
     log::start();
     ipc::init(info.ipc_buffer, info.first_free_slot, info.capspace_slots);
     mem::add_source(slots::UNTYPED, info.untyped_bits as u8);
+    if info.untyped_more != 0 {
+        for slot in info.untyped_more..info.untyped_more + info.untyped_extra.min(64) {
+            if let Ok(Some(s)) = sys::inspect_slot(slots::SPACE, slot)
+                && s.ty == sys::ObjectType::Untyped
+            {
+                mem::add_source(Cap(slot), s.bits);
+            }
+        }
+    }
     exit(main(info))
 }
 

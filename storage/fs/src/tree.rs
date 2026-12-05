@@ -148,17 +148,29 @@ impl Tree {
 
     /// The first item at or after `key`.
     pub fn seek<D: Disk>(&mut self, dev: &mut Dev<D>, key: &Key) -> Result<Option<(Key, Vec<u8>)>, Error> {
-        self.seek_in(dev, self.root, key, 1)
+        self.seek_in(dev, self.root, key, 1, &|leaf, i| (leaf.key(i), leaf.val(i).to_vec()))
     }
 
-    fn seek_in<D: Disk>(&mut self, dev: &mut Dev<D>, at: Child, key: &Key, depth: usize) -> Result<Option<(Key, Vec<u8>)>, Error> {
+    /// The key of the first item at or after `key`.
+    pub fn seek_key<D: Disk>(&mut self, dev: &mut Dev<D>, key: &Key) -> Result<Option<Key>, Error> {
+        self.seek_in(dev, self.root, key, 1, &|leaf, i| leaf.key(i))
+    }
+
+    fn seek_in<D: Disk, T>(
+        &mut self,
+        dev: &mut Dev<D>,
+        at: Child,
+        key: &Key,
+        depth: usize,
+        take: &impl Fn(&Leaf, usize) -> T,
+    ) -> Result<Option<T>, Error> {
         if depth > MAX_DEPTH {
             return Err(Error::Corrupt);
         }
         let (first, kids) = match self.node(dev, at)? {
             Node::Leaf(leaf) => {
                 let i = leaf.search(key).unwrap_or_else(|i| i);
-                return Ok((i < leaf.len()).then(|| (leaf.key(i), leaf.val(i).to_vec())));
+                return Ok((i < leaf.len()).then(|| take(leaf, i)));
             }
             Node::Inner(inner) => (inner.child_for(key), inner.kids.len()),
         };
@@ -169,7 +181,7 @@ impl Tree {
                 Node::Inner(inner) => inner.kids[i],
                 Node::Leaf(_) => return Err(Error::Corrupt),
             };
-            if let Some(found) = self.seek_in(dev, kid, key, depth + 1)? {
+            if let Some(found) = self.seek_in(dev, kid, key, depth + 1, take)? {
                 return Ok(Some(found));
             }
         }

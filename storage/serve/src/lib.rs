@@ -25,7 +25,7 @@ use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, 
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::file::{self as file, Error as FileError};
 use silica_protocols::scope;
-use silica_rt::ipc::{Handle, free_slot, release_slot};
+use silica_rt::ipc::Handle;
 use silica_rt::mem::Lent;
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
@@ -77,15 +77,10 @@ impl Who {
         (self.id <= Who::ID_MAX).then_some(Who::OWN | self.id << 6 | u64::from(self.kind == Kind::File) << 5 | self.scopes & 0x1f)
     }
 
-    /// A capability to `endpoint` that says this.
+    /// A capability to `endpoint` that says this, made as the reply that
+    /// carries it is delivered (`Handle::mint`).
     pub fn mint(&self, endpoint: Cap) -> Option<Handle> {
-        let badge = self.badge()?;
-        let slot = free_slot()?;
-        if sys::cap_duplicate(slots::SPACE, slot, endpoint, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge).is_err() {
-            release_slot(slot);
-            return None;
-        }
-        Some(Handle::new(Cap(slot)))
+        Some(Handle::mint(endpoint, Rights(Rights::WRITE.0 | Rights::GRANT.0), self.badge()?))
     }
 }
 
@@ -202,7 +197,14 @@ impl<H: Host> Server<H> {
     /// Answer the request that arrived through a capability with `badge`
     /// (what `silica_rt::ipc::Events::call` is given): returns the reply's
     /// length.
-    pub fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    pub fn call<R: silica_idl_rt::ReplyBuf + ?Sized>(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut R,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         if core::mem::take(&mut self.key_in_buf) {
             silica_crypto::wipe(&mut self.buf);
         }
@@ -241,18 +243,27 @@ impl<H: Host> Server<H> {
         Ok((lent, (len as usize).min(CALL_MAX)))
     }
 
-    fn answer_entries(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    fn answer_entries<R: silica_idl_rt::ReplyBuf + ?Sized>(
+        &mut self,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut R,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         let fail = |reply: &mut [u8], reply_caps: &mut CapList<Handle>, status| {
             status_reply(reply, reply_caps, dir::EntriesRequest::ORDINAL, dir::VERSION, status)
         };
         let req = match dir::EntriesRequest::decode_message(request, caps) {
             Ok(r) => r,
-            Err(_) => return fail(reply, reply_caps, Status::MalformedRequest),
+            Err(_) => return fail(reply.buf(), reply_caps, Status::MalformedRequest),
         };
         let id = self.who.id;
         // What fits a message beside its framing: names, and 28 bytes an
         // entry.
         let listed = self.host.volume().and_then(|fs| fs.list(id, req.cursor, 2400).map_err(dir_error));
+        // The reply buffer is asked for once the listing (and the calls it
+        // made) is done.
+        let reply = reply.buf();
         let encoded = match &listed {
             Ok((entries, next)) => {
                 let page: Vec<dir::DirEntry<'_>> =
@@ -412,7 +423,14 @@ impl<H: Host> file::Server<Handle> for Server<H> {
 
     fn read(&mut self, offset: u64, len: u32) -> Result<file::ReadReply<'_>, FileError> {
         let id = self.who.id;
-        let len = (len as usize).min(3584);
+        let len = (len as usize).min(silica_fs::BLOCK);
+        // Bytes in one block go into the reply from where the volume keeps
+        // them: one copy fewer.
+        if (offset % silica_fs::BLOCK as u64) as usize + len <= silica_fs::BLOCK && self.host.volume().map_err(no_file)?.reads_in_place() {
+            let fs = self.host.volume().map_err(no_file)?;
+            let data = fs.read_in_place(id, offset, len).map_err(file_error)?.unwrap_or(&[]);
+            return Ok(file::ReadReply { data });
+        }
         self.buf.resize(len, 0);
         let buf = &mut self.buf;
         let fs = self.host.volume().map_err(no_file)?;

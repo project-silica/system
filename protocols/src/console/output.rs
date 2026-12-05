@@ -28,6 +28,10 @@ mod tests {
 
     struct Screen<'a>(&'a mut String);
     impl Transport<NoCap> for Screen<'_> {
+        type Message = silica_idl_rt::Inline;
+        fn message() -> silica_idl_rt::Inline {
+            silica_idl_rt::Inline::new()
+        }
         fn call(
             &mut self,
             message: &mut [u8],

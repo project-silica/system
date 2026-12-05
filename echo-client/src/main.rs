@@ -59,9 +59,13 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     }
 
     // Capabilities move there and back: a frame, no peer, a notification.
-    let (Some(frame), Some(note)) = (silica_rt::ipc::free_slot(), silica_rt::ipc::free_slot()) else { return 4 };
-    if sys::retype(slots::UNTYPED, ObjectType::Frame, 12, slots::SPACE, frame, 1).is_err()
-        || sys::retype(slots::UNTYPED, ObjectType::Notification, 0, slots::SPACE, note, 1).is_err()
+    // From a block of the program's memory (its Untyped is the allocator's
+    // once anything was allocated: the client's message buffer was).
+    let (Some(frame), Some(note), Ok(block)) = (silica_rt::ipc::free_slot(), silica_rt::ipc::free_slot(), silica_rt::mem::alloc(13)) else {
+        return 4;
+    };
+    if sys::retype(block, ObjectType::Frame, 12, slots::SPACE, frame, 1).is_err()
+        || sys::retype(block, ObjectType::Notification, 0, slots::SPACE, note, 1).is_err()
     {
         println!("echo-client: cannot make the capabilities to send");
         return 4;

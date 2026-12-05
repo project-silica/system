@@ -1342,7 +1342,14 @@ impl tcp::Out for Stack {
 }
 
 impl Events for Stack {
-    fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         self.caller = badge;
         let n = proto::dispatch(self, request, caps, reply, reply_caps);
         // What the call changed (a connection made) goes now.

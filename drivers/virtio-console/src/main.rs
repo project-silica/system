@@ -184,7 +184,14 @@ impl port::Server<Handle> for Port {
 }
 
 impl Events for Port {
-    fn call(&mut self, _badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    fn call(
+        &mut self,
+        _badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         port::dispatch(self, request, caps, reply, reply_caps)
     }
 

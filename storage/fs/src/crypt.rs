@@ -10,9 +10,10 @@
 //! used before anything else is written), so no two writes share a nonce
 //! unless they are the same bytes.
 
-use silica_crypto::{aead, blake2s};
+use silica_crypto::{aead, blake2s, siphash};
 
-use crate::{BLOCK, Error};
+use crate::sb::{SLOTS, Slot};
+use crate::{Access, BLOCK, Error};
 
 /// Most blocks a volume can have, and the most transactions it can commit:
 /// both are 48 bits of the nonce.
@@ -63,8 +64,8 @@ fn nonce(addr: u64, txg: u64) -> [u8; 12] {
     n
 }
 
-/// The keys a mounted volume works with, each derived from the volume key
-/// for one purpose. Wiped when dropped.
+/// The keys a volume key is made into, each for one purpose. Wiped when
+/// dropped.
 pub struct Keys {
     block: [u8; 32],
     name: [u8; 32],
@@ -80,8 +81,8 @@ impl Keys {
     /// is what someone who has the key (or a volume whose key is in the
     /// clear) can make them. `cfg(fuzzing)` is set by `cargo fuzz` alone.
     #[cfg(fuzzing)]
-    pub fn seal(&self, addr: u64, txg: u64, _ad: &[u8], _text: &mut [u8]) -> Ptr {
-        Ptr { addr, txg, tag: [0; 16] }
+    pub fn seal(&self, _addr: u64, _txg: u64, _ad: &[u8], _text: &mut [u8]) -> [u8; 16] {
+        [0; 16]
     }
 
     #[cfg(fuzzing)]
@@ -89,13 +90,14 @@ impl Keys {
         Ok(())
     }
 
-    /// Seal `text` in place as the block at `addr` written in `txg`.
+    /// Seal `text` in place as the block at `addr` written in `txg`: its
+    /// tag.
     #[cfg(not(fuzzing))]
-    pub fn seal(&self, addr: u64, txg: u64, ad: &[u8], text: &mut [u8]) -> Ptr {
+    pub fn seal(&self, addr: u64, txg: u64, ad: &[u8], text: &mut [u8]) -> [u8; 16] {
         #[cfg(test)]
         nonces::once(&self.block, addr, txg, ad, text);
         debug_assert!(addr < LIMIT && txg < LIMIT);
-        Ptr { addr, txg, tag: aead::seal_detached(&self.block, &nonce(addr, txg), ad, text) }
+        aead::seal_detached(&self.block, &nonce(addr, txg), ad, text)
     }
 
     /// Open in place what `ptr` points at; anything else is
@@ -105,12 +107,9 @@ impl Keys {
         aead::open_detached(&self.block, &nonce(ptr.addr, ptr.txg), ad, text, &ptr.tag).map_err(|_| Error::Corrupt)
     }
 
-    /// Where the entry `name` of directory `dir` sorts. Keyed, so a program
-    /// that chooses names cannot choose where they land (many names in one
-    /// place would make that directory slow for everyone).
-    pub fn name_hash(&self, dir: u64, name: &[u8]) -> u64 {
-        let h = blake2s::hash(&[&self.name, &dir.to_le_bytes(), name]);
-        u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]])
+    /// The key entries are placed by ([`name_hash`]).
+    pub fn names(&self) -> [u8; 32] {
+        self.name
     }
 }
 
@@ -121,6 +120,131 @@ impl Drop for Keys {
     }
 }
 
+/// Where the entry `name` of directory `dir` sorts, under the volume's
+/// key for that ([`Keys::names`]). Keyed, so a program that chooses names
+/// cannot choose where they land (many names in one place would make that
+/// directory slow for everyone): SipHash-2-4, the function made for that,
+/// under the key's first 16 bytes, of the directory's number and the name
+/// (since version 3: BLAKE2s, under the whole key, of the same, cost six
+/// times as much, and every operation on a name hashes it; a volume of
+/// version 2 keeps it).
+pub fn name_hash(key: &[u8; 32], version: u32, dir: u64, name: &[u8]) -> u64 {
+    if version == 2 {
+        let h = blake2s::hash(&[key, &dir.to_le_bytes(), name]);
+        return u64::from_le_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
+    }
+    let key: &[u8; 16] = key[..16].try_into().unwrap_or(&[0; 16]);
+    siphash::siphash24_prefixed(key, dir, name)
+}
+
+/// What holds a volume's key: everything done with the key is done
+/// through this, so it can live where the rest of the volume's work does
+/// not. [`Local`] holds it in the engine's own memory; the machine's
+/// filesystem service has a process of its own hold it (`fskey`), whose
+/// address space is isolated, while the service's own, which every
+/// program's calls enter, is not.
+///
+/// An error other than [`Error::Corrupt`] from [`Keeper::seal`] or
+/// [`Keeper::open`] is the keeper's failure, not the block's, and is
+/// treated as the device's.
+pub trait Keeper {
+    /// Take the volume key out of the first of `slots` this keeper opens:
+    /// false when none does. What follows a `true` uses that key.
+    fn unlock(&mut self, uuid: &[u8; 16], slots: &[Slot; SLOTS]) -> Result<bool, Error>;
+    /// Seal `text` in place as the block at `addr` written in `txg`,
+    /// binding `ad` to it: its tag.
+    fn seal(&mut self, addr: u64, txg: u64, ad: &[u8], text: &mut [u8]) -> Result<[u8; 16], Error>;
+    /// Open in place what `ptr` points at, with `ad` bound to it; anything
+    /// else is [`Error::Corrupt`] and `text` is left as it came.
+    fn open(&mut self, ptr: &Ptr, ad: &[u8], text: &mut [u8]) -> Result<(), Error>;
+    /// The key entries are placed by ([`Keys::names`]).
+    fn names(&mut self) -> Result<[u8; 32], Error>;
+    /// A slot whoever `access` names opens the volume `uuid` with
+    /// ([`Error::Invalid`]: this keeper makes its slots another way).
+    fn slot(&mut self, _uuid: &[u8; 16], _access: &Access) -> Result<Slot, Error> {
+        Err(Error::Invalid)
+    }
+}
+
+/// A key-encryption key, wiped when dropped.
+struct Kek([u8; 32]);
+
+impl Drop for Kek {
+    fn drop(&mut self) {
+        silica_crypto::wipe(&mut self.0);
+    }
+}
+
+/// The volume key in the engine's own memory, opened with one
+/// [`Access`].
+pub struct Local {
+    keys: Option<Keys>,
+    volume: Option<Kek>,
+    /// What opens a slot: a key-encryption key, or `None` for the clear
+    /// slot.
+    opens: Option<Kek>,
+}
+
+impl Local {
+    /// A keeper that opens what `access` opens, holding no key yet.
+    pub fn new(access: &Access) -> Local {
+        let opens = match access {
+            Access::Clear => None,
+            Access::Kek(kek, _) => Some(Kek(**kek)),
+        };
+        Local { keys: None, volume: None, opens }
+    }
+
+    /// A keeper holding the volume key `volume` (a new volume's).
+    pub fn with_key(volume: &[u8; 32], access: &Access) -> Local {
+        let mut local = Local::new(access);
+        local.set(volume);
+        local
+    }
+
+    fn set(&mut self, volume: &[u8; 32]) {
+        self.keys = Some(Keys::derive(volume));
+        self.volume = Some(Kek(*volume));
+    }
+
+    fn keys(&self) -> Result<&Keys, Error> {
+        self.keys.as_ref().ok_or(Error::Locked)
+    }
+}
+
+impl Keeper for Local {
+    fn unlock(&mut self, uuid: &[u8; 16], slots: &[Slot; SLOTS]) -> Result<bool, Error> {
+        let found = slots.iter().find_map(|slot| match (slot, &self.opens) {
+            (Slot::Clear(key), None) => Some(*key),
+            (Slot::Wrapped(nonce, wrapped), Some(kek)) => unwrap(&kek.0, nonce, uuid, wrapped),
+            _ => None,
+        });
+        let Some(mut volume) = found else { return Ok(false) };
+        self.set(&volume);
+        silica_crypto::wipe(&mut volume);
+        Ok(true)
+    }
+
+    fn seal(&mut self, addr: u64, txg: u64, ad: &[u8], text: &mut [u8]) -> Result<[u8; 16], Error> {
+        Ok(self.keys()?.seal(addr, txg, ad, text))
+    }
+
+    fn open(&mut self, ptr: &Ptr, ad: &[u8], text: &mut [u8]) -> Result<(), Error> {
+        self.keys()?.open(ptr, ad, text)
+    }
+
+    fn names(&mut self) -> Result<[u8; 32], Error> {
+        Ok(self.keys()?.names())
+    }
+
+    fn slot(&mut self, uuid: &[u8; 16], access: &Access) -> Result<Slot, Error> {
+        let volume = &self.volume.as_ref().ok_or(Error::Locked)?.0;
+        Ok(match access {
+            Access::Clear => Slot::Clear(*volume),
+            Access::Kek(kek, nonce) => Slot::Wrapped(*nonce, wrap(kek, nonce, uuid, volume)),
+        })
+    }
+}
 /// Wrap the volume key under a key-encryption key (what a TPM unseals, or
 /// a recovery key): 32 bytes and their tag.
 pub fn wrap(kek: &[u8; 32], nonce: &[u8; 12], uuid: &[u8; 16], volume: &[u8; 32]) -> [u8; 48] {
@@ -140,10 +264,14 @@ pub fn unwrap(kek: &[u8; 32], nonce: &[u8; 12], uuid: &[u8; 16], wrapped: &[u8; 
     Some(key)
 }
 
-/// A device the volume lies on, with the keys to read and write it.
+/// A device the volume lies on, with the keeper of its key, and the key
+/// its entries are placed by.
 pub struct Dev<D> {
     pub disk: D,
-    pub keys: Keys,
+    pub keeper: alloc::boxed::Box<dyn Keeper>,
+    pub names: [u8; 32],
+    /// The volume's format version (how its names are placed).
+    pub version: u32,
     pub total: u64,
 }
 
@@ -155,15 +283,15 @@ impl<D: crate::Disk> Dev<D> {
         }
         let mut buf = crate::zeroed();
         self.disk.read(ptr.addr, &mut buf)?;
-        self.keys.open(ptr, &[], &mut buf[..])?;
+        self.keeper.open(ptr, &[], &mut buf[..])?;
         Ok(buf)
     }
 
     /// Seal `buf` in place and write it at `addr`.
     pub fn write(&mut self, addr: u64, txg: u64, buf: &mut [u8; BLOCK]) -> Result<Ptr, Error> {
-        let ptr = self.keys.seal(addr, txg, &[], &mut buf[..]);
+        let tag = self.keeper.seal(addr, txg, &[], &mut buf[..])?;
         self.disk.write(addr, buf)?;
-        Ok(ptr)
+        Ok(Ptr { addr, txg, tag })
     }
 }
 

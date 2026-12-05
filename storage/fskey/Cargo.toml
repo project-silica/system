@@ -1,0 +1,37 @@
+[package]
+name = "fskey"
+description = "The key of the machine's volume, in a process of its own: seals and opens the volume's blocks for the filesystem service (silica.fs.Seal)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields). It holds the
+# volume's key (`secrets`: its address space is isolated) and a key of its
+# own that lasts across boots to wrap it under (`key`: from the machine's
+# secret, on no disk). It needs nothing: the filesystem service lends it
+# the one frame it works in. A key and a block are all it holds; it has the
+# smallest budget a service has.
+[package.metadata.silica.service]
+provides = "silica.fs.Seal"
+memory = 22
+start = "boot"
+restart = "always"
+secrets = true
+key = true
+
+[[bin]]
+name = "fskey"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-crypto = { workspace = true }
+silica-fs = { workspace = true }
+silica-protocols = { workspace = true }
+silica-idl-rt = { workspace = true }
+
+[lints]
+workspace = true

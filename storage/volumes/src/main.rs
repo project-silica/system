@@ -67,11 +67,12 @@ const PROGRAM: u64 = slots::FIRST_GRANT + 3;
 const OPENER: u64 = 1 << 31;
 const CLIENTS: u64 = 1 << 32;
 
-/// A volume's process is made from 2 MiB, three quarters of which it
-/// allocates from: a quarter of a megabyte of the medium kept, the formats' tables
-/// (the numbers of the objects used last, 320 KiB at most), its buffers.
-/// The last quarter holds its stack and what of its program it writes.
-const MEM_BITS: u8 = 21;
+/// A volume's process is made from 4 MiB, all of which but its stack, its
+/// tables and what of its program it writes it allocates from
+/// (`silica_proc::spawn`): a quarter of a megabyte of the medium kept, the
+/// formats' tables (the numbers of the objects used last, 320 KiB at most),
+/// its buffers. The service's own memory holds three.
+const MEM_BITS: u8 = 22;
 
 struct Volume {
     device: u32,

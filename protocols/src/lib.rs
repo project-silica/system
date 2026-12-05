@@ -76,11 +76,13 @@ pub mod tpm {
     include!(concat!(env!("OUT_DIR"), "/silica_tpm_device.rs"));
 }
 
-/// `silica.fs.Directory`, `silica.fs.File` and `silica.fs.Volumes`.
+/// `silica.fs.Directory`, `silica.fs.File`, `silica.fs.Volumes` and
+/// `silica.fs.Seal`.
 pub mod fs {
     include!(concat!(env!("OUT_DIR"), "/silica_fs_directory.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_fs_file.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_fs_volumes.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_fs_seal.rs"));
 }
 
 /// `silica.pkg.Store`.
@@ -209,6 +211,10 @@ pub mod scope {
     /// `silica.fs.Volumes`: `close`.
     pub const VOLUMES_CLOSE: u64 = 1 << 3;
 
+    /// `silica.fs.Seal`: its one scope, every method (the filesystem
+    /// service's alone).
+    pub const SEAL: u64 = 1 << 0;
+
     /// `silica.pkg.Store`: its scopes, as the protocol numbers them: `list`,
     /// `open` and `verify`.
     pub const PKG_READ: u64 = 1 << 0;
@@ -294,6 +300,7 @@ pub mod scope {
                 &[("read", FS_READ), ("write", FS_WRITE), ("create", FS_CREATE), ("delete", FS_DELETE), ("admin", FS_ADMIN)]
             }
             "silica.fs.Volumes" => &[("list", VOLUMES_LIST), ("read", VOLUMES_READ), ("write", VOLUMES_WRITE), ("close", VOLUMES_CLOSE)],
+            "silica.fs.Seal" => &[("seal", SEAL)],
             "silica.pkg.Store" => &[("read", PKG_READ), ("import", PKG_IMPORT), ("remove", PKG_REMOVE)],
             "silica.system.Slots" => &[("read", SLOTS_READ), ("update", SLOTS_UPDATE), ("install", SLOTS_INSTALL)],
             "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE)],
@@ -473,9 +480,9 @@ pub mod driver_badge {
 /// list that changes between parts may show an item twice or not at all;
 /// the next call from 0 sees it as it is.
 pub mod paging {
-    /// The bytes of items one part holds at most: a reply's 4000 bytes
-    /// less its header, the array's length and `next`, with room to spare
-    /// for an estimate that is a few bytes short.
+    /// The bytes of items one part holds at most: well under a reply's 8000
+    /// bytes less its header, the array's length and `next`, so an estimate
+    /// a few bytes short still fits.
     pub const PART_BYTES: usize = 3200;
 
     /// Give `push` the items from the `from`th on whose encoded sizes, as

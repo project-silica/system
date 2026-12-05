@@ -233,7 +233,14 @@ impl<D: Device> device::Server<Handle> for Service<D> {
 }
 
 impl<D: Device> Events for Service<D> {
-    fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         self.caller = badge;
         device::dispatch(self, request, caps, reply, reply_caps)
     }

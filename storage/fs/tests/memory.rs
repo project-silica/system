@@ -87,6 +87,10 @@ fn memory_is_bounded_by_the_configuration() {
     for n in 0..3000 {
         fs.create(dir, &format!("a-file-with-a-name-{n}"), Kind::File, 1).unwrap();
     }
+    // Names looked up are kept, as many as the configuration says.
+    for n in 0..3000 {
+        fs.lookup(dir, &format!("a-file-with-a-name-{n}")).unwrap();
+    }
     eprintln!("after creates: {} KiB", (counted::peak() - base) / 1024);
     let file = fs.create(ROOT, "f", Kind::File, 1).unwrap();
     let piece = vec![7u8; 1 << 16];

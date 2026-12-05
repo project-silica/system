@@ -8,10 +8,13 @@
 //! # The volume
 //!
 //! It lies on the partition whose GPT type is [`DATA`], opened through the
-//! block server. Its key is wrapped under the service's own key (`key`:
-//! made from the machine's secret, on no disk), so the partition read on
-//! another machine, or by a program that reaches the disk's blocks, is
-//! noise; the address space is isolated (`secrets`). A partition of that
+//! block server. Its key is wrapped under a key made from the machine's
+//! secret (on no disk), so the partition read on another machine, or by a
+//! program that reaches the disk's blocks, is noise. Neither key is ever
+//! here: both are in `fskey`, whose address space is isolated (`secrets`),
+//! which seals and opens the blocks this service writes and reads
+//! (`keeper`). This address space, which every program's calls enter, is
+//! not isolated, and a call answered from memory reaches no key. A partition of that
 //! type whose first two blocks are zeros has never held a volume and is
 //! given one. A partition that holds anything else is left alone: the
 //! service says why and answers every call `no_volume`.
@@ -26,18 +29,23 @@
 
 extern crate alloc;
 
+mod keeper;
 mod store;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+use keeper::Remote;
 use silica_block::client::Disk;
 use silica_block::partitions;
-use silica_fs::{Access, Config, Error as FsError, Fs, ROOT};
+use silica_fs::{Config, Error as FsError, Fs, ROOT, Slot};
 use silica_fs_serve::{Host, Server, dir_error};
 use silica_idl_rt::CapList;
 use silica_protocols::device::manager;
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
+use silica_protocols::fs::seal::Error as SealError;
 use silica_rt::ipc::{Channel, Events, Handle, free_slot, release_slot, serve_events};
-use silica_rt::mem::{Lent, Object};
+use silica_rt::mem::Object;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
 use store::Store;
@@ -45,14 +53,14 @@ use store::Store;
 silica_rt::main!(main);
 
 /// Grants: the service's endpoint, the block server, the device manager
-/// (to hear of disks), the service's key.
+/// (to hear of disks), the volume's key holder (`keeper::SEAL`).
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const PARTITIONS: Cap = Cap(slots::FIRST_GRANT + 1);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 2);
-const KEY: u64 = slots::FIRST_GRANT + 3;
 
 const NO_PARTITION: &str = "no disk has a Silica data partition";
 const LOCKED: &str = "the volume on the data partition is sealed to another key; it is left as it is";
+const NO_SECRET: &str = "the machine has no secret to seal a volume with (fskey clear=1 makes one anyone can read)";
 /// The key slots of a volume: the machine's, and its recovery key's.
 const MACHINE_SLOT: usize = 0;
 const RECOVERY_SLOT: usize = 1;
@@ -79,14 +87,19 @@ impl Host for Machine {
 
     fn recovery_key(&mut self, out: &mut Vec<u8>) -> Result<(), DirError> {
         let fs = self.fs.as_mut().ok_or(DirError::NoVolume)?;
-        let (mut key, mut nonce) = ([0u8; 32], [0u8; 12]);
-        silica_rt::random::fill(&mut key);
-        silica_rt::random::fill(&mut nonce);
+        // The key holder makes the key and the slot it opens; the key
+        // passes through here on its way to the caller, and is wiped.
+        let mut holder = keeper::client();
+        let made = holder.slot(&fs.uuid(), true).map_err(|_| DirError::Io)?;
+        let slot = Slot::decode(made.slot).ok_or(DirError::Io)?;
+        let mut key = [0u8; 32];
+        key.copy_from_slice(made.key.get(..32).ok_or(DirError::Io)?);
         // Both superblocks carry the new slot before the key leaves: a
         // key returned always opens, and the one before it no longer does.
-        let set = fs.set_slot(RECOVERY_SLOT, Some(Access::Kek(&key, nonce)));
+        let set = fs.put_slot(RECOVERY_SLOT, slot);
         out.extend_from_slice(&key);
         silica_crypto::wipe(&mut key);
+        silica_rt::ipc::wipe_message_words();
         set.map_err(dir_error)?;
         println!("fsd: the volume has a new recovery key");
         Ok(())
@@ -111,18 +124,6 @@ impl Host for Machine {
     }
 }
 
-/// The service's own key, when the machine has a secret to make it from.
-fn key() -> Option<[u8; 32]> {
-    let info = sys::inspect_slot(slots::SPACE, KEY).ok()??;
-    let lent = Lent::map(Cap(KEY), info.bits, Rights::READ).ok()?;
-    let mut key = [0u8; 32];
-    if lent.region().len() < key.len() {
-        return None;
-    }
-    lent.region().read_bytes(0, &mut key);
-    Some(key)
-}
-
 /// The data partition, if the machine has one.
 fn data_partition() -> Result<u32, &'static str> {
     let mut server = partitions::Client::<Channel, Handle>::from(Channel::new(PARTITIONS));
@@ -144,11 +145,15 @@ fn data_partition() -> Result<u32, &'static str> {
 /// does not open, opened with its recovery key and sealed to the
 /// machine's key from now on (the key it was sealed to before no longer
 /// opens it).
+///
+/// Which keys open it is the key holder's to say (`fskey`): the volume is
+/// sealed to this machine's key, or, on an image that says so (`clear`),
+/// to none; a sealed machine never takes a volume in the clear for its
+/// own, or whoever can write the disk could give it one.
 fn volume(recovery: Option<&[u8; 32]>) -> Result<Fs<Store>, &'static str> {
     let id = data_partition()?;
     let disk = Disk::open_partition(PARTITIONS, id).map_err(|_| "the data partition cannot be opened")?;
     let mut store = Store::new(disk)?;
-    let mut key = key();
     // The engine's share of the memory the service was started with
     // (`memory` in its declaration, the one number to change): nine
     // sixteenths of what is left beside the device's buffers, which with
@@ -161,53 +166,40 @@ fn volume(recovery: Option<&[u8; 32]>) -> Result<Fs<Store>, &'static str> {
     }
     let cfg = Config { nodes: 2 * sixteenth, pages: 4 * sixteenth, dirty_pages: sixteenth, dirty_nodes: 2 * sixteenth };
     let blank = store.blank().map_err(|_| "the data partition cannot be read")?;
-    // The volume is sealed to this machine's key. A machine whose image
-    // says so (`clear`) has one anyone can read instead; a sealed machine
-    // never takes a volume in the clear for its own, or whoever can write
-    // the disk could give it one.
-    let mut nonce = [0u8; 12];
-    silica_rt::random::fill(&mut nonce);
-    let access = match (&key, silica_rt::option("clear")) {
-        (_, Some(_)) => Access::Clear,
-        (Some(key), None) => Access::Kek(key, nonce),
-        (None, None) => return Err("the machine has no secret to seal a volume with (clear=1 makes one anyone can read)"),
-    };
-    let fs = if let Some(recovery) = recovery {
+    let mut holder = Remote::new(recovery)?;
+    let locked = || if keeper::NO_KEY.load(Ordering::Relaxed) { NO_SECRET } else { LOCKED };
+    let fs = if recovery.is_some() {
         if blank {
             return Err("the data partition holds no volume");
         }
-        let mut again = [0u8; 12];
-        silica_rt::random::fill(&mut again);
-        let mut fs = Fs::mount(store, Access::Kek(recovery, again), cfg).map_err(|e| match e {
+        let mut fs = Fs::mount_with(store, Box::new(holder), cfg).map_err(|e| match e {
             FsError::Locked => LOCKED,
             FsError::Io => "the data partition cannot be read",
             _ => "the volume on the data partition is damaged; it is left as it is",
         })?;
-        fs.set_slot(MACHINE_SLOT, Some(access))
-            .map_err(|_| "the volume cannot be sealed to this machine: the data partition cannot be written")?;
+        let mut holder = keeper::client();
+        let made = holder.slot(&fs.uuid(), false).map_err(|_| NO_SECRET)?;
+        let slot = Slot::decode(made.slot).ok_or("the volume's key holder made no slot")?;
+        fs.put_slot(MACHINE_SLOT, slot).map_err(|_| "the volume cannot be sealed to this machine: the data partition cannot be written")?;
         println!("fsd: the volume was opened with its recovery key and is sealed to this machine now");
         fs
     } else if blank {
-        let mut volume = [0u8; 32];
         let mut uuid = [0u8; 16];
-        silica_rt::random::fill(&mut volume);
         silica_rt::random::fill(&mut uuid);
-        let fs = Fs::format(store, uuid, volume, access, cfg);
-        silica_crypto::wipe(&mut volume);
-        let fs = fs.map_err(|_| "the data partition is too small or cannot be written")?;
+        let slot =
+            holder.create(&uuid).map_err(|e| if e == SealError::NoKey { NO_SECRET } else { "the volume's key holder made no key" })?;
+        let fs = Fs::format_with(store, Box::new(holder), uuid, slot, cfg)
+            .map_err(|_| "the data partition is too small or cannot be written")?;
         println!("fsd: new volume on partition {id:#x}");
         fs
     } else {
-        Fs::mount(store, access, cfg).map_err(|e| match e {
-            FsError::Locked => LOCKED,
+        Fs::mount_with(store, Box::new(holder), cfg).map_err(|e| match e {
+            FsError::Locked => locked(),
             FsError::Io => "the data partition cannot be read",
             FsError::Corrupt => "the volume on the data partition is damaged; it is left as it is",
             _ => "the data partition holds no volume and is not empty; it is left as it is",
         })?
     };
-    if let Some(key) = key.as_mut() {
-        silica_crypto::wipe(key);
-    }
     let usage = fs.usage();
     println!("fsd: volume mounted: {} of {} blocks free, commit {}", usage.free_blocks, usage.total_blocks, usage.generation);
     Ok(fs)
@@ -216,7 +208,14 @@ fn volume(recovery: Option<&[u8; 32]>) -> Result<Fs<Store>, &'static str> {
 struct Service(Server<Machine>);
 
 impl Events for Service {
-    fn call(&mut self, badge: u64, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
         let n = self.0.call(badge, request, caps, reply, reply_caps);
         if self.0.host.fs.as_ref().is_some_and(Fs::failed) {
             println!("ERROR: fsd: the device failed under a write; starting again from the last commit");

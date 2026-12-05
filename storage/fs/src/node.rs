@@ -36,6 +36,13 @@ impl Key {
         b
     }
 
+    /// The key encoded at `at` of a block.
+    fn at(b: &[u8; BLOCK], at: usize) -> Key {
+        let k: &[u8; Key::LEN] = b[at..at + Key::LEN].try_into().unwrap_or(&[0; Key::LEN]);
+        let w = |i: usize| u64::from_be_bytes([k[i], k[i + 1], k[i + 2], k[i + 3], k[i + 4], k[i + 5], k[i + 6], k[i + 7]]);
+        Key { obj: w(0), kind: k[8], off: w(9) }
+    }
+
     pub fn decode(b: &[u8]) -> Key {
         let w = |at: usize| u64::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3], b[at + 4], b[at + 5], b[at + 6], b[at + 7]]);
         Key { obj: w(0), kind: b[8], off: w(9) }
@@ -138,12 +145,13 @@ impl Leaf {
     /// `Ok(i)`: item `i` has `key`. `Err(i)`: none has, and it would be
     /// item `i`.
     pub fn search(&self, key: &Key) -> Result<usize, usize> {
-        let want = key.encode();
         let (mut lo, mut hi) = (0, self.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
             let at = HDR + mid * SLOT;
-            match self.buf[at..at + Key::LEN].cmp(&want[..]) {
+            // As integers: the bytes compare the same way (`Key::encode`),
+            // one word at a time instead of a byte.
+            match Key::at(&self.buf, at).cmp(key) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Ok(mid),

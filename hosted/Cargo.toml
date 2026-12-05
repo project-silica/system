@@ -1,0 +1,26 @@
+[package]
+name = "silica-hosted"
+description = "The hosted ABI: what a program written for another system's runtime (Rust's std, C) runs on. Threads, futexes, time, memory, standard output, the directories and network it was given, as C functions over the native protocols; built into libsilica.a."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A static library, never a program of its own: os/tools/lib/build.sh links
+# it into one object whose only global symbols are the hosted ABI
+# (`sys_*`, the functions Rust's std calls on its Hermit platform layer, and
+# `silica_*`, include/silica.h), so it carries its own copy of Rust's core
+# beside the program's without a clash.
+[lib]
+crate-type = ["staticlib"]
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-net = { workspace = true }
+
+[lints]
+workspace = true

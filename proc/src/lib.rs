@@ -136,7 +136,13 @@ impl Grant {
 /// ```
 #[derive(Debug)]
 pub struct Child {
-    untyped: Cap,
+    /// The block the child's objects are made in (its tables, stack and
+    /// image), of `2^objects_bits` bytes: as small as they fit in.
+    objects: Cap,
+    objects_bits: u8,
+    /// The blocks of the rest of its budget, each given to it as two
+    /// Untypeds: its own memory ([`budget`]).
+    pieces: Vec<(Cap, u8)>,
     mem_bits: u8,
     thread: Cap,
     space: Cap,
@@ -168,9 +174,9 @@ impl Parent {
 }
 
 impl Child {
-    /// The Untyped holding the child's objects and memory.
+    /// The Untyped holding the child's objects (its memory is in others).
     pub fn untyped(&self) -> Cap {
-        self.untyped
+        self.objects
     }
 
     /// Size in bits of the child's memory budget.
@@ -246,8 +252,11 @@ impl Child {
         unsafe {
             // Checked here so that a failure is reported; returning the
             // block revokes again, which is then nothing to do.
-            sys::cap_revoke(self.untyped)?;
-            mem::free(self.untyped, self.mem_bits);
+            sys::cap_revoke(self.objects)?;
+            for (piece, _) in &self.pieces {
+                sys::cap_revoke(*piece)?;
+            }
+            give_back_budget(self.objects, self.objects_bits, &self.pieces);
         }
         // The revocation emptied the other three slots.
         for cap in [self.thread, self.space, self.aspace] {
@@ -555,8 +564,8 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     if !(8..=20).contains(&prog.space_bits) || !(12..=20).contains(&prog.stack_bits) || prog.options.len() > silica_rt::OPTIONS_MAX {
         return Err(SpawnError::Kernel(Error::BadArg));
     }
-    // Three slots for the child's objects and two to work with.
-    let mut got = [0u64; 5];
+    // Three slots for the child's objects and three to work with.
+    let mut got = [0u64; 6];
     for i in 0..got.len() {
         let Some(s) = free_slot() else {
             got[..i].iter().for_each(|s| release_slot(*s));
@@ -565,23 +574,33 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
         got[i] = s;
     }
     let give_back = |slots: &[u64]| slots.iter().for_each(|s| release_slot(*s));
-    let untyped = match mem::alloc(mem_bits) {
-        Ok(u) => u,
+    let blocks = objects_bits(prog).and_then(|ob| Ok((ob, budget(mem_bits, ob)?)));
+    let (objects_bits, (objects, pieces)) = match blocks {
+        Ok(blocks) => blocks,
         Err(e) => {
             give_back(&got);
-            return Err(e.into());
+            return Err(e);
         }
     };
-    let child = Child { untyped, mem_bits, thread: Cap(got[0]), space: Cap(got[1]), aspace: Cap(got[2]), zero_pages: Vec::new() };
-    let result = match build(p, &child, [Cap(got[3]), Cap(got[4])], image, prog) {
+    let child = Child {
+        objects,
+        objects_bits,
+        pieces,
+        mem_bits,
+        thread: Cap(got[0]),
+        space: Cap(got[1]),
+        aspace: Cap(got[2]),
+        zero_pages: Vec::new(),
+    };
+    let result = match build(p, &child, [Cap(got[3]), Cap(got[4]), Cap(got[5])], image, prog) {
         Ok(()) => Ok(child),
         Err(e) => {
-            // Nothing half-made stays behind: returning the block revokes
-            // it, which empties every slot used on the way.
-            // SAFETY: everything made from the block was the child's.
+            // Nothing half-made stays behind: returning the blocks revokes
+            // them, which empties every slot used on the way.
+            // SAFETY: everything made from the blocks was the child's.
             #[allow(unsafe_code)]
             unsafe {
-                mem::free(untyped, mem_bits)
+                give_back_budget(child.objects, child.objects_bits, &child.pieces)
             };
             give_back(&got[..3]);
             Err(e)
@@ -592,7 +611,91 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     result
 }
 
-fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Program) -> Result<(), SpawnError> {
+/// Most blocks the rest of a child's budget may come in ([`budget`]).
+const MAX_PIECES: usize = 8;
+/// The smallest block the rest of a budget is made of: a parent whose free
+/// memory is in smaller pieces than this does not have it.
+const PIECE_MIN_BITS: u8 = 16;
+
+/// What the child's objects take of its budget, in bits: its address space,
+/// CapSpace, thread, stack, start-up record, IPC buffer and image (and a
+/// shared-image child's quarter more), each made where the kernel carves
+/// it, aligned to its size, so at most twice their sum. The rest of the
+/// budget is the child's own memory. Before, the objects had half of every
+/// budget, which a 32 MiB program's tables and stack left almost all unused,
+/// and that half had to be one free block.
+fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
+    let size = |ty: ObjectType, bits: u8| ty.storage_bits(bits.into()).map(|b| 1u64 << b).map_err(SpawnError::Kernel);
+    let image: u64 = match prog.prepared {
+        Some(prep) => prep.writable.iter().map(|w| 1u64 << w.bits).sum(),
+        None => {
+            let checked = check_image_elf(prog.image)?;
+            checked.pages[..checked.count].iter().map(|(start, end)| end - start).sum()
+        }
+    };
+    let need = size(ObjectType::AddressSpace, prog.aspace_bits)?
+        + size(ObjectType::CapSpace, prog.space_bits)?
+        + size(ObjectType::Thread, 0)?
+        + (1 << prog.stack_bits)
+        + (1 << 12)
+        + (1 << sys::IPC_BUFFER_BITS)
+        + image
+        + if prog.more { 1 << prog.mem_bits.saturating_sub(2) } else { 0 };
+    let bits = (2 * need).next_power_of_two().trailing_zeros() as u8;
+    Ok(bits.clamp(12, prog.mem_bits.saturating_sub(1).max(12)))
+}
+
+/// A child's budget of `2^bits` bytes: a block of `2^objects` for its
+/// objects, and the rest (one block of each size from `objects` to
+/// `bits - 1`) for its own memory; a size the parent has no free block of
+/// comes as two of half, and so on down. The child pays the same either
+/// way; what is asked of the parent is only that it have the memory, not
+/// that the memory be in one piece: a service manager with 56 MB free and
+/// no 16 MiB block could not start a 32 MiB program (the wasi check, once
+/// the volume's key holder took 4 MiB more).
+fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
+    fn gather(k: u8, pieces: &mut Vec<(Cap, u8)>) -> bool {
+        if pieces.len() == MAX_PIECES {
+            return false;
+        }
+        match mem::alloc(k) {
+            Ok(block) => {
+                pieces.push((block, k));
+                true
+            }
+            Err(Error::NoMemory) if k > PIECE_MIN_BITS => gather(k - 1, pieces) && gather(k - 1, pieces),
+            Err(_) => false,
+        }
+    }
+    let block = mem::alloc(objects)?;
+    let mut pieces = Vec::with_capacity(MAX_PIECES);
+    if (objects..bits).rev().all(|k| gather(k, &mut pieces)) {
+        return Ok((block, pieces));
+    }
+    // SAFETY: nothing was made from any of them.
+    #[allow(unsafe_code)]
+    unsafe {
+        give_back_budget(block, objects, &pieces)
+    };
+    Err(Error::NoMemory)
+}
+
+/// Return a budget [`budget`] gave (revoking what was made from it).
+///
+/// # Safety
+/// Nothing the parent still uses was made from the blocks.
+#[allow(unsafe_code)]
+unsafe fn give_back_budget(objects: Cap, objects_bits: u8, pieces: &[(Cap, u8)]) {
+    // SAFETY: the caller's.
+    unsafe {
+        mem::free(objects, objects_bits);
+        for &(piece, bits) in pieces {
+            mem::free(piece, bits);
+        }
+    }
+}
+
+fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: &Program) -> Result<(), SpawnError> {
     let Program { mem_bits, id, grants, args, space_bits, aspace_bits, isolated, stack_bits, prepared, .. } = *prog;
     // The image's slots follow the grants, from slot 64 at the lowest: the
     // slots from FIRST_GRANT to 64 a parent did not fill stay empty, for
@@ -603,22 +706,20 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
         return Err(SpawnError::TooMany);
     }
     let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-    // The child's own allocatable memory comes first: half the budget.
-    sys::retype(c.untyped, ObjectType::Untyped, mem_bits - 1, p.space, own.0, 1)?;
-    // Then the quarter more, where it wastes nothing: right after the half.
+    // The quarter more first, where it wastes nothing: at the block's start.
     if prog.more {
-        sys::retype(c.untyped, ObjectType::Untyped, mem_bits - 2, p.space, tmp.0, 1)?;
+        sys::retype(c.objects, ObjectType::Untyped, mem_bits - 2, p.space, tmp.0, 1)?;
     }
-    sys::retype(c.untyped, ObjectType::CapSpace, space_bits, p.space, c.space.0, 1)?;
+    sys::retype(c.objects, ObjectType::CapSpace, space_bits, p.space, c.space.0, 1)?;
     if prog.more {
         sys::cap_move(c.space, slots::FIRST_GRANT + grants.len() as u64, tmp)?;
     }
     if isolated {
-        sys::retype_isolated_space(c.untyped, aspace_bits, p.space, c.aspace.0)?;
+        sys::retype_isolated_space(c.objects, aspace_bits, p.space, c.aspace.0)?;
     } else {
-        sys::retype(c.untyped, ObjectType::AddressSpace, aspace_bits, p.space, c.aspace.0, 1)?;
+        sys::retype(c.objects, ObjectType::AddressSpace, aspace_bits, p.space, c.aspace.0, 1)?;
     }
-    sys::retype(c.untyped, ObjectType::Thread, 0, p.space, c.thread.0, 1)?;
+    sys::retype(c.objects, ObjectType::Thread, 0, p.space, c.thread.0, 1)?;
 
     // A frame of `bits`, optionally filled via the parent's scratch mapping,
     // mapped at `vaddr` in the child, its capability left in the child's
@@ -626,7 +727,7 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
     let next_slot = core::cell::Cell::new(first_image_slot);
     let place =
         |bits: u8, vaddr: usize, rights: Rights, slot: Option<u64>, fill: Option<&mut dyn FnMut(usize)>| -> Result<(), SpawnError> {
-            sys::retype(c.untyped, ObjectType::Frame, bits, p.space, tmp.0, 1)?;
+            sys::retype(c.objects, ObjectType::Frame, bits, p.space, tmp.0, 1)?;
             if let Some(fill) = fill {
                 sys::map(p.aspace, tmp, p.scratch, rw)?;
                 fill(p.scratch);
@@ -724,17 +825,28 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
     place(stack_bits, STACK_VADDR, rw, None, None)?;
     // The record itself takes the next slot.
     let first_free = next_slot.get();
+    // Its own memory: each block of the rest of its budget as two
+    // Untypeds (one is strictly smaller than what it is made from), the
+    // first in `slots::UNTYPED` and the others in the slots after the
+    // record, largest first.
+    let sources = 2 * c.pieces.len() as u64;
+    if first_free + sources >= 1 << space_bits {
+        return Err(SpawnError::TooMany);
+    }
+    let own_bits = c.pieces.first().map_or(0, |&(_, bits)| bits - 1);
     let info = ProcessInfo {
         magic: PROCESS_MAGIC,
         ipc_buffer: IPC_VADDR as u64,
         capspace_slots: 1 << space_bits,
-        first_free_slot: first_free + 1,
-        untyped_bits: mem_bits as u64 - 1,
+        first_free_slot: first_free + sources,
+        untyped_bits: own_bits as u64,
         grants: granted,
         cpus: p.cpus,
         clock: p.clock,
         args,
         says_serving: prog.says_serving.is_some() as u64,
+        untyped_more: if sources > 1 { first_free + 1 } else { 0 },
+        untyped_extra: sources - 1,
     };
     // The program's own page, read-write: the runtime takes the seed of its
     // random number generator from it and overwrites it (`silica_rt::random`).
@@ -752,12 +864,21 @@ fn build(p: &Parent, c: &Child, [tmp, own]: [Cap; 2], image: &[u8], prog: &Progr
         }),
     )?;
     seed.fill(0);
+    for (i, &(piece, bits)) in c.pieces.iter().enumerate() {
+        for (j, half) in [own, own2].into_iter().enumerate() {
+            sys::retype(piece, ObjectType::Untyped, bits - 1, p.space, half.0, 1)?;
+            let to = match 2 * i + j {
+                0 => slots::UNTYPED.0,
+                n => first_free + n as u64,
+            };
+            sys::cap_move(c.space, to, half)?;
+        }
+    }
 
     // The IPC buffer and (optional) badged fault endpoint: configure the
     // thread in one call while both capabilities are in the parent's slots.
-    sys::retype(c.untyped, ObjectType::Frame, 12, p.space, tmp.0, 1)?;
+    sys::retype(c.objects, ObjectType::Frame, sys::IPC_BUFFER_BITS, p.space, tmp.0, 1)?;
     sys::map(c.aspace, tmp, IPC_VADDR, rw)?;
-    sys::cap_move(c.space, slots::UNTYPED.0, own)?;
     let fault_cap = if p.fault != Cap::NONE {
         sys::cap_derive(p.space, own.0, p.fault, Rights::WRITE, id | FAULT_BADGE)?;
         own
