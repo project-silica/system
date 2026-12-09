@@ -1049,3 +1049,106 @@ fn extent_runs_coalesce_split_and_truncate() {
     fs.sync().unwrap();
     fs.audit(true).unwrap();
 }
+
+/// Deterministic Simulation Test (DST): 32 reproducible 64-bit seeds driving
+/// randomized create/write/truncate/rename/unlink/sync/crash-cut/remount
+/// sequences against an in-memory reference model oracle.
+#[test]
+fn dst_seeded_random_ops_and_crash_cuts() {
+    use std::collections::BTreeMap;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    for seed in 0x511C_A200u64..0x511C_A220u64 {
+        let mut rng = Rng(seed);
+        let (ram, mut fs) = format(512);
+        let mut committed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut live: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+        for step in 0..80u64 {
+            let name = names[rng.below(names.len() as u64) as usize];
+            match rng.below(6) {
+                0 => {
+                    // Create or write to file.
+                    let id = match fs.lookup(ROOT, name) {
+                        Ok((id, Kind::File)) => id,
+                        Err(Error::NotFound) => {
+                            let id = fs.create(ROOT, name, Kind::File, step).unwrap();
+                            live.insert(name.into(), Vec::new());
+                            id
+                        }
+                        _ => continue,
+                    };
+                    let off = rng.below(3 * BLOCK as u64);
+                    let len = (rng.below(2 * BLOCK as u64) + 1) as usize;
+                    let fill = (rng.next() as u8) | 1;
+                    let data = vec![fill; len];
+                    if fs.write(id, off, &data, step).is_ok() {
+                        let entry = live.entry(name.into()).or_default();
+                        let end = off as usize + len;
+                        if entry.len() < end {
+                            entry.resize(end, 0);
+                        }
+                        entry[off as usize..end].copy_from_slice(&data);
+                    }
+                }
+                1 => {
+                    // Truncate existing file.
+                    if let Ok((id, Kind::File)) = fs.lookup(ROOT, name) {
+                        let new_len = rng.below(2 * BLOCK as u64);
+                        if fs.truncate(id, new_len, step).is_ok() {
+                            live.entry(name.into()).or_default().resize(new_len as usize, 0);
+                        }
+                    }
+                }
+                2 => {
+                    // Rename file.
+                    let dst = names[rng.below(names.len() as u64) as usize];
+                    if name != dst
+                        && fs.rename(ROOT, name, ROOT, dst, step).is_ok()
+                        && let Some(v) = live.remove(name)
+                    {
+                        live.insert(dst.into(), v);
+                    }
+                }
+                3 => {
+                    // Unlink file.
+                    if fs.unlink(ROOT, name, step).is_ok() {
+                        live.remove(name);
+                    }
+                }
+                4 => {
+                    // Sync: live state becomes durable.
+                    fs.sync().unwrap();
+                    committed = live.clone();
+                }
+                _ => {
+                    // Simulated abrupt power-cut: drop uncommitted state, remount, verify oracle!
+                    drop(fs);
+                    fs = mount(&ram).unwrap();
+                    fs.audit(true).unwrap();
+                    live = committed.clone();
+                    for (k, expected) in &committed {
+                        let (id, kind) = fs.lookup(ROOT, k).unwrap_or_else(|e| panic!("seed {seed:#x}: missing {k}: {e:?}"));
+                        assert_eq!(kind, Kind::File);
+                        let mut got = vec![0u8; expected.len()];
+                        assert_eq!(fs.read(id, 0, &mut got).unwrap(), expected.len());
+                        assert_eq!(&got, expected, "seed {seed:#x}: data mismatch on {k}");
+                    }
+                }
+            }
+        }
+        fs.sync().unwrap();
+        fs.audit(true).unwrap();
+    }
+}

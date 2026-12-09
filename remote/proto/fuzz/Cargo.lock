@@ -102,8 +102,25 @@ name = "silica-formats"
 version = "0.0.0"
 
 [[package]]
+name = "silica-idl-rt"
+version = "0.0.0"
+
+[[package]]
+name = "silica-idlc"
+version = "0.0.0"
+
+[[package]]
+name = "silica-protocols"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-idlc",
+]
+
+[[package]]
 name = "silica-remote"
 version = "0.0.0"
 dependencies = [
  "silica-crypto",
+ "silica-protocols",
 ]
