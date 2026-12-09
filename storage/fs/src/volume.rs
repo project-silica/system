@@ -17,8 +17,79 @@ use crate::{Access, BLOCK, Disk, Entry, Error, Kind, MAX_SIZE, ROOT, Stat, Usage
 const INODE: u8 = 0;
 /// A directory's entries whose names hash to the key's offset.
 const DIRENT: u8 = 1;
-/// Where the file's block number `off` lies: a [`Ptr`].
+/// Where a file's contiguous block run starting at `off` lies: either a single
+/// [`Ptr`] (32 bytes) or a run header (`addr: u64`, `txg: u64`, `count: u16`)
+/// followed by `count` 16-byte Poly1305 tags (`2..=MAX_EXTENT_RUN`).
 const EXTENT: u8 = 2;
+/// Maximum blocks in one contiguous extent run (`18 + 60 * 16 = 978 <= MAX_VAL`).
+const MAX_EXTENT_RUN: usize = 60;
+const EXTENT_RUN_HDR: usize = 18;
+
+/// Validate an encoded `EXTENT` value and return `(start_addr, txg, block_count)`.
+fn decode_extent(val: &[u8]) -> Option<(u64, u64, usize)> {
+    if val.len() == Ptr::LEN {
+        let p = Ptr::decode(val);
+        return Some((p.addr, p.txg, 1));
+    }
+    if val.len() < EXTENT_RUN_HDR + 32 || !(val.len() - EXTENT_RUN_HDR).is_multiple_of(16) {
+        return None;
+    }
+    let addr = u64::from_le_bytes(val[0..8].try_into().ok()?);
+    let txg = u64::from_le_bytes(val[8..16].try_into().ok()?);
+    let count = u16::from_le_bytes(val[16..18].try_into().ok()?) as usize;
+    if !(2..=MAX_EXTENT_RUN).contains(&count) || val.len() != EXTENT_RUN_HDR + count * 16 {
+        return None;
+    }
+    addr.checked_add(count as u64)?;
+    Some((addr, txg, count))
+}
+
+/// Extract the [`Ptr`] for block index `idx` within a validated `EXTENT` value.
+fn extent_ptr(val: &[u8], idx: usize) -> Ptr {
+    if val.len() == Ptr::LEN {
+        return Ptr::decode(val);
+    }
+    let addr = u64::from_le_bytes(val[0..8].try_into().unwrap_or([0; 8]));
+    let txg = u64::from_le_bytes(val[8..16].try_into().unwrap_or([0; 8]));
+    let off = EXTENT_RUN_HDR + idx * 16;
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&val[off..off + 16]);
+    Ptr { addr: addr + idx as u64, txg, tag }
+}
+
+/// Encode a contiguous run of `tags.len()` blocks (`1..=MAX_EXTENT_RUN`) into a [`Val`].
+fn encode_extent(addr: u64, txg: u64, tags: &[[u8; 16]]) -> Val {
+    if tags.len() == 1 {
+        let mut b = [0u8; Ptr::LEN];
+        Ptr { addr, txg, tag: tags[0] }.encode(&mut b);
+        return Val::new(&b);
+    }
+    let mut v = Vec::with_capacity(EXTENT_RUN_HDR + tags.len() * 16);
+    v.extend_from_slice(&addr.to_le_bytes());
+    v.extend_from_slice(&txg.to_le_bytes());
+    v.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+    for t in tags {
+        v.extend_from_slice(t);
+    }
+    Val::Heap(v)
+}
+
+/// Slice `[from..from + len)` from a validated `EXTENT` value (`len >= 1`).
+fn slice_extent(val: &[u8], from: usize, len: usize) -> Val {
+    let (addr, txg, _) = decode_extent(val).expect("validated extent");
+    if len == 1 {
+        let mut b = [0u8; Ptr::LEN];
+        extent_ptr(val, from).encode(&mut b);
+        return Val::new(&b);
+    }
+    let mut v = Vec::with_capacity(EXTENT_RUN_HDR + len * 16);
+    v.extend_from_slice(&(addr + from as u64).to_le_bytes());
+    v.extend_from_slice(&txg.to_le_bytes());
+    v.extend_from_slice(&(len as u16).to_le_bytes());
+    let start = EXTENT_RUN_HDR + from * 16;
+    v.extend_from_slice(&val[start..start + len * 16]);
+    Val::Heap(v)
+}
 
 /// Blocks of log chain after which a `sync` is a checkpoint: what bounds
 /// the reads a mount takes.
@@ -417,14 +488,17 @@ impl<D: Disk> Fs<D> {
         if atomic {
             for op in chain.iter().flatten().chain(&log) {
                 let Op::Put(key, val) = op else { continue };
-                if key.kind != EXTENT || val.len() != Ptr::LEN {
+                if key.kind != EXTENT {
                     continue;
                 }
-                let ptr = Ptr::decode(val);
-                if ptr.txg == sb.txg
-                    && let Err(e) = dev.read(&ptr)
-                {
-                    return Err((dev, e, true));
+                let Some((_, txg, count)) = decode_extent(val) else { continue };
+                if txg == sb.txg {
+                    for i in 0..count {
+                        let ptr = extent_ptr(val, i);
+                        if let Err(e) = dev.read(&ptr) {
+                            return Err((dev, e, true));
+                        }
+                    }
                 }
             }
         }
@@ -491,12 +565,14 @@ impl<D: Disk> Fs<D> {
         match &op {
             Op::Put(key, val) => {
                 if key.kind == EXTENT {
-                    if val.len() != Ptr::LEN {
+                    let Some((addr, _, count)) = decode_extent(val) else {
                         return Err(Error::Corrupt);
-                    }
+                    };
                     self.forget(key)?;
                     if let Some(net) = self.replaying.as_mut() {
-                        *net.entry(Ptr::decode(val).addr).or_default() += 1;
+                        for i in 0..count as u64 {
+                            *net.entry(addr + i).or_default() += 1;
+                        }
                     }
                 }
                 let put = self.tree.put(&mut self.dev, &mut self.freed_nodes, key, val);
@@ -530,21 +606,95 @@ impl<D: Disk> Fs<D> {
         Ok(())
     }
 
-    /// The block the extent `key` points at, if any, is no longer pointed
+    /// The block(s) the extent `key` points at, if any, are no longer pointed
     /// at.
     fn forget(&mut self, key: &Key) -> Result<(), Error> {
-        let old = self.tree.get(&mut self.dev, key, |v| (v.len() == Ptr::LEN).then(|| Ptr::decode(v)))?;
+        let old = self.tree.get(&mut self.dev, key, decode_extent)?;
         match old {
             None => Ok(()),
             Some(None) => Err(Error::Corrupt),
-            Some(Some(ptr)) => {
+            Some(Some((addr, _, count))) => {
                 match self.replaying.as_mut() {
-                    Some(net) => *net.entry(ptr.addr).or_default() -= 1,
-                    None => self.freed_data.push(ptr.addr),
+                    Some(net) => {
+                        for i in 0..count as u64 {
+                            *net.entry(addr + i).or_default() -= 1;
+                        }
+                    }
+                    None => {
+                        for i in 0..count as u64 {
+                            self.freed_data.push(addr + i);
+                        }
+                    }
                 }
                 Ok(())
             }
         }
+    }
+
+    /// Clear any existing extents of `obj` overlapping `[start, end)`,
+    /// splitting straddling runs into surviving prefix/suffix extents and
+    /// freeing only the overwritten block range.
+    fn clear_extents(&mut self, obj: u64, start: u64, end: u64) -> Result<(), Error> {
+        if start >= end {
+            return Ok(());
+        }
+        // Check for a run starting before `start` that straddles `start`.
+        let prev = self.tree.seek_le(&mut self.dev, &Key::new(obj, EXTENT, start), |k, v| (*k, v.to_vec()))?;
+        if let Some((k, v)) = prev
+            && k.obj == obj
+            && k.kind == EXTENT
+        {
+            let (addr, _, count) = decode_extent(&v).ok_or(Error::Corrupt)?;
+            let old_end = k.off + count as u64;
+            if old_end > start {
+                let ov_start = start.max(k.off);
+                let ov_end = end.min(old_end);
+                for b in ov_start..ov_end {
+                    self.freed_data.push(addr + (b - k.off));
+                }
+                let prefix_len = (start - k.off) as usize;
+                let suffix_off = ov_end - k.off;
+                let suffix_len = (old_end - ov_end) as usize;
+                if prefix_len > 0 {
+                    let pval = slice_extent(&v, 0, prefix_len);
+                    self.tree.put(&mut self.dev, &mut self.freed_nodes, &k, &pval)?;
+                    self.record(Op::Put(k, pval));
+                } else {
+                    self.tree.del(&mut self.dev, &mut self.freed_nodes, &k)?;
+                    self.record(Op::Del(k));
+                }
+                if suffix_len > 0 {
+                    let sk = Key::new(obj, EXTENT, ov_end);
+                    let sval = slice_extent(&v, suffix_off as usize, suffix_len);
+                    self.tree.put(&mut self.dev, &mut self.freed_nodes, &sk, &sval)?;
+                    self.record(Op::Put(sk, sval));
+                }
+            }
+        }
+        // Handle any remaining extents starting in `[start, end)`.
+        let mut cursor = Key::new(obj, EXTENT, start);
+        let limit = Key::new(obj, EXTENT, end);
+        while let Some((k, v)) = self.tree.seek(&mut self.dev, &cursor)?.filter(|(k, _)| k < &limit) {
+            let (addr, _, count) = decode_extent(&v).ok_or(Error::Corrupt)?;
+            let old_end = k.off + count as u64;
+            if old_end <= end {
+                self.apply(Op::Del(k))?;
+            } else {
+                let drop_len = (end - k.off) as usize;
+                for i in 0..drop_len as u64 {
+                    self.freed_data.push(addr + i);
+                }
+                self.tree.del(&mut self.dev, &mut self.freed_nodes, &k)?;
+                self.record(Op::Del(k));
+                let sk = Key::new(obj, EXTENT, end);
+                let sval = slice_extent(&v, drop_len, count - drop_len);
+                self.tree.put(&mut self.dev, &mut self.freed_nodes, &sk, &sval)?;
+                self.record(Op::Put(sk, sval));
+                break;
+            }
+            cursor = Key::new(obj, EXTENT, k.off + 1);
+        }
+        Ok(())
     }
 
     /// Add `op` to the log the next superblock carries. A change to an
@@ -620,9 +770,25 @@ impl<D: Disk> Fs<D> {
         self.dev.disk.flush()
     }
 
-    /// Write every file block changed in memory to a free block and point
-    /// the file at it. Durable with the next commit.
+    /// Write every file block changed in memory to free blocks and point
+    /// the file at them, coalescing contiguous blocks into extent runs.
+    /// Durable with the next commit.
     fn writeback(&mut self) -> Result<(), Error> {
+        let mut run_obj: u64 = 0;
+        let mut run_block: u64 = 0;
+        let mut run_addr: u64 = 0;
+        let mut run_txg: u64 = 0;
+        let mut run_tags: Vec<[u8; 16]> = Vec::new();
+        let flush_run = |fs: &mut Self, obj: u64, start_block: u64, addr: u64, txg: u64, tags: &mut Vec<[u8; 16]>| -> Result<(), Error> {
+            if tags.is_empty() {
+                return Ok(());
+            }
+            let count = tags.len() as u64;
+            fs.clear_extents(obj, start_block, start_block + count)?;
+            let val = encode_extent(addr, txg, tags);
+            tags.clear();
+            fs.apply(Op::Put(Key::new(obj, EXTENT, start_block), val))
+        };
         while let Some((obj, block)) = self.dirty.pop_first() {
             let Some(page) = self.pages.get_mut(&(obj, block)) else { continue };
             page.dirty = false;
@@ -632,10 +798,22 @@ impl<D: Disk> Fs<D> {
             self.clean.push_back(((obj, block), self.stamp));
             let addr = self.space.alloc(&mut self.dev)?;
             let ptr = self.dev.write(addr, self.txg, &mut sealed)?;
-            let mut val = [0u8; Ptr::LEN];
-            ptr.encode(&mut val);
-            self.apply(Op::Put(Key::new(obj, EXTENT, block), Val::new(&val)))?;
+            let contiguous = !run_tags.is_empty()
+                && obj == run_obj
+                && block == run_block + run_tags.len() as u64
+                && ptr.addr == run_addr + run_tags.len() as u64
+                && ptr.txg == run_txg
+                && run_tags.len() < MAX_EXTENT_RUN;
+            if !contiguous {
+                flush_run(self, run_obj, run_block, run_addr, run_txg, &mut run_tags)?;
+                run_obj = obj;
+                run_block = block;
+                run_addr = ptr.addr;
+                run_txg = ptr.txg;
+            }
+            run_tags.push(ptr.tag);
         }
+        flush_run(self, run_obj, run_block, run_addr, run_txg, &mut run_tags)?;
         self.evict();
         Ok(())
     }
@@ -1146,11 +1324,16 @@ impl<D: Disk> Fs<D> {
     fn page(&mut self, obj: u64, block: u64, fill: bool) -> Result<&mut Page, Error> {
         if !self.pages.contains_key(&(obj, block)) {
             let ptr = if fill {
-                let found =
-                    self.tree.get(&mut self.dev, &Key::new(obj, EXTENT, block), |v| (v.len() == Ptr::LEN).then(|| Ptr::decode(v)))?;
+                let found = self.tree.seek_le(&mut self.dev, &Key::new(obj, EXTENT, block), |k, v| {
+                    if k.obj != obj || k.kind != EXTENT {
+                        return Ok(None);
+                    }
+                    let Some((_, _, count)) = decode_extent(v) else { return Err(Error::Corrupt) };
+                    if block < k.off + count as u64 { Ok(Some(extent_ptr(v, (block - k.off) as usize))) } else { Ok(None) }
+                })?;
                 match found {
-                    Some(None) => return Err(Error::Corrupt),
-                    Some(Some(ptr)) => Some(ptr),
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(ptr)) => ptr,
                     None => None,
                 }
             } else {
@@ -1261,6 +1444,10 @@ impl<D: Disk> Fs<D> {
             if size < inode.size {
                 let keep = size.div_ceil(BLOCK as u64);
                 fs.drop_pages(id, keep);
+                // If an extent starts before `keep` and extends past `keep`, trim its tail.
+                if keep > 0 {
+                    fs.clear_extents(id, keep, keep + MAX_EXTENT_RUN as u64)?;
+                }
                 fs.apply(Op::DelRange(Key::new(id, EXTENT, keep), Key::new(id, EXTENT + 1, 0)))?;
                 let within = (size % BLOCK as u64) as usize;
                 if within != 0 {
@@ -1324,13 +1511,17 @@ impl<D: Disk> Fs<D> {
                             links.push((key.obj, id, kind));
                         }
                     }
-                    EXTENT if val.len() == Ptr::LEN => {
+                    EXTENT => {
+                        let (_, _, count) = decode_extent(val).ok_or(Error::Corrupt)?;
                         let (inode, _, last) = objects.get_mut(&key.obj).ok_or(Error::Corrupt)?;
-                        if inode.kind != Kind::File || key.off >= inode.size.div_ceil(BLOCK as u64) {
+                        let end = key.off.checked_add(count as u64).ok_or(Error::Corrupt)?;
+                        if inode.kind != Kind::File || end > inode.size.div_ceil(BLOCK as u64) || key.off < *last {
                             return Err(Error::Corrupt);
                         }
-                        *last = key.off;
-                        extents.push(Ptr::decode(val));
+                        *last = end;
+                        for i in 0..count {
+                            extents.push(extent_ptr(val, i));
+                        }
                     }
                     _ => return Err(Error::Corrupt),
                 },
