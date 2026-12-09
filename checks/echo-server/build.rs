@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 
 fn main() {
-    let idl = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../idl/protocols/sample/echo.idl");
+    let idl = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../../idl/protocols/sample/echo.idl");
     println!("cargo::rerun-if-changed={}", idl.display());
     let protocols = idlc::load(&[idl]).unwrap_or_else(|errs| {
         for e in errs {

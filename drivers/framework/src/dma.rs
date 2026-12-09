@@ -170,7 +170,15 @@ impl Dma {
         let block = mem::alloc(TABLE_BITS)?;
         let slot = free_slot().ok_or(sys::Error::NoMemory)?;
         sys::retype_io_space(block, TABLE_BITS, slots::SPACE, slot).inspect_err(|_| release_slot(slot))?;
-        sys::device_attach(granted(grant::IDENTITY), device.id, Cap(slot))?;
+        let devmgr_faults = sys::inspect_slot(slots::SPACE, slots::FIRST_GRANT + grant::DMA_FAULTS)
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.ty == sys::ObjectType::Notification);
+        if devmgr_faults {
+            sys::device_attach_noting(granted(grant::IDENTITY), device.id, Cap(slot), granted(grant::DMA_FAULTS))?;
+        } else {
+            sys::device_attach(granted(grant::IDENTITY), device.id, Cap(slot))?;
+        }
         Ok(Dma { space: Some(Cap(slot)), top: device.dma_top, free: Default::default() })
     }
 

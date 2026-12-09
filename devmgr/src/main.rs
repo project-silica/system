@@ -183,8 +183,9 @@ struct Running<'a> {
 /// each first serves, one each among those still bringing their devices
 /// up (more at once than there are bits is a machine of many devices
 /// starting together: the rest are taken as serving from their start).
-/// Bits 31 to 33 are [`silica_rt::END`], [`power::BUTTON`] and
-/// [`hotplug::HOTPLUG`].
+/// Bits 31 to 34 are [`silica_rt::END`], [`power::BUTTON`],
+/// [`hotplug::HOTPLUG`], and [`DMA_FAULT`].
+const DMA_FAULT: u64 = 1 << 34;
 const SERVING: u64 = ((1 << 23) - 1) << 40;
 
 struct Manager {
@@ -1331,6 +1332,9 @@ impl Manager {
             Grant::lend(service.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0));
         grants[silica_driver::grant::IDENTITY as usize] =
             Grant::badged(granted(GRANT_DEVICES), Rights::ALL, id as u64 | (id as u64 + 1) << 32);
+        if dma && self.info.dma_top != 0 {
+            grants[silica_driver::grant::DMA_FAULTS as usize] = Grant::badged(slots::EVENTS, Rights::WRITE, DMA_FAULT);
+        }
         // Its interrupt lines (none for a device that raises none).
         if lines != 0 {
             grants[silica_driver::grant::INTERRUPTS as usize] =
@@ -1904,6 +1908,9 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
             }
             if bits & hotplug::HOTPLUG != 0 {
                 m.slots_changed();
+            }
+            if bits & DMA_FAULT != 0 {
+                println!("devmgr: IOMMU refused a DMA access from a confined device");
             }
             if bits & SERVING != 0 {
                 m.serving(bits & SERVING);

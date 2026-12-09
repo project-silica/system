@@ -1878,8 +1878,9 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         .iter()
         .map(|s| s.keeps.then(|| Object::new(ObjectType::Frame, 12).unwrap_or_else(|_| fail!("no memory for {}'s page", s.name))))
         .collect();
-    // Where each service runs (its declaration's `cpu=`, or processor 0).
-    let placed = place(&services, root.parent.cpus as usize);
+    // Where each service runs (its declaration's `cpu=`, or spread across LLC domains).
+    let cpus = (root.parent.cpus as usize).min(info.cpu_llc.len());
+    let placed = place(&services, &info.cpu_llc[..cpus]);
     // Time for each service: one share of the processor it runs on
     // (processor time is a capability, and the service manager holds
     // every processor's). A program that makes many threads takes that
@@ -2349,7 +2350,8 @@ impl core::fmt::Display for Hex<'_> {
 /// The processor each of `services` runs on (`cpu=`, manifest.rs;
 /// `silica_proc::place`), saying so of one declared for a processor this
 /// machine does not have, which runs on processor 0.
-fn place(services: &[Service], cpus: usize) -> Vec<usize> {
+fn place(services: &[Service], cpu_llc: &[u16]) -> Vec<usize> {
+    let cpus = cpu_llc.len();
     let wanted: Vec<silica_proc::Placement> = services
         .iter()
         .map(|s| match s.cpu {
@@ -2357,7 +2359,7 @@ fn place(services: &[Service], cpus: usize) -> Vec<usize> {
             Cpu::Any => silica_proc::Placement::Any,
         })
         .collect();
-    let placed = silica_proc::place(&wanted, cpus);
+    let placed = silica_proc::place_by_llc(&wanted, cpu_llc);
     for (s, (_, missing)) in services.iter().zip(&placed) {
         if *missing {
             println!("init: {} is declared for a processor this machine does not have ({cpus}); it runs on processor 0", s.name);
