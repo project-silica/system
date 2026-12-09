@@ -4,6 +4,7 @@ use std::path::PathBuf;
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../idl/protocols/silica");
     let files: Vec<PathBuf> = [
+        "audio/device.idl",
         "device/manager.idl",
         "system/manager.idl",
         "input/device.idl",

@@ -254,6 +254,44 @@ struct Manager {
     tpm_mmio: Option<u64>,
     /// The machine's TPM and its driver.
     tpm: Option<Tpm>,
+    /// Hotplugged child devices published by bus drivers (e.g. USB HID under xHCI).
+    published: Vec<Published>,
+    /// Next synthetic device ID assigned to a published bus child (`>= CHILD_DEVICE_BASE`).
+    next_child_id: u32,
+}
+
+/// A hotplugged child device published by a bus driver (`publish`/`unpublish`).
+struct Published {
+    id: u32,
+    /// `Running::id` of the bus driver that owns this child (revoked when it ends).
+    owner: u64,
+    class: manager::Class,
+    driver: &'static str,
+    endpoint: Handle,
+    gone: Vec<(u64, u64, Handle)>,
+    opens: u64,
+}
+
+/// Synthetic device IDs for published bus children (distinct from PCI segment/bus/dev/fn).
+const CHILD_DEVICE_BASE: u32 = 0x8000_0001;
+/// Maximum live published children per bus driver (bounds devmgr CapSpace use).
+const MAX_CHILDREN_PER_BUS: usize = 32;
+
+fn child_driver_name(name: &str) -> &'static str {
+    match name {
+        "usbhid" => "usbhid",
+        "usbkbd" => "usbkbd",
+        "usbmouse" => "usbmouse",
+        "usbtablet" => "usbtablet",
+        "usbblk" => "usbblk",
+        "usbaudio" => "usbaudio",
+        "usbnet" => "usbnet",
+        _ => "usb-device",
+    }
+}
+
+fn may_publish_class(class: manager::Class) -> bool {
+    matches!(class, manager::Class::Input | manager::Class::Block | manager::Class::Audio | manager::Class::Network | manager::Class::Port)
 }
 
 /// The machine's TPM 2.0: a device the firmware's tables describe, with
@@ -299,6 +337,8 @@ fn scope_of(class: manager::Class) -> u64 {
         manager::Class::Entropy => scope::DEVICE_ENTROPY,
         manager::Class::Watchdog => scope::DEVICE_WATCHDOG,
         manager::Class::Tpm => scope::DEVICE_TPM,
+        manager::Class::Audio => scope::DEVICE_AUDIO,
+        manager::Class::Usb => scope::DEVICE_BUS,
         _ => 0,
     }
 }
@@ -333,15 +373,19 @@ fn function_of(id: u32, config: Config, config_frame: Cap) -> Function {
 /// class code describes, from what its specification says it is (a
 /// virtio entropy device reports "other").
 fn class_of(f: &Function) -> Option<manager::Class> {
-    match (f.class.0, f.vendor, f.device) {
+    match (f.class.0, f.class.1, f.class.2, f.vendor, f.device) {
         (0x01, ..) => Some(manager::Class::Block),
         (0x02, ..) => Some(manager::Class::Network),
         (0x03, ..) => Some(manager::Class::Display),
+        (0x04, ..) => Some(manager::Class::Audio),
         (0x07, ..) => Some(manager::Class::Port),
         (0x09, ..) => Some(manager::Class::Input),
-        (_, 0x1AF4, 0x1044) => Some(manager::Class::Entropy),
+        (0x0C, 0x03, 0x30, ..) => Some(manager::Class::Usb),
+        (_, _, _, 0x1AF4, 0x1044) => Some(manager::Class::Entropy),
+        // virtio-sound (PCI 1AF4:1059) may report class 0x04 or vendor/other.
+        (_, _, _, 0x1AF4, 0x1059) => Some(manager::Class::Audio),
         // Intel's 6300ESB watchdog (class "other system peripheral").
-        (_, 0x8086, 0x25AB) => Some(manager::Class::Watchdog),
+        (_, _, _, 0x8086, 0x25AB) => Some(manager::Class::Watchdog),
         _ => None,
     }
 }
@@ -364,7 +408,14 @@ impl manager::Server<Handle> for Manager {
             return manager::ListReply { devices: silica_idl_rt::Array::new(&self.listing), next: 0 };
         }
         let functions = &self.functions;
-        let of_class = self.running.iter().map(|r| (&functions[r.function], r.name)).filter(|(f, _)| class_of(f) == Some(class));
+        let pci_of_class = self
+            .running
+            .iter()
+            .map(|r| (functions[r.function].id, class_of(&functions[r.function]), r.name))
+            .filter(|(_, c, _)| *c == Some(class))
+            .map(|(id, _, driver)| (id, driver));
+        let child_of_class = self.published.iter().filter(|p| p.class == class).map(|p| (p.id, p.driver));
+        let of_class = pci_of_class.chain(child_of_class);
         // The service manager asked what watchdog there is, and there is
         // none: it knows (`tell_watchdog`).
         if class == manager::Class::Watchdog && of_class.clone().next().is_none() {
@@ -375,7 +426,7 @@ impl manager::Server<Handle> for Manager {
             of_class,
             from,
             |(_, driver)| paging::record(4 + 4 + paging::text(driver.len())),
-            |(f, driver)| listing.push(manager::Device { id: f.id, class, driver }),
+            |(id, driver)| listing.push(manager::Device { id, class, driver }),
         );
         manager::ListReply { devices: silica_idl_rt::Array::new(&self.listing), next }
     }
@@ -481,6 +532,39 @@ impl manager::Server<Handle> for Manager {
         }
         Ok(manager::DescribeReply { text: &self.described, next })
     }
+
+    fn publish(&mut self, class: manager::Class, driver: &str, endpoint: Handle) -> Result<manager::PublishReply, manager::Error> {
+        if !scope::has(self.caller, scope::DEVICE_BUS) || !may_publish_class(class) {
+            return Err(manager::Error::Refused);
+        }
+        let owner = self.caller & 0xFFFF_FFFF;
+        if !self.running.iter().any(|r| r.id == owner) {
+            return Err(manager::Error::Refused);
+        }
+        if self.published.iter().filter(|p| p.owner == owner).count() >= MAX_CHILDREN_PER_BUS {
+            return Err(manager::Error::NoRoom);
+        }
+        let id = self.next_child_id;
+        self.next_child_id = self.next_child_id.wrapping_add(1).max(CHILD_DEVICE_BASE);
+        let name = child_driver_name(driver);
+        self.published.push(Published { id, owner, class, driver: name, endpoint, gone: Vec::new(), opens: 0 });
+        self.changed_class(class);
+        Ok(manager::PublishReply { id })
+    }
+
+    fn unpublish(&mut self, id: u32) -> Result<manager::UnpublishReply, manager::Error> {
+        if !scope::has(self.caller, scope::DEVICE_BUS) {
+            return Err(manager::Error::Refused);
+        }
+        let owner = self.caller & 0xFFFF_FFFF;
+        let at = self.published.iter().position(|p| p.id == id && p.owner == owner).ok_or(manager::Error::NoSuchDevice)?;
+        let child = self.published.remove(at);
+        for (_, _, g) in child.gone {
+            let _ = sys::signal(g.cap());
+        }
+        self.changed_class(child.class);
+        Ok(manager::UnpublishReply {})
+    }
 }
 
 impl Manager {
@@ -488,7 +572,43 @@ impl Manager {
     /// `badge` makes of the driver's count of opens
     /// (`silica_protocols::driver_badge`).
     fn open_charged(&mut self, id: u32, gone: Option<Handle>, badge: impl Fn(u64) -> u64) -> Result<Handle, manager::Error> {
-        let (functions, caller) = (&self.functions, self.caller);
+        let caller = self.caller;
+        if id >= CHILD_DEVICE_BASE {
+            let child = self.published.iter_mut().find(|p| p.id == id).ok_or(manager::Error::NoSuchDevice)?;
+            if !scope::has(caller, scope_of(child.class)) {
+                return Err(manager::Error::Refused);
+            }
+            if child.opens >= silica_protocols::driver_badge::OPENS - 1 {
+                return Err(manager::Error::NoRoom);
+            }
+            let badge = badge(child.opens + 1);
+            let holder = silica_protocols::driver_badge::holder(badge);
+            if let Some(g) = &gone {
+                let object = |h: &Handle| sys::inspect_slot(slots::SPACE, h.cap().0).ok().flatten().map(|s| s.object);
+                let new = object(g);
+                child.gone.retain(|(c, _, old)| !(*c == caller && (new.is_some() && object(old) == new || !held(old))));
+                let (by_caller, by_holder) = child
+                    .gone
+                    .iter()
+                    .filter(|(c, _, _)| *c == caller)
+                    .fold((0, 0), |(a, b), (_, h, _)| (a + 1, b + usize::from(*h == holder)));
+                if by_caller >= GONE_PER_CALLER || by_holder >= GONE_PER_HOLDER {
+                    return Err(manager::Error::NoRoom);
+                }
+            }
+            let slot = free_slot().ok_or(manager::Error::NoRoom)?;
+            let rights = Rights(Rights::WRITE.0 | Rights::GRANT.0);
+            if sys::cap_derive(slots::SPACE, slot, child.endpoint.cap(), rights, badge).is_err() {
+                release_slot(slot);
+                return Err(manager::Error::NoRoom);
+            }
+            child.opens += 1;
+            if let Some(g) = gone {
+                child.gone.push((caller, holder, g));
+            }
+            return Ok(Handle::new(Cap(slot)));
+        }
+        let functions = &self.functions;
         let r = self.running.iter_mut().find(|r| functions[r.function].id == id).ok_or(manager::Error::NoSuchDevice)?;
         let class = class_of(&functions[r.function]);
         if !class.is_some_and(|c| scope_of(c) != 0 && scope::has(caller, scope_of(c))) {
@@ -1335,6 +1455,12 @@ impl Manager {
         if dma && self.info.dma_top != 0 {
             grants[silica_driver::grant::DMA_FAULTS as usize] = Grant::badged(slots::EVENTS, Rights::WRITE, DMA_FAULT);
         }
+        let next_run_id = self.next_id + 1;
+        if class_of(f) == Some(manager::Class::Usb) {
+            let bus_badge = CLIENTS | (scope::DEVICE_BUS << scope::SHIFT) | (next_run_id & 0xFFFF_FFFF);
+            grants[silica_driver::grant::BUS as usize] =
+                Grant::badged(granted(GRANT_ENDPOINT), Rights(Rights::WRITE.0 | Rights::GRANT.0), bus_badge);
+        }
         // Its interrupt lines (none for a device that raises none).
         if lines != 0 {
             grants[silica_driver::grant::INTERRUPTS as usize] =
@@ -1343,13 +1469,16 @@ impl Manager {
         grants[silica_driver::grant::CONFIG as usize] = Grant::lend(f.config_frame, Rights::READ);
         // A display: the framebuffer the firmware set up, if it is this
         // device's (its mode, and the BAR it starts at the first byte of).
+        // Non-GOP display drivers (e.g. `virtio-gpu`) run even when GOP belongs
+        // to another VGA controller.
         let mut display = [0u64; 3];
         let fb = self.info.framebuffer;
         if class_of(f) == Some(manager::Class::Display) && fb[0] != 0 {
             let bar = f.bars.iter().position(|b| b.is_some_and(|b| b.base == fb[0]));
             match bar {
                 Some(bar) => display = [fb[1] | fb[2] << 32, fb[3] | fb[4] << 32, bar as u64],
-                None => return Err("the firmware's framebuffer does not start a BAR of this display"),
+                None if driver == "fbdisplay" => return Err("the firmware's framebuffer does not start a BAR of this display"),
+                None => {}
             }
         }
         // What the driver may not change itself: the device answers memory
@@ -1532,6 +1661,10 @@ impl Manager {
     /// (its holder ended) is forgotten.
     fn changed(&mut self, index: usize) {
         let Some(class) = class_of(&self.functions[index]) else { return };
+        self.changed_class(class);
+    }
+
+    fn changed_class(&mut self, class: manager::Class) {
         self.watchers.retain(|(_, c, n)| *c != class || sys::signal(n.cap()).is_ok());
         self.watchdog_news |= class == manager::Class::Watchdog;
     }
@@ -1587,6 +1720,19 @@ impl Manager {
         // Its clients hear of it now, not on their next call.
         for (_, _, g) in r.gone {
             let _ = sys::signal(g.cap());
+        }
+        // Revoke any hotplugged child devices published by this bus driver.
+        let mut i = 0;
+        while i < self.published.len() {
+            if self.published[i].owner == r.id {
+                let child = self.published.remove(i);
+                for (_, _, g) in child.gone {
+                    let _ = sys::signal(g.cap());
+                }
+                self.changed_class(child.class);
+            } else {
+                i += 1;
+            }
         }
         self.changed(r.function);
         // `r.service` (`OwnedObject`) destroys the endpoint automatically on drop.
@@ -1798,6 +1944,8 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
         caller: 0,
         tpm_mmio: None,
         tpm: None,
+        published: Vec::new(),
+        next_child_id: CHILD_DEVICE_BASE,
     };
     m.enumerate()?;
     let table = m.table.clone();

@@ -222,8 +222,12 @@ pub mod grant {
     /// Optional write-only badged notification signalled by the kernel when
     /// the IOMMU refuses a DMA access from this device (owned by `devmgr`).
     pub const DMA_FAULTS: u64 = 10;
+    /// Optional `silica.device.Manager` endpoint badged with `DEVICE_BUS`,
+    /// granted only to bus host drivers (e.g. `xhci`) to publish/unpublish
+    /// hotplugged child devices.
+    pub const BUS: u64 = 11;
     /// How many grants a driver gets.
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
 }
 
 /// What can be wrong with a device or with what the driver was given.
@@ -278,6 +282,16 @@ pub const fn granted(n: u64) -> Cap {
 impl Device {
     /// The device this driver was started for, its registers mapped.
     pub fn take(info: &ProcessInfo) -> Result<Device, DeviceError> {
+        Device::take_inner(info, None)
+    }
+
+    /// Like [`Device::take`], mapping BAR `wc_bar` write-combining (for linear
+    /// framebuffers such as GOP), falling back to uncached if WC is refused.
+    pub fn take_wc(info: &ProcessInfo, wc_bar: usize) -> Result<Device, DeviceError> {
+        Device::take_inner(info, Some(wc_bar))
+    }
+
+    fn take_inner(info: &ProcessInfo, wc_bar: Option<usize>) -> Result<Device, DeviceError> {
         if (info.grants as usize) < grant::COUNT {
             return Err(DeviceError::NotADriver);
         }
@@ -295,7 +309,13 @@ impl Device {
         let mut bars = [None; 6];
         for (i, bar) in bars.iter_mut().enumerate() {
             if let Some(bits) = frame(grant::BAR0 + i as u64)? {
-                let at = mem::map(granted(grant::BAR0 + i as u64), bits, Rights(Rights::READ.0 | Rights::WRITE.0))?;
+                let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+                let at = if wc_bar == Some(i) {
+                    mem::map_wc(granted(grant::BAR0 + i as u64), bits, rw)
+                        .or_else(|_| mem::map(granted(grant::BAR0 + i as u64), bits, rw))?
+                } else {
+                    mem::map(granted(grant::BAR0 + i as u64), bits, rw)?
+                };
                 // SAFETY: the device's registers, just mapped, for as long
                 // as the program runs.
                 #[allow(unsafe_code)]
