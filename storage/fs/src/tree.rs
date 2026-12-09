@@ -156,6 +156,44 @@ impl Tree {
         self.seek_in(dev, self.root, key, 1, &|leaf, i| leaf.key(i))
     }
 
+    /// The last item at or before `key`, transformed by `take`.
+    pub fn seek_le<D: Disk, T>(&mut self, dev: &mut Dev<D>, key: &Key, take: impl Fn(&Key, &[u8]) -> T) -> Result<Option<T>, Error> {
+        self.seek_le_in(dev, self.root, key, 1, &take)
+    }
+
+    fn seek_le_in<D: Disk, T>(
+        &mut self,
+        dev: &mut Dev<D>,
+        at: Child,
+        key: &Key,
+        depth: usize,
+        take: &impl Fn(&Key, &[u8]) -> T,
+    ) -> Result<Option<T>, Error> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Corrupt);
+        }
+        let first = match self.node(dev, at)? {
+            Node::Leaf(leaf) => {
+                let idx = match leaf.search(key) {
+                    Ok(i) => Some(i),
+                    Err(i) => i.checked_sub(1),
+                };
+                return Ok(idx.map(|i| take(&leaf.key(i), leaf.val(i))));
+            }
+            Node::Inner(inner) => inner.child_for(key),
+        };
+        for i in (0..=first).rev() {
+            let kid = match self.node(dev, at)? {
+                Node::Inner(inner) => inner.kids[i],
+                Node::Leaf(_) => return Err(Error::Corrupt),
+            };
+            if let Some(found) = self.seek_le_in(dev, kid, key, depth + 1, take)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     fn seek_in<D: Disk, T>(
         &mut self,
         dev: &mut Dev<D>,

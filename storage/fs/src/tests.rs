@@ -989,3 +989,63 @@ fn a_version_2_volume_is_mounted_as_it_is() {
     assert!(fs.lookup(dir, "new0").is_ok() && fs.lookup(dir, "new1").is_ok());
     assert_eq!(fs.lookup(dir, &names[0]), Err(Error::NotFound));
 }
+
+#[test]
+fn extent_runs_coalesce_split_and_truncate() {
+    let (ram, mut fs) = format(2048);
+    let f = fs.create(ROOT, "big", Kind::File, 1).unwrap();
+    // Write 100 contiguous blocks (400 KiB) in one transaction -> coalesced into 2 runs (60 + 40).
+    let mut expected = vec![0u8; 100 * BLOCK];
+    for b in 0..100usize {
+        expected[b * BLOCK..(b + 1) * BLOCK].fill((b as u8).wrapping_mul(7).wrapping_add(1));
+    }
+    fs.write(f, 0, &expected, 2).unwrap();
+    fs.checkpoint_now().unwrap();
+    let a = fs.audit(true).unwrap();
+    assert_eq!(a.data_blocks, 100);
+    // 100 blocks as single-block items required 2+ leaves; coalesced into 2 runs fits in 1 leaf.
+    assert_eq!(a.tree_blocks, 1, "100 contiguous blocks should fit in one leaf via extent runs");
+
+    // Overwrite 1 block in the middle of the first 60-block run (splits into [0..10), [10..11), [11..60)).
+    let mid = [0xEEu8; BLOCK];
+    expected[10 * BLOCK..11 * BLOCK].copy_from_slice(&mid);
+    fs.write(f, (10 * BLOCK) as u64, &mid, 3).unwrap();
+    fs.sync().unwrap();
+    fs.audit(true).unwrap();
+
+    // Multi-block overwrite spanning across the split boundary (blocks 8..15).
+    let span = vec![0x5Au8; 7 * BLOCK];
+    expected[8 * BLOCK..15 * BLOCK].copy_from_slice(&span);
+    fs.write(f, (8 * BLOCK) as u64, &span, 4).unwrap();
+    fs.sync().unwrap();
+    fs.audit(true).unwrap();
+
+    // Remount from disk (replaying log) and verify every byte.
+    drop(fs);
+    let mut fs = mount(&ram).unwrap();
+    fs.audit(true).unwrap();
+    let mut got = vec![0u8; expected.len()];
+    assert_eq!(fs.read(f, 0, &mut got).unwrap(), expected.len());
+    assert_eq!(got, expected);
+
+    // Truncate in the middle of the second run (to 25 blocks + 123 bytes).
+    let new_len = 25 * BLOCK + 123;
+    fs.truncate(f, new_len as u64, 5).unwrap();
+    fs.sync().unwrap();
+    fs.audit(true).unwrap();
+    drop(fs);
+
+    let mut fs = mount(&ram).unwrap();
+    fs.audit(true).unwrap();
+    let mut got2 = vec![0u8; new_len];
+    assert_eq!(fs.read(f, 0, &mut got2).unwrap(), new_len);
+    assert_eq!(got2, expected[..new_len]);
+
+    // Grow back by 1 block and confirm tail of block 25 was zeroed.
+    fs.truncate(f, (26 * BLOCK) as u64, 6).unwrap();
+    let mut tail = vec![0xFFu8; BLOCK - 123];
+    assert_eq!(fs.read(f, new_len as u64, &mut tail).unwrap(), BLOCK - 123);
+    assert!(tail.iter().all(|&b| b == 0));
+    fs.sync().unwrap();
+    fs.audit(true).unwrap();
+}
