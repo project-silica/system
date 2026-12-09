@@ -219,8 +219,11 @@ pub mod grant {
     pub const CONFIG: u64 = 3;
     /// Its first BAR; the others follow.
     pub const BAR0: u64 = 4;
+    /// Optional write-only badged notification signalled by the kernel when
+    /// the IOMMU refuses a DMA access from this device (owned by `devmgr`).
+    pub const DMA_FAULTS: u64 = 10;
     /// How many grants a driver gets.
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
 }
 
 /// What can be wrong with a device or with what the driver was given.

@@ -1250,16 +1250,45 @@ pub enum Placement {
 /// on a machine of one), so what the declarations let go is spread over
 /// what processor 0, where everything else runs, does not.
 pub fn place(wanted: &[Placement], cpus: usize) -> Vec<(usize, bool)> {
-    let mut next = 1;
+    place_by_llc(wanted, &silica_rt::alloc::vec![0u16; cpus])
+}
+
+/// Like [`place`], spreading `Placement::Any` services across distinct
+/// last-level cache domains (`cpu_llc[0..cpus]`) before reusing a domain,
+/// while keeping processor 0 reserved for fixed placements when `cpus > 1`.
+pub fn place_by_llc(wanted: &[Placement], cpu_llc: &[u16]) -> Vec<(usize, bool)> {
+    let cpus = cpu_llc.len();
+    // Build a spread order over 1..cpus that visits one CPU per distinct LLC
+    // domain per pass (falls back to 1..cpus when all CPUs share an LLC).
+    let mut order: Vec<usize> = Vec::new();
+    if cpus > 1 {
+        let mut buckets: Vec<(u16, Vec<usize>)> = Vec::new();
+        for (cpu, &llc) in cpu_llc.iter().enumerate().skip(1) {
+            if let Some(b) = buckets.iter_mut().find(|(id, _)| *id == llc) {
+                b.1.push(cpu);
+            } else {
+                buckets.push((llc, silica_rt::alloc::vec![cpu]));
+            }
+        }
+        let max_len = buckets.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+        for round in 0..max_len {
+            for (_, v) in &buckets {
+                if let Some(&cpu) = v.get(round) {
+                    order.push(cpu);
+                }
+            }
+        }
+    }
+    let mut next = 0usize;
     wanted
         .iter()
         .map(|w| match *w {
             Placement::Fixed(n) if (n as usize) < cpus => (n as usize, false),
             Placement::Fixed(_) => (0, true),
-            Placement::Any if cpus <= 1 => (0, false),
+            Placement::Any if order.is_empty() => (0, false),
             Placement::Any => {
-                let c = next;
-                next = if next + 1 < cpus { next + 1 } else { 1 };
+                let c = order[next];
+                next = (next + 1) % order.len();
                 (c, false)
             }
         })
@@ -1268,7 +1297,7 @@ pub fn place(wanted: &[Placement], cpus: usize) -> Vec<(usize, bool)> {
 
 #[cfg(test)]
 mod placement {
-    use super::{Placement as P, place};
+    use super::{Placement as P, place, place_by_llc};
 
     #[test]
     fn named_processors_are_kept_missing_ones_fall_back_and_any_is_spread_past_the_first() {
@@ -1278,5 +1307,13 @@ mod placement {
         assert_eq!(place(&[P::Any, P::Any, P::Any], 3), [(1, false), (2, false), (1, false)]);
         // One processor: everything on it, a named other one said to be missing.
         assert_eq!(place(&[P::Any, P::Fixed(1)], 1), [(0, false), (0, true)]);
+    }
+
+    #[test]
+    fn any_spreads_across_distinct_llc_domains_first() {
+        // Two 4-core LLC domains: CPUs 0..4 on LLC 0, CPUs 4..8 on LLC 1.
+        let llc = [0, 0, 0, 0, 1, 1, 1, 1];
+        let got: crate::Vec<usize> = place_by_llc(&[P::Any, P::Any, P::Any, P::Any], &llc).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(got, [1, 4, 2, 5]);
     }
 }
