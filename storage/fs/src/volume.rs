@@ -427,7 +427,9 @@ impl<D: Disk> Fs<D> {
                 found.push(sb);
             }
         }
-        found.sort_by_key(|sb| core::cmp::Reverse(sb.txg));
+        if found.len() == 2 && found[1].txg > found[0].txg {
+            found.swap(0, 1);
+        }
         let mut last = if locked { Error::Locked } else { Error::Corrupt };
         for sb in found {
             // The key of this superblock's volume (the other may be of

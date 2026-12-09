@@ -156,7 +156,5 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.e1000e]
 opt-level = 3
-[profile.release.package.fsd]
-opt-level = 3
 [profile.release.package.fsbench]
 opt-level = 3
