@@ -33,11 +33,15 @@ mod keeper;
 mod store;
 
 use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use keeper::Remote;
 use silica_block::client::Disk;
 use silica_block::partitions;
+use silica_formats::slots::Booted;
 use silica_fs::{Config, Error as FsError, Fs, ROOT, Slot};
 use silica_fs_serve::{Host, Server, dir_error};
 use silica_idl_rt::CapList;
@@ -45,7 +49,7 @@ use silica_protocols::device::manager;
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::seal::Error as SealError;
 use silica_rt::ipc::{Channel, Events, Handle, free_slot, release_slot, serve_events};
-use silica_rt::mem::Object;
+use silica_rt::mem::{Lent, Object};
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
 use store::Store;
@@ -53,10 +57,12 @@ use store::Store;
 silica_rt::main!(main);
 
 /// Grants: the service's endpoint, the block server, the device manager
-/// (to hear of disks), the volume's key holder (`keeper::SEAL`).
+/// (to hear of disks), the volume's key holder (`keeper::SEAL`), and
+/// `boot.slot` (when booted from an installed disk).
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const PARTITIONS: Cap = Cap(slots::FIRST_GRANT + 1);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 2);
+const BOOTED: u64 = slots::FIRST_GRANT + 4;
 
 const NO_PARTITION: &str = "no disk has a Silica data partition";
 const LOCKED: &str = "the volume on the data partition is sealed to another key; it is left as it is";
@@ -71,6 +77,7 @@ const DATA: &str = "53494c49-4341-4653-8000-646174615f31";
 /// The machine's volume, when it is mounted.
 struct Machine {
     fs: Option<Fs<Store>>,
+    booted: Option<Booted>,
 }
 
 impl Host for Machine {
@@ -110,7 +117,7 @@ impl Host for Machine {
             return Err(DirError::AlreadyExists);
         }
         let key: &[u8; 32] = key.try_into().map_err(|_| DirError::WrongKey)?;
-        match volume(Some(key)) {
+        match volume(Some(key), self.booted) {
             Ok(fs) => {
                 self.fs = Some(fs);
                 Ok(())
@@ -124,17 +131,61 @@ impl Host for Machine {
     }
 }
 
+/// Read a fixed-length file lent read-only by `init` (`files = [...]`).
+fn boot_slot() -> Option<Booted> {
+    let info = sys::inspect_slot(slots::SPACE, BOOTED).ok().flatten().filter(|s| s.ty == ObjectType::Frame)?;
+    let lent = Lent::map(Cap(BOOTED), info.bits, Rights::READ).ok()?;
+    let mut out = vec![0u8; Booted::LEN];
+    (lent.region().len() >= Booted::LEN).then(|| lent.region().read_bytes(0, &mut out))?;
+    Booted::decode(&out)
+}
+
+/// Format a 16-byte GPT GUID in the same lowercase text form as `partitions`.
+fn format_guid(g: &[u8; 16]) -> String {
+    let le32 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+    let le16_1 = u16::from_le_bytes([g[4], g[5]]);
+    let le16_2 = u16::from_le_bytes([g[6], g[7]]);
+    format!(
+        "{le32:08x}-{le16_1:04x}-{le16_2:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]
+    )
+}
+
 /// The data partition, if the machine has one.
-fn data_partition() -> Result<u32, &'static str> {
+///
+/// When booted from an installed disk (`boot.slot` carries that disk's GPT
+/// GUID), only the `DATA` partition on that disk is accepted; if two disks
+/// carry the same GUID, neither is mounted (fail closed). When booted from a
+/// live image without `boot.slot`, the first `DATA` partition is used.
+fn data_partition(booted: Option<Booted>) -> Result<u32, &'static str> {
     let mut server = partitions::Client::<Channel, Handle>::from(Channel::new(PARTITIONS));
+    let want_guid = booted.map(|b| format_guid(&b.disk));
+    let mut matched: Option<(u32, u32)> = None;
     let mut from = 0;
     loop {
         let page = server.list(from).map_err(|_| "the block server does not answer")?;
-        if let Some(p) = page.partitions.iter().find(|p| p.kind.eq_ignore_ascii_case(DATA)) {
-            return Ok(p.id);
+        for p in page.partitions.iter() {
+            if !p.kind.eq_ignore_ascii_case(DATA) {
+                continue;
+            }
+            match &want_guid {
+                None => return Ok(p.id),
+                Some(want) => {
+                    if !p.disk_guid.eq_ignore_ascii_case(want) {
+                        continue;
+                    }
+                    match matched {
+                        None => matched = Some((p.disk, p.id)),
+                        Some((disk, _)) if disk != p.disk => {
+                            return Err("two disks carry the GUID of the disk the system booted from; neither is mounted");
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
         }
         if page.next == 0 || page.next <= from {
-            return Err(NO_PARTITION);
+            return matched.map(|(_, id)| id).ok_or(NO_PARTITION);
         }
         from = page.next;
     }
@@ -150,8 +201,8 @@ fn data_partition() -> Result<u32, &'static str> {
 /// sealed to this machine's key, or, on an image that says so (`clear`),
 /// to none; a sealed machine never takes a volume in the clear for its
 /// own, or whoever can write the disk could give it one.
-fn volume(recovery: Option<&[u8; 32]>) -> Result<Fs<Store>, &'static str> {
-    let id = data_partition()?;
+fn volume(recovery: Option<&[u8; 32]>, booted: Option<Booted>) -> Result<Fs<Store>, &'static str> {
+    let id = data_partition(booted)?;
     let disk = Disk::open_partition(PARTITIONS, id).map_err(|_| "the data partition cannot be opened")?;
     let mut store = Store::new(disk)?;
     // The engine's share of the memory the service was started with
@@ -238,7 +289,7 @@ impl Service {
     /// are still on their way has none yet, which is said only when
     /// `first`; whoever watches the root hears when it comes.
     fn mount(&mut self, first: bool) {
-        match volume(None) {
+        match volume(None, self.0.host.booted) {
             Ok(fs) => {
                 self.0.host.fs = Some(fs);
                 self.0.changed(ROOT);
@@ -264,7 +315,8 @@ fn main(_info: &'static ProcessInfo) -> i64 {
             release_slot(slot);
         }
     }
-    let mut service = Service(Server::new(Machine { fs: None }, ENDPOINT));
+    let booted = boot_slot();
+    let mut service = Service(Server::new(Machine { fs: None, booted }, ENDPOINT));
     service.mount(true);
     serve_events(ENDPOINT, changed.cap(), &mut service)
 }

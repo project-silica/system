@@ -146,6 +146,7 @@ version = "0.0.0"
 dependencies = [
  "silica-block",
  "silica-crypto",
+ "silica-formats",
  "silica-fs",
  "silica-fs-serve",
  "silica-idl-rt",
