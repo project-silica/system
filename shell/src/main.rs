@@ -509,6 +509,8 @@ impl Shell {
                     (devices::Class::Input, "input"),
                     (devices::Class::Entropy, "entropy"),
                     (devices::Class::Port, "port"),
+                    (devices::Class::Audio, "audio"),
+                    (devices::Class::Usb, "usb"),
                 ] {
                     let mut from = 0;
                     while let Ok(r) = self.devices.list(class, from) {

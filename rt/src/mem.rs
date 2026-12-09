@@ -419,6 +419,15 @@ pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
     Ok(at)
 }
 
+/// Map a device `frame`, of `2^bits` bytes, write-combining (`MAP_WRITE_COMBINE`)
+/// with `rights`, for linear framebuffers.
+pub fn map_wc(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
+    let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
+    let at = reserve(size, size.min(1 << sys::LARGE_BITS)).ok_or(Error::NoMemory)?;
+    sys::map_wc(slots::ASPACE, frame, at, rights)?;
+    Ok(at)
+}
+
 /// Memory of this program's own: a frame of `2^bits` bytes from its
 /// Untyped, mapped readable and writable, zeroed. Unmapped and returned to
 /// the program's Untyped when dropped.

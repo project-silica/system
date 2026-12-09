@@ -14,6 +14,8 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `queue`: zero-copy `silica_queue` shared-memory submission/completion ring client & provider.
 - `crypto`: audited `no_std` ChaCha20-Poly1305, X25519, BLAKE2s, SHA-256/HMAC, and Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`).
 - `inet`: zero-alloc Ethernet/ARP/IPv4/ICMP/UDP/DHCP/SNTP/TCP wire parsers, TCP state machine, and `net.config` settings parser (`inet/fuzz/`).
+- `audio` (`silica-audio`): `silica.audio.Device` shared PCM ring geometry & validation helpers.
+- `input` (`silica-input`): `silica.input.Device` v3 tagged 8-byte keyboard/pointer/tablet event codec.
 - `net`: `silica.net.Device` class framework & `silica.net.Tcp` client library (`net/fuzz/`).
 - `storage/block`: `silica.block.Device` class framework & block client library.
 - `console/grid`: terminal cell grid & text rendering logic.
@@ -51,9 +53,9 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `drivers/virtio-rogue`: hostile driver for IOMMU DMA & interrupt-remapping confinement tests (`harness`).
 - `remote-rogue`: hostile stand-in for `remote` (`check:`), proving a compromised remote holds only its owners' minted authority.
 
-### Test & Benchmark Workloads
-- `hello`, `echo-server`, `echo-client`, `trial-server`, `trial-client`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
-- `blkcheck`, `blkload`, `partcheck`, `netcheck`, `netload`, `netfault`, `tcphog`, `endhog` (asked to end, faults for ever: the service manager still ends it on its time), `svcload`, `entropycheck`, `fscheck`, `fsbench` (the filesystem as a program sees it, by the Linux baseline's sequences: `fs_*` in `tools/bench.sh`), `tpmcheck`, `volcheck`, `pkgcheck`, `hostedcheck` (runs `hosted/programs`: an unmodified Rust std program and a C program, sandboxed, with a directory revoked mid-run), `wasicheck` (runs `wasi/programs` under `wasi`: escapes, read-only grants, revocation mid-run, memory exhaustion, forged handles): storage, filesystem, network, fault-recovery, restart, and adversarial workload tests.
+### Test & Benchmark Workloads (`checks/`, `stress`, `systest`, `hostedcheck`, `wasicheck`)
+- `checks/{hello,echo-server,echo-client,trial-server,trial-client}`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
+- `checks/{blkcheck,blkload,partcheck,netcheck,netload,netfault,tcphog,endhog,svcload,entropycheck,fscheck,fsbench,tpmcheck,volcheck,pkgcheck,remote-rogue}`, `hostedcheck`, `wasicheck`: storage, filesystem (`fs_*` benchmarks), network, fault-recovery, restart, sandbox, and adversarial workload tests.
 
 ## Local Checks
 

@@ -355,6 +355,13 @@ name = "silica-abi"
 version = "0.0.0"
 
 [[package]]
+name = "silica-audio"
+version = "0.0.0"
+dependencies = [
+ "silica-protocols",
+]
+
+[[package]]
 name = "silica-block"
 version = "0.0.0"
 dependencies = [
@@ -424,6 +431,13 @@ name = "silica-inet"
 version = "0.0.0"
 dependencies = [
  "silica-crypto",
+]
+
+[[package]]
+name = "silica-input"
+version = "0.0.0"
+dependencies = [
+ "silica-protocols",
 ]
 
 [[package]]

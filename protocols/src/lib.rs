@@ -25,6 +25,11 @@
 //! `manager::Client::<Channel, Handle>::from(Channel::new(cap))`.
 #![no_std]
 
+/// `silica.audio.Device`.
+pub mod audio {
+    include!(concat!(env!("OUT_DIR"), "/silica_audio_device.rs"));
+}
+
 /// `silica.device.Manager`.
 pub mod device {
     include!(concat!(env!("OUT_DIR"), "/silica_device_manager.rs"));
@@ -183,6 +188,11 @@ pub mod scope {
     pub const DEVICE_DELEGATE: u64 = 1 << 9;
     /// `silica.device.Manager`: `list`, `open` and `watch` of TPM 2.0 devices.
     pub const DEVICE_TPM: u64 = 1 << 10;
+    /// `silica.device.Manager`: `list`, `open` and `watch` of audio devices.
+    pub const DEVICE_AUDIO: u64 = 1 << 11;
+    /// `silica.device.Manager`: `publish` and `unpublish` hotplugged child
+    /// devices (granted only to bus host drivers such as `xhci`).
+    pub const DEVICE_BUS: u64 = 1 << 12;
 
     /// `silica.block.Partitions`: `list`.
     pub const PARTITIONS_LIST: u64 = 1 << 0;
@@ -294,6 +304,8 @@ pub mod scope {
                 ("list", DEVICE_LIST),
                 ("delegate", DEVICE_DELEGATE),
                 ("tpm", DEVICE_TPM),
+                ("audio", DEVICE_AUDIO),
+                ("bus", DEVICE_BUS),
             ],
             "silica.block.Partitions" => &[("list", PARTITIONS_LIST), ("open", PARTITIONS_OPEN)],
             "silica.fs.Directory" => {

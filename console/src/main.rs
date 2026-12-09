@@ -377,12 +377,25 @@ fn input_ring() -> Option<(Consumer<8>, Memory)> {
 }
 
 /// The keyboard, connected: its ring and the notification it signals.
+/// Skips pointer-only devices (`Kind::Pointer`, `Kind::Tablet`) so a mouse
+/// hotplugged ahead of a keyboard does not steal the local console.
 fn keyboard(devices: &mut manager::Client<Channel, Handle>, note: Cap) -> Option<(Consumer<8>, Memory, Handle)> {
-    let driver = open(devices, manager::Class::Input, note, KEYBOARD_GONE)?;
-    let mut kb = input::Client::<Channel, Handle>::from(Channel::within(driver.cap(), silica_rt::ipc::DRIVER_CALL_LIMIT));
-    let (consumer, ring) = input_ring()?;
-    kb.connect(lend(ring.frame(), Rights(3), 0)?, lend(note, Rights::WRITE, KEYS)?).ok()?;
-    Some((consumer, ring, driver))
+    let ids: silica_rt::alloc::vec::Vec<u32> = devices.list(manager::Class::Input, 0).ok()?.devices.iter().map(|d| d.id).collect();
+    for id in ids {
+        let gone = lend(note, Rights::WRITE, KEYBOARD_GONE)?;
+        let Ok(opened) = devices.open(id, Some(gone)) else { continue };
+        let driver = opened.driver;
+        let mut kb = input::Client::<Channel, Handle>::from(Channel::within(driver.cap(), silica_rt::ipc::DRIVER_CALL_LIMIT));
+        let Ok(desc) = kb.describe() else { continue };
+        if !matches!(desc.kind, input::Kind::Keyboard | input::Kind::Composite) {
+            continue;
+        }
+        let (consumer, ring) = input_ring()?;
+        if kb.connect(lend(ring.frame(), Rights(3), 0)?, lend(note, Rights::WRITE, KEYS)?).is_ok() {
+            return Some((consumer, ring, driver));
+        }
+    }
+    None
 }
 
 /// The console port, connected: its ring, and the driver it came from.

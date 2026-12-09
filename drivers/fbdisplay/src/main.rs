@@ -13,8 +13,11 @@
 #![no_main]
 
 use silica_driver::{Device, DeviceError, framebuffer, grant, granted};
-use silica_idl_rt::CapList;
-use silica_protocols::display::device::{self, AttachReply, Error, Format, Mode, ModeReply, PresentReply, Rect};
+use silica_idl_rt::{Array, CapList};
+use silica_protocols::display::device::{
+    self, AttachOutputReply, AttachReply, Error, Format, Mode, ModeReply, Output, OutputsReply, PresentOutputReply, PresentReply, Rect,
+    SetCursorReply,
+};
 use silica_rt::ipc::{Handle, serve};
 use silica_rt::mem;
 use silica_rt::mmio::Mmio;
@@ -25,6 +28,8 @@ silica_rt::main!(main);
 
 struct Display {
     mode: Mode,
+    /// Single output descriptor returned by `outputs` (version 3).
+    output: [Output; 1],
     /// Pixels from the start of one row of the framebuffer to the next.
     stride: u32,
     framebuffer: Mmio,
@@ -89,6 +94,51 @@ impl device::Server<Handle> for Display {
         }
         Ok(PresentReply {})
     }
+
+    fn outputs<'a>(&'a mut self) -> OutputsReply<'a> {
+        OutputsReply { outputs: Array::new(&self.output) }
+    }
+
+    fn attach_output(&mut self, output: u32, pixels: Handle) -> Result<AttachOutputReply, Error> {
+        if output != 0 {
+            return Err(Error::NoSuchOutput);
+        }
+        self.attach(pixels)?;
+        Ok(AttachOutputReply {})
+    }
+
+    fn present_output(
+        &mut self,
+        output: u32,
+        rect: Rect,
+        offset: u64,
+        stride: u32,
+        done: Option<Handle>,
+    ) -> Result<PresentOutputReply, Error> {
+        if output != 0 {
+            return Err(Error::NoSuchOutput);
+        }
+        self.present(rect, offset, stride)?;
+        if let Some(n) = done {
+            let _ = sys::signal(n.cap());
+        }
+        Ok(PresentOutputReply {})
+    }
+
+    fn set_cursor(
+        &mut self,
+        output: u32,
+        _pixels: Option<Handle>,
+        _x: i32,
+        _y: i32,
+        _hot_x: u32,
+        _hot_y: u32,
+    ) -> Result<SetCursorReply, Error> {
+        if output != 0 {
+            return Err(Error::NoSuchOutput);
+        }
+        Ok(SetCursorReply {})
+    }
 }
 
 fn main(info: &ProcessInfo) -> i64 {
@@ -102,8 +152,8 @@ fn main(info: &ProcessInfo) -> i64 {
 }
 
 fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
-    let device = Device::take(info)?;
     let (size, layout, bar) = (info.args[5], info.args[6], info.args[7] as usize);
+    let device = Device::take_wc(info, bar)?;
     let (width, height, stride) = (size as u32, (size >> 32) as u32, layout as u32);
     let format = match layout >> 32 {
         1 => Format::Rgbx,
@@ -117,8 +167,10 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     if framebuffer::byte_end(0, stride, height, stride).is_none_or(|end| end > framebuffer.len() as u64) {
         return Err(DeviceError::Protocol("the framebuffer does not fit its BAR"));
     }
-    println!("fbdisplay: {width}x{height}, {stride} pixels a row");
-    let mut display = Display { mode: Mode { width, height, format }, stride, framebuffer, attached: None, attacher: 0, caller: 0 };
+    println!("fbdisplay: {width}x{height}, {stride} pixels a row (WC)");
+    let mode = Mode { width, height, format };
+    let output = [Output { id: 0, mode: mode.clone(), x: 0, y: 0, refresh_mhz: 60_000, connected: true }];
+    let mut display = Display { mode, output, stride, framebuffer, attached: None, attacher: 0, caller: 0 };
     serve(granted(grant::SERVICE), |badge, request, caps: CapList<Handle>, reply, reply_caps| {
         display.caller = badge;
         device::dispatch(&mut display, request, caps, reply, reply_caps)
