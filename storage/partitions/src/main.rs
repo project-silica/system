@@ -50,6 +50,7 @@ struct Part {
     blocks: u64,
     kind: String,
     name: String,
+    disk_guid: String,
 }
 
 struct Server {
@@ -98,15 +99,16 @@ fn table(id: u32) -> Result<Vec<Part>, &'static str> {
     };
     // The table from one copy of the header: `Ok(None)` when that copy is
     // not there at all.
-    let copy = |disk: &mut Disk, at: u64| -> Result<Option<Vec<gpt::Entry>>, &'static str> {
+    let copy = |disk: &mut Disk, at: u64| -> Result<Option<(String, Vec<gpt::Entry>)>, &'static str> {
         let Some(header) = gpt::header_at(&read(disk, at, bs)?, disk_blocks, at)? else { return Ok(None) };
         let entries = read(disk, header.entries_at, header.entries_len())?;
-        gpt::entries(&header, &entries, |i, why| println!("partitions: disk {id:#x}: entry {i} left out: {why}")).map(Some)
+        let parts = gpt::entries(&header, &entries, |i, why| println!("partitions: disk {id:#x}: entry {i} left out: {why}"))?;
+        Ok(Some((gpt::guid(&header.disk_guid), parts)))
     };
     // The primary copy, else the backup at the disk's last block (a torn
     // write or a damaged first block leaves the backup whole: the table is
     // there twice for this).
-    let parts = match copy(&mut disk, 1) {
+    let (disk_guid, parts) = match copy(&mut disk, 1) {
         Ok(Some(p)) => p,
         primary => match copy(&mut disk, disk_blocks.saturating_sub(1).max(1)) {
             Ok(Some(p)) => {
@@ -125,7 +127,15 @@ fn table(id: u32) -> Result<Vec<Part>, &'static str> {
     Ok(parts
         .into_iter()
         .filter(|e| e.index <= 0xFF)
-        .map(|e| Part { id: id << 8 | e.index as u32, disk: id, first: e.first, blocks: e.blocks, kind: e.kind, name: e.name })
+        .map(|e| Part {
+            id: id << 8 | e.index as u32,
+            disk: id,
+            first: e.first,
+            blocks: e.blocks,
+            kind: e.kind,
+            name: e.name,
+            disk_guid: disk_guid.clone(),
+        })
         .collect())
 }
 
@@ -169,8 +179,22 @@ impl Server {
             paging::part(
                 &self.parts,
                 req.from,
-                |p| paging::record(4 + 4 + 8 + 8 + paging::text(p.kind.len()) + paging::text(p.name.len())),
-                |p| page.push(Partition { id: p.id, disk: p.disk, first: p.first, blocks: p.blocks, kind: &p.kind, name: &p.name }),
+                |p| {
+                    paging::record(
+                        4 + 4 + 8 + 8 + paging::text(p.kind.len()) + paging::text(p.name.len()) + paging::text(p.disk_guid.len()),
+                    )
+                },
+                |p| {
+                    page.push(Partition {
+                        id: p.id,
+                        disk: p.disk,
+                        first: p.first,
+                        blocks: p.blocks,
+                        kind: &p.kind,
+                        name: &p.name,
+                        disk_guid: &p.disk_guid,
+                    })
+                },
             )
         } else {
             0

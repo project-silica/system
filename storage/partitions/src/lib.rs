@@ -33,6 +33,8 @@ pub struct Header {
     /// The blocks partitions may use, first and last.
     pub first_usable: u64,
     pub last_usable: u64,
+    /// The disk's GPT GUID (UEFI 2.10, section 5.3.2, offset 56).
+    pub disk_guid: [u8; 16],
 }
 
 impl Header {
@@ -119,7 +121,9 @@ pub fn header(block: &[u8], disk_blocks: u64) -> Result<Option<Header>, &'static
     if first_usable > last_usable || last_usable >= disk_blocks {
         return Err("its GPT's usable blocks lie outside the disk");
     }
-    Ok(Some(Header { entries_at: le64(block, 72), count, entry_bytes, entries_crc: le32(block, 88), first_usable, last_usable }))
+    let mut disk_guid = [0u8; 16];
+    disk_guid.copy_from_slice(&block[56..72]);
+    Ok(Some(Header { entries_at: le64(block, 72), count, entry_bytes, entries_crc: le32(block, 88), first_usable, last_usable, disk_guid }))
 }
 
 /// [`header`] for the copy read from block `at`: the primary (block 1) or

@@ -13,6 +13,7 @@ publish.workspace = true
 [package.metadata.silica.service]
 provides = "silica.fs.Directory"
 needs = ["silica.block.Partitions:list+open", "silica.device.Manager:list", "silica.fs.Seal:seal"]
+files = ["boot.slot"]
 memory = 24
 start = "boot"
 restart = "always"
@@ -27,6 +28,7 @@ bench = false
 silica-rt = { workspace = true }
 silica-block = { workspace = true }
 silica-crypto = { workspace = true }
+silica-formats = { workspace = true }
 silica-fs = { workspace = true }
 silica-fs-serve = { workspace = true }
 silica-protocols = { workspace = true }
