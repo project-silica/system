@@ -2067,4 +2067,143 @@ mod keepalive_tests {
         assert_eq!(c.state(), State::Closed);
         assert_eq!(c.error(), Some(Error::TimedOut));
     }
+
+    /// Deterministic Simulation Test (DST): 32 reproducible 64-bit seeds
+    /// driving bidirectional TCP transfer across a simulated network with
+    /// packet loss (15%), reordering, and duplication (10%).
+    #[test]
+    fn dst_seeded_loss_reorder_dup_tcp() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn below(&mut self, n: u64) -> u64 {
+                self.next() % n
+            }
+        }
+
+        for seed in 0x511C_A100u64..0x511C_A120u64 {
+            let mut rng = Rng(seed);
+            let ends_c = Endpoints { local: Ipv4([10, 0, 0, 1]), local_port: 4000, remote: Ipv4([10, 0, 0, 2]), remote_port: 80 };
+            let ends_s = Endpoints { local: Ipv4([10, 0, 0, 2]), local_port: 80, remote: Ipv4([10, 0, 0, 1]), remote_port: 4000 };
+            let mut c = Connection::connect(ends_c, 10_000 + seed as u32, 0, 1500, Buffers { send: [0u8; 8192], receive: [0u8; 8192] });
+            let mut s: Option<Connection<[u8; 8192]>> = None;
+
+            let payload_len = 8192usize;
+            let c_send: Vec<u8> = (0..payload_len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(seed as u8)).collect();
+            let s_send: Vec<u8> = (0..payload_len).map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed as u8)).collect();
+            let (mut c_off, mut s_off) = (0usize, 0usize);
+            let (mut c_got, mut s_got) = (Vec::with_capacity(payload_len), Vec::with_capacity(payload_len));
+
+            // In-flight packets: (deliver_at_ns, to_server, bytes).
+            let mut wire: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+            let mut buf = [0u8; 2048];
+            let mut now = 0u64;
+
+            for _step in 0..8000 {
+                // Poll client & server outbound segments into simulated impaired network.
+                while let Some(n) = c.poll(now, &mut buf) {
+                    if rng.below(100) >= 15 {
+                        let delay = 1_000_000 + rng.below(25_000_000);
+                        wire.push((now + delay, true, buf[..n].to_vec()));
+                        if rng.below(100) < 10 {
+                            wire.push((now + delay + rng.below(10_000_000), true, buf[..n].to_vec()));
+                        }
+                    }
+                }
+                if let Some(sv) = s.as_mut() {
+                    while let Some(n) = sv.poll(now, &mut buf) {
+                        if rng.below(100) >= 15 {
+                            let delay = 1_000_000 + rng.below(25_000_000);
+                            wire.push((now + delay, false, buf[..n].to_vec()));
+                            if rng.below(100) < 10 {
+                                wire.push((now + delay + rng.below(10_000_000), false, buf[..n].to_vec()));
+                            }
+                        }
+                    }
+                }
+
+                // Feed data when established.
+                if c.state() == State::Established && c_off < c_send.len() {
+                    let chunk = (c_send.len() - c_off).min(512);
+                    c_off += c.send(&c_send[c_off..c_off + chunk]);
+                }
+                if let Some(sv) = s.as_mut()
+                    && sv.state() == State::Established
+                    && s_off < s_send.len()
+                {
+                    let chunk = (s_send.len() - s_off).min(512);
+                    s_off += sv.send(&s_send[s_off..s_off + chunk]);
+                }
+
+                // Drain received data.
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = c.recv(&mut tmp);
+                    if n == 0 {
+                        break;
+                    }
+                    c_got.extend_from_slice(&tmp[..n]);
+                }
+                if let Some(sv) = s.as_mut() {
+                    loop {
+                        let n = sv.recv(&mut tmp);
+                        if n == 0 {
+                            break;
+                        }
+                        s_got.extend_from_slice(&tmp[..n]);
+                    }
+                }
+                if c_got.len() == payload_len && s_got.len() == payload_len {
+                    break;
+                }
+
+                // Advance virtual clock to next packet delivery or connection timer.
+                let next_pkt = wire.iter().map(|p| p.0).min();
+                let next_c = c.deadline();
+                let next_s = s.as_ref().and_then(|sv| sv.deadline());
+                let next_t = [next_pkt, next_c, next_s].into_iter().flatten().min().unwrap_or(now + 10_000_000);
+                now = next_t.max(now + 1);
+
+                // Deliver due packets.
+                let mut i = 0;
+                while i < wire.len() {
+                    if wire[i].0 <= now {
+                        let (_, to_server, pkt) = wire.swap_remove(i);
+                        if to_server {
+                            if let Ok(seg) = tcp::parse(&pkt, ends_c.local, ends_c.remote) {
+                                if s.is_none() && seg.has(SYN) {
+                                    s = Some(Connection::accept(
+                                        ends_s,
+                                        &seg,
+                                        20_000 + seed as u32,
+                                        now as u32,
+                                        1500,
+                                        Buffers { send: [0u8; 8192], receive: [0u8; 8192] },
+                                    ));
+                                } else if let Some(sv) = s.as_mut() {
+                                    sv.on_segment(now, &seg);
+                                }
+                            }
+                        } else if let Ok(seg) = tcp::parse(&pkt, ends_s.local, ends_s.remote) {
+                            c.on_segment(now, &seg);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                c.on_time(now);
+                if let Some(sv) = s.as_mut() {
+                    sv.on_time(now);
+                }
+            }
+            assert_eq!(s_got, c_send, "seed {seed:#x}: server received wrong bytes");
+            assert_eq!(c_got, s_send, "seed {seed:#x}: client received wrong bytes");
+        }
+    }
 }

@@ -150,14 +150,6 @@ version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
  "silica-protocols",
- "silica-ring",
- "silica-rt",
-]
-
-[[package]]
-name = "silica-ring"
-version = "0.0.0"
-dependencies = [
  "silica-rt",
 ]
 
