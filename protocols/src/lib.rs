@@ -127,6 +127,11 @@ pub mod browser {
     include!(concat!(env!("OUT_DIR"), "/silica_browser_tab.rs"));
 }
 
+/// `silica.media.Decoder`.
+pub mod media {
+    include!(concat!(env!("OUT_DIR"), "/silica_media_decoder.rs"));
+}
+
 /// `silica.remote.Session`.
 pub mod remote {
     include!(concat!(env!("OUT_DIR"), "/silica_remote_session.rs"));
