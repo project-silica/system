@@ -280,11 +280,23 @@ pub fn parse_pipe_spec(spec: &str) -> Option<(u64, u64, u64)> {
     if r < 64 && rn < 64 && wn < 64 && r != rn && r != wn && rn != wn { Some((r, rn, wn)) } else { None }
 }
 
+/// Shared ownership of a parent-allocated shared-memory pipe's frame and
+/// notifications, so closing the parent's `stdin` write end delivers EOF
+/// without revoking the frame before the child finishes reading it.
+#[allow(dead_code)]
+pub struct ShmPipeResources {
+    _mem: SharedMemory,
+    _readable: OwnedObject,
+    _writable: OwnedObject,
+}
+
 /// Keeps the shared-memory mapping alive for the lifetime of the pipe end.
 #[allow(dead_code)]
 enum ShmBacking {
-    /// Owned frame allocated by the parent (`silica_spawn`).
+    /// Owned frame allocated by the parent (`silica_spawn` stdout/stderr).
     Owned(SharedMemory),
+    /// Shared parent-allocated pipe resources (`silica_spawn_ex` stdin).
+    Shared(Arc<ShmPipeResources>),
     /// Lent frame granted to the child (`stdin` / `stdout` / `stderr`).
     Lent(Lent),
 }
@@ -406,6 +418,40 @@ pub struct ShmWriteEnd {
 unsafe impl Send for ShmWriteEnd {}
 
 impl ShmWriteEnd {
+    /// Allocate a fresh shared-memory pipe whose write end stays in this
+    /// process and whose capabilities `(frame, readable, writable)` are lent
+    /// to a child process via `silica.proc.Launcher::add_pipe` (`PipeKind::Stdin`).
+    ///
+    /// Returns the shared [`ShmPipeResources`] handle so the caller can keep
+    /// the frame alive until the child is reaped even after the parent closes
+    /// its write end to deliver EOF.
+    pub fn create() -> Result<(Self, Arc<ShmPipeResources>, Cap, Cap, Cap), i32> {
+        let mem = SharedMemory::new(SHM_PIPE_BITS).map_err(|_| ENOMEM)?;
+        let readable = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?;
+        let writable = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?;
+        let region = mem.shared();
+        let header = region.part(0, STREAM_HEADER).ok_or(EIO)?;
+        let data = region.part(STREAM_HEADER, region.len().saturating_sub(STREAM_HEADER)).ok_or(EIO)?;
+        let producer = StreamProducer::new(header, data).ok_or(EIO)?;
+        let frame_cap = mem.frame();
+        let r_cap = readable.cap();
+        let w_cap = writable.cap();
+        let res = Arc::new(ShmPipeResources { _mem: mem, _readable: readable, _writable: writable });
+        Ok((
+            Self {
+                _backing: ShmBacking::Shared(Arc::clone(&res)),
+                producer,
+                readable: NoteCap::Borrowed(r_cap),
+                writable: NoteCap::Borrowed(w_cap),
+                closed: false,
+            },
+            res,
+            frame_cap,
+            r_cap,
+            w_cap,
+        ))
+    }
+
     /// Attach to a lent shared-memory pipe granted at offsets `(ring, readable, writable)`.
     pub fn attach(ring_grant: u64, readable_grant: u64, writable_grant: u64) -> Option<Self> {
         let ring_cap = Cap(slots::FIRST_GRANT + ring_grant);

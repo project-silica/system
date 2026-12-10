@@ -37,7 +37,6 @@ pub mod proc;
 pub mod sync;
 pub mod threads;
 
-#[cfg(not(test))]
 use alloc::vec::Vec;
 use core::alloc::Layout;
 #[cfg(not(test))]
@@ -47,6 +46,9 @@ use errno::*;
 use files::Obj;
 #[cfg(not(test))]
 use silica_rt::ProcessInfo;
+
+/// Maximum byte length accepted for a lent `argv=` or `envf=` frame (1 MiB).
+pub(crate) const MAX_LENT_FRAME_LEN: usize = 1024 * 1024;
 
 #[cfg(not(test))]
 silica_rt::main!(start);
@@ -64,32 +66,118 @@ unsafe extern "C" {
     /// A C program's start, when there is no `runtime_entry`.
     #[linkage = "extern_weak"]
     static main: Option<Main>;
+    /// ELF `.init_array` constructor bounds (defined by the linker when present).
+    #[linkage = "extern_weak"]
+    static __init_array_start: *const extern "C" fn();
+    #[linkage = "extern_weak"]
+    static __init_array_end: *const extern "C" fn();
+}
+
+/// Parse an `argv=<grant>:<len>` or `envf=<grant>:<len>` option value.
+/// Rejects malformed specs, grant offsets >= 64, and zero/oversized lengths.
+pub(crate) fn parse_frame_spec(spec: &str) -> Option<(u64, usize)> {
+    let (g, l) = spec.split_once(':')?;
+    if l.contains(':') {
+        return None;
+    }
+    let grant = g.parse::<u64>().ok()?;
+    let len = l.parse::<usize>().ok()?;
+    if grant < 64 && len > 0 && len <= MAX_LENT_FRAME_LEN { Some((grant, len)) } else { None }
+}
+
+/// Split NUL-separated bytes from a lent frame into owned NUL-terminated C strings.
+/// Returns empty when the payload is empty or all-NUL (failing closed).
+pub(crate) fn split_nul_cstrings(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    if trimmed.is_empty() || trimmed.iter().all(|&b| b == 0) {
+        return Vec::new();
+    }
+    trimmed.split(|&b| b == 0).map(c_string).collect()
+}
+
+#[cfg(not(test))]
+fn read_lent_frame_strings(key: &str) -> Option<Vec<Vec<u8>>> {
+    let (grant, len) = silica_rt::option(key).and_then(parse_frame_spec)?;
+    let cap = silica_rt::sys::Cap(silica_rt::slots::FIRST_GRANT + grant);
+    let info = silica_rt::sys::inspect_slot(silica_rt::slots::SPACE, cap.0).ok()??;
+    if info.ty != silica_rt::sys::ObjectType::Frame {
+        return None;
+    }
+    let cap_bytes = 1usize.checked_shl(u32::from(info.bits))?;
+    if len > cap_bytes {
+        return None;
+    }
+    let lent = silica_rt::mem::Lent::map(cap, info.bits, silica_rt::sys::Rights::READ).ok()?;
+    let mut buf = alloc::vec![0u8; len];
+    lent.region().read_bytes(0, &mut buf);
+    drop(lent);
+    let list = split_nul_cstrings(&buf);
+    if list.is_empty() { None } else { Some(list) }
+}
+
+#[cfg(not(test))]
+unsafe fn run_init_array() {
+    // SAFETY: `extern_weak` statics evaluate to the linker symbol's address (null if absent).
+    let start = unsafe { __init_array_start } as usize;
+    let end = unsafe { __init_array_end } as usize;
+    if start == 0 || end <= start {
+        return;
+    }
+    let step = core::mem::size_of::<usize>();
+    let mut cur = start;
+    while cur.saturating_add(step) <= end {
+        // SAFETY: `[start, end)` is the ELF `.init_array` table of constructor pointers.
+        let addr = unsafe { (cur as *const usize).read() };
+        if addr != 0 && addr != usize::MAX {
+            // SAFETY: valid `.init_array` constructor function pointer.
+            let func: extern "C" fn() = unsafe { core::mem::transmute(addr) };
+            func();
+        }
+        cur += step;
+    }
 }
 
 #[cfg(not(test))]
 fn start(_info: &'static ProcessInfo) -> i64 {
     threads::start_main();
     files::start();
-    // argv: the program's name. envp: its options, each a C string.
-    let mut strings: Vec<Vec<u8>> = Vec::new();
-    let name = silica_rt::option("name").unwrap_or("program");
-    strings.push(c_string(name.as_bytes()));
+    // argv: lent `argv=` frame when valid, otherwise `[name, NULL]`.
+    let argv_strings = read_lent_frame_strings("argv").unwrap_or_else(|| {
+        let name = silica_rt::option("name").unwrap_or("program");
+        alloc::vec![c_string(name.as_bytes())]
+    });
+    let argc = argv_strings.len().min(c_int::MAX as usize) as c_int;
+    let argv_strings: &'static [Vec<u8>] = argv_strings.leak();
+    let mut argv_ptrs: Vec<*const c_char> = argv_strings.iter().take(argc as usize).map(|s| s.as_ptr().cast()).collect();
+    argv_ptrs.push(core::ptr::null());
+    let argv: &'static [*const c_char] = argv_ptrs.leak();
+
+    // envp: option words plus any valid lent `envf=` entries.
+    let mut env_strings: Vec<Vec<u8>> = Vec::new();
     for w in silica_rt::options().split_ascii_whitespace() {
-        strings.push(c_string(w.as_bytes()));
+        env_strings.push(c_string(w.as_bytes()));
     }
-    let strings = strings.leak();
-    let argv: &'static [*const c_char] = Vec::leak(alloc::vec![strings[0].as_ptr().cast(), core::ptr::null()]);
-    let mut env: Vec<*const c_char> = strings[1..].iter().map(|s| s.as_ptr().cast()).collect();
+    if let Some(extra_env) = read_lent_frame_strings("envf") {
+        for s in extra_env {
+            if s.len() > 1 {
+                env_strings.push(s);
+            }
+        }
+    }
+    let env_strings: &'static [Vec<u8>] = env_strings.leak();
+    let mut env: Vec<*const c_char> = env_strings.iter().map(|s| s.as_ptr().cast()).collect();
     env.push(core::ptr::null());
-    let envp = env.leak();
-    // SAFETY: weak symbols, null when the program does not define them;
-    // each takes the arguments C's `main` does, which live for good.
+    let envp: &'static [*const c_char] = env.leak();
+
+    // SAFETY: invoke ELF `.init_array` constructors before entry, then weak
+    // `runtime_entry` or `main` with leaked `argv`/`envp` tables.
     let status = unsafe {
+        run_init_array();
         if let Some(entry) = runtime_entry {
-            entry(1, argv.as_ptr(), envp.as_ptr());
+            entry(argc, argv.as_ptr(), envp.as_ptr());
         }
         match main {
-            Some(m) => i64::from(m(1, argv.as_ptr(), envp.as_ptr())),
+            Some(m) => i64::from(m(argc, argv.as_ptr(), envp.as_ptr())),
             None => -1,
         }
     };
@@ -97,7 +185,6 @@ fn start(_info: &'static ProcessInfo) -> i64 {
     status
 }
 
-#[cfg(not(test))]
 fn c_string(b: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(b.len() + 1);
     v.extend_from_slice(b);
@@ -760,3 +847,41 @@ none! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sys_freeaddrinfo(_ai: *mut u8) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn parse_frame_spec_valid_and_invalid() {
+        assert_eq!(parse_frame_spec("0:1"), Some((0, 1)));
+        assert_eq!(parse_frame_spec("63:1048576"), Some((63, MAX_LENT_FRAME_LEN)));
+        assert_eq!(parse_frame_spec("5:8192"), Some((5, 8192)));
+        // Reject out-of-range grant, zero/oversized len, malformed specs.
+        assert_eq!(parse_frame_spec("64:16"), None);
+        assert_eq!(parse_frame_spec("0:0"), None);
+        assert_eq!(parse_frame_spec("0:1048577"), None);
+        assert_eq!(parse_frame_spec("1"), None);
+        assert_eq!(parse_frame_spec("1:2:3"), None);
+        assert_eq!(parse_frame_spec("a:16"), None);
+        assert_eq!(parse_frame_spec("1:b"), None);
+        assert_eq!(parse_frame_spec(""), None);
+    }
+
+    #[test]
+    fn split_nul_cstrings_handles_empty_all_nul_and_multiple_args() {
+        assert_eq!(split_nul_cstrings(b""), Vec::<Vec<u8>>::new());
+        assert_eq!(split_nul_cstrings(b"\0"), Vec::<Vec<u8>>::new());
+        assert_eq!(split_nul_cstrings(b"\0\0\0\0"), Vec::<Vec<u8>>::new());
+        assert_eq!(split_nul_cstrings(b"prog\0"), vec![b"prog\0".to_vec()]);
+        assert_eq!(
+            split_nul_cstrings(b"rustc\0--crate-type\0bin\0"),
+            vec![b"rustc\0".to_vec(), b"--crate-type\0".to_vec(), b"bin\0".to_vec()]
+        );
+        // Empty argument in the middle is preserved.
+        assert_eq!(split_nul_cstrings(b"prog\0\0tail\0"), vec![b"prog\0".to_vec(), b"\0".to_vec(), b"tail\0".to_vec()]);
+        // Truncated frame lacking trailing NUL still decodes cleanly.
+        assert_eq!(split_nul_cstrings(b"a\0b"), vec![b"a\0".to_vec(), b"b\0".to_vec()]);
+    }
+}

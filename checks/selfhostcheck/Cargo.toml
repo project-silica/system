@@ -1,0 +1,42 @@
+[package]
+name = "selfhostcheck"
+description = "Live on-device self-hosting verification: boots real upstream cargo, rustc, and rust-lld inside Silica and builds repro-gui-app and kernel.elf for byte-for-byte SHA-256 parity."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[package.metadata.silica.service]
+needs = [
+    "silica.fs.Directory:read+write+create+delete",
+    "silica.fs.Volumes:list+read",
+    "silica.device.Manager:list",
+    "silica.system.Manager:logs",
+]
+memory = 31
+start = "check:selfhost"
+restart = "never"
+logs = 4
+
+[[bin]]
+name = "selfhostcheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { path = "../../rt" }
+silica-proc = { path = "../../proc" }
+silica-idl-rt = { path = "../../../idl/rt" }
+silica-protocols = { path = "../../protocols" }
+silica-crypto = { path = "../../crypto" }
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = "line-tables-only"
+overflow-checks = true

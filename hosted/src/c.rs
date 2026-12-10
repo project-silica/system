@@ -4,8 +4,35 @@
 
 use crate::errno::*;
 use crate::{files, proc, threads};
+use alloc::vec::Vec;
 use core::ffi::{CStr, c_char, c_int};
 use files::Obj;
+
+/// Flag for [`silica_spawn_ex`]: explicitly delegate the caller's `launcher`
+/// capability to the child (0 = child receives NO launcher capability).
+pub const SILICA_SPAWN_PASS_LAUNCHER: u32 = 1 << 0;
+
+const MAX_CSTR_ARRAY: usize = 16384;
+
+unsafe fn read_cstr_array<'a>(arr: *const *const c_char) -> Result<Vec<&'a [u8]>, i32> {
+    let mut out = Vec::new();
+    if arr.is_null() {
+        return Ok(out);
+    }
+    loop {
+        if out.len() >= MAX_CSTR_ARRAY {
+            return Err(EINVAL);
+        }
+        // SAFETY: caller provides a NULL-terminated array of C string pointers.
+        let p = unsafe { arr.add(out.len()).read() };
+        if p.is_null() {
+            break;
+        }
+        // SAFETY: non-null NUL-terminated C string entry.
+        out.push(unsafe { CStr::from_ptr(p) }.to_bytes());
+    }
+    Ok(out)
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_open(path: *const c_char, flags: c_int) -> c_int {
@@ -70,6 +97,37 @@ pub unsafe extern "C" fn silica_rename(old_path: *const c_char, new_path: *const
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn silica_getcwd(buf: *mut c_char, len: usize) -> c_int {
+    if buf.is_null() {
+        return -EFAULT;
+    }
+    let cwd = match files::getcwd() {
+        Ok(s) => s,
+        Err(e) => return -e,
+    };
+    let bytes = cwd.as_bytes();
+    if len < bytes.len() + 1 {
+        return -ERANGE;
+    }
+    // SAFETY: `buf` is non-null with space for at least `bytes.len() + 1` bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
+        buf.add(bytes.len()).write(0);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silica_chdir(path: *const c_char) -> c_int {
+    if path.is_null() {
+        return -EFAULT;
+    }
+    // SAFETY: the caller passes a NUL-terminated C string.
+    let p = unsafe { CStr::from_ptr(path) }.to_bytes();
+    files::chdir(p).map_or_else(|e| -e, |()| 0)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_pipe(fds: *mut c_int) -> c_int {
     if fds.is_null() {
         return -EFAULT;
@@ -116,6 +174,88 @@ pub unsafe extern "C" fn silica_spawn(
     let dirs: &[i32] = if dir_count == 0 { &[] } else { unsafe { core::slice::from_raw_parts(dir_fds, dir_count) } };
     match proc::spawn(path_bytes, name_str, opts_str, memory_bits, dirs, !stdout_fd.is_null(), !stderr_fd.is_null()) {
         Ok((pid, out_fd, err_fd)) => {
+            if let Some(fd) = out_fd {
+                // SAFETY: `stdout_fd` was checked non-null.
+                unsafe { stdout_fd.write(fd) };
+            }
+            if let Some(fd) = err_fd {
+                // SAFETY: `stderr_fd` was checked non-null.
+                unsafe { stderr_fd.write(fd) };
+            }
+            pid
+        }
+        Err(e) => -e,
+    }
+}
+
+/// Extended capability-scoped spawn via `silica.proc.Launcher`: supports lent
+/// `argv` and `envp` frames, parent->child `stdin_fd` pipe, and explicit
+/// `SILICA_SPAWN_PASS_LAUNCHER` delegation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silica_spawn_ex(
+    program_path: *const c_char,
+    name: *const c_char,
+    options: *const c_char,
+    argv: *const *const c_char,
+    envp: *const *const c_char,
+    memory_bits: u8,
+    dir_fds: *const c_int,
+    dir_count: usize,
+    flags: u32,
+    stdin_fd: *mut c_int,
+    stdout_fd: *mut c_int,
+    stderr_fd: *mut c_int,
+) -> c_int {
+    if program_path.is_null() || name.is_null() || (dir_count > 0 && dir_fds.is_null()) {
+        return -EFAULT;
+    }
+    if flags & !SILICA_SPAWN_PASS_LAUNCHER != 0 {
+        return -EINVAL;
+    }
+    // SAFETY: checked non-null above.
+    let path_bytes = unsafe { CStr::from_ptr(program_path) }.to_bytes();
+    // SAFETY: checked non-null above.
+    let Ok(name_str) = unsafe { CStr::from_ptr(name) }.to_str() else { return -EINVAL };
+    // SAFETY: null means empty options; non-null is a NUL-terminated C string.
+    let opts_str = if options.is_null() {
+        ""
+    } else {
+        match unsafe { CStr::from_ptr(options) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return -EINVAL,
+        }
+    };
+    // SAFETY: caller provides NULL-terminated arrays or NULL.
+    let argv_list = match unsafe { read_cstr_array(argv) } {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    // SAFETY: caller provides NULL-terminated arrays or NULL.
+    let envp_list = match unsafe { read_cstr_array(envp) } {
+        Ok(v) => v,
+        Err(e) => return -e,
+    };
+    // SAFETY: `dir_count == 0` uses an empty slice; otherwise `dir_fds` points to `dir_count` ints.
+    let dirs: &[i32] = if dir_count == 0 { &[] } else { unsafe { core::slice::from_raw_parts(dir_fds, dir_count) } };
+    let pass_launcher = flags & SILICA_SPAWN_PASS_LAUNCHER != 0;
+    match proc::spawn_ex(
+        path_bytes,
+        name_str,
+        opts_str,
+        &argv_list,
+        &envp_list,
+        memory_bits,
+        dirs,
+        pass_launcher,
+        !stdin_fd.is_null(),
+        !stdout_fd.is_null(),
+        !stderr_fd.is_null(),
+    ) {
+        Ok((pid, in_fd, out_fd, err_fd)) => {
+            if let Some(fd) = in_fd {
+                // SAFETY: `stdin_fd` was checked non-null.
+                unsafe { stdin_fd.write(fd) };
+            }
             if let Some(fd) = out_fd {
                 // SAFETY: `stdout_fd` was checked non-null.
                 unsafe { stdout_fd.write(fd) };

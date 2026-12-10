@@ -363,7 +363,8 @@ pub struct Program<'a> {
     /// an update installed.
     pub says_serving: Option<(Cap, u64)>,
     /// Size of the child's initial stack in bits (default 18 = 256 KiB;
-    /// small helper programs may pass as low as 12 = 4 KiB).
+    /// small helper programs may pass as low as 12 = 4 KiB, large compilers
+    /// and runtimes up to 23 = 8 MiB).
     pub stack_bits: u8,
     /// Optional pre-loaded read-only image (`Prepared::new`) to share immutable
     /// `.text`/`.rodata` frames across spawns without copying them.
@@ -374,6 +375,10 @@ pub struct Program<'a> {
     /// a child whose tables, stack and what it writes of its image fit in
     /// the last quarter: one of a shared image.
     pub more: bool,
+    /// Optional additional memory block (`2^extra_mem_bits` bytes, `0` = none)
+    /// added to the child's own Untyped pieces so large launchers on 4 GiB
+    /// machines can hold non-power-of-two budgets (e.g. `2^31 + 2^30` = 3 GiB).
+    pub extra_mem_bits: u8,
 }
 
 impl<'a> Program<'a> {
@@ -399,6 +404,7 @@ impl<'a> Program<'a> {
             stack_bits: STACK_BITS,
             prepared: None,
             more: false,
+            extra_mem_bits: 0,
         }
     }
 }
@@ -563,10 +569,11 @@ impl core::fmt::Debug for Prepared<'_> {
 pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     let Program { image, mem_bits, .. } = *prog;
     if !(8..=20).contains(&prog.space_bits)
-        || !(12..=20).contains(&prog.stack_bits)
+        || !(12..=23).contains(&prog.stack_bits)
         || !(13..=56).contains(&mem_bits)
         || (prog.more && mem_bits < 14)
         || prog.options.len() > silica_rt::OPTIONS_MAX
+        || (prog.extra_mem_bits != 0 && !(PIECE_MIN_BITS..=56).contains(&prog.extra_mem_bits))
     {
         return Err(SpawnError::Kernel(Error::BadArg));
     }
@@ -580,7 +587,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
         got[i] = s;
     }
     let give_back = |slots: &[u64]| slots.iter().for_each(|s| release_slot(*s));
-    let blocks = objects_bits(prog).and_then(|ob| Ok((ob, budget(mem_bits, ob)?)));
+    let blocks = objects_bits(prog).and_then(|ob| Ok((ob, budget(mem_bits, ob, prog.extra_mem_bits)?)));
     let (objects_bits, (objects, pieces)) = match blocks {
         Ok(blocks) => blocks,
         Err(e) => {
@@ -618,7 +625,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
 }
 
 /// Most blocks the rest of a child's budget may come in ([`budget`]).
-const MAX_PIECES: usize = 8;
+const MAX_PIECES: usize = 32;
 /// The smallest block the rest of a budget is made of: a parent whose free
 /// memory is in smaller pieces than this does not have it.
 const PIECE_MIN_BITS: u8 = 16;
@@ -659,7 +666,7 @@ fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
 /// that the memory be in one piece: a service manager with 56 MB free and
 /// no 16 MiB block could not start a 32 MiB program (the wasi check, once
 /// the volume's key holder took 4 MiB more).
-fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
+fn budget(bits: u8, objects: u8, extra_bits: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     fn gather(k: u8, pieces: &mut Vec<(Cap, u8)>) -> bool {
         if pieces.len() == MAX_PIECES {
             return false;
@@ -675,7 +682,8 @@ fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     }
     let block = mem::alloc(objects)?;
     let mut pieces = Vec::with_capacity(MAX_PIECES);
-    if (objects..bits).rev().all(|k| gather(k, &mut pieces)) {
+    let ok = (objects..bits).rev().all(|k| gather(k, &mut pieces)) && (extra_bits == 0 || gather(extra_bits, &mut pieces));
+    if ok {
         return Ok((block, pieces));
     }
     // SAFETY: nothing was made from any of them.
@@ -828,7 +836,13 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         }
         elf.entry as usize
     };
-    place(stack_bits, STACK_VADDR, rw, None, None)?;
+    let stack_chunk = stack_bits.min(CHUNK_BITS);
+    let stack_end = STACK_VADDR + (1usize << stack_bits);
+    let mut stack_at = STACK_VADDR;
+    while stack_at < stack_end {
+        place(stack_chunk, stack_at, rw, None, None)?;
+        stack_at += 1usize << stack_chunk;
+    }
     // The record itself takes the next slot.
     let first_free = next_slot.get();
     // Its own memory: each block of the rest of its budget as two
@@ -1165,6 +1179,43 @@ mod tests {
         prog.mem_bits = 13;
         prog.more = true;
         assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "more=true requires mem_bits >= 14");
+        for extra in [1u8, 15, 57, 255] {
+            let mut prog = Program::new(&[], 1);
+            prog.extra_mem_bits = extra;
+            assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "extra_mem_bits={extra}");
+        }
+    }
+
+    #[test]
+    fn spawn_stack_bits_bounds_and_objects_bits_up_to_23() {
+        let parent = Parent {
+            space: Cap::NONE,
+            aspace: Cap::NONE,
+            scratch: 0,
+            exit: Cap::NONE,
+            fault: Cap::NONE,
+            debug: Cap::NONE,
+            cpus: 1,
+            clock: [0; 3],
+            time: Cap::NONE,
+            sched: Cap::NONE,
+        };
+        for bits in [0u8, 11, 24, 30] {
+            let mut prog = Program::new(&[], 1);
+            prog.stack_bits = bits;
+            assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "stack_bits={bits}");
+        }
+        let img = image(&[(0x40_0000, 0x2000, PF_R | PF_X)]);
+        for bits in [12u8, 18, 20, 22, 23] {
+            let mut prog = Program::new(&img, 1);
+            prog.mem_bits = 29;
+            prog.aspace_bits = 21;
+            prog.space_bits = 13;
+            prog.stack_bits = bits;
+            let ob = objects_bits(&prog).expect("objects_bits should succeed for valid stack_bits");
+            assert!(ob < prog.mem_bits, "objects_bits={ob} must fit within half of mem_bits");
+            assert!(1u64 << ob >= 1u64 << bits, "objects_bits={ob} must cover stack_bits={bits}");
+        }
     }
 }
 

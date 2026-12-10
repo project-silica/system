@@ -32,7 +32,7 @@ use silica_protocols::fs::directory as dir_proto;
 use silica_protocols::fs::file as file_proto;
 use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
-use silica_rt::mem::{OwnedObject, SharedMemory};
+use silica_rt::mem::SharedMemory;
 use silica_rt::ring;
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
@@ -53,6 +53,7 @@ const BANNER_HEIGHT: u32 = 42;
 const DOWNLOAD_FRAME_BITS: u8 = 16; // 64 KiB lent download transfer frame
 const FILE_WRITE_CHUNK: usize = 3584;
 const UI_EVENT_RING_CAP: u32 = 128;
+const SIG_TAB_WAKE: u64 = 1 << 17;
 const RW: Rights = Rights(Rights::READ.0 | Rights::WRITE.0);
 
 struct TabBridge {
@@ -60,7 +61,6 @@ struct TabBridge {
     pixels: SharedMemory,
     _events: SharedMemory,
     events_tx: ring::Producer<RECORD_SIZE>,
-    _wake: OwnedObject,
     width: u32,
     height: u32,
 }
@@ -71,22 +71,46 @@ impl TabBridge {
         if info.ty != ObjectType::Endpoint {
             return None;
         }
-        let w = width.clamp(240, 1280);
-        let h = height.clamp(160, 800);
+        let w = width.clamp(240, 1920);
+        let h = height.clamp(160, 1200);
         let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
         let bits = bytes.max(4096).next_power_of_two().trailing_zeros().max(12) as u8;
         let pixels = SharedMemory::new(bits).ok()?;
         let events = SharedMemory::new(12).ok()?;
-        let wake = OwnedObject::new(ObjectType::Notification, 0).ok()?;
 
         let events_tx = ring::Producer::<RECORD_SIZE>::new(events.shared(), UI_EVENT_RING_CAP)?;
         let px_h = derive_handle(pixels.frame(), RW, 0)?;
         let ev_h = derive_handle(events.frame(), RW, 0)?;
-        let wk_h = derive_handle(wake.cap(), Rights::WRITE, 1)?;
+        // Signal our own `slots::EVENTS` notification on `SIG_TAB_WAKE` so
+        // `AppWindow::run` wakes immediately on every async Servo frame (0 idle wakeups).
+        let wk_h = derive_handle(slots::EVENTS, Rights::WRITE, SIG_TAB_WAKE)?;
 
         let mut tab = tab_proto::Client::from(Channel::within(cap, DEFAULT_CALL_LIMIT_NS));
         tab.attach(px_h, w, h, ev_h, wk_h).ok()?;
-        Some(Self { tab, pixels, _events: events, events_tx, _wake: wake, width: w, height: h })
+        Some(Self { tab, pixels, _events: events, events_tx, width: w, height: h })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        let w = width.clamp(240, 1920);
+        let h = height.clamp(160, 1200);
+        if w == self.width && h == self.height {
+            return;
+        }
+        let Some(bytes) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        let bits = bytes.max(4096).next_power_of_two().trailing_zeros().max(12) as u8;
+        let Ok(new_pixels) = SharedMemory::new(bits) else {
+            return;
+        };
+        let Some(px_h) = derive_handle(new_pixels.frame(), RW, 0) else {
+            return;
+        };
+        if self.tab.resize(px_h, w, h).is_ok() {
+            self.pixels = new_pixels;
+            self.width = w;
+            self.height = h;
+        }
     }
 }
 
@@ -118,9 +142,15 @@ impl BrowserShell {
         let downloads_dir =
             inspect_endpoint(SLOT_DOWNLOADS_DIR).map(|c| dir_proto::Client::from(Channel::within(c, DEFAULT_CALL_LIMIT_NS)));
         let net = inspect_endpoint(SLOT_BROWSER_NET).map(|c| net_proto::Client::from(Channel::within(c, DEFAULT_CALL_LIMIT_NS)));
-        let tab = inspect_endpoint(SLOT_BROWSER_TAB).and_then(|c| TabBridge::connect(c, 760, 440));
+        let mut tab = inspect_endpoint(SLOT_BROWSER_TAB).and_then(|c| TabBridge::connect(c, 980, 560));
+        let start_url = silica_rt::option("url").unwrap_or("https://app.silica.test:8443/login");
+        if silica_rt::option("url").is_some()
+            && let Some(ref mut bridge) = tab
+        {
+            let _ = bridge.tab.navigate(start_url);
+        }
         Self {
-            url_input: String::from("https://app.silica.test:8443/login"),
+            url_input: String::from(start_url),
             url_focused: false,
             page_title: String::from("Silica Browser"),
             tls_verified: false,
@@ -369,36 +399,51 @@ impl App for BrowserShell {
 
     fn on_event(&mut self, ev: UiEvent, ctx: &mut EventCtx<'_>) -> bool {
         match ev {
-            UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => {
-                if self.url_rect.contains(x, y) {
-                    self.url_focused = true;
-                    return true;
+            UiEvent::PointerMove { x, y, mods } => {
+                if self.viewport_rect.contains(x, y)
+                    && let Some(ref mut bridge) = self.tab
+                {
+                    let local = UiEvent::PointerMove { x: x - self.viewport_rect.x, y: y - self.viewport_rect.y, mods };
+                    let _ = bridge.events_tx.push(&local.encode());
                 }
-                if self.go_rect.contains(x, y) {
-                    self.url_focused = false;
-                    self.navigate_current(ctx);
-                    return true;
+                false
+            }
+            UiEvent::PointerWheel { dx, dy, mods } => {
+                if let Some(ref mut bridge) = self.tab {
+                    let _ = bridge.events_tx.push(&UiEvent::PointerWheel { dx, dy, mods }.encode());
+                    self.poll_tab(ctx);
                 }
-                if !self.save_btn_rect.is_empty() && self.save_btn_rect.contains(x, y) {
-                    self.confirm_download();
-                    return true;
-                }
-                if !self.dismiss_btn_rect.is_empty() && self.dismiss_btn_rect.contains(x, y) {
-                    self.pending_download_id = 0;
-                    self.pending_download_name.clear();
-                    self.status_line = String::from("Download dismissed");
-                    return true;
+                false
+            }
+            UiEvent::PointerButton { button, pressed, x, y, mods } => {
+                if button == 1 && pressed {
+                    if self.url_rect.contains(x, y) {
+                        self.url_focused = true;
+                        return true;
+                    }
+                    if self.go_rect.contains(x, y) {
+                        self.url_focused = false;
+                        self.navigate_current(ctx);
+                        return true;
+                    }
+                    if !self.save_btn_rect.is_empty() && self.save_btn_rect.contains(x, y) {
+                        self.confirm_download();
+                        return true;
+                    }
+                    if !self.dismiss_btn_rect.is_empty() && self.dismiss_btn_rect.contains(x, y) {
+                        self.pending_download_id = 0;
+                        self.pending_download_name.clear();
+                        self.status_line = String::from("Download dismissed");
+                        return true;
+                    }
                 }
                 if self.viewport_rect.contains(x, y) {
-                    self.url_focused = false;
+                    if pressed {
+                        self.url_focused = false;
+                    }
                     if let Some(ref mut bridge) = self.tab {
-                        let local = UiEvent::PointerButton {
-                            button: 1,
-                            pressed: true,
-                            x: x - self.viewport_rect.x,
-                            y: y - self.viewport_rect.y,
-                            mods: 0,
-                        };
+                        let local =
+                            UiEvent::PointerButton { button, pressed, x: x - self.viewport_rect.x, y: y - self.viewport_rect.y, mods };
                         let _ = bridge.events_tx.push(&local.encode());
                         self.poll_tab(ctx);
                     }
@@ -406,9 +451,20 @@ impl App for BrowserShell {
                 }
                 false
             }
-            UiEvent::Key { pressed: true, ch, usage, .. } => {
+            UiEvent::Key { pressed, ch, usage, mods } => {
+                // Ctrl+L focuses & clears the address bar for quick navigation.
+                if pressed && (mods & 0x01) != 0 && (ch == 'l' as u32 || ch == 'L' as u32 || usage == 0x0F) {
+                    self.url_focused = true;
+                    self.url_input.clear();
+                    return true;
+                }
                 if self.url_focused {
-                    if usage == 0x2A || ch == 0x08 || ch == 0x7F {
+                    if !pressed {
+                        return false;
+                    }
+                    if usage == 0x29 {
+                        self.url_focused = false;
+                    } else if usage == 0x2A || ch == 0x08 || ch == 0x7F {
                         self.url_input.pop();
                     } else if usage == 0x28 || ch == '\r' as u32 || ch == '\n' as u32 {
                         self.url_focused = false;
@@ -428,6 +484,15 @@ impl App for BrowserShell {
                 }
                 false
             }
+            UiEvent::Configure { width, height, .. } => {
+                let bar_h = URL_BAR_HEIGHT + if self.pending_download_id != 0 { BANNER_HEIGHT } else { 0 };
+                let vp_h = height.saturating_sub(silica_sdk::DEFAULT_HEADER_HEIGHT + bar_h).max(160);
+                if let Some(ref mut bridge) = self.tab {
+                    bridge.resize(width, vp_h);
+                    self.poll_tab(ctx);
+                }
+                true
+            }
             UiEvent::Theme { dark } => {
                 if let Some(ref mut bridge) = self.tab {
                     let _ = bridge.events_tx.push(&UiEvent::Theme { dark }.encode());
@@ -437,6 +502,14 @@ impl App for BrowserShell {
             }
             _ => false,
         }
+    }
+
+    fn on_signal(&mut self, bits: u64, ctx: &mut EventCtx<'_>) -> bool {
+        if bits & SIG_TAB_WAKE != 0 {
+            self.poll_tab(ctx);
+            return true;
+        }
+        false
     }
 
     fn build_a11y(&mut self, tree: &mut A11yTree, window_id: u32) {
@@ -546,6 +619,6 @@ fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
 }
 
 fn main(info: &'static silica_sdk::rt::ProcessInfo) -> i64 {
-    let cfg = WindowConfig::new("Silica Browser", 800, 560).with_app_id("browser").with_badge("Isolated", false);
+    let cfg = WindowConfig::new("Silica Browser", 980, 650).with_app_id("browser").with_badge("Isolated", false);
     run_app_with_config(cfg, info, BrowserShell::new())
 }
