@@ -97,6 +97,8 @@ static FDS: Lock<Vec<Option<Fd>>> = Lock::new(Vec::new());
 static DIRS: Lock<Vec<(String, Cap)>> = Lock::new(Vec::new());
 /// The one relative paths start in: name and capability.
 static CWD: Lock<Option<(String, Cap)>> = Lock::new(None);
+/// Lexical subdirectory path components under the active `CWD` grant (empty = grant root).
+static CWD_SUBPATH: Lock<Vec<String>> = Lock::new(Vec::new());
 
 /// At start: standard input, output and error (binding cross-process
 /// shared-memory stdio pipes when granted via `stdin`/`stdout`/`stderr`
@@ -132,6 +134,7 @@ pub fn start() {
     }
     let cwd = silica_rt::option("cwd").and_then(|c| dirs.iter().find(|d| d.0 == c)).or(dirs.first()).cloned();
     *CWD.lock() = cwd;
+    CWD_SUBPATH.lock().clear();
 }
 
 /// Close all open cross-process shared-memory write pipe ends so peers receive
@@ -435,12 +438,126 @@ pub fn normalize_path(path: &[u8]) -> Result<Normalized<'_>, i32> {
     }
 }
 
-fn walk_from(root: Cap, root_name: &str, parents: &[&str]) -> Result<Base, i32> {
+/// Result of lexically normalizing a path against the granted-directory model
+/// and active `CWD_SUBPATH`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResolvedPath {
+    /// `/` itself: lists the granted directory names.
+    RootList,
+    /// Relative to the active granted directory (`CWD`), with components under its root.
+    Relative(Vec<String>),
+    /// Absolute under `/<grant>/...`, with grant name and components under its root.
+    Absolute { grant: String, parts: Vec<String> },
+}
+
+/// Lexically normalize `path` against `cwd_subpath`, rejecting invalid UTF-8
+/// (`EINVAL`) and any `..` that would escape a granted directory root (`EACCES`).
+pub fn normalize_path_from(path: &[u8], cwd_subpath: &[String]) -> Result<ResolvedPath, i32> {
+    let path = core::str::from_utf8(path).map_err(|_| EINVAL)?;
+    if path.starts_with('/') {
+        let mut names: Vec<String> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    // Never escape above a granted directory (`/work/..`) or `/`.
+                    if names.len() <= 1 {
+                        return Err(EACCES);
+                    }
+                    names.pop();
+                }
+                n => names.push(String::from(n)),
+            }
+        }
+        if names.is_empty() {
+            Ok(ResolvedPath::RootList)
+        } else {
+            let grant = names.remove(0);
+            Ok(ResolvedPath::Absolute { grant, parts: names })
+        }
+    } else {
+        let mut names: Vec<String> = cwd_subpath.to_vec();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    // Never escape above the active granted directory root.
+                    if names.pop().is_none() {
+                        return Err(EACCES);
+                    }
+                }
+                n => names.push(String::from(n)),
+            }
+        }
+        Ok(ResolvedPath::Relative(names))
+    }
+}
+
+fn snapshot_cwd() -> (Option<(String, Cap)>, Vec<String>) {
+    let cwd = CWD.lock();
+    let sub = CWD_SUBPATH.lock();
+    (cwd.clone(), sub.clone())
+}
+
+fn format_grant_path(grant: &str, parts: &[String]) -> String {
+    let cap = 1 + grant.len() + parts.iter().map(|s| s.len() + 1).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push('/');
+    out.push_str(grant);
+    for part in parts {
+        out.push('/');
+        out.push_str(part);
+    }
+    out
+}
+
+/// Return the current capability-scoped working directory (`/<grant>` or
+/// `/<grant>/a/b`), or `ENOENT` if no directories were granted.
+pub fn getcwd() -> Result<String, i32> {
+    let (cwd, sub) = snapshot_cwd();
+    let Some((grant, _)) = cwd else { return Err(ENOENT) };
+    Ok(format_grant_path(&grant, &sub))
+}
+
+/// Change the lexical working directory to `path` (absolute `/<grant>/...` or
+/// relative to current `CWD` + `CWD_SUBPATH`), rejecting `..` escape past a
+/// grant root (`EACCES`), missing directories (`ENOENT`), and non-directories
+/// (`ENOTDIR`).
+pub fn chdir(path: &[u8]) -> Result<(), i32> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    let (cwd_root, cwd_sub) = snapshot_cwd();
+    let (target_grant, target_cap, target_parts) = match normalize_path_from(path, &cwd_sub)? {
+        ResolvedPath::RootList => return Err(EACCES),
+        ResolvedPath::Absolute { grant, parts } => {
+            let dirs = DIRS.lock();
+            let cap = dirs.iter().find(|d| d.0 == grant).map(|d| d.1).ok_or(ENOENT)?;
+            (grant, cap, parts)
+        }
+        ResolvedPath::Relative(parts) => {
+            let (grant, cap) = cwd_root.ok_or(ENOENT)?;
+            (grant, cap, parts)
+        }
+    };
+    let canonical = format_grant_path(&target_grant, &target_parts);
+    let info = stat_path(canonical.as_bytes())?;
+    if !info.dir {
+        return Err(ENOTDIR);
+    }
+    let mut cwd = CWD.lock();
+    let mut sub = CWD_SUBPATH.lock();
+    *cwd = Some((target_grant, target_cap));
+    *sub = target_parts;
+    Ok(())
+}
+
+fn walk_from(root: Cap, root_name: &str, parents: &[String]) -> Result<Base, i32> {
     let mut base = Base::Granted(root, String::from(root_name));
-    for &n in parents {
+    for n in parents {
         let Some(mut d) = base.client() else { return Err(ENOENT) };
         let next = d.open_dir(n, ALL).map_err(dir_error)?.dir;
-        base = Base::Opened(next, String::from(n));
+        base = Base::Opened(next, n.clone());
     }
     Ok(base)
 }
@@ -448,33 +565,35 @@ fn walk_from(root: Cap, root_name: &str, parents: &[&str]) -> Result<Base, i32> 
 /// Walk `path` to the directory its last name is in: that directory and
 /// the name (`None` when the path names the directory itself).
 pub fn walk(path: &[u8]) -> Result<(Base, Option<String>), i32> {
-    let (root_name, root, mut parts) = match normalize_path(path)? {
-        Normalized::RootList => return Ok((Base::Names, None)),
-        Normalized::Absolute { grant, parts } => {
+    let (cwd_root, cwd_sub) = snapshot_cwd();
+    let (root_name, root, mut parts) = match normalize_path_from(path, &cwd_sub)? {
+        ResolvedPath::RootList => return Ok((Base::Names, None)),
+        ResolvedPath::Absolute { grant, parts } => {
             let dirs = DIRS.lock();
             let cap = dirs.iter().find(|d| d.0 == grant).map(|d| d.1).ok_or(ENOENT)?;
-            (String::from(grant), cap, parts)
+            (grant, cap, parts)
         }
-        Normalized::Relative(parts) => {
-            let (name, cap) = CWD.lock().clone().ok_or(ENOENT)?;
+        ResolvedPath::Relative(parts) => {
+            let (name, cap) = cwd_root.ok_or(ENOENT)?;
             (name, cap, parts)
         }
     };
     let Some(last) = parts.pop() else { return Ok((Base::Granted(root, root_name), None)) };
     let base = walk_from(root, &root_name, &parts)?;
-    Ok((base, Some(String::from(last))))
+    Ok((base, Some(last)))
 }
 
-fn resolve_for_rename(p: &[u8]) -> Result<(String, Cap, Vec<&str>), i32> {
-    match normalize_path(p)? {
-        Normalized::RootList => Err(EACCES),
-        Normalized::Absolute { grant, parts } => {
+fn resolve_for_rename(p: &[u8]) -> Result<(String, Cap, Vec<String>), i32> {
+    let (cwd_root, cwd_sub) = snapshot_cwd();
+    match normalize_path_from(p, &cwd_sub)? {
+        ResolvedPath::RootList => Err(EACCES),
+        ResolvedPath::Absolute { grant, parts } => {
             let dirs = DIRS.lock();
             let cap = dirs.iter().find(|d| d.0 == grant).map(|d| d.1).ok_or(EACCES)?;
-            Ok((String::from(grant), cap, parts))
+            Ok((grant, cap, parts))
         }
-        Normalized::Relative(parts) => {
-            let (name, cap) = CWD.lock().clone().ok_or(EACCES)?;
+        ResolvedPath::Relative(parts) => {
+            let (name, cap) = cwd_root.ok_or(EACCES)?;
             Ok((name, cap, parts))
         }
     }
@@ -488,7 +607,7 @@ pub fn open_program_file(path: &[u8]) -> Result<Handle, i32> {
     let Some(name) = parts.pop() else { return Err(EISDIR) };
     let base = walk_from(root, &root_name, &parts)?;
     let Some(mut d) = base.client() else { return Err(EACCES) };
-    d.open_file(name, READ).map(|r| r.file).map_err(dir_error)
+    d.open_file(&name, READ).map(|r| r.file).map_err(dir_error)
 }
 
 /// Derive a capability to pass to a child process for an open directory fd,
@@ -517,7 +636,7 @@ pub fn rename(old_path: &[u8], new_path: &[u8]) -> Result<(), i32> {
     if old_parts == new_parts {
         let parent = walk_from(old_root, &old_root_name, &old_parts)?;
         let Some(mut d) = parent.client() else { return Err(EACCES) };
-        return d.rename(old_name, new_name).map(drop).map_err(dir_error);
+        return d.rename(&old_name, &new_name).map(drop).map_err(dir_error);
     }
     let old_parent = walk_from(old_root, &old_root_name, &old_parts)?;
     let new_parent = walk_from(new_root, &new_root_name, &new_parts)?;
@@ -527,7 +646,7 @@ pub fn rename(old_path: &[u8], new_path: &[u8]) -> Result<(), i32> {
         Base::Names => return Err(EACCES),
     };
     let Some(mut old_dir) = old_parent.client() else { return Err(EACCES) };
-    old_dir.rename_to(old_name, to_handle, new_name).map(drop).map_err(dir_error)
+    old_dir.rename_to(&old_name, to_handle, &new_name).map(drop).map_err(dir_error)
 }
 
 /// Open `path` as `open(2)` would, with the flags the hosted ABI defines.
@@ -692,5 +811,36 @@ mod tests {
         assert_eq!(rename(b"/work/a", b"/work/../ro/b"), Err(EACCES));
         assert_eq!(rename(b"/", b"/work/b"), Err(EACCES));
         assert_eq!(rename(b"/ungranted/a", b"/ungranted/b"), Err(EACCES));
+    }
+
+    #[test]
+    fn normalize_path_from_cwd_subpath_and_escape() {
+        let sub = vec![String::from("a"), String::from("b")];
+        assert_eq!(normalize_path_from(b".", &sub), Ok(ResolvedPath::Relative(vec![String::from("a"), String::from("b")])));
+        assert_eq!(
+            normalize_path_from(b"file.txt", &sub),
+            Ok(ResolvedPath::Relative(vec![String::from("a"), String::from("b"), String::from("file.txt")]))
+        );
+        // `..` climbs within CWD_SUBPATH down to grant root.
+        assert_eq!(normalize_path_from(b"..", &sub), Ok(ResolvedPath::Relative(vec![String::from("a")])));
+        assert_eq!(normalize_path_from(b"../c", &sub), Ok(ResolvedPath::Relative(vec![String::from("a"), String::from("c")])));
+        assert_eq!(normalize_path_from(b"../..", &sub), Ok(ResolvedPath::Relative(vec![])));
+        // Any `..` past grant root MUST fail EACCES.
+        assert_eq!(normalize_path_from(b"../../..", &sub), Err(EACCES));
+        assert_eq!(normalize_path_from(b"../../../ro", &sub), Err(EACCES));
+        assert_eq!(normalize_path_from(b"/work/../../ro", &sub), Err(EACCES));
+        assert_eq!(normalize_path_from(b"/work/..", &sub), Err(EACCES));
+    }
+
+    #[test]
+    fn chdir_and_getcwd_reject_escape_and_no_grants() {
+        assert_eq!(getcwd(), Err(ENOENT));
+        assert_eq!(chdir(b""), Err(ENOENT));
+        assert_eq!(chdir(b"/"), Err(EACCES));
+        assert_eq!(chdir(b".."), Err(EACCES));
+        assert_eq!(chdir(b"/work/../../ro"), Err(EACCES));
+        assert_eq!(chdir(b"/work/.."), Err(EACCES));
+        assert_eq!(chdir(b"/ungranted"), Err(ENOENT));
+        assert_eq!(chdir(&[0xff, 0xfe]), Err(EINVAL));
     }
 }

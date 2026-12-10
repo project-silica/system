@@ -562,6 +562,12 @@ impl Manager {
         // Nothing a last instance was told is news to this one.
         let events = self.events[i].0.cap();
         let _ = sys::recv(events, Wait::Poll);
+        let extra_mem_bits = if s.memory >= 31 && silica_rt::mem::available() >= (1u64 << s.memory) + (1u64 << (s.memory - 1)) + (256 << 20)
+        {
+            s.memory - 1
+        } else {
+            0
+        };
         let program = Program {
             grants: &grants,
             args,
@@ -572,8 +578,9 @@ impl Manager {
             time: Some((self.time.frame(), self.services[i].sets_time)),
             options: &self.options[i],
             mem_bits: s.memory,
-            space_bits: if s.machine { 13 } else { 10 },
-            aspace_bits: 18,
+            extra_mem_bits,
+            space_bits: if s.machine || s.memory >= 29 { 13 } else { 10 },
+            aspace_bits: if s.memory >= 29 { 21 } else { 18 },
             stack_bits: 18,
             isolated: s.secrets,
             // A program that provides a protocol, or that an update

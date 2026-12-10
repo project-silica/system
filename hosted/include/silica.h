@@ -43,6 +43,7 @@ extern "C" {
 #define SILICA_ENOSPC 28
 #define SILICA_EROFS 30
 #define SILICA_EPIPE 32
+#define SILICA_ERANGE 34
 #define SILICA_ENOSYS 38
 #define SILICA_ENOTEMPTY 39
 #define SILICA_ETIMEDOUT 110
@@ -92,8 +93,14 @@ int silica_stat(const char *path, struct silica_stat *out);
 /* The next entry of a directory opened with SILICA_O_DIRECTORY: 1, or 0
  * at its end. */
 int silica_next_entry(int fd, struct silica_entry *out);
+/* Capability-scoped lexical working directory (within granted directories). */
+int silica_getcwd(char *buf, size_t len);
+int silica_chdir(const char *path);
 /* An in-process capability-scoped byte pipe: fds[0] reads, fds[1] writes. */
 int silica_pipe(int fds[2]);
+
+/* silica_spawn_ex flags. */
+#define SILICA_SPAWN_PASS_LAUNCHER (1u << 0)
 
 /* Capability-scoped child processes (via silica.proc.Launcher; zero fork/exec,
  * zero implicit inheritance). Requires a `launcher=<grant>` capability; fails
@@ -105,6 +112,24 @@ int silica_spawn(
     uint8_t memory_bits,
     const int *dir_fds,
     size_t dir_count,
+    int *stdout_fd,
+    int *stderr_fd
+);
+/* Extended capability-scoped spawn: supports arbitrary-size lent `argv` and
+ * `envp` frames (NULL-terminated arrays, or NULL for none), parent->child
+ * `stdin_fd` shared-memory pipe, and explicit `SILICA_SPAWN_PASS_LAUNCHER`
+ * delegation (0 = child receives NO launcher capability). */
+int silica_spawn_ex(
+    const char *program_path,
+    const char *name,
+    const char *options,
+    const char *const *argv,
+    const char *const *envp,
+    uint8_t memory_bits,
+    const int *dir_fds,
+    size_t dir_count,
+    uint32_t flags,
+    int *stdin_fd,
     int *stdout_fd,
     int *stderr_fd
 );

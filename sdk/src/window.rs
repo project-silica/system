@@ -504,6 +504,14 @@ pub trait App {
         false
     }
 
+    /// Handle an application-defined notification bit on `slots::EVENTS`
+    /// (bits outside `silica_rt::END`, compositor restart `1 << 0`, and surface
+    /// events `1 << 16`). Return `true` to trigger a repaint and damage commit.
+    fn on_signal(&mut self, bits: u64, ctx: &mut EventCtx<'_>) -> bool {
+        let _ = (bits, ctx);
+        false
+    }
+
     /// Populate application-specific nodes into `tree`, attaching top-level
     /// controls to `window_id` (`Role::Window`).
     ///
@@ -1148,6 +1156,37 @@ impl AppWindow {
         }
         if bits & SIG_SURFACE_EVENTS != 0 {
             self.drain_surface_events(app);
+        }
+        let custom = bits & !(silica_rt::END | SIG_COMPOSITOR_RESTART | SIG_SURFACE_EVENTS);
+        if custom != 0 && !self.should_exit {
+            let (app_dirty, ev_redraw, tile_request, close_requested, badge_update) = {
+                let mut ev_ctx = EventCtx {
+                    width: self.width,
+                    height: self.height,
+                    theme_kind: self.theme_kind(),
+                    focused: self.focused,
+                    tile: self.tile,
+                    grants: &self.grants,
+                    header_hits: &self.header_hits,
+                    redraw: false,
+                    close_requested: false,
+                    tile_request: None,
+                    badge_update: None,
+                };
+                let app_dirty = app.on_signal(custom, &mut ev_ctx);
+                (app_dirty, ev_ctx.redraw, ev_ctx.tile_request, ev_ctx.close_requested, ev_ctx.badge_update)
+            };
+            if let Some(badge) = badge_update {
+                self.config.header_badge = badge;
+            }
+            if let Some(req_tile) = tile_request {
+                self.send_window_action(req_tile, false);
+            }
+            if close_requested {
+                self.apply_header_action(HeaderAction::Close);
+            } else if (app_dirty || ev_redraw) && !self.should_exit {
+                self.render_and_commit(app);
+            }
         }
     }
 }

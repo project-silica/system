@@ -6,7 +6,7 @@
 //! - Every call requires `scope::PROC_SPAWN` (enforced by `dispatch_scoped`).
 //! - Builders and children are strictly isolated per caller and bounded by
 //!   [`MAX_BUILDERS`], [`MAX_CHILDREN`], [`MAX_GRANTS_PER_CHILD`], and the
-//!   launcher's configured `max_memory_bits` ceiling (`20..=28`).
+//!   launcher's configured `max_memory_bits` ceiling (`20..=32`).
 //! - Nothing is inherited implicitly: a child receives ONLY the capabilities
 //!   explicitly attached via `add_endpoint`, `add_frame`, and `add_pipe`.
 //! - Stdio pipes (`stdin`, `stdout`, `stderr`) are placed at deterministic
@@ -55,12 +55,14 @@ pub const PIPE_STDERR_BASE: u32 = 29;
 
 /// Minimum allowed `memory_bits` for a child (1 MiB).
 pub const MIN_MEMORY_BITS: u8 = 20;
-/// Hard upper ceiling on `max_memory_bits` (256 MiB).
-pub const MAX_MEMORY_BITS_CEILING: u8 = 28;
+/// Hard upper ceiling on `max_memory_bits` (4 GiB).
+pub const MAX_MEMORY_BITS_CEILING: u8 = 32;
 /// Default per-child memory budget cap (16 MiB).
 pub const DEFAULT_MAX_MEMORY_BITS: u8 = 24;
 /// Default maximum ELF image size read from a file or frame (8 MiB).
 pub const MAX_ELF_BYTES: usize = 8 * 1024 * 1024;
+/// Hard upper ceiling on `max_elf_bytes` (256 MiB).
+pub const MAX_ELF_BYTES_CEILING: usize = 256 * 1024 * 1024;
 /// Maximum child name length in bytes.
 pub const MAX_NAME_LEN: usize = 64;
 
@@ -68,13 +70,15 @@ pub const MAX_NAME_LEN: usize = 64;
 const FILE_READ_CHUNK: usize = 4096;
 /// Size in bits of the temporary lent frame used for bulk `read_frame` (64 KiB).
 const FILE_BULK_BITS: u8 = 16;
+/// Larger lent frame (256 KiB) used when reading ELF images >= 256 KiB.
+const FILE_BULK_LARGE_BITS: u8 = 18;
 /// Bound on how long `Launcher::begin` waits for a `silica.fs.File` call (10 s).
 const FILE_CALL_LIMIT_NS: u64 = 10_000_000_000;
 
 /// Configuration for a [`LauncherCore`] / [`Launcher`] instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LauncherConfig {
-    /// Maximum `memory_bits` a caller may request (`20..=28`).
+    /// Maximum `memory_bits` a caller may request (`20..=32`).
     pub max_memory_bits: u8,
     /// Maximum ELF size in bytes read by `begin` / `begin_frame`.
     pub max_elf_bytes: usize,
@@ -94,10 +98,31 @@ impl LauncherConfig {
     pub fn normalized(self) -> Self {
         Self {
             max_memory_bits: self.max_memory_bits.clamp(MIN_MEMORY_BITS, MAX_MEMORY_BITS_CEILING),
-            max_elf_bytes: self.max_elf_bytes.clamp(4096, MAX_ELF_BYTES),
+            max_elf_bytes: self.max_elf_bytes.clamp(4096, MAX_ELF_BYTES_CEILING),
             child_id_base: self.child_id_base.max(1),
         }
     }
+}
+
+/// Scale `(aspace_bits, space_bits, stack_bits)` for a child with `memory_bits`.
+pub const fn child_resource_bits(memory_bits: u8) -> (u8, u8, u8) {
+    let aspace_bits = match memory_bits {
+        ..23 => 16,
+        23..=25 => 17,
+        26..=28 => 19,
+        29.. => 21,
+    };
+    let space_bits = match memory_bits {
+        ..26 => 10,
+        26..=28 => 12,
+        29.. => 13,
+    };
+    let stack_bits = match memory_bits {
+        ..26 => 18,
+        26..=28 => 20,
+        29.. => 22,
+    };
+    (aspace_bits, space_bits, stack_bits)
 }
 
 /// Deterministic `(ring, readable, writable)` grant offsets for a stdio pipe.
@@ -672,12 +697,14 @@ impl launcher::Server<Handle> for Launcher {
             }
         }
 
-        let aspace_bits = if plan.memory_bits >= 23 { 17 } else { 16 };
+        let (aspace_bits, space_bits, stack_bits) = child_resource_bits(plan.memory_bits);
         let prog = Program {
             mem_bits: plan.memory_bits,
             grants: &grants,
             options: plan.options.as_bytes(),
             aspace_bits,
+            space_bits,
+            stack_bits,
             ..Program::new(&runtime.image, plan.child_id)
         };
         let child = spawn(&self.parent, &prog).map_err(|e| match e {
@@ -752,7 +779,13 @@ fn read_elf_from_file(program: Handle, max_bytes: usize) -> Result<Vec<u8>, Laun
         return Err(LauncherError::SpawnFailed);
     }
     let mut out = vec![0u8; size];
-    let bulk = if size > FILE_READ_CHUNK { Memory::new(FILE_BULK_BITS).ok() } else { None };
+    let bulk = if size >= (1usize << FILE_BULK_LARGE_BITS) {
+        Memory::new(FILE_BULK_LARGE_BITS).or_else(|_| Memory::new(FILE_BULK_BITS)).ok()
+    } else if size > FILE_READ_CHUNK {
+        Memory::new(FILE_BULK_BITS).ok()
+    } else {
+        None
+    };
     let mut pos = 0usize;
     while pos < size {
         let rem = size - pos;
@@ -844,10 +877,41 @@ mod tests {
         assert_eq!(core.check_begin(24), Err(LauncherError::NoMemory));
         assert_eq!(core.check_begin(28), Err(LauncherError::NoMemory));
 
-        // Config ceiling cannot exceed MAX_MEMORY_BITS_CEILING (28).
+        // Config ceiling cannot exceed MAX_MEMORY_BITS_CEILING (32).
         let clamped = LauncherCore::new(LauncherConfig { max_memory_bits: 40, ..Default::default() });
         assert_eq!(clamped.config().max_memory_bits, MAX_MEMORY_BITS_CEILING);
-        assert_eq!(clamped.check_begin(29), Err(LauncherError::NoMemory));
+        assert_eq!(MAX_MEMORY_BITS_CEILING, 32);
+        assert_eq!(clamped.check_begin(32), Ok(()));
+        assert_eq!(clamped.check_begin(33), Err(LauncherError::NoMemory));
+    }
+
+    #[test]
+    fn max_elf_bytes_default_and_ceiling_clamping() {
+        let def = LauncherCore::new(LauncherConfig::default());
+        assert_eq!(def.config().max_elf_bytes, MAX_ELF_BYTES);
+        assert_eq!(MAX_ELF_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_ELF_BYTES_CEILING, 256 * 1024 * 1024);
+
+        let low = LauncherCore::new(LauncherConfig { max_elf_bytes: 128, ..Default::default() });
+        assert_eq!(low.config().max_elf_bytes, 4096);
+
+        let mid = LauncherCore::new(LauncherConfig { max_elf_bytes: 64 * 1024 * 1024, ..Default::default() });
+        assert_eq!(mid.config().max_elf_bytes, 64 * 1024 * 1024);
+
+        let high = LauncherCore::new(LauncherConfig { max_elf_bytes: 512 * 1024 * 1024, ..Default::default() });
+        assert_eq!(high.config().max_elf_bytes, MAX_ELF_BYTES_CEILING);
+    }
+
+    #[test]
+    fn child_resource_bits_scales_with_memory_bits() {
+        assert_eq!(child_resource_bits(20), (16, 10, 18));
+        assert_eq!(child_resource_bits(22), (16, 10, 18));
+        assert_eq!(child_resource_bits(23), (17, 10, 18));
+        assert_eq!(child_resource_bits(25), (17, 10, 18));
+        assert_eq!(child_resource_bits(26), (19, 12, 20));
+        assert_eq!(child_resource_bits(28), (19, 12, 20));
+        assert_eq!(child_resource_bits(29), (21, 13, 22));
+        assert_eq!(child_resource_bits(32), (21, 13, 22));
     }
 
     #[test]
