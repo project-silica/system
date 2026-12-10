@@ -25,6 +25,7 @@ fn main() {
         "proc/launcher.idl",
         "browser/net.idl",
         "browser/tab.idl",
+        "media/decoder.idl",
         "remote/session.idl",
         "watchdog/device.idl",
         "tpm/device.idl",
