@@ -8,7 +8,13 @@ publish.workspace = true
 
 # How the service manager runs it (init documents the fields).
 [package.metadata.silica.service]
-needs = ["silica.device.Manager:network"]
+needs = [
+    "silica.device.Manager:network",
+    "silica.net.Tcp:observe",
+    "silica.net.Tcp:udp+dns+connect",
+    "silica.net.Tcp:udp+connect=53",
+    "silica.net.Tcp:udp+listen=55333",
+]
 memory = 23
 start = "check:net"
 

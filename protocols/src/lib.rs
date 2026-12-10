@@ -109,9 +109,11 @@ pub mod pkg {
     include!(concat!(env!("OUT_DIR"), "/silica_pkg_store.rs"));
 }
 
-/// `silica.net.Tcp`.
+/// `silica.net.Tcp`, `silica.net.Udp`, and `silica.net.Dns`.
 pub mod net {
     include!(concat!(env!("OUT_DIR"), "/silica_net_tcp.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_net_udp.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_net_dns.rs"));
 }
 
 /// `silica.remote.Session`.
@@ -271,6 +273,12 @@ pub mod scope {
     const TCP_PORT_IS_PEER: u64 = 1 << 17;
     /// `silica.net.Tcp`: read-only `inspect` snapshot of stack state.
     pub const TCP_OBSERVE: u64 = 1 << 18;
+    /// `silica.net.Tcp`: `open_udp`, minting a capability-scoped `silica.net.Udp` socket.
+    pub const TCP_UDP: u64 = 1 << 19;
+    /// `silica.net.Tcp`: `open_dns`, minting a capability-scoped `silica.net.Dns` resolver.
+    pub const TCP_DNS: u64 = 1 << 20;
+    /// `silica.net.Dns`: hostname `query`, `poll`, and `cancel`.
+    pub const DNS_LOOKUP: u64 = 1 << 0;
 
     /// `silica.ui.Compositor`: create application surfaces.
     pub const COMPOSITOR_SURFACE: u64 = 1 << 0;
@@ -348,7 +356,8 @@ pub mod scope {
             "silica.fs.Seal" => &[("seal", SEAL)],
             "silica.pkg.Store" => &[("read", PKG_READ), ("import", PKG_IMPORT), ("remove", PKG_REMOVE)],
             "silica.system.Slots" => &[("read", SLOTS_READ), ("update", SLOTS_UPDATE), ("install", SLOTS_INSTALL)],
-            "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE)],
+            "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE), ("udp", TCP_UDP), ("dns", TCP_DNS)],
+            "silica.net.Dns" => &[("lookup", DNS_LOOKUP)],
             "silica.ui.Compositor" => &[("surface", COMPOSITOR_SURFACE), ("shell", COMPOSITOR_SHELL), ("a11y", COMPOSITOR_A11Y)],
             "silica.audio.Mixer" => &[("play", MIXER_PLAY), ("capture", MIXER_CAPTURE), ("control", MIXER_CONTROL)],
             "silica.session.Manager" => &[("observe", SESSION_OBSERVE), ("control", SESSION_CONTROL)],

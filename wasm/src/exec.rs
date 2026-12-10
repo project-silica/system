@@ -1,9 +1,9 @@
-//! Running a module: its instance (memory, tables, globals) and the
+//! Running a module: its instance (memories, tables, globals) and the
 //! interpreter.
 
 use crate::code::Op;
 use crate::module::{Const, Mode, Module};
-use crate::{Error, NULL, Trap, num};
+use crate::{Error, FuncType, NULL, Trap, num};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -12,12 +12,15 @@ pub const PAGE: usize = 65_536;
 /// Maximum nested host-call depth (bounds native Rust stack recursion when
 /// a host function re-enters the module, e.g. `cabi_realloc`).
 const MAX_HOST_DEPTH: usize = 16;
+/// High bit on a table slot marking a cross-instance external function handle
+/// (used by component `call_indirect` tables populated across core instances).
+pub(crate) const EXTERN_FUNC_BIT: u64 = 1 << 31;
 
 /// How much a module may make its embedder hold: what the embedder pays
 /// for (its memory), so it says how much.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Linear memory, in 64 KiB pages.
+    /// Total linear memory across all memories, in 64 KiB pages.
     pub memory_pages: u32,
     /// Total elements across all tables.
     pub table_elems: u32,
@@ -41,66 +44,99 @@ pub trait Host {
     /// machine: its memory to read and write, its functions to call back
     /// (an allocator, say).
     fn call(&mut self, m: &mut Machine, import: u32, args: &[u64], results: &mut [u64]) -> Result<(), Trap>;
-}
 
-/// A module's instance.
-pub struct Machine {
-    pub module: Arc<Module>,
-    /// Its linear memory.
-    pub memory: Vec<u8>,
-    max_pages: u32,
-    pub globals: Vec<u64>,
-    tables: Vec<(Vec<u64>, u32)>,
-    total_table_elems: u32,
-    dropped_data: Vec<bool>,
-    dropped_elem: Vec<bool>,
-    stack: Vec<u64>,
-    limits: Limits,
-    /// Calls in progress, across host functions calling back in.
-    depth: usize,
-    /// Nested host calls in progress.
-    host_depth: usize,
+    /// Call an external table entry (`EXTERN_FUNC_BIT` set) from `call_indirect`.
+    fn call_extern(&mut self, _m: &mut Machine, _extern_id: u32, _ty: &FuncType, _args: &[u64], _results: &mut [u64]) -> Result<(), Trap> {
+        Err(Trap::IndirectCallType)
+    }
 }
 
 struct Frame {
     f: u32,
     pc: u32,
     fp: u32,
+    base: u32,
+}
+
+/// A module's instance.
+pub struct Machine {
+    pub module: Arc<Module>,
+    /// Its linear memories (memory 0 is the default memory).
+    pub memories: Vec<Vec<u8>>,
+    max_pages: Vec<u32>,
+    total_memory_pages: u32,
+    pub globals: Vec<u64>,
+    pub(crate) tables: Vec<(Vec<u64>, u32)>,
+    total_table_elems: u32,
+    pub(crate) dropped_data: Vec<bool>,
+    pub(crate) dropped_elem: Vec<bool>,
+    stack: Vec<u64>,
+    frames: Vec<Frame>,
+    pub(crate) limits: Limits,
+    /// Nested host calls in progress.
+    host_depth: usize,
 }
 
 impl Machine {
-    /// Instantiate `module` within `limits`: its memory, tables and
+    /// Instantiate `module` within `limits`: its memories, tables and
     /// globals, its active segments in place. The start function is not
     /// run ([`Machine::start`]).
     pub fn new(module: Arc<Module>, limits: Limits) -> Result<Machine, Error> {
-        // All the memory it may grow to is held from the start: growing
-        // never fails below its limit and never moves it, and what the
-        // limit costs is paid when the machine is made, by its maker.
-        let (memory, max_pages) = match module.memory {
-            Some((min, max)) => {
-                let most = max.unwrap_or(u32::MAX).min(limits.memory_pages);
-                if min > most {
-                    return Err(Error::TooBig("memory"));
-                }
-                let mut mem = Vec::new();
-                mem.try_reserve_exact(most as usize * PAGE).map_err(|_| Error::TooBig("memory: the most it may have cannot be held"))?;
-                mem.resize(min as usize * PAGE, 0);
-                (mem, most)
+        if module.has_non_func_imports() {
+            return Err(Error::Unsupported("importing a table, memory or global"));
+        }
+        Self::build(module, limits, false)
+    }
+
+    /// Instantiate a core module inside a component, leaving imported tables,
+    /// memories and globals as empty placeholders for the component linker.
+    pub(crate) fn new_for_component(module: Arc<Module>, limits: Limits) -> Result<Machine, Error> {
+        Self::build(module, limits, true)
+    }
+
+    fn build(module: Arc<Module>, limits: Limits, skip_imported: bool) -> Result<Machine, Error> {
+        let imported_mems = if skip_imported { module.memory_imports.len() } else { 0 };
+        let imported_tables = if skip_imported { module.table_imports.len() } else { 0 };
+
+        let mut total_memory_pages = 0u32;
+        let mut memories = Vec::with_capacity(module.memories.len());
+        let mut max_pages = Vec::with_capacity(module.memories.len());
+        let single_owned = module.memories.len() == 1 && imported_mems == 0;
+
+        for (i, &(min, max)) in module.memories.iter().enumerate() {
+            let most = max.unwrap_or(u32::MAX).min(limits.memory_pages);
+            if i < imported_mems {
+                memories.push(Vec::new());
+                max_pages.push(most);
+                continue;
             }
-            None => (Vec::new(), 0),
-        };
+            if min > most {
+                return Err(Error::TooBig("memory"));
+            }
+            total_memory_pages =
+                total_memory_pages.checked_add(min).filter(|&tot| tot <= limits.memory_pages).ok_or(Error::TooBig("memory"))?;
+            let reserve_pages = if single_owned { most } else { min };
+            let mut mem = Vec::new();
+            mem.try_reserve_exact(reserve_pages as usize * PAGE)
+                .map_err(|_| Error::TooBig("memory: the most it may have cannot be held"))?;
+            mem.resize(min as usize * PAGE, 0);
+            memories.push(mem);
+            max_pages.push(most);
+        }
+
         let mut m = Machine {
             module: module.clone(),
-            memory,
+            memories,
             max_pages,
-            globals: Vec::new(),
-            tables: Vec::new(),
+            total_memory_pages,
+            globals: Vec::with_capacity(module.globals.len()),
+            tables: Vec::with_capacity(module.tables.len()),
             total_table_elems: 0,
             dropped_data: vec![false; module.datas.len()],
             dropped_elem: vec![false; module.elems.len()],
             stack: Vec::new(),
+            frames: Vec::new(),
             limits,
-            depth: 0,
             host_depth: 0,
         };
         for g in &module.globals {
@@ -108,16 +144,26 @@ impl Machine {
             m.globals.push(v);
         }
         let mut total_table_elems = 0u32;
-        for t in &module.tables {
+        for (i, t) in module.tables.iter().enumerate() {
+            let most = t.max.unwrap_or(u32::MAX).min(limits.table_elems);
+            if i < imported_tables {
+                m.tables.push((Vec::new(), most));
+                continue;
+            }
             total_table_elems =
                 total_table_elems.checked_add(t.min).filter(|&tot| tot <= limits.table_elems).ok_or(Error::TooBig("table"))?;
             let mut elems = Vec::new();
             elems.try_reserve_exact(t.min as usize).map_err(|_| Error::TooBig("table: elements cannot be held"))?;
             elems.resize(t.min as usize, NULL);
-            m.tables.push((elems, t.max.unwrap_or(u32::MAX).min(limits.table_elems)));
+            m.tables.push((elems, most));
         }
         m.total_table_elems = total_table_elems;
         Ok(m)
+    }
+
+    /// Total linear memory pages currently allocated across all memories.
+    pub fn total_memory_pages(&self) -> u32 {
+        self.total_memory_pages
     }
 
     /// Put the active segments in place and run the start function, as
@@ -136,9 +182,9 @@ impl Machine {
             }
         }
         for (i, d) in module.datas.iter().enumerate() {
-            if let Mode::Active { offset, .. } = &d.mode {
+            if let Mode::Active { index, offset } = &d.mode {
                 let at = self.constant(*offset) as u32;
-                self.memory_init(i as u32, at, 0, d.bytes.len() as u32)?;
+                self.memory_init(*index, i as u32, at, 0, d.bytes.len() as u32)?;
                 self.dropped_data[i] = true;
             }
         }
@@ -148,7 +194,7 @@ impl Machine {
         Ok(())
     }
 
-    fn constant(&self, c: Const) -> u64 {
+    pub(crate) fn constant(&self, c: Const) -> u64 {
         match c {
             Const::Value(v) => v,
             Const::Global(g) => self.globals.get(g as usize).copied().unwrap_or(0),
@@ -165,23 +211,37 @@ impl Machine {
         }
         let n = ty.results.len();
         let at = self.stack.len();
+        let frame_base = self.frames.len();
         self.stack.extend_from_slice(args);
-        let r = self.execute(host, &module, f);
+        let r = self.execute(host, &module, f, frame_base);
         if let Err(t) = r {
             self.stack.truncate(at);
+            self.frames.truncate(frame_base);
             return Err(t);
         }
         Ok(self.stack.split_off(self.stack.len() - n))
     }
 
-    /// Bytes `at..at+len` of memory.
-    pub fn bytes(&self, at: u32, len: u32) -> Result<&[u8], Trap> {
+    /// Bytes `at..at+len` of memory `mem`.
+    pub fn bytes_in(&self, mem: u32, at: u32, len: u32) -> Result<&[u8], Trap> {
+        let m = self.memories.get(mem as usize).ok_or(Trap::MemoryOutOfBounds)?;
         let end = (at as usize).checked_add(len as usize).ok_or(Trap::MemoryOutOfBounds)?;
-        self.memory.get(at as usize..end).ok_or(Trap::MemoryOutOfBounds)
+        m.get(at as usize..end).ok_or(Trap::MemoryOutOfBounds)
+    }
+
+    /// Mutable bytes `at..at+len` of memory `mem`.
+    pub fn bytes_mut_in(&mut self, mem: u32, at: u32, len: u32) -> Result<&mut [u8], Trap> {
+        let m = self.memories.get_mut(mem as usize).ok_or(Trap::MemoryOutOfBounds)?;
+        let end = (at as usize).checked_add(len as usize).ok_or(Trap::MemoryOutOfBounds)?;
+        m.get_mut(at as usize..end).ok_or(Trap::MemoryOutOfBounds)
+    }
+
+    /// Bytes `at..at+len` of memory 0.
+    pub fn bytes(&self, at: u32, len: u32) -> Result<&[u8], Trap> {
+        self.bytes_in(0, at, len)
     }
     pub fn bytes_mut(&mut self, at: u32, len: u32) -> Result<&mut [u8], Trap> {
-        let end = (at as usize).checked_add(len as usize).ok_or(Trap::MemoryOutOfBounds)?;
-        self.memory.get_mut(at as usize..end).ok_or(Trap::MemoryOutOfBounds)
+        self.bytes_mut_in(0, at, len)
     }
     pub fn read_u32(&self, at: u32) -> Result<u32, Trap> {
         Ok(u32::from_le_bytes(self.bytes(at, 4)?.try_into().unwrap_or([0; 4])))
@@ -195,14 +255,19 @@ impl Machine {
         Ok(())
     }
 
-    fn grow(&mut self, by: u32) -> u32 {
-        let pages = (self.memory.len() / PAGE) as u32;
-        let Some(new) = pages.checked_add(by).filter(|&n| n <= self.max_pages) else { return u32::MAX };
-        // Held already (Machine::new).
-        if new as usize * PAGE > self.memory.capacity() {
+    fn grow(&mut self, mem: u32, by: u32) -> u32 {
+        let i = mem as usize;
+        let pages = (self.memories[i].len() / PAGE) as u32;
+        let Some(new_pages) = pages.checked_add(by).filter(|&n| n <= self.max_pages[i]) else { return u32::MAX };
+        let Some(new_total) = self.total_memory_pages.checked_add(by).filter(|&tot| tot <= self.limits.memory_pages) else {
+            return u32::MAX;
+        };
+        let add_bytes = (by as usize).saturating_mul(PAGE);
+        if self.memories[i].try_reserve(add_bytes).is_err() {
             return u32::MAX;
         }
-        self.memory.resize(new as usize * PAGE, 0);
+        self.memories[i].resize(new_pages as usize * PAGE, 0);
+        self.total_memory_pages = new_total;
         pages
     }
 
@@ -223,12 +288,14 @@ impl Machine {
         Ok(())
     }
 
-    fn memory_init(&mut self, d: u32, dst: u32, src: u32, n: u32) -> Result<(), Trap> {
-        let module = self.module.clone();
-        let bytes: &[u8] = if self.dropped_data[d as usize] { &[] } else { &module.datas[d as usize].bytes };
+    fn memory_init(&mut self, mem: u32, d: u32, dst: u32, src: u32, n: u32) -> Result<(), Trap> {
+        let Self { module, memories, dropped_data, .. } = self;
+        let bytes: &[u8] = if dropped_data[d as usize] { &[] } else { &module.datas[d as usize].bytes };
         let src_end = (src as usize).checked_add(n as usize).ok_or(Trap::MemoryOutOfBounds)?;
         let s = bytes.get(src as usize..src_end).ok_or(Trap::MemoryOutOfBounds)?;
-        self.bytes_mut(dst, n)?.copy_from_slice(s);
+        let m = memories.get_mut(mem as usize).ok_or(Trap::MemoryOutOfBounds)?;
+        let dst_end = (dst as usize).checked_add(n as usize).ok_or(Trap::MemoryOutOfBounds)?;
+        m.get_mut(dst as usize..dst_end).ok_or(Trap::MemoryOutOfBounds)?.copy_from_slice(s);
         Ok(())
     }
 
@@ -237,11 +304,11 @@ impl Machine {
         self.stack.pop().unwrap_or(0)
     }
 
-    /// The effective address of an access of `size` bytes.
+    /// The effective address of an access of `size` bytes in memory `mem`.
     #[inline(always)]
-    fn addr(&mut self, offset: u32, size: usize) -> Result<usize, Trap> {
+    fn addr(&mut self, mem: u32, offset: u32, size: usize) -> Result<usize, Trap> {
         let a = self.pop() as u32 as usize + offset as usize;
-        if a + size > self.memory.len() {
+        if a + size > self.memories[mem as usize].len() {
             return Err(Trap::MemoryOutOfBounds);
         }
         Ok(a)
@@ -250,12 +317,12 @@ impl Machine {
     /// Enter function `f` (defined, its arguments on the stack): its frame
     /// pointer and the stack height its operands start at.
     #[inline(always)]
-    fn enter(&mut self, module: &Module, f: u32, frames: usize) -> Result<(usize, usize), Trap> {
+    fn enter(&mut self, module: &Module, f: u32) -> Result<(usize, usize), Trap> {
         let body = &module.bodies[f as usize - module.imports.len()];
-        let params = module.func_type(f).params.len();
+        let params = body.params as usize;
         let fp = self.stack.len() - params;
         let base = fp + params + body.locals as usize;
-        if self.depth + frames >= self.limits.frames || base + body.max_height as usize > self.limits.values {
+        if self.frames.len() + self.host_depth >= self.limits.frames || base + body.max_height as usize > self.limits.values {
             return Err(Trap::StackExhausted);
         }
         self.stack.resize(base, 0);
@@ -264,31 +331,77 @@ impl Machine {
     }
 
     fn call_host(&mut self, host: &mut dyn Host, module: &Module, f: u32) -> Result<(), Trap> {
-        if self.host_depth >= MAX_HOST_DEPTH || self.depth >= self.limits.frames {
+        if self.host_depth >= MAX_HOST_DEPTH || self.frames.len() + self.host_depth >= self.limits.frames {
             return Err(Trap::StackExhausted);
         }
         let ty = module.func_type(f);
-        let args = self.stack.split_off(self.stack.len() - ty.params.len());
-        let mut results = vec![0u64; ty.results.len()];
-        self.depth += 1;
+        let n_params = ty.params.len();
+        let n_results = ty.results.len();
+        let args_start = self.stack.len() - n_params;
         self.host_depth += 1;
-        let r = host.call(self, f, &args, &mut results);
+        let r = if n_params <= 16 && n_results <= 4 {
+            let mut args = [0u64; 16];
+            let mut results = [0u64; 4];
+            args[..n_params].copy_from_slice(&self.stack[args_start..]);
+            self.stack.truncate(args_start);
+            let r = host.call(self, f, &args[..n_params], &mut results[..n_results]);
+            if r.is_ok() {
+                self.stack.extend_from_slice(&results[..n_results]);
+            }
+            r
+        } else {
+            let args = self.stack.split_off(args_start);
+            let mut results = vec![0u64; n_results];
+            let r = host.call(self, f, &args, &mut results);
+            if r.is_ok() {
+                self.stack.extend_from_slice(&results);
+            }
+            r
+        };
         self.host_depth -= 1;
-        self.depth -= 1;
-        r?;
-        self.stack.extend_from_slice(&results);
-        Ok(())
+        r
     }
 
-    fn execute(&mut self, host: &mut dyn Host, module: &Module, func: u32) -> Result<(), Trap> {
+    fn call_extern(&mut self, host: &mut dyn Host, extern_id: u32, ty: &FuncType) -> Result<(), Trap> {
+        if self.host_depth >= MAX_HOST_DEPTH || self.frames.len() + self.host_depth >= self.limits.frames {
+            return Err(Trap::StackExhausted);
+        }
+        let n_params = ty.params.len();
+        let n_results = ty.results.len();
+        let args_start = self.stack.len() - n_params;
+        self.host_depth += 1;
+        let r = if n_params <= 16 && n_results <= 4 {
+            let mut args = [0u64; 16];
+            let mut results = [0u64; 4];
+            args[..n_params].copy_from_slice(&self.stack[args_start..]);
+            self.stack.truncate(args_start);
+            let r = host.call_extern(self, extern_id, ty, &args[..n_params], &mut results[..n_results]);
+            if r.is_ok() {
+                self.stack.extend_from_slice(&results[..n_results]);
+            }
+            r
+        } else {
+            let args = self.stack.split_off(args_start);
+            let mut results = vec![0u64; n_results];
+            let r = host.call_extern(self, extern_id, ty, &args, &mut results);
+            if r.is_ok() {
+                self.stack.extend_from_slice(&results);
+            }
+            r
+        };
+        self.host_depth -= 1;
+        r
+    }
+
+    fn execute(&mut self, host: &mut dyn Host, module: &Module, func: u32, frame_base: usize) -> Result<(), Trap> {
         let imported = module.imports.len() as u32;
         if func < imported {
             return self.call_host(host, module, func);
         }
-        let mut frames: Vec<Frame> = Vec::new();
         let mut f = func;
-        let (mut fp, mut base) = self.enter(module, f, 0)?;
+        let (mut fp, mut base) = self.enter(module, f)?;
         let mut body = &module.bodies[(f - imported) as usize];
+        let mut code = body.code.as_slice();
         let mut pc = 0usize;
         // Fuzzing only: a module that loops for ever ends (a production
         // build has no budget: its holder ends it).
@@ -302,7 +415,7 @@ impl Machine {
                     return Err(Trap::Host(u32::MAX));
                 }
             }
-            let Some(&op) = body.code.get(pc) else { return Err(Trap::Unreachable) };
+            let Some(&op) = code.get(pc) else { return Err(Trap::Unreachable) };
             pc += 1;
             match op {
                 Op::Unreachable => return Err(Trap::Unreachable),
@@ -329,25 +442,30 @@ impl Machine {
                     pc = t.to as usize;
                 }
                 Op::Return => {
-                    let n = module.func_type(f).results.len();
+                    let n = body.results as usize;
                     let top = self.stack.len();
                     self.stack.copy_within(top - n..top, fp);
                     self.stack.truncate(fp + n);
-                    let Some(fr) = frames.pop() else { return Ok(()) };
+                    if self.frames.len() == frame_base {
+                        return Ok(());
+                    }
+                    let Some(fr) = self.frames.pop() else { return Ok(()) };
                     f = fr.f;
                     pc = fr.pc as usize;
                     fp = fr.fp as usize;
+                    base = fr.base as usize;
                     body = &module.bodies[(f - imported) as usize];
-                    base = fp + module.func_type(f).params.len() + body.locals as usize;
+                    code = body.code.as_slice();
                 }
                 Op::Call(c) => {
                     if c < imported {
                         self.call_host(host, module, c)?;
                     } else {
-                        frames.push(Frame { f, pc: pc as u32, fp: fp as u32 });
-                        (fp, base) = self.enter(module, c, frames.len())?;
+                        self.frames.push(Frame { f, pc: pc as u32, fp: fp as u32, base: base as u32 });
+                        (fp, base) = self.enter(module, c)?;
                         f = c;
                         body = &module.bodies[(f - imported) as usize];
+                        code = body.code.as_slice();
                         pc = 0;
                     }
                 }
@@ -358,6 +476,11 @@ impl Machine {
                     if r == NULL {
                         return Err(Trap::UninitializedElement);
                     }
+                    if r & EXTERN_FUNC_BIT != 0 {
+                        let extern_id = (r & !EXTERN_FUNC_BIT) as u32;
+                        self.call_extern(host, extern_id, &module.types[ty as usize])?;
+                        continue;
+                    }
                     let c = r as u32;
                     if module.types[ty as usize] != *module.func_type(c) {
                         return Err(Trap::IndirectCallType);
@@ -365,10 +488,11 @@ impl Machine {
                     if c < imported {
                         self.call_host(host, module, c)?;
                     } else {
-                        frames.push(Frame { f, pc: pc as u32, fp: fp as u32 });
-                        (fp, base) = self.enter(module, c, frames.len())?;
+                        self.frames.push(Frame { f, pc: pc as u32, fp: fp as u32, base: base as u32 });
+                        (fp, base) = self.enter(module, c)?;
                         f = c;
                         body = &module.bodies[(f - imported) as usize];
+                        code = body.code.as_slice();
                         pc = 0;
                     }
                 }
@@ -468,54 +592,61 @@ impl Machine {
                     self.table_init(table, elem, d, s, n)?;
                 }
                 Op::ElemDrop(e) => self.dropped_elem[e as usize] = true,
-                Op::Load { op, offset } => {
+                Op::Load { op, mem, offset } => {
                     let v = match op {
                         0x28 | 0x2a => {
-                            let a = self.addr(offset, 4)?;
-                            u32::from_le_bytes([self.memory[a], self.memory[a + 1], self.memory[a + 2], self.memory[a + 3]]) as u64
+                            let a = self.addr(mem, offset, 4)?;
+                            let m = &self.memories[mem as usize];
+                            u32::from_le_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]]) as u64
                         }
                         0x29 | 0x2b => {
-                            let a = self.addr(offset, 8)?;
+                            let a = self.addr(mem, offset, 8)?;
+                            let m = &self.memories[mem as usize];
                             let mut b = [0u8; 8];
-                            b.copy_from_slice(&self.memory[a..a + 8]);
+                            b.copy_from_slice(&m[a..a + 8]);
                             u64::from_le_bytes(b)
                         }
                         0x2c => {
-                            let a = self.addr(offset, 1)?;
-                            self.memory[a] as i8 as i32 as u32 as u64
+                            let a = self.addr(mem, offset, 1)?;
+                            self.memories[mem as usize][a] as i8 as i32 as u32 as u64
                         }
                         0x2d | 0x31 => {
-                            let a = self.addr(offset, 1)?;
-                            self.memory[a] as u64
+                            let a = self.addr(mem, offset, 1)?;
+                            self.memories[mem as usize][a] as u64
                         }
                         0x2e => {
-                            let a = self.addr(offset, 2)?;
-                            i16::from_le_bytes([self.memory[a], self.memory[a + 1]]) as i32 as u32 as u64
+                            let a = self.addr(mem, offset, 2)?;
+                            let m = &self.memories[mem as usize];
+                            i16::from_le_bytes([m[a], m[a + 1]]) as i32 as u32 as u64
                         }
                         0x2f | 0x33 => {
-                            let a = self.addr(offset, 2)?;
-                            u16::from_le_bytes([self.memory[a], self.memory[a + 1]]) as u64
+                            let a = self.addr(mem, offset, 2)?;
+                            let m = &self.memories[mem as usize];
+                            u16::from_le_bytes([m[a], m[a + 1]]) as u64
                         }
                         0x30 => {
-                            let a = self.addr(offset, 1)?;
-                            self.memory[a] as i8 as i64 as u64
+                            let a = self.addr(mem, offset, 1)?;
+                            self.memories[mem as usize][a] as i8 as i64 as u64
                         }
                         0x32 => {
-                            let a = self.addr(offset, 2)?;
-                            i16::from_le_bytes([self.memory[a], self.memory[a + 1]]) as i64 as u64
+                            let a = self.addr(mem, offset, 2)?;
+                            let m = &self.memories[mem as usize];
+                            i16::from_le_bytes([m[a], m[a + 1]]) as i64 as u64
                         }
                         0x34 => {
-                            let a = self.addr(offset, 4)?;
-                            i32::from_le_bytes([self.memory[a], self.memory[a + 1], self.memory[a + 2], self.memory[a + 3]]) as i64 as u64
+                            let a = self.addr(mem, offset, 4)?;
+                            let m = &self.memories[mem as usize];
+                            i32::from_le_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]]) as i64 as u64
                         }
                         _ => {
-                            let a = self.addr(offset, 4)?;
-                            u32::from_le_bytes([self.memory[a], self.memory[a + 1], self.memory[a + 2], self.memory[a + 3]]) as u64
+                            let a = self.addr(mem, offset, 4)?;
+                            let m = &self.memories[mem as usize];
+                            u32::from_le_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]]) as u64
                         }
                     };
                     self.stack.push(v);
                 }
-                Op::Store { op, offset } => {
+                Op::Store { op, mem, offset } => {
                     let v = self.pop();
                     let size = match op {
                         0x36 | 0x38 | 0x3e => 4,
@@ -523,42 +654,50 @@ impl Machine {
                         0x3a | 0x3c => 1,
                         _ => 2,
                     };
-                    let a = self.addr(offset, size)?;
-                    self.memory[a..a + size].copy_from_slice(&v.to_le_bytes()[..size]);
+                    let a = self.addr(mem, offset, size)?;
+                    self.memories[mem as usize][a..a + size].copy_from_slice(&v.to_le_bytes()[..size]);
                 }
-                Op::MemorySize => {
-                    let n = (self.memory.len() / PAGE) as u64;
+                Op::MemorySize(mem) => {
+                    let n = (self.memories[mem as usize].len() / PAGE) as u64;
                     self.stack.push(n);
                 }
-                Op::MemoryGrow => {
+                Op::MemoryGrow(mem) => {
                     let by = self.pop() as u32;
-                    let r = self.grow(by);
+                    let r = self.grow(mem, by);
                     self.stack.push(r as u64);
                 }
-                Op::MemoryInit(d) => {
+                Op::MemoryInit { data, mem } => {
                     let n = self.pop() as u32;
                     let s = self.pop() as u32;
                     let dst = self.pop() as u32;
-                    self.memory_init(d, dst, s, n)?;
+                    self.memory_init(mem, data, dst, s, n)?;
                 }
                 Op::DataDrop(d) => self.dropped_data[d as usize] = true,
-                Op::MemoryCopy => {
+                Op::MemoryCopy { dst, src } => {
                     let n = self.pop() as u32 as usize;
                     let s = self.pop() as u32 as usize;
                     let d = self.pop() as u32 as usize;
                     let s_end = s.checked_add(n).ok_or(Trap::MemoryOutOfBounds)?;
                     let d_end = d.checked_add(n).ok_or(Trap::MemoryOutOfBounds)?;
-                    if s_end > self.memory.len() || d_end > self.memory.len() {
+                    if s_end > self.memories[src as usize].len() || d_end > self.memories[dst as usize].len() {
                         return Err(Trap::MemoryOutOfBounds);
                     }
-                    self.memory.copy_within(s..s_end, d);
+                    if dst == src {
+                        self.memories[dst as usize].copy_within(s..s_end, d);
+                    } else if src < dst {
+                        let (left, right) = self.memories.split_at_mut(dst as usize);
+                        right[0][d..d_end].copy_from_slice(&left[src as usize][s..s_end]);
+                    } else {
+                        let (left, right) = self.memories.split_at_mut(src as usize);
+                        left[dst as usize][d..d_end].copy_from_slice(&right[0][s..s_end]);
+                    }
                 }
-                Op::MemoryFill => {
+                Op::MemoryFill(mem) => {
                     let n = self.pop() as u32 as usize;
                     let v = self.pop() as u8;
                     let d = self.pop() as u32 as usize;
                     let end = d.checked_add(n).ok_or(Trap::MemoryOutOfBounds)?;
-                    self.memory.get_mut(d..end).ok_or(Trap::MemoryOutOfBounds)?.fill(v);
+                    self.memories[mem as usize].get_mut(d..end).ok_or(Trap::MemoryOutOfBounds)?.fill(v);
                 }
                 Op::Const(c) => self.stack.push(c),
                 Op::RefIsNull => {

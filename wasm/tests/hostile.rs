@@ -80,7 +80,7 @@ fn memory_grows_only_as_far_as_the_holder_allows() {
     assert_eq!(call(&module, &mut m, "grow", &[0x7fff_ffff]).unwrap()[0] as u32, u32::MAX);
     // A module whose least memory is past the limit is not instantiated.
     let big = Arc::new(Module::parse(&wasm_of("hostile", &[])).unwrap());
-    let least = big.memory.unwrap().0;
+    let least = big.memory().unwrap().0;
     assert!(Machine::new(big.clone(), Limits { memory_pages: least, ..Limits::default() }).is_ok());
     assert!(matches!(Machine::new(big, Limits { memory_pages: least - 1, ..Limits::default() }), Err(Error::TooBig(_))));
 }

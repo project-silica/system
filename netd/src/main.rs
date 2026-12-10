@@ -40,7 +40,7 @@ use silica_inet::{Ipv4, Mac, Malformed, arp, dhcp, ether, icmp, ipv4, ntp, udp};
 use silica_net::client::Interface;
 use silica_net::{Completion, LINK, Op, Request};
 use silica_protocols::device::manager;
-use silica_protocols::net::tcp as proto;
+use silica_protocols::net::{dns as dns_proto, tcp as proto, udp as udp_proto};
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::Events;
@@ -53,6 +53,7 @@ use silica_rt::{ProcessInfo, println, slots};
 silica_rt::main!(main);
 
 mod tcp;
+mod udp_dns;
 
 const SECOND: u64 = 1_000_000_000;
 /// The endpoint it provides `silica.net.Tcp` on: its first grant; the
@@ -283,6 +284,7 @@ fn use_interface(id: u32, settings: Settings, said: &str, left: Option<Cap>, not
         probe: None,
         dropped: Dropped::default(),
         tcp: Some(tcp::Tcp::new(note, info.mtu.min(1500) as u16, records, checksum_offload, most_payload as u32)),
+        udp_dns: udp_dns::UdpDns::new(ENDPOINT, note),
         resets,
         resets_until: 0,
         resets_next: 0,
@@ -504,6 +506,8 @@ struct Stack {
     dropped: Dropped,
     /// TCP; out of its place only while it sends through the stack.
     tcp: Option<tcp::Tcp>,
+    /// Capability-scoped UDP sockets and async DNS resolver.
+    udp_dns: udp_dns::UdpDns,
     /// The badge of the call being answered.
     caller: u64,
     /// The last stack's connections whose peers have not yet said they no
@@ -635,6 +639,7 @@ impl Stack {
         if let Some(t) = self.tcp.as_ref().and_then(|t| t.deadline()) {
             d = d.min(t);
         }
+        d = d.min(self.udp_dns.deadline());
         for h in self.held.iter().flatten() {
             d = d.min(h.asked + SECOND).min(h.since + RESOLVE_WAIT);
         }
@@ -683,6 +688,21 @@ impl Stack {
             println!("netd: the router {} does not answer a ping", p.router);
             self.probe = None;
         }
+        let mut resend_mask = self.udp_dns.on_time(now, self.lease.as_ref());
+        while resend_mask != 0 {
+            let slot = resend_mask.trailing_zeros() as usize;
+            resend_mask &= resend_mask - 1;
+            self.send_dns_slot(slot);
+        }
+    }
+
+    #[inline(never)]
+    fn send_dns_slot(&mut self, slot: usize) {
+        let mut wire = [0u8; silica_inet::dns::MAX_QUERY];
+        let Some((server, local_port, q)) = self.udp_dns.dns_pending_target(slot) else { return };
+        let len = q.len();
+        wire[..len].copy_from_slice(q);
+        self.send_udp(server, local_port, silica_inet::dns::PORT, &wire[..len]);
     }
 
     fn dhcp_step(&mut self, now: u64, step: dhcp_client::Step) {
@@ -720,6 +740,7 @@ impl Stack {
                     if let Some(tcp) = self.tcp.as_mut() {
                         tcp.address_gone();
                     }
+                    self.udp_dns.address_gone();
                 }
                 self.keep_lease();
             }
@@ -1265,6 +1286,7 @@ impl Stack {
                         Err(e) => self.dropped.malformed(e),
                     }
                 }
+                Ok(d) if ours && self.udp_dns.on_udp_rx(p.src, d.src_port, d.dst_port, d.data) => {}
                 Ok(_) => self.dropped.not_ours += 1,
                 Err(e) => self.dropped.malformed(e),
             },
@@ -1351,7 +1373,14 @@ impl Events for Stack {
         reply_caps: &mut CapList<Handle>,
     ) -> usize {
         self.caller = badge;
-        let n = proto::dispatch(self, request, caps, reply, reply_caps);
+        let n = if badge & udp_dns::BADGE_CHILD_BIT == 0 {
+            proto::dispatch(self, request, caps, reply, reply_caps)
+        } else if badge & udp_dns::BADGE_DNS_BIT != 0 {
+            let caller = silica_idl_rt::Caller::new(silica_protocols::scope::of(badge));
+            dns_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
+        } else {
+            udp_proto::dispatch(self, request, caps, reply, reply_caps)
+        };
         // What the call changed (a connection made) goes now.
         self.work();
         n
@@ -1362,6 +1391,9 @@ impl Events for Stack {
         let changed = signals & DEVICES_CHANGED != 0;
         if changed {
             self.nic.provider_changed();
+        }
+        if signals & tcp::GONE != 0 {
+            self.udp_dns.forget_ended();
         }
         if let Some(t) = self.tcp.as_mut() {
             if signals & tcp::GONE != 0 {
@@ -1450,6 +1482,58 @@ impl proto::Server<Handle> for Stack {
             self.dropped.malformed.iter().sum::<u64>() + self.dropped.not_ours + self.dropped.unresolved + self.dropped.no_slot;
         let (active_conns, time_wait_conns, listeners) = self.tcp.as_ref().map_or((0, 0, 0), tcp::Tcp::stats);
         Ok(proto::InspectReply { ipv4, prefix, router, rx_dropped, active_conns, time_wait_conns, listeners })
+    }
+
+    fn open_udp(&mut self, port: u16, ready: Handle) -> Result<proto::OpenUdpReply<Handle>, proto::Error> {
+        self.udp_dns.open_udp(self.caller, port, ready)
+    }
+
+    fn open_dns(&mut self) -> Result<proto::OpenDnsReply<Handle>, proto::Error> {
+        self.udp_dns.open_dns(self.caller)
+    }
+}
+
+impl udp_proto::Server<Handle> for Stack {
+    fn local_endpoint(&mut self) -> Result<udp_proto::LocalEndpointReply, udp_proto::Error> {
+        self.udp_dns.local_endpoint(self.caller, self.lease.as_ref())
+    }
+
+    fn send_to<'a>(&'a mut self, peer: udp_proto::Endpoint, data: &'a [u8]) -> Result<udp_proto::SendToReply, udp_proto::Error> {
+        let (local, local_port, dst) = self.udp_dns.validate_send(self.caller, self.lease.as_ref(), &peer, data.len())?;
+        if dst == local || dst == Ipv4([127, 0, 0, 1]) {
+            self.udp_dns.deliver_to_socket(local, local_port, peer.port, data);
+        } else {
+            if self.free == 0 {
+                return Err(udp_proto::Error::NoRoom);
+            }
+            self.send_udp(dst, local_port, peer.port, data);
+        }
+        Ok(udp_proto::SendToReply { sent: data.len() as u32 })
+    }
+
+    fn recv_from<'a>(&'a mut self) -> Result<udp_proto::RecvFromReply<'a>, udp_proto::Error> {
+        self.udp_dns.recv_from(self.caller)
+    }
+
+    fn close(&mut self) -> Result<udp_proto::CloseReply, udp_proto::Error> {
+        self.udp_dns.close_udp(self.caller)
+    }
+}
+
+impl dns_proto::Server<Handle> for Stack {
+    fn query<'a>(&'a mut self, name: &'a str, ready: Handle) -> Result<dns_proto::QueryReply, dns_proto::Error> {
+        let now = silica_rt::clock().now();
+        let (query_id, slot) = self.udp_dns.dns_query(self.caller, self.lease.as_ref(), now, name, ready)?;
+        self.send_dns_slot(slot);
+        Ok(dns_proto::QueryReply { query_id })
+    }
+
+    fn poll<'a>(&'a mut self, query_id: u32) -> Result<dns_proto::PollReply<'a>, dns_proto::Error> {
+        self.udp_dns.dns_poll(self.caller, query_id)
+    }
+
+    fn cancel(&mut self, query_id: u32) -> Result<dns_proto::CancelReply, dns_proto::Error> {
+        self.udp_dns.dns_cancel(self.caller, query_id)
     }
 }
 

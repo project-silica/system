@@ -24,11 +24,13 @@
 extern crate alloc;
 
 pub mod code;
+pub mod component;
 mod exec;
 mod module;
 mod num;
 mod read;
 
+pub use component::{Component, ComponentHost, ComponentInstance, is_component};
 pub use exec::{Host, Limits, Machine};
 pub use module::{Export, ExternKind, Import, Module, module_len};
 

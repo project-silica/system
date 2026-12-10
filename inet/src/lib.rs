@@ -23,6 +23,7 @@ pub mod checksum;
 pub mod config;
 pub mod dhcp;
 pub mod dhcp_client;
+pub mod dns;
 pub mod ether;
 pub mod icmp;
 pub mod ipv4;

@@ -20,6 +20,8 @@ fn main() {
         "entropy/device.idl",
         "entropy/source.idl",
         "net/tcp.idl",
+        "net/udp.idl",
+        "net/dns.idl",
         "remote/session.idl",
         "watchdog/device.idl",
         "tpm/device.idl",

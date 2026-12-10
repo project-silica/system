@@ -67,22 +67,30 @@ pub enum Op {
         elem: u32,
     },
     ElemDrop(u32),
-    /// The load opcode (0x28..=0x35) and offset.
+    /// The load opcode (0x28..=0x35), memory index, and offset.
     Load {
         op: u8,
+        mem: u32,
         offset: u32,
     },
-    /// The store opcode (0x36..=0x3e) and offset.
+    /// The store opcode (0x36..=0x3e), memory index, and offset.
     Store {
         op: u8,
+        mem: u32,
         offset: u32,
     },
-    MemorySize,
-    MemoryGrow,
-    MemoryInit(u32),
+    MemorySize(u32),
+    MemoryGrow(u32),
+    MemoryInit {
+        data: u32,
+        mem: u32,
+    },
     DataDrop(u32),
-    MemoryCopy,
-    MemoryFill,
+    MemoryCopy {
+        dst: u32,
+        src: u32,
+    },
+    MemoryFill(u32),
     Const(u64),
     RefIsNull,
     RefFunc(u32),
@@ -101,6 +109,10 @@ pub struct Target {
 /// A function's code.
 #[derive(Clone, Debug, Default)]
 pub struct Body {
+    /// Parameter count (cached from function type for fast dispatch).
+    pub params: u32,
+    /// Result count (cached from function type for fast return).
+    pub results: u32,
     /// Its locals past the parameters (each starts at zero).
     pub locals: u32,
     pub code: Vec<Op>,
@@ -246,8 +258,11 @@ impl V<'_> {
     fn table(&self, i: u32) -> Result<ValType, Error> {
         self.m.tables.get(i as usize).map(|t| t.elem).ok_or(Error::Invalid("unknown table"))
     }
-    fn memory(&self) -> Result<(), Error> {
-        self.m.memory.map(|_| ()).ok_or(Error::Invalid("unknown memory"))
+    fn memory(&self, i: u32) -> Result<(), Error> {
+        if i as usize >= self.m.memories.len() {
+            return Err(Error::Invalid("unknown memory"));
+        }
+        Ok(())
     }
     fn data(&self, i: u32) -> Result<(), Error> {
         match self.data_count {
@@ -259,22 +274,20 @@ impl V<'_> {
     fn elem(&self, i: u32) -> Result<ValType, Error> {
         self.m.elems.get(i as usize).map(|e| e.ty).ok_or(Error::Invalid("unknown elem segment"))
     }
-    fn memarg(&self, r: &mut Reader, natural: u32) -> Result<u32, Error> {
-        let align = r.u32()?;
-        if align >= 64 {
-            return Err(Error::Unsupported("multiple memories"));
-        }
+    fn memarg(&self, r: &mut Reader, natural: u32) -> Result<(u32, u32), Error> {
+        let raw = r.u32()?;
+        let (align, mem) = if raw < 64 {
+            (raw, 0)
+        } else if raw < 128 {
+            (raw - 64, r.u32()?)
+        } else {
+            return Err(Error::Invalid("alignment must not be larger than natural"));
+        };
         if align > natural {
             return Err(Error::Invalid("alignment must not be larger than natural"));
         }
-        self.memory()?;
-        r.u32()
-    }
-    fn zero(r: &mut Reader) -> Result<(), Error> {
-        if r.byte()? != 0 {
-            return Err(Error::Unsupported("multiple memories"));
-        }
-        Ok(())
+        self.memory(mem)?;
+        Ok((mem, r.u32()?))
     }
 }
 
@@ -623,10 +636,10 @@ pub fn compile(m: &Module, f: u32, bytes: &[u8], data_count: Option<u32>) -> Res
                     0x32 | 0x33 => (1, I64),
                     _ => (2, I64),
                 };
-                let offset = v.memarg(&mut r, natural)?;
+                let (mem, offset) = v.memarg(&mut r, natural)?;
                 v.pop_t(I32)?;
                 v.push(Some(t));
-                v.code.push(Op::Load { op, offset });
+                v.code.push(Op::Load { op, mem, offset });
             }
             0x36..=0x3e => {
                 let (natural, t) = match op {
@@ -640,23 +653,23 @@ pub fn compile(m: &Module, f: u32, bytes: &[u8], data_count: Option<u32>) -> Res
                     0x3d => (1, I64),
                     _ => (2, I64),
                 };
-                let offset = v.memarg(&mut r, natural)?;
+                let (mem, offset) = v.memarg(&mut r, natural)?;
                 v.pop_t(t)?;
                 v.pop_t(I32)?;
-                v.code.push(Op::Store { op, offset });
+                v.code.push(Op::Store { op, mem, offset });
             }
             0x3f => {
-                V::zero(&mut r)?;
-                v.memory()?;
+                let mem = r.u32()?;
+                v.memory(mem)?;
                 v.push(Some(I32));
-                v.code.push(Op::MemorySize);
+                v.code.push(Op::MemorySize(mem));
             }
             0x40 => {
-                V::zero(&mut r)?;
-                v.memory()?;
+                let mem = r.u32()?;
+                v.memory(mem)?;
                 v.pop_t(I32)?;
                 v.push(Some(I32));
-                v.code.push(Op::MemoryGrow);
+                v.code.push(Op::MemoryGrow(mem));
             }
             0x41 => {
                 let c = r.s32()?;
@@ -717,11 +730,11 @@ pub fn compile(m: &Module, f: u32, bytes: &[u8], data_count: Option<u32>) -> Res
                     }
                     8 => {
                         let d = r.u32()?;
-                        V::zero(&mut r)?;
-                        v.memory()?;
+                        let mem = r.u32()?;
+                        v.memory(mem)?;
                         v.data(d)?;
                         v.pop_ts(&[I32, I32, I32])?;
-                        v.code.push(Op::MemoryInit(d));
+                        v.code.push(Op::MemoryInit { data: d, mem });
                     }
                     9 => {
                         let d = r.u32()?;
@@ -729,17 +742,18 @@ pub fn compile(m: &Module, f: u32, bytes: &[u8], data_count: Option<u32>) -> Res
                         v.code.push(Op::DataDrop(d));
                     }
                     10 => {
-                        V::zero(&mut r)?;
-                        V::zero(&mut r)?;
-                        v.memory()?;
+                        let dst = r.u32()?;
+                        let src = r.u32()?;
+                        v.memory(dst)?;
+                        v.memory(src)?;
                         v.pop_ts(&[I32, I32, I32])?;
-                        v.code.push(Op::MemoryCopy);
+                        v.code.push(Op::MemoryCopy { dst, src });
                     }
                     11 => {
-                        V::zero(&mut r)?;
-                        v.memory()?;
+                        let mem = r.u32()?;
+                        v.memory(mem)?;
                         v.pop_ts(&[I32, I32, I32])?;
-                        v.code.push(Op::MemoryFill);
+                        v.code.push(Op::MemoryFill(mem));
                     }
                     12 => {
                         let elem = r.u32()?;
@@ -799,5 +813,12 @@ pub fn compile(m: &Module, f: u32, bytes: &[u8], data_count: Option<u32>) -> Res
     if !r.done() {
         return Err(Error::Malformed("section size mismatch"));
     }
-    Ok(Body { locals: extra, code: v.code, targets: v.targets, max_height: v.max as u32 })
+    Ok(Body {
+        params: ty.params.len() as u32,
+        results: ty.results.len() as u32,
+        locals: extra,
+        code: v.code,
+        targets: v.targets,
+        max_height: v.max as u32,
+    })
 }

@@ -54,9 +54,16 @@ fn main() {
     let mut s = String::new();
     fs::File::open("out.txt").unwrap().read_to_string(&mut s).unwrap();
     check("it appends", s == "written by std, appended");
-    let big: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let big: Vec<u8> = (0..80_000u32).map(|i| ((i * 7 + (i >> 8)) % 251) as u8).collect();
     fs::write("big.bin", &big).unwrap();
-    check("a file larger than a message goes and comes back whole", fs::read("big.bin").unwrap() == big);
+    check("a 80 KiB bulk file goes and comes back whole via lent frames", fs::read("big.bin").unwrap() == big);
+    let tail: Vec<u8> = (0..5_000u32).map(|i| ((i * 13 + 3) % 251) as u8).collect();
+    let mut bf = fs::OpenOptions::new().append(true).open("big.bin").unwrap();
+    bf.write_all(&tail).unwrap();
+    drop(bf);
+    let mut expected = big.clone();
+    expected.extend_from_slice(&tail);
+    check("bulk append preserves exact bytes and offset", fs::read("big.bin").unwrap() == expected);
     fs::create_dir("sub").unwrap();
     fs::write("sub/inner.txt", "inner").unwrap();
     check("it lists its directory", names(".") == ["big.bin", "given.txt", "out.txt", "sub"]);
@@ -72,6 +79,7 @@ fn main() {
     // Nothing beyond what it was given.
     check("no path leads above its directory", kind(fs::read("../given.txt")) == Some(ErrorKind::PermissionDenied));
     check("no path leads above it through a directory in it", kind(fs::read("a/../../given.txt")) == Some(ErrorKind::PermissionDenied));
+    check("no absolute path escapes its grant", kind(fs::read("/work/../ro/readme.txt")) == Some(ErrorKind::PermissionDenied));
     check("a name it was not given is not there", kind(fs::read("/etc/passwd")) == Some(ErrorKind::NotFound));
     check("/ lists the names it was given", names("/") == ["ro", "work"]);
     check("it reads the directory it may read", fs::read_to_string("/ro/readme.txt").ok().as_deref() == Some("read only\n"));

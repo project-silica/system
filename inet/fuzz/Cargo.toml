@@ -34,6 +34,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
 # Not part of the system workspace: cargo-fuzz builds it on its own.
 [workspace]
 
