@@ -644,33 +644,50 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
         r.outputs.iter().map(|o| (o.id, o.mode.width, o.mode.height)).collect()
     };
     println!("devcheck: virtio-gpu outputs: {outs:?}");
-    if outs.len() != 2 {
-        return Err(format!("virtio-gpu reported {} outputs, expected 2", outs.len()));
+    if outs.is_empty() {
+        return Err(String::from("virtio-gpu reported 0 enabled outputs"));
+    }
+    for &(id, w, h) in &outs {
+        if w == 0 || h == 0 {
+            return Err(format!("virtio-gpu output {id} has invalid mode {w}x{h}"));
+        }
     }
     println!("TEST virtio_gpu.outputs PASS");
 
-    // Allocate full scanout-sized frames for BOTH outputs so attach_output enters
-    // OutputBacking::ZeroCopy (direct IOMMU fast path).
+    // Allocate full scanout-sized frames for every enabled output so attach_output
+    // enters OutputBacking::ZeroCopy (direct IOMMU fast path).
     let bits0 = scanout_bits(outs[0].1, outs[0].2)?;
-    let bits1 = scanout_bits(outs[1].1, outs[1].2)?;
-    let fb0 = SharedMemory::new(bits0).map_err(|e| format!("gpu fb0 alloc(order={bits0}): {e:?}"))?;
-    let fb1 = SharedMemory::new(bits1).map_err(|e| format!("gpu fb1 alloc(order={bits1}): {e:?}"))?;
+    let mut fbs: Vec<SharedMemory> = Vec::with_capacity(outs.len());
+    for (idx, &(id, w, h)) in outs.iter().enumerate() {
+        let bits = scanout_bits(w, h)?;
+        let fb = SharedMemory::new(bits).map_err(|e| format!("gpu fb{idx} alloc(order={bits}): {e:?}"))?;
+        let fill_h = h.min(64) as usize;
+        write_pattern(&fb.shared(), 0, fill_h * (w as usize) * 4, 0x30u8.wrapping_add((idx as u8) * 0x40));
+        client.attach_output(id, lend(fb.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_output({id}): {e:?}"))?;
+        fbs.push(fb);
+    }
+
     let r0 = display::Rect { x: 0, y: 0, width: outs[0].1.min(64), height: outs[0].2.min(64) };
-    let r1 = display::Rect { x: 0, y: 0, width: outs[1].1.min(64), height: outs[1].2.min(64) };
-    write_pattern(&fb0.shared(), 0, (r0.height as usize) * (outs[0].1 as usize) * 4, 0x30);
-    write_pattern(&fb1.shared(), 0, (r1.height as usize) * (outs[1].1 as usize) * 4, 0x70);
 
-    client.attach_output(outs[0].0, lend(fb0.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_output(0): {e:?}"))?;
-    client.attach_output(outs[1].0, lend(fb1.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_output(1): {e:?}"))?;
-
-    // Present #1: linear full-scanout stride exercises OutputBacking::ZeroCopy.
+    // Present #1: pipeline two simultaneous linear full-scanout presents to exercise
+    // OutputBacking::ZeroCopy + multi-slot PresentPool (dual-output when 2+ outputs
+    // are enabled, or two pipelined tiles on output 0 under headless `-display none`).
     let done = new_note()?;
     client
         .present_output(outs[0].0, r0.clone(), 0, outs[0].1, Some(lend(done.cap(), Rights::WRITE, 1)?))
         .map_err(|e| format!("present_output(0, zero-copy): {e:?}"))?;
-    client
-        .present_output(outs[1].0, r1.clone(), 0, outs[1].1, Some(lend(done.cap(), Rights::WRITE, 2)?))
-        .map_err(|e| format!("present_output(1, zero-copy): {e:?}"))?;
+    if outs.len() >= 2 {
+        let r1 = display::Rect { x: 0, y: 0, width: outs[1].1.min(64), height: outs[1].2.min(64) };
+        client
+            .present_output(outs[1].0, r1, 0, outs[1].1, Some(lend(done.cap(), Rights::WRITE, 2)?))
+            .map_err(|e| format!("present_output(1, zero-copy): {e:?}"))?;
+    } else {
+        let x2 = if outs[0].1 >= r0.width * 2 { r0.width } else { 0 };
+        let r0b = display::Rect { x: x2, y: 0, width: r0.width, height: r0.height };
+        client
+            .present_output(outs[0].0, r0b, 0, outs[0].1, Some(lend(done.cap(), Rights::WRITE, 2)?))
+            .map_err(|e| format!("present_output(0b, zero-copy): {e:?}"))?;
+    }
     wait_bits(&done, 1 | 2, 5 * SECOND).map_err(|e| format!("virtio-gpu zero-copy present done notifications: {e}"))?;
 
     // Present #2: non-scanout stride (stride != mode_w, height > 1) exercises demote_to_copied.
@@ -696,8 +713,7 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
     devices.restart(gpu_id).map_err(|e| format!("restart virtio-gpu({gpu_id:#x}): {e:?}"))?;
     wait_bits(&gone, 1, 5 * SECOND).map_err(|e| format!("virtio-gpu gone notification: {e}"))?;
     drop(cursor);
-    drop(fb0);
-    drop(fb1);
+    drop(fbs);
     drop(client);
     drop(drv);
 
@@ -705,8 +721,8 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
     let drv2 = open_device(devices, gpu_id, Some((&gone2, 1)))?;
     let mut client2 = DisplayClient::from(Channel::within(drv2.cap(), RPC_LIMIT));
     let outs2_len = client2.outputs().map_err(|e| format!("virtio-gpu2.outputs: {e:?}"))?.outputs.len();
-    if outs2_len != 2 {
-        return Err(format!("virtio-gpu after restart reported {outs2_len} outputs, expected 2"));
+    if outs2_len != outs.len() {
+        return Err(format!("virtio-gpu after restart reported {outs2_len} outputs, expected {}", outs.len()));
     }
     let fb2 = SharedMemory::new(bits0).map_err(|e| format!("gpu fb2 alloc(order={bits0}): {e:?}"))?;
     write_pattern(&fb2.shared(), 0, (r0.height as usize) * (outs[0].1 as usize) * 4, 0x90);

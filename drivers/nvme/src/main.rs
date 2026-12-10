@@ -60,9 +60,9 @@ use silica_rt::println;
 use silica_rt::sys::{self, Cap, Wait};
 
 use nvme::{
-    MAX_INFLIGHT, MAX_IO_ENTRIES, MAX_NAMESPACES, MAX_TRANSFER, NO_BLOCKS, Namespace, PAGE, PRP_FALLBACK_FRAME_BITS, PRP_FRAME_BITS,
-    PRP_LIST_BYTES, PRP_LISTS_PER_4K_FRAME, PRP_LISTS_PER_16K_FRAME, PrpPlan, Queue, ShutdownStatus, inflight_slots, max_transfer_bytes,
-    min_inflight_slots, plan_prps, prp_frames_needed, prp_scaled_slots, prp_slot_location, shutdown_status, status,
+    MAX_INFLIGHT, MAX_IO_ENTRIES, MAX_NAMESPACES, MAX_TRANSFER, NO_BLOCKS, Namespace, PAGE, PRP_LIST_BYTES, PRP_POOL_ORDERS, PrpPlan,
+    Queue, ShutdownStatus, inflight_slots, max_transfer_bytes, min_inflight_slots, plan_prps, prp_frames_needed, prp_lists_per_frame,
+    prp_scaled_slots, prp_slot_location, shutdown_status, status,
 };
 
 silica_rt::main!(main);
@@ -317,10 +317,11 @@ struct PrpPool {
     slots: u16,
 }
 
-/// Allocate a multi-frame PRP list pool (16 KiB order-14 frames, falling back
-/// to 4 KiB order-12 frames) so NVMe never needs a huge contiguous allocation.
-/// If `NoMemory` occurs partway through, gracefully scales `slots` down to what
-/// was backed (at least `min_slots`) instead of failing bring-up.
+/// Allocate a multi-frame PRP list pool trying larger DMA frame orders first
+/// (`256 KiB -> 128 KiB -> 64 KiB -> 16 KiB -> 4 KiB`) to minimize kernel
+/// Frame objects and VT-d IOTLB flushes on hot-unplug, while gracefully
+/// falling back and scaling `slots` down to at least `min_slots` under tight
+/// or fragmented memory.
 fn alloc_prp_pool(dma: &Dma, desired_slots: u16, min_slots: u16) -> Result<PrpPool, DeviceError> {
     let try_order = |frame_bits: u8, lists_per_frame: usize| -> Result<Option<PrpPool>, DeviceError> {
         let needed = prp_frames_needed(desired_slots, lists_per_frame);
@@ -348,12 +349,22 @@ fn alloc_prp_pool(dma: &Dma, desired_slots: u16, min_slots: u16) -> Result<PrpPo
         }))
     };
 
-    if desired_slots > PRP_LISTS_PER_4K_FRAME as u16
-        && let Some(pool) = try_order(PRP_FRAME_BITS, PRP_LISTS_PER_16K_FRAME)?
-    {
-        return Ok(pool);
+    let desired_cap = (desired_slots as usize).max(1).next_power_of_two();
+    for (idx, &order) in PRP_POOL_ORDERS.iter().enumerate() {
+        let is_last = idx + 1 == PRP_POOL_ORDERS.len();
+        let lists = prp_lists_per_frame(order);
+        if lists == 0 || (!is_last && lists > desired_cap) {
+            continue;
+        }
+        if let Some(pool) = try_order(order, lists)?
+            && (pool.slots == desired_slots || is_last)
+        {
+            return Ok(pool);
+        }
+        // Drop partial larger-order pool before trying smaller frames so its
+        // memory is immediately reclaimed for the fallback order.
     }
-    try_order(PRP_FALLBACK_FRAME_BITS, PRP_LISTS_PER_4K_FRAME)?.ok_or(DeviceError::Kernel(sys::Error::NoMemory))
+    Err(DeviceError::Kernel(sys::Error::NoMemory))
 }
 
 /// The driver's part of the block service: the I/O queue pair.

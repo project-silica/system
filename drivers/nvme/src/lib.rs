@@ -42,6 +42,11 @@ pub const PRP_FRAME_BITS: u8 = 14;
 /// Fallback DMA frame order for multi-frame PRP pools: 4 KiB (order-12),
 /// holding 4 × 1 KiB PRP lists per frame.
 pub const PRP_FALLBACK_FRAME_BITS: u8 = 12;
+/// Candidate DMA frame orders tried largest-first when backing a multi-frame
+/// PRP pool (256 KiB -> 128 KiB -> 64 KiB -> 16 KiB -> 4 KiB). Larger frames
+/// minimize kernel Frame capabilities and VT-d IOTLB invalidations on hot-unplug
+/// while preserving graceful fallback under tight or fragmented memory.
+pub const PRP_POOL_ORDERS: [u8; 5] = [18, 17, 16, PRP_FRAME_BITS, PRP_FALLBACK_FRAME_BITS];
 /// Number of 1 KiB PRP lists per 16 KiB (order-14) DMA frame.
 pub const PRP_LISTS_PER_16K_FRAME: usize = (1 << PRP_FRAME_BITS) / PRP_LIST_BYTES;
 /// Number of 1 KiB PRP lists per 4 KiB (order-12) DMA frame.
