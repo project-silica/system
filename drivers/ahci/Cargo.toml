@@ -11,7 +11,6 @@ drivers = ["class 01.06.01"]
 
 [lib]
 path = "src/lib.rs"
-test = false
 bench = false
 
 [[bin]]

@@ -58,7 +58,11 @@ struct Shared {
 
 impl Shared {
     fn new<const N: usize>(region: Mmio, capacity: u32) -> Option<Shared> {
-        let fits = capacity.is_power_of_two() && N != 0 && N.is_multiple_of(8) && region.len() >= size(capacity, N);
+        let fits = capacity.is_power_of_two()
+            && N != 0
+            && N.is_multiple_of(8)
+            && region.addr().is_multiple_of(8)
+            && region.len() >= size(capacity, N);
         fits.then(|| Shared { region, base: region.addr(), mask: capacity - 1 })
     }
 
@@ -66,9 +70,10 @@ impl Shared {
     fn word(&self, offset: usize) -> &AtomicU32 {
         debug_assert!(offset.is_multiple_of(4) && offset < HEADER);
         // SAFETY: inside the region, which its `Mmio` promises is mapped
-        // shared memory for as long as it is used, and 4-byte aligned (the
-        // region starts on a page). An atomic is how memory another program
-        // writes concurrently may be accessed.
+        // shared memory for as long as it is used, and 4-byte aligned
+        // (`Shared::new` and `StreamShared::new` require 8-byte alignment).
+        // An atomic is how memory another program writes concurrently may
+        // be accessed.
         #[allow(unsafe_code)]
         unsafe {
             AtomicU32::from_ptr((self.base + offset) as *mut u32)
@@ -694,5 +699,19 @@ mod tests {
             signal(&data);
         }
         consumer.join().unwrap();
+    }
+
+    #[test]
+    fn misaligned_region_is_rejected() {
+        let len = size(4, 16);
+        let base = region(len + 16);
+        for off in 1..8 {
+            let sub = base.part(off, len).unwrap();
+            assert!(Producer::<16>::new(sub, 4).is_none(), "offset {off} must be rejected");
+            assert!(Consumer::<16>::new(sub, 4).is_none(), "offset {off} must be rejected");
+        }
+        let aligned = base.part(8, len).unwrap();
+        assert!(Producer::<16>::new(aligned, 4).is_some());
+        assert!(Consumer::<16>::new(aligned, 4).is_some());
     }
 }

@@ -51,7 +51,7 @@ fn payloads(machine: &Keypair, owner: &Keypair, rest: &[u8]) {
     let (p1, rest) = rest.split_at(n1.min(rest.len()));
     let (p2, rest) = rest.split_at(n2.min(rest.len()));
     let mut first = [0u8; noise::FIRST + 128];
-    let (init, n) = Initiator::start(PROLOGUE, owner, &machine.public, [3; 32], p1, &mut first).unwrap();
+    let (init, n) = Initiator::start(PROLOGUE, owner, &machine.public, &mut [3; 32], p1, &mut first).unwrap();
     let (resp, p) = Responder::read(PROLOGUE, machine, &mut first[..n]).unwrap();
     assert_eq!(&first[..p], p1, "a first message's payload arrives as sent");
     match silica_remote::stamp_of(p1) {
@@ -74,7 +74,7 @@ fn payloads(machine: &Keypair, owner: &Keypair, rest: &[u8]) {
 fn tampered(machine: &Keypair, owner: &Keypair, rest: &[u8]) {
     let [which, rest @ ..] = rest else { return };
     let mut first = [0u8; noise::FIRST + silica_remote::STAMP];
-    let (init, n1) = Initiator::start(PROLOGUE, owner, &machine.public, [3; 32], &silica_remote::stamp(5), &mut first).unwrap();
+    let (init, n1) = Initiator::start(PROLOGUE, owner, &machine.public, &mut [3; 32], &silica_remote::stamp(5), &mut first).unwrap();
     // Flips that cancel out change nothing: what changed is compared.
     let flip = |m: &mut [u8]| {
         for pair in rest.chunks_exact(2) {
@@ -166,7 +166,7 @@ fuzz_target!(|data: &[u8]| {
         1 => {
             let mut first = [0u8; noise::FIRST + silica_remote::STAMP];
             let made = silica_remote::stamp(u64::from(mode));
-            let (init, n) = Initiator::start(PROLOGUE, &owner, &machine.public, [3; 32], &made, &mut first).unwrap();
+            let (init, n) = Initiator::start(PROLOGUE, &owner, &machine.public, &mut [3; 32], &made, &mut first).unwrap();
             let (resp, p) = Responder::read(PROLOGUE, &machine, &mut first[..n]).unwrap();
             assert_eq!((silica_remote::stamp_of(&first[..p]), resp.peer()), (Some(u64::from(mode)), &owner.public));
             let mut second = [0u8; noise::SECOND];

@@ -529,6 +529,66 @@ pub fn verify_approval(
     silica_crypto::equal(&expected, signature)
 }
 
+/// Legacy keep-page magic (`newest[0..n]` + `floor`).
+pub const KEPT_V1: u64 = u64::from_be_bytes(*b"rmtnewst");
+/// Keep-page magic (`newest[0..n]` + `floor` + `approve_nonces[0..n]`).
+pub const KEPT_V2: u64 = u64::from_be_bytes(*b"rmtkept2");
+
+/// Words required in the keep page for `owners` owners under [`KEPT_V2`].
+pub fn kept_words(owners: usize) -> Option<usize> {
+    owners.checked_mul(2)?.checked_add(3)
+}
+
+/// Decode the keep page (`words` 64-bit words read via `read(word_index)`)
+/// for `owners` owners: `(newest, floor, approve_nonces)`.
+pub fn decode_kept(words: usize, owners: usize, read: impl Fn(usize) -> u64) -> (alloc::vec::Vec<u64>, Floor, alloc::vec::Vec<u64>) {
+    if words < 2 {
+        return (alloc::vec![0; owners], Floor::default(), alloc::vec![0; owners]);
+    }
+    let magic = read(0);
+    let count = read(1);
+    if count != owners as u64 {
+        return (alloc::vec![0; owners], Floor::default(), alloc::vec![0; owners]);
+    }
+    let word = |i: usize| if i < words { read(i) } else { 0 };
+    if magic == KEPT_V2 && kept_words(owners).is_some_and(|need| need <= words) {
+        let newest = (0..owners).map(|i| word(2 + i)).collect();
+        let floor = Floor { offset: word(2 + owners) };
+        let nonces = (0..owners).map(|i| word(3 + owners + i)).collect();
+        return (newest, floor, nonces);
+    }
+    if magic == KEPT_V1 {
+        let newest = (0..owners).map(|i| word(2 + i)).collect();
+        let floor = Floor { offset: word(2 + owners) };
+        return (newest, floor, alloc::vec![0; owners]);
+    }
+    (alloc::vec![0; owners], Floor::default(), alloc::vec![0; owners])
+}
+
+/// Encode `newest`, `floor`, and `approve_nonces` into the keep page (`words`
+/// 64-bit words written via `write(word_index, value)`). Returns `false` if
+/// the lengths disagree or do not fit in `words`.
+pub fn encode_kept(words: usize, newest: &[u64], floor: Floor, approve_nonces: &[u64], mut write: impl FnMut(usize, u64)) -> bool {
+    let n = newest.len();
+    if approve_nonces.len() != n {
+        return false;
+    }
+    let Some(need) = kept_words(n) else { return false };
+    if need > words {
+        return false;
+    }
+    write(1, n as u64);
+    for (o, &t) in newest.iter().enumerate() {
+        write(2 + o, t);
+    }
+    write(2 + n, floor.offset);
+    for (o, &nonce) in approve_nonces.iter().enumerate() {
+        write(3 + n + o, nonce);
+    }
+    write(0, KEPT_V2);
+    true
+}
+
 /// The service that runs the sessions: reached by its name alone.
 pub const SELF: &str = "remote";
 
@@ -792,6 +852,38 @@ mod tests {
         assert!(!verify_approval(&machine_sec, &approver_pub, &owner_pub, &ph, 8, &sig));
         // Attack 5: truncated signature is rejected.
         assert!(!verify_approval(&machine_sec, &approver_pub, &owner_pub, &ph, 7, &sig[..16]));
+    }
+
+    #[test]
+    fn kept_page_persists_approval_nonces_across_restarts() {
+        let mut page = [0u64; 512];
+        let newest = [100u64, 250, 999];
+        let floor = Floor { offset: 42_000 };
+        let nonces = [7u64, 0, 19];
+        assert!(encode_kept(page.len(), &newest, floor, &nonces, |i, v| page[i] = v));
+
+        // Simulated restart reads back newest, floor, and every owner's last_approve_nonce.
+        let (got_newest, got_floor, got_nonces) = decode_kept(page.len(), 3, |i| page[i]);
+        assert_eq!(got_newest, newest);
+        assert_eq!(got_floor, floor);
+        assert_eq!(got_nonces, nonces);
+
+        // Legacy V1 keep page still loads newest & floor, defaulting nonces to 0.
+        let mut v1 = [0u64; 512];
+        v1[0] = KEPT_V1;
+        v1[1] = 2;
+        v1[2] = 111;
+        v1[3] = 222;
+        v1[4] = 333;
+        let (v1_newest, v1_floor, v1_nonces) = decode_kept(v1.len(), 2, |i| v1[i]);
+        assert_eq!(v1_newest, [111, 222]);
+        assert_eq!(v1_floor, Floor { offset: 333 });
+        assert_eq!(v1_nonces, [0, 0]);
+
+        // Mismatched owner count or truncated page returns zeroes cleanly.
+        assert_eq!(decode_kept(page.len(), 2, |i| page[i]), (alloc::vec![0; 2], Floor::default(), alloc::vec![0; 2]));
+        assert_eq!(decode_kept(4, 3, |i| page[i]), (alloc::vec![0; 3], Floor::default(), alloc::vec![0; 3]));
+        assert!(!encode_kept(4, &newest, floor, &nonces, |i, v| page[i] = v));
     }
 
     /// An owner is given what its line says and nothing it does not: a line

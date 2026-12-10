@@ -1,0 +1,36 @@
+[package]
+name = "hda"
+description = "Intel High Definition Audio (HDA / Tiger Lake cAVS legacy + ALC256) driver: silica.audio.Device."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.silica]
+drivers = ["pci 8086:a0c8", "class 04.03.00"]
+# Tiger Lake / Intel HDA TCSEL (offset 0x44, 1 byte = 0x00 -> TC0 snoop)
+# enables coherent CPU cache snooping for DMA while keeping PCI config read-only.
+config = ["44:1:00"]
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "hda"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-driver = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-audio = { workspace = true }
+
+[features]
+harness = ["silica-driver/harness"]
+
+[lints]
+workspace = true

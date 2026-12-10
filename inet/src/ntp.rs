@@ -16,12 +16,31 @@ pub const EF_AUTHENTICATOR: u16 = 0x0404;
 
 /// Client-side NTS session keys (`c2s` for requests, `s2c` for replies) and
 /// opaque server cookie negotiated via NTS-KE (RFC 8915 §4-§5).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NtsSession {
     pub c2s: [u8; 32],
     pub s2c: [u8; 32],
     pub cookie: [u8; 32],
     pub counter: u64,
+}
+
+impl core::fmt::Debug for NtsSession {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NtsSession")
+            .field("c2s", &"[redacted]")
+            .field("s2c", &"[redacted]")
+            .field("cookie", &"[redacted]")
+            .field("counter", &self.counter)
+            .finish()
+    }
+}
+
+impl Drop for NtsSession {
+    fn drop(&mut self) {
+        silica_crypto::wipe(&mut self.c2s);
+        silica_crypto::wipe(&mut self.s2c);
+        silica_crypto::wipe(&mut self.cookie);
+    }
 }
 
 fn write_ef(out: &mut [u8], pos: &mut usize, field_type: u16, body: &[u8]) -> Option<()> {
@@ -43,6 +62,8 @@ pub fn nts_request(out: &mut [u8], transmit: u64, unique_id: &[u8; 32], nts: &mu
     if out.len() < LEN + 4 + 32 + 4 + 32 + 4 + 4 + 12 + 16 {
         return None;
     }
+    let nonce_val = nts.counter;
+    let next = nts.counter.checked_add(1)?;
     let mut hdr = [0u8; LEN];
     request(&mut hdr, transmit);
     out[..LEN].copy_from_slice(&hdr);
@@ -50,8 +71,7 @@ pub fn nts_request(out: &mut [u8], transmit: u64, unique_id: &[u8; 32], nts: &mu
     write_ef(out, &mut pos, EF_UNIQUE_ID, unique_id)?;
     write_ef(out, &mut pos, EF_COOKIE, &nts.cookie)?;
     let ad_len = pos;
-    let nonce_val = nts.counter;
-    nts.counter = nts.counter.wrapping_add(1);
+    nts.counter = next;
     let mut nonce = [0u8; 12];
     nonce[4..12].copy_from_slice(&nonce_val.to_le_bytes());
     let mut tag_buf = [0u8; 16];
@@ -89,6 +109,10 @@ pub fn nts_reply(out: &mut [u8], reply_hdr: &[u8; LEN], unique_id: &[u8; 32], s2
     Some(pos)
 }
 
+/// Maximum ciphertext length (including 16-byte AEAD tag) accepted in an NTS
+/// Authenticator extension field.
+const MAX_NTS_CT: usize = 512;
+
 /// Verify an NTS-authenticated NTPv4 reply (RFC 8915 §5.7): checks Unique ID
 /// equality and verifies the AEAD authenticator tag under `s2c` over the
 /// entire NTP header + preceding extension fields before parsing the reply.
@@ -100,6 +124,10 @@ pub fn nts_verify_reply(pkt: &[u8], expected_unique_id: &[u8; 32], s2c: &[u8; 32
     let mut saw_uid = false;
     let mut authed = false;
     while pos < pkt.len() {
+        // RFC 8915 §5.6-§5.7: no extension field may follow the authenticator.
+        if authed {
+            return Err(Malformed::BadHeader);
+        }
         if pos + 4 > pkt.len() {
             return Err(Malformed::Truncated);
         }
@@ -111,25 +139,27 @@ pub fn nts_verify_reply(pkt: &[u8], expected_unique_id: &[u8; 32], s2c: &[u8; 32
         let body = &pkt[pos + 4..pos + flen];
         match ftype {
             EF_UNIQUE_ID => {
-                if body.len() != 32 || !silica_crypto::equal(body, expected_unique_id) {
+                if saw_uid || body.len() != 32 || !silica_crypto::equal(body, expected_unique_id) {
                     return Err(Malformed::BadHeader);
                 }
                 saw_uid = true;
             }
             EF_AUTHENTICATOR => {
-                if body.len() < 4 {
+                if !saw_uid || body.len() < 4 {
                     return Err(Malformed::BadHeader);
                 }
                 let nlen = u16::from_be_bytes([body[0], body[1]]) as usize;
                 let clen = u16::from_be_bytes([body[2], body[3]]) as usize;
-                if nlen != 12 || clen < 16 || 4 + nlen + clen > body.len() {
+                if nlen != 12 || !(16..=MAX_NTS_CT).contains(&clen) || 4 + nlen + clen > body.len() {
                     return Err(Malformed::BadHeader);
                 }
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&body[4..16]);
-                let mut ct = [0u8; 16];
-                ct.copy_from_slice(&body[16..32]);
-                if silica_crypto::aead::open(s2c, &nonce, &pkt[..pos], &mut ct).is_err() {
+                let mut ct = [0u8; MAX_NTS_CT];
+                ct[..clen].copy_from_slice(&body[16..16 + clen]);
+                let open_res = silica_crypto::aead::open(s2c, &nonce, &pkt[..pos], &mut ct[..clen]);
+                silica_crypto::wipe(&mut ct[..clen]);
+                if open_res.is_err() {
                     return Err(Malformed::BadHeader);
                 }
                 authed = true;
@@ -555,5 +585,95 @@ mod tests {
 
         // Attack 4: unauthenticated plain NTP reply is rejected by NTS verifier.
         assert_eq!(nts_verify_reply(&hdr, &uid, &sess.s2c), Err(Malformed::BadHeader));
+    }
+
+    #[test]
+    fn nts_rejects_post_auth_uid_and_tampered_encrypted_cookie() {
+        let s2c = [0x22; 32];
+        let uid = [0x44; 32];
+        let mut hdr = [0u8; LEN];
+        hdr[0] = 4 << 3 | 4;
+        hdr[1] = 2;
+        let t = from_unix_ns(1_800_000_000 * NS);
+        hdr[24..32].copy_from_slice(&0xDEAD_BEEFu64.to_be_bytes());
+        hdr[32..40].copy_from_slice(&t.to_be_bytes());
+        hdr[40..48].copy_from_slice(&t.to_be_bytes());
+
+        // Attack A: EF_AUTHENTICATOR over header alone, then EF_UNIQUE_ID appended *after* it.
+        // Previously accepted because EF_UNIQUE_ID was not required to precede EF_AUTHENTICATOR.
+        let mut replay = [0u8; 256];
+        replay[..LEN].copy_from_slice(&hdr);
+        let mut pos = LEN;
+        let nonce = [0x07u8; 12];
+        let mut tag = [0u8; 16];
+        silica_crypto::aead::seal(&s2c, &nonce, &replay[..pos], &mut tag);
+        let mut auth = [0u8; 32];
+        auth[0..2].copy_from_slice(&12u16.to_be_bytes());
+        auth[2..4].copy_from_slice(&16u16.to_be_bytes());
+        auth[4..16].copy_from_slice(&nonce);
+        auth[16..32].copy_from_slice(&tag);
+        write_ef(&mut replay, &mut pos, EF_AUTHENTICATOR, &auth).unwrap();
+        write_ef(&mut replay, &mut pos, EF_UNIQUE_ID, &uid).unwrap();
+        assert_eq!(nts_verify_reply(&replay[..pos], &uid, &s2c), Err(Malformed::BadHeader));
+
+        // Attack B: valid reply with trailing EF after EF_AUTHENTICATOR is rejected.
+        let mut trailing = [0u8; 256];
+        let mut tpos = nts_reply(&mut trailing, &hdr, &uid, &s2c, 9).unwrap();
+        write_ef(&mut trailing, &mut tpos, 0x0504, &[0; 4]).unwrap();
+        assert_eq!(nts_verify_reply(&trailing[..tpos], &uid, &s2c), Err(Malformed::BadHeader));
+
+        // Attack C: duplicate EF_UNIQUE_ID before EF_AUTHENTICATOR is rejected.
+        let mut dup_uid = [0u8; 256];
+        dup_uid[..LEN].copy_from_slice(&hdr);
+        let mut dpos = LEN;
+        write_ef(&mut dup_uid, &mut dpos, EF_UNIQUE_ID, &uid).unwrap();
+        write_ef(&mut dup_uid, &mut dpos, EF_UNIQUE_ID, &uid).unwrap();
+        let mut dtag = [0u8; 16];
+        silica_crypto::aead::seal(&s2c, &nonce, &dup_uid[..dpos], &mut dtag);
+        auth[16..32].copy_from_slice(&dtag);
+        write_ef(&mut dup_uid, &mut dpos, EF_AUTHENTICATOR, &auth).unwrap();
+        assert_eq!(nts_verify_reply(&dup_uid[..dpos], &uid, &s2c), Err(Malformed::BadHeader));
+
+        // Attack D: encrypted replacement cookie (clen > 16): valid packet passes,
+        // tampering any byte beyond body[32] (e.g. ciphertext/tag tail) is rejected.
+        let mut cookie_rep = [0u8; 256];
+        cookie_rep[..LEN].copy_from_slice(&hdr);
+        let mut cpos = LEN;
+        write_ef(&mut cookie_rep, &mut cpos, EF_UNIQUE_ID, &uid).unwrap();
+        let ad_len = cpos;
+        let plain_len = 36usize; // e.g. 4-byte EF header + 32-byte replacement cookie
+        let clen = plain_len + 16;
+        let mut sealed = [0u8; 52];
+        sealed[..plain_len].fill(0xAB);
+        silica_crypto::aead::seal(&s2c, &nonce, &cookie_rep[..ad_len], &mut sealed);
+        let mut cauth = [0u8; 4 + 12 + 52];
+        cauth[0..2].copy_from_slice(&12u16.to_be_bytes());
+        cauth[2..4].copy_from_slice(&(clen as u16).to_be_bytes());
+        cauth[4..16].copy_from_slice(&nonce);
+        cauth[16..16 + clen].copy_from_slice(&sealed);
+        let auth_ef_start = cpos;
+        write_ef(&mut cookie_rep, &mut cpos, EF_AUTHENTICATOR, &cauth).unwrap();
+        assert!(nts_verify_reply(&cookie_rep[..cpos], &uid, &s2c).is_ok());
+
+        // Tamper a byte past body[32] (ciphertext + tag region).
+        let mut tampered_tail = cookie_rep;
+        tampered_tail[auth_ef_start + 4 + 36] ^= 0x01;
+        assert_eq!(nts_verify_reply(&tampered_tail[..cpos], &uid, &s2c), Err(Malformed::BadHeader));
+        let mut tampered_tag = cookie_rep;
+        tampered_tag[auth_ef_start + 4 + 16 + clen - 1] ^= 0x01;
+        assert_eq!(nts_verify_reply(&tampered_tag[..cpos], &uid, &s2c), Err(Malformed::BadHeader));
+    }
+
+    #[test]
+    fn nts_session_debug_redacts_secrets_and_counter_never_wraps() {
+        extern crate alloc;
+        let mut sess = NtsSession { c2s: [0x11; 32], s2c: [0x22; 32], cookie: [0x33; 32], counter: 7 };
+        let dbg = alloc::format!("{sess:?}");
+        assert_eq!(dbg, "NtsSession { c2s: \"[redacted]\", s2c: \"[redacted]\", cookie: \"[redacted]\", counter: 7 }");
+
+        sess.counter = u64::MAX;
+        let mut req_buf = [0u8; 256];
+        assert_eq!(nts_request(&mut req_buf, 1, &[0x44; 32], &mut sess), None);
+        assert_eq!(sess.counter, u64::MAX, "counter must not wrap to 0");
     }
 }

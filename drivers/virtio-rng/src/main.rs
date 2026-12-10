@@ -13,6 +13,7 @@
 //! resets the device, and the caller's `read` fails (`peer_gone`).
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 use silica_driver::dma::{Dma, DmaMemory};
 use silica_driver::irq::Interrupt;
@@ -40,11 +41,14 @@ struct Rng {
     out: [u8; MOST as usize],
 }
 
-/// The device cannot be relied on: end, so that the device manager starts
-/// a driver again, which resets it.
-fn give_up(why: DeviceError) -> ! {
-    println!("ERROR: virtio-rng: {why:?}; giving up on the device");
-    silica_rt::exit(2)
+impl Rng {
+    /// The device cannot be relied on: end, so that the device manager starts
+    /// a driver again, which resets it.
+    fn give_up(&self, why: DeviceError) -> ! {
+        println!("ERROR: virtio-rng: {why:?}; giving up on the device");
+        self.transport.fail();
+        silica_rt::exit(2)
+    }
 }
 
 impl device::Server<Handle> for Rng {
@@ -56,10 +60,11 @@ impl device::Server<Handle> for Rng {
         let b = Buffer { address: self.buffer.device_address(), len: n, device_writes: true };
         // One request at a time: the queue is empty when a read starts.
         if self.queue.add(&[b], 0).is_err() {
-            give_up(DeviceError::Protocol("the queue is full with nothing in it"));
+            self.give_up(DeviceError::Protocol("the queue is full with nothing in it"));
         }
         self.queue.notify();
         let deadline = silica_rt::clock().now() + WAIT_NS;
+        let mut timed_out = false;
         loop {
             match self.queue.pop() {
                 Ok(Some((_, written))) => {
@@ -73,14 +78,19 @@ impl device::Server<Handle> for Rng {
                     // A device that gave up asks to be reset (its configuration
                     // interrupt is the queue's): it fills nothing now.
                     if self.transport.needs_reset() {
-                        self.transport.fail();
-                        give_up(DeviceError::Protocol("the device asks to be reset"));
+                        self.give_up(DeviceError::Protocol("the device asks to be reset"));
+                    }
+                    // After `wait` times out, check the used ring one final
+                    // time (via the next iteration) so a completion arriving
+                    // at the deadline or with a missed IRQ still succeeds.
+                    if timed_out {
+                        self.give_up(DeviceError::Timeout("the device filled no buffer"));
                     }
                     if !self.interrupt.wait(Some(deadline)) {
-                        give_up(DeviceError::Timeout("the device filled no buffer"));
+                        timed_out = true;
                     }
                 }
-                Err(e) => give_up(e),
+                Err(e) => self.give_up(e),
             }
         }
     }

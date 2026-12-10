@@ -561,7 +561,12 @@ impl core::fmt::Debug for Prepared<'_> {
 /// the duration of this call.
 pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     let Program { image, mem_bits, .. } = *prog;
-    if !(8..=20).contains(&prog.space_bits) || !(12..=20).contains(&prog.stack_bits) || prog.options.len() > silica_rt::OPTIONS_MAX {
+    if !(8..=20).contains(&prog.space_bits)
+        || !(12..=20).contains(&prog.stack_bits)
+        || !(13..=56).contains(&mem_bits)
+        || (prog.more && mem_bits < 14)
+        || prog.options.len() > silica_rt::OPTIONS_MAX
+    {
         return Err(SpawnError::Kernel(Error::BadArg));
     }
     // Three slots for the child's objects and three to work with.
@@ -846,7 +851,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         args,
         says_serving: prog.says_serving.is_some() as u64,
         untyped_more: if sources > 1 { first_free + 1 } else { 0 },
-        untyped_extra: sources - 1,
+        untyped_extra: sources.saturating_sub(1),
     };
     // The program's own page, read-write: the runtime takes the seed of its
     // random number generator from it and overwrites it (`silica_rt::random`).
@@ -885,13 +890,17 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     } else {
         Cap::NONE
     };
-    sys::thread_configure(c.thread, c.space, c.aspace, fault_cap, tmp)?;
+    let configured = sys::thread_configure(c.thread, c.space, c.aspace, fault_cap, tmp);
     if fault_cap != Cap::NONE {
-        // SAFETY: a capability made two lines up, used by nothing else.
+        // SAFETY: a capability made above, used by nothing else; deleting
+        // it before returning `configured?` ensures the parent's working slot
+        // is empty even when `thread_configure` fails.
         #[allow(unsafe_code)]
-        unsafe {
-            sys::cap_delete(own)?
-        };
+        let deleted = unsafe { sys::cap_delete(own) };
+        configured?;
+        deleted?;
+    } else {
+        configured?;
     }
     sys::cap_move(c.space, slots::IPC_BUFFER.0, tmp)?;
 
@@ -1130,6 +1139,31 @@ mod tests {
         assert!(check_image(&image(&many[..MAX_SEGMENTS])).is_ok());
         // Not ELF at all.
         assert_eq!(check_image(b"not a program\n"), Err(SpawnError::Image(ElfError::NotElf)));
+    }
+
+    #[test]
+    fn spawn_rejects_out_of_range_mem_bits() {
+        let parent = Parent {
+            space: Cap::NONE,
+            aspace: Cap::NONE,
+            scratch: 0,
+            exit: Cap::NONE,
+            fault: Cap::NONE,
+            debug: Cap::NONE,
+            cpus: 1,
+            clock: [0; 3],
+            time: Cap::NONE,
+            sched: Cap::NONE,
+        };
+        for bits in [0u8, 12, 57, 64, 255] {
+            let mut prog = Program::new(&[], 1);
+            prog.mem_bits = bits;
+            assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "mem_bits={bits}");
+        }
+        let mut prog = Program::new(&[], 1);
+        prog.mem_bits = 13;
+        prog.more = true;
+        assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "more=true requires mem_bits >= 14");
     }
 }
 

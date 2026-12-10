@@ -24,6 +24,7 @@
 //! one, whoever taps the bus while the machine boots reads it.
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -41,50 +42,238 @@ use silica_rt::{ProcessInfo, println};
 
 silica_rt::main!(main);
 
-/// CRB registers (locality 0).
+/// CRB registers (locality 0; TCG PC Client PTP §6.5.2).
+const LOC_STATE: usize = 0x00;
 const LOC_CTRL: usize = 0x08;
 const LOC_STS: usize = 0x0C;
 const CTRL_REQ: usize = 0x40;
 const CTRL_STS: usize = 0x44;
+const CTRL_CANCEL: usize = 0x48;
 const CTRL_START: usize = 0x4C;
+const CTRL_CMD_SIZE: usize = 0x58;
+const CTRL_CMD_LADDR: usize = 0x5C;
+const CTRL_CMD_HADDR: usize = 0x60;
+const CTRL_RSP_SIZE: usize = 0x64;
+const CTRL_RSP_ADDR: usize = 0x68;
 const DATA: usize = 0x80;
-const DATA_SIZE: usize = 0x1000 - DATA;
+/// TPM 2.0 command/response header size (tag + size + code).
+const HEADER_SIZE: usize = 10;
+
+/// `LOC_STATE` bits: locality assigned, active locality (bits 4:2), and register validity.
+const LOC_STATE_ASSIGNED: u32 = 1 << 1;
+const LOC_STATE_ACTIVE_MASK: u32 = 0x7 << 2;
+const LOC_STATE_VALID: u32 = 1 << 7;
+/// `LOC_CTRL`: request locality 0.
+const LOC_CTRL_REQUEST: u32 = 1 << 0;
+/// `LOC_STS`: locality 0 granted.
+const LOC_STS_GRANTED: u32 = 1 << 0;
+/// `CTRL_REQ`: transition Idle -> Ready (`cmdReady`) or Ready -> Idle (`goIdle`).
+const CTRL_REQ_CMD_READY: u32 = 1 << 0;
+const CTRL_REQ_GO_IDLE: u32 = 1 << 1;
+/// `CTRL_STS`: unrecoverable TPM error (`tpmSts`).
+const CTRL_STS_ERROR: u32 = 1 << 0;
+
 /// How long the TPM has for a command: the specification's longest
 /// (TPM2_CreatePrimary may make a key), judged because the TPM is hardware.
 const TIMEOUT_NS: u64 = 10_000_000_000;
-/// The TPM's registers: how commands reach it.
+/// How long control-register transitions (`cmdReady`, `goIdle`, cancel,
+/// locality request) may take (TCG PTP `TIMEOUT_B` = 2000 ms).
+const CTRL_TIMEOUT_NS: u64 = 2_000_000_000;
+
+/// Whether locality 0 is validly assigned according to `LOC_STATE` and `LOC_STS`.
+fn locality_ready(mmio: &Mmio) -> Result<bool, DeviceError> {
+    let state = mmio.read32(LOC_STATE);
+    let sts = mmio.read32(LOC_STS);
+    if state == u32::MAX || sts == u32::MAX {
+        return Err(DeviceError::Protocol("the TPM registers read as all ones"));
+    }
+    Ok(sts & LOC_STS_GRANTED != 0
+        && state & (LOC_STATE_VALID | LOC_STATE_ASSIGNED | LOC_STATE_ACTIVE_MASK) == LOC_STATE_VALID | LOC_STATE_ASSIGNED)
+}
+
+/// Ensure locality 0 is validly assigned, requesting it if needed.
+fn ensure_locality(mmio: &Mmio) -> Result<(), DeviceError> {
+    if locality_ready(mmio)? {
+        return Ok(());
+    }
+    mmio.write32(LOC_CTRL, LOC_CTRL_REQUEST);
+    silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM's locality 0", || locality_ready(mmio))
+}
+
+/// If a command is in flight (`CTRL_START & 1 != 0`), cancel it cleanly and
+/// clear `CTRL_CANCEL` afterwards.
+fn cancel_inflight(mmio: &Mmio) -> Result<(), DeviceError> {
+    let start = mmio.read32(CTRL_START);
+    if start == u32::MAX {
+        return Err(DeviceError::Protocol("the TPM registers read as all ones"));
+    }
+    if start & 1 == 0 {
+        return Ok(());
+    }
+    mmio.write32(CTRL_CANCEL, 1);
+    let settled = silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM to cancel a command", || {
+        let v = mmio.read32(CTRL_START);
+        if v == u32::MAX {
+            return Err(DeviceError::Protocol("the TPM registers read as all ones"));
+        }
+        Ok(v & 1 == 0)
+    });
+    mmio.write32(CTRL_CANCEL, 0);
+    settled
+}
+
+/// Bring the CRB interface out of Idle (`cmdReady`) and wait for readiness.
+fn cmd_ready(mmio: &Mmio) -> Result<(), DeviceError> {
+    mmio.write32(CTRL_REQ, CTRL_REQ_CMD_READY);
+    silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM to be ready", || {
+        let req = mmio.read32(CTRL_REQ);
+        let sts = mmio.read32(CTRL_STS);
+        if req == u32::MAX || sts == u32::MAX {
+            return Err(DeviceError::Protocol("the TPM registers read as all ones"));
+        }
+        if sts & CTRL_STS_ERROR != 0 {
+            return Err(DeviceError::Protocol("the TPM reported an unrecoverable error"));
+        }
+        Ok(req & CTRL_REQ_CMD_READY == 0)
+    })
+}
+
+/// Return the CRB interface to Idle (`goIdle`) after a command completes.
+fn go_idle(mmio: &Mmio) {
+    mmio.write32(CTRL_REQ, CTRL_REQ_GO_IDLE);
+    let _ = silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM to go idle", || {
+        let req = mmio.read32(CTRL_REQ);
+        Ok(req == u32::MAX || req & CTRL_REQ_GO_IDLE == 0)
+    });
+}
+
+/// Read and validate the CRB command and response buffer addresses and sizes
+/// against the mapped MMIO window and its physical base page (`mapped_base`).
+/// Falls back to `(0x80, mmio.len() - 0x80)` ONLY when an emulator leaves all
+/// buffer registers zero; otherwise validates both addresses lie in the mapped
+/// control-area page past the control registers (`>= 0x80`) with sizes
+/// `>= HEADER_SIZE` and completely within `mmio`.
+fn crb_buffers(mmio: &Mmio, mapped_base: u64) -> Result<(Mmio, Mmio), DeviceError> {
+    let cmd_size_raw = mmio.read32(CTRL_CMD_SIZE);
+    let cmd_lo = mmio.read32(CTRL_CMD_LADDR);
+    let cmd_hi = mmio.read32(CTRL_CMD_HADDR);
+    let rsp_size_raw = mmio.read32(CTRL_RSP_SIZE);
+    let rsp_lo = mmio.read32(CTRL_RSP_ADDR);
+    let rsp_hi = mmio.read32(CTRL_RSP_ADDR + 4);
+    if cmd_size_raw == u32::MAX || rsp_size_raw == u32::MAX {
+        return Err(DeviceError::Protocol("the TPM buffer registers read as all ones"));
+    }
+    let cmd_addr = u64::from(cmd_lo) | (u64::from(cmd_hi) << 32);
+    let rsp_addr = u64::from(rsp_lo) | (u64::from(rsp_hi) << 32);
+    if cmd_addr == u64::MAX || rsp_addr == u64::MAX {
+        return Err(DeviceError::Protocol("the TPM buffer addresses read as all ones"));
+    }
+    if cmd_addr == 0 && cmd_size_raw == 0 && rsp_addr == 0 && rsp_size_raw == 0 {
+        let fallback_len = mmio.len().saturating_sub(DATA);
+        if fallback_len < HEADER_SIZE {
+            return Err(DeviceError::Missing("a CRB data buffer inside the TPM window"));
+        }
+        let buf = mmio.part(DATA, fallback_len).ok_or(DeviceError::Missing("a CRB data buffer inside the TPM window"))?;
+        return Ok((buf, buf));
+    }
+    if cmd_addr == 0 || rsp_addr == 0 {
+        return Err(DeviceError::Protocol("the TPM CRB buffer address is zero"));
+    }
+    let cmd_size = cmd_size_raw as usize;
+    let rsp_size = rsp_size_raw as usize;
+    if cmd_size < HEADER_SIZE || rsp_size < HEADER_SIZE {
+        return Err(DeviceError::Protocol("the TPM CRB buffer size is smaller than a TPM header"));
+    }
+    if cmd_addr.checked_add(cmd_size as u64).is_none() || rsp_addr.checked_add(rsp_size as u64).is_none() {
+        return Err(DeviceError::Protocol("the TPM CRB buffer address overflows"));
+    }
+    let win_len = mmio.len() as u64;
+    let page_mask = !(win_len - 1);
+    if (cmd_addr & page_mask) != (rsp_addr & page_mask) {
+        return Err(DeviceError::Protocol("the TPM CRB command and response buffers lie outside one mapped window"));
+    }
+    if mapped_base != 0 && ((cmd_addr & page_mask) != mapped_base || (rsp_addr & page_mask) != mapped_base) {
+        return Err(DeviceError::Protocol("the TPM CRB buffer lies outside the mapped control-area page"));
+    }
+    let cmd_off = (cmd_addr & (win_len - 1)) as usize;
+    let rsp_off = (rsp_addr & (win_len - 1)) as usize;
+    if cmd_off < DATA || rsp_off < DATA {
+        return Err(DeviceError::Protocol("the TPM CRB buffer overlaps the control area"));
+    }
+    let cmd_buf =
+        mmio.part(cmd_off, cmd_size).ok_or(DeviceError::Protocol("the TPM CRB command buffer extends outside the mapped MMIO window"))?;
+    let rsp_buf =
+        mmio.part(rsp_off, rsp_size).ok_or(DeviceError::Protocol("the TPM CRB response buffer extends outside the mapped MMIO window"))?;
+    Ok((cmd_buf, rsp_buf))
+}
+
+/// The TPM's registers and validated command/response buffers: how commands reach it.
 struct Crb {
     mmio: Mmio,
+    cmd: Mmio,
+    rsp: Mmio,
     /// Why the last command did not come back, when it did not.
     failed: Option<Error>,
 }
 
 impl Crb {
     fn exchange(&mut self, bytes: &[u8], answer: &mut [u8; cmd::MAX]) -> Result<usize, Error> {
-        if bytes.len() > DATA_SIZE || self.mmio.read32(CTRL_STS) & 1 != 0 {
+        if bytes.len() > self.cmd.len() {
             return Err(Error::Hardware);
         }
+        ensure_locality(&self.mmio).map_err(|_| Error::Hardware)?;
+        // Never overwrite the command buffer while a prior command is still running.
+        match cancel_inflight(&self.mmio) {
+            Ok(()) => {}
+            Err(DeviceError::Protocol(_)) => return Err(Error::Hardware),
+            Err(_) => return Err(Error::Busy),
+        }
+        // Per TCG PC Client PTP §6.5.3, Intel PTT auto-returns to Idle between
+        // commands: always assert cmdReady before writing command bytes.
+        cmd_ready(&self.mmio).map_err(|e| match e {
+            DeviceError::Timeout(_) => Error::Busy,
+            _ => Error::Hardware,
+        })?;
         for (i, b) in bytes.iter().enumerate() {
-            self.mmio.write8(DATA + i, *b);
+            self.cmd.write8(i, *b);
         }
         silica_driver::dma::write_barrier();
         self.mmio.write32(CTRL_START, 1);
-        silica_driver::settle(TIMEOUT_NS, "a TPM command", || Ok(self.mmio.read32(CTRL_START) & 1 == 0)).map_err(|_| Error::Busy)?;
+        let done = silica_driver::settle(TIMEOUT_NS, "a TPM command", || {
+            let s = self.mmio.read32(CTRL_START);
+            if s == u32::MAX {
+                return Err(DeviceError::Protocol("the TPM registers read as all ones"));
+            }
+            Ok(s & 1 == 0)
+        });
+        if let Err(e) = done {
+            if matches!(e, DeviceError::Protocol(_)) {
+                return Err(Error::Hardware);
+            }
+            let _ = cancel_inflight(&self.mmio);
+            go_idle(&self.mmio);
+            let _ = cmd_ready(&self.mmio);
+            return Err(Error::Busy);
+        }
         silica_driver::dma::read_barrier();
-        if self.mmio.read32(CTRL_STS) & 1 != 0 {
+        let sts = self.mmio.read32(CTRL_STS);
+        if sts == u32::MAX || sts & CTRL_STS_ERROR != 0 {
+            go_idle(&self.mmio);
             return Err(Error::Hardware);
         }
-        for (i, b) in answer.iter_mut().enumerate().take(10) {
-            *b = self.mmio.read8(DATA + i);
+        for (i, b) in answer.iter_mut().enumerate().take(HEADER_SIZE) {
+            *b = self.rsp.read8(i);
         }
-        // The size is the TPM's word: nothing past the buffers is read.
+        // The size is the TPM's word: nothing past the response buffer is read.
         let size = u32::from_be_bytes([answer[2], answer[3], answer[4], answer[5]]) as usize;
-        if !(10..=cmd::MAX.min(DATA_SIZE)).contains(&size) {
+        if !(HEADER_SIZE..=cmd::MAX.min(self.rsp.len())).contains(&size) {
+            go_idle(&self.mmio);
             return Err(Error::Hardware);
         }
-        for (i, b) in answer.iter_mut().enumerate().take(size).skip(10) {
-            *b = self.mmio.read8(DATA + i);
+        for (i, b) in answer.iter_mut().enumerate().take(size).skip(HEADER_SIZE) {
+            *b = self.rsp.read8(i);
         }
+        go_idle(&self.mmio);
         Ok(size)
     }
 }
@@ -301,19 +490,20 @@ fn main(info: &ProcessInfo) -> i64 {
 
 fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let (mmio, _starts) = Device::platform(info)?;
-    if mmio.len() < 0x1000 {
+    if mmio.len() < 0x1000 || !mmio.len().is_power_of_two() {
         return Err(DeviceError::Missing("4 KiB of TPM registers"));
     }
-    // Locality 0, and the interface out of idle.
-    mmio.write32(LOC_CTRL, 1);
-    silica_driver::settle(TIMEOUT_NS, "the TPM's locality 0", || Ok(mmio.read32(LOC_STS) & 1 != 0))?;
-    mmio.write32(CTRL_REQ, 1);
-    silica_driver::settle(TIMEOUT_NS, "the TPM to be ready", || Ok(mmio.read32(CTRL_REQ) & 1 == 0))?;
-    // A driver ended in the middle of a command left the TPM at work on
-    // it: its answer is no one's, and the next command waits for it.
-    silica_driver::settle(TIMEOUT_NS, "the command of the driver before", || Ok(mmio.read32(CTRL_START) & 1 == 0))?;
+    // Request locality 0 and verify LOC_STATE (valid + assigned to locality 0).
+    mmio.write32(LOC_CTRL, LOC_CTRL_REQUEST);
+    silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM's locality 0", || locality_ready(&mmio))?;
+    // A driver ended in the middle of a command may have left CTRL_START set:
+    // cancel it cleanly before asserting cmdReady.
+    cancel_inflight(&mmio)?;
+    cmd_ready(&mmio)?;
+    let mapped_base = info.args[1];
+    let (cmd_buf, rsp_buf) = crb_buffers(&mmio, mapped_base)?;
     let mut tpm = Tpm {
-        tpm: cmd::Tpm::new(Crb { mmio, failed: None }),
+        tpm: cmd::Tpm::new(Crb { mmio, cmd: cmd_buf, rsp: rsp_buf, failed: None }),
         info: Info { manufacturer: 0, pcr_count: cmd::PCRS, interface: 1 },
         out: Vec::new(),
         sig: [0; 64],

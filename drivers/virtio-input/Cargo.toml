@@ -10,6 +10,10 @@ publish.workspace = true
 [package.metadata.silica]
 drivers = ["pci 1af4:1052"]
 
+[lib]
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "virtio-input"
 path = "src/main.rs"
@@ -21,6 +25,7 @@ silica-rt = { workspace = true }
 silica-driver = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
+silica-input = { workspace = true }
 
 [lints]
 workspace = true

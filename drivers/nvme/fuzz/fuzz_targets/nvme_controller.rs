@@ -18,14 +18,17 @@
 //!   512 bytes to 64 KiB, or a reason; the active namespace list is
 //!   strictly increasing, without 0 or `u32::MAX`, within NN and at most
 //!   1024 long;
-//! - an I/O queue has 2 to 256 entries whatever CAP.MQES says.
+//! - an I/O queue has 2 to `MAX_IO_ENTRIES` (1024) entries whatever CAP.MQES says.
 //!
 //! The first input byte picks what is fuzzed: the queue pair (its size from
 //! the second byte), or Identify data and the capabilities register.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use nvme::{MAX_NAMESPACES, Queue};
+use nvme::{
+    MAX_INFLIGHT, MAX_IO_ENTRIES, MAX_NAMESPACES, MAX_TRANSFER, PAGE, PRP_LIST_BYTES, PRP_LISTS_PER_4K_FRAME, PRP_LISTS_PER_16K_FRAME,
+    Queue,
+};
 use silica_rt::mmio::Mmio;
 use std::collections::BTreeSet;
 
@@ -176,8 +179,23 @@ fn queue(mut input: Input) {
 
 fn identify(mut input: Input) {
     let (Some(cap), Some(nn)) = (input.u32(), input.u32()) else { return };
-    let entries = nvme::queue_entries(cap as u64 | (input.u32().unwrap_or(0) as u64) << 32, 256);
-    assert!((2..=256).contains(&entries));
+    let entries = nvme::queue_entries(cap as u64 | (input.u32().unwrap_or(0) as u64) << 32, MAX_IO_ENTRIES);
+    assert!((2..=MAX_IO_ENTRIES).contains(&entries));
+    let slots = nvme::inflight_slots(entries, MAX_INFLIGHT);
+    assert!(slots >= 1 && slots < entries && slots <= MAX_INFLIGHT);
+    let min_slots = nvme::min_inflight_slots(entries);
+    assert!(min_slots >= 1 && min_slots <= slots);
+    for lpf in [PRP_LISTS_PER_4K_FRAME, PRP_LISTS_PER_16K_FRAME] {
+        let frames = nvme::prp_frames_needed(slots, lpf);
+        assert_eq!(nvme::prp_scaled_slots(slots, frames, lpf, min_slots), Some(slots));
+        let (f, off) = nvme::prp_slot_location((cap as u16) % slots, lpf).unwrap();
+        assert!(f < frames);
+        assert_eq!(off / PAGE as usize, (off + PRP_LIST_BYTES - 1) / PAGE as usize);
+    }
+    let _ = nvme::shutdown_status(cap);
+    let max_bytes = nvme::max_transfer_bytes((cap >> 16) as u8, MAX_TRANSFER);
+    assert!(max_bytes > 0 && max_bytes <= MAX_TRANSFER);
+    let _ = nvme::plan_prps(cap as u64, nn, (max_bytes >> 9) as u32, 9, PRP_LIST_BYTES);
     let page = Area::new(4096);
     let m = page.mmio();
     for (i, b) in input.0.iter().take(4096).enumerate() {

@@ -1,8 +1,9 @@
 //! The display driver for the framebuffer the firmware set up (GOP): the
 //! mode stays the one the firmware chose. It provides
-//! `silica.display.Device`: the client draws in a frame of its own and
-//! presents rectangles of it, which this driver copies into the
-//! framebuffer.
+//! `silica.display.Device` v3: the client draws in a frame of its own and
+//! presents rectangles of it, which this driver streams into the
+//! write-combining (WC) framebuffer via `Mmio::copy_from_wc` (64-byte AVX2
+//! non-temporal `vmovntdq` bursts + `sfence` on x86-64-v3).
 //!
 //! The device manager starts it for a VGA-compatible display controller
 //! whose memory holds the firmware's framebuffer, and says where in its
@@ -11,6 +12,7 @@
 //! BGRX), 7 the BAR holding the framebuffer, which starts at its first byte.
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 use silica_driver::{Device, DeviceError, framebuffer, grant, granted};
 use silica_idl_rt::{Array, CapList};
@@ -43,6 +45,12 @@ struct Display {
     caller: u64,
 }
 
+impl Display {
+    fn has_live_attachment(&self) -> bool {
+        self.attached.as_ref().is_some_and(|(f, _)| matches!(sys::inspect_slot(slots::SPACE, f.cap().0), Ok(Some(_))))
+    }
+}
+
 impl device::Server<Handle> for Display {
     fn mode(&mut self) -> ModeReply {
         ModeReply { mode: self.mode.clone() }
@@ -52,7 +60,7 @@ impl device::Server<Handle> for Display {
         // One client draws: another may attach only once the last frame
         // has gone (its client took it back, or ended, and the capability
         // with it).
-        if self.attached.as_ref().is_some_and(|(f, _)| matches!(sys::inspect_slot(slots::SPACE, f.cap().0), Ok(Some(_)))) {
+        if self.has_live_attachment() {
             return Err(Error::InUse);
         }
         self.attached = None;
@@ -85,12 +93,20 @@ impl device::Server<Handle> for Display {
         if !on_screen || last.is_none_or(|l| l > from.len() as u64) {
             return Err(Error::Outside);
         }
-        let to = &self.framebuffer;
+        // Fast path: full-width contiguous rectangle with matching source and
+        // framebuffer strides — stream the entire region in one `copy_from_wc`
+        // call (minimizing `sfence` overhead).
+        if x == 0 && width == self.stride && stride == self.stride {
+            let src = offset as usize;
+            let dst = (y * u64::from(self.stride) * 4) as usize;
+            self.framebuffer.copy_from_wc(dst, &from, src, (h * w * 4) as usize);
+            return Ok(PresentReply {});
+        }
+        let row_bytes = width as usize * 4;
         for row in 0..h {
             let src = (offset + row * u64::from(stride) * 4) as usize;
-            let dst = (((y + row) * self.stride as u64 + x) * 4) as usize;
-            // Pixels may start at any byte: a client's offset is its own.
-            framebuffer::copy_row(to, dst, &from, src, width);
+            let dst = (((y + row) * u64::from(self.stride) + x) * 4) as usize;
+            self.framebuffer.copy_from_wc(dst, &from, src, row_bytes);
         }
         Ok(PresentReply {})
     }
@@ -137,7 +153,13 @@ impl device::Server<Handle> for Display {
         if output != 0 {
             return Err(Error::NoSuchOutput);
         }
-        Ok(SetCursorReply {})
+        if self.has_live_attachment() && self.caller != self.attacher {
+            return Err(Error::InUse);
+        }
+        // UEFI GOP exposes only a single linear framebuffer with no hardware
+        // cursor overlay plane. Return an explicit error so compositors
+        // composite the pointer directly into their attached backbuffer.
+        Err(Error::NoSuchOutput)
     }
 }
 

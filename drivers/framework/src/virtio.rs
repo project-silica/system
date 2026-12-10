@@ -185,14 +185,16 @@ impl Transport {
 
     /// The MSI-X entry for configuration changes (a device asking to be
     /// reset among them) on `device`, its queues using entries from 0 to
-    /// `queues - 1`: an entry of its own when the device has one, so its
+    /// `queues - 1`: an entry of its own when the device has one (both in
+    /// its MSI-X table and within its granted [`Device::lines`]), so its
     /// interrupt says what it is; otherwise entry 0, shared with the
     /// first queue, whose driver then asks [`Transport::needs_reset`]
     /// when an interrupt brings no completion. Set with
     /// [`Transport::config_interrupt`] before [`Transport::start`].
     pub fn config_vector(device: &Device, queues: u16) -> u16 {
         let vectors = device.config().msix().map_or(0, |m| m.vectors);
-        if vectors > queues { queues } else { 0 }
+        let granted = device.lines.end.saturating_sub(device.lines.start);
+        config_vector_for(vectors, granted, queues)
     }
 
     /// The device's status register.
@@ -682,5 +684,36 @@ impl Queue {
             self.driver_area.write16(16 * self.size as usize + 4 + 2 * self.size as usize, at);
         }
         dma::full_barrier();
+    }
+}
+
+fn config_vector_for(vectors: u16, granted_lines: u32, queues: u16) -> u16 {
+    let avail = u32::from(vectors).min(granted_lines);
+    if avail > u32::from(queues) { queues } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::config_vector_for;
+
+    #[test]
+    fn config_vector_clamps_to_granted_lines() {
+        // Device advertises 16 MSI-X vectors, devmgr granted 8 lines.
+        assert_eq!(config_vector_for(16, 8, 8), 0);
+        assert_eq!(config_vector_for(16, 8, 7), 7);
+        assert_eq!(config_vector_for(16, 8, 1), 1);
+
+        // Device advertises fewer vectors than granted lines.
+        assert_eq!(config_vector_for(4, 8, 4), 0);
+        assert_eq!(config_vector_for(4, 8, 3), 3);
+
+        // Zero vectors or zero granted lines always falls back to 0.
+        assert_eq!(config_vector_for(0, 8, 1), 0);
+        assert_eq!(config_vector_for(16, 0, 1), 0);
+        assert_eq!(config_vector_for(16, 1, 1), 0);
+
+        // Boundary: u16::MAX queues never overflows or returns out-of-range.
+        assert_eq!(config_vector_for(u16::MAX, u32::MAX, u16::MAX), 0);
+        assert_eq!(config_vector_for(u16::MAX, u32::MAX, u16::MAX - 1), u16::MAX - 1);
     }
 }

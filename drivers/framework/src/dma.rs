@@ -16,8 +16,9 @@
 //! together at consecutive device addresses (and, without an IOMMU, at
 //! consecutive physical addresses), and its device address is a multiple
 //! of `2^bits` up to 2 MiB (so a page-sized queue is page-aligned). The
-//! same holds for [`Dma::share`]. Dropping a [`DmaMemory`] does not take
-//! it from the device; keep it for as long as the device may use it.
+//! same holds for [`Dma::share`]. Dropping a [`DmaMemory`] unmaps it from
+//! the device and the driver and returns its memory and capability slot;
+//! keep it for as long as the device may use it.
 //!
 //! # Ordering
 //!
@@ -124,6 +125,22 @@ pub struct Shared {
 pub struct DmaMemory {
     memory: Memory,
     device_address: u64,
+    /// The slot of the derived frame capability used for the device's IOMMU
+    /// mapping (0 where DMA is not confined).
+    copy: u64,
+}
+
+impl Drop for DmaMemory {
+    fn drop(&mut self) {
+        if self.copy != 0 {
+            // SAFETY: the derived frame copy `Dma::memory` made for the
+            // device's mapping and nothing else; deleting it drops the IOMMU
+            // mapping and returns the CSpace slot before `self.memory` drops.
+            #[allow(unsafe_code)]
+            let _ = unsafe { sys::cap_delete(Cap(self.copy)) };
+            release_slot(self.copy);
+        }
+    }
 }
 
 impl DmaMemory {
@@ -210,8 +227,8 @@ impl Dma {
     pub fn memory(&self, bits: u8, device_writes: bool) -> Result<DmaMemory, DeviceError> {
         let memory = Memory::new(bits)?;
         // The device's address for it is the driver's own.
-        let device_address = self.map(memory.frame(), memory.addr() as u64, device_writes)?;
-        Ok(DmaMemory { memory, device_address })
+        let shared = self.map_copy(memory.frame(), memory.addr() as u64, bits, device_writes)?;
+        Ok(DmaMemory { memory, device_address: shared.address, copy: shared.copy })
     }
 
     /// Let the device reach `frame` (of `2^bits` bytes; someone else's
@@ -231,6 +248,9 @@ impl Dma {
             Some(at) => at,
             None => mem::reserve(size, size.min(1 << sys::LARGE_BITS)).ok_or(sys::Error::NoMemory)? as u64,
         };
+        if !fits_dma_top(at, bits, self.top) {
+            return Err(DeviceError::Missing("device addresses as high as this driver's memory"));
+        }
         self.map_copy(frame, at, bits, device_writes).inspect_err(|_| self.free.borrow_mut().push((at, bits)))
     }
 
@@ -251,15 +271,11 @@ impl Dma {
         }
     }
 
-    fn map(&self, frame: Cap, at: u64, device_writes: bool) -> Result<u64, DeviceError> {
-        self.map_copy(frame, at, 0, device_writes).map(|s| s.address)
-    }
-
     fn map_copy(&self, frame: Cap, at: u64, bits: u8, device_writes: bool) -> Result<Shared, DeviceError> {
         let Some(space) = self.space else {
             return Ok(Shared { address: sys::frame_address(granted(grant::IDENTITY), frame)?, bits, copy: 0 });
         };
-        if at >= self.top {
+        if !fits_dma_top(at, bits, self.top) {
             return Err(DeviceError::Missing("device addresses as high as this driver's memory"));
         }
         // One frame capability maps in one place: the device's mapping is
@@ -275,5 +291,50 @@ impl Dma {
             return Err(e.into());
         }
         Ok(Shared { address: at, bits, copy })
+    }
+}
+
+/// Whether a frame of `2^bits` bytes starting at `at` lies wholly below `top`
+/// (`[at, at + 2^bits) ⊆ [0, top)` without overflow).
+fn fits_dma_top(at: u64, bits: u8, top: u64) -> bool {
+    let Some(size) = 1u64.checked_shl(bits as u32) else {
+        return false;
+    };
+    at.checked_add(size).is_some_and(|end| end <= top)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceError, Dma, fits_dma_top};
+    use silica_rt::sys::Cap;
+
+    #[test]
+    fn dma_top_rejects_straddling_and_overflow() {
+        let top = 1u64 << 39;
+        // Exact fit at the top boundary is allowed (`top` is exclusive).
+        assert!(fits_dma_top(top - 4096, 12, top));
+        assert!(fits_dma_top(top - (1 << 21), 21, top));
+
+        // Multi-page frame starting below `top` but straddling `top` is rejected.
+        assert!(!fits_dma_top(top - 4096, 13, top));
+        assert!(!fits_dma_top(top - 4096, 21, top));
+
+        // Starting at or above `top` is rejected.
+        assert!(!fits_dma_top(top, 12, top));
+        assert!(!fits_dma_top(top + 4096, 12, top));
+
+        // Overflow and out-of-range shift counts are rejected.
+        assert!(!fits_dma_top(u64::MAX - 4095, 12, u64::MAX));
+        assert!(!fits_dma_top(0, 64, u64::MAX));
+        assert!(!fits_dma_top(0, 12, 0));
+    }
+
+    #[test]
+    fn share_does_not_cache_address_above_dma_top() {
+        // `mem::reserve` starts at 64 GiB (2^36), which lies above `top = 1 GiB`.
+        let dma = Dma { space: Some(Cap(1)), top: 1u64 << 30, free: Default::default() };
+        let err = dma.share(Cap::NONE, 12, false).unwrap_err();
+        assert!(matches!(err, DeviceError::Missing(_)));
+        assert!(dma.free.borrow().is_empty(), "addresses >= dma_top must never poison self.free");
     }
 }

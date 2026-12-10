@@ -292,7 +292,7 @@ fn unicast(a: Ipv4) -> bool {
 /// not hosts are dropped.
 fn lease_of(now: u64, r: &Reply, server: Ipv4) -> Option<Lease> {
     let seconds = r.lease?;
-    if seconds == 0 || !unicast(r.address) || r.prefix == Some(0) || r.prefix.is_some_and(|p| p > 32) {
+    if seconds == 0 || !unicast(r.address) || !unicast(server) || r.prefix == Some(0) || r.prefix.is_some_and(|p| p > 32) {
         return None;
     }
     if r.router.is_some_and(|g| !unicast(g) || g == r.address) {
@@ -634,5 +634,26 @@ mod tests {
         assert!(
             matches!(c.step(held.renew_at + 2, Some(&pkt(5, xid, ADDRESS, SERVER)), 0).event, Some(Event::Renewed(l)) if l.router == Some(SERVER))
         );
+    }
+
+    #[test]
+    fn rebinding_rejects_non_unicast_server() {
+        let mut c = bound(1000);
+        let held = *c.lease().unwrap();
+        let xid = c.step(held.rebind_at, None, 42 << 32).send.unwrap().xid;
+        for bad_server in [Ipv4::UNSPECIFIED, Ipv4([127, 0, 0, 1]), Ipv4([169, 254, 1, 1]), Ipv4([224, 0, 0, 1]), Ipv4::BROADCAST] {
+            let mut r = reply(Kind::Ack, xid, Some(1000));
+            r.server = Some(bad_server);
+            assert_eq!(c.step(held.rebind_at + 1, Some(&r), 0), Step::default(), "rebinding accepted non-unicast server {bad_server}");
+            assert_eq!(c.lease(), Some(&held));
+        }
+        // A valid unicast server extends the lease during rebinding.
+        const OTHER_SERVER: Ipv4 = Ipv4([10, 0, 2, 9]);
+        let mut ok = reply(Kind::Ack, xid, Some(1000));
+        ok.server = Some(OTHER_SERVER);
+        assert!(matches!(
+            c.step(held.rebind_at + 2, Some(&ok), 0).event,
+            Some(Event::Renewed(l)) if l.server == OTHER_SERVER
+        ));
     }
 }

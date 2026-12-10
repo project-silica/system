@@ -152,3 +152,60 @@ fn no_room_for_records_refuses_without_harm() {
     assert_eq!(k.carves, carves, "nothing was carved");
     assert_eq!(b.alloc(&mut k, 13).map(|s| k.slots[&s].bits), Ok(13), "a whole source still is");
 }
+
+struct FailingKernel {
+    inner: Kernel,
+    carves_left: usize,
+}
+
+impl Ops for FailingKernel {
+    fn carve(&mut self, parent: u64, bits: u8) -> Result<u64, Error> {
+        if self.carves_left == 0 {
+            return Err(Error::NoMemory);
+        }
+        self.carves_left -= 1;
+        self.inner.carve(parent, bits)
+    }
+
+    fn delete(&mut self, slot: u64) {
+        self.inner.delete(slot);
+    }
+}
+
+/// A carve failure partway down a multi-level split rolls back every split
+/// level cleanly, leaving the original source whole with no leaked nodes or
+/// kernel Untyped children.
+#[test]
+fn mid_split_carve_failure_rolls_back_cleanly() {
+    for carves_left in 0..8 {
+        let mut fk = FailingKernel { inner: Kernel::default(), carves_left };
+        let mut b = Blocks::new();
+        let src = fk.inner.source(0, 16);
+        assert!(b.add_source(src, 16));
+        assert_eq!(b.alloc(&mut fk, 12), Err(Error::NoMemory), "carves_left={carves_left}");
+        assert_eq!(b.records(), 1, "carves_left={carves_left}: all split records coalesced");
+        assert_eq!(b.available(), 1 << 16, "carves_left={carves_left}: no bytes lost");
+        assert_eq!(fk.inner.slots.len(), 1, "carves_left={carves_left}: no kernel Untypeds leaked");
+        assert_eq!(b.alloc(&mut fk.inner, 16), Ok(src), "carves_left={carves_left}: source still whole");
+    }
+}
+
+/// Upfront record check rejects a multi-level split before any carve when
+/// the table has enough room for one level (2 records) but not all levels.
+#[test]
+fn upfront_record_check_prevents_partial_split() {
+    let mut k = Kernel::default();
+    let mut b = Blocks::new();
+    for i in 0..NODES as u64 - 4 {
+        let s = k.source(i << 30, 12);
+        assert!(b.add_source(s, 12));
+        assert!(b.alloc(&mut k, 12).is_ok());
+    }
+    // 1 free 14-bit source + 3 unused records (needs 4 records to split 14 -> 12).
+    let src = k.source((NODES as u64) << 30, 14);
+    assert!(b.add_source(src, 14));
+    let before = k.carves;
+    assert_eq!(b.alloc(&mut k, 12), Err(Error::NoMemory));
+    assert_eq!(k.carves, before, "no carve started when full split cannot fit");
+    assert_eq!(b.records(), NODES - 3);
+}

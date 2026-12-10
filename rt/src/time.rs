@@ -60,24 +60,39 @@ pub struct Wall {
     pub source: Source,
 }
 
-/// Where this program mapped the time page (0: not yet, 1: it has none).
-static MAPPED: AtomicUsize = AtomicUsize::new(0);
+/// Where this program mapped the time page:
+/// `0` = not yet mapped, `2` = mapping in progress, `1` = unavailable,
+/// `>= 4096` = mapped page address.
+const UNINIT: usize = 0;
+const UNAVAILABLE: usize = 1;
+const MAPPING: usize = 2;
+static MAPPED: AtomicUsize = AtomicUsize::new(UNINIT);
 
 /// The time page, mapped read-only the first time it is asked for.
 fn page() -> Option<Mmio> {
-    let at = MAPPED.load(Ordering::Acquire);
-    if at == 1 {
-        return None;
+    loop {
+        match MAPPED.load(Ordering::Acquire) {
+            UNAVAILABLE => return None,
+            MAPPING => {
+                core::hint::spin_loop();
+                #[cfg(target_os = "silica")]
+                crate::sys::yield_now();
+            }
+            UNINIT => {
+                if MAPPED.compare_exchange(UNINIT, MAPPING, Ordering::Acquire, Ordering::Acquire).is_ok() {
+                    let mapped = crate::mem::peer(crate::slots::TIME, 12, crate::sys::Rights::READ).ok();
+                    MAPPED.store(mapped.map_or(UNAVAILABLE, |m| m.addr()), Ordering::Release);
+                    return mapped;
+                }
+            }
+            at => {
+                // SAFETY: mapped above, among lent memory, whose addresses are
+                // never given to anything else (`crate::mem::peer`).
+                #[allow(unsafe_code)]
+                return Some(unsafe { Mmio::new(at, 4096) });
+            }
+        }
     }
-    if at != 0 {
-        // SAFETY: mapped below, among lent memory, whose addresses are
-        // never given to anything else (`crate::mem::peer`).
-        #[allow(unsafe_code)]
-        return Some(unsafe { Mmio::new(at, 4096) });
-    }
-    let mapped = crate::mem::peer(crate::slots::TIME, 12, crate::sys::Rights::READ).ok();
-    MAPPED.store(mapped.map_or(1, |m| m.addr()), Ordering::Release);
-    mapped
 }
 
 /// What time it is, when the program can know: `None` without a time page

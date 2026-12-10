@@ -1,0 +1,26 @@
+[package]
+name = "i225-fuzz"
+description = "Coverage-guided fuzz target for I225 RX/TX descriptor rings, link/MAC/NVM decoding, TX context caching, and SW_FW_SYNC state (run by tools/fuzz.sh)."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+i225 = { path = ".." }
+
+[[bin]]
+name = "i225_rings"
+path = "fuzz_targets/i225_rings.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug = 1

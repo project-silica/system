@@ -160,9 +160,9 @@ impl Symmetric {
         self.h = blake2s::hash(&[&self.h, data]);
     }
 
-    fn mix_key(&mut self, mut ikm: [u8; 32]) {
-        let (ck, k) = blake2s::hkdf2(&self.ck, &ikm);
-        crate::wipe(&mut ikm);
+    fn mix_key(&mut self, ikm: &mut [u8; 32]) {
+        let (ck, k) = blake2s::hkdf2(&self.ck, ikm);
+        crate::wipe(ikm);
         self.ck = ck;
         self.k = Some(Cipher { key: k, n: 0 });
     }
@@ -222,35 +222,45 @@ pub struct Initiator {
 impl Initiator {
     /// Write the first message into `out`: `payload` after the fixed part
     /// ([`FIRST`] + payload bytes in all). `s` is this side's static
-    /// secret, `rs` the responder's public key, `e` fresh random bytes.
+    /// secret, `rs` the responder's public key, `e` fresh random bytes,
+    /// wiped here whatever happens (taken by value, the caller's copy of
+    /// the ephemeral secret stayed on its stack).
     pub fn start(
         prologue: &[u8],
         s: &Keypair,
         rs: &Public,
-        e: Secret,
+        e: &mut Secret,
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<(Initiator, usize), Error> {
-        let len = FIRST + payload.len();
-        if out.len() < len {
-            return Err(Error::Length);
-        }
-        let mut sym = Symmetric::new(prologue);
-        sym.mix_hash(rs);
-        // e
-        let e_pub = x25519::public(&e);
-        out[..32].copy_from_slice(&e_pub);
-        sym.mix_hash(&e_pub);
-        // es
-        sym.mix_key(x25519::exchange(&e, rs)?);
-        // s
-        out[32..64].copy_from_slice(&s.public);
-        sym.encrypt_and_hash(&mut out[32..64 + TAG])?;
-        // ss
-        sym.mix_key(x25519::exchange(&s.secret, rs)?);
-        out[64 + TAG..len - TAG].copy_from_slice(payload);
-        sym.encrypt_and_hash(&mut out[64 + TAG..len])?;
-        Ok((Initiator { sym, s: s.secret, e }, len))
+        let mut e_local = *e;
+        crate::wipe(e);
+        let res = (|| {
+            let len = FIRST + payload.len();
+            if out.len() < len {
+                return Err(Error::Length);
+            }
+            let mut sym = Symmetric::new(prologue);
+            sym.mix_hash(rs);
+            // e
+            let e_pub = x25519::public(&e_local);
+            out[..32].copy_from_slice(&e_pub);
+            sym.mix_hash(&e_pub);
+            // es
+            let mut es = x25519::exchange(&e_local, rs)?;
+            sym.mix_key(&mut es);
+            // s
+            out[32..64].copy_from_slice(&s.public);
+            sym.encrypt_and_hash(&mut out[32..64 + TAG])?;
+            // ss
+            let mut ss = x25519::exchange(&s.secret, rs)?;
+            sym.mix_key(&mut ss);
+            out[64 + TAG..len - TAG].copy_from_slice(payload);
+            sym.encrypt_and_hash(&mut out[64 + TAG..len])?;
+            Ok((Initiator { sym, s: s.secret, e: e_local }, len))
+        })();
+        crate::wipe(&mut e_local);
+        res
     }
 
     /// Read the responder's answer in place; its payload is
@@ -262,8 +272,10 @@ impl Initiator {
         let re: Public = msg[..32].try_into().map_err(|_| Error::Length)?;
         self.sym.mix_hash(&re);
         // ee, se
-        self.sym.mix_key(x25519::exchange(&self.e, &re)?);
-        self.sym.mix_key(x25519::exchange(&self.s, &re)?);
+        let mut ee = x25519::exchange(&self.e, &re)?;
+        self.sym.mix_key(&mut ee);
+        let mut se = x25519::exchange(&self.s, &re)?;
+        self.sym.mix_key(&mut se);
         let n = self.sym.decrypt_and_hash(&mut msg[32..])?;
         msg.copy_within(32..32 + n, 0);
         let sym = core::mem::replace(&mut self.sym, Symmetric { ck: [0; LEN], h: [0; LEN], k: None });
@@ -299,11 +311,13 @@ impl Responder {
         sym.mix_hash(&s.public);
         let re: Public = msg[..32].try_into().map_err(|_| Error::Length)?;
         sym.mix_hash(&re);
-        sym.mix_key(x25519::exchange(&s.secret, &re)?);
+        let mut es = x25519::exchange(&s.secret, &re)?;
+        sym.mix_key(&mut es);
         let k = sym.decrypt_and_hash(&mut msg[32..64 + TAG])?;
         debug_assert_eq!(k, 32);
         let rs: Public = msg[32..64].try_into().map_err(|_| Error::Length)?;
-        sym.mix_key(x25519::exchange(&s.secret, &rs)?);
+        let mut ss = x25519::exchange(&s.secret, &rs)?;
+        sym.mix_key(&mut ss);
         let n = sym.decrypt_and_hash(&mut msg[64 + TAG..])?;
         msg.copy_within(64 + TAG..64 + TAG + n, 0);
         Ok((Responder { sym, re, rs }, n))
@@ -341,10 +355,8 @@ impl Responder {
             }
             (Err(l), Err(_)) => return Err(l.into()),
         };
-        self.sym.mix_key(ee);
-        self.sym.mix_key(se);
-        crate::wipe(&mut ee);
-        crate::wipe(&mut se);
+        self.sym.mix_key(&mut ee);
+        self.sym.mix_key(&mut se);
         out[32..len - TAG].copy_from_slice(payload);
         self.sym.encrypt_and_hash(&mut out[32..len])?;
         let (i2r, r2i, hash) = self.sym.split();
@@ -368,6 +380,20 @@ mod tests {
         keys(seed).0.secret
     }
 
+    /// The ephemeral secret handed to `Initiator::start` is the caller's and is
+    /// wiped through its reference on both success and error paths.
+    #[test]
+    fn initiator_start_wipes_the_callers_ephemeral_secret() {
+        let (is, _) = keys(1);
+        let (_, rp) = keys(2);
+        for (out_len, peer) in [(FIRST, rp), (FIRST - 1, rp), (FIRST, [0u8; 32])] {
+            let mut m1 = [0u8; 256];
+            let mut e = eph(3);
+            let _ = Initiator::start(PROLOGUE, &is, &peer, &mut e, b"", &mut m1[..out_len]);
+            assert_eq!(e, [0; 32], "start into {out_len} bytes left the ephemeral secret");
+        }
+    }
+
     /// The ephemeral secret handed to the answer is the caller's and is
     /// wiped through its reference, whether the answer is made or refused:
     /// taken by value, the caller's copy stayed on its stack.
@@ -377,7 +403,7 @@ mod tests {
             let (is, _) = keys(1);
             let (rs, rp) = keys(2);
             let mut m1 = [0u8; 256];
-            let (_, n1) = Initiator::start(PROLOGUE, &is, &rp, eph(3), b"", &mut m1).unwrap();
+            let (_, n1) = Initiator::start(PROLOGUE, &is, &rp, &mut eph(3), b"", &mut m1).unwrap();
             let (resp, _) = Responder::read(PROLOGUE, &rs, &mut m1[..n1]).unwrap();
             let mut e = eph(4);
             let _ = resp.answer(&mut e, b"", &mut [0u8; 256][..out_len]);
@@ -389,7 +415,7 @@ mod tests {
         let (is, _) = keys(1);
         let (rs, rp) = keys(2);
         let mut m1 = [0u8; 256];
-        let (init, n1) = Initiator::start(PROLOGUE, &is, &rp, eph(3), b"hello", &mut m1).unwrap();
+        let (init, n1) = Initiator::start(PROLOGUE, &is, &rp, &mut eph(3), b"hello", &mut m1).unwrap();
         let (resp, p) = Responder::read(PROLOGUE, &rs, &mut m1[..n1]).unwrap();
         assert_eq!(&m1[..p], b"hello");
         assert_eq!(resp.peer(), &keys(1).1);
@@ -438,7 +464,7 @@ mod tests {
         let (_, rp) = keys(2);
         let (other, _) = keys(9);
         let mut m1 = [0u8; 128];
-        let (_, n1) = Initiator::start(PROLOGUE, &is, &rp, eph(3), b"", &mut m1).unwrap();
+        let (_, n1) = Initiator::start(PROLOGUE, &is, &rp, &mut eph(3), b"", &mut m1).unwrap();
         assert!(matches!(Responder::read(PROLOGUE, &other, &mut m1[..n1]), Err(Error::Forged)));
     }
 
@@ -447,7 +473,7 @@ mod tests {
         let (is, _) = keys(1);
         let (rs, rp) = keys(2);
         let mut m1 = [0u8; 128];
-        let (_, n1) = Initiator::start(b"one", &is, &rp, eph(3), b"", &mut m1).unwrap();
+        let (_, n1) = Initiator::start(b"one", &is, &rp, &mut eph(3), b"", &mut m1).unwrap();
         assert!(matches!(Responder::read(b"two", &rs, &mut m1[..n1]), Err(Error::Forged)));
     }
 
@@ -456,7 +482,7 @@ mod tests {
         let (is, _) = keys(1);
         let (rs, rp) = keys(2);
         let mut m1 = [0u8; 128];
-        let (init, n1) = Initiator::start(PROLOGUE, &is, &rp, eph(3), b"x", &mut m1).unwrap();
+        let (init, n1) = Initiator::start(PROLOGUE, &is, &rp, &mut eph(3), b"x", &mut m1).unwrap();
         for k in 0..n1 {
             let mut m = m1;
             m[k] ^= 0x20;
@@ -471,7 +497,7 @@ mod tests {
             let mut m = m2;
             m[k] ^= 0x20;
             let mut fresh = [0u8; 128];
-            let (init, _) = Initiator::start(PROLOGUE, &is, &rp, eph(3), b"x", &mut fresh).unwrap();
+            let (init, _) = Initiator::start(PROLOGUE, &is, &rp, &mut eph(3), b"x", &mut fresh).unwrap();
             assert!(init.finish(&mut m[..n2]).is_err(), "second message, byte {k}");
         }
         for short in 0..FIRST {
@@ -485,7 +511,9 @@ mod tests {
     #[test]
     fn the_chaining_key_is_zeroed_when_the_handshake_state_goes() {
         let mut s = Symmetric::new(PROLOGUE);
-        s.mix_key([7; 32]);
+        let mut ikm = [7; 32];
+        s.mix_key(&mut ikm);
+        assert_eq!(ikm, [0; 32], "mix_key wipes the DH secret in place");
         assert!(s.ck.iter().any(|b| *b != 0) && s.k.is_some());
         s.forget();
         assert!(s.ck.iter().all(|b| *b == 0) && s.k.is_none());
@@ -499,7 +527,7 @@ mod tests {
         let (is, _) = keys(1);
         let (rs, rp) = keys(2);
         let mut m1 = [0u8; 128];
-        let (_, n1) = Initiator::start(PROLOGUE, &is, &rp, eph(3), b"", &mut m1).unwrap();
+        let (_, n1) = Initiator::start(PROLOGUE, &is, &rp, &mut eph(3), b"", &mut m1).unwrap();
         let (r1, _) = Responder::read(PROLOGUE, &rs, &mut { m1 }[..n1]).unwrap();
         let (r2, _) = Responder::read(PROLOGUE, &rs, &mut { m1 }[..n1]).unwrap();
         let (t1, _) = r1.answer(&mut eph(4), b"", &mut [0u8; 64]).unwrap();
@@ -521,7 +549,7 @@ mod tests {
         }
         let prologue = &hex("4a6f686e2047616c74")[..9];
         let is = Keypair::new(h32("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1"));
-        let ie = h32("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a");
+        let mut ie = h32("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a");
         let rs = Keypair::new(h32("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893"));
         let re = h32("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b");
         assert_eq!(rs.public, h32("31e0303fd6418d2f8c0e78b91f22e8caed0fbe48656dcf4767e4834f701b8f62"));
@@ -542,7 +570,7 @@ mod tests {
         let (p, pn) = bytes(messages[0].0);
         let (c, cn) = bytes(messages[0].1);
         let mut out = [0u8; 256];
-        let (init, n) = Initiator::start(prologue, &is, &rs.public, ie, &p[..pn], &mut out).unwrap();
+        let (init, n) = Initiator::start(prologue, &is, &rs.public, &mut ie, &p[..pn], &mut out).unwrap();
         assert_eq!(out[..n], c[..cn], "first message");
         let (resp, k) = Responder::read(prologue, &rs, &mut out[..n]).unwrap();
         assert_eq!(out[..k], p[..pn]);

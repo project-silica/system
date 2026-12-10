@@ -189,38 +189,22 @@ struct Machine {
     keep: Option<silica_rt::mmio::Mmio>,
 }
 
-/// The keep page: this word, the number of owners, each one's newest time,
-/// then the floor of the clock first messages are judged by. Another program
-/// (an update) is given a fresh page, and the times start again from zero.
-const KEPT: u64 = u64::from_be_bytes(*b"rmtnewst");
-
 impl Machine {
-    /// The newest times kept for `owners` owners, or zeros, and the clock
-    /// first messages are judged by (`silica_remote::Floor`), which follows
-    /// them.
-    fn kept(keep: Option<&silica_rt::mmio::Mmio>, owners: usize) -> (Vec<u64>, Floor) {
+    /// The newest times kept for `owners` owners, the clock first messages are
+    /// judged by (`silica_remote::Floor`), and each owner's last approval
+    /// nonce, or zeros when the page is fresh.
+    fn kept(keep: Option<&silica_rt::mmio::Mmio>, owners: usize) -> (Vec<u64>, Floor, Vec<u64>) {
         match keep {
-            Some(k) if k.read64(0) == KEPT && k.read64(8) == owners as u64 => {
-                let word = |i: usize| if 16 + 8 * i + 8 <= k.len() { k.read64(16 + 8 * i) } else { 0 };
-                ((0..owners).map(word).collect(), Floor { offset: word(owners) })
-            }
-            _ => (silica_rt::alloc::vec![0; owners], Floor::default()),
+            Some(k) => silica_remote::decode_kept(k.len() / 8, owners, |i| k.read64(8 * i)),
+            None => (silica_rt::alloc::vec![0; owners], Floor::default(), silica_rt::alloc::vec![0; owners]),
         }
     }
 
-    /// Keep the newest times and the floor in the keep page, whole.
+    /// Keep the newest times, floor, and approval nonces in the keep page, whole.
     fn save(&self) {
         let Some(k) = &self.keep else { return };
-        let n = self.newest.len();
-        if 16 + 8 * n + 8 > k.len() {
-            return;
-        }
-        k.write64(0, KEPT);
-        k.write64(8, n as u64);
-        for (o, t) in self.newest.iter().enumerate() {
-            k.write64(16 + 8 * o, *t);
-        }
-        k.write64(16 + 8 * n, self.floor.offset);
+        let nonces: Vec<u64> = self.owners.iter().map(|o| o.last_approve_nonce).collect();
+        let _ = silica_remote::encode_kept(k.len() / 8, &self.newest, self.floor, &nonces, |i, v| k.write64(8 * i, v));
     }
 
     /// A first message of owner `o` made at `made` was taken.
@@ -319,7 +303,10 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     silica_rt::serving();
     // A page of 4 KiB, read and written one access at a time.
     let keep = silica_rt::mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
-    let (newest, floor) = Machine::kept(keep.as_ref(), owners.len());
+    let (newest, floor, approve_nonces) = Machine::kept(keep.as_ref(), owners.len());
+    for (owner, nonce) in owners.iter_mut().zip(approve_nonces) {
+        owner.last_approve_nonce = nonce;
+    }
     let sending = owners.iter().map(|_| silica_remote::Sending::default()).collect();
     let mut m = Machine { key, owners, sending, newest, floor, keep };
     // The clock as it reads at the start, before any time server could step
@@ -380,8 +367,16 @@ fn main(_info: &'static ProcessInfo) -> i64 {
                 }
             }
         }
+        let mut proven = sessions.iter().filter(|s| s.proven && !s.closing).count();
         for s in sessions.iter_mut() {
-            progress |= s.step(&mut m, now);
+            let was_proven = s.proven && !s.closing && !s.done;
+            progress |= s.step(&mut m, now, proven);
+            let is_proven = s.proven && !s.closing && !s.done;
+            if is_proven && !was_proven {
+                proven += 1;
+            } else if was_proven && !is_proven {
+                proven = proven.saturating_sub(1);
+            }
         }
         progress |= make_room(&mut sessions, now);
         // Ended: closed and sent, or broken.
@@ -497,7 +492,7 @@ impl Session {
     }
 
     /// Send, read and answer; whether anything moved.
-    fn step(&mut self, m: &mut Machine, now: u64) -> bool {
+    fn step(&mut self, m: &mut Machine, now: u64, proven: usize) -> bool {
         let mut progress = false;
         while self.sent < self.output.len() {
             match self.s.write(&self.output[self.sent..]) {
@@ -562,7 +557,7 @@ impl Session {
                     let n = range.len();
                     frame[..n].copy_from_slice(&self.input[range]);
                     self.input.drain(..used);
-                    self.message(m, &mut frame[..n], now);
+                    self.message(m, &mut frame[..n], now, proven);
                     progress = true;
                 }
                 Err(silica_remote::BadLength(n)) => {
@@ -576,7 +571,7 @@ impl Session {
     }
 
     /// One whole message from the peer.
-    fn message(&mut self, m: &mut Machine, frame: &mut [u8], now: u64) {
+    fn message(&mut self, m: &mut Machine, frame: &mut [u8], now: u64, proven: usize) {
         match &mut self.state {
             State::Handshake => self.handshake(m, frame),
             State::Open(t) => {
@@ -586,6 +581,10 @@ impl Session {
                 };
                 self.last = now;
                 if !self.proven {
+                    if proven >= MAX_SESSIONS {
+                        println!("remote: a connection from {} closed: {MAX_SESSIONS} sessions are open", self.peer);
+                        return self.close();
+                    }
                     self.proven = true;
                     println!("remote: {} connected from {}", self.who(m), self.peer);
                     println!("AUDIT: remote auth-ok owner={} peer={}", self.who(m), self.peer);
@@ -697,6 +696,7 @@ impl Session {
         let mut caps = CapList::new();
         let (status, n) = match channel {
             silica_remote::SESSION => {
+                let before_nonce = self.owner.map(|o| m.owners[o].last_approve_nonce);
                 let mut none = silica_remote::Sending::default();
                 let mut dummy_nonce = 0u64;
                 let dummy_key = [0u8; 32];
@@ -732,7 +732,13 @@ impl Session {
                     frozen,
                     program,
                 };
-                (Status::Reply, session::dispatch(&mut srv, request, CapList::new(), reply, &mut caps))
+                let out = (Status::Reply, session::dispatch(&mut srv, request, CapList::new(), reply, &mut caps));
+                if let Some(o) = self.owner
+                    && Some(m.owners[o].last_approve_nonce) != before_nonce
+                {
+                    m.save();
+                }
+                out
             }
             // The machine's protocols: the call goes on unchanged through the
             // capability the service manager minted for this owner to it, and
@@ -882,9 +888,11 @@ fn changes(ordinal: u32) -> Option<&'static str> {
 }
 
 /// What a `silica.system.Slots` call that changes the system does, for the
-/// log: putting a new system on trial or the one before back.
+/// log: staging a new system, putting it on trial, or putting the one before back.
 fn system_changes(ordinal: u32) -> Option<&'static str> {
     Some(match ordinal {
+        system_slots::BeginRequest::ORDINAL => "begin writing a new system",
+        system_slots::WriteRequest::<Handle>::ORDINAL => "write a piece of a new system",
         system_slots::CommitRequest::ORDINAL => "put a new system on trial",
         system_slots::RevertRequest::ORDINAL => "put the system before back on trial",
         system_slots::InstallRequest::ORDINAL => "install the system on another disk",

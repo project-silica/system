@@ -140,12 +140,11 @@ impl Shell {
                 }
             },
             "install" => {
-                let mut words = arg.split_ascii_whitespace();
-                let disk = words.next().and_then(|d| match d.strip_prefix("0x") {
+                let disk = (!arg.is_empty()).then_some(arg).and_then(|d| match d.strip_prefix("0x") {
                     Some(h) => u32::from_str_radix(h, 16).ok(),
                     None => d.parse().ok(),
                 });
-                let erase = words.next() == Some("erase");
+                let erase = words.get(2).copied() == Some("erase");
                 match disk {
                     None => {
                         let _ = writeln!(self.out, "install <disk> [erase]: the disks are");

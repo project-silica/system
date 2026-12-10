@@ -29,6 +29,13 @@ impl Default for Sha256 {
     }
 }
 
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        crate::wipe(&mut self.buf);
+        crate::wipe_words(&mut self.h);
+    }
+}
+
 impl Sha256 {
     pub fn new() -> Sha256 {
         Sha256 {
@@ -106,8 +113,6 @@ impl Sha256 {
         for (o, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.h) {
             *o = w.to_be_bytes();
         }
-        crate::wipe(&mut self.buf);
-        crate::wipe_words(&mut self.h);
         out
     }
 
@@ -144,13 +149,14 @@ pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; LEN] {
     for p in parts {
         inner.update(p);
     }
-    let inner = inner.finish();
+    let mut inner = inner.finish();
     for (p, x) in pad.iter_mut().zip(&k) {
         *p = 0x5c ^ x;
     }
     let out = hash(&[&pad, &inner]);
     crate::wipe(&mut k);
     crate::wipe(&mut pad);
+    crate::wipe(&mut inner);
     out
 }
 

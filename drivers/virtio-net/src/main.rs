@@ -12,12 +12,28 @@
 //! Features accepted: the device's address (`MAC`; without it the driver
 //! makes a locally administered one from the device's identity), its MTU
 //! (`MTU`; else 1500), the link's state (`STATUS`; else the link is taken to
-//! be up), and the transmit offloads the class protocol carries: the
+//! be up), event-index ring notifications (`VIRTIO_F_RING_EVENT_IDX`,
+//! optional, to suppress redundant doorbells and completion interrupts under
+//! load), and the transmit offloads the class protocol carries: the
 //! checksum (`CSUM`) and TCP over IPv4 segmentation (`HOST_TSO4`), each
-//! offered to the client in `Info::offloads` only when negotiated. Nothing
-//! on receive is offloaded yet, and one pair of queues. Receive queue:
-//! MSI-X entry 0; transmit queue: 1;
-//! configuration changes (the link): 2, or 0 when the device has fewer.
+//! offered to the client in `Info::offloads` only when negotiated.
+//!
+//! `VIRTIO_NET_F_GUEST_CSUM` (`1 << 1`) is intentionally NOT negotiated yet:
+//! negotiating it allows QEMU/vhost-net to deliver RX frames with
+//! `VIRTIO_NET_HDR_F_NEEDS_CSUM` (containing only a partial pseudo-header sum
+//! rather than a full L4 checksum), whereas `silica.net.Device` v3 completions
+//! carry only the frame length and `netd` validates full IPv4/TCP/UDP
+//! checksums on every received frame. Because this driver is zero-copy and
+//! never maps client frame payloads into its own address space, leaving
+//! `GUEST_CSUM` unnegotiated ensures the host delivers complete valid
+//! checksums until `silica.net.Device` adds RX checksum completion flags.
+//!
+//! One pair of queues. Receive queue: MSI-X entry 0; transmit queue: 1;
+//! configuration changes (the link): 2, or 0 when the device has fewer. When
+//! RX and TX each have a dedicated non-shared MSI-X entry (`entries >= 3`),
+//! both `rx` and `tx` are watched (`Queue::watch`) so an idling processor sees
+//! completions without waiting for the interrupt while config/link-change
+//! interrupts on vector 2 are never masked.
 //!
 //! A frame the device has not sent in [`TX_TIMEOUT_NS`] ends the driver, as
 //! does a device that breaks the protocol; the device manager starts it
@@ -25,13 +41,14 @@
 //! frames again. Receive buffers wait for frames as long as it takes.
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 use silica_driver::dma::{Dma, DmaMemory, Shared};
 #[cfg(feature = "harness")]
 use silica_driver::inject;
 use silica_driver::irq::{Interrupt, Signals};
 use silica_driver::oldest::Oldest;
-use silica_driver::virtio::{Buffer, Queue, Transport};
+use silica_driver::virtio::{Buffer, F_RING_EVENT_IDX, Queue, Transport};
 use silica_driver::{Device, DeviceError, grant, granted};
 use silica_net::device::{Error, Info};
 use silica_net::service::{CLIENT, Completions, Refusal, Service, Ticket};
@@ -88,6 +105,8 @@ struct Nic {
     tx_slots: Vec<Option<(Ticket, u64)>>,
     /// The oldest frame being sent, found without a walk.
     tx_oldest: Oldest,
+    /// Cached timestamp for the current TX submission batch (reset in `kick`).
+    batch_now: u64,
     rx_free: Vec<u16>,
     tx_free: Vec<u16>,
     info: Info,
@@ -167,7 +186,13 @@ impl silica_net::service::Device for Nic {
                     self.tx_free.push(slot);
                     return Err(Refusal::Busy);
                 }
-                let now = silica_rt::clock().now();
+                let now = if self.batch_now != 0 {
+                    self.batch_now
+                } else {
+                    let t = silica_rt::clock().now();
+                    self.batch_now = t;
+                    t
+                };
                 self.tx_slots[slot as usize] = Some((ticket, now));
                 let slots = &self.tx_slots;
                 self.tx_oldest.started(slot as u32, now, slots.len(), |s, t| slots[s as usize].is_some_and(|(_, x)| x == t));
@@ -188,9 +213,11 @@ impl silica_net::service::Device for Nic {
     }
 
     fn kick(&mut self) {
+        self.batch_now = 0;
         // Notify TX first so an RX refill doorbell never sits on the TX
         // latency critical path; always call rx.notify() (which checks the
-        // device's NO_NOTIFY flag) so vhost-net never sleeps on a refilled ring.
+        // device's avail_event or NO_NOTIFY flag) so vhost-net never sleeps on
+        // a refilled ring.
         self.tx.notify();
         self.rx.notify();
     }
@@ -269,7 +296,12 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let device = Device::take(info)?;
     let dma = Dma::new(&device)?;
     let transport = Transport::new(&device)?;
-    let features = transport.negotiate(&dma, F_CSUM | F_HOST_TSO4 | F_MTU | F_MAC | F_STATUS, 0)?;
+    // Optional features: TX offloads, MAC/MTU/link status, and event-index
+    // ring suppression (`F_RING_EVENT_IDX`). `VIRTIO_NET_F_GUEST_CSUM` (1 << 1)
+    // is intentionally omitted until `silica.net.Device` carries RX checksum
+    // flags: negotiating it allows the host to send `NEEDS_CSUM` partial
+    // checksums that `netd` would drop as `Malformed::BadChecksum`.
+    let features = transport.negotiate(&dma, F_CSUM | F_HOST_TSO4 | F_MTU | F_MAC | F_STATUS | F_RING_EVENT_IDX, 0)?;
     let mut offloads = 0;
     if features & F_CSUM != 0 {
         offloads |= silica_net::OFFLOAD_CHECKSUM;
@@ -302,16 +334,18 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     inject::interrupts(signals.sender(RX | TX)?);
     // A frame takes a header and its data: two descriptors each way.
     let mut rx = transport.queue(&dma, 0, QUEUE_SIZE, 2, Some(rx_v))?;
-    let tx = transport.queue(&dma, 1, QUEUE_SIZE, 2, Some(tx_v))?;
-    // A processor idling for a frame sees the device write it, without
-    // waiting for the interrupt (spec/ARCHITECTURE.md section 7). Only where
-    // the receive queue has an interrupt of its own (a shared one's news is
-    // more than one queue's index). Sent frames are nobody's wait: watching
-    // the transmit queue cost 2% of transmit throughput (2026-11-23).
-    if entries >= 3
-        && let Err(e) = rx.watch(&interrupts[0])
-    {
-        println!("virtio-net: completions wait for the interrupt alone: {e:?}");
+    let mut tx = transport.queue(&dma, 1, QUEUE_SIZE, 2, Some(tx_v))?;
+    // Watch both RX and TX queues when each has a dedicated non-shared MSI-X
+    // entry (`entries >= 3`: vector 0 = RX, vector 1 = TX, vector 2 = CONFIG),
+    // matching `virtio-blk` so config/link-change interrupts are never masked
+    // or conflated with a queue's used index.
+    if entries >= 3 {
+        if let Err(e) = rx.watch(&interrupts[0]) {
+            println!("virtio-net: rx completions wait for the interrupt alone: {e:?}");
+        }
+        if let Err(e) = tx.watch(&interrupts[1]) {
+            println!("virtio-net: tx completions wait for the interrupt alone: {e:?}");
+        }
     }
     // The link's changes, and a device asking to be reset (`needs_reset`).
     transport.config_interrupt(cfg_v)?;
@@ -352,6 +386,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         rx_slots: (0..rx_count).map(|_| None).collect(),
         tx_slots: (0..tx_count).map(|_| None).collect(),
         tx_oldest: Oldest::for_slots(tx_count)?,
+        batch_now: 0,
         rx_free: (0..rx_count as u16).rev().collect(),
         tx_free: (0..tx_count as u16).rev().collect(),
         // (Each receive descriptor bounds what the device writes: a buffer

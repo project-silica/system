@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+path = "src/lib.rs"
+test = true
+bench = false
+
 [[bin]]
 name = "wasi"
 path = "src/main.rs"

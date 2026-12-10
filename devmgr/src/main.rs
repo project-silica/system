@@ -598,7 +598,12 @@ impl Manager {
             }
             let slot = free_slot().ok_or(manager::Error::NoRoom)?;
             let rights = Rights(Rights::WRITE.0 | Rights::GRANT.0);
-            if sys::cap_derive(slots::SPACE, slot, child.endpoint.cap(), rights, badge).is_err() {
+            // If the bus driver pre-badged the published endpoint to route to a
+            // specific child device (e.g. per-HID USB keyboard/mouse on one xhci
+            // endpoint), preserve that badge (`0`); otherwise apply consumer badge.
+            let pre_badged = matches!(sys::inspect_slot(slots::SPACE, child.endpoint.cap().0), Ok(Some(s)) if s.badge != 0);
+            let derive_badge = if pre_badged { 0 } else { badge };
+            if sys::cap_derive(slots::SPACE, slot, child.endpoint.cap(), rights, derive_badge).is_err() {
                 release_slot(slot);
                 return Err(manager::Error::NoRoom);
             }
@@ -1164,8 +1169,59 @@ impl Manager {
         self.functions.iter().filter(|f| f.waiting.is_some()).map(|f| f.restarts.due).chain(tpm).min()
     }
 
+    /// Temporarily map a device-memory region at `addr` (`2^bits` bytes), run
+    /// `check`, unmap it, and release the frame so empty buses leak zero
+    /// capability slots or VA space.
+    fn probe_ecam(&mut self, addr: u64, bits: u8, check: impl FnOnce(Mmio) -> bool) -> Option<bool> {
+        let frame = self.memory.frame(addr, bits).ok()?;
+        let found = mem::Lent::map(frame, bits, Rights::READ).ok().map(|mapped| check(mapped.region()));
+        // SAFETY: `mapped` was dropped above (unmapping `frame`), and the
+        // caller checked that no `self.configs` entry or driver holds this range.
+        #[allow(unsafe_code)]
+        unsafe {
+            self.memory.release(addr, bits);
+        }
+        found
+    }
+
+    /// Whether an unvisited PCI `bus` on `segment` has at least one function
+    /// (`vendor != NO_DEVICE` on any `dev:0`), probed without retaining frames
+    /// or VA mappings for empty buses.
+    fn bus_has_device(&mut self, ecam: u64, segment: u16, bus: u8) -> bool {
+        let Some(bus_base) = ecam.checked_add((bus as u64) << 20) else {
+            return false;
+        };
+        // Fast path: one 1 MiB frame covers the entire bus (32 devices x 8
+        // functions x 4 KiB); `dev:0` sits at byte offset `dev << 15`.
+        if let Some(found) = self.probe_ecam(bus_base, 20, |m| (0..32usize).any(|dev| m.read16(dev << 15) != pci::NO_DEVICE)) {
+            return found;
+        }
+        // Fallback if the 1 MiB region is misaligned or split across smaller
+        // device-memory Untypeds: probe each `dev:0` page individually.
+        for dev in 0..32u32 {
+            let id = (segment as u32) << 16 | (bus as u32) << 8 | dev << 3;
+            if let Some((config, _)) = self.configs.get(&id) {
+                if config.vendor() != pci::NO_DEVICE {
+                    return true;
+                }
+                continue;
+            }
+            let Some(page) = bus_base.checked_add((dev as u64) << 15) else {
+                break;
+            };
+            if self.probe_ecam(page, 12, |m| m.read16(0) != pci::NO_DEVICE) == Some(true) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Find every function on `bus` and behind its bridges.
-    fn scan(&mut self, ecam: u64, segment: u16, bus: u8, last_bus: u8, depth: u8) {
+    fn scan(&mut self, ecam: u64, segment: u16, bus: u8, last_bus: u8, depth: u8, visited: &mut [bool; 256]) {
+        if visited[bus as usize] {
+            return;
+        }
+        visited[bus as usize] = true;
         for dev in 0..32u32 {
             let mut functions = 1;
             let mut function = 0;
@@ -1185,7 +1241,7 @@ impl Manager {
                     let r = config.registers();
                     self.bridges.push((id, r.read8(0x19), r.read8(0x1A)));
                     if behind > bus && behind <= last_bus && depth < 16 {
-                        self.scan(ecam, segment, behind, last_bus, depth + 1);
+                        self.scan(ecam, segment, behind, last_bus, depth + 1, visited);
                     }
                     if let Some(port) = hotplug::Port::of(id, config) {
                         self.ports.push((port, ecam, segment, last_bus));
@@ -1203,6 +1259,7 @@ impl Manager {
         let mut read = |a: u64, b: &mut [u8]| self.read(a, b);
         let (mcfg, len) = acpi::find_table(&mut read, rsdp, b"MCFG").ok_or("the firmware has no MCFG table: no PCI configuration space")?;
         // After the header and 8 reserved bytes: 16 bytes per segment.
+        let mut visited_segments: BTreeMap<u16, [bool; 256]> = BTreeMap::new();
         for i in 0..(len as u64).saturating_sub(44) / 16 {
             let mut e = [0u8; 16];
             if !self.read(mcfg + 44 + i * 16, &mut e) {
@@ -1210,8 +1267,21 @@ impl Manager {
             }
             let base = u64::from_le_bytes([e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]]);
             let (segment, first, last) = (u16::from_le_bytes([e[8], e[9]]), e[10], e[11]);
+            if first > last {
+                continue;
+            }
+            let mut visited = visited_segments.remove(&segment).unwrap_or([false; 256]);
             // The table gives the address of bus 0 even when the segment starts later.
-            self.scan(base, segment, first, last, 0);
+            self.scan(base, segment, first, last, 0, &mut visited);
+            // Also discover peer root buses / host bridges (e.g. Xeon/EPYC,
+            // QEMU `pxb-pcie`) in `first..=last` not reached through bridges
+            // from `first`, without ever scanning any bus twice.
+            for bus in first..=last {
+                if !visited[bus as usize] && self.bus_has_device(base, segment, bus) {
+                    self.scan(base, segment, bus, last, 0, &mut visited);
+                }
+            }
+            visited_segments.insert(segment, visited);
         }
         // A port is trusted with the buses behind it only when they are its
         // own (`hotplug::buses_valid`): a device found on another's would
@@ -1242,8 +1312,22 @@ impl Manager {
             if self.read(tpm_addr, &mut hdr) {
                 let ctrl_area = u64::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43], hdr[44], hdr[45], hdr[46], hdr[47]]);
                 let start_method = u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]]);
-                if (start_method == 7 || start_method == 8) && ctrl_area != 0 {
-                    self.tpm_mmio = Some(ctrl_area & !0xFFF);
+                match start_method {
+                    7 => {
+                        if ctrl_area != 0 {
+                            self.tpm_mmio = Some(ctrl_area & !0xFFF);
+                        } else {
+                            println!("devmgr: ACPI TPM2 StartMethod 7 has ControlAreaAddress 0; TPM not started");
+                        }
+                    }
+                    8 => {
+                        println!(
+                            "devmgr: ACPI TPM2 uses StartMethod 8 (CRB with ACPI _DSM Start), which is not supported; TPM not started"
+                        );
+                    }
+                    other => {
+                        println!("devmgr: ACPI TPM2 uses unsupported StartMethod {other}; TPM not started");
+                    }
                 }
             }
         }
@@ -1281,7 +1365,7 @@ impl Manager {
                 Grant::lend(service, Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0));
             let program = Program {
                 grants: &grants,
-                args: [TPM_DEVICE_ID as u64, 0, 0, 0, starts as u64, 0, 0, 0],
+                args: [TPM_DEVICE_ID as u64, base, 0, 0, starts as u64, 0, 0, 0],
                 aspace_bits: 18,
                 space_bits: 10,
                 stack_bits: 18,
@@ -1500,9 +1584,9 @@ impl Manager {
                 }
             }
         }
-        // Bus mastering only for a driver that does DMA (`nodma`: off).
-        let master = if dma { pci::COMMAND_MASTER } else { 0 };
-        registers.write16(4, (registers.read16(4) & !pci::COMMAND_MASTER) | pci::COMMAND_MEMORY | master | pci::COMMAND_NO_INTX);
+        // Enable memory space and disable legacy INTx while keeping bus
+        // mastering off until MSI-X table masking and PCI MSI binding succeed.
+        registers.write16(4, (registers.read16(4) & !pci::COMMAND_MASTER) | pci::COMMAND_MEMORY | pci::COMMAND_NO_INTX);
         // A device that keeps bus mastering after it was told no is not
         // given a driver trusted to do no DMA.
         if !dma && registers.read16(4) & pci::COMMAND_MASTER != 0 {
@@ -1531,35 +1615,54 @@ impl Manager {
         let inject = 0u32;
         let starts = f.starts;
         let log = self.log_of(index, driver);
-        let events = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| {
-            silence(&config);
-            "no memory for its driver's notification"
-        })?;
+        let events = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| "no memory for its driver's notification")?;
         // For PCI devices with MSI but no MSI-X (e.g. ICH9 AHCI), bind MSI
         // vector 0 to `events` (badge `pci::MSI_SIGNAL`) while devmgr holds
         // writable config space, keeping config space read-only for the driver.
+        let mut msi_bound = false;
         if config.msix().is_none()
             && let Some(msi) = config.msi()
             && lines > 0
-            && let Some(msi_slot) = free_slot()
         {
-            if sys::cap_derive(slots::SPACE, msi_slot, events.cap(), Rights::WRITE, pci::MSI_SIGNAL).is_ok() {
-                let msi_handle = Handle::new(Cap(msi_slot));
-                if let Ok((addr, data)) = sys::irq_bind_msi(granted(GRANT_IRQS), first_line, msi_handle.cap(), granted(GRANT_DEVICES), id) {
-                    let ctrl = registers.read16(msi.cap + 2) & !(0b111 << 4);
-                    registers.write16(msi.cap + 2, ctrl & !1);
-                    registers.write32(msi.cap + 4, addr as u32);
-                    if msi.is_64bit {
-                        registers.write32(msi.cap + 8, (addr >> 32) as u32);
-                        registers.write16(msi.cap + 12, data as u16);
-                    } else {
-                        registers.write16(msi.cap + 8, data as u16);
-                    }
-                    registers.write16(msi.cap + 2, ctrl | 1);
-                }
-            } else {
+            let msi_slot = free_slot().ok_or("no capability slot for its MSI interrupt")?;
+            sys::cap_derive(slots::SPACE, msi_slot, events.cap(), Rights::WRITE, pci::MSI_SIGNAL).map_err(|_| {
                 release_slot(msi_slot);
+                "cannot derive its MSI notification capability"
+            })?;
+            let msi_handle = Handle::new(Cap(msi_slot));
+            let (addr, data) = sys::irq_bind_msi(granted(GRANT_IRQS), first_line, msi_handle.cap(), granted(GRANT_DEVICES), id)
+                .map_err(|_| "its MSI interrupt cannot be bound")?;
+            if !msi.is_64bit && (addr >> 32) != 0 {
+                let _ = sys::irq_unbind(granted(GRANT_IRQS), first_line);
+                return Err("its 32-bit MSI capability cannot hold a 64-bit MSI address");
             }
+            let ctrl = registers.read16(msi.cap + 2) & !(0b111 << 4);
+            let pvm = ctrl & (1 << 8) != 0;
+            let mask_off = if msi.is_64bit { 16 } else { 12 };
+            if pvm && msi.cap + mask_off + 4 > registers.len().min(0x100) {
+                let _ = sys::irq_unbind(granted(GRANT_IRQS), first_line);
+                return Err("its MSI per-vector mask register lies outside configuration space");
+            }
+            registers.write16(msi.cap + 2, ctrl & !1);
+            registers.write32(msi.cap + 4, addr as u32);
+            if msi.is_64bit {
+                registers.write32(msi.cap + 8, (addr >> 32) as u32);
+                registers.write16(msi.cap + 12, data as u16);
+            } else {
+                registers.write16(msi.cap + 8, data as u16);
+            }
+            // Per-Vector Masking (PCI 3.0 §6.8.1.3, Message Control bit 8):
+            // firmware may leave vectors masked (e.g. Intel PCH AHCI).
+            if pvm {
+                registers.write32(msi.cap + mask_off, 0);
+            }
+            registers.write16(msi.cap + 2, ctrl | 1);
+            msi_bound = true;
+        }
+        // Enable bus mastering only after MSI-X masking and PCI MSI binding
+        // succeed, and only for drivers that do DMA (`nodma`: off).
+        if dma {
+            registers.write16(4, registers.read16(4) | pci::COMMAND_MEMORY | pci::COMMAND_MASTER | pci::COMMAND_NO_INTX);
         }
         // Give each driver its own scheduling context on CPU 0 so every driver
         // has an isolated CPU and global-lock budget while keeping zero-IPI
@@ -1595,6 +1698,9 @@ impl Manager {
         };
         let child = spawn(&self.parent, &program).map_err(|e| {
             // Nothing drives it: it does no DMA and raises nothing.
+            if msi_bound {
+                let _ = sys::irq_unbind(granted(GRANT_IRQS), first_line);
+            }
             silence(&config);
             let command = config.registers().read16(4);
             println!(
@@ -2163,25 +2269,23 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
 /// may since be another device's (QEMU's VT-d model aborted re-routing one,
 /// and real units fault every message through it).
 fn mask_msix_table(frame: Cap, bits: u8, offset: usize, vectors: usize) -> Result<(), &'static str> {
-    let at = mem::map(frame, bits, RW).map_err(|_| "its MSI-X table cannot be mapped")?;
-    // SAFETY: the device's own BAR, mapped here and unmapped below before
-    // its driver (which gets a copy of the frame) is started.
-    #[allow(unsafe_code)]
-    let table = unsafe { Mmio::new(at, 1 << bits) };
-    let result = (|| {
-        for v in 0..vectors {
-            let entry = table.part(offset + v * 16, 16).ok_or("its MSI-X table lies outside its BAR")?;
-            entry.write32(12, 1);
-            entry.write32(0, 0);
-            entry.write32(4, 0);
-            entry.write32(8, 0);
-        }
-        Ok(())
-    })();
-    // SAFETY: nothing refers to the mapping after this.
-    #[allow(unsafe_code)]
-    let _ = unsafe { sys::unmap(frame) };
-    result
+    let size = 1usize.checked_shl(bits as u32).ok_or("its MSI-X BAR size is invalid")?;
+    let table_end = vectors.checked_mul(16).and_then(|bytes| offset.checked_add(bytes)).ok_or("its MSI-X table lies outside its BAR")?;
+    if table_end > size {
+        return Err("its MSI-X table lies outside its BAR");
+    }
+    // Mapped via `Lent` so `Drop` unmaps the frame and returns its VA slot to
+    // the reusable pool instead of leaking VA space on every driver restart.
+    let mapped = mem::Lent::map(frame, bits, RW).map_err(|_| "its MSI-X table cannot be mapped")?;
+    let table = mapped.region();
+    for v in 0..vectors {
+        let entry = table.part(offset + v * 16, 16).ok_or("its MSI-X table lies outside its BAR")?;
+        entry.write32(12, 1);
+        entry.write32(0, 0);
+        entry.write32(4, 0);
+        entry.write32(8, 0);
+    }
+    Ok(())
 }
 
 /// The device of `config` may no longer do DMA or send message interrupts:

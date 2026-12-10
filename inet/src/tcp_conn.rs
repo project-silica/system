@@ -1736,7 +1736,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         let sacked = self.sacked(now, s);
         if acked == 0 {
             let flight = self.snd_max.wrapping_sub(self.snd_una);
-            let duplicate = s.data.is_empty() && !s.has(SYN | FIN) && flight > 0 && window == self.snd_wnd;
+            let duplicate = s.data.is_empty() && !s.has(SYN) && !s.has(FIN) && flight > 0 && window == self.snd_wnd;
             if duplicate && !self.sack {
                 self.duplicate_ack();
             }
@@ -1838,7 +1838,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
                 self.first_repair = false;
                 self.try_undo();
             }
-            None if self.cwnd < self.ssthresh => self.cwnd += acked.min(self.mss),
+            None if self.cwnd < self.ssthresh => self.cwnd = self.cwnd.saturating_add(acked.min(self.mss)),
             None => {
                 // RFC 5681 section 3.1: one MSS per window of bytes
                 // delivered, independent of how the peer groups its ACKs.
@@ -2205,5 +2205,65 @@ mod keepalive_tests {
             assert_eq!(s_got, c_send, "seed {seed:#x}: server received wrong bytes");
             assert_eq!(c_got, s_send, "seed {seed:#x}: client received wrong bytes");
         }
+    }
+
+    #[test]
+    fn slow_start_cwnd_saturates_near_u32_max() {
+        let ends_c = Endpoints { local: Ipv4([10, 0, 0, 1]), local_port: 1000, remote: Ipv4([10, 0, 0, 2]), remote_port: 80 };
+        let ends_s = Endpoints { local: Ipv4([10, 0, 0, 2]), local_port: 80, remote: Ipv4([10, 0, 0, 1]), remote_port: 1000 };
+        let mut c = Connection::connect(ends_c, 1000, 1, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
+        let mut buf = [0u8; 2048];
+        let n = c.poll(0, &mut buf).unwrap();
+        let syn = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let mut s = Connection::accept(ends_s, &syn, 2000, 2, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
+        let n = s.poll(1, &mut buf).unwrap();
+        let synack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        c.on_segment(2, &synack);
+        let n = c.poll(2, &mut buf).unwrap();
+        let ack = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        s.on_segment(3, &ack);
+
+        // Put client near u32::MAX while still in slow start (ssthresh == u32::MAX).
+        c.cwnd = u32::MAX - 10;
+        assert_eq!(c.ssthresh, u32::MAX);
+        assert_eq!(c.send(&[0x55; 100]), 100);
+        let n = c.poll(10, &mut buf).unwrap();
+        let data_seg = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        s.on_segment(11, &data_seg);
+        let n = s.poll(11, &mut buf).unwrap();
+        let data_ack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        c.on_segment(12, &data_ack);
+        assert_eq!(c.info().cwnd, u32::MAX);
+    }
+
+    #[test]
+    fn empty_fin_ack_does_not_count_as_duplicate_ack() {
+        let ends_c = Endpoints { local: Ipv4([10, 0, 0, 1]), local_port: 1000, remote: Ipv4([10, 0, 0, 2]), remote_port: 80 };
+        let ends_s = Endpoints { local: Ipv4([10, 0, 0, 2]), local_port: 80, remote: Ipv4([10, 0, 0, 1]), remote_port: 1000 };
+        let mut c = Connection::connect(ends_c, 1000, 1, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
+        let mut buf = [0u8; 2048];
+        let n = c.poll(0, &mut buf).unwrap();
+        let syn = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let mut s = Connection::accept(ends_s, &syn, 2000, 2, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
+        let n = s.poll(1, &mut buf).unwrap();
+        let synack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        c.on_segment(2, &synack);
+        let n = c.poll(2, &mut buf).unwrap();
+        let ack = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        s.on_segment(3, &ack);
+
+        // Exercise non-SACK duplicate ACK detection with data in flight.
+        c.sack = false;
+        assert_eq!(c.send(&[0xAA; 64]), 64);
+        assert!(c.poll(10, &mut buf).is_some());
+        assert!(c.snd_max != c.snd_una);
+
+        // Peer sends an empty FIN|ACK that does not advance snd_una and keeps window unchanged.
+        s.close();
+        let n = s.poll(11, &mut buf).unwrap();
+        let fin_ack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        assert!(fin_ack.has(FIN) && fin_ack.has(ACK) && fin_ack.data.is_empty());
+        c.on_segment(12, &fin_ack);
+        assert_eq!(c.dupacks, 0, "empty FIN|ACK must not increment dupacks");
     }
 }

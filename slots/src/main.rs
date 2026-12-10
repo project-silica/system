@@ -380,6 +380,27 @@ impl Slots {
         self.settled = true;
     }
 
+    /// Verify slot `slot`'s signature, epoch (at least the running slot's),
+    /// and the hashes of its kernel, archive and command line.
+    fn verify_slot(&self, d: &mut Installed, slot: u8, l: &Layout) -> Result<u64, Error> {
+        let size = (d.slots[slot as usize].1 - d.slots[slot as usize].0 + 1) * d.io.block;
+        if l.total > size || l.cmdline.0 + l.cmdline.1 > size {
+            return Err(Error::Invalid);
+        }
+        let st = self.statement(d, slot, l)?;
+        if st.epoch < d.epoch {
+            return Err(Error::TooOld);
+        }
+        let first = d.slots[slot as usize].0;
+        for (piece, (at, n)) in [(st.kernel, l.kernel), (st.archive, l.archive), (st.cmdline, l.cmdline)] {
+            let lba = first + at / d.io.block;
+            if piece.len != n || piece.hash != self.hash(d, lba, n)? {
+                return Err(Error::Unsigned);
+            }
+        }
+        Ok(st.epoch)
+    }
+
     /// Hash `n` bytes of `d` from block `first`.
     fn hash(&self, d: &mut Installed, first: u64, n: u64) -> Result<[u8; 32], Error> {
         let mut h = Blake2s::new();
@@ -593,20 +614,14 @@ impl proto::Server<Handle> for Slots {
             if l.cmdline.0 + l.cmdline.1 > u.bytes {
                 return Err(Error::Invalid);
             }
-            let st = self.statement(&mut d, other, &l)?;
-            if st.epoch < d.epoch {
-                return Err(Error::TooOld);
-            }
-            let first = d.slots[other as usize].0;
-            for (piece, (at, n)) in [(st.kernel, l.kernel), (st.archive, l.archive), (st.cmdline, l.cmdline)] {
-                let lba = first + at / d.io.block;
-                if piece.len != n || piece.hash != self.hash(&mut d, lba, n)? {
-                    return Err(Error::Unsigned);
-                }
-            }
+            let epoch = self.verify_slot(&mut d, other, &l)?;
             self.write_state(&mut d, copy, s.try_other())?;
-            Ok(st.epoch)
+            Ok(epoch)
         })();
+        if matches!(r, Err(Error::Unsigned | Error::TooOld | Error::Invalid)) {
+            self.zero(d.io.block);
+            let _ = d.io.write(d.slots[other as usize].0, 1).and_then(|()| d.io.flush());
+        }
         self.disk = Some(d);
         let epoch = r?;
         println!("slots: an update of epoch {epoch} is in slot {other}: on trial from the next boot");
@@ -618,10 +633,11 @@ impl proto::Server<Handle> for Slots {
         let (s, copy) = self.writable()?;
         let other = self.booted.ok_or(Error::NotInstalled)?.slot ^ 1;
         let mut d = self.disk.take().ok_or(Error::NotInstalled)?;
-        let r = self.layout(&mut d, other).and_then(|l| match l {
-            Some(_) => self.write_state(&mut d, copy, s.try_other()),
-            None => Err(Error::NotReady),
-        });
+        let r = (|| {
+            let l = self.layout(&mut d, other)?.ok_or(Error::NotReady)?;
+            let _ = self.verify_slot(&mut d, other, &l)?;
+            self.write_state(&mut d, copy, s.try_other())
+        })();
         self.disk = Some(d);
         r?;
         println!("slots: slot {other} is on trial from the next boot");

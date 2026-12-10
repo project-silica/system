@@ -1,25 +1,30 @@
-//! The virtio input device driver (virtio 1.2, section 5.8), for keyboards.
+//! The virtio input device driver (virtio 1.2, section 5.8).
 //!
-//! It provides `silica.input.Device`: each key pressed or released goes
-//! into the client's ring as its USB HID usage. virtio input devices speak
-//! Linux's event codes; those are translated here, once, so nothing above
-//! the driver knows them. Events other than keys (and key repeats, which a
-//! client makes itself if it wants them) are dropped.
+//! Provides `silica.input.Device` v3 for virtio keyboards, relative pointers
+//! (mice), absolute tablets/touchscreens, and composite HID devices. Linux
+//! evdev codes are translated once here into `silica_input::Event` 8-byte
+//! tagged records so nothing above the driver knows Linux's event numbers.
+//! Key repeats (`value >= 2`) and unknown event types are dropped.
 #![no_std]
 #![no_main]
-
-mod keys;
+#![forbid(unsafe_code)]
 
 use silica_driver::dma::{Dma, DmaMemory};
 use silica_driver::irq::{Interrupt, Signals};
-use silica_driver::virtio::{Buffer, Queue, Transport};
+use silica_driver::virtio::{Buffer, F_RING_EVENT_IDX, Queue, Transport};
 use silica_driver::{Device, DeviceError, grant, granted};
 use silica_idl_rt::CapList;
+use silica_input::{Event, RING_RECORDS};
 use silica_protocols::input::device::{self, ConnectReply, DescribeReply, Error, Kind};
 use silica_rt::ipc::{Events, Handle, serve_events};
+use silica_rt::mmio::Mmio;
 use silica_rt::ring::Producer;
 use silica_rt::sys::{self, ObjectType, Rights};
 use silica_rt::{ProcessInfo, mem, println, slots};
+use virtio_input::evdev::{
+    self, ABS_X, ABS_Y, AxisRange, CFG_ABS_INFO, CFG_EV_BITS, CFG_ID_NAME, Capabilities, EV_ABS, EV_KEY, EV_REL, REL_X, REL_Y, Translator,
+};
+use virtio_input::keys;
 
 silica_rt::main!(main);
 
@@ -29,25 +34,130 @@ const INTERRUPT: u64 = 2;
 const CONFIG: u64 = 4;
 /// Event buffers kept with the device.
 const BUFFERS: u16 = 64;
-/// Records in the client's ring.
-const RING: u32 = 256;
-/// Key records kept while no client is connected: what is typed before the
+/// Event records kept while no client is connected: what is typed before the
 /// console has attached (at boot, typed by a test or a person who did not
 /// wait for the prompt) is given to it when it does.
 const EARLY: usize = 64;
-const EV_KEY: u16 = 1;
 
-struct Keyboard {
+struct Probed {
+    kind: Kind,
+    name: [u8; 64],
+    name_len: usize,
+    abs_x: AxisRange,
+    abs_y: AxisRange,
+}
+
+impl Probed {
+    fn default_keyboard() -> Self {
+        Self { kind: Kind::Keyboard, name: [0; 64], name_len: 0, abs_x: AxisRange::DEFAULT, abs_y: AxisRange::DEFAULT }
+    }
+}
+
+fn query_ev_bits(config: &Mmio, subsel: u8, out: &mut [u8; 128]) -> usize {
+    if config.len() < 8 {
+        return 0;
+    }
+    config.write8(0, CFG_EV_BITS);
+    config.write8(1, subsel);
+    let max = config.len().saturating_sub(8).min(out.len());
+    let size = (config.read8(2) as usize).min(max);
+    for (i, b) in out.iter_mut().enumerate().take(size) {
+        *b = config.read8(8 + i);
+    }
+    size
+}
+
+fn query_abs_range(config: &Mmio, axis: u8) -> AxisRange {
+    if config.len() < 16 {
+        return AxisRange::DEFAULT;
+    }
+    config.write8(0, CFG_ABS_INFO);
+    config.write8(1, axis);
+    if config.read8(2) < 8 {
+        return AxisRange::DEFAULT;
+    }
+    let min = i32::from_le_bytes([config.read8(8), config.read8(9), config.read8(10), config.read8(11)]);
+    let max = i32::from_le_bytes([config.read8(12), config.read8(13), config.read8(14), config.read8(15)]);
+    AxisRange::new(min, max)
+}
+
+fn probe_config(config: Mmio) -> Probed {
+    let mut probed = Probed::default_keyboard();
+    if config.len() < 8 {
+        return probed;
+    }
+    // Device name (`VIRTIO_INPUT_CFG_ID_NAME`).
+    config.write8(0, CFG_ID_NAME);
+    config.write8(1, 0);
+    let max_name = config.len().saturating_sub(8).min(probed.name.len());
+    let mut name_len = (config.read8(2) as usize).min(max_name);
+    for (i, b) in probed.name.iter_mut().enumerate().take(name_len) {
+        *b = config.read8(8 + i);
+    }
+    while name_len > 0 && probed.name[name_len - 1] == 0 {
+        name_len -= 1;
+    }
+    probed.name_len = name_len;
+
+    // Supported event bitmaps (`VIRTIO_INPUT_CFG_EV_BITS`).
+    let mut bitmap = [0u8; 128];
+    let mut caps = Capabilities::default();
+
+    let key_size = query_ev_bits(&config, EV_KEY as u8, &mut bitmap);
+    let key_bits = &bitmap[..key_size];
+    for code in 0..(key_size * 8).min(256) {
+        if evdev::bitmap_has(key_bits, code as u16) && keys::usage(code as u16).is_some() {
+            caps.has_keys = true;
+            break;
+        }
+    }
+    for code in keys::EV_BTN_LEFT..=keys::EV_BTN_EXTRA {
+        if evdev::bitmap_has(key_bits, code) {
+            caps.has_buttons = true;
+            break;
+        }
+    }
+
+    let rel_size = query_ev_bits(&config, EV_REL as u8, &mut bitmap);
+    let rel_bits = &bitmap[..rel_size];
+    caps.has_rel_xy = evdev::bitmap_has(rel_bits, REL_X) || evdev::bitmap_has(rel_bits, REL_Y);
+    caps.has_any_rel = rel_bits.iter().any(|&b| b != 0);
+
+    let abs_size = query_ev_bits(&config, EV_ABS as u8, &mut bitmap);
+    let abs_bits = &bitmap[..abs_size];
+    caps.has_abs_xy = evdev::bitmap_has(abs_bits, ABS_X) || evdev::bitmap_has(abs_bits, ABS_Y);
+
+    if caps.has_abs_xy {
+        probed.abs_x = query_abs_range(&config, ABS_X as u8);
+        probed.abs_y = query_abs_range(&config, ABS_Y as u8);
+    }
+    probed.kind = evdev::classify(caps);
+    probed
+}
+
+const fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Keyboard => "keyboard",
+        Kind::Pointer => "pointer",
+        Kind::Tablet => "tablet",
+        Kind::Composite => "composite",
+        Kind::Unknown(_) => "input",
+    }
+}
+
+struct InputDevice {
     queue: Queue,
     /// One 8-byte event per buffer, written by the device.
     events: DmaMemory,
+    kind: Kind,
     name: [u8; 64],
     name_len: usize,
+    translator: Translator,
     /// The client's ring and what to signal, once connected.
     client: Option<(Handle, Producer<8>, Handle)>,
     /// Where the client's ring is mapped: let go of with the client.
     mapped: Option<mem::Lent>,
-    /// Keys that came before any client, oldest first.
+    /// Events that came before any client, oldest first.
     early: [[u8; 8]; EARLY],
     early_len: usize,
     _interrupt: Interrupt,
@@ -57,9 +167,9 @@ struct Keyboard {
     config_shared: bool,
 }
 
-impl device::Server<Handle> for Keyboard {
+impl device::Server<Handle> for InputDevice {
     fn describe<'a>(&'a mut self) -> DescribeReply<'a> {
-        DescribeReply { kind: Kind::Keyboard, name: core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("keyboard") }
+        DescribeReply { kind: self.kind, name: self.name_str() }
     }
 
     fn connect(&mut self, ring: Handle, events: Handle) -> Result<ConnectReply, Error> {
@@ -74,8 +184,8 @@ impl device::Server<Handle> for Keyboard {
         }
         // Where lent memory goes: memory the client takes back reads as zeros.
         let mapped = mem::Lent::map(ring.cap(), 12, Rights(3)).map_err(|_| Error::BadMemory)?;
-        let mut producer = Producer::new(mapped.region(), RING).ok_or(Error::BadMemory)?;
-        // What was typed before anyone listened goes first, in order.
+        let mut producer = Producer::new(mapped.region(), RING_RECORDS).ok_or(Error::BadMemory)?;
+        // What arrived before anyone listened goes first, in order.
         let mut added = false;
         for record in &self.early[..self.early_len] {
             added |= producer.push(record).is_ok();
@@ -90,10 +200,14 @@ impl device::Server<Handle> for Keyboard {
     }
 }
 
-impl Keyboard {
+impl InputDevice {
+    fn name_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).ok().filter(|s| !s.is_empty()).unwrap_or(kind_label(self.kind))
+    }
+
     /// Forget a client that has ended (or taken its ring back): its ring's
-    /// capability went with it, and what is typed until the next one
-    /// connects (a console restarting) waits in `early` instead of going
+    /// capability went with it, and what arrives until the next one connects
+    /// (a console or compositor restarting) waits in `early` instead of going
     /// into memory nobody reads.
     fn forget_gone_client(&mut self) {
         if let Some((ring, _, _)) = &self.client
@@ -110,7 +224,7 @@ impl Keyboard {
     }
 }
 
-impl Events for Keyboard {
+impl Events for InputDevice {
     fn call(
         &mut self,
         _badge: u64,
@@ -147,23 +261,26 @@ impl Events for Keyboard {
                 continue;
             }
             let e = self.events.shared();
-            let (kind, code, value) = (e.read16(slot as usize * 8), e.read16(slot as usize * 8 + 2), e.read32(slot as usize * 8 + 4));
+            let base = slot as usize * 8;
+            let (ev_type, code, value) = (e.read16(base), e.read16(base + 2), e.read32(base + 4));
             self.offer(slot);
-            if written < 8 || kind != EV_KEY || value > 1 {
+            if written < 8 {
                 continue;
             }
-            let Some(usage) = keys::usage(code) else { continue };
-            let mut record = [0u8; 8];
-            record[..2].copy_from_slice(&usage.to_le_bytes());
-            record[2] = value as u8;
-            // A client that does not keep up loses the newest keys, and so
-            // do keys typed before there is one, past the first EARLY.
-            if let Some((_, ring, _)) = &mut self.client {
-                added |= ring.push(&record).is_ok();
-            } else if self.early_len < EARLY {
-                self.early[self.early_len] = record;
-                self.early_len += 1;
-            }
+            let client = &mut self.client;
+            let early = &mut self.early;
+            let early_len = &mut self.early_len;
+            self.translator.feed(ev_type, code, value, |ev: Event| {
+                let record = ev.encode();
+                // A client that does not keep up loses the newest events, and so
+                // do events arriving before there is one, past the first EARLY.
+                if let Some((_, ring, _)) = client {
+                    added |= ring.push(&record).is_ok();
+                } else if *early_len < EARLY {
+                    early[*early_len] = record;
+                    *early_len += 1;
+                }
+            });
         }
         self.queue.notify();
         if added
@@ -189,30 +306,28 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let device = Device::take(info)?;
     let dma = Dma::new(&device)?;
     let transport = Transport::new(&device)?;
-    transport.negotiate(&dma, 0, 0)?;
+    transport.negotiate(&dma, F_RING_EVENT_IDX, 0)?;
     let signals = Signals::new()?;
     let interrupt = Interrupt::bind_to(&device, 0, signals.sender(INTERRUPT)?)?;
-    let queue = transport.queue(&dma, 0, BUFFERS, 1, Some(0))?;
+    let mut queue = transport.queue(&dma, 0, BUFFERS, 1, Some(0))?;
     let config_vector = Transport::config_vector(&device, 1);
     let config_irq = if config_vector != 0 { Some(Interrupt::bind_to(&device, config_vector, signals.sender(CONFIG)?)?) } else { None };
     transport.config_interrupt(config_vector)?;
-    // The device's name: select 1 (ID_NAME), the string at byte 8.
-    let mut name = [0u8; 64];
-    let mut name_len = 0;
-    if let Some(config) = transport.device_config().filter(|c| c.len() >= 136) {
-        config.write8(0, 1);
-        config.write8(1, 0);
-        name_len = (config.read8(2) as usize).min(name.len());
-        for (i, b) in name.iter_mut().enumerate().take(name_len) {
-            *b = config.read8(8 + i);
-        }
+    // Enable kernel watched interrupts only when the event queue owns a
+    // dedicated (non-shared) MSI-X vector; shared/legacy vectors keep normal
+    // interrupt delivery so config-change interrupts are never suppressed.
+    if config_vector != 0 {
+        let _ = queue.watch(&interrupt);
     }
+    let probed = transport.device_config().map_or_else(Probed::default_keyboard, probe_config);
     let events = dma.memory(12, true)?;
-    let mut keyboard = Keyboard {
+    let mut input = InputDevice {
         queue,
         events,
-        name,
-        name_len,
+        kind: probed.kind,
+        name: probed.name,
+        name_len: probed.name_len,
+        translator: Translator::new(probed.abs_x, probed.abs_y),
         client: None,
         mapped: None,
         early: [[0; 8]; EARLY],
@@ -222,11 +337,11 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         transport,
         config_shared: config_vector == 0,
     };
-    for slot in 0..BUFFERS.min(keyboard.queue.size()) {
-        keyboard.offer(slot);
+    for slot in 0..BUFFERS.min(input.queue.size()) {
+        input.offer(slot);
     }
-    keyboard.transport.start();
-    keyboard.queue.notify();
-    println!("virtio-input: {}", core::str::from_utf8(&keyboard.name[..keyboard.name_len]).unwrap_or("a keyboard"));
-    serve_events(granted(grant::SERVICE), signals.listen(), &mut keyboard)
+    input.transport.start();
+    input.queue.notify();
+    println!("virtio-input: {} ({})", input.name_str(), kind_label(input.kind));
+    serve_events(granted(grant::SERVICE), signals.listen(), &mut input)
 }

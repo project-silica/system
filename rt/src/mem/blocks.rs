@@ -101,53 +101,70 @@ impl Blocks {
                 .min_by_key(|&i| self.nodes[i].bits)
                 .ok_or(Error::NoMemory)?,
         };
+        // Every split level needs two records; check upfront so a deep split
+        // never runs out of table entries partway down.
+        let need_records = 2 * usize::from(self.nodes[i].bits - bits);
+        if !self.records_free(need_records) {
+            return Err(Error::NoMemory);
+        }
         while self.nodes[i].bits > bits {
-            // Two records for the halves, or the split is not begun.
-            if !self.records_free(2) {
-                return Err(Error::NoMemory);
-            }
             let (parent, half) = (self.nodes[i].slot as u64, self.nodes[i].bits - 1);
-            let a = ops.carve(parent, half)?;
+            let a = match ops.carve(parent, half) {
+                Ok(a) => a,
+                Err(e) => {
+                    self.coalesce(ops, i);
+                    return Err(e);
+                }
+            };
             let b = match ops.carve(parent, half) {
                 Ok(b) => b,
                 Err(e) => {
                     ops.delete(a);
+                    self.coalesce(ops, i);
                     return Err(e);
                 }
             };
             let (Ok(sa), Ok(sb)) = (u32::try_from(a), u32::try_from(b)) else {
                 ops.delete(a);
                 ops.delete(b);
+                self.coalesce(ops, i);
                 return Err(Error::NoMemory);
             };
+            let Some(ra) = self.record() else {
+                ops.delete(a);
+                ops.delete(b);
+                self.coalesce(ops, i);
+                return Err(Error::NoMemory);
+            };
+            self.nodes[ra] = Node { slot: sa, up: i as u16, bits: half, state: FREE };
+            let Some(rb) = self.record() else {
+                self.nodes[ra] = EMPTY;
+                ops.delete(a);
+                ops.delete(b);
+                self.coalesce(ops, i);
+                return Err(Error::NoMemory);
+            };
+            self.nodes[rb] = Node { slot: sb, up: i as u16, bits: half, state: FREE };
             self.nodes[i].state = SPLIT;
-            let up = i as u16;
-            let ra = self.record().ok_or(Error::NoMemory)?;
-            self.nodes[ra] = Node { slot: sa, up, bits: half, state: FREE };
-            let rb = self.record().ok_or(Error::NoMemory)?;
-            self.nodes[rb] = Node { slot: sb, up, bits: half, state: FREE };
             i = ra;
         }
         self.nodes[i].state = USED;
         Ok(self.nodes[i].slot as u64)
     }
 
-    /// The block in `slot`, emptied by the caller, is free again, merged
-    /// with its buddy and theirs as far as they are free. False when the
-    /// slot is no block this tree handed out.
-    pub(crate) fn free(&mut self, ops: &mut impl Ops, slot: u64) -> bool {
-        let Some(mut i) = self.nodes.iter().position(|n| n.state == USED && n.slot as u64 == slot) else { return false };
-        self.nodes[i].state = FREE;
+    /// Merge free block `i` with its buddy, and theirs upward, as far as
+    /// each buddy is also free.
+    fn coalesce(&mut self, ops: &mut impl Ops, mut i: usize) {
         loop {
             let up = self.nodes[i].up;
             if up == NONE {
-                return true;
+                return;
             }
             let Some(j) = (0..NODES).find(|&j| j != i && self.nodes[j].state != UNUSED && self.nodes[j].up == up) else {
-                return true;
+                return;
             };
             if self.nodes[j].state != FREE {
-                return true;
+                return;
             }
             ops.delete(self.nodes[i].slot as u64);
             ops.delete(self.nodes[j].slot as u64);
@@ -156,6 +173,16 @@ impl Blocks {
             i = up as usize;
             self.nodes[i].state = FREE;
         }
+    }
+
+    /// The block in `slot`, emptied by the caller, is free again, merged
+    /// with its buddy and theirs as far as they are free. False when the
+    /// slot is no block this tree handed out.
+    pub(crate) fn free(&mut self, ops: &mut impl Ops, slot: u64) -> bool {
+        let Some(i) = self.nodes.iter().position(|n| n.state == USED && n.slot as u64 == slot) else { return false };
+        self.nodes[i].state = FREE;
+        self.coalesce(ops, i);
+        true
     }
 
     /// Records in use, for tests.

@@ -129,7 +129,7 @@ struct Connection<M> {
     rings: Handle,
     /// Where they are mapped, with `requests` and `completions` in it: let
     /// go of with them when the connection ends.
-    _mapped: mem::Lent,
+    _mapped: Option<mem::Lent>,
     requests: Consumer<REQUEST_BYTES>,
     completions: Producer<COMPLETION_BYTES>,
     /// What to signal when completions were added and the client sleeps.
@@ -390,7 +390,7 @@ impl<M> Session<M> {
             client: caller,
             owner,
             rings,
-            _mapped: mapped,
+            _mapped: Some(mapped),
             requests,
             completions: completions_ring,
             done: completions,
@@ -461,16 +461,30 @@ impl<M> Session<M> {
         let n = self.connections.len().max(1);
         let first = self.next % n;
         self.next = (first + 1) % n;
+        let mut more = false;
         for k in 0..self.connections.len() {
             let slot = (first + k) % n;
             let Some(c) = self.connections[slot].as_mut() else { continue };
+            let mut taken = 0u32;
+            let mut sleep_retries = 0u32;
             loop {
+                if taken >= QUEUE {
+                    if c.requests.waiting_now() != 0 || !c.requests.sleep() {
+                        more = true;
+                    }
+                    break;
+                }
                 let raw = match c.stalled.take() {
                     Some(r) => r,
                     None => match c.requests.pop() {
                         Ok(Some(raw)) => raw,
                         Ok(None) => {
                             if c.requests.sleep() {
+                                break;
+                            }
+                            sleep_retries += 1;
+                            if sleep_retries >= QUEUE {
+                                more = true;
                                 break;
                             }
                             continue;
@@ -483,6 +497,7 @@ impl<M> Session<M> {
                         }
                     },
                 };
+                taken += 1;
                 let memory = memory_of(&raw);
                 let ticket = Ticket { tag: tag_of(&raw), memory, slot: slot as u16, connection: c.generation, marked: false };
                 let region = c.memories.get(memory as usize).and_then(Option::as_ref).map(|m| m.region);
@@ -503,6 +518,9 @@ impl<M> Session<M> {
                     }
                 }
             }
+        }
+        if more && self.wake != Cap::NONE {
+            let _ = sys::signal(self.wake);
         }
         broken
     }
@@ -547,15 +565,19 @@ impl<M> Session<M> {
             let seq = c.event_slots[k].1;
             let at = k * EVENT_BYTES;
             // Odd while it is written; even, and higher, when it is whole.
-            area.write64(at, seq + 1);
+            // Release fences keep payload writes inside the seqlock window on
+            // weakly ordered architectures (aarch64).
+            area.write64(at, seq.wrapping_add(1));
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             area.write64(at + 8, tag);
             area.write32(at + 16, status);
             area.write32(at + 20, value);
-            area.write64(at, seq + 2);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            area.write64(at, seq.wrapping_add(2));
             // Written before the client's sleep flag is looked at (`flush`):
             // a client that said it sleeps after this sees the slot.
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            c.event_slots[k] = (tag, seq + 2);
+            c.event_slots[k] = (tag, seq.wrapping_add(2));
             c.completed = true;
         }
     }
@@ -576,5 +598,79 @@ impl<M> Session<M> {
             }
         }
         last
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(tag: u64) -> Raw {
+        let mut raw = [0u8; REQUEST_BYTES];
+        raw[4..8].copy_from_slice(&NO_MEMORY.to_le_bytes());
+        raw[24..32].copy_from_slice(&tag.to_le_bytes());
+        raw
+    }
+
+    fn test_conn(client: u64, generation: u32) -> (Connection<()>, Producer<REQUEST_BYTES>) {
+        let region = Mmio::test_region(1 << RINGS_BITS);
+        let req_area = region.part(0, COMPLETIONS_AT).unwrap();
+        let cpl_area = region.part(COMPLETIONS_AT, region.len() - COMPLETIONS_AT).unwrap();
+        let prod = Producer::new(req_area, QUEUE).unwrap();
+        let requests = Consumer::new(req_area, QUEUE).unwrap();
+        let completions = Producer::new(cpl_area, QUEUE).unwrap();
+        let conn = Connection {
+            generation,
+            client,
+            owner: client,
+            rings: Handle::mint(Cap::NONE, Rights::NONE, 0),
+            _mapped: None,
+            requests,
+            completions,
+            done: Handle::mint(Cap::NONE, Rights::NONE, 0),
+            memories: Vec::new(),
+            stalled: None,
+            completed: false,
+            event_area: region.part(EVENTS_AT, EVENT_SLOTS * EVENT_BYTES),
+            event_slots: [(0, 0); EVENT_SLOTS],
+        };
+        (conn, prod)
+    }
+
+    /// A hostile client that continuously refills its request ring is capped at
+    /// `QUEUE` requests per `Session::take()` call so other connections still
+    /// get serviced in the same turn and `sleep()` is skipped while work remains.
+    #[test]
+    fn take_bounds_per_connection_drain_and_preserves_fairness() {
+        let (c0, mut p0) = test_conn(1, 1);
+        let (c1, mut p1) = test_conn(2, 2);
+        let mut session = Session::<()>::new(Cap::NONE);
+        session.connections.push(Some(c0));
+        session.connections.push(Some(c1));
+
+        for tag in 0..QUEUE as u64 {
+            assert!(p0.push(&req(tag)).is_ok());
+        }
+        assert!(p1.push(&req(999)).is_ok());
+
+        let mut next_flood_tag = QUEUE as u64;
+        let mut c0_seen = 0u32;
+        let mut c1_seen = 0u32;
+        let broken = session.take(|_raw, ticket, _region, client| {
+            if client == 1 {
+                c0_seen += 1;
+                // Simulate an SMP client immediately refilling its ring as slots drain.
+                let _ = p0.push(&req(next_flood_tag));
+                next_flood_tag += 1;
+            } else if client == 2 {
+                c1_seen += 1;
+            }
+            Ok(ticket.without_memory())
+        });
+        assert!(broken.is_empty());
+        assert_eq!(c0_seen, QUEUE, "hostile connection must be capped at QUEUE requests per call");
+        assert_eq!(c1_seen, 1, "peer connection must still be serviced without starvation");
+        assert!(!p0.wake_needed(), "capped connection with pending work must skip sleep()");
+        assert!(p1.wake_needed(), "drained connection must sleep cleanly");
     }
 }
