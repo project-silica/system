@@ -8,11 +8,18 @@ use alloc::vec::Vec;
 
 use crate::a11y::{A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Role, STATE_FOCUSED, STATE_SELECTED};
 use crate::blur::draw_glass_panel;
-use crate::draw::{Icon, draw_icon, draw_pill, fill_circle, fill_rounded_rect, stroke_rounded_rect};
+use crate::draw::{Icon, draw_icon, draw_pill, fill_circle, fill_rounded_rect, fill_rounded_rect_bordered, stroke_rounded_rect};
 use crate::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
 use crate::gamma::{Canvas, Rect, dither_bgra};
 use crate::math::{cos_f32, sin_f32};
 use crate::tokens::{Color, Theme, ThemeKind, theme};
+use crate::widgets::{ButtonState, ButtonStyle, ScrollbarState, SliderState, draw_button, draw_scrollbar, draw_slider};
+
+/// Unified single-row frosted-glass window header height (logical pixels).
+pub const WINDOW_HEADER_H: u32 = 36;
+
+/// Unified tabbed two-row frosted-glass window header height (logical pixels).
+pub const WINDOW_HEADER_TABBED_H: u32 = 68;
 
 /// Render the static Tier-0 mineral-caustic architectural wallpaper for `kind` into `buf`
 /// (`BGRA8888`, `width * height` pixels), with 1-LSB ordered Bayer dithering (zero banding).
@@ -170,67 +177,150 @@ pub struct DockLayout {
 
 /// Compute exact golden proportions for the floating bottom Telemetry Rail (`48 px` tall,
 /// floating `16 px` above bottom screen edge, centered horizontally).
+///
+/// On narrow viewports, gaps and telemetry tiles shrink gracefully so every child remains
+/// strictly inside `dock` without overflowing `dock.right()`.
 pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockLayout {
     const DOCK_H: u32 = 48;
     const BOTTOM_MARGIN: i32 = 16;
-    const PAD_X: u32 = 12;
-    const APP_SIZE: u32 = 36;
-    const APP_GAP: u32 = 8;
-    const SEP_PAD: u32 = 12;
-    const TILE_GAP: u32 = 8;
     const TILE_H: u32 = 32;
+
+    let mut pad_x: u32 = 12;
+    let mut app_size: u32 = 36;
+    let mut app_gap: u32 = 8;
+    let mut sep_pad: u32 = 12;
+    let mut tile_gap: u32 = 8;
 
     let (hm_w, _) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, state.clock_hm);
     let (mo_w, _) = measure_text(FontFamily::Sans, 9, Weight::Medium, state.date_month);
     let (dy_w, _) = measure_text(FontFamily::Sans, 9, Weight::Medium, state.date_day);
     let date_col_w = mo_w.max(dy_w).max(20);
-    let clock_w = (8 + hm_w + 6 + date_col_w + 8).max(76);
+    let mut clock_w = (8 + hm_w + 6 + date_col_w + 8).max(76);
 
     let (net_tw, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, state.net_label);
-    let net_w = (10 + 6 + 6 + net_tw + 10).max(58);
-    let audio_w: u32 = 36;
-    let shield_w: u32 = 36;
+    let mut net_w = (10 + 6 + 6 + net_tw + 10).max(58);
+    let mut audio_w: u32 = 36;
+    let mut shield_w: u32 = 36;
 
     let app_count = if state.browser_available { 5u32 } else { 4u32 };
-    let apps_w = app_count * APP_SIZE + (app_count - 1) * APP_GAP;
-    let sep_block_w = SEP_PAD + 1 + SEP_PAD;
-    let telemetry_w = clock_w + TILE_GAP + net_w + TILE_GAP + audio_w + TILE_GAP + shield_w;
-    let total_w = (PAD_X * 2 + apps_w + sep_block_w + telemetry_w).min(screen_w.saturating_sub(16));
+    let max_dock_w = screen_w.saturating_sub(16).max(1);
 
+    let calc_needed = |pad_x: u32,
+                       app_size: u32,
+                       app_gap: u32,
+                       sep_pad: u32,
+                       tile_gap: u32,
+                       clock_w: u32,
+                       net_w: u32,
+                       audio_w: u32,
+                       shield_w: u32|
+     -> u32 {
+        let apps_w = app_count * app_size + (app_count - 1) * app_gap;
+        let sep_block_w = sep_pad + 1 + sep_pad;
+        let telemetry_w = clock_w + tile_gap + net_w + tile_gap + audio_w + tile_gap + shield_w;
+        pad_x * 2 + apps_w + sep_block_w + telemetry_w
+    };
+
+    let mut needed = calc_needed(pad_x, app_size, app_gap, sep_pad, tile_gap, clock_w, net_w, audio_w, shield_w);
+
+    // Stage 1: tighten horizontal padding & gaps on narrow viewports.
+    if needed > max_dock_w {
+        let deficit = needed - max_dock_w;
+        let slack_pad = (pad_x - 6) * 2;
+        let slack_sep = (sep_pad - 5) * 2;
+        let slack_app_gap = (app_gap - 3) * (app_count - 1);
+        let slack_tile_gap = (tile_gap - 3) * 3;
+        let total_slack = slack_pad + slack_sep + slack_app_gap + slack_tile_gap;
+        if total_slack > 0 {
+            let take = deficit.min(total_slack);
+            pad_x = pad_x.saturating_sub(((take * (pad_x - 6)) / total_slack).min(pad_x - 6));
+            sep_pad = sep_pad.saturating_sub(((take * (sep_pad - 5)) / total_slack).min(sep_pad - 5));
+            app_gap = app_gap.saturating_sub(((take * (app_gap - 3)) / total_slack).min(app_gap - 3));
+            tile_gap = tile_gap.saturating_sub(((take * (tile_gap - 3)) / total_slack).min(tile_gap - 3));
+        }
+        needed = calc_needed(pad_x, app_size, app_gap, sep_pad, tile_gap, clock_w, net_w, audio_w, shield_w);
+    }
+
+    // Stage 2: shrink wide telemetry chips (`network` then `clock`) down to compact minimums.
+    if needed > max_dock_w {
+        let over = needed - max_dock_w;
+        let shrink_net = over.min(net_w.saturating_sub(34));
+        net_w -= shrink_net;
+        needed -= shrink_net;
+    }
+    if needed > max_dock_w {
+        let over = needed - max_dock_w;
+        let shrink_clk = over.min(clock_w.saturating_sub(48));
+        clock_w -= shrink_clk;
+        needed -= shrink_clk;
+    }
+
+    // Stage 3: compact app slots & icon tiles on ultra-narrow viewports.
+    if needed > max_dock_w {
+        pad_x = 4;
+        sep_pad = 4;
+        app_gap = 2;
+        tile_gap = 2;
+        needed = calc_needed(pad_x, app_size, app_gap, sep_pad, tile_gap, clock_w, net_w, audio_w, shield_w);
+        if needed > max_dock_w {
+            let fixed = pad_x * 2 + sep_pad * 2 + 1 + (app_count - 1) * app_gap + tile_gap * 3;
+            let avail_items = max_dock_w.saturating_sub(fixed);
+            let cur_items = app_count * app_size + clock_w + net_w + audio_w + shield_w;
+            if cur_items > 0 && avail_items < cur_items {
+                app_size = ((app_size * avail_items) / cur_items).max(16);
+                clock_w = ((clock_w * avail_items) / cur_items).max(24);
+                net_w = ((net_w * avail_items) / cur_items).max(20);
+                audio_w = ((audio_w * avail_items) / cur_items).max(18);
+                shield_w = ((shield_w * avail_items) / cur_items).max(18);
+            }
+            needed = calc_needed(pad_x, app_size, app_gap, sep_pad, tile_gap, clock_w, net_w, audio_w, shield_w);
+        }
+    }
+
+    let total_w = needed.min(max_dock_w);
     let dock_x = ((screen_w as i32) - (total_w as i32)) / 2;
     let dock_y = ((screen_h as i32) - (DOCK_H as i32) - BOTTOM_MARGIN).max(0);
     let dock = Rect::new(dock_x, dock_y, total_w, DOCK_H);
+    let inner_right = dock.right() - (pad_x as i32).min((dock.w / 4) as i32);
 
-    let mut cur_x = dock.x + (PAD_X as i32);
-    let app_y = dock.y + ((DOCK_H - APP_SIZE) / 2) as i32;
+    let clamp_slot = |x: i32, y: i32, w: u32, h: u32| -> Rect {
+        if x >= inner_right {
+            return Rect::EMPTY;
+        }
+        let rw = w.min((inner_right - x) as u32);
+        Rect::new(x, y, rw, h)
+    };
+
+    let mut cur_x = dock.x + (pad_x as i32);
+    let app_y = dock.y + ((DOCK_H.saturating_sub(app_size)) / 2) as i32;
     let mut apps = [Rect::EMPTY; 4];
     for slot in &mut apps {
-        *slot = Rect::new(cur_x, app_y, APP_SIZE, APP_SIZE);
-        cur_x += (APP_SIZE + APP_GAP) as i32;
+        *slot = clamp_slot(cur_x, app_y, app_size, app_size);
+        cur_x += (app_size + app_gap) as i32;
     }
     let browser = if state.browser_available {
-        let r = Rect::new(cur_x, app_y, APP_SIZE, APP_SIZE);
-        cur_x += (APP_SIZE + APP_GAP) as i32;
+        let r = clamp_slot(cur_x, app_y, app_size, app_size);
+        cur_x += (app_size + app_gap) as i32;
         r
     } else {
         Rect::EMPTY
     };
-    // Remove trailing APP_GAP and add SEP_PAD
-    cur_x = cur_x - (APP_GAP as i32) + (SEP_PAD as i32);
-    let separator = Rect::new(cur_x, dock.y + 12, 1, 24);
-    cur_x += 1 + (SEP_PAD as i32);
+    // Remove trailing app_gap and add sep_pad
+    cur_x = cur_x - (app_gap as i32) + (sep_pad as i32);
+    let separator = clamp_slot(cur_x, dock.y + 12, 1, 24);
+    cur_x += 1 + (sep_pad as i32);
 
     let tile_y = dock.y + ((DOCK_H - TILE_H) / 2) as i32;
-    let clock = Rect::new(cur_x, tile_y, clock_w, TILE_H);
-    cur_x += (clock_w + TILE_GAP) as i32;
+    let clock = clamp_slot(cur_x, tile_y, clock_w, TILE_H);
+    cur_x += (clock.w + tile_gap) as i32;
 
-    let network = Rect::new(cur_x, tile_y + 2, net_w, TILE_H - 4);
-    cur_x += (net_w + TILE_GAP) as i32;
+    let network = clamp_slot(cur_x, tile_y + 2, net_w, TILE_H - 4);
+    cur_x += (network.w + tile_gap) as i32;
 
-    let audio = Rect::new(cur_x, tile_y, audio_w, TILE_H);
-    cur_x += (audio_w + TILE_GAP) as i32;
+    let audio = clamp_slot(cur_x, tile_y, audio_w, TILE_H);
+    cur_x += (audio.w + tile_gap) as i32;
 
-    let shield = Rect::new(cur_x, tile_y, shield_w, TILE_H);
+    let shield = clamp_slot(cur_x, tile_y, shield_w, TILE_H);
 
     DockLayout { dock, apps, browser, separator, clock, network, audio, shield }
 }
@@ -351,15 +441,26 @@ pub fn draw_dock(
     } else {
         th.surface_elevated.with_alpha(if th.kind.is_dark() { 150 } else { 185 })
     };
-    fill_rounded_rect(canvas, cr, 8.0, chip_fill);
-    stroke_rounded_rect(canvas, cr, 8.0, 1.0, if clock_hov || clock_prs { th.accent_primary } else { th.divider_hairline });
-    let (hm_w, hm_h) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, state.clock_hm);
-    let hm_x = cr.x + 8;
-    let hm_y = cr.y + ((cr.h as i32 - hm_h as i32) / 2);
-    draw_text(canvas, atlas, hm_x, hm_y, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, state.clock_hm);
-    let date_x = hm_x + (hm_w as i32) + 6;
-    draw_text(canvas, atlas, date_x, cr.y + 4, FontFamily::Sans, 9, Weight::Medium, th.text_secondary, state.date_month);
-    draw_text(canvas, atlas, date_x, cr.y + 15, FontFamily::Sans, 9, Weight::Medium, th.text_primary, state.date_day);
+    fill_rounded_rect_bordered(
+        canvas,
+        cr,
+        8.0,
+        chip_fill,
+        if clock_hov || clock_prs { th.accent_primary } else { th.divider_hairline },
+        1.0,
+    );
+    {
+        let mut cc = canvas.with_clip(cr.inset(2));
+        let (hm_w, hm_h) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, state.clock_hm);
+        let hm_x = cr.x + 8;
+        let hm_y = cr.y + ((cr.h as i32 - hm_h as i32) / 2);
+        draw_text(&mut cc, atlas, hm_x, hm_y, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, state.clock_hm);
+        let date_x = hm_x + (hm_w as i32) + 6;
+        if date_x + 10 < cr.right() {
+            draw_text(&mut cc, atlas, date_x, cr.y + 4, FontFamily::Sans, 9, Weight::Medium, th.text_secondary, state.date_month);
+            draw_text(&mut cc, atlas, date_x, cr.y + 15, FontFamily::Sans, 9, Weight::Medium, th.text_primary, state.date_day);
+        }
+    }
     a11y.push(
         A11yNode::new(dock_id, Role::Button, "Clock", format!("{} {} {}", state.clock_hm, state.date_month, state.date_day), cr)
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
@@ -384,17 +485,21 @@ pub fn draw_dock(
     draw_pill(canvas, nr, pill_fill, Some(net_border), None);
     fill_circle(canvas, (nr.x + 12) as f32, (nr.y as f32) + (nr.h as f32) * 0.5, 3.0, dot_col);
     let (_, nh) = measure_text(FontFamily::Sans, 12, Weight::Medium, state.net_label);
-    draw_text(
-        canvas,
-        atlas,
-        nr.x + 21,
-        nr.y + ((nr.h as i32 - nh as i32) / 2),
-        FontFamily::Sans,
-        12,
-        Weight::Medium,
-        label_col,
-        state.net_label,
-    );
+    let net_budget = nr.w.saturating_sub(28);
+    if net_budget > 0 {
+        draw_text_truncated(
+            canvas,
+            atlas,
+            nr.x + 21,
+            nr.y + ((nr.h as i32 - nh as i32) / 2),
+            net_budget,
+            FontFamily::Sans,
+            12,
+            Weight::Medium,
+            label_col,
+            state.net_label,
+        );
+    }
     a11y.push(
         A11yNode::new(
             dock_id,
@@ -474,7 +579,7 @@ pub fn draw_dock(
         fill_circle(canvas, bcx, bcy, 7.0, th.accent_primary);
         let count_s = if state.active_grants > 9 { String::from("9+") } else { format!("{}", state.active_grants) };
         let (cw, ch) = measure_text(FontFamily::Sans, 9, Weight::SemiBold, &count_s);
-        let badge_fg = if th.kind.is_dark() { th.surface_primary } else { Color::rgb(255, 255, 255) };
+        let badge_fg = th.text_on_accent;
         draw_text(
             canvas,
             atlas,
@@ -532,19 +637,43 @@ pub fn draw_dock(
     }
 }
 
-/// Interactive hit regions returned by [`draw_window_header`].
+/// Window header control button identifier for hover/pressed feedback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowHeaderButton {
+    Minimize,
+    Split,
+    Expand,
+    Close,
+}
+
+/// Interactive hit regions returned by [`draw_window_header`] and [`draw_window_header_v2`].
 #[derive(Clone, Debug, Default)]
 pub struct WindowHeaderHits {
     pub header: Rect,
+    pub minimize: Rect,
     pub split: Rect,
     pub expand: Rect,
     pub close: Rect,
     pub tabs: Vec<Rect>,
 }
 
-/// Draw a frosted-glass window header strip (`36 px` single-row or `68 px` tabbed) with
-/// bare top-right hairline controls `[split] [expand] [x]`, optional scope/status badge,
-/// and horizontal tabs with `2 px` `accent_primary` active underline.
+/// Configuration and interactive state for [`draw_window_header_v2`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowHeaderOpts<'a> {
+    pub title: &'a str,
+    pub badge: Option<(&'a str, bool)>,
+    pub tabs: &'a [&'a str],
+    pub active_tab: usize,
+    pub hovered_tab: Option<usize>,
+    pub focused: bool,
+    pub maximized_or_tiled: bool,
+    pub hovered_btn: Option<WindowHeaderButton>,
+    pub pressed_btn: Option<WindowHeaderButton>,
+}
+
+/// Draw a frosted-glass window header strip (`WINDOW_HEADER_H = 36 px` single-row or `68 px` tabbed)
+/// with top-right controls `[minimize] [split] [expand/restore] [close]`, optional scope/status badge,
+/// and horizontal tabs with `2 px` active underline.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_window_header(
     canvas: &mut Canvas<'_>,
@@ -576,28 +705,51 @@ pub fn draw_window_header_ex(
     focused: bool,
     a11y: &mut A11yTree,
 ) -> WindowHeaderHits {
+    let opts = WindowHeaderOpts {
+        title,
+        badge: badge_opt,
+        tabs,
+        active_tab,
+        hovered_tab,
+        focused,
+        maximized_or_tiled: false,
+        hovered_btn: None,
+        pressed_btn: None,
+    };
+    draw_window_header_v2(canvas, atlas, th, rect, &opts, a11y)
+}
+
+/// Full-featured frosted-glass window header supporting floating (`12 px`) vs maximized/tiled (`0 px`)
+/// corner radius, 4 crisp controls (`minimize`, `split`, `expand`/`restore`, `close`) with hover/press
+/// state, clear unfocused visual dimming, and zero conflicting outer border.
+pub fn draw_window_header_v2(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    rect: Rect,
+    opts: &WindowHeaderOpts<'_>,
+    a11y: &mut A11yTree,
+) -> WindowHeaderHits {
     let mut hits = WindowHeaderHits { header: rect, ..Default::default() };
     if rect.is_empty() {
         return hits;
     }
 
+    let corner_r: u32 = if opts.maximized_or_tiled { 0 } else { 12 };
     {
-        // Extend the rounded panel 12 px past the bottom while clipping to `rect`
-        // so the header has sculpted 12 px top corners and a flush square bottom
-        // edge meeting the window body cleanly.
+        // Extend the rounded panel past the bottom while clipping to `rect` so floating
+        // headers have sculpted top corners and a flush square bottom edge meeting the body,
+        // without drawing a duplicate outer border that conflicts with the window frame.
         let mut hdr_canvas = canvas.with_clip(rect);
-        let extended = Rect::new(rect.x, rect.y, rect.w, rect.h.saturating_add(12));
-        draw_glass_panel(&mut hdr_canvas, extended, 12, th, false);
-        if focused {
-            stroke_rounded_rect(&mut hdr_canvas, extended, 12.0, 1.5, th.accent_primary);
-        }
+        let extended = Rect::new(rect.x, rect.y, rect.w, rect.h.saturating_add(corner_r));
+        draw_glass_panel(&mut hdr_canvas, extended, corner_r, th, false);
     }
     // Bottom hairline separating header from content surface.
     canvas.blend_rect(Rect::new(rect.x + 1, rect.bottom() - 1, rect.w.saturating_sub(2), 1), th.divider_hairline);
 
-    let header_id = a11y.push(A11yNode::new(0, Role::Panel, title, if focused { "Focused" } else { "Inactive" }, rect));
+    let header_id = a11y.push(A11yNode::new(0, Role::Panel, opts.title, if opts.focused { "Focused" } else { "Inactive" }, rect));
 
-    let title_row_h: u32 = if tabs.is_empty() { rect.h } else { 34.min(rect.h) };
+    let title_row_h: u32 = if opts.tabs.is_empty() { rect.h } else { 34.min(rect.h) };
     let ctrl_size: u32 = 24;
     let ctrl_gap: i32 = 4;
     let ctrl_y = rect.y + ((title_row_h as i32 - ctrl_size as i32) / 2);
@@ -605,65 +757,110 @@ pub fn draw_window_header_ex(
     let close_x = rect.right() - 10 - (ctrl_size as i32);
     let expand_x = close_x - ctrl_gap - (ctrl_size as i32);
     let split_x = expand_x - ctrl_gap - (ctrl_size as i32);
+    let min_x = split_x - ctrl_gap - (ctrl_size as i32);
 
+    hits.minimize = Rect::new(min_x, ctrl_y, ctrl_size, ctrl_size);
     hits.split = Rect::new(split_x, ctrl_y, ctrl_size, ctrl_size);
     hits.expand = Rect::new(expand_x, ctrl_y, ctrl_size, ctrl_size);
     hits.close = Rect::new(close_x, ctrl_y, ctrl_size, ctrl_size);
 
-    let ctrl_color = if focused { th.text_secondary } else { th.text_muted };
-    draw_icon(canvas, Icon::Split, hits.split.inset(5), ctrl_color);
-    draw_icon(canvas, Icon::Expand, hits.expand.inset(5), ctrl_color);
-    draw_icon(canvas, Icon::Close, hits.close.inset(5), ctrl_color);
+    let base_ctrl_color = if opts.focused { th.text_secondary } else { th.text_muted };
+    let draw_ctrl = |canvas: &mut Canvas<'_>, btn: WindowHeaderButton, r: Rect, icon: Icon| {
+        let is_pressed = opts.pressed_btn == Some(btn);
+        let is_hovered = opts.hovered_btn == Some(btn);
+        let fg = if btn == WindowHeaderButton::Close {
+            if is_pressed {
+                fill_rounded_rect(canvas, r, 6.0, th.status_danger);
+                th.text_on_accent
+            } else if is_hovered {
+                fill_rounded_rect(canvas, r, 6.0, th.status_danger.with_alpha(44));
+                th.status_danger
+            } else {
+                base_ctrl_color
+            }
+        } else if is_pressed {
+            fill_rounded_rect(canvas, r, 6.0, th.accent_tint);
+            th.accent_primary
+        } else if is_hovered {
+            fill_rounded_rect(canvas, r, 6.0, th.surface_elevated.with_alpha(200));
+            th.text_primary
+        } else {
+            base_ctrl_color
+        };
+        draw_icon(canvas, icon, r.inset(5), fg);
+    };
 
-    // Title on left
+    let expand_icon = if opts.maximized_or_tiled { Icon::Restore } else { Icon::Expand };
+    draw_ctrl(canvas, WindowHeaderButton::Minimize, hits.minimize, Icon::Minimize);
+    draw_ctrl(canvas, WindowHeaderButton::Split, hits.split, Icon::Split);
+    draw_ctrl(canvas, WindowHeaderButton::Expand, hits.expand, expand_icon);
+    draw_ctrl(canvas, WindowHeaderButton::Close, hits.close, Icon::Close);
+
+    // Title on left (visibly dimmed when unfocused while preserving WCAG AA)
     let title_x = rect.x + 14;
-    let (tw, th_px) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, title);
-    let max_title_w = (split_x - title_x - 12).max(24) as u32;
+    let title_col = if opts.focused { th.text_primary } else { th.text_secondary };
+    let (tw, th_px) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, opts.title);
+    let max_title_w = (min_x - title_x - 12).max(24) as u32;
     let title_y = rect.y + ((title_row_h as i32 - th_px as i32) / 2);
-    draw_text_truncated(canvas, atlas, title_x, title_y, max_title_w, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, title);
+    draw_text_truncated(canvas, atlas, title_x, title_y, max_title_w, FontFamily::Sans, 14, Weight::SemiBold, title_col, opts.title);
 
     // Optional capability/status badge beside title
-    if let Some((badge_text, is_ok)) = badge_opt {
+    if let Some((badge_text, is_ok)) = opts.badge {
         let (bw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, badge_text);
         let pill_w = bw + 16;
         let pill_x = title_x + (tw.min(max_title_w) as i32) + 10;
-        if pill_x + (pill_w as i32) + 8 <= split_x {
+        if pill_x + (pill_w as i32) + 8 <= min_x {
             let pill_r = Rect::new(pill_x, rect.y + ((title_row_h as i32 - 20) / 2), pill_w, 20);
-            let (fill, fg) = if is_ok { (th.status_ok_tint, th.status_ok) } else { (th.surface_elevated, th.text_secondary) };
+            let (fill, fg) = if is_ok {
+                (th.status_ok_tint, th.status_ok)
+            } else {
+                (th.surface_elevated, if opts.focused { th.text_secondary } else { th.text_muted })
+            };
             draw_pill(canvas, pill_r, fill, None, Some((atlas, badge_text, fg)));
         }
     }
 
+    a11y.push(A11yNode::new(header_id, Role::Button, "Minimize Window", "", hits.minimize).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
     a11y.push(A11yNode::new(header_id, Role::Button, "Tile Window", "", hits.split).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
-    a11y.push(A11yNode::new(header_id, Role::Button, "Expand Window", "", hits.expand).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+    a11y.push(
+        A11yNode::new(header_id, Role::Button, if opts.maximized_or_tiled { "Restore Window" } else { "Expand Window" }, "", hits.expand)
+            .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+    );
     a11y.push(A11yNode::new(header_id, Role::Button, "Close Window", "", hits.close).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
 
     // Horizontal tab strip (second row when tabs is non-empty)
-    if !tabs.is_empty() && rect.h > title_row_h + 4 {
+    if !opts.tabs.is_empty() && rect.h > title_row_h + 4 {
         let tab_bar = Rect::new(rect.x + 1, rect.y + (title_row_h as i32), rect.w.saturating_sub(2), rect.h - title_row_h - 1);
         canvas.blend_rect(Rect::new(tab_bar.x, tab_bar.y, tab_bar.w, 1), th.divider_hairline);
         let tab_list_id = a11y.push(A11yNode::new(header_id, Role::TabList, "Window Tabs", "", tab_bar));
 
         let mut tx = tab_bar.x + 14;
-        for (i, &label) in tabs.iter().enumerate() {
+        for (i, &label) in opts.tabs.iter().enumerate() {
             let (lw, lh) = measure_text(FontFamily::Sans, 13, Weight::Medium, label);
             let tab_w = lw + 12;
             if tx + (tab_w as i32) > tab_bar.right() - 8 {
                 break;
             }
             let tr = Rect::new(tx, tab_bar.y + 2, tab_w, tab_bar.h.saturating_sub(3));
-            let is_active = i == active_tab;
-            let is_hovered = hovered_tab == Some(i);
+            let is_active = i == opts.active_tab;
+            let is_hovered = opts.hovered_tab == Some(i);
             if is_hovered && !is_active {
                 let pill = Rect::new(tr.x, tr.y + 2, tr.w, tr.h.saturating_sub(4));
                 fill_rounded_rect(canvas, pill, 6.0, th.surface_elevated.with_alpha(180));
             }
-            let fg = if is_active || is_hovered { th.text_primary } else { th.text_secondary };
+            let fg = if is_active {
+                if opts.focused { th.text_primary } else { th.text_secondary }
+            } else if is_hovered {
+                th.text_primary
+            } else {
+                th.text_secondary
+            };
             let ly = tr.y + ((tr.h as i32 - lh as i32) / 2);
             draw_text(canvas, atlas, tr.x + 6, ly, FontFamily::Sans, 13, Weight::Medium, fg, label);
             if is_active {
                 let underline = Rect::new(tr.x + 4, tr.bottom() - 2, tr.w.saturating_sub(8), 2);
-                fill_rounded_rect(canvas, underline, 1.0, th.accent_primary);
+                let ind_col = if opts.focused { th.accent_primary } else { th.text_muted };
+                fill_rounded_rect(canvas, underline, 1.0, ind_col);
             }
             hits.tabs.push(tr);
             a11y.push(
@@ -691,6 +888,7 @@ pub struct PrismItem<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct PrismHits {
     pub card: Rect,
+    pub esc_rect: Rect,
     pub rows: Vec<Rect>,
 }
 
@@ -754,12 +952,11 @@ pub fn draw_command_prism_hits(
     let dlg_id = a11y.push(A11yNode::new(0, Role::Dialog, "Command Prism", query, card).with_actions(ACTION_DISMISS));
 
     // Search input row
-    let input_rect = Rect::new(card.x + 12, card.y + 8, card.w.saturating_sub(24), search_h - 16);
+    let esc_rect = Rect::new(card.right() - 12 - 40, card.y + 17, 36, 22);
+    let input_rect = Rect::new(card.x + 12, card.y + 8, (esc_rect.x - (card.x + 12) - 6).max(40) as u32, search_h - 16);
     draw_icon(canvas, Icon::Search, Rect::new(input_rect.x + 4, input_rect.y + 10, 20, 20), th.accent_primary);
 
-    let esc_rect = Rect::new(input_rect.right() - 40, input_rect.y + 9, 36, 22);
-    fill_rounded_rect(canvas, esc_rect, 6.0, th.surface_elevated);
-    stroke_rounded_rect(canvas, esc_rect, 6.0, 1.0, th.divider_hairline);
+    fill_rounded_rect_bordered(canvas, esc_rect, 6.0, th.surface_elevated, th.divider_hairline, 1.0);
     let (ew, eh) = measure_text(FontFamily::Sans, 11, Weight::Medium, "Esc");
     draw_text(
         canvas,
@@ -774,7 +971,7 @@ pub fn draw_command_prism_hits(
     );
 
     let text_x = input_rect.x + 34;
-    let text_max_w = (esc_rect.x - text_x - 10).max(40) as u32;
+    let text_max_w = (input_rect.right() - text_x - 4).max(40) as u32;
     let (_, qh) = measure_text(FontFamily::Sans, 22, Weight::Regular, "Ag");
     let text_y = input_rect.y + ((input_rect.h as i32 - qh as i32) / 2);
     if query.is_empty() {
@@ -813,6 +1010,24 @@ pub fn draw_command_prism_hits(
     let mut cur_y = list_top + 4;
     let mut prev_cat = "";
     let mut rows = Vec::new();
+    if max_items == 0 {
+        let msg = "No matching commands";
+        let (mw, mh) = measure_text(FontFamily::Sans, 13, Weight::Regular, msg);
+        let mx = list_rect.x + ((list_rect.w as i32 - mw as i32) / 2).max(12);
+        let my = list_rect.y + ((list_rect.h as i32 - mh as i32) / 2);
+        draw_text_truncated(
+            canvas,
+            atlas,
+            mx,
+            my,
+            list_rect.w.saturating_sub(24),
+            FontFamily::Sans,
+            13,
+            Weight::Regular,
+            th.text_muted,
+            msg,
+        );
+    }
     for (idx, item) in items[..max_items].iter().enumerate() {
         if item.category != prev_cat {
             if cur_y + (cat_h as i32) > list_bottom {
@@ -878,13 +1093,16 @@ pub fn draw_command_prism_hits(
         cur_y += row_h as i32;
     }
 
-    // Footer hint strip
+    a11y.push(A11yNode::new(dlg_id, Role::Button, "Dismiss Command Prism", "Esc", esc_rect).with_actions(ACTION_ACTIVATE | ACTION_DISMISS));
+
+    // Footer hint strip (strictly clipped/truncated to card width)
     canvas.blend_rect(Rect::new(card.x + 1, list_bottom, card.w.saturating_sub(2), 1), th.divider_hairline);
-    draw_text(
+    draw_text_truncated(
         canvas,
         atlas,
         card.x + 16,
         list_bottom + 9,
+        card.w.saturating_sub(32),
         FontFamily::Sans,
         11,
         Weight::Regular,
@@ -892,7 +1110,7 @@ pub fn draw_command_prism_hits(
         "Up/Down select   Enter launch   Esc dismiss",
     );
 
-    PrismHits { card, rows }
+    PrismHits { card, esc_rect, rows }
 }
 
 /// View model for one active capability grant displayed in the Capability Shield popover.
@@ -904,11 +1122,12 @@ pub struct CapGrantView<'a> {
     pub revocable: bool,
 }
 
-/// Hit targets returned by [`draw_cap_popover`].
+/// Hit targets returned by [`draw_cap_popover`] and [`draw_cap_popover_scrollable`].
 #[derive(Clone, Debug, Default)]
 pub struct PopoverHits {
     pub bounds: Rect,
     pub revoke_buttons: Vec<(u64, Rect)>,
+    pub scrollbar_rect: Rect,
 }
 
 /// Render the Capability Shield popover anchored `8 px` above `dock_top_y`, showing active
@@ -924,11 +1143,29 @@ pub fn draw_cap_popover(
     hovered_revoke: Option<usize>,
     a11y: &mut A11yTree,
 ) -> PopoverHits {
+    let mut scrollbar = ScrollbarState::new(0, 0);
+    draw_cap_popover_scrollable(canvas, atlas, th, anchor_x, dock_top_y, grants, hovered_revoke, &mut scrollbar, a11y)
+}
+
+/// Scrollable Capability Shield popover supporting arbitrarily many active grants (`> 6`)
+/// via a proportional [`ScrollbarState`], with exact `hovered_revoke` button indexing.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_cap_popover_scrollable(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    anchor_x: i32,
+    dock_top_y: i32,
+    grants: &[CapGrantView<'_>],
+    hovered_revoke: Option<usize>,
+    scrollbar: &mut ScrollbarState,
+    a11y: &mut A11yTree,
+) -> PopoverHits {
     let pop_w: u32 = 344.min(canvas.width.saturating_sub(32));
     let header_h: u32 = 42;
     let row_h: u32 = 46;
-    let shown = grants.len().min(6);
-    let rows_h = if shown == 0 { 44 } else { (shown as u32) * row_h };
+    let visible_slots = grants.len().min(6);
+    let rows_h = if visible_slots == 0 { 44 } else { (visible_slots as u32) * row_h };
     let pop_h = header_h + rows_h + 12;
 
     let max_x = (canvas.width as i32) - (pop_w as i32) - 16;
@@ -954,9 +1191,12 @@ pub fn draw_cap_popover(
 
     canvas.blend_rect(Rect::new(bounds.x + 1, bounds.y + (header_h as i32), bounds.w.saturating_sub(2), 1), th.divider_hairline);
 
-    let mut hits = PopoverHits { bounds, revoke_buttons: Vec::new() };
+    let content_h = (grants.len() as u32).saturating_mul(row_h);
+    scrollbar.set_metrics(content_h, rows_h);
 
-    if shown == 0 {
+    let mut hits = PopoverHits { bounds, revoke_buttons: Vec::new(), scrollbar_rect: Rect::EMPTY };
+
+    if grants.is_empty() {
         draw_text(
             canvas,
             atlas,
@@ -971,11 +1211,26 @@ pub fn draw_cap_popover(
         return hits;
     }
 
-    let mut ry = bounds.y + (header_h as i32) + 6;
-    for (idx, grant) in grants[..shown].iter().enumerate() {
-        let row_rect = Rect::new(bounds.x + 10, ry, bounds.w.saturating_sub(20), row_h - 4);
+    let list_top = bounds.y + (header_h as i32) + 6;
+    let has_sb = scrollbar.is_visible();
+    let sb_reserve: u32 = if has_sb { 12 } else { 0 };
+    let list_viewport = Rect::new(bounds.x + 4, list_top, bounds.w.saturating_sub(8 + sb_reserve), rows_h);
+
+    if has_sb {
+        hits.scrollbar_rect = Rect::new(bounds.right() - 12, list_top + 2, 6, rows_h.saturating_sub(4));
+        draw_scrollbar(canvas, hits.scrollbar_rect, scrollbar, th);
+    }
+
+    let scroll_y = scrollbar.offset as i32;
+    let mut clipped = canvas.with_clip(list_viewport);
+    for (idx, grant) in grants.iter().enumerate() {
+        let ry = list_top + (idx as i32) * (row_h as i32) - scroll_y;
+        if ry + (row_h as i32) <= list_viewport.y || ry >= list_viewport.bottom() {
+            continue;
+        }
+        let row_rect = Rect::new(bounds.x + 10, ry, bounds.w.saturating_sub(20 + sb_reserve), row_h - 4);
         if idx > 0 {
-            canvas.blend_rect(Rect::new(bounds.x + 14, ry - 2, bounds.w.saturating_sub(28), 1), th.divider_hairline);
+            clipped.blend_rect(Rect::new(bounds.x + 14, ry - 2, bounds.w.saturating_sub(28 + sb_reserve), 1), th.divider_hairline);
         }
 
         let btn_w: u32 = 66;
@@ -985,7 +1240,7 @@ pub fn draw_cap_popover(
         let text_budget = (btn_rect.x - row_rect.x - 14).max(40) as u32;
 
         draw_text_truncated(
-            canvas,
+            &mut clipped,
             atlas,
             row_rect.x + 4,
             row_rect.y + 4,
@@ -997,7 +1252,7 @@ pub fn draw_cap_popover(
             grant.app_name,
         );
         draw_text_truncated(
-            canvas,
+            &mut clipped,
             atlas,
             row_rect.x + 4,
             row_rect.y + 22,
@@ -1009,16 +1264,18 @@ pub fn draw_cap_popover(
             grant.scope_label,
         );
 
+        let vis_btn = btn_rect.intersect(list_viewport);
         if grant.revocable {
-            let hovered = hovered_revoke == Some(idx);
+            // Index into `hits.revoke_buttons` (NOT `grants`) so System grants never skew hover highlight.
+            let rev_idx = hits.revoke_buttons.len();
+            let hovered = hovered_revoke == Some(rev_idx);
             let fill = if hovered { th.status_danger } else { th.surface_elevated };
-            let fg = if hovered { Color::rgb(255, 255, 255) } else { th.status_danger };
+            let fg = if hovered { th.text_on_accent } else { th.status_danger };
             let border = if hovered { th.status_danger } else { th.divider_hairline };
-            fill_rounded_rect(canvas, btn_rect, 6.0, fill);
-            stroke_rounded_rect(canvas, btn_rect, 6.0, 1.0, border);
+            fill_rounded_rect_bordered(&mut clipped, btn_rect, 6.0, fill, border, 1.0);
             let (rw, rh) = measure_text(FontFamily::Sans, 11, Weight::Medium, "Revoke");
             draw_text(
-                canvas,
+                &mut clipped,
                 atlas,
                 btn_rect.x + ((btn_rect.w as i32 - rw as i32) / 2),
                 btn_rect.y + ((btn_rect.h as i32 - rh as i32) / 2),
@@ -1028,20 +1285,269 @@ pub fn draw_cap_popover(
                 fg,
                 "Revoke",
             );
-            hits.revoke_buttons.push((grant.grant_id, btn_rect));
-            a11y.push(
-                A11yNode::new(pop_id, Role::Button, format!("Revoke {}", grant.app_name), grant.scope_label, btn_rect)
-                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-            );
+            if !vis_btn.is_empty() {
+                hits.revoke_buttons.push((grant.grant_id, vis_btn));
+                a11y.push(
+                    A11yNode::new(pop_id, Role::Button, format!("Revoke {}", grant.app_name), grant.scope_label, vis_btn)
+                        .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+                );
+            }
         } else {
-            draw_pill(canvas, btn_rect, th.surface_elevated, None, Some((atlas, "System", th.text_muted)));
-            a11y.push(A11yNode::new(pop_id, Role::Badge, grant.app_name, grant.scope_label, btn_rect));
+            draw_pill(&mut clipped, btn_rect, th.surface_elevated, None, Some((atlas, "System", th.text_muted)));
+            if !vis_btn.is_empty() {
+                a11y.push(A11yNode::new(pop_id, Role::Badge, grant.app_name, grant.scope_label, vis_btn));
+            }
         }
-
-        ry += row_h as i32;
     }
 
     hits
+}
+
+/// Interactive hit targets returned by [`draw_audio_popover`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioPopoverHits {
+    pub panel: Rect,
+    pub slider_rect: Rect,
+    pub mute_rect: Rect,
+    pub settings_rect: Rect,
+}
+
+/// Render the Dock Audio Output popover anchored `8 px` above `dock_y` with a live volume
+/// slider, mute toggle button, and Sound Settings shortcut.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_audio_popover(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    anchor_x: i32,
+    dock_y: i32,
+    slider: &SliderState,
+    muted: bool,
+    mute_btn: &ButtonState,
+    settings_btn: &ButtonState,
+    a11y: &mut A11yTree,
+) -> AudioPopoverHits {
+    let pop_w: u32 = 276.min(canvas.width.saturating_sub(32));
+    let pop_h: u32 = 136;
+    let max_x = (canvas.width as i32) - (pop_w as i32) - 16;
+    let pop_x = (anchor_x - (pop_w as i32) / 2).clamp(16, max_x.max(16));
+    let pop_y = (dock_y - 8 - (pop_h as i32)).max(16);
+    let panel = Rect::new(pop_x, pop_y, pop_w, pop_h);
+
+    draw_glass_panel(canvas, panel, 12, th, true);
+
+    let val_label = if muted { String::from("Muted") } else { format!("{}%", slider.value.min(100)) };
+    let pop_id = a11y.push(A11yNode::new(0, Role::Popover, "Audio Output", &val_label, panel).with_actions(ACTION_DISMISS));
+
+    let icon = if muted { Icon::VolumeMuted } else { Icon::Volume };
+    draw_icon(canvas, icon, Rect::new(panel.x + 14, panel.y + 13, 18, 18), if muted { th.text_muted } else { th.accent_primary });
+    draw_text(canvas, atlas, panel.x + 38, panel.y + 13, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, "Audio Output");
+
+    let (vw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &val_label);
+    let pill_w = vw + 14;
+    let pill_r = Rect::new(panel.right() - 14 - (pill_w as i32), panel.y + 12, pill_w, 20);
+    let (pf, pfg) = if muted { (th.surface_elevated, th.text_muted) } else { (th.accent_tint, th.accent_primary) };
+    draw_pill(canvas, pill_r, pf, None, Some((atlas, &val_label, pfg)));
+
+    canvas.blend_rect(Rect::new(panel.x + 1, panel.y + 42, panel.w.saturating_sub(2), 1), th.divider_hairline);
+
+    let slider_rect = Rect::new(panel.x + 14, panel.y + 54, panel.w.saturating_sub(28), 26);
+    draw_slider(canvas, slider_rect, slider, th, !muted, false);
+    a11y.push(A11yNode::new(pop_id, Role::Slider, "Master Volume", &val_label, slider_rect).with_actions(ACTION_FOCUS));
+
+    let btn_y = panel.bottom() - 42;
+    let gap: u32 = 8;
+    let inner_w = panel.w.saturating_sub(28);
+    let mute_w = (inner_w / 2).saturating_sub(gap / 2);
+    let set_w = inner_w.saturating_sub(mute_w + gap);
+    let mute_rect = Rect::new(panel.x + 14, btn_y, mute_w, 28);
+    let settings_rect = Rect::new(mute_rect.right() + (gap as i32), btn_y, set_w, 28);
+
+    let mute_label = if muted { "Unmute" } else { "Mute" };
+    draw_button(
+        canvas,
+        atlas,
+        mute_rect,
+        mute_label,
+        Some(if muted { Icon::Volume } else { Icon::VolumeMuted }),
+        if muted { ButtonStyle::Primary } else { ButtonStyle::Secondary },
+        mute_btn,
+        true,
+        false,
+        th,
+    );
+    draw_button(canvas, atlas, settings_rect, "Settings", Some(Icon::Settings), ButtonStyle::Secondary, settings_btn, true, false, th);
+
+    a11y.push(A11yNode::new(pop_id, Role::Button, mute_label, "", mute_rect).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+    a11y.push(A11yNode::new(pop_id, Role::Button, "Sound Settings", "", settings_rect).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+
+    AudioPopoverHits { panel, slider_rect, mute_rect, settings_rect }
+}
+
+/// Interactive hit targets returned by [`draw_clock_popover`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClockPopoverHits {
+    pub panel: Rect,
+    pub theme_rect: Rect,
+}
+
+/// Render the Dock Clock & Theme popover anchored `8 px` above `dock_y`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_clock_popover(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    anchor_x: i32,
+    dock_y: i32,
+    clock_hm: &str,
+    date_short: &str,
+    uptime_label: &str,
+    dark_theme: bool,
+    theme_btn: &ButtonState,
+    a11y: &mut A11yTree,
+) -> ClockPopoverHits {
+    let pop_w: u32 = 248.min(canvas.width.saturating_sub(32));
+    let pop_h: u32 = 152;
+    let max_x = (canvas.width as i32) - (pop_w as i32) - 16;
+    let pop_x = (anchor_x - (pop_w as i32) / 2).clamp(16, max_x.max(16));
+    let pop_y = (dock_y - 8 - (pop_h as i32)).max(16);
+    let panel = Rect::new(pop_x, pop_y, pop_w, pop_h);
+
+    draw_glass_panel(canvas, panel, 12, th, true);
+
+    let pop_id = a11y.push(
+        A11yNode::new(0, Role::Popover, "Clock & Appearance", format!("{clock_hm} · {date_short}"), panel).with_actions(ACTION_DISMISS),
+    );
+
+    draw_text_truncated(
+        canvas,
+        atlas,
+        panel.x + 16,
+        panel.y + 12,
+        panel.w.saturating_sub(32),
+        FontFamily::Sans,
+        28,
+        Weight::Light,
+        th.text_primary,
+        clock_hm,
+    );
+    draw_text_truncated(
+        canvas,
+        atlas,
+        panel.x + 16,
+        panel.y + 46,
+        panel.w.saturating_sub(32),
+        FontFamily::Sans,
+        13,
+        Weight::Medium,
+        th.text_secondary,
+        date_short,
+    );
+
+    canvas.blend_rect(Rect::new(panel.x + 1, panel.y + 72, panel.w.saturating_sub(2), 1), th.divider_hairline);
+
+    draw_text(canvas, atlas, panel.x + 16, panel.y + 82, FontFamily::Sans, 11, Weight::Medium, th.text_muted, "UPTIME");
+    let (uw, _) = measure_text(FontFamily::Mono, 11, Weight::Regular, uptime_label);
+    let ux = (panel.right() - 16 - (uw as i32)).max(panel.x + 76);
+    draw_text_truncated(
+        canvas,
+        atlas,
+        ux,
+        panel.y + 82,
+        (panel.right() - 16 - ux).max(20) as u32,
+        FontFamily::Mono,
+        11,
+        Weight::Regular,
+        th.text_primary,
+        uptime_label,
+    );
+
+    let theme_rect = Rect::new(panel.x + 14, panel.bottom() - 44, panel.w.saturating_sub(28), 30);
+    let btn_label = if dark_theme { "Daylight Quartz" } else { "Dark Prism" };
+    let btn_icon = if dark_theme { Icon::Sun } else { Icon::Moon };
+    draw_button(canvas, atlas, theme_rect, btn_label, Some(btn_icon), ButtonStyle::Secondary, theme_btn, true, false, th);
+    a11y.push(A11yNode::new(pop_id, Role::Button, btn_label, "", theme_rect).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+
+    ClockPopoverHits { panel, theme_rect }
+}
+
+/// Interactive hit targets returned by [`draw_network_popover`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkPopoverHits {
+    pub panel: Rect,
+    pub settings_rect: Rect,
+}
+
+/// Render the Dock Network status popover anchored `8 px` above `dock_y`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_network_popover(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    anchor_x: i32,
+    dock_y: i32,
+    net_label: &str,
+    net_up: bool,
+    settings_btn: &ButtonState,
+    a11y: &mut A11yTree,
+) -> NetworkPopoverHits {
+    let pop_w: u32 = 256.min(canvas.width.saturating_sub(32));
+    let pop_h: u32 = 128;
+    let max_x = (canvas.width as i32) - (pop_w as i32) - 16;
+    let pop_x = (anchor_x - (pop_w as i32) / 2).clamp(16, max_x.max(16));
+    let pop_y = (dock_y - 8 - (pop_h as i32)).max(16);
+    let panel = Rect::new(pop_x, pop_y, pop_w, pop_h);
+
+    draw_glass_panel(canvas, panel, 12, th, true);
+
+    let status_text = if net_up { "Connected" } else { "Offline" };
+    let pop_id = a11y.push(A11yNode::new(0, Role::Popover, "Network", status_text, panel).with_actions(ACTION_DISMISS));
+
+    let dot_col = if net_up { th.status_ok } else { th.text_muted };
+    fill_circle(canvas, (panel.x + 20) as f32, (panel.y + 22) as f32, 4.0, dot_col);
+    draw_text(canvas, atlas, panel.x + 32, panel.y + 13, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, "Network");
+
+    let (sw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, status_text);
+    let pill_w = sw + 14;
+    let pill_r = Rect::new(panel.right() - 14 - (pill_w as i32), panel.y + 12, pill_w, 20);
+    let (pf, pfg) = if net_up { (th.status_ok_tint, th.status_ok) } else { (th.surface_elevated, th.text_muted) };
+    draw_pill(canvas, pill_r, pf, None, Some((atlas, status_text, pfg)));
+
+    canvas.blend_rect(Rect::new(panel.x + 1, panel.y + 42, panel.w.saturating_sub(2), 1), th.divider_hairline);
+
+    draw_text(canvas, atlas, panel.x + 16, panel.y + 54, FontFamily::Sans, 11, Weight::Medium, th.text_muted, "LINK");
+    let link_str = if net_label.is_empty() { "Unavailable" } else { net_label };
+    let (lw, _) = measure_text(FontFamily::Mono, 12, Weight::Regular, link_str);
+    let lx = (panel.right() - 16 - (lw as i32)).max(panel.x + 64);
+    draw_text_truncated(
+        canvas,
+        atlas,
+        lx,
+        panel.y + 53,
+        (panel.right() - 16 - lx).max(20) as u32,
+        FontFamily::Mono,
+        12,
+        Weight::Regular,
+        th.text_primary,
+        link_str,
+    );
+
+    let settings_rect = Rect::new(panel.x + 14, panel.bottom() - 42, panel.w.saturating_sub(28), 28);
+    draw_button(
+        canvas,
+        atlas,
+        settings_rect,
+        "Network Settings",
+        Some(Icon::Settings),
+        ButtonStyle::Secondary,
+        settings_btn,
+        true,
+        false,
+        th,
+    );
+    a11y.push(A11yNode::new(pop_id, Role::Button, "Network Settings", "", settings_rect).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+
+    NetworkPopoverHits { panel, settings_rect }
 }
 
 /// Interactive hit targets returned by [`draw_login_card`].
@@ -1060,6 +1566,15 @@ pub struct LoginInteraction {
     pub pressed_submit: bool,
     pub hovered_theme: bool,
     pub hovered_input: bool,
+}
+
+/// Which control currently holds keyboard focus on the Login screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoginFocus {
+    #[default]
+    Passphrase,
+    Submit,
+    ThemeToggle,
 }
 
 /// Render the Silica OS Login screen: `56 px` Light clock, centered `12 px` frosted-glass
@@ -1098,7 +1613,8 @@ pub fn draw_login_card(
     )
 }
 
-/// Interactive variant of [`draw_login_card`] with hover and press feedback on controls.
+/// Interactive variant of [`draw_login_card`] with hover and press feedback on controls,
+/// fixed card height (reserving the error slot), danger error ring, and focus ring.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_login_card_interactive(
     canvas: &mut Canvas<'_>,
@@ -1116,6 +1632,52 @@ pub fn draw_login_card_interactive(
     ui: LoginInteraction,
     a11y: &mut A11yTree,
 ) -> LoginHits {
+    // Infer focus control from `a11y.focused_id()` (1 = ThemeToggle, 4 = Submit, else Passphrase).
+    let focused = match a11y.focused_id() {
+        Some(1) => LoginFocus::ThemeToggle,
+        Some(4) => LoginFocus::Submit,
+        _ => LoginFocus::Passphrase,
+    };
+    draw_login_card_v2(
+        canvas,
+        atlas,
+        th,
+        screen_w,
+        screen_h,
+        clock_hm,
+        date_str,
+        user,
+        pass_len,
+        tpm_verified,
+        error_msg,
+        dark,
+        ui,
+        focused,
+        a11y,
+    )
+}
+
+/// Full-featured Login screen renderer with explicit keyboard focus target [`LoginFocus`],
+/// constant card height (error message never shifts the Submit button), danger error border,
+/// and clean scrolled overflow handling for `> 20` passphrase characters.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_login_card_v2(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    screen_w: u32,
+    screen_h: u32,
+    clock_hm: &str,
+    date_str: &str,
+    user: &str,
+    pass_len: usize,
+    tpm_verified: bool,
+    error_msg: Option<&str>,
+    dark: bool,
+    ui: LoginInteraction,
+    focused: LoginFocus,
+    a11y: &mut A11yTree,
+) -> LoginHits {
     // Top-right live theme toggle button
     let theme_toggle = Rect::new((screen_w as i32) - 56, 20, 36, 36);
     draw_glass_panel(canvas, theme_toggle, 10, th, false);
@@ -1123,20 +1685,25 @@ pub fn draw_login_card_interactive(
         fill_rounded_rect(canvas, theme_toggle, 10.0, th.accent_tint);
         stroke_rounded_rect(canvas, theme_toggle, 10.0, 1.5, th.accent_primary);
     }
+    if focused == LoginFocus::ThemeToggle {
+        stroke_rounded_rect(canvas, theme_toggle, 10.0, 2.0, th.focus_ring);
+    }
     draw_icon(
         canvas,
         if dark { Icon::Sun } else { Icon::Moon },
         theme_toggle.inset(8),
-        if ui.hovered_theme { th.accent_primary } else { th.text_primary },
+        if ui.hovered_theme || focused == LoginFocus::ThemeToggle { th.accent_primary } else { th.text_primary },
     );
     a11y.push(
         A11yNode::new(0, Role::Toggle, "Theme Toggle", if dark { "Dark Prism" } else { "Daylight Quartz" }, theme_toggle)
+            .with_state(if focused == LoginFocus::ThemeToggle { STATE_FOCUSED } else { 0 })
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
 
+    // Reserve the 24 px error slot permanently so displaying an error never jumps the Submit button.
+    const ERR_SLOT_H: u32 = 24;
     let card_w: u32 = 360.min(screen_w.saturating_sub(32));
-    let err_h: u32 = if error_msg.is_some() { 24 } else { 0 };
-    let card_h: u32 = 256 + err_h;
+    let card_h: u32 = 256 + ERR_SLOT_H;
     let clock_block_h: u32 = 96;
     let total_h = clock_block_h + 24 + card_h;
     let top_y = (((screen_h as i32) - (total_h as i32)) / 2).max(24);
@@ -1164,11 +1731,12 @@ pub fn draw_login_card_interactive(
     draw_icon(canvas, Icon::Prism, emblem_rect.inset(7), th.accent_primary);
 
     let (uw, _) = measure_text(FontFamily::Sans, 16, Weight::SemiBold, user);
-    draw_text(
+    draw_text_truncated(
         canvas,
         atlas,
-        card.x + ((card.w as i32 - uw as i32) / 2),
+        card.x + ((card.w as i32 - (uw.min(card.w.saturating_sub(48)) as i32)) / 2),
         card.y + 64,
+        card.w.saturating_sub(48),
         FontFamily::Sans,
         16,
         Weight::SemiBold,
@@ -1176,72 +1744,101 @@ pub fn draw_login_card_interactive(
         user,
     );
 
-    // Passphrase input (8 px inner radius + live caret + focus/hover ring)
+    // Passphrase input (8 px inner radius + danger border on error + focus ring + >20 dot scrolling)
     let pass_input = Rect::new(card.x + 24, card.y + 98, card.w.saturating_sub(48), 38);
-    fill_rounded_rect(canvas, pass_input, 8.0, th.surface_primary);
-    stroke_rounded_rect(canvas, pass_input, 8.0, if ui.hovered_input { 2.0 } else { 1.5 }, th.accent_primary);
-    draw_icon(canvas, Icon::Lock, Rect::new(pass_input.x + 10, pass_input.y + 11, 16, 16), th.text_muted);
-
-    if pass_len == 0 {
-        let (_, ph) = measure_text(FontFamily::Sans, 13, Weight::Regular, "Enter passphrase");
-        draw_text(
-            canvas,
-            atlas,
-            pass_input.x + 34,
-            pass_input.y + ((pass_input.h as i32 - ph as i32) / 2),
-            FontFamily::Sans,
-            13,
-            Weight::Regular,
-            th.text_muted,
-            "Enter passphrase",
-        );
-        fill_rounded_rect(canvas, Rect::new(pass_input.x + 33, pass_input.y + 10, 2, 18), 1.0, th.accent_primary);
+    let has_err = error_msg.is_some();
+    let pass_focused = focused == LoginFocus::Passphrase;
+    let (input_border, input_bw) = if has_err {
+        (th.status_danger, 2.0)
+    } else if pass_focused {
+        (th.focus_ring, 2.0)
+    } else if ui.hovered_input {
+        (th.accent_primary, 1.5)
     } else {
-        let shown_dots = pass_len.min(20);
-        let cy = (pass_input.y as f32) + (pass_input.h as f32) * 0.5;
-        for i in 0..shown_dots {
-            fill_circle(canvas, (pass_input.x + 38 + (i as i32) * 11) as f32, cy, 3.2, th.text_primary);
+        (th.glass_border, 1.0)
+    };
+    fill_rounded_rect_bordered(canvas, pass_input, 8.0, th.surface_primary, input_border, input_bw);
+    draw_icon(
+        canvas,
+        Icon::Lock,
+        Rect::new(pass_input.x + 10, pass_input.y + 11, 16, 16),
+        if has_err { th.status_danger } else { th.text_muted },
+    );
+
+    let dots_clip = Rect::new(pass_input.x + 32, pass_input.y + 4, pass_input.w.saturating_sub(42), pass_input.h.saturating_sub(8));
+    {
+        let mut pc = canvas.with_clip(dots_clip);
+        if pass_len == 0 {
+            let (_, ph) = measure_text(FontFamily::Sans, 13, Weight::Regular, "Enter passphrase");
+            draw_text_truncated(
+                &mut pc,
+                atlas,
+                pass_input.x + 34,
+                pass_input.y + ((pass_input.h as i32 - ph as i32) / 2),
+                dots_clip.w.saturating_sub(4),
+                FontFamily::Sans,
+                13,
+                Weight::Regular,
+                th.text_muted,
+                "Enter passphrase",
+            );
+            if pass_focused {
+                fill_rounded_rect(&mut pc, Rect::new(pass_input.x + 33, pass_input.y + 10, 2, 18), 1.0, th.accent_primary);
+            }
+        } else {
+            const DOT_STEP: i32 = 11;
+            let max_visible = ((dots_clip.w.saturating_sub(14)) as i32 / DOT_STEP).max(1) as usize;
+            let shown_dots = pass_len.min(max_visible);
+            let cy = (pass_input.y as f32) + (pass_input.h as f32) * 0.5;
+            let overflowed = pass_len > max_visible;
+            let start_x = pass_input.x + 38;
+            for i in 0..shown_dots {
+                // Fade the leftmost 2 dots gently when > max_visible characters are scrolled left.
+                let col = if overflowed && i == 0 {
+                    th.text_primary.with_alpha(90)
+                } else if overflowed && i == 1 {
+                    th.text_primary.with_alpha(165)
+                } else {
+                    th.text_primary
+                };
+                fill_circle(&mut pc, (start_x + (i as i32) * DOT_STEP) as f32, cy, 3.2, col);
+            }
+            if pass_focused {
+                let caret_x = (start_x + (shown_dots as i32) * DOT_STEP - 2).min(dots_clip.right() - 3);
+                fill_rounded_rect(&mut pc, Rect::new(caret_x, pass_input.y + 10, 2, 18), 1.0, th.accent_primary);
+            }
         }
-        let caret_x = (pass_input.x + 38 + (shown_dots as i32) * 11).min(pass_input.right() - 12);
-        fill_rounded_rect(canvas, Rect::new(caret_x, pass_input.y + 10, 2, 18), 1.0, th.accent_primary);
     }
     a11y.push(
         A11yNode::new(dlg_id, Role::TextInput, "Passphrase", format!("{} characters", pass_len), pass_input)
-            .with_state(STATE_FOCUSED)
+            .with_state(if pass_focused { STATE_FOCUSED } else { 0 })
             .with_actions(ACTION_FOCUS),
     );
 
-    let mut cur_y = pass_input.bottom() + 12;
+    // Reserved error message slot (constant vertical cadence whether Some or None)
+    let err_y = pass_input.bottom() + 8;
     if let Some(err) = error_msg {
         let (ew, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, err);
-        draw_text(
-            canvas,
-            atlas,
-            card.x + ((card.w as i32 - ew as i32) / 2),
-            cur_y,
-            FontFamily::Sans,
-            12,
-            Weight::Medium,
-            th.status_danger,
-            err,
-        );
-        cur_y += err_h as i32;
+        let max_err_w = card.w.saturating_sub(48);
+        let ex = card.x + ((card.w as i32 - (ew.min(max_err_w) as i32)) / 2);
+        draw_text_truncated(canvas, atlas, ex, err_y, max_err_w, FontFamily::Sans, 12, Weight::Medium, th.status_danger, err);
     }
 
-    // Unlock button (8 px radius + clear hover / pressed visual feedback)
-    let submit_btn = Rect::new(card.x + 24, cur_y, card.w.saturating_sub(48), 36);
+    // Unlock button at a fixed Y position (8 px radius + WCAG AA tokens + focus ring)
+    let submit_btn = Rect::new(card.x + 24, pass_input.bottom() + 12 + (ERR_SLOT_H as i32), card.w.saturating_sub(48), 36);
     let btn_fill = if ui.pressed_submit {
-        Color::rgb(th.accent_primary.r.saturating_sub(24), th.accent_primary.g.saturating_sub(24), th.accent_primary.b.saturating_sub(24))
+        th.accent_pressed
     } else if ui.hovered_submit {
-        Color::rgb(th.accent_primary.r.saturating_add(16), th.accent_primary.g.saturating_add(16), th.accent_primary.b.saturating_add(16))
+        th.accent_hover
     } else {
         th.accent_primary
     };
     fill_rounded_rect(canvas, submit_btn, 8.0, btn_fill);
-    if ui.hovered_submit && !ui.pressed_submit {
+    if focused == LoginFocus::Submit {
+        stroke_rounded_rect(canvas, submit_btn, 8.0, 2.0, th.focus_ring);
+    } else if ui.hovered_submit && !ui.pressed_submit {
         stroke_rounded_rect(canvas, submit_btn, 8.0, 1.0, th.glass_rim_top);
     }
-    let btn_fg = if th.kind.is_dark() { th.surface_primary } else { Color::rgb(255, 255, 255) };
     let (sw, sh) = measure_text(FontFamily::Sans, 13, Weight::SemiBold, "Unlock Session");
     draw_text(
         canvas,
@@ -1251,10 +1848,14 @@ pub fn draw_login_card_interactive(
         FontFamily::Sans,
         13,
         Weight::SemiBold,
-        btn_fg,
+        th.text_on_accent,
         "Unlock Session",
     );
-    a11y.push(A11yNode::new(dlg_id, Role::Button, "Unlock Session", "", submit_btn).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+    a11y.push(
+        A11yNode::new(dlg_id, Role::Button, "Unlock Session", "", submit_btn)
+            .with_state(if focused == LoginFocus::Submit { STATE_FOCUSED } else { 0 })
+            .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+    );
 
     // Measured Boot · TPM2 Verified status pill
     let tpm_text = if tpm_verified { "Measured Boot · TPM2 Verified" } else { "Measured Boot · Unverified" };
@@ -1265,11 +1866,12 @@ pub fn draw_login_card_interactive(
     draw_pill(canvas, pill_rect, p_fill, None, None);
     fill_circle(canvas, (pill_rect.x + 11) as f32, (pill_rect.y as f32) + 12.0, 3.0, p_fg);
     let (_, th_p) = measure_text(FontFamily::Sans, 11, Weight::Medium, tpm_text);
-    draw_text(
+    draw_text_truncated(
         canvas,
         atlas,
         pill_rect.x + 20,
         pill_rect.y + ((pill_rect.h as i32 - th_p as i32) / 2),
+        pill_rect.w.saturating_sub(26),
         FontFamily::Sans,
         11,
         Weight::Medium,

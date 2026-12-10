@@ -18,12 +18,11 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use settings::{
-    AudioOutputItem, AudioSnapshot, DEFAULT_HEIGHT, DEFAULT_WIDTH, DeviceItem, DeviceKind, DisplayItem, HEADER_HEIGHT, SettingsAction,
-    SettingsApp, SettingsSnapshot, SlotEntry, SlotsState,
+    AudioOutputItem, AudioSnapshot, DEFAULT_ETH_MTU, DEFAULT_HEIGHT, DEFAULT_WIDTH, DeviceItem, DeviceKind, DisplayItem, HEADER_HEIGHT,
+    SettingsAction, SettingsApp, SettingsSnapshot, SettingsTab, SlotEntry, SlotsState,
 };
 use silica_idl_rt::{Array, CallError, CapList, Header, Status, TransportError, encode_error_reply, refusal, status_reply};
 use silica_protocols::audio::mixer;
@@ -35,7 +34,7 @@ use silica_protocols::system::slots as sys_slots;
 use silica_protocols::ui::a11y::{self, Error as A11yError};
 use silica_protocols::ui::compositor::{self, SurfaceRole, Theme as WireTheme};
 use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
-use silica_protocols::ui::surface::{self, Rect as WireRect, Tile};
+use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
 use silica_rt::mem::{self, OwnedObject, SharedMemory};
 use silica_rt::ring;
@@ -64,9 +63,9 @@ const UI_EVENT_RING_CAP: u32 = 128;
 /// IPC timeout for desktop peer services so a hung peer never blocks UI interaction.
 const SERVICE_CALL_LIMIT: u64 = 1_500_000_000;
 
-/// Upper surface resize clamp keeping pixel buffers comfortably within our memory budget.
-const MAX_SURFACE_W: u32 = 1920;
-const MAX_SURFACE_H: u32 = 1200;
+/// Upper surface resize clamp matching `silica-sdk` (`3840x2160` 4K UHD).
+const MAX_SURFACE_W: u32 = 3840;
+const MAX_SURFACE_H: u32 = 2160;
 
 /// Derive a capability from `src` with `rights` and `badge` in a free CapSpace slot.
 fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
@@ -78,12 +77,17 @@ fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
+const fn is_maximized_or_tiled(tile: Tile) -> bool {
+    matches!(tile, Tile::Left | Tile::Right | Tile::Maximized)
+}
+
 /// Active compositor surface, lent pixel/event rings, and revocable A11y gate.
 struct SurfaceState {
     surface: surface::Client<Channel, Handle>,
     width: u32,
     height: u32,
     tile: Tile,
+    last_cursor: Cursor,
     pixels_mem: SharedMemory,
     _event_ring_mem: SharedMemory,
     events_consumer: ring::Consumer<RECORD_SIZE>,
@@ -115,9 +119,13 @@ struct SettingsRuntime {
 }
 
 impl SettingsRuntime {
-    fn new(a11y_ep: OwnedObject, initial_dark: bool) -> Self {
+    fn new(a11y_ep: OwnedObject, initial_dark: bool, initial_tab: Option<SettingsTab>) -> Self {
+        let mut ui = SettingsApp::new(initial_dark, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        if let Some(tab) = initial_tab {
+            ui.set_tab(tab);
+        }
         Self {
-            ui: SettingsApp::new(initial_dark, DEFAULT_WIDTH, DEFAULT_HEIGHT),
+            ui,
             a11y_ep,
             compositor: compositor::Client::from(Channel::within(COMPOSITOR, SERVICE_CALL_LIMIT)),
             devices: dev_mgr::Client::from(Channel::within(DEVICES, SERVICE_CALL_LIMIT)),
@@ -160,6 +168,7 @@ impl SettingsRuntime {
             tile = cfg.tile;
             self.ui.set_focused(cfg.focused);
             self.ui.set_dark_theme(cfg.dark_theme);
+            self.ui.set_maximized_or_tiled(is_maximized_or_tiled(tile));
             let _ = surf.ack_configure(cfg.serial);
         }
 
@@ -191,6 +200,7 @@ impl SettingsRuntime {
             width: w,
             height: h,
             tile,
+            last_cursor: Cursor::Default,
             pixels_mem,
             _event_ring_mem: event_ring_mem,
             events_consumer,
@@ -200,57 +210,136 @@ impl SettingsRuntime {
         true
     }
 
-    /// Resize backing pixel frame and glass region cleanly when compositor configures new dimensions.
+    /// Resize backing pixel frame and glass region cleanly without shrinking `render_buf`
+    /// before `surface.attach` succeeds, keeping `ui.size()` always synchronized with `st`.
     fn resize_surface_buffers(&mut self, new_w: u32, new_h: u32) {
         let w = new_w.clamp(360, MAX_SURFACE_W);
         let h = new_h.clamp(300, MAX_SURFACE_H);
         let Some(st) = self.surface.as_mut() else { return };
         if st.width == w && st.height == h {
+            self.ui.resize(st.width, st.height);
             return;
         }
-        let px_count = (w as usize).saturating_mul(h as usize);
-        let need_bits = px_count.saturating_mul(4).next_power_of_two().trailing_zeros().max(12) as u8;
+        let Some(px_count) = (w as usize).checked_mul(h as usize) else {
+            self.ui.resize(st.width, st.height);
+            return;
+        };
+        let Some(byte_len) = px_count.checked_mul(4) else {
+            self.ui.resize(st.width, st.height);
+            return;
+        };
+        let need_bits = byte_len.next_power_of_two().trailing_zeros().max(12) as u8;
         let need_shm_bytes = 1usize << need_bits;
+        let old_px = (st.width as usize).saturating_mul(st.height as usize);
 
-        // Free old CPU render buffer first so maximize never holds old + new buffers together.
-        st.render_buf = Vec::new();
-        let _ = mem::trim();
-
-        if need_shm_bytes > st.pixels_mem.shared().len() {
-            let Ok(new_mem) = SharedMemory::new(need_bits) else {
-                let old_px = (st.width as usize).saturating_mul(st.height as usize);
-                if st.render_buf.try_reserve_exact(old_px).is_ok() {
+        if need_shm_bytes <= st.pixels_mem.shared().len() {
+            // Existing SHM frame already fits: attach FIRST before resizing render_buf!
+            let Some(ro_pixels) = derive_handle(st.pixels_mem.frame(), Rights::READ, 0) else {
+                self.ui.resize(st.width, st.height);
+                return;
+            };
+            if st.surface.attach(ro_pixels, w, h, w).is_err() {
+                self.ui.resize(st.width, st.height);
+                return;
+            }
+            if px_count > st.render_buf.len() {
+                #[allow(clippy::slow_vector_initialization)]
+                let mut next_buf = Vec::new();
+                if next_buf.try_reserve_exact(px_count).is_ok() {
+                    next_buf.resize(px_count, 0u32);
+                    st.render_buf = next_buf;
+                } else {
+                    // Drop old buffer and retry once under tight budget
+                    st.render_buf = Vec::new();
+                    let _ = mem::trim();
+                    if st.render_buf.try_reserve_exact(px_count).is_err() {
+                        if st.render_buf.try_reserve_exact(old_px).is_ok() {
+                            st.render_buf.resize(old_px, 0u32);
+                        }
+                        if let Some(old_ro) = derive_handle(st.pixels_mem.frame(), Rights::READ, 0) {
+                            let _ = st.surface.attach(old_ro, st.width, st.height, st.width);
+                        }
+                        self.ui.resize(st.width, st.height);
+                        return;
+                    }
+                    st.render_buf.resize(px_count, 0u32);
+                }
+            } else {
+                st.render_buf.truncate(px_count);
+            }
+        } else {
+            // Need a larger SHM frame: keep old SHM intact until `attach` succeeds.
+            let mut new_mem = match SharedMemory::new(need_bits) {
+                Ok(m) => m,
+                Err(_) => {
+                    // Reclaim render_buf temporarily to fit large resize, restoring on failure.
+                    st.render_buf = Vec::new();
+                    let _ = mem::trim();
+                    match SharedMemory::new(need_bits) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            if st.render_buf.try_reserve_exact(old_px).is_ok() {
+                                st.render_buf.resize(old_px, 0u32);
+                            }
+                            self.ui.resize(st.width, st.height);
+                            return;
+                        }
+                    }
+                }
+            };
+            let Some(ro_pixels) = derive_handle(new_mem.frame(), Rights::READ, 0) else {
+                drop(new_mem);
+                if st.render_buf.len() < old_px && st.render_buf.try_reserve_exact(old_px).is_ok() {
                     st.render_buf.resize(old_px, 0u32);
                 }
                 self.ui.resize(st.width, st.height);
                 return;
             };
-            st.pixels_mem = new_mem;
-            let _ = mem::trim();
-        }
-        if st.render_buf.try_reserve_exact(px_count).is_err() {
-            let old_px = (st.width as usize).saturating_mul(st.height as usize);
-            if st.render_buf.try_reserve_exact(old_px).is_ok() {
-                st.render_buf.resize(old_px, 0u32);
+            if st.surface.attach(ro_pixels, w, h, w).is_err() {
+                drop(new_mem);
+                if st.render_buf.len() < old_px && st.render_buf.try_reserve_exact(old_px).is_ok() {
+                    st.render_buf.resize(old_px, 0u32);
+                }
+                self.ui.resize(st.width, st.height);
+                return;
             }
-            self.ui.resize(st.width, st.height);
-            return;
-        }
-        st.render_buf.resize(px_count, 0u32);
-
-        let Some(ro_pixels) = derive_handle(st.pixels_mem.frame(), Rights::READ, 0) else {
-            self.ui.resize(st.width, st.height);
-            return;
-        };
-        if st.surface.attach(ro_pixels, w, h, w).is_ok() {
-            st.width = w;
-            st.height = h;
-            let glass = [WireRect { x: 0, y: 0, width: w, height: HEADER_HEIGHT.min(h) }];
-            let _ = st.surface.set_glass_regions(Array::new(&glass));
-            self.ui.resize(w, h);
+            // Attach succeeded! Swap SHM and size render_buf cleanly.
+            core::mem::swap(&mut st.pixels_mem, &mut new_mem);
+            drop(new_mem);
             let _ = mem::trim();
-        } else {
-            self.ui.resize(st.width, st.height);
+            if st.render_buf.len() != px_count {
+                st.render_buf = Vec::new();
+                let _ = mem::trim();
+                if st.render_buf.try_reserve_exact(px_count).is_err() {
+                    if st.render_buf.try_reserve_exact(old_px).is_ok() {
+                        st.render_buf.resize(old_px, 0u32);
+                    }
+                    if let Some(old_ro) = derive_handle(st.pixels_mem.frame(), Rights::READ, 0) {
+                        let _ = st.surface.attach(old_ro, st.width, st.height, st.width);
+                    }
+                    self.ui.resize(st.width, st.height);
+                    return;
+                }
+                st.render_buf.resize(px_count, 0u32);
+            }
+        }
+
+        st.width = w;
+        st.height = h;
+        let glass = [WireRect { x: 0, y: 0, width: w, height: HEADER_HEIGHT.min(h) }];
+        let _ = st.surface.set_glass_regions(Array::new(&glass));
+        self.ui.resize(w, h);
+        let _ = mem::trim();
+    }
+
+    /// Push cursor shape update to compositor only when it changed.
+    fn sync_cursor(&mut self) {
+        let desired = self.ui.desired_cursor();
+        if let Some(st) = self.surface.as_mut()
+            && st.last_cursor != desired
+            && st.surface.set_cursor(desired).is_ok()
+        {
+            st.last_cursor = desired;
         }
     }
 
@@ -285,6 +374,7 @@ impl SettingsRuntime {
         let (net_dev_ok, net_adapters) = list_devices_by_class(&mut self.devices, dev_mgr::Class::Network, DeviceKind::Network);
         dev_any_ok |= net_dev_ok;
         snap.network.adapters = net_adapters;
+        snap.network.mtu = DEFAULT_ETH_MTU;
 
         let (tpm_ok, tpm_devs) = list_devices_by_class(&mut self.devices, dev_mgr::Class::Tpm, DeviceKind::Tpm);
         dev_any_ok |= tpm_ok;
@@ -391,6 +481,11 @@ impl SettingsRuntime {
     /// Render the current UI frame into the attached pixel `SharedMemory` and commit damage.
     fn render_and_commit(&mut self) {
         let Some(st) = self.surface.as_mut() else { return };
+        let px_count = (st.width as usize).saturating_mul(st.height as usize);
+        if st.render_buf.len() < px_count {
+            return;
+        }
+        self.ui.resize(st.width, st.height);
         self.ui.render(&mut st.render_buf);
 
         let canvas = Canvas::new(&mut st.render_buf, st.width, st.height, st.width);
@@ -404,48 +499,57 @@ impl SettingsRuntime {
         }
     }
 
-    /// Execute a semantic [`SettingsAction`] emitted by user input or `A11y::perform`.
+    /// Execute a semantic [`SettingsAction`] with truthful rollback on IPC error or revocation.
     fn execute_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::SetTheme(dark) => match self.session.set_theme(dark) {
                 Ok(_) => {
                     self.ui.set_theme_control_available(true);
+                    self.ui.confirm_theme(dark);
                     self.ui.set_status_note(None);
                 }
                 Err(CallError::Transport(TransportError::Revoked)) => {
                     self.ui.set_theme_control_available(false);
-                    self.ui.set_status_note(Some(String::from("Session theme control revoked")));
+                    self.ui.rollback_theme(Some(String::from("Session theme control revoked")));
                 }
                 Err(_) => {
-                    self.ui.set_status_note(Some(String::from("Theme update unavailable")));
+                    self.ui.rollback_theme(Some(String::from("Theme update failed")));
                 }
             },
             SettingsAction::SelectOutput(id) => match self.mixer.select_output(id) {
                 Ok(_) => {
+                    self.ui.confirm_output(id);
                     self.ui.set_status_note(None);
                 }
                 Err(CallError::Transport(TransportError::Revoked)) => {
                     self.ui.set_audio_control_available(false);
-                    self.ui.set_status_note(Some(String::from("Audio mixer control revoked")));
+                    self.ui.rollback_output(Some(String::from("Audio mixer control revoked")));
                 }
                 Err(_) => {
-                    self.ui.set_status_note(Some(String::from("Audio output switch failed")));
+                    self.ui.rollback_output(Some(String::from("Audio output switch failed")));
                 }
             },
             SettingsAction::SetVolume(pct, muted) => match self.mixer.set_master_volume(pct.min(100), muted) {
                 Ok(_) => {
+                    self.ui.confirm_volume(pct, muted);
                     self.ui.set_status_note(None);
                 }
                 Err(CallError::Transport(TransportError::Revoked)) => {
                     self.ui.set_audio_control_available(false);
-                    self.ui.set_status_note(Some(String::from("Audio mixer control revoked")));
+                    self.ui.rollback_volume(Some(String::from("Audio mixer control revoked")));
                 }
                 Err(_) => {
-                    self.ui.set_status_note(Some(String::from("Audio volume update failed")));
+                    self.ui.rollback_volume(Some(String::from("Audio volume update failed")));
                 }
             },
             SettingsAction::Refresh => {
                 self.refresh_snapshot();
+            }
+            SettingsAction::Minimize => {
+                if let Some(st) = self.surface.as_mut() {
+                    st.tile = Tile::Minimized;
+                    let _ = st.surface.request_action(Tile::Minimized, false);
+                }
             }
             SettingsAction::TileToggle => {
                 if let Some(st) = self.surface.as_mut() {
@@ -455,6 +559,7 @@ impl SettingsRuntime {
                         _ => Tile::Left,
                     };
                     st.tile = next;
+                    self.ui.set_maximized_or_tiled(is_maximized_or_tiled(next));
                     let _ = st.surface.request_action(next, false);
                 }
             }
@@ -462,6 +567,7 @@ impl SettingsRuntime {
                 if let Some(st) = self.surface.as_mut() {
                     let next = if st.tile == Tile::Maximized { Tile::Floating } else { Tile::Maximized };
                     st.tile = next;
+                    self.ui.set_maximized_or_tiled(is_maximized_or_tiled(next));
                     let _ = st.surface.request_action(next, false);
                 }
             }
@@ -475,7 +581,7 @@ impl SettingsRuntime {
         }
     }
 
-    /// Drain all pending UI events from the compositor ring and re-arm zero-poll wakeup.
+    /// Drain all pending UI events from the compositor ring, coalescing rapid slider volume IPCs.
     fn drain_surface_events(&mut self) {
         let mut events = Vec::new();
         if let Some(st) = self.surface.as_mut() {
@@ -499,31 +605,63 @@ impl SettingsRuntime {
         }
 
         let mut needs_redraw = false;
+        let mut pending_volume: Option<(u32, bool)> = None;
+
         for ev in events {
             if let UiEvent::Configure { width, height, flags } = ev {
                 let tile_bits = (flags >> 2) & 0x7;
+                let tile = match tile_bits {
+                    2 => Tile::Left,
+                    3 => Tile::Right,
+                    4 => Tile::Maximized,
+                    5 => Tile::Minimized,
+                    _ => Tile::Floating,
+                };
                 if let Some(st) = self.surface.as_mut() {
-                    st.tile = match tile_bits {
-                        2 => Tile::Left,
-                        3 => Tile::Right,
-                        4 => Tile::Maximized,
-                        _ => Tile::Floating,
-                    };
+                    st.tile = tile;
                 }
+                let prev_size = self.ui.size();
                 if width > 0 && height > 0 {
                     self.resize_surface_buffers(width, height);
                 }
+                let (actual_w, actual_h) = self.surface.as_ref().map_or(self.ui.size(), |s| (s.width, s.height));
+                if actual_w != prev_size.0 || actual_h != prev_size.1 {
+                    needs_redraw = true;
+                }
+                let synced_ev = UiEvent::Configure { width: actual_w, height: actual_h, flags };
+                let outcome = self.ui.handle_event(synced_ev);
+                needs_redraw |= outcome.needs_redraw;
+                continue;
             }
+
             let outcome = self.ui.handle_event(ev);
             needs_redraw |= outcome.needs_redraw;
             if let Some(act) = outcome.action {
-                self.execute_action(act);
-                needs_redraw = true;
-                if self.should_exit {
-                    return;
+                match act {
+                    SettingsAction::SetVolume(pct, muted) => {
+                        // Coalesce rapid drag SetVolume IPCs within the same event batch.
+                        pending_volume = Some((pct, muted));
+                    }
+                    other => {
+                        if let Some((vp, vm)) = pending_volume.take() {
+                            self.execute_action(SettingsAction::SetVolume(vp, vm));
+                        }
+                        self.execute_action(other);
+                        needs_redraw = true;
+                        if self.should_exit {
+                            return;
+                        }
+                    }
                 }
             }
         }
+
+        if let Some((vp, vm)) = pending_volume.take() {
+            self.execute_action(SettingsAction::SetVolume(vp, vm));
+            needs_redraw = true;
+        }
+
+        self.sync_cursor();
 
         if needs_redraw {
             self.render_and_commit();
@@ -604,7 +742,9 @@ fn alloc_pixel_buffers(w: u32, h: u32) -> Option<(SharedMemory, Vec<u32>)> {
     let byte_len = px_count.checked_mul(4)?;
     let pix_bits = byte_len.next_power_of_two().trailing_zeros().max(12) as u8;
     let pixels_mem = SharedMemory::new(pix_bits).ok()?;
-    let render_buf = vec![0u32; px_count];
+    let mut render_buf = Vec::new();
+    render_buf.try_reserve_exact(px_count).ok()?;
+    render_buf.resize(px_count, 0u32);
     Some((pixels_mem, render_buf))
 }
 
@@ -637,12 +777,19 @@ fn list_devices_by_class(
 
 fn main(info: &'static ProcessInfo) -> i64 {
     let initial_dark = info.args[0] != 0;
+    let initial_tab = silica_rt::option("tab").and_then(SettingsTab::from_name).or_else(|| match info.args[1] {
+        1 => Some(SettingsTab::Audio),
+        2 => Some(SettingsTab::Input),
+        3 => Some(SettingsTab::Network),
+        4 => Some(SettingsTab::System),
+        _ => None,
+    });
     let Ok(a11y_ep) = OwnedObject::new(ObjectType::Endpoint, 0) else {
         println!("ERROR: settings: failed to allocate A11y endpoint");
         return 1;
     };
     let a11y_cap = a11y_ep.cap();
-    let mut rt = SettingsRuntime::new(a11y_ep, initial_dark);
+    let mut rt = SettingsRuntime::new(a11y_ep, initial_dark, initial_tab);
 
     rt.refresh_snapshot();
     if rt.connect_surface() {

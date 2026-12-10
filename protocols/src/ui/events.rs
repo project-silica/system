@@ -15,6 +15,7 @@ pub const KIND_CONFIGURE: u8 = 5;
 pub const KIND_FOCUS: u8 = 6;
 pub const KIND_THEME: u8 = 7;
 pub const KIND_CLOSE: u8 = 8;
+pub const KIND_POINTER_LEAVE: u8 = 9;
 
 /// Modifier bitmask in `flags` (byte 1) for key/pointer events.
 pub const MOD_SHIFT: u8 = 1 << 0;
@@ -43,6 +44,8 @@ pub enum UiEvent {
     Theme { dark: bool },
     /// Compositor or chrome requested window close.
     Close,
+    /// Pointer left the surface (clear hover highlights unless dragging).
+    PointerLeave,
 }
 
 impl UiEvent {
@@ -62,6 +65,7 @@ impl UiEvent {
             UiEvent::Focus { focused } => (KIND_FOCUS, if focused { 1 } else { 0 }, 0, 0, 0, 0),
             UiEvent::Theme { dark } => (KIND_THEME, if dark { 1 } else { 0 }, 0, 0, 0, 0),
             UiEvent::Close => (KIND_CLOSE, 0, 0, 0, 0, 0),
+            UiEvent::PointerLeave => (KIND_POINTER_LEAVE, 0, 0, 0, 0, 0),
         };
         out[0] = kind;
         out[1] = flags;
@@ -105,6 +109,7 @@ impl UiEvent {
             KIND_FOCUS => Some(UiEvent::Focus { focused: flags != 0 }),
             KIND_THEME => Some(UiEvent::Theme { dark: flags != 0 }),
             KIND_CLOSE => Some(UiEvent::Close),
+            KIND_POINTER_LEAVE => Some(UiEvent::PointerLeave),
             _ => None,
         }
     }
@@ -125,6 +130,7 @@ mod tests {
             UiEvent::Focus { focused: true },
             UiEvent::Theme { dark: true },
             UiEvent::Close,
+            UiEvent::PointerLeave,
         ];
         for ev in cases {
             let enc = ev.encode();

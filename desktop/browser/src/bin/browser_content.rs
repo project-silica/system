@@ -1,5 +1,5 @@
 //! Isolated per-origin browser content renderer (`browser-content`, serving
-//! `silica.browser.Tab` v1).
+//! `silica.browser.Tab` v2).
 //!
 //! Capability grants (`slots::FIRST_GRANT + n`):
 //! - `0`: own `silica.browser.Tab` endpoint
@@ -25,8 +25,9 @@ use silica_browser::origin::Url;
 use silica_idl_rt::{Array, CallError, CapList, Header, Status, encode_error_reply, refusal, status_reply};
 use silica_protocols::browser::net::{self as net_proto, Error as NetError, HeaderPair};
 use silica_protocols::browser::tab::{
-    self as tab_proto, A11yPerformReply, A11ySnapshotReply, A11ySnapshotRequest, AttachReply, Error as TabError, NavigateReply,
-    PollFrameReply, ResizeReply, TabA11yNode,
+    self as tab_proto, A11yPerformReply, A11ySnapshotReply, A11ySnapshotRequest, AttachReply, ClearDownloadReply, ClipboardPullReply,
+    ClipboardPushReply, Error as TabError, GoBackReply, GoForwardReply, NavigateReply, PollFrameReply, ReloadReply, ResizeReply, StopReply,
+    TabA11yNode, UiStateReply,
 };
 use silica_protocols::ui::a11y::Action as A11yAction;
 use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
@@ -86,6 +87,11 @@ struct ContentTab {
     pending_download_id: u32,
     pending_download_name: String,
     in_flight: Option<ActiveFetch>,
+    history: Vec<String>,
+    history_idx: usize,
+    navigating_history: bool,
+    error_text: String,
+    clipboard: String,
 }
 
 impl ContentTab {
@@ -109,7 +115,26 @@ impl ContentTab {
             pending_download_id: 0,
             pending_download_name: String::new(),
             in_flight: None,
+            history: Vec::new(),
+            history_idx: 0,
+            navigating_history: false,
+            error_text: String::new(),
+            clipboard: String::new(),
         }
+    }
+
+    fn record_history(&mut self, url: &str) {
+        if url.is_empty() || self.history.get(self.history_idx).is_some_and(|cur| cur == url) {
+            return;
+        }
+        if !self.history.is_empty() && self.history_idx + 1 < self.history.len() {
+            self.history.truncate(self.history_idx + 1);
+        }
+        self.history.push(String::from(url));
+        if self.history.len() > 64 {
+            self.history.remove(0);
+        }
+        self.history_idx = self.history.len().saturating_sub(1);
     }
 
     fn signal_wake(&self) {
@@ -165,6 +190,7 @@ impl ContentTab {
 
         self.in_flight = Some(ActiveFetch { req_id: rep.req_id, target_url: url, body: Vec::new() });
         self.loading = true;
+        self.error_text.clear();
         self.pending_download_id = 0;
         self.pending_download_name.clear();
         Ok(())
@@ -189,6 +215,8 @@ impl ContentTab {
                     self.in_flight = None;
                     self.loading = false;
                     self.tls_verified = false;
+                    self.navigating_history = false;
+                    self.error_text = String::from(msg);
                     self.doc = Document::parse(&format!(
                         "<html><head><title>Load Error</title></head><body><h1>Load Error</h1><p>{msg}</p></body></html>"
                     ));
@@ -221,8 +249,14 @@ impl ContentTab {
                             let html = String::from_utf8_lossy(&finished.body);
                             let doc = Document::parse(&html);
                             self.title = if doc.title.is_empty() { finished.target_url.host.clone() } else { doc.title.clone() };
-                            self.url_text = finished.target_url.to_canonical_string();
+                            let canonical = finished.target_url.to_canonical_string();
+                            self.url_text = canonical.clone();
                             self.current_url = Some(finished.target_url);
+                            if !self.navigating_history {
+                                self.record_history(&canonical);
+                            }
+                            self.navigating_history = false;
+                            self.error_text.clear();
                             self.doc = doc;
                             self.tls_verified = tls_ok;
                             self.loading = false;
@@ -384,7 +418,27 @@ impl tab_proto::Server<Handle> for ContentTab {
         if self.surface.is_none() {
             return Err(TabError::NotAttached);
         }
+        if url.eq_ignore_ascii_case("about:blank") {
+            if let Some(prev) = self.in_flight.take() {
+                let _ = self.net.fetch_cancel(prev.req_id);
+            }
+            self.current_url = None;
+            self.url_text = String::from("about:blank");
+            self.title = String::from("about:blank");
+            self.loading = false;
+            self.tls_verified = false;
+            self.error_text.clear();
+            self.doc = Document::parse("<html><head><title>about:blank</title></head><body></body></html>");
+            if !self.navigating_history {
+                self.record_history("about:blank");
+            }
+            self.navigating_history = false;
+            self.rerender();
+            self.signal_wake();
+            return Ok(NavigateReply {});
+        }
         let parsed = Url::parse(url).map_err(|_| TabError::Invalid)?;
+        self.navigating_history = false;
         self.start_fetch("GET", parsed, None, &[])?;
         Ok(NavigateReply {})
     }
@@ -492,6 +546,113 @@ impl tab_proto::Server<Handle> for ContentTab {
             }
             _ => Err(TabError::UnknownNode),
         }
+    }
+
+    fn go_back(&mut self) -> Result<GoBackReply, TabError> {
+        if self.surface.is_none() {
+            return Err(TabError::NotAttached);
+        }
+        if self.history_idx > 0 {
+            self.history_idx -= 1;
+            let url = self.history[self.history_idx].clone();
+            self.navigating_history = true;
+            if url.eq_ignore_ascii_case("about:blank") {
+                let _ = self.navigate("about:blank");
+            } else if let Ok(parsed) = Url::parse(&url) {
+                let _ = self.start_fetch("GET", parsed, None, &[]);
+            }
+        }
+        Ok(GoBackReply {})
+    }
+
+    fn go_forward(&mut self) -> Result<GoForwardReply, TabError> {
+        if self.surface.is_none() {
+            return Err(TabError::NotAttached);
+        }
+        if self.history_idx + 1 < self.history.len() {
+            self.history_idx += 1;
+            let url = self.history[self.history_idx].clone();
+            self.navigating_history = true;
+            if url.eq_ignore_ascii_case("about:blank") {
+                let _ = self.navigate("about:blank");
+            } else if let Ok(parsed) = Url::parse(&url) {
+                let _ = self.start_fetch("GET", parsed, None, &[]);
+            }
+        }
+        Ok(GoForwardReply {})
+    }
+
+    fn reload(&mut self) -> Result<ReloadReply, TabError> {
+        if self.surface.is_none() {
+            return Err(TabError::NotAttached);
+        }
+        if let Some(url) = self.current_url.clone() {
+            self.navigating_history = true;
+            let _ = self.start_fetch("GET", url, None, &[]);
+        } else if self.url_text.eq_ignore_ascii_case("about:blank") {
+            self.rerender();
+            self.signal_wake();
+        }
+        Ok(ReloadReply {})
+    }
+
+    fn stop(&mut self) -> Result<StopReply, TabError> {
+        if self.surface.is_none() {
+            return Err(TabError::NotAttached);
+        }
+        if let Some(prev) = self.in_flight.take() {
+            let _ = self.net.fetch_cancel(prev.req_id);
+        }
+        self.loading = false;
+        self.navigating_history = false;
+        self.dirty = true;
+        self.signal_wake();
+        Ok(StopReply {})
+    }
+
+    fn clear_download(&mut self, download_id: u32) -> Result<ClearDownloadReply, TabError> {
+        if self.surface.is_none() {
+            return Err(TabError::NotAttached);
+        }
+        if download_id == 0 || self.pending_download_id == download_id {
+            self.pending_download_id = 0;
+            self.pending_download_name.clear();
+        }
+        Ok(ClearDownloadReply {})
+    }
+
+    fn ui_state<'a>(&'a mut self) -> Result<UiStateReply<'a>, TabError> {
+        if self.surface.is_none() {
+            return Err(TabError::NotAttached);
+        }
+        Ok(UiStateReply {
+            cursor: 1, // Cursor::Default
+            can_go_back: self.history_idx > 0,
+            can_go_forward: self.history_idx + 1 < self.history.len(),
+            error_text: self.error_text.as_str(),
+        })
+    }
+
+    fn clipboard_push<'a>(&'a mut self, text: &'a str) -> Result<ClipboardPushReply, TabError> {
+        if self.surface.is_none() {
+            return Err(TabError::NotAttached);
+        }
+        let mut s = String::new();
+        for ch in text.chars() {
+            if s.len() + ch.len_utf8() > 4096 {
+                break;
+            }
+            s.push(ch);
+        }
+        self.clipboard = s;
+        Ok(ClipboardPushReply {})
+    }
+
+    fn clipboard_pull<'a>(&'a mut self) -> Result<ClipboardPullReply<'a>, TabError> {
+        if self.surface.is_none() {
+            return Err(TabError::NotAttached);
+        }
+        Ok(ClipboardPullReply { text: self.clipboard.as_str() })
     }
 }
 

@@ -1,4 +1,4 @@
-//! Isolated browser network broker (`browser-net`, serving `silica.browser.Net` v1).
+//! Isolated browser network broker (`browser-net`, serving `silica.browser.Net` v2).
 //!
 //! Capability grants (`slots::FIRST_GRANT + n`):
 //! - `0`: own `silica.browser.Net` endpoint
@@ -29,8 +29,8 @@ use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, 
 use silica_net::dns::DnsResolver;
 use silica_net::tcp::{Peer, Read, Stream, Tcp};
 use silica_protocols::browser::net::{
-    self as net_proto, ClearOriginReply, Error as NetError, FetchCancelReply, FetchPollReply, FetchPollRequest, FetchStartReply,
-    HeaderPair, ReadDownloadReply,
+    self as net_proto, ClearOriginReply, Error as NetError, FetchCancelReply, FetchFinalUrlReply, FetchPollReply, FetchPollRequest,
+    FetchStartFrameReply, FetchStartReply, HeaderPair, ReadDownloadReply,
 };
 use silica_protocols::scope;
 use silica_rt::ipc::{Handle, Listener};
@@ -77,6 +77,7 @@ struct RequestSlot {
     id: u32,
     owner: u64,
     url: Url,
+    final_url: String,
     method: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
@@ -571,10 +572,12 @@ impl net_proto::Server<Handle> for NetBroker {
 
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
+        let final_url = parsed_url.to_canonical_string();
         self.reqs.push(RequestSlot {
             id,
             owner: self.caller_owner,
             url: parsed_url,
+            final_url,
             method: String::from(method),
             headers: clean_headers,
             body: body.to_vec(),
@@ -635,6 +638,113 @@ impl net_proto::Server<Handle> for NetBroker {
         self.cookies.clear_origin(origin);
         Ok(ClearOriginReply {})
     }
+
+    fn fetch_start_frame<'a>(
+        &'a mut self,
+        origin: &'a str,
+        method: &'a str,
+        url: &'a str,
+        payload: Handle,
+        payload_len: u32,
+        ready: Handle,
+    ) -> Result<FetchStartFrameReply, NetError> {
+        if !validate_method(method) {
+            return Err(NetError::Invalid);
+        }
+        let parsed_url = Url::parse(url).map_err(|e| match e {
+            silica_browser::origin::UrlError::DisallowedScheme => NetError::Denied,
+            _ => NetError::Invalid,
+        })?;
+        if !origin.is_empty() && Origin::parse(origin).is_err() {
+            return Err(NetError::Invalid);
+        }
+        let info = sys::inspect_slot(slots::SPACE, payload.cap().0).ok().flatten().ok_or(NetError::Invalid)?;
+        if info.ty != ObjectType::Frame {
+            return Err(NetError::Invalid);
+        }
+        let lent = Lent::map(payload.cap(), info.bits, Rights::READ).map_err(|_| NetError::Invalid)?;
+        let plen = payload_len as usize;
+        if plen > lent.region().len() || plen > 256 * 1024 {
+            return Err(NetError::Invalid);
+        }
+        let mut raw = vec![0u8; plen];
+        if plen > 0 {
+            lent.region().read_bytes(0, &mut raw);
+        }
+
+        let (clean_headers, body) = decode_fetch_payload(&raw).ok_or(NetError::Invalid)?;
+        if body.len() > 64 * 1024 {
+            return Err(NetError::Invalid);
+        }
+        if self.reqs.len() >= MAX_REQS {
+            return Err(NetError::NoRoom);
+        }
+
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let final_url = parsed_url.to_canonical_string();
+        self.reqs.push(RequestSlot {
+            id,
+            owner: self.caller_owner,
+            url: parsed_url,
+            final_url,
+            method: String::from(method),
+            headers: clean_headers,
+            body,
+            ready,
+            state: ReqState::PendingStart,
+        });
+        Ok(FetchStartFrameReply { req_id: id })
+    }
+
+    fn fetch_final_url<'a>(&'a mut self, req_id: u32) -> Result<FetchFinalUrlReply<'a>, NetError> {
+        let Some(idx) = self.reqs.iter().position(|r| r.id == req_id && r.owner == self.caller_owner) else {
+            return Err(NetError::NoSuch);
+        };
+        Ok(FetchFinalUrlReply { final_url: self.reqs[idx].final_url.as_str() })
+    }
+}
+
+type DecodedPayload = (Vec<(String, String)>, Vec<u8>);
+
+fn decode_fetch_payload(raw: &[u8]) -> Option<DecodedPayload> {
+    if raw.is_empty() {
+        return Some((Vec::new(), Vec::new()));
+    }
+    let read_u32 = |buf: &[u8], pos: &mut usize| -> Option<u32> {
+        let end = pos.checked_add(4)?;
+        let slice = buf.get(*pos..end)?;
+        *pos = end;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let mut pos = 0usize;
+    let header_count = read_u32(raw, &mut pos)? as usize;
+    if header_count > 64 {
+        return None;
+    }
+    let mut headers = Vec::with_capacity(header_count.min(32));
+    for _ in 0..header_count {
+        let name_len = read_u32(raw, &mut pos)? as usize;
+        let name_end = pos.checked_add(name_len)?;
+        let name = core::str::from_utf8(raw.get(pos..name_end)?).ok()?;
+        pos = name_end;
+
+        let val_len = read_u32(raw, &mut pos)? as usize;
+        let val_end = pos.checked_add(val_len)?;
+        let val = core::str::from_utf8(raw.get(pos..val_end)?).ok()?;
+        pos = val_end;
+
+        if !validate_header(name, val) {
+            return None;
+        }
+        if headers.len() < 32 {
+            headers.push((String::from(name), String::from(val)));
+        }
+    }
+    let body_len = read_u32(raw, &mut pos)? as usize;
+    let body_end = pos.checked_add(body_len)?;
+    let body = raw.get(pos..body_end)?.to_vec();
+    Some((headers, body))
 }
 
 fn append_tx(tx_pending: &mut Vec<u8>, tx_off: &mut usize, data: &[u8]) {

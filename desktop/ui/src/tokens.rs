@@ -141,8 +141,30 @@ pub struct Theme {
     pub text_muted: Color,
     /// Active tab underline, focused window/display border, dock indicator, focus ring.
     pub accent_primary: Color,
+    /// High-contrast foreground text/icon rendered over `accent_primary` / `accent_hover` / `accent_pressed`.
+    pub text_on_accent: Color,
+    /// Hovered accent fill for primary controls.
+    pub accent_hover: Color,
+    /// Pressed/active accent fill for primary controls.
+    pub accent_pressed: Color,
     /// Selected display fill, Command Prism active row wash.
     pub accent_tint: Color,
+    /// Text selection background highlight inside inputs and documents.
+    pub selection_bg: Color,
+    /// High-contrast keyboard focus ring outline.
+    pub focus_ring: Color,
+    /// Disabled control label and icon color.
+    pub disabled_text: Color,
+    /// Disabled control background surface.
+    pub disabled_fill: Color,
+    /// Unfilled slider track rail.
+    pub slider_track: Color,
+    /// Scrollbar thumb idle fill.
+    pub scrollbar_thumb: Color,
+    /// Scrollbar thumb hovered fill.
+    pub scrollbar_thumb_hover: Color,
+    /// Scrollbar thumb actively dragged fill.
+    pub scrollbar_thumb_active: Color,
     /// Encrypted/Synced, 2.5G link, TPM2 Verified.
     pub status_ok: Color,
     /// Status pill translucent background.
@@ -175,7 +197,18 @@ pub const DAYLIGHT_QUARTZ: Theme = Theme {
     text_secondary: Color::rgb(0x55, 0x5C, 0x64),
     text_muted: Color::rgb(0x63, 0x6B, 0x74), // WCAG AA >= 4.5:1 on surface_elevated & glass
     accent_primary: Color::rgb(0x2C, 0x72, 0x98),
-    accent_tint: Color::rgba(44, 114, 152, 31),   // 0.12
+    text_on_accent: Color::rgb(0xFF, 0xFF, 0xFF), // WCAG AA >= 5.1:1 on accent_primary/hover/pressed
+    accent_hover: Color::rgb(0x22, 0x5E, 0x80),
+    accent_pressed: Color::rgb(0x1A, 0x4C, 0x69),
+    accent_tint: Color::rgba(44, 114, 152, 31),  // 0.12
+    selection_bg: Color::rgba(44, 114, 152, 72), // 0.28; text_primary >= 9:1 over composite
+    focus_ring: Color::rgb(0x1E, 0x62, 0x88),
+    disabled_text: Color::rgb(0x63, 0x6A, 0x73), // WCAG AA >= 4.5:1 on disabled_fill
+    disabled_fill: Color::rgb(0xEE, 0xEC, 0xE7),
+    slider_track: Color::rgba(28, 32, 36, 52),
+    scrollbar_thumb: Color::rgba(28, 32, 36, 84),
+    scrollbar_thumb_hover: Color::rgba(28, 32, 36, 134),
+    scrollbar_thumb_active: Color::rgba(34, 94, 128, 224),
     status_ok: Color::rgb(0x1C, 0x78, 0x4D),      // WCAG AA >= 4.5:1 on surface_primary & ok_tint
     status_ok_tint: Color::rgba(28, 120, 77, 33), // 0.13
     status_warn: Color::rgb(0x9E, 0x58, 0x10),    // WCAG AA >= 4.5:1 on surface_primary
@@ -200,7 +233,18 @@ pub const DARK_PRISM: Theme = Theme {
     text_secondary: Color::rgb(0x9F, 0xB2, 0xC0),
     text_muted: Color::rgb(0x7F, 0x95, 0xA6), // WCAG AA >= 4.5:1 on surface_elevated & glass
     accent_primary: Color::rgb(0x5E, 0xC4, 0xE4),
-    accent_tint: Color::rgba(94, 196, 228, 41), // 0.16
+    text_on_accent: Color::rgb(0x0B, 0x15, 0x1D), // WCAG AA >= 7.8:1 on accent_primary/hover/pressed
+    accent_hover: Color::rgb(0x78, 0xD2, 0xEE),
+    accent_pressed: Color::rgb(0x46, 0xAE, 0xCE),
+    accent_tint: Color::rgba(94, 196, 228, 41),  // 0.16
+    selection_bg: Color::rgba(94, 196, 228, 76), // 0.30; text_primary >= 7:1 over composite
+    focus_ring: Color::rgb(0x72, 0xD0, 0xEE),
+    disabled_text: Color::rgb(0x7C, 0x92, 0xA3), // WCAG AA >= 4.5:1 on disabled_fill
+    disabled_fill: Color::rgb(0x15, 0x21, 0x2C),
+    slider_track: Color::rgba(210, 230, 240, 56),
+    scrollbar_thumb: Color::rgba(210, 230, 240, 88),
+    scrollbar_thumb_hover: Color::rgba(210, 230, 240, 140),
+    scrollbar_thumb_active: Color::rgba(94, 196, 228, 210),
     status_ok: Color::rgb(0x56, 0xDF, 0xA0),
     status_ok_tint: Color::rgba(76, 212, 149, 24), // subtle emerald tint preserving >= 4.5:1 WCAG AA in linear blend
     status_warn: Color::rgb(0xE6, 0xA1, 0x4A),

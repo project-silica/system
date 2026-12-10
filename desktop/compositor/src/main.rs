@@ -12,8 +12,8 @@
 #![forbid(unsafe_code)]
 
 use ::compositor::{
-    CompositorCore, EVENT_RING_CAPACITY, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedTelemetry, render_hw_cursor_rgba,
-    theme_to_wire, wire_to_theme,
+    CompositorCore, EVENT_RING_CAPACITY, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedTelemetry, cursor_hotspot,
+    render_hw_cursor_shape_rgba, theme_to_wire, wire_to_theme,
 };
 use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, refusal, status_reply};
 use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
@@ -25,13 +25,13 @@ use silica_protocols::scope;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError, PerformReply, SnapshotReply, SnapshotRequest};
 use silica_protocols::ui::compositor::{
     self as comp_proto, CapGrantInfo, CaptureFrameReply, CreateSurfaceReply, DisplayInfo, DisplaysReply, Error as CompError,
-    InjectInputReply, OpenA11yReply, PollShellActionReply, SetLockedReply, SetTelemetryReply, SetThemeReply, Stats as WireStats,
-    StatsReply, SurfaceRole, Telemetry as WireTelemetry, Theme as WireTheme,
+    InjectInputReply, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetLockedReply, SetTelemetryReply, SetThemeReply,
+    Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry, Theme as WireTheme,
 };
-use silica_protocols::ui::events::RECORD_SIZE as UI_EVENT_RECORD_SIZE;
+use silica_protocols::ui::events::{RECORD_SIZE as UI_EVENT_RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachEventsReply, AttachReply, CommitReply, Error as SurfError, Rect as SurfRect, RequestActionReply,
-    SetA11yReply, SetGlassRegionsReply, SetTitleReply, Tile,
+    self, AckConfigureReply, AttachEventsReply, AttachReply, ClipboardGetReply, ClipboardSetReply, CommitReply, Cursor, Error as SurfError,
+    Rect as SurfRect, RequestActionReply, SetA11yReply, SetCursorReply, SetGlassRegionsReply, SetTitleReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -108,6 +108,7 @@ struct DisplayConn {
     v3: bool,
     outputs: Vec<OutputBuffer>,
     cursor_shm: Option<SharedMemory>,
+    cursor_shape: Cursor,
 }
 
 /// Active connection to one `silica.input.Device` driver.
@@ -170,7 +171,9 @@ struct SurfaceEvents {
 
 impl SurfaceEvents {
     fn is_alive(&self) -> bool {
-        matches!(sys::inspect_slot(slots::SPACE, self.ring_cap.cap().0), Ok(Some(s)) if s.ty == ObjectType::Frame)
+        let ring_ok = matches!(sys::inspect_slot(slots::SPACE, self.ring_cap.cap().0), Ok(Some(s)) if s.ty == ObjectType::Frame);
+        let wake_ok = matches!(sys::inspect_slot(slots::SPACE, self.wake.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification);
+        ring_ok && wake_ok
     }
 }
 
@@ -179,6 +182,7 @@ struct SurfaceRuntime {
     id: u32,
     pixels: Option<SurfacePixels>,
     events: Option<SurfaceEvents>,
+    pending_events: Vec<UiEvent>,
     pending_frame_done: Option<Handle>,
     a11y: Option<a11y::Client<Channel, Handle>>,
 }
@@ -362,15 +366,16 @@ impl CompositorService {
             return None;
         }
 
-        // Prepare optional 64x64 RGBA hardware cursor buffer (16 KiB).
+        // Prepare optional 64x64 RGBA hardware cursor buffer (16 KiB) with exact (0, 0) hotspot.
+        let mut init_hot = (0u32, 0u32);
         let cursor_shm = SharedMemory::new(14).ok().inspect(|shm| {
             let mut rgba = [0u8; 64 * 64 * 4];
-            render_hw_cursor_rgba(&mut rgba);
+            init_hot = render_hw_cursor_shape_rgba(Cursor::Default, &mut rgba);
             shm.shared().write_bytes(0, &rgba);
         });
 
         let mut outputs = Vec::new();
-        for RawOutput { id, width, height, format, x, y, refresh_mhz } in raw_outputs {
+        for (out_idx, RawOutput { id, width, height, format, x, y, refresh_mhz }) in raw_outputs.into_iter().enumerate() {
             let px_count = (width as usize).checked_mul(height as usize)?;
             let scanout_bytes = px_count.checked_mul(4)?;
             let bits = scanout_bytes.next_power_of_two().max(4096).trailing_zeros() as u8;
@@ -392,12 +397,19 @@ impl CompositorService {
 
             // Probe hardware cursor plane on v3 outputs (succeeds on virtio-gpu, cleanly refused on fbdisplay).
             let mut hw_cursor = false;
+            let mut hw_cursor_visible = false;
             if v3
                 && let Some(cshm) = &cursor_shm
                 && let Some(ccap) = lend(cshm.frame(), Rights::READ, 0)
-                && client.set_cursor(id, Some(ccap), (width / 2) as i32, (height / 2) as i32, 1, 1).is_ok()
+                && client.set_cursor(id, Some(ccap), (width / 2) as i32, (height / 2) as i32, init_hot.0, init_hot.1).is_ok()
             {
                 hw_cursor = true;
+                if out_idx == 0 {
+                    hw_cursor_visible = true;
+                } else {
+                    // Hide on secondary outputs until the pointer enters them (zero multi-output ghosting).
+                    let _ = client.set_cursor(id, None, i32::MIN, i32::MIN, 0, 0);
+                }
             }
 
             outputs.push(OutputBuffer {
@@ -411,13 +423,21 @@ impl CompositorService {
                 shm,
                 fb,
                 hw_cursor,
-                hw_cursor_visible: hw_cursor,
+                hw_cursor_visible,
             });
         }
         if outputs.is_empty() {
             return None;
         }
-        Some(DisplayConn { device_id, driver_name: String::from(driver_name), client, v3, outputs, cursor_shm })
+        Some(DisplayConn {
+            device_id,
+            driver_name: String::from(driver_name),
+            client,
+            v3,
+            outputs,
+            cursor_shm,
+            cursor_shape: Cursor::Default,
+        })
     }
 
     fn handle_display_gone(&mut self) {
@@ -483,20 +503,38 @@ impl CompositorService {
         }
     }
 
-    /// Whether the primary output uses a hardware cursor plane.
-    fn primary_hw_cursor(&self) -> bool {
-        self.display.as_ref().and_then(|d| d.outputs.first()).is_some_and(|o| o.hw_cursor)
+    /// Whether EVERY active output supports a hardware cursor plane (when false, SW cursor damage is tracked).
+    fn all_outputs_hw_cursor(&self) -> bool {
+        self.display.as_ref().is_some_and(|d| !d.outputs.is_empty() && d.outputs.iter().all(|o| o.hw_cursor))
     }
 
-    /// Update hardware cursor position on outputs that support `set_cursor`.
+    /// Whether ANY active output supports a hardware cursor plane.
+    fn any_output_hw_cursor(&self) -> bool {
+        self.display.as_ref().is_some_and(|d| d.outputs.iter().any(|o| o.hw_cursor))
+    }
+
+    /// Update hardware cursor position, shape bitmap, hotspot, and visibility across all outputs
+    /// (explicitly hiding the cursor on outputs where `!inside` to eliminate multi-output ghosting).
     fn update_hw_cursors(&mut self) {
         let (cx, cy, visible) = self.core.cursor();
-        if !visible {
-            return;
-        }
+        let shape = self.core.effective_cursor();
+        let (hot_x, hot_y) = cursor_hotspot(shape);
+        let hx = hot_x.max(0) as u32;
+        let hy = hot_y.max(0) as u32;
+
         let Some(disp) = &mut self.display else {
             return;
         };
+        let shape_changed = shape != disp.cursor_shape;
+        if shape_changed {
+            if let Some(cshm) = &disp.cursor_shm {
+                let mut rgba = [0u8; 64 * 64 * 4];
+                let _ = render_hw_cursor_shape_rgba(shape, &mut rgba);
+                cshm.shared().write_bytes(0, &rgba);
+            }
+            disp.cursor_shape = shape;
+        }
+
         let mut transport_failed = false;
         for out in &mut disp.outputs {
             if !out.hw_cursor {
@@ -504,19 +542,31 @@ impl CompositorService {
             }
             let lx = cx - out.x;
             let ly = cy - out.y;
-            let inside = lx >= 0 && ly >= 0 && (lx as u32) < out.width && (ly as u32) < out.height;
+            let inside = visible && lx >= 0 && ly >= 0 && (lx as u32) < out.width && (ly as u32) < out.height;
             if inside {
-                let res = if out.hw_cursor_visible {
-                    disp.client.set_cursor(out.id, None, lx, ly, 1, 1)
+                let res = if out.hw_cursor_visible && !shape_changed {
+                    disp.client.set_cursor(out.id, None, lx, ly, hx, hy)
                 } else if let Some(cshm) = &disp.cursor_shm
                     && let Some(ccap) = lend(cshm.frame(), Rights::READ, 0)
                 {
-                    disp.client.set_cursor(out.id, Some(ccap), lx, ly, 1, 1)
+                    disp.client.set_cursor(out.id, Some(ccap), lx, ly, hx, hy)
                 } else {
                     continue;
                 };
                 match res {
                     Ok(_) => out.hw_cursor_visible = true,
+                    Err(CallError::Transport(_)) => {
+                        transport_failed = true;
+                        break;
+                    }
+                    Err(CallError::Error(_)) => {
+                        out.hw_cursor = false;
+                        out.hw_cursor_visible = false;
+                    }
+                }
+            } else if out.hw_cursor_visible {
+                match disp.client.set_cursor(out.id, None, i32::MIN, i32::MIN, 0, 0) {
+                    Ok(_) => out.hw_cursor_visible = false,
                     Err(CallError::Transport(_)) => {
                         transport_failed = true;
                         break;
@@ -536,8 +586,9 @@ impl CompositorService {
     /// Drain all pending hardware input events from connected `silica.input.Device` rings.
     fn drain_inputs(&mut self) {
         let now_ns = silica_rt::clock().now();
-        let hw_cursor = self.primary_hw_cursor();
-        let mut moved = false;
+        let all_hw_cursor = self.all_outputs_hw_cursor();
+        let any_hw_cursor = self.any_output_hw_cursor();
+        let mut cursor_touched = false;
         let mut broken_indices: Vec<usize> = Vec::new();
 
         for idx in 0..self.inputs.len() {
@@ -548,17 +599,19 @@ impl CompositorService {
                             match ev {
                                 InputEvent::Key { usage, down } => {
                                     let _ = self.core.handle_key(usage, down, now_ns);
+                                    cursor_touched = true;
                                 }
                                 InputEvent::RelMotion { dx, dy } => {
-                                    self.core.handle_pointer_rel(i32::from(dx), i32::from(dy), hw_cursor);
-                                    moved = true;
+                                    self.core.handle_pointer_rel(i32::from(dx), i32::from(dy), all_hw_cursor);
+                                    cursor_touched = true;
                                 }
                                 InputEvent::AbsMotion { x, y } => {
-                                    self.core.handle_pointer_abs(x, y, hw_cursor);
-                                    moved = true;
+                                    self.core.handle_pointer_abs(x, y, all_hw_cursor);
+                                    cursor_touched = true;
                                 }
                                 InputEvent::Button { code, down } => {
                                     let _ = self.core.handle_pointer_button(code, down, now_ns);
+                                    cursor_touched = true;
                                 }
                                 InputEvent::Wheel { dx, dy } => {
                                     self.core.handle_pointer_wheel(i32::from(dx), i32::from(dy));
@@ -585,7 +638,7 @@ impl CompositorService {
 
         self.flush_surface_events();
         self.notify_shell_if_pending();
-        if moved && hw_cursor {
+        if cursor_touched && any_hw_cursor {
             self.update_hw_cursors();
         }
         if self.core.any_dirty() {
@@ -593,19 +646,72 @@ impl CompositorService {
         }
     }
 
-    /// Push all queued `UiEvent`s into each surface's client-lent `Producer<16>` ring.
+    /// Push all queued `UiEvent`s into each surface's client-lent `Producer<16>` ring,
+    /// reserving at least 16 free slots for critical events (`PointerButton`, `Key`, `Configure`,
+    /// `Focus`, `Theme`, `Close`, `PointerLeave`) so rapid `PointerMove` never floods the ring.
     fn flush_surface_events(&mut self) {
+        const RESERVED_SLOTS: u32 = 16;
+        const MAX_PENDING_CRITICAL: usize = 32;
+
         let events = self.core.drain_surface_events();
+        // First try draining any previously buffered critical events across all surfaces.
+        for sr in &mut self.surfaces {
+            if sr.pending_events.is_empty() {
+                continue;
+            }
+            let Some(ev_state) = &mut sr.events else {
+                continue;
+            };
+            let mut pushed_any = false;
+            while !sr.pending_events.is_empty() && ev_state.producer.room() > 0 {
+                let ev = sr.pending_events.remove(0);
+                let encoded = ev.encode();
+                if ev_state.producer.push(&encoded).is_ok() {
+                    pushed_any = true;
+                } else {
+                    sr.pending_events.insert(0, ev);
+                    break;
+                }
+            }
+            if pushed_any && ev_state.producer.wake_needed() {
+                let _ = sys::signal(ev_state.wake.cap());
+            }
+        }
+
         if events.is_empty() {
             return;
         }
         for (sid, ev) in events {
-            if let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid)
-                && let Some(ev_state) = &mut sr.events
-            {
+            let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
+                continue;
+            };
+            let Some(ev_state) = &mut sr.events else {
+                continue;
+            };
+            let is_move = matches!(ev, UiEvent::PointerMove { .. });
+            if is_move {
+                // Drop redundant PointerMove whenever ring has < 16 free slots or critical events are backed up.
+                if !sr.pending_events.is_empty() || ev_state.producer.room() < RESERVED_SLOTS {
+                    continue;
+                }
                 let encoded = ev.encode();
                 if ev_state.producer.push(&encoded).is_ok() && ev_state.producer.wake_needed() {
                     let _ = sys::signal(ev_state.wake.cap());
+                }
+            } else if sr.pending_events.is_empty() && ev_state.producer.room() > 0 {
+                let encoded = ev.encode();
+                if ev_state.producer.push(&encoded).is_ok() && ev_state.producer.wake_needed() {
+                    let _ = sys::signal(ev_state.wake.cap());
+                }
+            } else {
+                // Buffer critical event in bounded pending queue (coalescing consecutive Configure).
+                if matches!(ev, UiEvent::Configure { .. })
+                    && let Some(last) = sr.pending_events.last_mut()
+                    && matches!(last, UiEvent::Configure { .. })
+                {
+                    *last = ev;
+                } else if sr.pending_events.len() < MAX_PENDING_CRITICAL {
+                    sr.pending_events.push(ev);
                 }
             }
         }
@@ -621,7 +727,8 @@ impl CompositorService {
         }
     }
 
-    /// Composite all dirty outputs into their scanout `SharedMemory` and present them.
+    /// Composite all dirty outputs per disjoint dirty rectangle into their scanout `SharedMemory`
+    /// and present only the damaged regions.
     fn flush_outputs(&mut self) {
         self.reap_revoked_surfaces();
         if !self.core.any_dirty() || self.display.is_none() {
@@ -629,6 +736,7 @@ impl CompositorService {
         }
 
         let start_ns = silica_rt::clock().now();
+        self.core.set_uptime_secs(start_ns / 1_000_000_000);
         let mut transport_failed = false;
 
         if let Some(disp) = &mut self.display {
@@ -641,25 +749,30 @@ impl CompositorService {
                 let out = &mut disp.outputs[idx];
                 let width = out.width;
                 let hw_cursor = out.hw_cursor;
-                let dirty_opt = self.core.compose_output(idx, &mut out.fb, width, hw_cursor, |sid, sy, sx0, dst| {
+                let dirty_rects = self.core.compose_output_rects(idx, &mut out.fb, width, hw_cursor, |sid, sy, sx0, dst| {
                     surfaces.iter().find(|s| s.id == sid).and_then(|s| s.pixels.as_ref()).is_some_and(|p| p.read_row(sy, sx0, dst))
                 });
-                let Some(dirty) = dirty_opt else {
+                if dirty_rects.is_empty() {
                     continue;
-                };
+                }
 
-                // Stream ONLY the dirty rectangle into scanout `SharedMemory`.
-                copy_rect_to_shm(&out.fb, out.width, out.format, &out.shm, dirty);
+                for dirty in dirty_rects {
+                    // Stream ONLY this dirty rectangle into scanout `SharedMemory`.
+                    copy_rect_to_shm(&out.fb, out.width, out.format, &out.shm, dirty);
 
-                let drect = DisplayRect { x: dirty.x as u32, y: dirty.y as u32, width: dirty.w, height: dirty.h };
-                let offset = (u64::from(dirty.y as u32) * u64::from(out.width) + u64::from(dirty.x as u32)) * 4;
-                let res = if disp.v3 {
-                    disp.client.present_output(out.id, drect, offset, out.width, None).map(|_| ())
-                } else {
-                    disp.client.present(drect, offset, out.width).map(|_| ())
-                };
-                if matches!(res, Err(CallError::Transport(_))) {
-                    transport_failed = true;
+                    let drect = DisplayRect { x: dirty.x as u32, y: dirty.y as u32, width: dirty.w, height: dirty.h };
+                    let offset = (u64::from(dirty.y as u32) * u64::from(out.width) + u64::from(dirty.x as u32)) * 4;
+                    let res = if disp.v3 {
+                        disp.client.present_output(out.id, drect, offset, out.width, None).map(|_| ())
+                    } else {
+                        disp.client.present(drect, offset, out.width).map(|_| ())
+                    };
+                    if matches!(res, Err(CallError::Transport(_))) {
+                        transport_failed = true;
+                        break;
+                    }
+                }
+                if transport_failed {
                     break;
                 }
             }
@@ -840,12 +953,26 @@ impl comp_proto::Server<Handle> for CompositorService {
     ) -> Result<CreateSurfaceReply<Handle>, CompError> {
         self.reap_revoked_surfaces();
         if self.surfaces.len() >= MAX_SURFACES {
+            // Reap oldest stale unattached surface (never attached pixels or events) before failing.
+            if let Some(stale_pos) = self.surfaces.iter().position(|s| s.pixels.is_none() && s.events.is_none()) {
+                let stale = self.surfaces.remove(stale_pos);
+                self.core.remove_surface(stale.id);
+            }
+        }
+        if self.surfaces.len() >= MAX_SURFACES {
             return Err(CompError::TooManySurfaces);
         }
         let w = width.clamp(1, MAX_SURFACE_DIM);
         let h = height.clamp(1, MAX_SURFACE_DIM);
         let surface_id = self.core.create_surface(title, app_id, role, w, h).ok_or(CompError::TooManySurfaces)?;
-        self.surfaces.push(SurfaceRuntime { id: surface_id, pixels: None, events: None, pending_frame_done: None, a11y: None });
+        self.surfaces.push(SurfaceRuntime {
+            id: surface_id,
+            pixels: None,
+            events: None,
+            pending_events: Vec::new(),
+            pending_frame_done: None,
+            a11y: None,
+        });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
         let surface = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
@@ -890,7 +1017,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             active_grants: telemetry.active_grants,
         };
         let mut owned_grants = Vec::new();
-        for g in grants.iter().take(16) {
+        for g in grants.iter().take(64) {
             owned_grants.push(OwnedGrant {
                 grant_id: g.grant_id,
                 app_name: String::from(g.app_name),
@@ -993,22 +1120,25 @@ impl comp_proto::Server<Handle> for CompositorService {
 
     fn inject_input(&mut self, kind: u32, code: u32, value_a: i32, value_b: i32) -> Result<InjectInputReply, CompError> {
         let now_ns = silica_rt::clock().now();
-        let hw_cursor = self.primary_hw_cursor();
-        let mut moved = false;
+        let all_hw_cursor = self.all_outputs_hw_cursor();
+        let any_hw_cursor = self.any_output_hw_cursor();
+        let mut cursor_touched = false;
         match kind {
             0 => {
                 let _ = self.core.handle_key(code as u16, value_a != 0, now_ns);
+                cursor_touched = true;
             }
             1 => {
-                self.core.handle_pointer_rel(value_a, value_b, hw_cursor);
-                moved = true;
+                self.core.handle_pointer_rel(value_a, value_b, all_hw_cursor);
+                cursor_touched = true;
             }
             2 => {
-                self.core.handle_pointer_move(value_a, value_b, hw_cursor);
-                moved = true;
+                self.core.handle_pointer_move(value_a, value_b, all_hw_cursor);
+                cursor_touched = true;
             }
             3 => {
                 let _ = self.core.handle_pointer_button(code as u16, value_a != 0, now_ns);
+                cursor_touched = true;
             }
             4 => {
                 self.core.handle_pointer_wheel(value_a, value_b);
@@ -1017,13 +1147,18 @@ impl comp_proto::Server<Handle> for CompositorService {
         }
         self.flush_surface_events();
         self.notify_shell_if_pending();
-        if moved && hw_cursor {
+        if cursor_touched && any_hw_cursor {
             self.update_hw_cursors();
         }
         if self.core.any_dirty() {
             self.flush_outputs();
         }
         Ok(InjectInputReply {})
+    }
+
+    fn poll_audio_action(&mut self) -> PollAudioActionReply {
+        let (volume_pct, mute_action) = self.core.take_audio_action();
+        PollAudioActionReply { volume_pct, mute_action }
     }
 }
 
@@ -1087,6 +1222,7 @@ impl surface::Server<Handle> for CompositorService {
         if !self.core.commit_surface(sid, &rects) {
             return Err(SurfError::Closed);
         }
+        self.flush_surface_events();
         self.flush_outputs();
         Ok(CommitReply {})
     }
@@ -1174,6 +1310,33 @@ impl surface::Server<Handle> for CompositorService {
         };
         sr.a11y = Some(a11y::Client::<Channel, Handle>::from(Channel::owned_within(a11y_ep, DRIVER_CALL_LIMIT)));
         Ok(SetA11yReply {})
+    }
+
+    fn set_cursor(&mut self, cursor: Cursor) -> Result<SetCursorReply, SurfError> {
+        let sid = self.active_surface_id;
+        let all_hw = self.all_outputs_hw_cursor();
+        if !self.core.set_surface_cursor(sid, cursor, all_hw) {
+            return Err(SurfError::Closed);
+        }
+        if self.any_output_hw_cursor() {
+            self.update_hw_cursors();
+        }
+        if self.core.any_dirty() {
+            self.flush_outputs();
+        }
+        Ok(SetCursorReply {})
+    }
+
+    fn clipboard_set<'a>(&'a mut self, text: &'a str) -> Result<ClipboardSetReply, SurfError> {
+        let sid = self.active_surface_id;
+        self.core.clipboard_set(sid, text)?;
+        Ok(ClipboardSetReply {})
+    }
+
+    fn clipboard_get<'a>(&'a mut self) -> Result<ClipboardGetReply<'a>, SurfError> {
+        let sid = self.active_surface_id;
+        let text = self.core.clipboard_get(sid)?;
+        Ok(ClipboardGetReply { text })
     }
 }
 

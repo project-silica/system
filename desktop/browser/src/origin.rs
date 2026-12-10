@@ -243,6 +243,87 @@ fn valid_host(host: &str) -> bool {
     host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
+fn is_ipv4_literal(host: &str) -> bool {
+    let mut parts = host.split('.');
+    for _ in 0..4 {
+        let Some(octet) = parts.next() else {
+            return false;
+        };
+        if octet.is_empty() || octet.len() > 3 || !octet.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if octet.parse::<u8>().is_err() {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+fn is_local_http_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") || is_ipv4_literal(host)
+}
+
+/// Normalize user-entered address-bar input into a canonical navigable URL.
+///
+/// - Allows `http://`, `https://`, and `about:blank`.
+/// - Preserves optional `#fragment` identifiers.
+/// - Auto-prepends `http://` for `localhost`, `*.localhost`, and IPv4 literals
+///   (e.g. `localhost:8080`, `10.0.2.2:18080`, `127.0.0.1`), and `https://` for
+///   bare domains (e.g. `example.com`, `wikipedia.org/wiki/Rust#History`).
+/// - Strictly rejects disallowed schemes (`file://`, `javascript:`, `data:`,
+///   `ftp://`, etc.), control characters, spaces, and invalid authorities.
+pub fn normalize_address_bar_url(input: &str) -> Result<String, UrlError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_URL_LEN {
+        return Err(UrlError::Length);
+    }
+    if has_forbidden_url_chars(trimmed) {
+        return Err(UrlError::ControlChar);
+    }
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(String::from("about:blank"));
+    }
+
+    let (base, fragment) = match trimmed.split_once('#') {
+        Some((lhs, rhs)) => (lhs, Some(rhs)),
+        None => (trimmed, None),
+    };
+    if base.is_empty() {
+        return Err(UrlError::InvalidAuthority);
+    }
+
+    let parsed = if base.contains("://") {
+        Url::parse(base)?
+    } else {
+        // Distinguish `scheme:rest` (disallowed) from `host:port[/path]` (allowed).
+        let auth_end = base.find(['/', '?']).unwrap_or(base.len());
+        let authority = &base[..auth_end];
+        if let Some((lhs, rhs)) = authority.split_once(':') {
+            if lhs.is_empty() || rhs.is_empty() || !rhs.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(UrlError::DisallowedScheme);
+            }
+            let scheme = if is_local_http_host(lhs) { "http" } else { "https" };
+            Url::parse(&format!("{scheme}://{base}"))?
+        } else {
+            if !authority.contains('.') && !is_local_http_host(authority) {
+                return Err(UrlError::InvalidAuthority);
+            }
+            let scheme = if is_local_http_host(authority) { "http" } else { "https" };
+            Url::parse(&format!("{scheme}://{base}"))?
+        }
+    };
+
+    let mut out = parsed.to_canonical_string();
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    if out.len() > MAX_URL_LEN {
+        return Err(UrlError::Length);
+    }
+    Ok(out)
+}
+
 /// Validate an HTTP request method (strictly `GET`, `POST`, or `HEAD`).
 pub fn validate_method(method: &str) -> bool {
     matches!(method, "GET" | "POST" | "HEAD")
@@ -630,5 +711,28 @@ mod tests {
     fn form_url_encoding() {
         let encoded = url_encode_form(&[("user", "operator"), ("pass", "a+b&c=1 2")]);
         assert_eq!(encoded, "user=operator&pass=a%2Bb%26c%3D1+2");
+    }
+
+    #[test]
+    fn normalize_address_bar_smart_urls_and_fragments() {
+        assert_eq!(normalize_address_bar_url("about:blank").unwrap(), "about:blank");
+        assert_eq!(normalize_address_bar_url("  ABOUT:BLANK  ").unwrap(), "about:blank");
+        assert_eq!(normalize_address_bar_url("example.com").unwrap(), "https://example.com/");
+        assert_eq!(normalize_address_bar_url("wikipedia.org/wiki/Rust#History").unwrap(), "https://wikipedia.org/wiki/Rust#History");
+        assert_eq!(normalize_address_bar_url("localhost").unwrap(), "http://localhost/");
+        assert_eq!(normalize_address_bar_url("localhost:8080").unwrap(), "http://localhost:8080/");
+        assert_eq!(normalize_address_bar_url("localhost:8080/api?x=1#top").unwrap(), "http://localhost:8080/api?x=1#top");
+        assert_eq!(normalize_address_bar_url("10.0.2.2:18080").unwrap(), "http://10.0.2.2:18080/");
+        assert_eq!(normalize_address_bar_url("127.0.0.1:8000/test").unwrap(), "http://127.0.0.1:8000/test");
+        assert_eq!(normalize_address_bar_url("10.0.2.2").unwrap(), "http://10.0.2.2/");
+        assert_eq!(normalize_address_bar_url("https://example.com/docs?q=1#sec-2").unwrap(), "https://example.com/docs?q=1#sec-2");
+
+        // Disallowed schemes and injections remain strictly blocked.
+        assert_eq!(normalize_address_bar_url("file:///etc/passwd"), Err(UrlError::DisallowedScheme));
+        assert_eq!(normalize_address_bar_url("javascript:alert(1)"), Err(UrlError::DisallowedScheme));
+        assert_eq!(normalize_address_bar_url("data:text/html,<h1>hi</h1>"), Err(UrlError::DisallowedScheme));
+        assert_eq!(normalize_address_bar_url("ftp://example.com/"), Err(UrlError::DisallowedScheme));
+        assert_eq!(normalize_address_bar_url("http://a.test/\r\nX: 1"), Err(UrlError::ControlChar));
+        assert_eq!(normalize_address_bar_url("   "), Err(UrlError::Length));
     }
 }
