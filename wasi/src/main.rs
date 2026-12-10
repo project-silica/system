@@ -22,7 +22,11 @@
 //! - `stdin=<grant>` / `stdout=<grant>` / `stderr=<grant>`: optional
 //!   shared-memory `silica_rt::ring` frames for stdio pipes.
 //! - `tcp=<grant>` / `dns=<grant>`: optional `silica.net.Tcp` and
-//!   `silica.net.Dns` capabilities for `wasi:sockets/*`.
+//!   `silica.net.Dns` capabilities for `wasi:sockets/*` and `wasi:http/*`.
+//! - `http=1`: explicitly enables `wasi:http/outgoing-handler` (requires
+//!   `tcp=<grant>`; default-deny otherwise).
+//! - `ca=<grant>`: optional read-only frame or `silica.fs.File` capability
+//!   supplying PEM/DER root CA certificates (`TrustAnchors`) for HTTPS.
 //! - `env=<key>=<value>`: explicit environment variables passed to
 //!   `wasi:cli/environment::get-environment` (internal host options are never
 //!   exposed).

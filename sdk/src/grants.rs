@@ -1,0 +1,269 @@
+//! Typed capability grant accessors matching the exact slot layout `sessiond`
+//! provides when launching a declarative `pkgstore` application.
+//!
+//! Zero ambient authority: every capability slot not declared in
+//! `silica-app.toml` is left empty (`Cap::NONE`) by `sessiond`, so the
+//! corresponding accessor returns `None`.
+//!
+//! # Canonical Grant Slot Order (`slots::FIRST_GRANT + n`)
+//!
+//! | Offset | Manifest cap | Protocol & scope |
+//! | --- | --- | --- |
+//! | `0` ([`SLOT_COMPOSITOR`]) | `ui` | `silica.ui.Compositor:surface` |
+//! | `1` ([`SLOT_SESSION`]) | `session:observe` | `silica.session.Manager:observe` |
+//! | `2` ([`SLOT_AUDIO`]) | `audio:play` | `silica.audio.Mixer:play` |
+//! | `3` ([`SLOT_DNS`]) | `net:dns` | `silica.net.Dns:lookup` |
+//! | `4 + i` ([`SLOT_FIRST_DIR`]) | `dir:<name>:r\|rw` | `silica.fs.Directory` (in declaration order) |
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use silica_idl_rt::{CallError, TransportError};
+use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS};
+pub use silica_pkg::app::{SLOT_AUDIO, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION};
+use silica_protocols::audio::mixer;
+use silica_protocols::fs::directory;
+use silica_protocols::net::dns;
+use silica_protocols::session::manager as session_mgr;
+use silica_protocols::ui::compositor;
+use silica_rt::ipc::{Channel, Handle};
+use silica_rt::sys::{self, Cap, ObjectType};
+use silica_rt::{ProcessInfo, slots};
+
+/// Default per-RPC timeout (`1.5 s`) used by typed clients constructed from
+/// [`Grants`] so a stalled peer never hangs an application's UI loop.
+pub const DEFAULT_CALL_LIMIT_NS: u64 = 1_500_000_000;
+
+/// Maximum number of per-app directory grants scanned beyond [`SLOT_FIRST_DIR`].
+pub const MAX_DIR_GRANTS: usize = MAX_CAPS;
+
+/// Typed view over the capability grants an application received at startup.
+///
+/// Use [`Grants::current`] or [`Grants::from_process`] inside a Silica
+/// application, or [`Grants::from_manifest`] in host unit tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grants {
+    compositor: Option<Cap>,
+    session: Option<Cap>,
+    audio: Option<Cap>,
+    dns: Option<Cap>,
+    dirs: Vec<(String, Option<Cap>)>,
+    call_limit_ns: u64,
+}
+
+impl Grants {
+    /// Discover live capability grants from the running process's CSpace
+    /// (`slots::FIRST_GRANT + n`) and startup options (`dirs=<a,b,...>`).
+    pub fn current() -> Self {
+        Self::discover(MAX_DIR_GRANTS, silica_rt::option("dirs"))
+    }
+
+    /// Discover live capability grants bounded by `info.grants`.
+    pub fn from_process(info: &ProcessInfo) -> Self {
+        let max_dirs = (info.grants as usize).saturating_sub(SLOT_FIRST_DIR as usize).min(MAX_DIR_GRANTS);
+        Self::discover(max_dirs, silica_rt::option("dirs"))
+    }
+
+    /// Construct a deterministic [`Grants`] view directly from a validated
+    /// [`AppManifest`].
+    ///
+    /// Useful for host unit tests and tooling verifying exact slot assignments
+    /// without invoking kernel syscalls.
+    pub fn from_manifest(manifest: &AppManifest) -> Self {
+        let slot_cap = |offset: u64| Cap(slots::FIRST_GRANT + offset);
+        let compositor = manifest.has_cap(&AppCap::Ui).then_some(slot_cap(SLOT_COMPOSITOR));
+        let session = manifest.has_cap(&AppCap::SessionObserve).then_some(slot_cap(SLOT_SESSION));
+        let audio = manifest.has_cap(&AppCap::AudioPlay).then_some(slot_cap(SLOT_AUDIO));
+        let dns = manifest.has_cap(&AppCap::NetDns).then_some(slot_cap(SLOT_DNS));
+        let mut dirs = Vec::new();
+        for (i, (name, _write)) in manifest.dir_caps().enumerate() {
+            dirs.push((String::from(name), Some(slot_cap(SLOT_FIRST_DIR + i as u64))));
+        }
+        Self { compositor, session, audio, dns, dirs, call_limit_ns: DEFAULT_CALL_LIMIT_NS }
+    }
+
+    fn discover(max_dirs: usize, dir_names_opt: Option<&str>) -> Self {
+        let probe = |offset: u64| -> Option<Cap> {
+            let cap = Cap(slots::FIRST_GRANT + offset);
+            Self::is_alive(cap).then_some(cap)
+        };
+        let compositor = probe(SLOT_COMPOSITOR);
+        let session = probe(SLOT_SESSION);
+        let audio = probe(SLOT_AUDIO);
+        let dns = probe(SLOT_DNS);
+
+        let mut dirs = Vec::new();
+        if let Some(names) = dir_names_opt
+            && !names.is_empty()
+        {
+            for (i, name) in names.split(',').take(MAX_DIR_GRANTS).enumerate() {
+                if !name.is_empty() {
+                    dirs.push((String::from(name), probe(SLOT_FIRST_DIR + i as u64)));
+                }
+            }
+        } else {
+            for i in 0..max_dirs {
+                if let Some(cap) = probe(SLOT_FIRST_DIR + i as u64) {
+                    dirs.push((String::new(), Some(cap)));
+                }
+            }
+        }
+
+        Self { compositor, session, audio, dns, dirs, call_limit_ns: DEFAULT_CALL_LIMIT_NS }
+    }
+
+    /// Override the IPC call timeout (in nanoseconds) used when constructing
+    /// typed protocol clients.
+    pub fn with_call_limit_ns(mut self, call_limit_ns: u64) -> Self {
+        self.call_limit_ns = call_limit_ns;
+        self
+    }
+
+    /// Current IPC call timeout in nanoseconds.
+    pub const fn call_limit_ns(&self) -> u64 {
+        self.call_limit_ns
+    }
+
+    /// Capability slot for `silica.ui.Compositor:surface` (`ui`), if granted.
+    pub const fn compositor(&self) -> Option<Cap> {
+        self.compositor
+    }
+
+    /// Capability slot for `silica.session.Manager:observe` (`session:observe`), if granted.
+    pub const fn session(&self) -> Option<Cap> {
+        self.session
+    }
+
+    /// Capability slot for `silica.audio.Mixer:play` (`audio:play`), if granted.
+    pub const fn audio(&self) -> Option<Cap> {
+        self.audio
+    }
+
+    /// Capability slot for `silica.net.Dns:lookup` (`net:dns`), if granted.
+    pub const fn dns(&self) -> Option<Cap> {
+        self.dns
+    }
+
+    /// Capability slot for the `index`-th sandboxed `dir:<name>:r|rw`
+    /// (`silica.fs.Directory`) grant, in manifest declaration order.
+    pub fn dir(&self, index: usize) -> Option<Cap> {
+        self.dirs.get(index).and_then(|(_, cap)| *cap)
+    }
+
+    /// Capability slot for the sandboxed `dir:<name>:r|rw` grant named `name`.
+    pub fn dir_by_name(&self, name: &str) -> Option<Cap> {
+        self.dirs.iter().find(|(n, _)| n == name).and_then(|(_, cap)| *cap)
+    }
+
+    /// Number of declared per-app directory grant slots.
+    pub fn dir_count(&self) -> usize {
+        self.dirs.len()
+    }
+
+    /// Manifest name of the `index`-th directory grant, if known.
+    pub fn dir_name(&self, index: usize) -> Option<&str> {
+        self.dirs.get(index).map(|(name, _)| name.as_str()).filter(|n| !n.is_empty())
+    }
+
+    /// Wrap the `ui` capability in a typed `silica.ui.Compositor` client.
+    pub fn compositor_client(&self) -> Option<compositor::Client<Channel, Handle>> {
+        self.compositor.map(|cap| compositor::Client::from(Channel::within(cap, self.call_limit_ns)))
+    }
+
+    /// Wrap the `session:observe` capability in a typed `silica.session.Manager` client.
+    pub fn session_client(&self) -> Option<session_mgr::Client<Channel, Handle>> {
+        self.session.map(|cap| session_mgr::Client::from(Channel::within(cap, self.call_limit_ns)))
+    }
+
+    /// Wrap the `audio:play` capability in a typed `silica.audio.Mixer` client.
+    pub fn audio_client(&self) -> Option<mixer::Client<Channel, Handle>> {
+        self.audio.map(|cap| mixer::Client::from(Channel::within(cap, self.call_limit_ns)))
+    }
+
+    /// Wrap the `net:dns` capability in a typed `silica.net.Dns` client.
+    pub fn dns_client(&self) -> Option<dns::Client<Channel, Handle>> {
+        self.dns.map(|cap| dns::Client::from(Channel::within(cap, self.call_limit_ns)))
+    }
+
+    /// Wrap the `index`-th `dir:<name>` capability in a typed `silica.fs.Directory` client.
+    pub fn dir_client(&self, index: usize) -> Option<directory::Client<Channel, Handle>> {
+        self.dir(index).map(|cap| directory::Client::from(Channel::within(cap, self.call_limit_ns)))
+    }
+
+    /// Wrap the named `dir:<name>` capability in a typed `silica.fs.Directory` client.
+    pub fn dir_client_by_name(&self, name: &str) -> Option<directory::Client<Channel, Handle>> {
+        self.dir_by_name(name).map(|cap| directory::Client::from(Channel::within(cap, self.call_limit_ns)))
+    }
+
+    /// Return `true` if `cap` currently holds a live kernel `Endpoint` capability
+    /// (returns `false` immediately after O(1) revocation via Capability Shield).
+    pub fn is_alive(cap: Cap) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, cap.0), Ok(Some(info)) if info.ty == ObjectType::Endpoint)
+    }
+
+    /// Return `true` when an IDL call failed because the capability was revoked
+    /// or lacked the required scope.
+    pub fn is_revoked<E>(err: &CallError<E>) -> bool {
+        matches!(err, CallError::Transport(TransportError::Revoked | TransportError::PermissionDenied))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_maps_to_exact_canonical_grant_slots() {
+        let toml = r#"
+[app]
+id = "calc"
+name = "Calculator"
+version = "0.1.0"
+bin = "bin/calc"
+caps = ["ui", "audio:play", "dir:history:rw", "dir:presets:r"]
+"#;
+        let manifest = AppManifest::parse(toml).expect("valid manifest");
+        let grants = Grants::from_manifest(&manifest);
+
+        assert_eq!(grants.compositor(), Some(Cap(slots::FIRST_GRANT + SLOT_COMPOSITOR)));
+        assert_eq!(grants.session(), None);
+        assert_eq!(grants.audio(), Some(Cap(slots::FIRST_GRANT + SLOT_AUDIO)));
+        assert_eq!(grants.dns(), None);
+        assert_eq!(grants.dir_count(), 2);
+        assert_eq!(grants.dir(0), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR)));
+        assert_eq!(grants.dir(1), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR + 1)));
+        assert_eq!(grants.dir(2), None);
+        assert_eq!(grants.dir_by_name("history"), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR)));
+        assert_eq!(grants.dir_by_name("presets"), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR + 1)));
+        assert_eq!(grants.dir_by_name("other"), None);
+        assert_eq!(grants.dir_name(0), Some("history"));
+        assert_eq!(grants.dir_name(1), Some("presets"));
+        assert_eq!(grants.dir_name(2), None);
+    }
+
+    #[test]
+    fn empty_caps_manifest_grants_zero_capabilities() {
+        let toml = "id = \"quiet\"\nname = \"Quiet\"\nversion = \"1.0\"\nbin = \"quiet\"\n";
+        let manifest = AppManifest::parse(toml).expect("valid manifest");
+        let grants = Grants::from_manifest(&manifest);
+
+        assert_eq!(grants.compositor(), None);
+        assert_eq!(grants.session(), None);
+        assert_eq!(grants.audio(), None);
+        assert_eq!(grants.dns(), None);
+        assert_eq!(grants.dir_count(), 0);
+        assert_eq!(grants.dir(0), None);
+    }
+
+    #[test]
+    fn is_revoked_classifies_transport_errors() {
+        let revoked: CallError<()> = CallError::Transport(TransportError::Revoked);
+        let denied: CallError<()> = CallError::Transport(TransportError::PermissionDenied);
+        let gone: CallError<()> = CallError::Transport(TransportError::PeerGone);
+        let app_err: CallError<()> = CallError::Error(());
+
+        assert!(Grants::is_revoked(&revoked));
+        assert!(Grants::is_revoked(&denied));
+        assert!(!Grants::is_revoked(&gone));
+        assert!(!Grants::is_revoked(&app_err));
+    }
+}

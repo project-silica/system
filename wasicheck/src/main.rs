@@ -21,7 +21,7 @@
 //! `wasicheck/wasi-<name>`.
 //!
 //! Grants: 0 a directory of the data volume, to make the sandbox in; 1 the
-//! service manager (`logs`); 2 the WASI host's image; 3, 4, 5 the modules.
+//! service manager (`logs`); 2 the WASI host's image; 3, 4, 5, 6 the modules.
 #![no_std]
 #![no_main]
 
@@ -48,10 +48,11 @@ const SYSTEM: Cap = Cap(slots::FIRST_GRANT + 1);
 const HOST: u64 = slots::FIRST_GRANT + 2;
 /// Each program: its name, its module's grant, the status it must end
 /// with, and its options past the module's.
-const PROGRAMS: [(&str, u64, i64, &str); 3] = [
+const PROGRAMS: [(&str, u64, i64, &str); 4] = [
     ("files", slots::FIRST_GRANT + 3, 0, "dirs=work:1,ro:2:r pages=16"),
     ("hog", slots::FIRST_GRANT + 4, 3, "pages=32"),
     ("forge", slots::FIRST_GRANT + 5, 3, "pages=4"),
+    ("component", slots::FIRST_GRANT + 6, 0, "dirs=work:1,ro:2:r pages=16 env=APP_MODE=sandbox"),
 ];
 const SECOND: u64 = 1_000_000_000;
 /// The longest a program may take: it is a test, judged against the
