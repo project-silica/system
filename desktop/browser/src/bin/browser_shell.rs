@@ -30,7 +30,7 @@ use silica_protocols::browser::net as net_proto;
 use silica_protocols::browser::tab as tab_proto;
 use silica_protocols::fs::directory as dir_proto;
 use silica_protocols::fs::file as file_proto;
-use silica_protocols::ui::events::{MOD_CTRL, RECORD_SIZE, UiEvent};
+use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, RECORD_SIZE, UiEvent};
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::SharedMemory;
 use silica_rt::ring;
@@ -62,6 +62,8 @@ const HID_KEY_L: u16 = 0x0F;
 const HID_KEY_R: u16 = 0x15;
 const HID_KEY_V: u16 = 0x19;
 const HID_KEY_X: u16 = 0x1B;
+const HID_KEY_RIGHT: u16 = 0x4F;
+const HID_KEY_LEFT: u16 = 0x50;
 const MENU_WIDTH: u32 = 248;
 const MENU_ROW_H: u32 = 30;
 const MENU_PAD_Y: u32 = 6;
@@ -71,6 +73,8 @@ const RW: Rights = Rights(Rights::READ.0 | Rights::WRITE.0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ContextAction {
+    Back,
+    Forward,
     Reload,
     Home,
     SelectAllUrl,
@@ -177,6 +181,10 @@ struct BrowserShell {
     url_input: String,
     url_focused: bool,
     url_selected: bool,
+    loading: bool,
+    history: Vec<String>,
+    history_idx: usize,
+    navigating_history: bool,
     clipboard: String,
     context_menu: Option<ContextMenu>,
     content_bounds: Rect,
@@ -189,6 +197,8 @@ struct BrowserShell {
     net: Option<net_proto::Client<Channel, Handle>>,
     downloads_dir: Option<dir_proto::Client<Channel, Handle>>,
     // Cached hit rectangles for pointer interaction & A11y actions.
+    back_rect: Rect,
+    fwd_rect: Rect,
     home_rect: Rect,
     reload_rect: Rect,
     url_rect: Rect,
@@ -219,6 +229,10 @@ impl BrowserShell {
             url_input: String::from(start_url),
             url_focused: false,
             url_selected: false,
+            loading: false,
+            history: vec![String::from(start_url)],
+            history_idx: 0,
+            navigating_history: false,
             clipboard: String::new(),
             context_menu: None,
             content_bounds: Rect::new(0, 34, DEFAULT_WIN_W, DEFAULT_WIN_H - 34),
@@ -230,6 +244,8 @@ impl BrowserShell {
             tab,
             net,
             downloads_dir,
+            back_rect: Rect::EMPTY,
+            fwd_rect: Rect::EMPTY,
             home_rect: Rect::EMPTY,
             reload_rect: Rect::EMPTY,
             url_rect: Rect::EMPTY,
@@ -244,6 +260,55 @@ impl BrowserShell {
         }
     }
 
+    fn record_history(&mut self, url: &str) {
+        if url.is_empty() || url.starts_with("data:") || url == "about:blank" {
+            return;
+        }
+        if self.history.get(self.history_idx).is_some_and(|cur| cur == url) {
+            return;
+        }
+        if self.history_idx + 1 < self.history.len() {
+            self.history.truncate(self.history_idx + 1);
+        }
+        self.history.push(String::from(url));
+        if self.history.len() > 64 {
+            self.history.remove(0);
+        }
+        self.history_idx = self.history.len().saturating_sub(1);
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.history_idx > 0
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.history_idx + 1 < self.history.len()
+    }
+
+    fn go_back(&mut self, ctx: &mut EventCtx<'_>) {
+        if !self.can_go_back() {
+            return;
+        }
+        self.history_idx -= 1;
+        let url = self.history[self.history_idx].clone();
+        self.url_input = url;
+        self.url_focused = false;
+        self.navigating_history = true;
+        self.navigate_current(ctx);
+    }
+
+    fn go_forward(&mut self, ctx: &mut EventCtx<'_>) {
+        if !self.can_go_forward() {
+            return;
+        }
+        self.history_idx += 1;
+        let url = self.history[self.history_idx].clone();
+        self.url_input = url;
+        self.url_focused = false;
+        self.navigating_history = true;
+        self.navigate_current(ctx);
+    }
+
     fn navigate_current(&mut self, ctx: &mut EventCtx<'_>) {
         self.url_selected = false;
         self.context_menu = None;
@@ -254,12 +319,18 @@ impl BrowserShell {
             String::from(trimmed)
         };
         let Ok(parsed) = Url::parse(&candidate) else {
+            self.navigating_history = false;
             self.status_line = String::from("Blocked invalid or disallowed URL scheme");
             ctx.set_badge("Blocked", false);
             return;
         };
         let canonical = parsed.to_canonical_string();
         self.url_input = canonical.clone();
+        if !self.navigating_history {
+            self.record_history(&canonical);
+        }
+        self.navigating_history = false;
+        self.loading = true;
         if let Some(ref mut bridge) = self.tab {
             match bridge.tab.navigate(&canonical) {
                 Ok(_) => {
@@ -267,10 +338,12 @@ impl BrowserShell {
                     self.poll_tab(ctx);
                 }
                 Err(_) => {
+                    self.loading = false;
                     self.status_line = String::from("Navigation failed");
                 }
             }
         } else {
+            self.loading = false;
             self.status_line = format!("Ready ({}) — no attached tab renderer", parsed.host);
         }
     }
@@ -286,6 +359,8 @@ impl BrowserShell {
             ]
         } else {
             vec![
+                ContextItem { label: "Back                Alt+Left", action: ContextAction::Back },
+                ContextItem { label: "Forward             Alt+Right", action: ContextAction::Forward },
                 ContextItem { label: "Reload Page         Ctrl+R", action: ContextAction::Reload },
                 ContextItem { label: "Start Page (Home)", action: ContextAction::Home },
                 ContextItem { label: "Select All          Ctrl+A", action: ContextAction::SelectAllPage },
@@ -299,6 +374,8 @@ impl BrowserShell {
     fn execute_context_action(&mut self, action: ContextAction, ctx: &mut EventCtx<'_>) {
         self.context_menu = None;
         match action {
+            ContextAction::Back => self.go_back(ctx),
+            ContextAction::Forward => self.go_forward(ctx),
             ContextAction::Reload => {
                 self.url_focused = false;
                 self.navigate_current(ctx);
@@ -351,21 +428,31 @@ impl BrowserShell {
             return;
         };
         if let Ok(rep) = bridge.tab.poll_frame() {
-            if !rep.title.is_empty() {
-                self.page_title = String::from(rep.title);
+            let new_url = String::from(rep.url);
+            let new_title = String::from(rep.title);
+            let new_loading = rep.loading;
+            let new_tls = rep.tls_verified;
+            let dl_id = rep.pending_download_id;
+            let dl_name = if dl_id != 0 { sanitize_filename(rep.pending_download_name) } else { String::new() };
+            if !new_title.is_empty() {
+                self.page_title = new_title;
             }
-            if !rep.url.is_empty() && !self.url_focused {
-                self.url_input = String::from(rep.url);
+            if !new_url.is_empty() && !self.url_focused {
+                self.url_input = new_url.clone();
+                if !self.navigating_history {
+                    self.record_history(&new_url);
+                }
             }
-            self.tls_verified = rep.tls_verified;
-            if rep.tls_verified {
+            self.loading = new_loading;
+            self.tls_verified = new_tls;
+            if new_tls {
                 ctx.set_badge("HTTPS Verified", true);
             } else {
                 ctx.set_badge("Isolated", false);
             }
-            if rep.pending_download_id != 0 {
-                self.pending_download_id = rep.pending_download_id;
-                self.pending_download_name = sanitize_filename(rep.pending_download_name);
+            if dl_id != 0 {
+                self.pending_download_id = dl_id;
+                self.pending_download_name = dl_name;
                 self.status_line = format!("Confirm download: {}", self.pending_download_name);
             }
             ctx.request_redraw();
@@ -402,28 +489,45 @@ impl App for BrowserShell {
         self.content_bounds = area;
         let th = ctx.theme;
 
-        // Top navigation toolbar (Home + Reload + TLS badge + URL bar + Go button).
+        // Top navigation toolbar (Back + Forward + Reload + Home + URL bar + Go).
         let bar = Rect::new(area.x, area.y, area.w, URL_BAR_HEIGHT.min(area.h));
         ctx.canvas.fill_rect(bar, th.surface_elevated);
         ctx.canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1, bar.w, 1), th.divider_hairline);
-
-        let home_w = 56u32;
-        let reload_w = 64u32;
-        let badge_w = 128u32;
-        let go_w = 56u32;
-
-        self.home_rect = Rect::new(bar.x + 10, bar.y + 8, home_w, 30);
-        fill_rounded_rect(&mut ctx.canvas, self.home_rect, 7.0, th.surface_primary);
-        stroke_rounded_rect(&mut ctx.canvas, self.home_rect, 7.0, 1.0, th.divider_hairline);
-        {
-            let mut c = ctx.canvas.with_clip(self.home_rect.inset(2));
-            let (tw, th_px) = measure_text(FontFamily::Sans, 12, Weight::Medium, "Home");
-            let tx = self.home_rect.x + ((self.home_rect.w as i32 - tw as i32) / 2);
-            let ty = self.home_rect.y + ((self.home_rect.h as i32 - th_px as i32) / 2);
-            draw_text(&mut c, ctx.atlas, tx, ty, FontFamily::Sans, 12, Weight::Medium, th.text_primary, "Home");
+        if self.loading {
+            let prog_w = (bar.w * 2 / 3).max(40);
+            ctx.canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 2, prog_w, 2), th.accent_primary);
         }
 
-        self.reload_rect = Rect::new(self.home_rect.right() + 6, bar.y + 8, reload_w, 30);
+        let nav_w = 32u32;
+        let reload_w = 64u32;
+        let home_w = 56u32;
+        let go_w = 56u32;
+
+        self.back_rect = Rect::new(bar.x + 10, bar.y + 8, nav_w, 30);
+        fill_rounded_rect(&mut ctx.canvas, self.back_rect, 7.0, th.surface_primary);
+        stroke_rounded_rect(&mut ctx.canvas, self.back_rect, 7.0, 1.0, th.divider_hairline);
+        {
+            let mut c = ctx.canvas.with_clip(self.back_rect.inset(2));
+            let fg = if self.can_go_back() { th.text_primary } else { th.text_muted };
+            let (tw, th_px) = measure_text(FontFamily::Sans, 13, Weight::SemiBold, "<");
+            let tx = self.back_rect.x + ((self.back_rect.w as i32 - tw as i32) / 2);
+            let ty = self.back_rect.y + ((self.back_rect.h as i32 - th_px as i32) / 2);
+            draw_text(&mut c, ctx.atlas, tx, ty, FontFamily::Sans, 13, Weight::SemiBold, fg, "<");
+        }
+
+        self.fwd_rect = Rect::new(self.back_rect.right() + 4, bar.y + 8, nav_w, 30);
+        fill_rounded_rect(&mut ctx.canvas, self.fwd_rect, 7.0, th.surface_primary);
+        stroke_rounded_rect(&mut ctx.canvas, self.fwd_rect, 7.0, 1.0, th.divider_hairline);
+        {
+            let mut c = ctx.canvas.with_clip(self.fwd_rect.inset(2));
+            let fg = if self.can_go_forward() { th.text_primary } else { th.text_muted };
+            let (tw, th_px) = measure_text(FontFamily::Sans, 13, Weight::SemiBold, ">");
+            let tx = self.fwd_rect.x + ((self.fwd_rect.w as i32 - tw as i32) / 2);
+            let ty = self.fwd_rect.y + ((self.fwd_rect.h as i32 - th_px as i32) / 2);
+            draw_text(&mut c, ctx.atlas, tx, ty, FontFamily::Sans, 13, Weight::SemiBold, fg, ">");
+        }
+
+        self.reload_rect = Rect::new(self.fwd_rect.right() + 6, bar.y + 8, reload_w, 30);
         fill_rounded_rect(&mut ctx.canvas, self.reload_rect, 7.0, th.surface_primary);
         stroke_rounded_rect(&mut ctx.canvas, self.reload_rect, 7.0, 1.0, th.divider_hairline);
         {
@@ -434,22 +538,18 @@ impl App for BrowserShell {
             draw_text(&mut c, ctx.atlas, tx, ty, FontFamily::Sans, 12, Weight::Medium, th.text_primary, "Reload");
         }
 
-        let pill = Rect::new(self.reload_rect.right() + 8, bar.y + 9, badge_w, 28);
-        let (pill_bg, pill_fg, pill_text) = if self.tls_verified {
-            (th.status_ok_tint, th.status_ok, "HTTPS Verified")
-        } else {
-            (th.surface_primary, th.text_secondary, "Isolated Tab")
-        };
-        fill_rounded_rect(&mut ctx.canvas, pill, 6.0, pill_bg);
+        self.home_rect = Rect::new(self.reload_rect.right() + 6, bar.y + 8, home_w, 30);
+        fill_rounded_rect(&mut ctx.canvas, self.home_rect, 7.0, th.surface_primary);
+        stroke_rounded_rect(&mut ctx.canvas, self.home_rect, 7.0, 1.0, th.divider_hairline);
         {
-            let mut c = ctx.canvas.with_clip(pill.inset(3));
-            let (tw, th_px) = measure_text(FontFamily::Sans, 12, Weight::SemiBold, pill_text);
-            let tx = pill.x + ((pill.w as i32 - tw as i32) / 2);
-            let ty = pill.y + ((pill.h as i32 - th_px as i32) / 2);
-            draw_text(&mut c, ctx.atlas, tx, ty, FontFamily::Sans, 12, Weight::SemiBold, pill_fg, pill_text);
+            let mut c = ctx.canvas.with_clip(self.home_rect.inset(2));
+            let (tw, th_px) = measure_text(FontFamily::Sans, 12, Weight::Medium, "Home");
+            let tx = self.home_rect.x + ((self.home_rect.w as i32 - tw as i32) / 2);
+            let ty = self.home_rect.y + ((self.home_rect.h as i32 - th_px as i32) / 2);
+            draw_text(&mut c, ctx.atlas, tx, ty, FontFamily::Sans, 12, Weight::Medium, th.text_primary, "Home");
         }
 
-        let url_x = pill.right() + 8;
+        let url_x = self.home_rect.right() + 8;
         let right_edge = bar.right() - go_w as i32 - 18;
         let url_w = (right_edge - url_x).max(80) as u32;
         self.url_rect = Rect::new(url_x, bar.y + 7, url_w, 32);
@@ -695,6 +795,14 @@ impl App for BrowserShell {
                         self.context_menu = None;
                         return true;
                     }
+                    if self.back_rect.contains(x, y) {
+                        self.go_back(ctx);
+                        return true;
+                    }
+                    if self.fwd_rect.contains(x, y) {
+                        self.go_forward(ctx);
+                        return true;
+                    }
                     if self.home_rect.contains(x, y) {
                         self.url_input = self.home_url.clone();
                         self.url_focused = false;
@@ -752,6 +860,16 @@ impl App for BrowserShell {
                     return true;
                 }
                 let ctrl = (mods & MOD_CTRL) != 0;
+                let alt = (mods & MOD_ALT) != 0;
+                // Alt+Left / Alt+Right navigate history Back / Forward.
+                if pressed && alt && usage == HID_KEY_LEFT {
+                    self.go_back(ctx);
+                    return true;
+                }
+                if pressed && alt && usage == HID_KEY_RIGHT {
+                    self.go_forward(ctx);
+                    return true;
+                }
                 // Ctrl+L focuses & selects all in the address bar.
                 if pressed && ctrl && usage == HID_KEY_L {
                     self.context_menu = None;
