@@ -672,6 +672,20 @@ pub fn can_zero_copy_present(mode_w: u32, rect: GpuRect, offset: u64, stride: u3
     framebuffer::byte_end(offset, rect.width, rect.height, row_stride).is_some_and(|end| end <= limit)
 }
 
+/// Returns true when a validated multi-row present with arbitrary `stride` can be
+/// served zero-copy via single-row `TRANSFER_TO_HOST_2D` commands directly from the
+/// client's IOMMU-attached frame (zero driver framebuffer allocation, zero CPU copies).
+pub fn can_strided_zero_copy_present(rect: GpuRect, offset: u64, stride: u32, attached_len: usize) -> bool {
+    if rect.width == 0 || rect.height == 0 {
+        return true;
+    }
+    if stride < rect.width {
+        return false;
+    }
+    let limit = (attached_len as u64).min(u64::from(u32::MAX));
+    framebuffer::byte_end(offset, rect.width, rect.height, stride).is_some_and(|end| end <= limit)
+}
+
 /// Return `(xfer_offset, flush_offset)` in the 4 KiB control DMA command/response pages
 /// for present batch slot `slot_idx` (`0..PRESENT_SLOTS`).
 pub const fn present_slot_offsets(slot_idx: usize) -> Option<(usize, usize)> {
@@ -1441,6 +1455,19 @@ mod tests {
         assert_eq!(pool.complete_token(10, 24), TokenMatch::Unknown);
         // Distinct tokens are required for every batch.
         assert_eq!(pool.alloc(0, 77, 77, 3_000, None), None);
+    }
+
+    #[test]
+    fn strided_zero_copy_present_validation() {
+        let r = GpuRect { x: 0, y: 0, width: 64, height: 64 };
+        // Non-scanout stride (64 != 1280) fails single-command zero-copy, succeeds strided zero-copy.
+        assert!(!can_zero_copy_present(1280, r, 0, 64, 1280 * 800 * 4));
+        assert!(can_strided_zero_copy_present(r, 0, 64, 1280 * 800 * 4));
+        // Stride < rect.width or exceeding attached_len is rejected.
+        assert!(!can_strided_zero_copy_present(r, 0, 32, 1280 * 800 * 4));
+        assert!(!can_strided_zero_copy_present(r, 0, 64, 64 * 64 * 4 - 4));
+        // Offsets above QEMU's 32-bit src_offset range are rejected.
+        assert!(!can_strided_zero_copy_present(r, u64::from(u32::MAX), 64, usize::MAX));
     }
 
     #[test]

@@ -38,10 +38,11 @@ use virtio_gpu::{
     ADMIN_BUF_LEN, ADMIN_BUF_OFFSET, ADMIN_MAX_BACKING_ENTRIES, CFG_EVENTS_CLEAR, CFG_EVENTS_READ, CFG_MIN_LEN, CFG_NUM_SCANOUTS,
     CTRL_HDR_LEN, CURSOR_BYTES, CURSOR_CMD_LEN, CURSOR_HEIGHT, CURSOR_WIDTH, CompletedPresent, CursorAction, CursorPos, DisplayInfo,
     FORMAT_B8G8R8A8_UNORM, FORMAT_B8G8R8X8_UNORM, GpuRect, MemEntry, OutputDesc, OutputTable, PresentPool, ProtoError,
-    RESP_DISPLAY_INFO_LEN, TokenMatch, build_zero_copy_entries, can_zero_copy_present, decode_display_info, decode_nodata_resp,
-    encode_get_display_info, encode_move_cursor, encode_resource_attach_backing, encode_resource_create_2d, encode_resource_detach_backing,
-    encode_resource_flush, encode_resource_unref, encode_set_scanout, encode_transfer_to_host_2d, encode_update_cursor, frame_bits_for,
-    present_slot_offsets, rgba_to_bgra_u32, split_row_across_chunks, transfer_offset, validate_cursor, validate_present,
+    RESP_DISPLAY_INFO_LEN, TokenMatch, build_zero_copy_entries, can_strided_zero_copy_present, can_zero_copy_present, decode_display_info,
+    decode_nodata_resp, encode_get_display_info, encode_move_cursor, encode_resource_attach_backing, encode_resource_create_2d,
+    encode_resource_detach_backing, encode_resource_flush, encode_resource_unref, encode_set_scanout, encode_transfer_to_host_2d,
+    encode_update_cursor, frame_bits_for, present_slot_offsets, rgba_to_bgra_u32, split_row_across_chunks, transfer_offset,
+    validate_cursor, validate_present,
 };
 
 silica_rt::main!(main);
@@ -543,6 +544,35 @@ impl Gpu {
         Ok(())
     }
 
+    /// Zero-copy strided transfer for multi-row rectangles whose `stride != mode_w`:
+    /// issues single-row `TRANSFER_TO_HOST_2D` commands directly from the IOMMU-attached
+    /// client frame followed by one `RESOURCE_FLUSH`, avoiding any multi-MiB driver copy.
+    fn submit_strided_zero_copy(
+        &mut self,
+        output: u32,
+        resource_id: u32,
+        rect: GpuRect,
+        offset: u64,
+        stride: u32,
+        done: Option<Handle>,
+    ) -> Result<(), DeviceError> {
+        let timeout_ns = io_limit(CMD_TIMEOUT_NS);
+        self.wait_present_until(|g| !g.present_pool.has_output(output), timeout_ns, "drain before strided transfer")?;
+        let row_bytes = u64::from(stride) * 4;
+        for row in 0..rect.height {
+            let row_rect = GpuRect { x: rect.x, y: rect.y + row, width: rect.width, height: 1 };
+            let row_off = offset + u64::from(row) * row_bytes;
+            let xfer = encode_transfer_to_host_2d(row_rect, row_off, resource_id);
+            self.control_nodata(&xfer, timeout_ns, "strided TRANSFER_TO_HOST_2D")?;
+        }
+        let flush = encode_resource_flush(rect, resource_id);
+        self.control_nodata(&flush, timeout_ns, "strided RESOURCE_FLUSH")?;
+        if let Some(n) = done {
+            let _ = sys::signal(n.cap());
+        }
+        Ok(())
+    }
+
     /// Submit one 56-byte `cursorq` command (`UPDATE_CURSOR` or `MOVE_CURSOR`) and wait
     /// directly on `signals.wait(Some(deadline))` (zero polling timers) for completion
     /// (Virtio 1.2 §5.7.6.8: no response buffer).
@@ -887,16 +917,24 @@ impl device::Server<Handle> for Gpu {
             return Ok(PresentOutputReply {});
         }
 
-        // Fast path: zero-copy IOMMU transfer (ZERO CPU pixel copies).
+        // Fast path: zero-copy IOMMU transfer (ZERO CPU pixel copies, ZERO driver backing RAM).
         if let OutputBacking::ZeroCopy { attached_len, .. } = &self.outputs[idx].backing {
-            if can_zero_copy_present(mode_w, gpu_rect, offset, stride, *attached_len) {
+            let attached_len = *attached_len;
+            if can_zero_copy_present(mode_w, gpu_rect, offset, stride, attached_len) {
                 dma::write_barrier();
                 if let Err(e) = self.submit_transfer_and_flush(output, resource_id, gpu_rect, offset, done) {
                     self.give_up(e);
                 }
                 return Ok(PresentOutputReply {});
             }
-            // Non-linear stride with height > 1: transparently demote to driver-owned backing.
+            if can_strided_zero_copy_present(gpu_rect, offset, stride, attached_len) {
+                dma::write_barrier();
+                if let Err(e) = self.submit_strided_zero_copy(output, resource_id, gpu_rect, offset, stride, done) {
+                    self.give_up(e);
+                }
+                return Ok(PresentOutputReply {});
+            }
+            // Only demote to driver-owned backing when the client offset exceeds 32-bit zero-copy range.
             self.demote_to_copied(idx)?;
         }
 
