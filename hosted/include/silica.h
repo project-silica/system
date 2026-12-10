@@ -95,6 +95,24 @@ int silica_next_entry(int fd, struct silica_entry *out);
 /* An in-process capability-scoped byte pipe: fds[0] reads, fds[1] writes. */
 int silica_pipe(int fds[2]);
 
+/* Capability-scoped child processes (via silica.proc.Launcher; zero fork/exec,
+ * zero implicit inheritance). Requires a `launcher=<grant>` capability; fails
+ * with -SILICA_EACCES without one or on an ungranted program path. */
+int silica_spawn(
+    const char *program_path,
+    const char *name,
+    const char *options,
+    uint8_t memory_bits,
+    const int *dir_fds,
+    size_t dir_count,
+    int *stdout_fd,
+    int *stderr_fd
+);
+/* Wait for child proc_id to exit or fault (zero polling) and reap it. */
+int silica_wait(int proc_id, int64_t *status_out, int *faulted_out);
+/* Terminate child proc_id immediately via O(1) Untyped revocation. */
+int silica_kill(int proc_id);
+
 /* Threads: they share the program's one scheduling context. A thread's
  * function must return for silica_thread_join to come back. */
 uint32_t silica_thread_start(void (*f)(uintptr_t), uintptr_t arg, size_t stack);

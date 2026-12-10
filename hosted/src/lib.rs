@@ -33,6 +33,7 @@ pub mod errno;
 pub mod files;
 pub mod net;
 pub mod pipe;
+pub mod proc;
 pub mod sync;
 pub mod threads;
 
@@ -83,7 +84,7 @@ fn start(_info: &'static ProcessInfo) -> i64 {
     let envp = env.leak();
     // SAFETY: weak symbols, null when the program does not define them;
     // each takes the arguments C's `main` does, which live for good.
-    unsafe {
+    let status = unsafe {
         if let Some(entry) = runtime_entry {
             entry(1, argv.as_ptr(), envp.as_ptr());
         }
@@ -91,7 +92,9 @@ fn start(_info: &'static ProcessInfo) -> i64 {
             Some(m) => i64::from(m(1, argv.as_ptr(), envp.as_ptr())),
             None => -1,
         }
-    }
+    };
+    files::close_stdio_pipes();
+    status
 }
 
 #[cfg(not(test))]
@@ -127,6 +130,7 @@ unsafe fn path<'a>(p: *const c_char) -> Result<&'a [u8], i32> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sys_exit(status: i32) -> ! {
+    files::close_stdio_pipes();
     silica_rt::exit(i64::from(status))
 }
 
@@ -329,7 +333,8 @@ fn read_fd(fd: i32, out: &mut [u8]) -> Result<i64, i32> {
             drop(o);
             p.read(out).map(|n| n as i64)
         }
-        Obj::PipeWrite(_) => Err(EBADF),
+        Obj::ShmPipeRead(p) => p.read(out).map(|n| n as i64),
+        Obj::PipeWrite(_) | Obj::ShmPipeWrite(_) => Err(EBADF),
         Obj::Empty | Obj::Log => Ok(0),
         Obj::File { f, pos, bulk, .. } => files::read_file(f, pos, bulk, out).map(|n| n as i64),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
@@ -349,7 +354,8 @@ fn write_fd(fd: i32, bytes: &[u8]) -> Result<i64, i32> {
             drop(o);
             p.write(bytes).map(|n| n as i64)
         }
-        Obj::PipeRead(_) | Obj::Empty => Err(EBADF),
+        Obj::ShmPipeWrite(p) => p.write(bytes).map(|n| n as i64),
+        Obj::PipeRead(_) | Obj::ShmPipeRead(_) | Obj::Empty => Err(EBADF),
         Obj::Log => {
             write_log(bytes);
             Ok(bytes.len() as i64)
@@ -572,7 +578,7 @@ pub unsafe extern "C" fn sys_fstat(fd: i32, stat: *mut Stat) -> i32 {
             Obj::File { f, .. } => files::stat_file(f)?,
             Obj::Dir { d, .. } => files::stat_dir(d)?,
             Obj::Names { .. } => files::Info { id: 0, dir: true, size: 0, modified_ns: 0 },
-            Obj::Empty | Obj::Log | Obj::Socket(_) | Obj::PipeRead(_) | Obj::PipeWrite(_) => {
+            Obj::Empty | Obj::Log | Obj::Socket(_) | Obj::PipeRead(_) | Obj::PipeWrite(_) | Obj::ShmPipeRead(_) | Obj::ShmPipeWrite(_) => {
                 files::Info { id: 0, dir: false, size: 0, modified_ns: 0 }
             }
         };

@@ -1,11 +1,14 @@
-//! Capability-scoped in-process byte pipes.
+//! Capability-scoped byte pipes: in-process futex rings and cross-process
+//! shared-memory stream rings.
 //!
-//! Each pipe is a bounded ring buffer paired with two futex sequence words
-//! (`read_seq` and `write_seq`). Uncontended reads and writes execute entirely
-//! in userspace with zero kernel syscalls; threads block on a futex only when
-//! the ring is empty (readers) or full (writers). Closing all write ends wakes
-//! blocked readers and yields EOF (`0`); closing all read ends wakes blocked
-//! writers and fails subsequent writes with `-EPIPE`.
+//! - **In-process pipes ([`Pipe`]):** bounded ring buffer paired with two futex
+//!   sequence words (`read_seq` and `write_seq`). Uncontended reads and writes
+//!   execute entirely in userspace with zero kernel syscalls; threads block on
+//!   a futex only when the ring is empty (readers) or full (writers).
+//! - **Cross-process shared-memory pipes ([`ShmReadEnd`], [`ShmWriteEnd`]):**
+//!   `silica_rt::ring::{StreamConsumer, StreamProducer}` over a lent `Frame`
+//!   paired with `readable` / `writable` `Notification`s. Zero-copy between
+//!   parent and child stdio, zero polling, and clean EOF delivery on close.
 
 use crate::errno::*;
 use crate::sync::Lock;
@@ -14,9 +17,15 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use silica_rt::mem::{Lent, OwnedObject, SharedMemory};
+use silica_rt::ring::{Read, STREAM_HEADER, StreamConsumer, StreamProducer};
+use silica_rt::slots;
+use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 
 /// Capacity of an in-process pipe ring buffer (16 KiB).
 pub const PIPE_CAPACITY: usize = 16 * 1024;
+/// Frame size in bits for a cross-process shared-memory stdio pipe (16 KiB).
+pub const SHM_PIPE_BITS: u8 = 14;
 
 /// Pure bounded byte ring and endpoint reference counts.
 pub struct PipeRing {
@@ -219,7 +228,7 @@ impl Pipe {
     }
 }
 
-/// Read end of a pipe; closing all descriptors to it marks readers gone.
+/// Read end of an in-process pipe; closing all descriptors marks readers gone.
 pub struct ReadEnd(Arc<Pipe>);
 
 impl ReadEnd {
@@ -234,7 +243,7 @@ impl Drop for ReadEnd {
     }
 }
 
-/// Write end of a pipe; closing all descriptors to it marks writers gone (EOF).
+/// Write end of an in-process pipe; closing all descriptors marks writers gone (EOF).
 pub struct WriteEnd(Arc<Pipe>);
 
 impl WriteEnd {
@@ -253,6 +262,211 @@ impl Drop for WriteEnd {
 pub fn pair() -> (ReadEnd, WriteEnd) {
     let pipe = Pipe::new(PIPE_CAPACITY);
     (ReadEnd(Arc::clone(&pipe)), WriteEnd(pipe))
+}
+
+// ---- Cross-process shared-memory stdio pipes --------------------------------
+
+/// Parse a launcher stdio pipe option value `<ring>:<readable>:<writable>`
+/// into grant offsets (`0..64`).
+pub fn parse_pipe_spec(spec: &str) -> Option<(u64, u64, u64)> {
+    let (r, rest) = spec.split_once(':')?;
+    let (rn, wn) = rest.split_once(':')?;
+    if wn.contains(':') {
+        return None;
+    }
+    let r = r.parse::<u64>().ok()?;
+    let rn = rn.parse::<u64>().ok()?;
+    let wn = wn.parse::<u64>().ok()?;
+    if r < 64 && rn < 64 && wn < 64 && r != rn && r != wn && rn != wn { Some((r, rn, wn)) } else { None }
+}
+
+/// Keeps the shared-memory mapping alive for the lifetime of the pipe end.
+#[allow(dead_code)]
+enum ShmBacking {
+    /// Owned frame allocated by the parent (`silica_spawn`).
+    Owned(SharedMemory),
+    /// Lent frame granted to the child (`stdin` / `stdout` / `stderr`).
+    Lent(Lent),
+}
+
+enum NoteCap {
+    Owned(OwnedObject),
+    Borrowed(Cap),
+}
+
+impl NoteCap {
+    fn cap(&self) -> Cap {
+        match self {
+            NoteCap::Owned(o) => o.cap(),
+            NoteCap::Borrowed(c) => *c,
+        }
+    }
+}
+
+/// Read end of a cross-process shared-memory byte pipe.
+pub struct ShmReadEnd {
+    _backing: ShmBacking,
+    consumer: StreamConsumer,
+    readable: NoteCap,
+    writable: NoteCap,
+}
+
+// SAFETY: `ShmReadEnd` is only accessed through `Lock<Obj>`, serializing all
+// calls to `StreamConsumer` while keeping `_backing` alive for its lifetime.
+unsafe impl Send for ShmReadEnd {}
+
+impl ShmReadEnd {
+    /// Allocate a fresh shared-memory pipe whose read end stays in this
+    /// process and whose capabilities `(frame, readable, writable)` are lent to
+    /// a child process via `silica.proc.Launcher::add_pipe`.
+    pub fn create() -> Result<(Self, Cap, Cap, Cap), i32> {
+        let mem = SharedMemory::new(SHM_PIPE_BITS).map_err(|_| ENOMEM)?;
+        let readable = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?;
+        let writable = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| ENOMEM)?;
+        let region = mem.shared();
+        let header = region.part(0, STREAM_HEADER).ok_or(EIO)?;
+        let data = region.part(STREAM_HEADER, region.len().saturating_sub(STREAM_HEADER)).ok_or(EIO)?;
+        let consumer = StreamConsumer::new(header, data).ok_or(EIO)?;
+        let frame_cap = mem.frame();
+        let r_cap = readable.cap();
+        let w_cap = writable.cap();
+        Ok((
+            Self { _backing: ShmBacking::Owned(mem), consumer, readable: NoteCap::Owned(readable), writable: NoteCap::Owned(writable) },
+            frame_cap,
+            r_cap,
+            w_cap,
+        ))
+    }
+
+    /// Attach to a lent shared-memory pipe granted at offsets `(ring, readable, writable)`.
+    pub fn attach(ring_grant: u64, readable_grant: u64, writable_grant: u64) -> Option<Self> {
+        let ring_cap = Cap(slots::FIRST_GRANT + ring_grant);
+        let info = sys::inspect_slot(slots::SPACE, ring_cap.0).ok()??;
+        if info.ty != ObjectType::Frame || info.bits < 12 {
+            return None;
+        }
+        let lent = Lent::map(ring_cap, info.bits, Rights(Rights::READ.0 | Rights::WRITE.0)).ok()?;
+        let region = lent.region();
+        let header = region.part(0, STREAM_HEADER)?;
+        let data = region.part(STREAM_HEADER, region.len().saturating_sub(STREAM_HEADER))?;
+        let consumer = StreamConsumer::new(header, data)?;
+        Some(Self {
+            _backing: ShmBacking::Lent(lent),
+            consumer,
+            readable: NoteCap::Borrowed(Cap(slots::FIRST_GRANT + readable_grant)),
+            writable: NoteCap::Borrowed(Cap(slots::FIRST_GRANT + writable_grant)),
+        })
+    }
+
+    /// Read bytes from the shared-memory stream into `out`, blocking on the
+    /// `readable` notification with zero polling until data arrives or EOF (`0`).
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, i32> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            match self.consumer.read(out) {
+                Ok(Read::Bytes(n)) => {
+                    if self.consumer.room_needed() {
+                        let _ = sys::signal(self.writable.cap());
+                    }
+                    return Ok(n);
+                }
+                Ok(Read::Closed(_)) => return Ok(0),
+                Err(_) => return Err(EIO),
+                Ok(Read::Empty) => {
+                    if self.consumer.sleep() {
+                        if sys::recv(self.readable.cap(), Wait::Forever).is_err() {
+                            return Ok(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ShmReadEnd {
+    fn drop(&mut self) {
+        let _ = sys::signal(self.writable.cap());
+    }
+}
+
+/// Write end of a cross-process shared-memory byte pipe.
+pub struct ShmWriteEnd {
+    _backing: ShmBacking,
+    producer: StreamProducer,
+    readable: NoteCap,
+    writable: NoteCap,
+    closed: bool,
+}
+
+// SAFETY: `ShmWriteEnd` is only accessed through `Lock<Obj>`, serializing all
+// calls to `StreamProducer` while keeping `_backing` alive for its lifetime.
+unsafe impl Send for ShmWriteEnd {}
+
+impl ShmWriteEnd {
+    /// Attach to a lent shared-memory pipe granted at offsets `(ring, readable, writable)`.
+    pub fn attach(ring_grant: u64, readable_grant: u64, writable_grant: u64) -> Option<Self> {
+        let ring_cap = Cap(slots::FIRST_GRANT + ring_grant);
+        let info = sys::inspect_slot(slots::SPACE, ring_cap.0).ok()??;
+        if info.ty != ObjectType::Frame || info.bits < 12 {
+            return None;
+        }
+        let lent = Lent::map(ring_cap, info.bits, Rights(Rights::READ.0 | Rights::WRITE.0)).ok()?;
+        let region = lent.region();
+        let header = region.part(0, STREAM_HEADER)?;
+        let data = region.part(STREAM_HEADER, region.len().saturating_sub(STREAM_HEADER))?;
+        let producer = StreamProducer::new(header, data)?;
+        Some(Self {
+            _backing: ShmBacking::Lent(lent),
+            producer,
+            readable: NoteCap::Borrowed(Cap(slots::FIRST_GRANT + readable_grant)),
+            writable: NoteCap::Borrowed(Cap(slots::FIRST_GRANT + writable_grant)),
+            closed: false,
+        })
+    }
+
+    /// Write all of `bytes` into the shared-memory stream, blocking on the
+    /// `writable` notification only when the ring is full.
+    pub fn write(&mut self, bytes: &[u8]) -> Result<usize, i32> {
+        if self.closed {
+            return Err(EPIPE);
+        }
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let mut done = 0;
+        while done < bytes.len() {
+            let n = self.producer.write(&bytes[done..]);
+            if n > 0 {
+                done += n;
+                if self.producer.wake_needed() {
+                    let _ = sys::signal(self.readable.cap());
+                }
+                continue;
+            }
+            if self.producer.sleep_for_room() && sys::recv(self.writable.cap(), Wait::Forever).is_err() {
+                return if done > 0 { Ok(done) } else { Err(EPIPE) };
+            }
+        }
+        Ok(done)
+    }
+
+    /// Mark the stream cleanly closed (EOF) and wake any sleeping reader.
+    pub fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            self.producer.close(0);
+            let _ = sys::signal(self.readable.cap());
+        }
+    }
+}
+
+impl Drop for ShmWriteEnd {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 #[cfg(test)]
@@ -339,5 +553,17 @@ mod tests {
         drop(r2);
         assert_eq!(w2.pipe().write(b"nope"), Err(EPIPE));
         assert_eq!(w2.pipe().write(b""), Err(EPIPE));
+    }
+
+    #[test]
+    fn parse_shm_pipe_specs() {
+        assert_eq!(parse_pipe_spec("26:27:28"), Some((26, 27, 28)));
+        assert_eq!(parse_pipe_spec("0:1:2"), Some((0, 1, 2)));
+        assert_eq!(parse_pipe_spec("26:26:28"), None);
+        assert_eq!(parse_pipe_spec("64:1:2"), None);
+        assert_eq!(parse_pipe_spec("1:2"), None);
+        assert_eq!(parse_pipe_spec("1:2:3:4"), None);
+        assert_eq!(parse_pipe_spec("a:b:c"), None);
+        assert_eq!(parse_pipe_spec(""), None);
     }
 }

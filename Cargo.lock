@@ -42,6 +42,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "browsercheck"
+version = "0.0.0"
+dependencies = [
+ "silica-browser",
+ "silica-idl-rt",
+ "silica-proc",
+ "silica-protocols",
+ "silica-rt",
+ "silica-tls",
+]
+
+[[package]]
 name = "compositor"
 version = "0.0.0"
 dependencies = [
@@ -469,6 +481,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-browser"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-net",
+ "silica-proc",
+ "silica-protocols",
+ "silica-rt",
+ "silica-sdk",
+ "silica-tls",
+ "silica-ui",
+]
+
+[[package]]
 name = "silica-crypto"
 version = "0.0.0"
 dependencies = [
@@ -575,6 +601,8 @@ version = "0.0.0"
 dependencies = [
  "libsys",
  "silica-formats",
+ "silica-idl-rt",
+ "silica-protocols",
  "silica-rt",
 ]
 

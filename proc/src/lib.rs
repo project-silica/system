@@ -19,6 +19,7 @@ use silica_rt::ipc::{free_slot, release_slot};
 use silica_rt::mem::{self, Object};
 use silica_rt::{PROCESS_MAGIC, ProcessInfo, slots};
 
+pub mod launcher;
 pub mod root;
 
 /// Where a child finds its start-up record.
