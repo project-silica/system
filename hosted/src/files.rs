@@ -17,6 +17,7 @@
 //! the program's log (standard output and error), a file, a directory, `/`.
 
 use crate::errno::*;
+use crate::pipe::{self, ReadEnd, WriteEnd};
 use crate::sync::Lock;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -25,9 +26,10 @@ use alloc::vec::Vec;
 use silica_idl_rt::{CallError, TransportError};
 use silica_protocols::fs::directory::{self as dir, EntryKind, Error as DirError};
 use silica_protocols::fs::file::{self as file, Error as FileError};
-use silica_rt::ipc::{Channel, Handle};
+use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
+use silica_rt::mem::Memory;
 use silica_rt::slots;
-use silica_rt::sys::Cap;
+use silica_rt::sys::{self, Cap, Rights};
 
 pub type Dir = dir::Client<Channel, Handle>;
 pub type File = file::Client<Channel, Handle>;
@@ -38,6 +40,8 @@ const WRITE: u32 = 2;
 const ALL: u32 = 0x1f;
 /// The most a message carries of a file's bytes.
 pub const CHUNK: usize = 4096;
+/// Size of the per-file lent frame for bulk `read_frame` / `write_frame` I/O (64 KiB).
+const BULK_BITS: u8 = 16;
 
 pub const O_ACCMODE: i32 = 3;
 pub const O_RDONLY: i32 = 0;
@@ -57,6 +61,7 @@ pub enum Obj {
         f: File,
         pos: u64,
         append: bool,
+        bulk: Option<Memory>,
     },
     Dir {
         d: Dir,
@@ -71,6 +76,10 @@ pub enum Obj {
     },
     /// A TCP socket (`net`).
     Socket(crate::net::Socket),
+    /// Read end of an in-process byte pipe (`pipe`).
+    PipeRead(ReadEnd),
+    /// Write end of an in-process byte pipe (`pipe`).
+    PipeWrite(WriteEnd),
 }
 
 pub type Fd = Arc<Lock<Obj>>;
@@ -136,9 +145,131 @@ pub fn dup(fd: i32) -> Result<i32, i32> {
 }
 
 pub fn close(fd: i32) -> Result<(), i32> {
-    let mut fds = FDS.lock();
-    let slot = usize::try_from(fd).ok().and_then(|i| fds.get_mut(i)).ok_or(EBADF)?;
-    slot.take().map(drop).ok_or(EBADF)
+    let taken = {
+        let mut fds = FDS.lock();
+        let slot = usize::try_from(fd).ok().and_then(|i| fds.get_mut(i)).ok_or(EBADF)?;
+        slot.take().ok_or(EBADF)?
+    };
+    drop(taken);
+    Ok(())
+}
+
+/// Create an in-process capability-scoped byte pipe: `(read_fd, write_fd)`.
+pub fn pipe() -> (i32, i32) {
+    let (r, w) = pipe::pair();
+    let rfd = add(Obj::PipeRead(r));
+    let wfd = add(Obj::PipeWrite(w));
+    (rfd, wfd)
+}
+
+/// Derive a temporary capability copy with `rights`, owned by a `Handle`.
+fn lend_cap(cap: Cap, rights: Rights) -> Option<Handle> {
+    let slot = free_slot()?;
+    if sys::cap_derive(slots::SPACE, slot, cap, rights, 0).is_err() {
+        release_slot(slot);
+        return None;
+    }
+    Some(Handle::new(Cap(slot)))
+}
+
+/// Read from an open file into `out`, using a reused 64 KiB lent `Frame`
+/// (`silica.fs.File::read_frame`) when `out.len() > CHUNK` and falling back
+/// cleanly to 4 KiB IPC `read` for small reads or if frame allocation fails.
+pub fn read_file(f: &mut File, pos: &mut u64, bulk: &mut Option<Memory>, out: &mut [u8]) -> Result<usize, i32> {
+    if out.is_empty() {
+        return Ok(0);
+    }
+    let mut done = 0;
+    while done < out.len() {
+        let rem = out.len() - done;
+        if rem > CHUNK {
+            if bulk.is_none() {
+                *bulk = Memory::new(BULK_BITS).ok();
+            }
+            if let Some(mem) = bulk.as_ref()
+                && let Some(frame) = lend_cap(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0))
+            {
+                let n = rem.min(mem.len());
+                let got = (f.read_frame(*pos, frame, 0, n as u32).map_err(file_error)?.read as usize).min(n);
+                if got == 0 {
+                    break;
+                }
+                mem.shared().read_bytes(0, &mut out[done..done + got]);
+                *pos += got as u64;
+                done += got;
+                if got < n {
+                    break;
+                }
+                continue;
+            }
+        }
+        let want = rem.min(CHUNK) as u32;
+        let r = f.read(*pos, want).map_err(file_error)?;
+        let got = r.data.len().min(rem);
+        if got == 0 {
+            break;
+        }
+        out[done..done + got].copy_from_slice(&r.data[..got]);
+        *pos += got as u64;
+        done += got;
+        if got < want as usize {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+/// Write `bytes` to an open file, using a reused 64 KiB lent `Frame`
+/// (`silica.fs.File::write_frame`) when `bytes.len() > CHUNK` and falling back
+/// cleanly to 4 KiB IPC `write` for small writes or if frame allocation fails.
+pub fn write_file(f: &mut File, pos: &mut u64, append: bool, bulk: &mut Option<Memory>, bytes: &[u8]) -> Result<usize, i32> {
+    if append {
+        *pos = stat_file(f)?.size;
+    }
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    let mut done = 0;
+    while done < bytes.len() {
+        let rem = bytes.len() - done;
+        if rem > CHUNK {
+            if bulk.is_none() {
+                *bulk = Memory::new(BULK_BITS).ok();
+            }
+            if let Some(mem) = bulk.as_ref()
+                && let Some(frame) = lend_cap(mem.frame(), Rights::READ)
+            {
+                let n = rem.min(mem.len());
+                mem.shared().write_bytes(0, &bytes[done..done + n]);
+                let w = (f.write_frame(*pos, frame, 0, n as u32).map_err(file_error)?.written as usize).min(n);
+                *pos += w as u64;
+                done += w;
+                if w == 0 {
+                    break;
+                }
+                continue;
+            }
+        }
+        let end = (done + CHUNK).min(bytes.len());
+        let w = f.write(*pos, &bytes[done..end]).map_err(file_error)?.written as usize;
+        *pos += w as u64;
+        done += w;
+        if w == 0 {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+/// Resize an open file descriptor via `silica.fs.File::truncate`.
+pub fn truncate(fd: i32, size: u64) -> Result<(), i32> {
+    let f = get(fd)?;
+    let mut o = f.lock();
+    match &mut *o {
+        Obj::File { f, .. } => f.truncate(size).map(drop).map_err(file_error),
+        Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
+        Obj::Empty | Obj::Log | Obj::Socket(_) | Obj::PipeRead(_) | Obj::PipeWrite(_) => Err(EINVAL),
+    }
 }
 
 pub fn dir_error(e: CallError<DirError>) -> i32 {
@@ -211,41 +342,125 @@ impl Base {
     }
 }
 
-/// Walk `path` to the directory its last name is in: that directory and
-/// the name (`None` when the path names the directory itself).
-pub fn walk(path: &[u8]) -> Result<(Base, Option<String>), i32> {
+/// Result of lexically normalizing a path against the granted-directory model.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Normalized<'a> {
+    /// `/` itself: lists the granted directory names.
+    RootList,
+    /// Relative to the default granted directory (`cwd`), with components under it.
+    Relative(Vec<&'a str>),
+    /// Absolute under `/<grant>/...`, with grant name and components under it.
+    Absolute { grant: &'a str, parts: Vec<&'a str> },
+}
+
+/// Lexically normalize `path`, rejecting invalid UTF-8 (`EINVAL`) and any `..`
+/// that would escape a granted directory root (`EACCES`).
+pub fn normalize_path(path: &[u8]) -> Result<Normalized<'_>, i32> {
     let path = core::str::from_utf8(path).map_err(|_| EINVAL)?;
-    let mut names: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                // Never above where the path starts: the granted directory
-                // (or, for an absolute path, its name under `/`).
-                if names.pop().is_none() {
-                    return Err(EACCES);
+    if path.starts_with('/') {
+        let mut names: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    // Never escape above a granted directory (`/work/..`) or `/`.
+                    if names.len() <= 1 {
+                        return Err(EACCES);
+                    }
+                    names.pop();
                 }
+                n => names.push(n),
             }
-            n => names.push(n),
         }
-    }
-    let mut base = if path.starts_with('/') {
         if names.is_empty() {
-            return Ok((Base::Names, None));
+            Ok(Normalized::RootList)
+        } else {
+            let grant = names.remove(0);
+            Ok(Normalized::Absolute { grant, parts: names })
         }
-        let first = names.remove(0);
-        let dirs = DIRS.lock();
-        Base::Granted(dirs.iter().find(|d| d.0 == first).map(|d| d.1).ok_or(ENOENT)?)
     } else {
-        Base::Granted(CWD.lock().ok_or(ENOENT)?)
-    };
-    let Some(last) = names.pop() else { return Ok((base, None)) };
-    for n in names {
+        let mut names: Vec<&str> = Vec::new();
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    // Never escape above the default granted directory.
+                    if names.pop().is_none() {
+                        return Err(EACCES);
+                    }
+                }
+                n => names.push(n),
+            }
+        }
+        Ok(Normalized::Relative(names))
+    }
+}
+
+fn walk_from(root: Cap, parents: &[&str]) -> Result<Base, i32> {
+    let mut base = Base::Granted(root);
+    for &n in parents {
         let Some(mut d) = base.client() else { return Err(ENOENT) };
         let next = d.open_dir(n, ALL).map_err(dir_error)?.dir;
         base = Base::Opened(next);
     }
+    Ok(base)
+}
+
+/// Walk `path` to the directory its last name is in: that directory and
+/// the name (`None` when the path names the directory itself).
+pub fn walk(path: &[u8]) -> Result<(Base, Option<String>), i32> {
+    let (root, mut parts) = match normalize_path(path)? {
+        Normalized::RootList => return Ok((Base::Names, None)),
+        Normalized::Absolute { grant, parts } => {
+            let dirs = DIRS.lock();
+            let cap = dirs.iter().find(|d| d.0 == grant).map(|d| d.1).ok_or(ENOENT)?;
+            (cap, parts)
+        }
+        Normalized::Relative(parts) => (CWD.lock().ok_or(ENOENT)?, parts),
+    };
+    let Some(last) = parts.pop() else { return Ok((Base::Granted(root), None)) };
+    let base = walk_from(root, &parts)?;
     Ok((base, Some(String::from(last))))
+}
+
+fn resolve_for_rename(p: &[u8]) -> Result<(Cap, Vec<&str>), i32> {
+    match normalize_path(p)? {
+        Normalized::RootList => Err(EACCES),
+        Normalized::Absolute { grant, parts } => {
+            let dirs = DIRS.lock();
+            let cap = dirs.iter().find(|d| d.0 == grant).map(|d| d.1).ok_or(EACCES)?;
+            Ok((cap, parts))
+        }
+        Normalized::Relative(parts) => Ok((CWD.lock().ok_or(EACCES)?, parts)),
+    }
+}
+
+/// Rename `old_path` to `new_path` strictly within granted directory
+/// capabilities: rejects `..` escape (`EACCES`), ungranted roots (`EACCES`),
+/// renaming a grant root itself (`EACCES`), and moving across different
+/// granted roots (`EXDEV`).
+pub fn rename(old_path: &[u8], new_path: &[u8]) -> Result<(), i32> {
+    let (old_root, mut old_parts) = resolve_for_rename(old_path)?;
+    let (new_root, mut new_parts) = resolve_for_rename(new_path)?;
+    let Some(old_name) = old_parts.pop() else { return Err(EACCES) };
+    let Some(new_name) = new_parts.pop() else { return Err(EACCES) };
+    if old_root != new_root {
+        return Err(EXDEV);
+    }
+    if old_parts == new_parts {
+        let parent = walk_from(old_root, &old_parts)?;
+        let Some(mut d) = parent.client() else { return Err(EACCES) };
+        return d.rename(old_name, new_name).map(drop).map_err(dir_error);
+    }
+    let old_parent = walk_from(old_root, &old_parts)?;
+    let new_parent = walk_from(new_root, &new_parts)?;
+    let to_handle = match new_parent {
+        Base::Opened(h) => h,
+        Base::Granted(cap) => lend_cap(cap, Rights(Rights::WRITE.0 | Rights::GRANT.0)).ok_or(EMFILE)?,
+        Base::Names => return Err(EACCES),
+    };
+    let Some(mut old_dir) = old_parent.client() else { return Err(EACCES) };
+    old_dir.rename_to(old_name, to_handle, new_name).map(drop).map_err(dir_error)
 }
 
 /// Open `path` as `open(2)` would, with the flags the hosted ABI defines.
@@ -282,7 +497,7 @@ pub fn open(path: &[u8], flags: i32) -> Result<i32, i32> {
     if flags & O_TRUNC != 0 && acc != O_RDONLY {
         f.truncate(0).map_err(file_error)?;
     }
-    Ok(add(Obj::File { f, pos: 0, append: flags & O_APPEND != 0 }))
+    Ok(add(Obj::File { f, pos: 0, append: flags & O_APPEND != 0, bulk: None }))
 }
 
 /// What `stat` reports.
@@ -367,5 +582,48 @@ pub fn entries(obj: &mut Obj) -> Result<&mut VecDeque<Entry>, i32> {
             Ok(pending)
         }
         _ => Err(ENOTDIR),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn normalize_relative_and_escape() {
+        assert_eq!(normalize_path(b""), Ok(Normalized::Relative(vec![])));
+        assert_eq!(normalize_path(b"."), Ok(Normalized::Relative(vec![])));
+        assert_eq!(normalize_path(b"a/b/../c"), Ok(Normalized::Relative(vec!["a", "c"])));
+        assert_eq!(normalize_path(b"../escape"), Err(EACCES));
+        assert_eq!(normalize_path(b"a/../../escape"), Err(EACCES));
+        assert_eq!(normalize_path(b".."), Err(EACCES));
+    }
+
+    #[test]
+    fn normalize_absolute_and_escape() {
+        assert_eq!(normalize_path(b"/"), Ok(Normalized::RootList));
+        assert_eq!(normalize_path(b"///."), Ok(Normalized::RootList));
+        assert_eq!(normalize_path(b"/work"), Ok(Normalized::Absolute { grant: "work", parts: vec![] }));
+        assert_eq!(normalize_path(b"/work/sub/../file.txt"), Ok(Normalized::Absolute { grant: "work", parts: vec!["file.txt"] }));
+        // Escaping a granted root (`/work/..` or `/work/../ro/x`) must fail EACCES.
+        assert_eq!(normalize_path(b"/.."), Err(EACCES));
+        assert_eq!(normalize_path(b"/work/.."), Err(EACCES));
+        assert_eq!(normalize_path(b"/work/../ro/readme.txt"), Err(EACCES));
+        assert_eq!(normalize_path(b"/work/a/../../ro/readme.txt"), Err(EACCES));
+    }
+
+    #[test]
+    fn normalize_invalid_utf8() {
+        assert_eq!(normalize_path(&[0xff, 0xfe]), Err(EINVAL));
+    }
+
+    #[test]
+    fn rename_rejects_escape_and_ungranted() {
+        assert_eq!(rename(b"out.txt", b"../escape"), Err(EACCES));
+        assert_eq!(rename(b"../escape", b"out.txt"), Err(EACCES));
+        assert_eq!(rename(b"/work/a", b"/work/../ro/b"), Err(EACCES));
+        assert_eq!(rename(b"/", b"/work/b"), Err(EACCES));
+        assert_eq!(rename(b"/ungranted/a", b"/ungranted/b"), Err(EACCES));
     }
 }

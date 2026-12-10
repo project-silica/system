@@ -24,6 +24,29 @@ pub struct Import {
     pub ty: u32,
 }
 
+#[derive(Clone, Debug)]
+pub struct TableImport {
+    pub module: String,
+    pub name: String,
+    pub table: Table,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryImport {
+    pub module: String,
+    pub name: String,
+    pub min: u32,
+    pub max: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalImport {
+    pub module: String,
+    pub name: String,
+    pub ty: ValType,
+    pub mutable: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternKind {
     Func,
@@ -87,6 +110,9 @@ pub struct Data {
 pub struct Module {
     pub types: Vec<FuncType>,
     pub imports: Vec<Import>,
+    pub table_imports: Vec<TableImport>,
+    pub memory_imports: Vec<MemoryImport>,
+    pub global_imports: Vec<GlobalImport>,
     /// Every function's type (an index into `types`): the imported ones
     /// first.
     pub funcs: Vec<u32>,
@@ -94,8 +120,8 @@ pub struct Module {
     /// imports).
     pub bodies: Vec<Body>,
     pub tables: Vec<Table>,
-    /// The memory's least and most pages.
-    pub memory: Option<(u32, Option<u32>)>,
+    /// Each memory's least and most pages (imported ones first).
+    pub memories: Vec<(u32, Option<u32>)>,
     pub globals: Vec<Global>,
     pub exports: Vec<Export>,
     pub start: Option<u32>,
@@ -163,7 +189,31 @@ impl Module {
                                 m.imports.push(Import { module, name, ty });
                                 m.funcs.push(ty);
                             }
-                            1..=3 => return Err(Error::Unsupported("importing a table, memory or global")),
+                            1 => {
+                                let elem = s.valtype()?;
+                                if !matches!(elem, ValType::FuncRef | ValType::ExternRef) {
+                                    return Err(Error::Malformed("table element type"));
+                                }
+                                let (min, max) = limits(&mut s, u32::MAX)?;
+                                let table = Table { elem, min, max };
+                                m.table_imports.push(TableImport { module, name, table });
+                                m.tables.push(table);
+                            }
+                            2 => {
+                                let (min, max) = limits(&mut s, MOST_PAGES)?;
+                                m.memory_imports.push(MemoryImport { module, name, min, max });
+                                m.memories.push((min, max));
+                            }
+                            3 => {
+                                let ty = s.valtype()?;
+                                let mutable = match s.byte()? {
+                                    0 => false,
+                                    1 => true,
+                                    _ => return Err(Error::Malformed("global mutability")),
+                                };
+                                m.global_imports.push(GlobalImport { module, name, ty, mutable });
+                                m.globals.push(Global { ty, mutable, init: Const::Value(0) });
+                            }
                             _ => return Err(Error::Malformed("import kind")),
                         }
                     }
@@ -190,10 +240,7 @@ impl Module {
                 }
                 5 => {
                     for _ in 0..count(&mut s)? {
-                        if m.memory.is_some() {
-                            return Err(Error::Invalid("multiple memories"));
-                        }
-                        m.memory = Some(limits(&mut s, MOST_PAGES)?);
+                        m.memories.push(limits(&mut s, MOST_PAGES)?);
                     }
                 }
                 6 => {
@@ -222,7 +269,7 @@ impl Module {
                         let n = match kind {
                             ExternKind::Func => m.funcs.len(),
                             ExternKind::Table => m.tables.len(),
-                            ExternKind::Memory => m.memory.iter().len(),
+                            ExternKind::Memory => m.memories.len(),
                             ExternKind::Global => m.globals.len(),
                         };
                         if index as usize >= n {
@@ -276,7 +323,7 @@ impl Module {
                             _ => return Err(Error::Malformed("data segment kind")),
                         };
                         if let Mode::Active { index, .. } = mode
-                            && (index != 0 || m.memory.is_none())
+                            && index as usize >= m.memories.len()
                         {
                             return Err(Error::Invalid("data segment for no memory"));
                         }
@@ -319,6 +366,16 @@ impl Module {
     /// The function exported as `name`.
     pub fn export_func(&self, name: &str) -> Option<u32> {
         self.exports.iter().find(|e| e.kind == ExternKind::Func && e.name == name).map(|e| e.index)
+    }
+
+    /// The first memory's least and most pages, if any.
+    pub fn memory(&self) -> Option<(u32, Option<u32>)> {
+        self.memories.first().copied()
+    }
+
+    /// Whether this module imports any table, memory, or global.
+    pub fn has_non_func_imports(&self) -> bool {
+        !self.table_imports.is_empty() || !self.memory_imports.is_empty() || !self.global_imports.is_empty()
     }
 
     /// Function `f`'s type.

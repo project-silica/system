@@ -1,37 +1,41 @@
-//! The WASI host: runs one WebAssembly program, given as a frame, with
-//! the interfaces of WASI 0.2 (Preview 2) its imports name, each in the
-//! form the component model's canonical ABI lowers it to (a module built
-//! against WASI 0.2's WIT imports `wasi:filesystem/types@0.2.0`'s
-//! `[method]descriptor.open-at`, and so on).
+//! The WASI host: runs one WebAssembly program (either a WASI 0.2 Component
+//! Model binary or a lowered core WebAssembly module), given as a frame, with
+//! the interfaces of WASI 0.2 (Preview 2) its imports name.
 //!
-//! Every resource the program holds is one of this program's
-//! capabilities, and nothing else reaches it: a WASI directory is a
-//! `silica.fs.Directory` its parent granted (a preopen) or one opened
-//! through one, a file one opened through those, a stream a view of a
-//! file or of this program's log. A path is walked one name at a time
-//! from the directory it is opened at and never above it: `..` past it
-//! and absolute paths are `not-permitted`. When its parent revokes a
-//! grant, every resource made through it fails (`access`): there is
-//! nothing here to keep it working. The program's memory, stack and
-//! calls are bounded (`silica_wasm::Limits`) by what this program was
+//! Every resource the program holds is one of this program's capabilities,
+//! and nothing else reaches it: a WASI directory is a `silica.fs.Directory`
+//! its parent granted (a preopen) or one opened through one, a file one
+//! opened through those, a stream a view of a file, a granted ring frame,
+//! a granted socket, or this program's log. A path is walked one name at a
+//! time from the directory it is opened at and never above it: `..` past it
+//! and absolute paths are `not-permitted`. When its parent revokes a grant,
+//! every resource made through it fails (`access`). Network operations
+//! (`wasi:sockets/*`) are default-deny (`access-denied`) unless `tcp=` or
+//! `dns=` capabilities are explicitly granted. The program's memory, stack
+//! and calls are bounded (`silica_wasm::Limits`) by what this program was
 //! given.
 //!
 //! Options:
 //! - `module=<grant>`: the program, a frame (zeros may follow it).
 //! - `dirs=<name>:<grant>[:r],...`: the directories, preopened under those
-//!   names, in that order; `:r` where the grant is to read only (the
-//!   descriptor's flags say so, and opening it to write is refused).
+//!   names, in that order; `:r` where the grant is to read only.
+//! - `stdin=<grant>` / `stdout=<grant>` / `stderr=<grant>`: optional
+//!   shared-memory `silica_rt::ring` frames for stdio pipes.
+//! - `tcp=<grant>` / `dns=<grant>`: optional `silica.net.Tcp` and
+//!   `silica.net.Dns` capabilities for `wasi:sockets/*`.
+//! - `env=<key>=<value>`: explicit environment variables passed to
+//!   `wasi:cli/environment::get-environment` (internal host options are never
+//!   exposed).
 //! - `args=<a>,<b>,...`: its arguments, after its name (`name=`, else
 //!   `main`).
-//! - `pages=<n>`: the most 64 KiB pages its memory may have (256), held
-//!   from the start: the memory this program was given must hold them.
+//! - `pages=<n>`: the most 64 KiB pages its memory may have (256).
 //!
-//! The program's environment is this program's options. It ends with the
-//! status it exits with (`wasi:cli/exit`), 0 when it returns, 1 when its
-//! `run` says it failed, 3 when it traps (the log says why), 2 when it
-//! cannot be run at all.
+//! It ends with the status it exits with (`wasi:cli/exit`), 0 when it
+//! returns, 1 when its `run` says it failed, 3 when it traps (the log says
+//! why), 2 when it cannot be run at all.
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 
@@ -40,7 +44,7 @@ use alloc::vec;
 use silica_rt::mem::Lent;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_wasm::{Limits, Machine, Module, Trap};
+use silica_wasm::{Component, ComponentInstance, Limits, Machine, Module, Trap, is_component};
 use wasi::host;
 
 silica_rt::main!(main);
@@ -70,6 +74,46 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         b.truncate(n);
         b
     };
+    let pages = silica_rt::option("pages").and_then(|p| p.parse().ok()).unwrap_or(256);
+    let limits = Limits { memory_pages: pages, ..Limits::default() };
+
+    if is_component(&bytes) {
+        let component = match Component::parse(&bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                println!("wasi: {name}: not a component this host runs: {e}");
+                return 2;
+            }
+        };
+        drop(bytes);
+        let mut host = host::Host::new_for_component(name);
+        let mut inst = match ComponentInstance::new(&component, limits, &mut host) {
+            Ok(i) => i,
+            Err(e) => {
+                println!("wasi: {name}: component cannot be instantiated: {e}");
+                return 2;
+            }
+        };
+        for (import, why) in inst.missing() {
+            println!("wasi: {name}: imports {import}, which this host does not provide ({why}): calling it traps");
+        }
+        let Some(entry) = inst.find_wasi_run() else {
+            println!("wasi: {name}: component exports no wasi:cli/run entry");
+            return 2;
+        };
+        let result = inst.start(&mut host).and_then(|()| inst.invoke(&mut host, entry, &[]));
+        host.finish();
+        return match result {
+            Ok(r) if r.first().is_some_and(|&v| v as u32 != 0) => 1,
+            Ok(_) => 0,
+            Err(Trap::Exit(s)) => s as i64,
+            Err(t) => {
+                println!("wasi: {name}: trapped: {t}{}", host.why());
+                3
+            }
+        };
+    }
+
     let module = match Module::parse(&bytes) {
         Ok(m) => Arc::new(m),
         Err(e) => {
@@ -78,8 +122,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     };
     drop(bytes);
-    let pages = silica_rt::option("pages").and_then(|p| p.parse().ok()).unwrap_or(256);
-    let limits = Limits { memory_pages: pages, ..Limits::default() };
     let mut machine = match Machine::new(module.clone(), limits) {
         Ok(m) => m,
         Err(e) => {
@@ -101,7 +143,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         return 2;
     };
     let result = machine.start(&mut host).and_then(|()| machine.invoke(&mut host, entry, &[]));
-    host.flush();
+    host.finish();
     match result {
         Ok(r) if run.is_some() && r.first().is_some_and(|&v| v as u32 != 0) => 1,
         Ok(_) => 0,

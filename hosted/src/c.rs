@@ -41,6 +41,11 @@ pub extern "C" fn silica_sync(fd: c_int) -> c_int {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn silica_truncate(fd: c_int, size: u64) -> c_int {
+    files::truncate(fd, size).map_or_else(|e| -e, |()| 0)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_mkdir(path: *const c_char) -> c_int {
     // SAFETY: the caller's string.
     unsafe { crate::sys_mkdir(path, 0o755) }
@@ -50,6 +55,32 @@ pub unsafe extern "C" fn silica_mkdir(path: *const c_char) -> c_int {
 pub unsafe extern "C" fn silica_remove(path: *const c_char) -> c_int {
     // SAFETY: the caller's string.
     unsafe { crate::sys_unlink(path) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silica_rename(old_path: *const c_char, new_path: *const c_char) -> c_int {
+    if old_path.is_null() || new_path.is_null() {
+        return -EFAULT;
+    }
+    // SAFETY: the caller passes NUL-terminated C strings.
+    let old = unsafe { CStr::from_ptr(old_path) }.to_bytes();
+    // SAFETY: the caller passes NUL-terminated C strings.
+    let new = unsafe { CStr::from_ptr(new_path) }.to_bytes();
+    files::rename(old, new).map_or_else(|e| -e, |()| 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silica_pipe(fds: *mut c_int) -> c_int {
+    if fds.is_null() {
+        return -EFAULT;
+    }
+    let (r, w) = files::pipe();
+    // SAFETY: the caller passes a writable 2-element `int` array.
+    unsafe {
+        fds.write(r);
+        fds.add(1).write(w);
+    }
+    0
 }
 
 /// `struct silica_stat`.
@@ -188,6 +219,7 @@ pub extern "C" fn silica_exit(status: c_int) -> ! {
 /// `std` too) calls. Counted byte by byte with reads the compiler may not
 /// turn back into a call to `strlen`: written with `CStr` it was itself,
 /// and every program spun in it at its first option.
+#[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn strlen(s: *const c_char) -> usize {
     let mut n = 0;

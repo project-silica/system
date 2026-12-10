@@ -6,6 +6,7 @@
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "silica")]
 use silica_rt::sys;
 
 pub struct Lock<T> {
@@ -26,7 +27,10 @@ impl<T> Lock<T> {
 
     pub fn lock(&self) -> Guard<'_, T> {
         while self.held.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            #[cfg(target_os = "silica")]
             sys::yield_now();
+            #[cfg(not(target_os = "silica"))]
+            core::hint::spin_loop();
         }
         Guard(self)
     }

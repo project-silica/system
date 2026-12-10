@@ -52,8 +52,10 @@
 #![deny(unsafe_code)]
 
 pub mod client;
+pub mod dns;
 pub mod service;
 pub mod tcp;
+pub mod udp;
 
 include!(concat!(env!("OUT_DIR"), "/silica_net_device.rs"));
 

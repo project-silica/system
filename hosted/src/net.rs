@@ -546,16 +546,53 @@ pub unsafe fn getsockopt(fd: i32, level: i32, name: i32, v: *mut u8, len: *mut u
     Ok(())
 }
 
+/// Control a socket descriptor.
+///
+/// Only `FIONBIO` on a TCP socket is permitted: unmodified Rust `std`'s Hermit
+/// PAL (`library/std/src/sys/net/connection/socket/hermit.rs`,
+/// `Socket::set_nonblocking`) sets non-blocking mode through `ioctl(fd, FIONBIO, &val)`.
+/// Every other opcode and every non-socket descriptor fails with `-ENOSYS`
+/// (Zero Shadow-POSIX invariant, `spec/INVARIANTS.md` §3).
+///
 /// # Safety
 /// `arg` points to an `i32` for `FIONBIO`.
 pub unsafe fn ioctl(fd: i32, cmd: i32, arg: *mut u8) -> Result<(), i32> {
-    if cmd != FIONBIO || arg.is_null() {
-        return Err(EINVAL);
+    if cmd != FIONBIO {
+        return Err(ENOSYS);
     }
-    // SAFETY: as the caller promised.
+    let Ok(f) = files::get(fd) else {
+        return Err(ENOSYS);
+    };
+    let mut o = f.lock();
+    let Obj::Socket(s) = &mut *o else {
+        return Err(ENOSYS);
+    };
+    if arg.is_null() {
+        return Err(EFAULT);
+    }
+    // SAFETY: as the caller promised, `arg` points to a readable `i32`.
     let on = unsafe { (arg as *const i32).read_unaligned() } != 0;
-    with(&socket_of(fd)?, |s| {
-        s.nonblocking = on;
-        Ok(())
-    })
+    s.nonblocking = on;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ioctl_rejects_non_fionbio_and_non_socket() {
+        let mut arg: i32 = 1;
+        let ptr = (&raw mut arg).cast::<u8>();
+        // Non-FIONBIO opcode (e.g. TCGETS = 0x5401) must always fail -ENOSYS.
+        // SAFETY: `ptr` points to a valid `i32`.
+        assert_eq!(unsafe { ioctl(1, 0x5401, ptr) }, Err(ENOSYS));
+        // SAFETY: null pointer with non-FIONBIO opcode still fails -ENOSYS.
+        assert_eq!(unsafe { ioctl(0, 0x5401, core::ptr::null_mut()) }, Err(ENOSYS));
+        // FIONBIO on a non-socket descriptor must fail -ENOSYS.
+        let fd = files::add(Obj::Log);
+        // SAFETY: `ptr` points to a valid `i32`.
+        assert_eq!(unsafe { ioctl(fd, FIONBIO, ptr) }, Err(ENOSYS));
+        let _ = files::close(fd);
+    }
 }

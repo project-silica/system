@@ -35,12 +35,14 @@ extern "C" {
 #define SILICA_EACCES 13
 #define SILICA_EFAULT 14
 #define SILICA_EEXIST 17
+#define SILICA_EXDEV 18
 #define SILICA_ENOTDIR 20
 #define SILICA_EISDIR 21
 #define SILICA_EINVAL 22
 #define SILICA_EMFILE 24
 #define SILICA_ENOSPC 28
 #define SILICA_EROFS 30
+#define SILICA_EPIPE 32
 #define SILICA_ENOSYS 38
 #define SILICA_ENOTEMPTY 39
 #define SILICA_ETIMEDOUT 110
@@ -79,14 +81,19 @@ intptr_t silica_read(int fd, void *buf, size_t len);
 intptr_t silica_write(int fd, const void *buf, size_t len);
 int64_t silica_seek(int fd, int64_t offset, int whence);
 int silica_sync(int fd);
+int silica_truncate(int fd, uint64_t size);
 int silica_close(int fd);
 int silica_mkdir(const char *path);
 /* A file, or an empty directory. */
 int silica_remove(const char *path);
+/* Move an entry within a granted directory capability. */
+int silica_rename(const char *old_path, const char *new_path);
 int silica_stat(const char *path, struct silica_stat *out);
 /* The next entry of a directory opened with SILICA_O_DIRECTORY: 1, or 0
  * at its end. */
 int silica_next_entry(int fd, struct silica_entry *out);
+/* An in-process capability-scoped byte pipe: fds[0] reads, fds[1] writes. */
+int silica_pipe(int fds[2]);
 
 /* Threads: they share the program's one scheduling context. A thread's
  * function must return for silica_thread_join to come back. */

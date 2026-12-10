@@ -21,7 +21,7 @@
 //! Rust's `runtime_entry` (std) or C's `main` runs with `argv` holding the
 //! program's name and `envp` its options.
 #![no_std]
-#![feature(linkage)]
+#![cfg_attr(not(test), feature(linkage))]
 #![allow(unsafe_code)]
 #![allow(clippy::missing_safety_doc)]
 
@@ -32,21 +32,30 @@ pub mod c;
 pub mod errno;
 pub mod files;
 pub mod net;
+pub mod pipe;
 pub mod sync;
 pub mod threads;
 
+#[cfg(not(test))]
 use alloc::vec::Vec;
 use core::alloc::Layout;
-use core::ffi::{CStr, c_char, c_int};
+#[cfg(not(test))]
+use core::ffi::c_int;
+use core::ffi::{CStr, c_char};
 use errno::*;
 use files::Obj;
+#[cfg(not(test))]
 use silica_rt::ProcessInfo;
 
+#[cfg(not(test))]
 silica_rt::main!(start);
 
+#[cfg(not(test))]
 type Entry = unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char) -> !;
+#[cfg(not(test))]
 type Main = unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char) -> c_int;
 
+#[cfg(not(test))]
 unsafe extern "C" {
     /// Rust std's start (its Hermit layer), when the program is one.
     #[linkage = "extern_weak"]
@@ -56,6 +65,7 @@ unsafe extern "C" {
     static main: Option<Main>;
 }
 
+#[cfg(not(test))]
 fn start(_info: &'static ProcessInfo) -> i64 {
     threads::start_main();
     files::start();
@@ -84,6 +94,7 @@ fn start(_info: &'static ProcessInfo) -> i64 {
     }
 }
 
+#[cfg(not(test))]
 fn c_string(b: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(b.len() + 1);
     v.extend_from_slice(b);
@@ -313,15 +324,14 @@ fn read_fd(fd: i32, out: &mut [u8]) -> Result<i64, i32> {
             drop(o);
             net::recv(fd, out, 0).map(|n| n as i64)
         }
-        Obj::Empty | Obj::Log => Ok(0),
-        Obj::File { f, pos, .. } => {
-            let want = out.len().min(files::CHUNK) as u32;
-            let r = f.read(*pos, want).map_err(files::file_error)?;
-            let n = r.data.len().min(out.len());
-            out[..n].copy_from_slice(&r.data[..n]);
-            *pos += n as u64;
-            Ok(n as i64)
+        Obj::PipeRead(p) => {
+            let p = p.pipe();
+            drop(o);
+            p.read(out).map(|n| n as i64)
         }
+        Obj::PipeWrite(_) => Err(EBADF),
+        Obj::Empty | Obj::Log => Ok(0),
+        Obj::File { f, pos, bulk, .. } => files::read_file(f, pos, bulk, out).map(|n| n as i64),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
     }
 }
@@ -334,27 +344,17 @@ fn write_fd(fd: i32, bytes: &[u8]) -> Result<i64, i32> {
             drop(o);
             net::send(fd, bytes).map(|n| n as i64)
         }
-        Obj::Empty => Err(EBADF),
+        Obj::PipeWrite(p) => {
+            let p = p.pipe();
+            drop(o);
+            p.write(bytes).map(|n| n as i64)
+        }
+        Obj::PipeRead(_) | Obj::Empty => Err(EBADF),
         Obj::Log => {
             write_log(bytes);
             Ok(bytes.len() as i64)
         }
-        Obj::File { f, pos, append } => {
-            if *append {
-                *pos = files::stat_file(f)?.size;
-            }
-            let mut done = 0;
-            while done < bytes.len() {
-                let end = (done + files::CHUNK).min(bytes.len());
-                let n = f.write(*pos, &bytes[done..end]).map_err(files::file_error)?.written as usize;
-                *pos += n as u64;
-                done += n;
-                if n == 0 {
-                    break;
-                }
-            }
-            Ok(done as i64)
-        }
+        Obj::File { f, pos, append, bulk } => files::write_file(f, pos, *append, bulk, bytes).map(|n| n as i64),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
     }
 }
@@ -572,7 +572,9 @@ pub unsafe extern "C" fn sys_fstat(fd: i32, stat: *mut Stat) -> i32 {
             Obj::File { f, .. } => files::stat_file(f)?,
             Obj::Dir { d, .. } => files::stat_dir(d)?,
             Obj::Names { .. } => files::Info { id: 0, dir: true, size: 0, modified_ns: 0 },
-            Obj::Empty | Obj::Log | Obj::Socket(_) => files::Info { id: 0, dir: false, size: 0, modified_ns: 0 },
+            Obj::Empty | Obj::Log | Obj::Socket(_) | Obj::PipeRead(_) | Obj::PipeWrite(_) => {
+                files::Info { id: 0, dir: false, size: 0, modified_ns: 0 }
+            }
         };
         // SAFETY: the caller's result.
         unsafe { put_stat(stat, &info) }
@@ -729,7 +731,9 @@ pub unsafe extern "C" fn sys_setsockopt(fd: i32, level: i32, name: i32, v: *cons
     ret(unsafe { net::setsockopt(fd, level, name, v, len) }.map(|()| 0)) as i32
 }
 
-/// `FIONBIO` on a socket, and nothing else: no device has controls here.
+/// `FIONBIO` on a TCP socket, and nothing else (`-ENOSYS` for every other
+/// opcode or non-socket fd): unmodified Rust `std`'s Hermit PAL
+/// (`Socket::set_nonblocking`) requires `FIONBIO`; no device controls exist.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sys_ioctl(fd: i32, cmd: i32, arg: *mut u8) -> i32 {
     // SAFETY: the caller's argument.

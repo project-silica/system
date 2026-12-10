@@ -173,15 +173,15 @@ struct Listener {
 
 /// A capability of a program's that the kernel watches for the stack: it
 /// goes when its object does (the program ended), which signals [`GONE`].
-struct Watched {
+pub(crate) struct Watched {
     /// Declared first, so it goes first: letting go of `cap` here signals
     /// nothing.
     _notice: Handle,
-    cap: Handle,
+    pub(crate) cap: Handle,
 }
 
 impl Watched {
-    fn new(cap: Handle, note: Cap) -> Result<Watched, Error> {
+    pub(crate) fn new(cap: Handle, note: Cap) -> Result<Watched, Error> {
         let Some(slot) = free_slot() else {
             silica_rt::println!("netd: no capability slot left to watch a program's notification");
             return Err(Error::NoRoom);
@@ -192,6 +192,10 @@ impl Watched {
             return Err(Error::NoRoom);
         }
         Ok(Watched { _notice: notice, cap })
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, self.cap.cap().0), Ok(Some(_)))
     }
 }
 

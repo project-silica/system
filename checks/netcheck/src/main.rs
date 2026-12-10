@@ -19,15 +19,19 @@
 #![no_std]
 #![no_main]
 
+use silica_idl_rt::CallError;
 use silica_net::client::Interface;
+use silica_net::dns::{self as net_dns, DnsResolver};
+use silica_net::udp::{self as net_udp, UdpSocket};
 use silica_net::{Completion, LINK, Op, Request};
 use silica_protocols::device::manager;
+use silica_protocols::net::tcp as tcp_proto;
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{Channel, Handle};
-use silica_rt::mem::Memory;
+use silica_rt::mem::{Memory, Object};
 use silica_rt::mmio::Mmio;
-use silica_rt::sys::Cap;
+use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
@@ -84,12 +88,170 @@ fn interfaces(devices: &mut manager::Client<Channel, Handle>) -> Result<Vec<(u32
 }
 
 fn run() -> Result<(), &'static str> {
+    if silica_rt::option("udp_dns").is_some() {
+        return check_udp_dns();
+    }
     let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(Cap(slots::FIRST_GRANT)));
     for (id, driver) in interfaces(&mut devices)? {
         println!("netcheck: interface {id:#x}, driven by {driver}");
         let nic = Interface::open(Cap(slots::FIRST_GRANT), id).map_err(|e| why(e, "cannot open the interface"))?;
         check(nic, &driver)?;
     }
+    Ok(())
+}
+
+/// Grants for `netcheck.udp_dns=1` (when `netd` is running):
+/// 1: `silica.net.Tcp:observe` (no udp/dns/connect/listen)
+/// 2: `silica.net.Tcp:udp+dns+connect` (no listen)
+/// 3: `silica.net.Tcp:udp+connect=53` (peer port 53 only)
+/// 4: `silica.net.Tcp:udp+listen=55333` (bind 55333 only, no connect)
+const GRANT_OBSERVE: Cap = Cap(slots::FIRST_GRANT + 1);
+const GRANT_UDP_DNS: Cap = Cap(slots::FIRST_GRANT + 2);
+const GRANT_UDP_CONN53: Cap = Cap(slots::FIRST_GRANT + 3);
+const GRANT_UDP_LISTEN: Cap = Cap(slots::FIRST_GRANT + 4);
+
+fn check_udp_dns() -> Result<(), &'static str> {
+    let clock = silica_rt::clock();
+    let note = Object::new(ObjectType::Notification, 0).map_err(|e| why(e, "no notification"))?;
+
+    // Wait for netd to acquire a DHCP lease (up to 20 s).
+    let mut observer = tcp_proto::Client::<Channel, Handle>::from(Channel::new(GRANT_OBSERVE));
+    let deadline = clock.now() + 20 * SECOND;
+    let local_ip = loop {
+        let st = observer.inspect().map_err(|e| why(e, "inspect failed"))?;
+        if st.ipv4 != 0 {
+            break st.ipv4;
+        }
+        if clock.now() >= deadline {
+            return Err("netd has no IPv4 lease after 20 s");
+        }
+        let _ = sys::recv(note.cap(), Wait::Until(clock.now() + 100_000_000));
+    };
+    println!("netcheck: udp_dns: netd lease {:#010x}", local_ip);
+
+    // 1. Attack: calling open_udp / open_dns without udp/dns scope must fail NotGranted.
+    if UdpSocket::open(GRANT_OBSERVE, 0).err() != Some(net_udp::Failure::Open(tcp_proto::Error::NotGranted)) {
+        return Err("open_udp without udp scope was not refused NotGranted");
+    }
+    if DnsResolver::open(GRANT_OBSERVE).err() != Some(net_dns::Failure::Open(tcp_proto::Error::NotGranted)) {
+        return Err("open_dns without dns scope was not refused NotGranted");
+    }
+    println!("TEST udp_dns.scope_denied PASS");
+
+    // 2. Attack: binding an ungranted UDP port must fail NotGranted; granted port succeeds once.
+    if UdpSocket::open(GRANT_UDP_DNS, 8080).err() != Some(net_udp::Failure::Open(tcp_proto::Error::NotGranted)) {
+        return Err("open_udp on ungranted port 8080 was not refused NotGranted");
+    }
+    if UdpSocket::open(GRANT_UDP_LISTEN, 55334).err() != Some(net_udp::Failure::Open(tcp_proto::Error::NotGranted)) {
+        return Err("open_udp on ungranted port 55334 was not refused NotGranted");
+    }
+    let mut rx_sock = UdpSocket::open(GRANT_UDP_LISTEN, 55333).map_err(|e| why(e, "open_udp on granted port 55333 failed"))?;
+    if rx_sock.local_port() != 55333 {
+        return Err("open_udp returned wrong local port");
+    }
+    if UdpSocket::open(GRANT_UDP_LISTEN, 55333).err() != Some(net_udp::Failure::Open(tcp_proto::Error::InUse)) {
+        return Err("duplicate open_udp on port 55333 was not refused InUse");
+    }
+    println!("TEST udp_dns.port_scope PASS");
+
+    // 3. Attack: UDP peer-port connect scope, payload limit, and bad argument checks.
+    let target_local = net_udp::Endpoint { address: local_ip, port: 55333 };
+    if rx_sock.send_to(target_local.clone(), b"no-connect") != Err(net_udp::Failure::Refused(net_udp::Error::NotGranted)) {
+        return Err("UDP send_to without connect scope was not refused NotGranted");
+    }
+    let mut restricted = UdpSocket::open(GRANT_UDP_CONN53, 0).map_err(|e| why(e, "open_udp connect=53 failed"))?;
+    if restricted.send_to(target_local.clone(), b"wrong-port") != Err(net_udp::Failure::Refused(net_udp::Error::NotGranted)) {
+        return Err("UDP send_to to port 55333 with connect=53 was not refused NotGranted");
+    }
+    let port53 = net_udp::Endpoint { address: local_ip, port: 53 };
+    let oversized = [0xAAu8; net_udp::MAX_DATAGRAM + 1];
+    if restricted.send_to(port53, &oversized) != Err(net_udp::Failure::Refused(net_udp::Error::TooLarge)) {
+        return Err("oversized UDP datagram was not refused TooLarge");
+    }
+    if restricted.send_to(net_udp::Endpoint { address: 0, port: 53 }, b"zero")
+        != Err(net_udp::Failure::Refused(net_udp::Error::BadArgument))
+    {
+        return Err("zero peer address was not refused BadArgument");
+    }
+    restricted.close().map_err(|e| why(e, "close restricted udp socket failed"))?;
+    println!("TEST udp_dns.send_scope PASS");
+
+    // 4. Attack: minted DNS capability cannot invoke TCP methods (connect / open_udp).
+    let mut resolver = DnsResolver::open(GRANT_UDP_DNS).map_err(|e| why(e, "open_dns failed"))?;
+    let mut forged_tcp = tcp_proto::Client::<Channel, Handle>::from(Channel::new(resolver.cap()));
+    let wake_slot = silica_rt::ipc::free_slot().ok_or("no free slot")?;
+    sys::cap_derive(slots::SPACE, wake_slot, note.cap(), Rights::WRITE, 1).map_err(|_| "cap_derive failed")?;
+    let wake = Handle::new(Cap(wake_slot));
+    if !matches!(forged_tcp.connect(tcp_proto::Endpoint { address: local_ip, port: 80 }, 0, 12, wake), Err(CallError::Transport(_))) {
+        return Err("DNS capability was able to invoke Tcp::connect");
+    }
+    let wake_slot2 = silica_rt::ipc::free_slot().ok_or("no free slot")?;
+    sys::cap_derive(slots::SPACE, wake_slot2, note.cap(), Rights::WRITE, 1).map_err(|_| "cap_derive failed")?;
+    let wake2 = Handle::new(Cap(wake_slot2));
+    if !matches!(forged_tcp.open_udp(0, wake2), Err(CallError::Transport(_))) {
+        return Err("DNS capability was able to invoke Tcp::open_udp");
+    }
+    println!("TEST udp_dns.dns_isolation PASS");
+
+    // 5. Functional: UDP loopback round-trip + ready notification + clean close.
+    let mut buf = [0u8; 64];
+    if rx_sock.recv_from(&mut buf) != Err(net_udp::Failure::Refused(net_udp::Error::WouldBlock)) {
+        return Err("empty UDP recv_from did not return WouldBlock");
+    }
+    let ep = rx_sock.local_endpoint().map_err(|e| why(e, "local_endpoint failed"))?;
+    if ep.address != local_ip || ep.port != 55333 {
+        return Err("local_endpoint mismatch");
+    }
+    let mut tx_sock = UdpSocket::open(GRANT_UDP_DNS, 0).map_err(|e| why(e, "open_udp ephemeral failed"))?;
+    let msg = b"silica-udp-ok";
+    let sent = tx_sock.send_to(target_local, msg).map_err(|e| why(e, "UDP send_to failed"))?;
+    if sent != msg.len() {
+        return Err("UDP send_to short write");
+    }
+    let _ = rx_sock.wait(Some(clock.now() + 2 * SECOND));
+    let (n, peer) = rx_sock.recv_from(&mut buf).map_err(|e| why(e, "UDP recv_from failed"))?;
+    if &buf[..n] != msg || peer.address != local_ip || peer.port != tx_sock.local_port() {
+        return Err("UDP received payload or peer mismatch");
+    }
+    tx_sock.close().map_err(|e| why(e, "close tx_sock failed"))?;
+    rx_sock.close().map_err(|e| why(e, "close rx_sock failed"))?;
+    println!("TEST udp_dns.udp_roundtrip PASS");
+
+    // 6. Functional: DNS hostname validation, cancel, per-caller quota, and live query.
+    for bad in ["", "bad..host", "-leading.example", "trailing-.example", "bad_char.example"] {
+        if resolver.query(bad) != Err(net_dns::Failure::Refused(net_dns::Error::InvalidName)) {
+            return Err("invalid DNS hostname was not refused InvalidName");
+        }
+    }
+    // Per-caller quota: 4 concurrent queries succeed, 5th returns NoRoom, cancel frees slots.
+    let mut ids = [0u32; 4];
+    for slot in &mut ids {
+        *slot = resolver.query("quota.invalid").map_err(|e| why(e, "dns query within quota failed"))?;
+    }
+    if resolver.query("over-quota.invalid") != Err(net_dns::Failure::Refused(net_dns::Error::NoRoom)) {
+        return Err("5th concurrent DNS query was not refused NoRoom");
+    }
+    for id in ids {
+        resolver.cancel(id).map_err(|e| why(e, "dns cancel failed"))?;
+        if resolver.poll(id) != Err(net_dns::Failure::Refused(net_dns::Error::NoSuch)) {
+            return Err("polling cancelled DNS query did not return NoSuch");
+        }
+    }
+    // Live query against QEMU user-net DNS server (10.0.2.3:53).
+    match resolver.resolve("example.com", Some(clock.now() + 4 * SECOND)) {
+        Ok(res) if !res.addrs().is_empty() => {
+            println!("netcheck: udp_dns: resolved example.com -> {} addr(s), ttl={}s", res.addrs().len(), res.ttl_s);
+        }
+        Err(net_dns::Failure::Refused(net_dns::Error::NotFound | net_dns::Error::ServerFailure | net_dns::Error::TimedOut)) => {
+            // Acceptable in offline/airgapped QEMU sandboxes with no upstream DNS.
+            println!("netcheck: udp_dns: DNS server unreachable/offline (bounded timeout/error handled cleanly)");
+        }
+        other => {
+            println!("netcheck: udp_dns: unexpected DNS result: {other:?}");
+            return Err("unexpected DNS query outcome");
+        }
+    }
+    println!("TEST udp_dns.dns_resolver PASS");
     Ok(())
 }
 

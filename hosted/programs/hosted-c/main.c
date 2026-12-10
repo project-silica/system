@@ -7,6 +7,10 @@
  */
 #include <silica.h>
 
+/* Declared directly (not in silica.h) solely to attack-test that the Hermit
+ * PAL ioctl stub rejects non-FIONBIO opcodes and non-socket fds with -ENOSYS. */
+extern int sys_ioctl(int fd, int cmd, void *arg);
+
 static void say(const char *s) {
     silica_write(1, s, __builtin_strlen(s));
 }
@@ -67,6 +71,26 @@ static void work(uintptr_t n) {
     }
 }
 
+#define PIPE_TOTAL (40 * 1024)
+
+static void pipe_producer(uintptr_t arg) {
+    int wfd = (int)arg;
+    uint8_t chunk[2048];
+    size_t sent = 0;
+    while (sent < PIPE_TOTAL) {
+        size_t n = PIPE_TOTAL - sent;
+        if (n > sizeof chunk)
+            n = sizeof chunk;
+        for (size_t i = 0; i < n; i++)
+            chunk[i] = (uint8_t)(((sent + i) * 53 + 7) & 0xff);
+        intptr_t w = silica_write(wfd, chunk, n);
+        if (w <= 0)
+            break;
+        sent += (size_t)w;
+    }
+    silica_close(wfd);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)argc;
     (void)argv;
@@ -99,7 +123,160 @@ int main(int argc, char **argv, char **envp) {
     check("it removes the directory", silica_remove("dir") == 0);
 
     check("no path leads above its directory", silica_open("../given.txt", SILICA_O_READ) == -SILICA_EACCES);
+    check("no absolute path escapes its directory", silica_open("/work/../ro/readme.txt", SILICA_O_READ) == -SILICA_EACCES);
     check("it cannot write what it may only read", silica_open("/ro/x", SILICA_O_WRITE | SILICA_O_CREATE) == -SILICA_EACCES);
+
+    /* Attack: sys_ioctl rejects non-FIONBIO opcodes and non-socket fds with -ENOSYS. */
+    int ioctl_arg = 1;
+    int ioctl_rc = sys_ioctl(1, 0x5401, &ioctl_arg);
+    check("sys_ioctl rejects non-FIONBIO opcode with -ENOSYS", ioctl_rc == -SILICA_ENOSYS);
+    if (ioctl_rc != -SILICA_ENOSYS)
+        got(ioctl_rc);
+    ioctl_rc = sys_ioctl(1, (int)0x8008667eu, &ioctl_arg);
+    check("sys_ioctl rejects FIONBIO on non-socket fd with -ENOSYS", ioctl_rc == -SILICA_ENOSYS);
+    if (ioctl_rc != -SILICA_ENOSYS)
+        got(ioctl_rc);
+
+    /* Attack: silica_rename cannot escape granted directory or cross grants. */
+    int ren_rc = silica_rename("out.txt", "../escape");
+    check("silica_rename rejects .. escape with -EACCES", ren_rc == -SILICA_EACCES);
+    if (ren_rc != -SILICA_EACCES)
+        got(ren_rc);
+    ren_rc = silica_rename("/work/out.txt", "/work/../ro/escape");
+    check("silica_rename rejects /work/../ro escape with -EACCES", ren_rc == -SILICA_EACCES);
+    if (ren_rc != -SILICA_EACCES)
+        got(ren_rc);
+    ren_rc = silica_rename("/work/out.txt", "/etc/escape");
+    check("silica_rename rejects ungranted root with -EACCES", ren_rc == -SILICA_EACCES);
+    if (ren_rc != -SILICA_EACCES)
+        got(ren_rc);
+    ren_rc = silica_rename("/work/out.txt", "/ro/escape");
+    check("silica_rename rejects cross-grant move with -EXDEV", ren_rc == -SILICA_EXDEV);
+    if (ren_rc != -SILICA_EXDEV)
+        got(ren_rc);
+    ren_rc = silica_rename("/ro/readme.txt", "/ro/renamed.txt");
+    check("silica_rename rejects rename inside read-only grant with -EACCES", ren_rc == -SILICA_EACCES);
+    if (ren_rc != -SILICA_EACCES)
+        got(ren_rc);
+
+    /* Attack: silica_truncate on read-only granted directory file fails -EACCES. */
+    int ro_fd = silica_open("/ro/readme.txt", SILICA_O_READ);
+    int tr_ro = ro_fd >= 0 ? silica_truncate(ro_fd, 0) : -1;
+    check("silica_truncate on read-only grant file fails -EACCES", ro_fd >= 0 && tr_ro == -SILICA_EACCES);
+    if (tr_ro != -SILICA_EACCES)
+        got(tr_ro);
+    if (ro_fd >= 0)
+        silica_close(ro_fd);
+
+    /* Functional: silica_rename within work (same directory and across subdirectories). */
+    check("silica_rename renames inside work", silica_rename("out.txt", "renamed.txt") == 0);
+    check("old name is gone after silica_rename", silica_stat("out.txt", &st) == -SILICA_ENOENT);
+    check("silica_mkdir for cross-subdir rename", silica_mkdir("mvdir") == 0);
+    check("silica_rename moves into subdirectory", silica_rename("renamed.txt", "mvdir/moved.txt") == 0);
+    fd = silica_open("mvdir/moved.txt", SILICA_O_READ);
+    n = fd >= 0 ? silica_read(fd, buf, sizeof buf) : -1;
+    check("moved file keeps its bytes", n == 6 && same(buf, "from C", 6));
+    if (fd >= 0)
+        silica_close(fd);
+    check("silica_rename moves back from subdirectory", silica_rename("mvdir/moved.txt", "out.txt") == 0);
+    check("cleanup mvdir", silica_remove("mvdir") == 0);
+
+    /* Functional: silica_truncate shrink and extend with zeros. */
+    fd = silica_open("trunc.txt", SILICA_O_READ_WRITE | SILICA_O_CREATE | SILICA_O_TRUNCATE);
+    check("truncate test write", fd >= 0 && silica_write(fd, "hello world", 11) == 11);
+    check("silica_truncate shrinks file", fd >= 0 && silica_truncate(fd, 5) == 0);
+    check("shrunk size is 5", silica_stat("trunc.txt", &st) == 0 && st.size == 5);
+    check("silica_truncate extends file", fd >= 0 && silica_truncate(fd, 12) == 0);
+    check("extended size is 12", silica_stat("trunc.txt", &st) == 0 && st.size == 12);
+    check("seek to 0 after truncate", fd >= 0 && silica_seek(fd, 0, SILICA_SEEK_SET) == 0);
+    n = fd >= 0 ? silica_read(fd, buf, 16) : -1;
+    int zeros_ok = (n == 12) && same(buf, "hello", 5);
+    for (int i = 5; zeros_ok && i < 12; i++)
+        if (buf[i] != 0)
+            zeros_ok = 0;
+    check("silica_truncate extension reads as zeros", zeros_ok);
+    if (fd >= 0)
+        silica_close(fd);
+    check("cleanup trunc.txt", silica_remove("trunc.txt") == 0);
+
+    /* Functional: 64 KiB+ bulk read/write round-trip via lent Frame (read_frame/write_frame). */
+    const size_t bulk_base = 80 * 1024;
+    const size_t bulk_extra = 5000;
+    const size_t bulk_total = bulk_base + bulk_extra;
+    uint8_t *wbuf = (uint8_t *)silica_alloc(bulk_total, 16);
+    uint8_t *rbuf = (uint8_t *)silica_alloc(bulk_total, 16);
+    if (wbuf && rbuf) {
+        for (size_t i = 0; i < bulk_total; i++)
+            wbuf[i] = (uint8_t)(((i * 131 + 17) ^ (i >> 8)) & 0xff);
+        fd = silica_open("bulk.bin", SILICA_O_READ_WRITE | SILICA_O_CREATE | SILICA_O_TRUNCATE);
+        intptr_t bw = fd >= 0 ? silica_write(fd, wbuf, bulk_base) : -1;
+        int64_t pos_after = fd >= 0 ? silica_seek(fd, 0, SILICA_SEEK_CUR) : -1;
+        check("bulk 80 KiB write_frame succeeds with exact pos", bw == (intptr_t)bulk_base && pos_after == (int64_t)bulk_base);
+        if (fd >= 0)
+            silica_close(fd);
+        fd = silica_open("bulk.bin", SILICA_O_WRITE | SILICA_O_APPEND);
+        intptr_t aw = fd >= 0 ? silica_write(fd, wbuf + bulk_base, bulk_extra) : -1;
+        check("bulk O_APPEND write_frame appends exact bytes", aw == (intptr_t)bulk_extra);
+        if (fd >= 0)
+            silica_close(fd);
+        fd = silica_open("bulk.bin", SILICA_O_READ);
+        size_t got_total = 0;
+        while (fd >= 0 && got_total < bulk_total) {
+            intptr_t br = silica_read(fd, rbuf + got_total, bulk_total - got_total);
+            if (br <= 0)
+                break;
+            got_total += (size_t)br;
+        }
+        int bulk_match = (got_total == bulk_total);
+        for (size_t i = 0; bulk_match && i < bulk_total; i++)
+            if (rbuf[i] != wbuf[i])
+                bulk_match = 0;
+        check("bulk 85 KiB read_frame matches byte-for-byte", bulk_match);
+        if (fd >= 0)
+            silica_close(fd);
+        silica_remove("bulk.bin");
+    } else {
+        check("allocate bulk test buffers", 0);
+    }
+    if (wbuf)
+        silica_free(wbuf, bulk_total, 16);
+    if (rbuf)
+        silica_free(rbuf, bulk_total, 16);
+
+    /* Functional: silica_pipe producer/consumer across threads with EOF and -EPIPE. */
+    int pfd[2] = {-1, -1};
+    check("silica_pipe creates pipe", silica_pipe(pfd) == 0 && pfd[0] >= 0 && pfd[1] >= 0);
+    uint32_t pt = silica_thread_start(pipe_producer, (uintptr_t)pfd[1], 64 * 1024);
+    uint8_t pbuf[1024];
+    size_t prcvd = 0;
+    int pipe_ok = (pt != 0);
+    for (;;) {
+        intptr_t pn = silica_read(pfd[0], pbuf, sizeof pbuf);
+        if (pn == 0)
+            break;
+        if (pn < 0) {
+            pipe_ok = 0;
+            break;
+        }
+        for (intptr_t i = 0; i < pn; i++) {
+            uint8_t expect = (uint8_t)(((prcvd + (size_t)i) * 53 + 7) & 0xff);
+            if (pbuf[i] != expect)
+                pipe_ok = 0;
+        }
+        prcvd += (size_t)pn;
+    }
+    silica_thread_join(pt);
+    silica_close(pfd[0]);
+    check("silica_pipe streams 40 KiB across threads and hits EOF on close", pipe_ok && prcvd == PIPE_TOTAL);
+
+    int pfd2[2] = {-1, -1};
+    check("second silica_pipe", silica_pipe(pfd2) == 0);
+    silica_close(pfd2[0]);
+    intptr_t ep = silica_write(pfd2[1], "x", 1);
+    check("silica_pipe write after read close fails -EPIPE", ep == -SILICA_EPIPE);
+    if (ep != -SILICA_EPIPE)
+        got(ep);
+    silica_close(pfd2[1]);
 
     uint32_t t[3];
     for (int i = 0; i < 3; i++)
