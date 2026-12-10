@@ -50,6 +50,7 @@ members = [
     "checks/tpmcheck",
     "checks/devcheck",
     "checks/desktopcheck",
+    "checks/browsercheck",
     "checks/netcheck",
     "netd",
     "checks/netload",
@@ -91,9 +92,10 @@ members = [
     "desktop/apps/terminal",
     "desktop/apps/files",
     "desktop/apps/settings",
+    "desktop/browser",
 ]
 # The libraries also build on the host, for clippy; the programs need the Silica target.
-default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/settings"]
+default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/settings", "desktop/browser"]
 
 [workspace.package]
 version = "0.0.0"

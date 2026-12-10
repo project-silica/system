@@ -1,0 +1,42 @@
+[package]
+name = "silica-browser"
+description = "Capability-isolated multi-process web browser (browser-shell, browser-net, browser-content) over silica.browser.{Net,Tab}."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "browser-net"
+path = "src/bin/browser_net.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "browser-content"
+path = "src/bin/browser_content.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "browser-shell"
+path = "src/bin/browser_shell.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-proc = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-net = { workspace = true }
+silica-tls = { workspace = true }
+silica-ui = { workspace = true }
+silica-sdk = { workspace = true }
+
+[lints]
+workspace = true

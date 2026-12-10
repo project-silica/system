@@ -91,10 +91,56 @@ static void pipe_producer(uintptr_t arg) {
     silica_close(wfd);
 }
 
+static int run_child_mode(const char *child_mode) {
+    if (same(child_mode, "1", 2)) {
+        /* Attack test: child has NO launcher= capability -> must fail -SILICA_EACCES. */
+        int sp_rc = silica_spawn("/ro/readme.txt", "grandchild", "", 22, NULL, 0, NULL, NULL);
+        if (sp_rc != -SILICA_EACCES)
+            return 11;
+        /* Attack test: child only has read-only `ro` -> writing must fail -SILICA_EACCES. */
+        int wr_rc = silica_open("/ro/evil.txt", SILICA_O_WRITE | SILICA_O_CREATE);
+        if (wr_rc != -SILICA_EACCES)
+            return 12;
+        /* Attack test: zero ambient inheritance -> parent's `work` dir is unreachable. */
+        int wk_rc = silica_open("/work/given.txt", SILICA_O_READ);
+        if (wk_rc != -SILICA_ENOENT)
+            return 13;
+        /* Functional: child reads from its explicit read-only `ro` grant. */
+        char rbuf[32];
+        int rfd = silica_open("/ro/readme.txt", SILICA_O_READ);
+        intptr_t rn = rfd >= 0 ? silica_read(rfd, rbuf, sizeof rbuf) : -1;
+        if (rfd >= 0)
+            silica_close(rfd);
+        if (rn != 10 || !same(rbuf, "read only\n", 10))
+            return 14;
+        /* Functional: write exact message to shared-memory stdout ring (fd 1). */
+        const char msg[] = "hello from capability-scoped child\n";
+        size_t len = sizeof(msg) - 1;
+        if (silica_write(1, msg, len) != (intptr_t)len)
+            return 15;
+        return 42;
+    }
+    if (same(child_mode, "spin", 5)) {
+        const char ready_msg[] = "spinning\n";
+        (void)silica_write(1, ready_msg, sizeof(ready_msg) - 1);
+        for (;;)
+            silica_sleep_ns(5 * 1000 * 1000);
+    }
+    if (same(child_mode, "unpriv", 7)) {
+        /* Attack test: launcher capability lacks scope::PROC_SPAWN -> PermissionDenied (-EACCES). */
+        int rc = silica_spawn("/bin/hosted-c", "denied", "child_mode=1", 22, NULL, 0, NULL, NULL);
+        return rc == -SILICA_EACCES ? 0 : 16;
+    }
+    return 17;
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)argc;
     (void)argv;
     (void)envp;
+    const char *child_mode = silica_option("child_mode");
+    if (child_mode)
+        return run_child_mode(child_mode);
     char buf[64];
     const char *mode = silica_option("mode");
     check("its options", mode && same(mode, "c", 2));
@@ -293,6 +339,117 @@ int main(int argc, char **argv, char **envp) {
     check("a futex wait with a time limit ends", w == -SILICA_ETIMEDOUT);
     if (w != -SILICA_ETIMEDOUT)
         got(w);
+
+    /* Attack tests: silica_spawn rejects ungranted paths, escape paths, and over-cap memory_bits. */
+    int bad_sp = silica_spawn("/etc/nope", "bad", "", 22, NULL, 0, NULL, NULL);
+    check("silica_spawn rejects ungranted path with -EACCES", bad_sp == -SILICA_EACCES);
+    if (bad_sp != -SILICA_EACCES)
+        got(bad_sp);
+    bad_sp = silica_spawn("/bin/../ro/readme.txt", "escape", "", 22, NULL, 0, NULL, NULL);
+    check("silica_spawn rejects .. escape path with -EACCES", bad_sp == -SILICA_EACCES);
+    if (bad_sp != -SILICA_EACCES)
+        got(bad_sp);
+    bad_sp = silica_spawn("/bin/hosted-c", "huge", "child_mode=1", 28, NULL, 0, NULL, NULL);
+    check("silica_spawn rejects memory_bits above launcher ceiling with -ENOMEM", bad_sp == -SILICA_ENOMEM);
+    if (bad_sp != -SILICA_ENOMEM)
+        got(bad_sp);
+
+    /* Functional + child attack tests: spawn child with ONLY read-only `ro` dir and stdout pipe. */
+    int ro_dir = silica_open("/ro", SILICA_O_READ | SILICA_O_DIRECTORY);
+    int child_out = -1;
+    int child_pid = ro_dir >= 0
+        ? silica_spawn("/bin/hosted-c", "child", "child_mode=1", 22, &ro_dir, 1, &child_out, NULL)
+        : -1;
+    if (ro_dir >= 0)
+        silica_close(ro_dir);
+    check("silica_spawn starts child with stdout pipe", child_pid > 0 && child_out >= 0);
+    if (child_pid <= 0)
+        got(child_pid);
+
+    char child_buf[128];
+    size_t child_got = 0;
+    int child_read_ok = (child_pid > 0 && child_out >= 0);
+    while (child_read_ok && child_got < sizeof child_buf) {
+        intptr_t cn = silica_read(child_out, child_buf + child_got, sizeof child_buf - child_got);
+        if (cn == 0)
+            break;
+        if (cn < 0) {
+            child_read_ok = 0;
+            break;
+        }
+        child_got += (size_t)cn;
+    }
+    if (child_out >= 0)
+        silica_close(child_out);
+    const char expect_out[] = "hello from capability-scoped child\n";
+    size_t expect_len = sizeof(expect_out) - 1;
+    check(
+        "parent reads exact child stdout over shared-memory ring until EOF",
+        child_read_ok && child_got == expect_len && same(child_buf, expect_out, (long)expect_len)
+    );
+
+    int64_t child_status = -1;
+    int child_faulted = -1;
+    int wait_rc = child_pid > 0 ? silica_wait(child_pid, &child_status, &child_faulted) : -1;
+    check(
+        "silica_wait reaps child with status 42 and faulted 0",
+        wait_rc == 0 && child_status == 42 && child_faulted == 0
+    );
+    if (wait_rc != 0)
+        got(wait_rc);
+    else if (child_status != 42 || child_faulted != 0)
+        got((long)child_status);
+
+    /* O(1) kill + Untyped memory reclamation test: 5 sequential 4 MiB runaway children (20 MiB > free budget if leaked). */
+    int kill_all_ok = 1;
+    for (int iter = 0; iter < 5; iter++) {
+        int spin_out = -1;
+        int spin_pid = silica_spawn("/bin/hosted-c", "runaway", "child_mode=spin", 22, NULL, 0, &spin_out, NULL);
+        if (spin_pid <= 0 || spin_out < 0) {
+            got(spin_pid);
+            kill_all_ok = 0;
+            if (spin_out >= 0)
+                silica_close(spin_out);
+            break;
+        }
+        /* Wait until runaway child announces it is running over stdout pipe. */
+        char sbuf[32];
+        size_t sgot = 0;
+        while (sgot < 9) {
+            intptr_t sn = silica_read(spin_out, sbuf + sgot, sizeof sbuf - sgot);
+            if (sn <= 0) {
+                kill_all_ok = 0;
+                break;
+            }
+            sgot += (size_t)sn;
+        }
+        if (!same(sbuf, "spinning\n", 9))
+            kill_all_ok = 0;
+        int krc = silica_kill(spin_pid);
+        if (krc != 0) {
+            got(krc);
+            kill_all_ok = 0;
+        }
+        /* Launcher closes stdout ring on kill -> parent drains cleanly to EOF. */
+        for (;;) {
+            intptr_t sn = silica_read(spin_out, sbuf, sizeof sbuf);
+            if (sn <= 0) {
+                if (sn < 0)
+                    kill_all_ok = 0;
+                break;
+            }
+        }
+        silica_close(spin_out);
+        int64_t kstatus = 0;
+        int kfaulted = -1;
+        int kwrc = silica_wait(spin_pid, &kstatus, &kfaulted);
+        if (kwrc != 0 || kstatus == 0 || kfaulted != 0) {
+            got(kwrc != 0 ? kwrc : (long)kstatus);
+            kill_all_ok = 0;
+            break;
+        }
+    }
+    check("silica_kill terminates runaway children in O(1) and reclaims memory", kill_all_ok);
 
     fd = silica_open("ready", SILICA_O_WRITE | SILICA_O_CREATE);
     silica_close(fd);

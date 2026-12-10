@@ -17,7 +17,7 @@
 //! the program's log (standard output and error), a file, a directory, `/`.
 
 use crate::errno::*;
-use crate::pipe::{self, ReadEnd, WriteEnd};
+use crate::pipe::{self, ReadEnd, ShmReadEnd, ShmWriteEnd, WriteEnd};
 use crate::sync::Lock;
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -65,6 +65,8 @@ pub enum Obj {
     },
     Dir {
         d: Dir,
+        cap: Cap,
+        name: String,
         cursor: u64,
         done: bool,
         pending: VecDeque<Entry>,
@@ -80,6 +82,10 @@ pub enum Obj {
     PipeRead(ReadEnd),
     /// Write end of an in-process byte pipe (`pipe`).
     PipeWrite(WriteEnd),
+    /// Read end of a cross-process shared-memory byte pipe (`pipe`).
+    ShmPipeRead(ShmReadEnd),
+    /// Write end of a cross-process shared-memory byte pipe (`pipe`).
+    ShmPipeWrite(ShmWriteEnd),
 }
 
 pub type Fd = Arc<Lock<Obj>>;
@@ -89,16 +95,30 @@ static FDS: Lock<Vec<Option<Fd>>> = Lock::new(Vec::new());
 
 /// The granted directories: name and capability.
 static DIRS: Lock<Vec<(String, Cap)>> = Lock::new(Vec::new());
-/// The one relative paths start in.
-static CWD: Lock<Option<Cap>> = Lock::new(None);
+/// The one relative paths start in: name and capability.
+static CWD: Lock<Option<(String, Cap)>> = Lock::new(None);
 
-/// At start: standard input, output and error, and the granted directories.
+/// At start: standard input, output and error (binding cross-process
+/// shared-memory stdio pipes when granted via `stdin`/`stdout`/`stderr`
+/// options), and the granted directories.
 pub fn start() {
+    let stdin = silica_rt::option("stdin")
+        .and_then(pipe::parse_pipe_spec)
+        .and_then(|(r, rn, wn)| ShmReadEnd::attach(r, rn, wn))
+        .map_or(Obj::Empty, Obj::ShmPipeRead);
+    let stdout = silica_rt::option("stdout")
+        .and_then(pipe::parse_pipe_spec)
+        .and_then(|(r, rn, wn)| ShmWriteEnd::attach(r, rn, wn))
+        .map_or(Obj::Log, Obj::ShmPipeWrite);
+    let stderr = silica_rt::option("stderr")
+        .and_then(pipe::parse_pipe_spec)
+        .and_then(|(r, rn, wn)| ShmWriteEnd::attach(r, rn, wn))
+        .map_or(Obj::Log, Obj::ShmPipeWrite);
     {
         let mut fds = FDS.lock();
-        fds.push(Some(Arc::new(Lock::new(Obj::Empty))));
-        fds.push(Some(Arc::new(Lock::new(Obj::Log))));
-        fds.push(Some(Arc::new(Lock::new(Obj::Log))));
+        fds.push(Some(Arc::new(Lock::new(stdin))));
+        fds.push(Some(Arc::new(Lock::new(stdout))));
+        fds.push(Some(Arc::new(Lock::new(stderr))));
     }
     let mut dirs = DIRS.lock();
     if let Some(list) = silica_rt::option("dirs") {
@@ -110,8 +130,20 @@ pub fn start() {
             }
         }
     }
-    let cwd = silica_rt::option("cwd").and_then(|c| dirs.iter().find(|d| d.0 == c)).or(dirs.first()).map(|d| d.1);
+    let cwd = silica_rt::option("cwd").and_then(|c| dirs.iter().find(|d| d.0 == c)).or(dirs.first()).cloned();
     *CWD.lock() = cwd;
+}
+
+/// Close all open cross-process shared-memory write pipe ends so peers receive
+/// a clean EOF before this program exits.
+pub fn close_stdio_pipes() {
+    let fds = FDS.lock();
+    for entry in fds.iter().flatten() {
+        let mut o = entry.lock();
+        if let Obj::ShmPipeWrite(w) = &mut *o {
+            w.close();
+        }
+    }
 }
 
 /// The descriptor `fd`.
@@ -163,7 +195,7 @@ pub fn pipe() -> (i32, i32) {
 }
 
 /// Derive a temporary capability copy with `rights`, owned by a `Handle`.
-fn lend_cap(cap: Cap, rights: Rights) -> Option<Handle> {
+pub(crate) fn lend_cap(cap: Cap, rights: Rights) -> Option<Handle> {
     let slot = free_slot()?;
     if sys::cap_derive(slots::SPACE, slot, cap, rights, 0).is_err() {
         release_slot(slot);
@@ -268,7 +300,9 @@ pub fn truncate(fd: i32, size: u64) -> Result<(), i32> {
     match &mut *o {
         Obj::File { f, .. } => f.truncate(size).map(drop).map_err(file_error),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
-        Obj::Empty | Obj::Log | Obj::Socket(_) | Obj::PipeRead(_) | Obj::PipeWrite(_) => Err(EINVAL),
+        Obj::Empty | Obj::Log | Obj::Socket(_) | Obj::PipeRead(_) | Obj::PipeWrite(_) | Obj::ShmPipeRead(_) | Obj::ShmPipeWrite(_) => {
+            Err(EINVAL)
+        }
     }
 }
 
@@ -317,18 +351,18 @@ fn transport_error(t: TransportError) -> i32 {
 pub enum Base {
     /// `/`.
     Names,
-    /// A granted directory (the program's capability).
-    Granted(Cap),
-    /// One opened on the way.
-    Opened(Handle),
+    /// A granted directory (the program's capability and its grant name).
+    Granted(Cap, String),
+    /// One opened on the way (its capability and basename).
+    Opened(Handle, String),
 }
 
 impl Base {
     pub fn client(&self) -> Option<Dir> {
         match self {
             Base::Names => None,
-            Base::Granted(c) => Some(Dir::from(Channel::new(*c))),
-            Base::Opened(h) => Some(Dir::from(Channel::new(h.cap()))),
+            Base::Granted(c, _) => Some(Dir::from(Channel::new(*c))),
+            Base::Opened(h, _) => Some(Dir::from(Channel::new(h.cap()))),
         }
     }
 
@@ -336,8 +370,13 @@ impl Base {
     pub fn into_obj(self) -> Obj {
         match self {
             Base::Names => Obj::Names { next: 0, pending: VecDeque::new() },
-            Base::Granted(c) => Obj::Dir { d: Dir::from(Channel::new(c)), cursor: 0, done: false, pending: VecDeque::new() },
-            Base::Opened(h) => Obj::Dir { d: Dir::from(Channel::owned(h)), cursor: 0, done: false, pending: VecDeque::new() },
+            Base::Granted(cap, name) => {
+                Obj::Dir { d: Dir::from(Channel::new(cap)), cap, name, cursor: 0, done: false, pending: VecDeque::new() }
+            }
+            Base::Opened(h, name) => {
+                let cap = h.cap();
+                Obj::Dir { d: Dir::from(Channel::owned(h)), cap, name, cursor: 0, done: false, pending: VecDeque::new() }
+            }
         }
     }
 }
@@ -396,12 +435,12 @@ pub fn normalize_path(path: &[u8]) -> Result<Normalized<'_>, i32> {
     }
 }
 
-fn walk_from(root: Cap, parents: &[&str]) -> Result<Base, i32> {
-    let mut base = Base::Granted(root);
+fn walk_from(root: Cap, root_name: &str, parents: &[&str]) -> Result<Base, i32> {
+    let mut base = Base::Granted(root, String::from(root_name));
     for &n in parents {
         let Some(mut d) = base.client() else { return Err(ENOENT) };
         let next = d.open_dir(n, ALL).map_err(dir_error)?.dir;
-        base = Base::Opened(next);
+        base = Base::Opened(next, String::from(n));
     }
     Ok(base)
 }
@@ -409,30 +448,58 @@ fn walk_from(root: Cap, parents: &[&str]) -> Result<Base, i32> {
 /// Walk `path` to the directory its last name is in: that directory and
 /// the name (`None` when the path names the directory itself).
 pub fn walk(path: &[u8]) -> Result<(Base, Option<String>), i32> {
-    let (root, mut parts) = match normalize_path(path)? {
+    let (root_name, root, mut parts) = match normalize_path(path)? {
         Normalized::RootList => return Ok((Base::Names, None)),
         Normalized::Absolute { grant, parts } => {
             let dirs = DIRS.lock();
             let cap = dirs.iter().find(|d| d.0 == grant).map(|d| d.1).ok_or(ENOENT)?;
-            (cap, parts)
+            (String::from(grant), cap, parts)
         }
-        Normalized::Relative(parts) => (CWD.lock().ok_or(ENOENT)?, parts),
+        Normalized::Relative(parts) => {
+            let (name, cap) = CWD.lock().clone().ok_or(ENOENT)?;
+            (name, cap, parts)
+        }
     };
-    let Some(last) = parts.pop() else { return Ok((Base::Granted(root), None)) };
-    let base = walk_from(root, &parts)?;
+    let Some(last) = parts.pop() else { return Ok((Base::Granted(root, root_name), None)) };
+    let base = walk_from(root, &root_name, &parts)?;
     Ok((base, Some(String::from(last))))
 }
 
-fn resolve_for_rename(p: &[u8]) -> Result<(Cap, Vec<&str>), i32> {
+fn resolve_for_rename(p: &[u8]) -> Result<(String, Cap, Vec<&str>), i32> {
     match normalize_path(p)? {
         Normalized::RootList => Err(EACCES),
         Normalized::Absolute { grant, parts } => {
             let dirs = DIRS.lock();
             let cap = dirs.iter().find(|d| d.0 == grant).map(|d| d.1).ok_or(EACCES)?;
-            Ok((cap, parts))
+            Ok((String::from(grant), cap, parts))
         }
-        Normalized::Relative(parts) => Ok((CWD.lock().ok_or(EACCES)?, parts)),
+        Normalized::Relative(parts) => {
+            let (name, cap) = CWD.lock().clone().ok_or(EACCES)?;
+            Ok((name, cap, parts))
+        }
     }
+}
+
+/// Open a read-only `silica.fs.File` capability for a program path strictly
+/// within this process's granted directories (ungranted roots and `..` escapes
+/// fail with `EACCES`).
+pub fn open_program_file(path: &[u8]) -> Result<Handle, i32> {
+    let (root_name, root, mut parts) = resolve_for_rename(path)?;
+    let Some(name) = parts.pop() else { return Err(EISDIR) };
+    let base = walk_from(root, &root_name, &parts)?;
+    let Some(mut d) = base.client() else { return Err(EACCES) };
+    d.open_file(name, READ).map(|r| r.file).map_err(dir_error)
+}
+
+/// Derive a capability to pass to a child process for an open directory fd,
+/// returning `(derived_cap, directory_name)`.
+pub fn dir_cap_and_name(fd: i32) -> Result<(Handle, String), i32> {
+    let f = get(fd)?;
+    let o = f.lock();
+    let Obj::Dir { cap, name, .. } = &*o else { return Err(ENOTDIR) };
+    let call = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0);
+    let h = lend_cap(*cap, call).ok_or(EMFILE)?;
+    Ok((h, name.clone()))
 }
 
 /// Rename `old_path` to `new_path` strictly within granted directory
@@ -440,23 +507,23 @@ fn resolve_for_rename(p: &[u8]) -> Result<(Cap, Vec<&str>), i32> {
 /// renaming a grant root itself (`EACCES`), and moving across different
 /// granted roots (`EXDEV`).
 pub fn rename(old_path: &[u8], new_path: &[u8]) -> Result<(), i32> {
-    let (old_root, mut old_parts) = resolve_for_rename(old_path)?;
-    let (new_root, mut new_parts) = resolve_for_rename(new_path)?;
+    let (old_root_name, old_root, mut old_parts) = resolve_for_rename(old_path)?;
+    let (new_root_name, new_root, mut new_parts) = resolve_for_rename(new_path)?;
     let Some(old_name) = old_parts.pop() else { return Err(EACCES) };
     let Some(new_name) = new_parts.pop() else { return Err(EACCES) };
     if old_root != new_root {
         return Err(EXDEV);
     }
     if old_parts == new_parts {
-        let parent = walk_from(old_root, &old_parts)?;
+        let parent = walk_from(old_root, &old_root_name, &old_parts)?;
         let Some(mut d) = parent.client() else { return Err(EACCES) };
         return d.rename(old_name, new_name).map(drop).map_err(dir_error);
     }
-    let old_parent = walk_from(old_root, &old_parts)?;
-    let new_parent = walk_from(new_root, &new_parts)?;
+    let old_parent = walk_from(old_root, &old_root_name, &old_parts)?;
+    let new_parent = walk_from(new_root, &new_root_name, &new_parts)?;
     let to_handle = match new_parent {
-        Base::Opened(h) => h,
-        Base::Granted(cap) => lend_cap(cap, Rights(Rights::WRITE.0 | Rights::GRANT.0)).ok_or(EMFILE)?,
+        Base::Opened(h, _) => h,
+        Base::Granted(cap, _) => lend_cap(cap, Rights(Rights::WRITE.0 | Rights::GRANT.0)).ok_or(EMFILE)?,
         Base::Names => return Err(EACCES),
     };
     let Some(mut old_dir) = old_parent.client() else { return Err(EACCES) };
@@ -476,7 +543,7 @@ pub fn open(path: &[u8], flags: i32) -> Result<i32, i32> {
     let Some(mut d) = base.client() else { return Err(ENOENT) };
     if flags & O_DIRECTORY != 0 {
         let h = d.open_dir(&name, ALL).map_err(dir_error)?.dir;
-        return Ok(add(Base::Opened(h).into_obj()));
+        return Ok(add(Base::Opened(h, name).into_obj()));
     }
     // Writing asks for reading too, which the directory gives where it
     // can: `fstat` and appending need the size, as on every system.
@@ -488,7 +555,7 @@ pub fn open(path: &[u8], flags: i32) -> Result<i32, i32> {
             Err(CallError::Error(DirError::NotFound)) if flags & O_CREAT != 0 => d.create_file(&name).map(|r| r.file),
             Err(CallError::Error(DirError::NotAFile)) if acc == O_RDONLY => {
                 let h = d.open_dir(&name, ALL).map_err(dir_error)?.dir;
-                return Ok(add(Base::Opened(h).into_obj()));
+                return Ok(add(Base::Opened(h, name).into_obj()));
             }
             r => r.map(|r| r.file),
         }
@@ -516,7 +583,7 @@ pub fn stat_path(path: &[u8]) -> Result<Info, i32> {
         Ok(r) => stat_file(&mut File::from(Channel::owned(r.file))),
         Err(CallError::Error(DirError::NotAFile)) => {
             let h = d.open_dir(&name, READ).map_err(dir_error)?.dir;
-            stat_base(&Base::Opened(h))
+            stat_base(&Base::Opened(h, name))
         }
         Err(e) => Err(dir_error(e)),
     }
@@ -564,7 +631,7 @@ pub struct Entry {
 /// a time (empty at its end).
 pub fn entries(obj: &mut Obj) -> Result<&mut VecDeque<Entry>, i32> {
     match obj {
-        Obj::Dir { d, cursor, done, pending } => {
+        Obj::Dir { d, cursor, done, pending, .. } => {
             if pending.is_empty() && !*done {
                 let page = d.entries(*cursor).map_err(dir_error)?;
                 for e in page.entries.iter() {

@@ -3,7 +3,7 @@
 //! returns the error negated (`SILICA_E*`, Linux's numbers).
 
 use crate::errno::*;
-use crate::{files, threads};
+use crate::{files, proc, threads};
 use core::ffi::{CStr, c_char, c_int};
 use files::Obj;
 
@@ -81,6 +81,79 @@ pub unsafe extern "C" fn silica_pipe(fds: *mut c_int) -> c_int {
         fds.add(1).write(w);
     }
     0
+}
+
+/// Spawn a capability-scoped child process via `silica.proc.Launcher`.
+/// Returns `proc_id >= 0`, or a negated `-SILICA_E*` error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silica_spawn(
+    program_path: *const c_char,
+    name: *const c_char,
+    options: *const c_char,
+    memory_bits: u8,
+    dir_fds: *const c_int,
+    dir_count: usize,
+    stdout_fd: *mut c_int,
+    stderr_fd: *mut c_int,
+) -> c_int {
+    if program_path.is_null() || name.is_null() || (dir_count > 0 && dir_fds.is_null()) {
+        return -EFAULT;
+    }
+    // SAFETY: the caller passes NUL-terminated C strings and a slice of `dir_count` ints.
+    let path_bytes = unsafe { CStr::from_ptr(program_path) }.to_bytes();
+    // SAFETY: checked non-null above.
+    let Ok(name_str) = unsafe { CStr::from_ptr(name) }.to_str() else { return -EINVAL };
+    // SAFETY: null means empty options; non-null is a NUL-terminated C string.
+    let opts_str = if options.is_null() {
+        ""
+    } else {
+        match unsafe { CStr::from_ptr(options) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return -EINVAL,
+        }
+    };
+    // SAFETY: `dir_count == 0` uses an empty slice; otherwise `dir_fds` points to `dir_count` ints.
+    let dirs: &[i32] = if dir_count == 0 { &[] } else { unsafe { core::slice::from_raw_parts(dir_fds, dir_count) } };
+    match proc::spawn(path_bytes, name_str, opts_str, memory_bits, dirs, !stdout_fd.is_null(), !stderr_fd.is_null()) {
+        Ok((pid, out_fd, err_fd)) => {
+            if let Some(fd) = out_fd {
+                // SAFETY: `stdout_fd` was checked non-null.
+                unsafe { stdout_fd.write(fd) };
+            }
+            if let Some(fd) = err_fd {
+                // SAFETY: `stderr_fd` was checked non-null.
+                unsafe { stderr_fd.write(fd) };
+            }
+            pid
+        }
+        Err(e) => -e,
+    }
+}
+
+/// Wait for child `proc_id` to exit or fault (zero polling), reaping its
+/// launcher record and writing `status_out` / `faulted_out` when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn silica_wait(proc_id: c_int, status_out: *mut i64, faulted_out: *mut c_int) -> c_int {
+    match proc::wait(proc_id) {
+        Ok((status, faulted)) => {
+            if !status_out.is_null() {
+                // SAFETY: non-null writable `int64_t *`.
+                unsafe { status_out.write(status) };
+            }
+            if !faulted_out.is_null() {
+                // SAFETY: non-null writable `int *`.
+                unsafe { faulted_out.write(c_int::from(faulted)) };
+            }
+            0
+        }
+        Err(e) => -e,
+    }
+}
+
+/// Terminate child `proc_id` immediately via O(1) `CapRevoke` on its Untyped.
+#[unsafe(no_mangle)]
+pub extern "C" fn silica_kill(proc_id: c_int) -> c_int {
+    proc::kill(proc_id).map_or_else(|e| -e, |()| 0)
 }
 
 /// `struct silica_stat`.

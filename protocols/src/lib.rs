@@ -116,6 +116,17 @@ pub mod net {
     include!(concat!(env!("OUT_DIR"), "/silica_net_dns.rs"));
 }
 
+/// `silica.proc.Launcher`.
+pub mod proc {
+    include!(concat!(env!("OUT_DIR"), "/silica_proc_launcher.rs"));
+}
+
+/// `silica.browser.Net` and `silica.browser.Tab`.
+pub mod browser {
+    include!(concat!(env!("OUT_DIR"), "/silica_browser_net.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_browser_tab.rs"));
+}
+
 /// `silica.remote.Session`.
 pub mod remote {
     include!(concat!(env!("OUT_DIR"), "/silica_remote_session.rs"));
@@ -299,6 +310,16 @@ pub mod scope {
     /// `silica.session.Manager`: login, lock, launch, theme, and grant revocation.
     pub const SESSION_CONTROL: u64 = 1 << 1;
 
+    /// `silica.proc.Launcher`: spawn, poll, and kill capability-scoped children.
+    pub const PROC_SPAWN: u64 = 1 << 0;
+
+    /// `silica.browser.Net`: origin-scoped HTTP/HTTPS fetch (`browser-content`).
+    pub const BROWSER_NET_FETCH: u64 = 1 << 0;
+    /// `silica.browser.Net`: stream confirmed download bytes (`browser-shell` only).
+    pub const BROWSER_NET_DOWNLOAD: u64 = 1 << 1;
+    /// `silica.browser.Net`: clear per-origin cookies/storage (`browser-shell` only).
+    pub const BROWSER_NET_ADMIN: u64 = 1 << 2;
+
     /// The port `badge`'s `silica.net.Tcp` capability names, whichever use.
     pub const fn tcp_port(badge: u64) -> Option<u16> {
         match (of(badge) >> TCP_PORT_SHIFT) as u16 {
@@ -361,6 +382,8 @@ pub mod scope {
             "silica.ui.Compositor" => &[("surface", COMPOSITOR_SURFACE), ("shell", COMPOSITOR_SHELL), ("a11y", COMPOSITOR_A11Y)],
             "silica.audio.Mixer" => &[("play", MIXER_PLAY), ("capture", MIXER_CAPTURE), ("control", MIXER_CONTROL)],
             "silica.session.Manager" => &[("observe", SESSION_OBSERVE), ("control", SESSION_CONTROL)],
+            "silica.proc.Launcher" => &[("spawn", PROC_SPAWN)],
+            "silica.browser.Net" => &[("fetch", BROWSER_NET_FETCH), ("download", BROWSER_NET_DOWNLOAD), ("admin", BROWSER_NET_ADMIN)],
             _ => return None,
         })
     }
