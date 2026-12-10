@@ -20,6 +20,7 @@ pub mod gamma;
 mod math;
 pub mod png;
 pub mod tokens;
+pub mod widgets;
 
 #[cfg(test)]
 mod tests {
@@ -30,16 +31,22 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::a11y::{A11yTree, verify_no_sibling_overlap, verify_within_bounds};
-    use crate::blur::{BackdropCache, blur_region_2x};
+    use crate::blur::{BackdropCache, BlurScratch, blur_region_2x, draw_glass_panel};
     use crate::chrome::{
-        CapGrantView, DockState, PrismItem, draw_cap_popover, draw_command_prism, draw_dock, draw_login_card, draw_window_header,
-        layout_dock, render_wallpaper,
+        CapGrantView, DockState, LoginFocus, LoginInteraction, PrismItem, WINDOW_HEADER_H, WindowHeaderButton, WindowHeaderOpts,
+        draw_audio_popover, draw_cap_popover, draw_cap_popover_scrollable, draw_clock_popover, draw_command_prism, draw_command_prism_hits,
+        draw_dock, draw_login_card, draw_login_card_v2, draw_network_popover, draw_window_header, draw_window_header_v2, layout_dock,
+        render_wallpaper,
     };
-    use crate::draw::{Icon, draw_icon, fill_rounded_rect};
-    use crate::font::{FontFamily, GlyphAtlas, MAX_CACHED_GLYPHS, Weight, bundled_face, draw_text, measure_text};
-    use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear};
+    use crate::draw::{Icon, draw_icon, draw_pill, draw_shadow, fill_rounded_rect, fill_rounded_rect_bordered, stroke_rounded_rect};
+    use crate::font::{
+        FontFamily, GlyphAtlas, MAX_CACHED_GLYPHS, Weight, bundled_face, char_index_at_x, draw_text, draw_text_truncated, measure_text,
+        x_for_char_index,
+    };
+    use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear, dither_bgra};
     use crate::png::{encode_bgra_png, fnv1a_bgra};
     use crate::tokens::{Color, DARK_PRISM, DAYLIGHT_QUARTZ, Theme, ThemeKind, theme};
+    use crate::widgets::{ButtonState, ScrollbarState, SliderState};
 
     #[test]
     fn wcag_aa_contrast_all_semantic_pairs() {
@@ -70,6 +77,21 @@ mod tests {
             check(&std::format!("{tag} status_danger on surface_primary"), th.status_danger, th.surface_primary, 4.5);
             check(&std::format!("{tag} accent_primary on surface_primary"), th.accent_primary, th.surface_primary, 3.0);
             check(&std::format!("{tag} accent_primary on glass"), th.accent_primary, glass_over_mid, 3.0);
+
+            // Extended interactive semantic tokens (WCAG AA)
+            let sel_over_primary = Color::composite_over(th.selection_bg, th.surface_primary);
+            check(&std::format!("{tag} text_on_accent on accent_primary"), th.text_on_accent, th.accent_primary, 4.5);
+            check(&std::format!("{tag} text_on_accent on accent_hover"), th.text_on_accent, th.accent_hover, 4.5);
+            check(&std::format!("{tag} text_on_accent on accent_pressed"), th.text_on_accent, th.accent_pressed, 4.5);
+            check(&std::format!("{tag} text_on_accent on status_danger"), th.text_on_accent, th.status_danger, 4.5);
+            check(&std::format!("{tag} accent_hover on surface_primary"), th.accent_hover, th.surface_primary, 3.0);
+            check(&std::format!("{tag} accent_pressed on surface_primary"), th.accent_pressed, th.surface_primary, 3.0);
+            check(&std::format!("{tag} focus_ring on surface_primary"), th.focus_ring, th.surface_primary, 3.0);
+            check(&std::format!("{tag} focus_ring on surface_elevated"), th.focus_ring, th.surface_elevated, 3.0);
+            check(&std::format!("{tag} focus_ring on glass"), th.focus_ring, glass_over_mid, 3.0);
+            check(&std::format!("{tag} text_primary on selection_bg"), th.text_primary, sel_over_primary, 4.5);
+            check(&std::format!("{tag} disabled_text on disabled_fill"), th.disabled_text, th.disabled_fill, 4.5);
+            check(&std::format!("{tag} scrollbar_thumb_active on surface_primary"), th.scrollbar_thumb_active, th.surface_primary, 3.0);
 
             // Terminal reading pane (always dark ink with Dark Prism light ink text)
             check(&std::format!("{tag} dark text_primary on surface_terminal"), DARK_PRISM.text_primary, th.surface_terminal, 4.5);
@@ -215,7 +237,7 @@ mod tests {
                     draw_window_header(&mut canvas, &mut atlas, th, win2, "Terminal", Some(("local", false)), &[], 0, false, &mut a11y);
 
                 verify_within_bounds(&a11y, viewport).expect("desktop chrome within viewport");
-                for parent in [0u32, 1, 10, 14] {
+                for parent in [0u32, 1, 10, 14, 15] {
                     verify_no_sibling_overlap(&a11y, parent).expect("zero sibling overlap");
                 }
 
@@ -462,6 +484,332 @@ mod tests {
                 let bytes = encode_bgra_png(w, h, pixels);
                 std::fs::write(base.join(name), bytes).expect("write scene png");
             }
+        }
+    }
+
+    #[test]
+    fn bayer_dither_has_zero_dc_bias_and_out_of_bounds_clip_safe() {
+        let base = Color::rgb(128, 128, 128).to_bgra_u32();
+        let mut sum: i32 = 0;
+        for y in 0..4 {
+            for x in 0..4 {
+                let out = Color::from_bgra_u32(dither_bgra(base, x, y));
+                let delta = (out.r as i32) - 128;
+                assert!(delta.abs() <= 1, "dither offset must be within +-1 LSB, got {delta}");
+                sum += delta;
+            }
+        }
+        assert_eq!(sum, 0, "4x4 Bayer dither must have exact zero DC bias");
+
+        // Out-of-bounds / negative / huge clip rects must never panic
+        let mut buf = vec![0xFF10_2030u32; 32 * 32];
+        let mut canvas = Canvas::new(&mut buf, 32, 32, 32);
+        {
+            let mut c = canvas.with_clip(Rect::new(-100, -50, u32::MAX, u32::MAX));
+            assert_eq!(c.clip, Rect::new(0, 0, 32, 32));
+            c.fill_rect(Rect::new(-10, -10, 100, 100), Color::rgb(1, 2, 3));
+        }
+        {
+            let mut c = canvas.with_clip(Rect::new(500, 500, 100, 100));
+            assert!(c.clip.is_empty());
+            c.fill_rect(Rect::new(0, 0, 32, 32), Color::rgb(9, 9, 9));
+        }
+    }
+
+    #[test]
+    fn font_truncation_clip_and_utf8_caret_mapping() {
+        let mut atlas = GlyphAtlas::new();
+        let sentinel = Color::rgb(0xFF, 0x00, 0xFF).to_bgra_u32();
+        let mut buf = vec![sentinel; 200 * 48];
+        let mut canvas = Canvas::new(&mut buf, 200, 48, 200);
+
+        let x = 20;
+        let max_w = 72;
+        let end_x = draw_text_truncated(
+            &mut canvas,
+            &mut atlas,
+            x,
+            10,
+            max_w,
+            FontFamily::Sans,
+            14,
+            Weight::Regular,
+            Color::rgb(20, 24, 28),
+            "Silica OS ultra-long filename with spaces    and more",
+        );
+        assert!(end_x >= x);
+        // Strictly zero ink pixels outside x + max_w
+        for py in 0..48i32 {
+            for px in (x + max_w as i32)..200i32 {
+                assert_eq!(canvas.get_pixel(px, py), Some(sentinel), "truncated text overflowed max_width at ({px},{py})");
+            }
+        }
+
+        // UTF-8 char_index_at_x / x_for_char_index safety & roundtrip
+        let sample = "Silica · café";
+        for (idx, _) in sample.char_indices() {
+            let px = x_for_char_index(FontFamily::Sans, 14, Weight::Regular, sample, idx);
+            let back = char_index_at_x(FontFamily::Sans, 14, Weight::Regular, sample, px);
+            assert!(sample.is_char_boundary(back));
+            assert_eq!(back, idx, "caret roundtrip mismatch at byte {idx} (px={px})");
+        }
+        // Mid-codepoint byte index must clamp safely without panicking
+        let mid_eacute = "Silica · caf".len() + 1;
+        assert!(!sample.is_char_boundary(mid_eacute));
+        let _ = x_for_char_index(FontFamily::Sans, 14, Weight::Regular, sample, mid_eacute);
+        assert_eq!(char_index_at_x(FontFamily::Sans, 14, Weight::Regular, sample, -50), 0);
+        assert_eq!(char_index_at_x(FontFamily::Sans, 14, Weight::Regular, sample, 10_000), sample.len());
+    }
+
+    #[test]
+    fn partial_damage_glass_blur_and_shadow_interior_skip_correctness() {
+        let (w, h) = (240u32, 160u32);
+        let mut base = vec![0u32; (w * h) as usize];
+        render_wallpaper(&mut base, w, h, ThemeKind::DarkPrism);
+        // Add a high-contrast vertical stripe inside the panel region to expose any blur seam!
+        for y in 0..h as usize {
+            for x in 110..130usize {
+                base[y * w as usize + x] = Color::rgb(240, 220, 80).to_bgra_u32();
+            }
+        }
+        let panel = Rect::new(32, 32, 176, 96);
+
+        // 1. Full repaint vs partial-damage clipped repaint of the right half of `panel`
+        let mut full_buf = base.clone();
+        {
+            let mut c = Canvas::new(&mut full_buf, w, h, w);
+            draw_glass_panel(&mut c, panel, 12, &DARK_PRISM, false);
+        }
+        let mut partial_buf = base.clone();
+        let damage = Rect::new(118, 40, 70, 80); // cuts straight through the bright stripe!
+        {
+            let mut c = Canvas::new(&mut partial_buf, w, h, w);
+            let mut clipped = c.with_clip(damage);
+            let mut scratch = BlurScratch::new();
+            scratch.draw_glass_panel(&mut clipped, panel, 12, &DARK_PRISM, false);
+        }
+        // Every pixel inside `damage` must match the full repaint bit-for-bit (zero seam!)
+        for y in damage.y..damage.bottom() {
+            for x in damage.x..damage.right() {
+                let idx = (y as usize) * (w as usize) + (x as usize);
+                assert_eq!(
+                    partial_buf[idx], full_buf[idx],
+                    "partial-damage glass blur seam at ({x},{y}): partial={:#x} vs full={:#x}",
+                    partial_buf[idx], full_buf[idx]
+                );
+            }
+        }
+
+        // 2. Glass panel WITH shadow must produce identical interior glass pixels to WITHOUT shadow
+        //    (shadow_ambient is strictly outside `rect` and never baked into the glass blur!)
+        let mut shadow_buf = base.clone();
+        {
+            let mut c = Canvas::new(&mut shadow_buf, w, h, w);
+            draw_glass_panel(&mut c, panel, 12, &DARK_PRISM, true);
+        }
+        let inner = panel.inset(14);
+        for y in inner.y..inner.bottom() {
+            for x in inner.x..inner.right() {
+                let idx = (y as usize) * (w as usize) + (x as usize);
+                assert_eq!(shadow_buf[idx], full_buf[idx], "shadow leaked into glass interior at ({x},{y})");
+            }
+        }
+
+        // 3. `stroke_rounded_rect` and `draw_shadow` interior-skip under partial clip inside interior
+        let bg = Color::rgb(0xAA, 0xBB, 0xCC).to_bgra_u32();
+        let mut skip_buf = vec![bg; 160 * 160];
+        let box_r = Rect::new(10, 10, 140, 140);
+        let inner_clip = Rect::new(50, 50, 40, 40); // strictly inside core/skip zone!
+        {
+            let mut c = Canvas::new(&mut skip_buf, 160, 160, 160);
+            let mut cc = c.with_clip(inner_clip);
+            stroke_rounded_rect(&mut cc, box_r, 8.0, 2.0, Color::rgb(255, 0, 0));
+            draw_shadow(&mut cc, box_r, 8.0, Color::rgba(0, 0, 0, 180), 16, 4);
+        }
+        for &px in &skip_buf {
+            assert_eq!(px, bg, "interior-skip failed under partial clip inside rect");
+        }
+
+        // 4. `fill_rounded_rect_bordered` has zero background bleed on opaque fill+border boundary
+        let neon_bg = Color::rgb(0xFF, 0x00, 0xFF).to_bgra_u32();
+        let mut border_buf = vec![neon_bg; 80 * 80];
+        {
+            let mut c = Canvas::new(&mut border_buf, 80, 80, 80);
+            fill_rounded_rect_bordered(&mut c, Rect::new(10, 10, 60, 60), 10.0, Color::rgb(250, 250, 250), Color::rgb(40, 80, 120), 2.0);
+        }
+        // Center pixel is exact fill; pixel on straight top border edge is exact border (no magenta bleed)
+        let center = Color::from_bgra_u32(border_buf[40 * 80 + 40]);
+        assert_eq!(center, Color::rgb(250, 250, 250));
+        let top_border = Color::from_bgra_u32(border_buf[11 * 80 + 40]);
+        assert_eq!(top_border, Color::rgb(40, 80, 120));
+    }
+
+    #[test]
+    fn chrome_upgrades_dock_narrow_popovers_headers_and_login_stability() {
+        let mut atlas = GlyphAtlas::new();
+        let th = &DAYLIGHT_QUARTZ;
+
+        // 1. Narrow screen dock never overflows dock.right()
+        let dock_state = DockState::default();
+        for screen_w in [320u32, 420, 640, 1280] {
+            let dl = layout_dock(screen_w, 600, &dock_state);
+            assert!(dl.dock.x >= 0 && dl.dock.right() <= screen_w as i32);
+            for slot in dl.apps {
+                assert!(slot.right() <= dl.dock.right());
+            }
+            assert!(dl.clock.right() <= dl.dock.right());
+            assert!(dl.network.right() <= dl.dock.right());
+            assert!(dl.audio.right() <= dl.dock.right());
+            assert!(dl.shield.right() <= dl.dock.right());
+        }
+
+        // 2. WindowHeader v2: unified height 36, 4 buttons, maximized_or_tiled mode
+        let mut buf = vec![0xFF20_2428u32; 800 * 600];
+        {
+            let mut c = Canvas::new(&mut buf, 800, 600, 800);
+            let mut a11y = A11yTree::new();
+            let opts = WindowHeaderOpts {
+                title: "Browser",
+                badge: Some(("Isolated", true)),
+                tabs: &["Tab 1", "Tab 2"],
+                active_tab: 0,
+                hovered_tab: Some(1),
+                focused: true,
+                maximized_or_tiled: true,
+                hovered_btn: Some(WindowHeaderButton::Close),
+                pressed_btn: None,
+            };
+            let hits = draw_window_header_v2(&mut c, &mut atlas, th, Rect::new(0, 0, 800, WINDOW_HEADER_H + 32), &opts, &mut a11y);
+            assert!(!hits.minimize.is_empty());
+            assert!(hits.minimize.right() <= hits.split.x);
+            assert!(hits.split.right() <= hits.expand.x);
+            assert!(hits.expand.right() <= hits.close.x);
+            verify_within_bounds(&a11y, Rect::new(0, 0, 800, 600)).expect("header v2 within bounds");
+        }
+
+        // 3. Dock popovers (Audio, Clock, Network) & Scrollable Capability Popover (>6 grants + hovered_revoke)
+        {
+            let mut c = Canvas::new(&mut buf, 800, 600, 800);
+            let mut a11y = A11yTree::new();
+            let slider = SliderState::new(0, 100, 70);
+            let btn = ButtonState::new();
+            let ah = draw_audio_popover(&mut c, &mut atlas, th, 520, 536, &slider, false, &btn, &btn, &mut a11y);
+            assert!(ah.panel.contains(ah.slider_rect.x + 2, ah.slider_rect.y + 2));
+            let ch = draw_clock_popover(&mut c, &mut atlas, th, 400, 536, "09:41", "Thu Dec 10", "2h 14m", false, &btn, &mut a11y);
+            assert!(ch.panel.contains(ch.theme_rect.x + 2, ch.theme_rect.y + 2));
+            let nh = draw_network_popover(&mut c, &mut atlas, th, 460, 536, "2.5G · eth0", true, &btn, &mut a11y);
+            assert!(nh.panel.contains(nh.settings_rect.x + 2, nh.settings_rect.y + 2));
+            verify_within_bounds(&a11y, Rect::new(0, 0, 800, 600)).expect("dock popovers within bounds");
+        }
+        {
+            let grants = [
+                CapGrantView { grant_id: 1, app_name: "System", scope_label: "sys.Core", revocable: false },
+                CapGrantView { grant_id: 2, app_name: "Files", scope_label: "fs.Dir:rw", revocable: true },
+                CapGrantView { grant_id: 3, app_name: "Term", scope_label: "tty.Local", revocable: true },
+                CapGrantView { grant_id: 4, app_name: "Net", scope_label: "net.Tcp", revocable: true },
+                CapGrantView { grant_id: 5, app_name: "Audio", scope_label: "audio.Play", revocable: true },
+                CapGrantView { grant_id: 6, app_name: "Cam", scope_label: "vid.Cap", revocable: true },
+                CapGrantView { grant_id: 7, app_name: "Browser", scope_label: "net.Tls", revocable: true },
+                CapGrantView { grant_id: 8, app_name: "Printer", scope_label: "print.Job", revocable: true },
+            ];
+            let mut sb = ScrollbarState::new(0, 0);
+            let mut c = Canvas::new(&mut buf, 800, 600, 800);
+            let mut a11y = A11yTree::new();
+            let top = draw_cap_popover_scrollable(&mut c, &mut atlas, th, 600, 536, &grants, Some(0), &mut sb, &mut a11y);
+            assert!(sb.is_visible());
+            assert!(!top.scrollbar_rect.is_empty());
+            // Scroll to bottom so grant 8 is visible and revocable
+            sb.set_offset(sb.max_offset());
+            a11y.clear();
+            let bot = draw_cap_popover_scrollable(&mut c, &mut atlas, th, 600, 536, &grants, Some(0), &mut sb, &mut a11y);
+            assert!(bot.revoke_buttons.iter().any(|(gid, _)| *gid == 8), "grant 8 must be revocable after scrolling");
+            verify_within_bounds(&a11y, Rect::new(0, 0, 800, 600)).expect("scrollable cap popover within bounds");
+        }
+
+        // 4. Command Prism empty state & clickable esc_rect
+        {
+            let mut c = Canvas::new(&mut buf, 800, 600, 800);
+            let mut a11y = A11yTree::new();
+            let hits = draw_command_prism_hits(&mut c, &mut atlas, th, 800, 600, "zzzz", &[], 0, &mut a11y);
+            assert!(hits.rows.is_empty());
+            assert!(hits.card.contains(hits.esc_rect.x + 2, hits.esc_rect.y + 2));
+            verify_within_bounds(&a11y, Rect::new(0, 0, 800, 600)).expect("empty prism within bounds");
+            verify_no_sibling_overlap(&a11y, 1).expect("prism dialog children non-overlapping");
+        }
+
+        // 5. Login card fixed Submit button position (with/without error) and >20 dots
+        {
+            let mut c = Canvas::new(&mut buf, 800, 600, 800);
+            let mut a11y_ok = A11yTree::new();
+            let h_ok = draw_login_card_v2(
+                &mut c,
+                &mut atlas,
+                &DARK_PRISM,
+                800,
+                600,
+                "09:41",
+                "Thursday, Dec 10",
+                "operator",
+                32,
+                true,
+                None,
+                true,
+                LoginInteraction::default(),
+                LoginFocus::Passphrase,
+                &mut a11y_ok,
+            );
+            let mut a11y_err = A11yTree::new();
+            let h_err = draw_login_card_v2(
+                &mut c,
+                &mut atlas,
+                &DARK_PRISM,
+                800,
+                600,
+                "09:41",
+                "Thursday, Dec 10",
+                "operator",
+                32,
+                true,
+                Some("Invalid passphrase"),
+                true,
+                LoginInteraction::default(),
+                LoginFocus::Submit,
+                &mut a11y_err,
+            );
+            assert_eq!(h_ok.card, h_err.card, "login card must not resize when error appears");
+            assert_eq!(h_ok.submit_btn, h_err.submit_btn, "submit button must not jump when error appears");
+        }
+
+        // 6. All new vector icons render without panicking
+        {
+            let mut c = Canvas::new(&mut buf, 800, 600, 800);
+            let new_icons = [
+                Icon::Minimize,
+                Icon::Restore,
+                Icon::Back,
+                Icon::Forward,
+                Icon::Reload,
+                Icon::Stop,
+                Icon::Plus,
+                Icon::Minus,
+                Icon::ChevronRight,
+                Icon::Search,
+                Icon::Copy,
+                Icon::Trash,
+                Icon::FolderPlus,
+                Icon::Volume,
+                Icon::VolumeMuted,
+            ];
+            for (i, ic) in new_icons.iter().enumerate() {
+                draw_icon(&mut c, *ic, Rect::new(10 + (i as i32) * 28, 10, 20, 20), th.text_primary);
+            }
+            draw_pill(
+                &mut c,
+                Rect::new(10, 40, 48, 22),
+                th.surface_elevated,
+                Some(th.glass_border),
+                Some((&mut atlas, "VeryLongPillLabel", th.text_primary)),
+            );
         }
     }
 }

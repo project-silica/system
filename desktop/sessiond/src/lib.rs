@@ -442,7 +442,8 @@ impl SessionCore {
         Ok((id, needs_spawn))
     }
 
-    /// Resolve `app_id` against both built-in apps and discovered `pkgstore` apps.
+    /// Resolve `app_id` (including optional sub-target like `"settings:audio"` or
+    /// `"settings:network"`) against both built-in apps and discovered `pkgstore` apps.
     ///
     /// Refuses with `Error::Locked` whenever the session is locked, and returns
     /// `Ok((target, needs_spawn))` with idempotent single-instance tracking.
@@ -450,11 +451,12 @@ impl SessionCore {
         if self.state != State::Active {
             return Err(Error::Locked);
         }
-        if let Some(builtin) = AppId::parse(app_id) {
+        let (base_id, _) = parse_launch_spec(app_id);
+        if let Some(builtin) = AppId::parse(base_id) {
             let needs_spawn = self.launch(builtin)?;
             return Ok((LaunchTarget::Builtin(builtin), needs_spawn));
         }
-        let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == app_id) else {
+        let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == base_id) else {
             return Err(Error::UnknownApp);
         };
         rec.should_run = true;
@@ -684,6 +686,46 @@ pub fn decode_state(input: &str) -> WorkspaceState {
         }
     }
     out
+}
+
+/// Split a launch specification such as `"settings:audio"` into `(base_app_id, optional_sub_arg)`.
+#[inline]
+pub fn parse_launch_spec(spec: &str) -> (&str, Option<&str>) {
+    match spec.split_once(':') {
+        Some((base, sub)) if !sub.is_empty() => (base, Some(sub)),
+        Some((base, _)) => (base, None),
+        None => (spec, None),
+    }
+}
+
+/// Map a `settings:<tab>` sub-target name to its numeric tab argument (`args[1]`).
+#[inline]
+pub fn settings_tab_arg(sub: Option<&str>) -> u64 {
+    match sub {
+        Some(s) if s.eq_ignore_ascii_case("audio") => 1,
+        Some(s) if s.eq_ignore_ascii_case("input") => 2,
+        Some(s) if s.eq_ignore_ascii_case("network") => 3,
+        Some(s) if s.eq_ignore_ascii_case("system") => 4,
+        _ => 0,
+    }
+}
+
+/// Resolve a `Compositor::poll_audio_action` reply against current `(volume_pct, muted)` state.
+///
+/// Returns `Some((next_vol, next_muted))` when either `volume_pct != 0xFFFF_FFFF` or
+/// `mute_action != 0` (`1` = unmute, `2` = mute); returns `None` when unchanged.
+#[inline]
+pub fn apply_audio_action(cur_vol: u32, cur_muted: bool, volume_pct: u32, mute_action: u32) -> Option<(u32, bool)> {
+    if volume_pct == 0xFFFF_FFFF && mute_action == 0 {
+        return None;
+    }
+    let next_vol = if volume_pct != 0xFFFF_FFFF { volume_pct.min(100) } else { cur_vol.min(100) };
+    let next_muted = match mute_action {
+        1 => false,
+        2 => true,
+        _ => cur_muted,
+    };
+    Some((next_vol, next_muted))
 }
 
 /// Decode a USB HID keyboard usage (page 7) into an ASCII printable character when
@@ -1122,5 +1164,26 @@ caps = ["ui", "session:observe", "dir:notes:rw"]
         assert!(!core.on_pkg_app_exited("notepad", false));
         assert!(!core.pkg_app("notepad").unwrap().should_run);
         assert_eq!(core.active_grant_count(), 0);
+    }
+
+    #[test]
+    fn settings_sub_targets_and_audio_popover_actions_resolve_cleanly() {
+        assert_eq!(parse_launch_spec("settings:audio"), ("settings", Some("audio")));
+        assert_eq!(parse_launch_spec("settings:network"), ("settings", Some("network")));
+        assert_eq!(parse_launch_spec("terminal"), ("terminal", None));
+        assert_eq!(settings_tab_arg(Some("audio")), 1);
+        assert_eq!(settings_tab_arg(Some("network")), 3);
+        assert_eq!(settings_tab_arg(None), 0);
+
+        let mut core = SessionCore::new();
+        core.login("silica", "silica").unwrap();
+        assert_eq!(core.launch_target("settings:audio"), Ok((LaunchTarget::Builtin(AppId::Settings), true)));
+        core.on_app_spawned(AppId::Settings);
+        assert_eq!(core.launch_target("settings:network"), Ok((LaunchTarget::Builtin(AppId::Settings), false)));
+
+        assert_eq!(apply_audio_action(65, false, 0xFFFF_FFFF, 0), None);
+        assert_eq!(apply_audio_action(65, false, 88, 0), Some((88, false)));
+        assert_eq!(apply_audio_action(65, false, 0xFFFF_FFFF, 2), Some((65, true)));
+        assert_eq!(apply_audio_action(65, true, 120, 1), Some((100, false)));
     }
 }

@@ -1,5 +1,7 @@
-//! Pure `#![no_std]` Files browser, lightweight document editor, CoW atomic-save
-//! state machine, software renderer, and `silica.ui.A11y` tree builder.
+//! Pure `#![no_std]` Files browser, full-featured monospace document editor,
+//! CoW atomic-save state machine, real `silica-ui` widgets (`ScrollbarState`,
+//! `ButtonState`, `ContextMenuState`), software renderer, and `silica.ui.A11y`
+//! tree builder.
 //!
 //! Kept free of kernel syscalls and `unsafe` so every interaction, layout invariant,
 //! revocation transition, and deterministic frame render can be verified directly
@@ -14,18 +16,23 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
+use silica_protocols::ui::surface::Cursor;
 use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action, Role, STATE_DISABLED, STATE_FOCUSED,
     STATE_SELECTED,
 };
-use silica_ui::chrome::{WindowHeaderHits, draw_window_header_ex};
+use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
 use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
-use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
+use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text, draw_text_truncated, measure_text, x_for_char_index};
 use silica_ui::gamma::{Canvas, Rect};
-use silica_ui::tokens::{Color, Theme, ThemeKind, theme};
+use silica_ui::tokens::{Theme, ThemeKind, theme};
+use silica_ui::widgets::{
+    ButtonState, ButtonStyle, ContextMenuEvent, ContextMenuItem, ContextMenuLayout, ContextMenuState, ScrollbarEvent, ScrollbarState,
+    draw_button, draw_context_menu, draw_scrollbar,
+};
 
 /// Height of the tabbed frosted-glass window header strip (`34 px` title + `34 px` tabs).
-pub const HEADER_HEIGHT: u32 = 68;
+pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
 
 /// Default window width in logical pixels.
 pub const DEFAULT_WIDTH: u32 = 640;
@@ -36,16 +43,27 @@ pub const DEFAULT_HEIGHT: u32 = 480;
 /// Horizontal scope tabs rendered in the frosted-glass header strip (zero left sidebar).
 pub const SCOPE_TABS: [&str; 3] = ["Home Vault", "Documents", "USB Drive"];
 
-/// Default document filename created on `Ctrl+N` / New button.
+/// Default document filename created on `Ctrl+N` / New button when unused.
 pub const DEFAULT_NEW_DOC_NAME: &str = "notes.txt";
 
 /// Maximum UTF-8 bytes held in the lightweight built-in document editor.
 pub const MAX_DOC_BYTES: usize = 64 * 1024;
 
+/// Maximum inter-click interval for double-click detection (`400 ms`).
+pub const DOUBLE_CLICK_NS: u64 = 400_000_000;
+
+/// Editor monospace font size and line height.
+const EDITOR_FONT_SIZE: u16 = 13;
+const EDITOR_LINE_H: i32 = 20;
+
 // USB HID Keyboard/Keypad Page (0x07) usage codes.
+const KEY_A: u16 = 0x04;
+const KEY_C: u16 = 0x06;
 const KEY_N: u16 = 0x11;
 const KEY_R: u16 = 0x15;
 const KEY_S: u16 = 0x16;
+const KEY_V: u16 = 0x19;
+const KEY_X: u16 = 0x1B;
 const KEY_ENTER: u16 = 0x28;
 const KEY_ESC: u16 = 0x29;
 const KEY_BACKSPACE: u16 = 0x2A;
@@ -60,6 +78,16 @@ const KEY_LEFT: u16 = 0x50;
 const KEY_DOWN: u16 = 0x51;
 const KEY_UP: u16 = 0x52;
 const KEY_KP_ENTER: u16 = 0x58;
+
+// Context menu item IDs.
+const CTX_OPEN: u32 = 1;
+const CTX_NEW_FILE: u32 = 2;
+const CTX_NEW_FOLDER: u32 = 3;
+const CTX_DELETE: u32 = 4;
+const CTX_CUT: u32 = 10;
+const CTX_COPY: u32 = 11;
+const CTX_PASTE: u32 = 12;
+const CTX_SELECT_ALL: u32 = 13;
 
 /// One directory entry displayed in the architectural file table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +112,14 @@ pub enum ViewMode {
     Editor,
 }
 
+/// Pending destructive navigation waiting for user confirmation when the editor has unsaved edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingDiscard {
+    CloseEditor,
+    NewDocument,
+    SwitchTab(usize),
+}
+
 /// External IPC / window-manager action emitted by [`FilesState`] in response to input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilesCommand {
@@ -99,8 +135,18 @@ pub enum FilesCommand {
     LoadFile(String),
     /// Atomically write and durably `sync` (`File::sync` + `Directory::sync`) the active document.
     SaveDocument { name: String, content: String },
+    /// Create a new subdirectory in the active directory and sync.
+    CreateDir(String),
+    /// Delete a file or empty directory in the active directory and sync.
+    DeleteEntry(String),
+    /// Store UTF-8 text into the focus-gated desktop clipboard (`surface.clipboard_set`).
+    ClipboardSet(String),
+    /// Request UTF-8 text from the focus-gated desktop clipboard (`surface.clipboard_get`).
+    ClipboardGet,
     /// Refresh entries from the active directory / volumes service.
     Refresh,
+    /// Request window minimize (`[minimize]` header control).
+    WindowMinimize,
     /// Toggle window split tiling (`[split]` header control).
     WindowTile,
     /// Toggle window maximize/restore (`[expand]` header control).
@@ -109,67 +155,191 @@ pub enum FilesCommand {
     WindowClose,
 }
 
-/// Lightweight monospace UTF-8 document editor buffer and cursor state.
+/// Lightweight monospace UTF-8 document editor buffer, selection, and scroll state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditorState {
     pub filename: String,
     pub content: String,
-    /// Byte index in `content`, always on a UTF-8 character boundary.
+    /// Caret byte index in `content`, always on a UTF-8 character boundary.
     pub cursor: usize,
+    /// Selection anchor byte index in `content` (selection is `min(cursor, anchor)..max(cursor, anchor)`).
+    pub anchor: usize,
     /// `true` when unsaved edits exist since last load or confirmed durable sync.
     pub dirty: bool,
     /// First visible line index for vertical scrolling.
     pub scroll_lines: usize,
+    /// Horizontal pixel scroll offset (`>= 0`).
+    pub scroll_x: i32,
+    /// Non-empty when the loaded file was truncated or binary and must NOT be overwritten.
+    pub read_only_reason: Option<String>,
     /// Transient save / durability confirmation or error note.
     pub save_note: Option<String>,
 }
 
 impl EditorState {
-    /// Open `filename` with `content`, placing the cursor at the end cleanly.
+    /// Open `filename` with writable `content`, placing the cursor at the end cleanly.
     pub fn open(&mut self, filename: impl Into<String>, content: impl Into<String>) {
+        self.open_internal(filename, content, None);
+    }
+
+    /// Open `filename` in read-only mode with an explicit banner reason (e.g. truncated > 64 KiB or binary NULs).
+    pub fn open_read_only(&mut self, filename: impl Into<String>, content: impl Into<String>, reason: impl Into<String>) {
+        self.open_internal(filename, content, Some(reason.into()));
+    }
+
+    fn open_internal(&mut self, filename: impl Into<String>, content: impl Into<String>, read_only_reason: Option<String>) {
         self.filename = filename.into();
         self.content = content.into();
+        let mut ro = read_only_reason;
         if self.content.len() > MAX_DOC_BYTES {
             let mut cut = MAX_DOC_BYTES;
             while cut > 0 && !self.content.is_char_boundary(cut) {
                 cut -= 1;
             }
             self.content.truncate(cut);
+            if ro.is_none() {
+                ro = Some(format!("Read-only: file truncated at {} KiB editor limit", MAX_DOC_BYTES / 1024));
+            }
         }
         self.cursor = self.content.len();
+        self.anchor = self.cursor;
         self.dirty = false;
         self.scroll_lines = 0;
+        self.scroll_x = 0;
+        self.read_only_reason = ro;
         self.save_note = None;
     }
 
-    /// Insert a printable character or newline at the cursor.
-    pub fn insert_char(&mut self, ch: char) -> bool {
-        if self.content.len().saturating_add(ch.len_utf8()) > MAX_DOC_BYTES {
+    /// Whether editing and saving are permitted for this document.
+    #[inline]
+    pub const fn is_writable(&self) -> bool {
+        self.read_only_reason.is_none()
+    }
+
+    /// Return ordered selection byte range `(start, end)` on valid UTF-8 boundaries.
+    #[inline]
+    pub fn selection_range(&self) -> (usize, usize) {
+        let c = self.clamped_byte(self.cursor);
+        let a = self.clamped_byte(self.anchor);
+        if c <= a { (c, a) } else { (a, c) }
+    }
+
+    /// Whether a non-empty text selection is active.
+    #[inline]
+    pub fn has_selection(&self) -> bool {
+        let (s, e) = self.selection_range();
+        s != e
+    }
+
+    /// Borrow the currently selected text slice.
+    #[inline]
+    pub fn selected_text(&self) -> &str {
+        let (s, e) = self.selection_range();
+        &self.content[s..e]
+    }
+
+    /// Select all text in the document.
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.content.len();
+    }
+
+    /// Delete the current selection (if writable & non-empty).
+    pub fn delete_selection(&mut self) -> bool {
+        if !self.is_writable() {
             return false;
+        }
+        let (s, e) = self.selection_range();
+        if s == e {
+            return false;
+        }
+        self.content.drain(s..e);
+        self.cursor = s;
+        self.anchor = s;
+        self.dirty = true;
+        self.save_note = None;
+        true
+    }
+
+    /// Insert a printable character or newline at the cursor (replacing any selection).
+    pub fn insert_char(&mut self, ch: char) -> bool {
+        if !self.is_writable() {
+            return false;
+        }
+        let (s, e) = self.selection_range();
+        let new_len = self.content.len().saturating_sub(e - s).saturating_add(ch.len_utf8());
+        if new_len > MAX_DOC_BYTES {
+            return false;
+        }
+        if s != e {
+            self.content.drain(s..e);
+            self.cursor = s;
         }
         let pos = self.clamped_cursor();
         self.content.insert(pos, ch);
         self.cursor = pos + ch.len_utf8();
+        self.anchor = self.cursor;
         self.dirty = true;
         self.save_note = None;
         true
     }
 
-    /// Insert a string slice (e.g. spaces for Tab) at the cursor.
+    /// Insert a string slice (e.g. Tab spaces or pasted text) at the cursor, replacing any selection.
     pub fn insert_str(&mut self, s: &str) -> bool {
-        if s.is_empty() || self.content.len().saturating_add(s.len()) > MAX_DOC_BYTES {
+        if !self.is_writable() || s.is_empty() {
             return false;
         }
+        let (sel_s, sel_e) = self.selection_range();
+        let mut clean = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\0' {
+                continue;
+            }
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                clean.push('\n');
+            } else if ch == '\n' || ch == '\t' || !ch.is_control() {
+                clean.push(ch);
+            }
+        }
+        if clean.is_empty() {
+            return false;
+        }
+        let avail = MAX_DOC_BYTES.saturating_sub(self.content.len().saturating_sub(sel_e - sel_s));
+        if clean.len() > avail {
+            let mut cut = avail;
+            while cut > 0 && !clean.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            clean.truncate(cut);
+        }
+        if clean.is_empty() {
+            return false;
+        }
+        if sel_s != sel_e {
+            self.content.drain(sel_s..sel_e);
+            self.cursor = sel_s;
+        }
         let pos = self.clamped_cursor();
-        self.content.insert_str(pos, s);
-        self.cursor = pos + s.len();
+        self.content.insert_str(pos, &clean);
+        self.cursor = pos + clean.len();
+        self.anchor = self.cursor;
         self.dirty = true;
         self.save_note = None;
         true
     }
 
-    /// Delete the character immediately before the cursor (`Backspace`).
+    /// Delete the selection or the character immediately before the cursor (`Backspace`).
     pub fn backspace(&mut self) -> bool {
+        if !self.is_writable() {
+            return false;
+        }
+        if self.delete_selection() {
+            return true;
+        }
         let pos = self.clamped_cursor();
         if pos == 0 {
             return false;
@@ -177,92 +347,155 @@ impl EditorState {
         let prev = prev_char_boundary(&self.content, pos);
         self.content.drain(prev..pos);
         self.cursor = prev;
+        self.anchor = prev;
         self.dirty = true;
         self.save_note = None;
         true
     }
 
-    /// Delete the character at the cursor (`Delete`).
+    /// Delete the selection or the character at the cursor (`Delete`).
     pub fn delete(&mut self) -> bool {
+        if !self.is_writable() {
+            return false;
+        }
+        if self.delete_selection() {
+            return true;
+        }
         let pos = self.clamped_cursor();
         if pos >= self.content.len() {
             return false;
         }
         let next = next_char_boundary(&self.content, pos);
         self.content.drain(pos..next);
+        self.anchor = self.cursor;
         self.dirty = true;
         self.save_note = None;
         true
     }
 
-    /// Move cursor one character left.
-    pub fn move_left(&mut self) -> bool {
+    /// Move cursor one character left (extending selection when `extend` is `true`).
+    pub fn move_left_sel(&mut self, extend: bool) -> bool {
+        if !extend && self.has_selection() {
+            let (s, _) = self.selection_range();
+            self.cursor = s;
+            self.anchor = s;
+            return true;
+        }
         let pos = self.clamped_cursor();
         if pos == 0 {
             return false;
         }
         self.cursor = prev_char_boundary(&self.content, pos);
+        if !extend {
+            self.anchor = self.cursor;
+        }
         true
     }
 
-    /// Move cursor one character right.
-    pub fn move_right(&mut self) -> bool {
+    /// Move cursor one character left.
+    pub fn move_left(&mut self) -> bool {
+        self.move_left_sel(false)
+    }
+
+    /// Move cursor one character right (extending selection when `extend` is `true`).
+    pub fn move_right_sel(&mut self, extend: bool) -> bool {
+        if !extend && self.has_selection() {
+            let (_, e) = self.selection_range();
+            self.cursor = e;
+            self.anchor = e;
+            return true;
+        }
         let pos = self.clamped_cursor();
         if pos >= self.content.len() {
             return false;
         }
         self.cursor = next_char_boundary(&self.content, pos);
+        if !extend {
+            self.anchor = self.cursor;
+        }
         true
+    }
+
+    /// Move cursor one character right.
+    pub fn move_right(&mut self) -> bool {
+        self.move_right_sel(false)
     }
 
     /// Move cursor to the start of the current line (`Home`).
-    pub fn move_home(&mut self) -> bool {
+    pub fn move_home_sel(&mut self, extend: bool) -> bool {
         let pos = self.clamped_cursor();
         let start = self.content[..pos].rfind('\n').map_or(0, |i| i + 1);
-        if start == pos {
-            return false;
-        }
+        let changed = start != pos || (!extend && self.anchor != start);
         self.cursor = start;
-        true
+        if !extend {
+            self.anchor = start;
+        }
+        changed
     }
 
     /// Move cursor to the end of the current line (`End`).
-    pub fn move_end(&mut self) -> bool {
+    pub fn move_end_sel(&mut self, extend: bool) -> bool {
         let pos = self.clamped_cursor();
         let end = self.content[pos..].find('\n').map_or(self.content.len(), |off| pos + off);
-        if end == pos {
-            return false;
-        }
+        let changed = end != pos || (!extend && self.anchor != end);
         self.cursor = end;
-        true
+        if !extend {
+            self.anchor = end;
+        }
+        changed
     }
 
-    /// Move cursor up one line, preserving character column where possible.
-    pub fn move_up(&mut self) -> bool {
-        let pos = self.clamped_cursor();
-        let cur_line_start = self.content[..pos].rfind('\n').map_or(0, |i| i + 1);
-        if cur_line_start == 0 {
+    /// Move cursor to the start of the entire document (`Ctrl+Home`).
+    pub fn move_doc_start(&mut self, extend: bool) -> bool {
+        let changed = self.cursor != 0 || (!extend && self.anchor != 0);
+        self.cursor = 0;
+        if !extend {
+            self.anchor = 0;
+        }
+        changed
+    }
+
+    /// Move cursor to the end of the entire document (`Ctrl+End`).
+    pub fn move_doc_end(&mut self, extend: bool) -> bool {
+        let end = self.content.len();
+        let changed = self.cursor != end || (!extend && self.anchor != end);
+        self.cursor = end;
+        if !extend {
+            self.anchor = end;
+        }
+        changed
+    }
+
+    /// Move cursor up/down by `delta_lines` preserving character column where possible.
+    pub fn move_lines(&mut self, delta_lines: isize, extend: bool) -> bool {
+        if delta_lines == 0 {
             return false;
         }
-        let col = self.content[cur_line_start..pos].chars().count();
-        let prev_line_end = cur_line_start - 1;
-        let prev_line_start = self.content[..prev_line_end].rfind('\n').map_or(0, |i| i + 1);
-        self.cursor = byte_offset_for_col(&self.content, prev_line_start, prev_line_end, col);
-        true
+        let (cur_line, cur_col) = self.cursor_line_col();
+        let line_ranges = self.line_byte_ranges();
+        let target_line = if delta_lines < 0 {
+            cur_line.saturating_sub((-delta_lines) as usize)
+        } else {
+            cur_line.saturating_add(delta_lines as usize).min(line_ranges.len().saturating_sub(1))
+        };
+        let (ls, le) = line_ranges[target_line];
+        let next = byte_offset_for_col(&self.content, ls, le, cur_col);
+        let changed = next != self.cursor || (!extend && self.anchor != next);
+        self.cursor = next;
+        if !extend {
+            self.anchor = next;
+        }
+        changed
     }
 
-    /// Move cursor down one line, preserving character column where possible.
+    /// Move cursor up one line.
+    pub fn move_up(&mut self) -> bool {
+        self.move_lines(-1, false)
+    }
+
+    /// Move cursor down one line.
     pub fn move_down(&mut self) -> bool {
-        let pos = self.clamped_cursor();
-        let cur_line_start = self.content[..pos].rfind('\n').map_or(0, |i| i + 1);
-        let col = self.content[cur_line_start..pos].chars().count();
-        let Some(nl_rel) = self.content[pos..].find('\n') else {
-            return false;
-        };
-        let next_line_start = pos + nl_rel + 1;
-        let next_line_end = self.content[next_line_start..].find('\n').map_or(self.content.len(), |off| next_line_start + off);
-        self.cursor = byte_offset_for_col(&self.content, next_line_start, next_line_end, col);
-        true
+        self.move_lines(1, false)
     }
 
     /// Return 0-based `(line, col_chars)` of the current cursor.
@@ -275,18 +508,88 @@ impl EditorState {
         (line, col)
     }
 
+    /// Total number of logical lines (`>= 1`).
+    pub fn line_count(&self) -> usize {
+        self.content.bytes().filter(|&b| b == b'\n').count() + 1
+    }
+
+    /// Return `(start_byte, end_byte)` (excluding `'\n'`) for every line in `content`.
+    pub fn line_byte_ranges(&self) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        for (idx, b) in self.content.bytes().enumerate() {
+            if b == b'\n' {
+                ranges.push((start, idx));
+                start = idx + 1;
+            }
+        }
+        ranges.push((start, self.content.len()));
+        ranges
+    }
+
+    /// Select the word surrounding byte offset `idx`.
+    pub fn select_word_at(&mut self, idx: usize) {
+        let len = self.content.len();
+        if len == 0 {
+            self.anchor = 0;
+            self.cursor = 0;
+            return;
+        }
+        let mut pos = self.clamped_byte(idx);
+        if pos == len {
+            pos = prev_char_boundary(&self.content, len);
+        }
+        let ch = self.content[pos..].chars().next().unwrap_or(' ');
+        let cls = char_word_class(ch);
+        let mut start = pos;
+        while start > 0 {
+            let p = prev_char_boundary(&self.content, start);
+            let pch = self.content[p..start].chars().next().unwrap_or(' ');
+            if pch == '\n' || char_word_class(pch) != cls {
+                break;
+            }
+            start = p;
+        }
+        let mut end = next_char_boundary(&self.content, pos);
+        while end < len {
+            let n = next_char_boundary(&self.content, end);
+            let nch = self.content[end..n].chars().next().unwrap_or(' ');
+            if nch == '\n' || char_word_class(nch) != cls {
+                break;
+            }
+            end = n;
+        }
+        self.anchor = start;
+        self.cursor = end;
+    }
+
     /// Record that the active buffer has been atomically written and durably synced.
     pub fn mark_saved(&mut self) {
         self.dirty = false;
         self.save_note = Some(String::from("Saved & synced durably"));
     }
 
-    fn clamped_cursor(&self) -> usize {
-        let mut c = self.cursor.min(self.content.len());
+    fn clamped_byte(&self, idx: usize) -> usize {
+        let mut c = idx.min(self.content.len());
         while c > 0 && !self.content.is_char_boundary(c) {
             c -= 1;
         }
         c
+    }
+
+    fn clamped_cursor(&self) -> usize {
+        self.clamped_byte(self.cursor)
+    }
+}
+
+#[inline]
+fn char_word_class(ch: char) -> u8 {
+    if ch.is_alphanumeric() || ch == '_' {
+        1
+    } else if ch.is_whitespace() {
+        0
+    } else {
+        2
     }
 }
 
@@ -300,11 +603,17 @@ pub struct FilesHits {
     pub refresh_btn: Rect,
     pub save_btn: Rect,
     pub back_btn: Rect,
+    pub banner_save_btn: Rect,
+    pub banner_discard_btn: Rect,
     pub editor_area: Rect,
+    pub editor_text_rect: Rect,
+    pub table_scrollbar: Rect,
+    pub editor_scrollbar: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum A11yTarget {
+    WindowMinimize,
     WindowTile,
     WindowExpand,
     WindowClose,
@@ -323,17 +632,42 @@ enum A11yTarget {
 pub struct FilesState {
     active_tab: usize,
     mode: ViewMode,
+    maximized_or_tiled: bool,
     path_segments: Vec<String>,
     entries: Vec<FileEntry>,
     selected_row: usize,
     scroll_row: usize,
+    ensure_selection_visible: bool,
+    table_scrollbar: ScrollbarState,
     editor: EditorState,
+    ensure_cursor_visible: bool,
+    editor_scrollbar: ScrollbarState,
+    editor_vis_lines: usize,
+    editor_dragging: bool,
+    last_editor_click: Option<(i32, i32, u64)>,
+    last_row_click: Option<(usize, u64)>,
+    synthetic_clock_ns: u64,
+    pending_discard: Option<PendingDiscard>,
     revoked: bool,
     volume_mounted: bool,
     volume_read_only: bool,
     volume_label: String,
     status_notice: Option<String>,
-    hovered: Option<A11yTarget>,
+    hovered_tab: Option<usize>,
+    hovered_row: Option<usize>,
+    hovered_editor: bool,
+    hovered_header_btn: Option<WindowHeaderButton>,
+    pressed_header_btn: Option<WindowHeaderButton>,
+    up_btn_state: ButtonState,
+    new_btn_state: ButtonState,
+    refresh_btn_state: ButtonState,
+    save_btn_state: ButtonState,
+    back_btn_state: ButtonState,
+    banner_save_btn_state: ButtonState,
+    banner_discard_btn_state: ButtonState,
+    context_menu: ContextMenuState,
+    context_menu_layout: ContextMenuLayout,
+    viewport_rect: Rect,
     hits: FilesHits,
     a11y_targets: Vec<(u32, A11yTarget)>,
 }
@@ -350,17 +684,42 @@ impl FilesState {
         Self {
             active_tab: 0,
             mode: ViewMode::Table,
+            maximized_or_tiled: false,
             path_segments: Vec::new(),
             entries: Vec::new(),
             selected_row: 0,
             scroll_row: 0,
+            ensure_selection_visible: false,
+            table_scrollbar: ScrollbarState::default(),
             editor: EditorState::default(),
+            ensure_cursor_visible: false,
+            editor_scrollbar: ScrollbarState::default(),
+            editor_vis_lines: 12,
+            editor_dragging: false,
+            last_editor_click: None,
+            last_row_click: None,
+            synthetic_clock_ns: 1_000_000_000,
+            pending_discard: None,
             revoked: false,
             volume_mounted: false,
             volume_read_only: true,
             volume_label: String::from("No mounted data volume"),
             status_notice: None,
-            hovered: None,
+            hovered_tab: None,
+            hovered_row: None,
+            hovered_editor: false,
+            hovered_header_btn: None,
+            pressed_header_btn: None,
+            up_btn_state: ButtonState::new(),
+            new_btn_state: ButtonState::new(),
+            refresh_btn_state: ButtonState::new(),
+            save_btn_state: ButtonState::new(),
+            back_btn_state: ButtonState::new(),
+            banner_save_btn_state: ButtonState::new(),
+            banner_discard_btn_state: ButtonState::new(),
+            context_menu: ContextMenuState::new(),
+            context_menu_layout: ContextMenuLayout::default(),
+            viewport_rect: Rect::new(0, 0, DEFAULT_WIDTH, DEFAULT_HEIGHT),
             hits: FilesHits::default(),
             a11y_targets: Vec::new(),
         }
@@ -382,6 +741,15 @@ impl FilesState {
     #[inline]
     pub const fn mode(&self) -> ViewMode {
         self.mode
+    }
+
+    /// Update maximized/tiled presentation mode (controls 0 px vs 12 px corners & Restore icon).
+    pub fn set_maximized_or_tiled(&mut self, val: bool) -> bool {
+        if self.maximized_or_tiled == val {
+            return false;
+        }
+        self.maximized_or_tiled = val;
+        true
     }
 
     /// Whether the app's storage capability (`Volumes`/`Directory`/`File`) has been revoked.
@@ -414,6 +782,36 @@ impl FilesState {
         self.selected_row
     }
 
+    /// Current first visible row index in table mode.
+    #[inline]
+    pub const fn scroll_row(&self) -> usize {
+        self.scroll_row
+    }
+
+    /// Table vertical scrollbar widget state.
+    #[inline]
+    pub const fn table_scrollbar(&self) -> &ScrollbarState {
+        &self.table_scrollbar
+    }
+
+    /// Editor vertical scrollbar widget state.
+    #[inline]
+    pub const fn editor_scrollbar(&self) -> &ScrollbarState {
+        &self.editor_scrollbar
+    }
+
+    /// Whether the right-click context menu is currently open.
+    #[inline]
+    pub const fn is_context_menu_open(&self) -> bool {
+        self.context_menu.open
+    }
+
+    /// Whether an unsaved-changes confirmation banner is currently displayed.
+    #[inline]
+    pub const fn has_pending_discard(&self) -> bool {
+        self.pending_discard.is_some()
+    }
+
     /// Current subdirectory path segments beneath the active scope tab.
     #[inline]
     pub fn path_segments(&self) -> &[String] {
@@ -438,12 +836,62 @@ impl FilesState {
         &self.hits
     }
 
+    /// Desired compositor cursor shape for the current hover / drag state.
+    pub fn desired_cursor(&self) -> Cursor {
+        if self.table_scrollbar.dragging || self.editor_scrollbar.dragging {
+            return Cursor::Grabbing;
+        }
+        if self.context_menu.open {
+            if self.context_menu.hovered.is_some() {
+                return Cursor::Pointer;
+            }
+            return Cursor::Default;
+        }
+        if self.hovered_header_btn.is_some()
+            || self.hovered_tab.is_some()
+            || self.up_btn_state.hovered
+            || self.new_btn_state.hovered
+            || self.refresh_btn_state.hovered
+            || self.save_btn_state.hovered
+            || self.back_btn_state.hovered
+            || self.banner_save_btn_state.hovered
+            || self.banner_discard_btn_state.hovered
+            || self.table_scrollbar.hovered
+            || self.editor_scrollbar.hovered
+        {
+            return Cursor::Pointer;
+        }
+        match self.mode {
+            ViewMode::Table => {
+                if self.hovered_row.is_some() {
+                    Cursor::Pointer
+                } else {
+                    Cursor::Default
+                }
+            }
+            ViewMode::Editor => {
+                if self.editor_dragging || self.hovered_editor {
+                    Cursor::Text
+                } else {
+                    Cursor::Default
+                }
+            }
+        }
+    }
+
     /// Header status pill text and `is_ok` flag (`true` = green `status_ok` pill).
+    /// Never shows green `"Synced"` when unmounted or read-only.
     pub const fn status_pill(&self) -> (&'static str, bool) {
         if self.revoked {
             ("Access Revoked", false)
+        } else if !self.volume_mounted {
+            ("No Volume", false)
+        } else if matches!(self.mode, ViewMode::Editor) && !self.editor.is_writable() {
+            ("Read-only", false)
         } else if matches!(self.mode, ViewMode::Editor) && self.editor.dirty {
             ("Modified · Ctrl+S", false)
+        } else if self.volume_read_only {
+            ("Read-only", false)
         } else {
             ("Encrypted · Synced", true)
         }
@@ -465,6 +913,36 @@ impl FilesState {
         out
     }
 
+    /// Pick a non-colliding new document filename (`notes.txt`, `notes-2.txt`, `notes-3.txt`, ...).
+    pub fn next_available_doc_name(&self) -> String {
+        let exists = |cand: &str| self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(cand));
+        if !exists(DEFAULT_NEW_DOC_NAME) {
+            return String::from(DEFAULT_NEW_DOC_NAME);
+        }
+        for n in 2u32..1000 {
+            let cand = format!("notes-{n}.txt");
+            if !exists(&cand) {
+                return cand;
+            }
+        }
+        String::from("notes-new.txt")
+    }
+
+    /// Pick a non-colliding new folder name (`New Folder`, `New Folder 2`, ...).
+    pub fn next_available_folder_name(&self) -> String {
+        let exists = |cand: &str| self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(cand));
+        if !exists("New Folder") {
+            return String::from("New Folder");
+        }
+        for n in 2u32..1000 {
+            let cand = format!("New Folder {n}");
+            if !exists(&cand) {
+                return cand;
+            }
+        }
+        String::from("New Folder Extra")
+    }
+
     /// Update the active directory listing and volume mount metadata.
     pub fn set_entries(&mut self, mut entries: Vec<FileEntry>, mounted: bool, read_only: bool, volume_label: impl Into<String>) {
         // Architectural sort: directories first, then case-insensitive ASCII / lexicographic name.
@@ -483,7 +961,7 @@ impl FilesState {
             self.scroll_row = 0;
         } else {
             self.selected_row = self.selected_row.min(self.entries.len() - 1);
-            self.scroll_row = self.scroll_row.min(self.selected_row);
+            self.scroll_row = self.scroll_row.min(self.entries.len().saturating_sub(1));
         }
     }
 
@@ -492,6 +970,8 @@ impl FilesState {
         self.path_segments.push(name.into());
         self.selected_row = 0;
         self.scroll_row = 0;
+        self.ensure_selection_visible = true;
+        self.last_row_click = None;
         self.status_notice = None;
     }
 
@@ -501,6 +981,8 @@ impl FilesState {
         if popped {
             self.selected_row = 0;
             self.scroll_row = 0;
+            self.ensure_selection_visible = true;
+            self.last_row_click = None;
             self.status_notice = None;
         }
         popped
@@ -511,6 +993,7 @@ impl FilesState {
         self.path_segments.clear();
         self.selected_row = 0;
         self.scroll_row = 0;
+        self.last_row_click = None;
     }
 
     /// Transition cleanly into or out of capability-revoked mode without panicking.
@@ -521,6 +1004,7 @@ impl FilesState {
             self.volume_read_only = true;
             self.volume_label = String::from("Access Revoked");
             self.status_notice = Some(String::from("Storage capability revoked by Capability Shield"));
+            self.context_menu.close();
             if self.mode == ViewMode::Editor {
                 self.editor.save_note = Some(String::from("Access Revoked — save blocked"));
             }
@@ -535,32 +1019,64 @@ impl FilesState {
         self.status_notice = msg;
     }
 
-    /// Open `filename` with `content` in the built-in lightweight document editor.
+    /// Open `filename` with writable `content` in the built-in document editor.
     pub fn open_editor(&mut self, filename: impl Into<String>, content: impl Into<String>) {
         self.editor.open(filename, content);
         self.mode = ViewMode::Editor;
+        self.ensure_cursor_visible = true;
+        self.pending_discard = None;
+        self.context_menu.close();
         self.status_notice = None;
     }
 
-    /// Open a new empty document (`notes.txt` by default) in the built-in editor.
+    /// Open `filename` in read-only mode (for files truncated at 64 KiB or containing NUL bytes).
+    pub fn open_editor_read_only(&mut self, filename: impl Into<String>, content: impl Into<String>, reason: impl Into<String>) {
+        self.editor.open_read_only(filename, content, reason);
+        self.mode = ViewMode::Editor;
+        self.ensure_cursor_visible = true;
+        self.pending_discard = None;
+        self.context_menu.close();
+        self.status_notice = None;
+    }
+
+    /// Open a new empty document (`notes.txt` or a caller-provided name) in the built-in editor.
     pub fn open_new_document(&mut self, filename: impl Into<String>) {
         self.editor.open(filename, "");
         self.mode = ViewMode::Editor;
+        self.ensure_cursor_visible = true;
+        self.pending_discard = None;
+        self.context_menu.close();
         self.status_notice = None;
     }
 
     /// Return from the document editor to the file table view.
     pub fn close_editor(&mut self) {
         self.mode = ViewMode::Table;
+        self.editor_dragging = false;
+        self.pending_discard = None;
+        self.context_menu.close();
         self.status_notice = None;
+    }
+
+    /// Paste UTF-8 text received from `surface.clipboard_get()` into the editor.
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        if self.mode != ViewMode::Editor || !self.editor.is_writable() {
+            return false;
+        }
+        let changed = self.editor.insert_str(text);
+        if changed {
+            self.ensure_cursor_visible = true;
+            self.pending_discard = None;
+        }
+        changed
     }
 
     /// Confirm that the active editor document was durably written and synced to storage,
     /// resetting the header status pill back to `("Encrypted · Synced", true)`.
     pub fn mark_saved(&mut self) {
         self.editor.mark_saved();
+        self.pending_discard = None;
         self.status_notice = None;
-        // Reflect updated/created entry in the in-memory listing immediately so table view stays fresh.
         let name = self.editor.filename.clone();
         let size = self.editor.content.len() as u64;
         if !name.is_empty() {
@@ -579,16 +1095,58 @@ impl FilesState {
         }
     }
 
-    /// Select tab `idx` (`0..3`), switching cleanly to table view and returning `SwitchTab`.
+    /// Select tab `idx` (`0..3`). Clicking the already-active tab in Table view is a no-op!
     pub fn select_tab(&mut self, idx: usize) -> FilesCommand {
         let clamped = idx % SCOPE_TABS.len();
+        if clamped == self.active_tab {
+            if self.mode == ViewMode::Table {
+                return FilesCommand::None;
+            }
+            self.close_editor();
+            return FilesCommand::None;
+        }
         self.active_tab = clamped;
         self.mode = ViewMode::Table;
+        self.editor_dragging = false;
+        self.pending_discard = None;
+        self.context_menu.close();
         self.path_segments.clear();
         self.selected_row = 0;
         self.scroll_row = 0;
+        self.last_row_click = None;
         self.status_notice = None;
         FilesCommand::SwitchTab(clamped)
+    }
+
+    /// Guard a navigation that would discard unsaved edits in Editor mode.
+    fn request_or_confirm_discard(&mut self, action: PendingDiscard) -> (bool, FilesCommand) {
+        if self.mode == ViewMode::Editor && self.editor.dirty {
+            if self.pending_discard == Some(action) {
+                self.pending_discard = None;
+                return self.execute_discard(action);
+            }
+            self.pending_discard = Some(action);
+            return (true, FilesCommand::None);
+        }
+        self.execute_discard(action)
+    }
+
+    fn execute_discard(&mut self, action: PendingDiscard) -> (bool, FilesCommand) {
+        match action {
+            PendingDiscard::CloseEditor => {
+                self.close_editor();
+                (true, FilesCommand::None)
+            }
+            PendingDiscard::NewDocument => {
+                let name = self.next_available_doc_name();
+                self.open_new_document(name);
+                (true, FilesCommand::None)
+            }
+            PendingDiscard::SwitchTab(idx) => {
+                let cmd = self.select_tab(idx);
+                (cmd != FilesCommand::None || self.mode == ViewMode::Table, cmd)
+            }
+        }
     }
 
     /// Activate the currently selected table row (`OpenDir` or `LoadFile`).
@@ -612,67 +1170,210 @@ impl FilesState {
             self.set_notice(Some(String::from("Access Revoked — cannot save")));
             return (true, FilesCommand::None);
         }
-        let name = if self.editor.filename.is_empty() { String::from(DEFAULT_NEW_DOC_NAME) } else { self.editor.filename.clone() };
+        if !self.editor.is_writable() {
+            self.set_notice(self.editor.read_only_reason.clone());
+            return (true, FilesCommand::None);
+        }
+        let name = if self.editor.filename.is_empty() { self.next_available_doc_name() } else { self.editor.filename.clone() };
         (true, FilesCommand::SaveDocument { name, content: self.editor.content.clone() })
     }
 
-    /// Handle one decoded [`UiEvent`]. Returns `(needs_redraw, command)`.
-    pub fn handle_event(&mut self, ev: UiEvent) -> (bool, FilesCommand) {
-        match ev {
-            UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch),
-            UiEvent::PointerMove { x, y, .. } => {
-                let next = self.hit_target_at(x, y);
-                if next != self.hovered {
-                    self.hovered = next;
-                    (true, FilesCommand::None)
+    fn build_context_menu_items(&self) -> Vec<ContextMenuItem<'static>> {
+        match self.mode {
+            ViewMode::Table => {
+                let has_row = self.selected_row < self.entries.len();
+                let can_write = !self.revoked && self.volume_mounted && !self.volume_read_only;
+                alloc::vec![
+                    ContextMenuItem {
+                        id: CTX_OPEN,
+                        label: "Open",
+                        shortcut: "Enter",
+                        enabled: has_row && !self.revoked,
+                        separator_after: false
+                    },
+                    ContextMenuItem {
+                        id: CTX_NEW_FILE,
+                        label: "New File",
+                        shortcut: "Ctrl+N",
+                        enabled: !self.revoked,
+                        separator_after: false
+                    },
+                    ContextMenuItem { id: CTX_NEW_FOLDER, label: "New Folder", shortcut: "", enabled: can_write, separator_after: true },
+                    ContextMenuItem {
+                        id: CTX_DELETE,
+                        label: "Delete",
+                        shortcut: "Del",
+                        enabled: has_row && can_write,
+                        separator_after: false
+                    },
+                ]
+            }
+            ViewMode::Editor => {
+                let has_sel = self.editor.has_selection();
+                let writable = self.editor.is_writable();
+                alloc::vec![
+                    ContextMenuItem { id: CTX_CUT, label: "Cut", shortcut: "Ctrl+X", enabled: has_sel && writable, separator_after: false },
+                    ContextMenuItem { id: CTX_COPY, label: "Copy", shortcut: "Ctrl+C", enabled: has_sel, separator_after: false },
+                    ContextMenuItem { id: CTX_PASTE, label: "Paste", shortcut: "Ctrl+V", enabled: writable, separator_after: true },
+                    ContextMenuItem {
+                        id: CTX_SELECT_ALL,
+                        label: "Select All",
+                        shortcut: "Ctrl+A",
+                        enabled: !self.editor.content.is_empty(),
+                        separator_after: false,
+                    },
+                ]
+            }
+        }
+    }
+
+    fn execute_context_menu_action(&mut self, id: u32) -> (bool, FilesCommand) {
+        match id {
+            CTX_OPEN => self.activate_selected_row(),
+            CTX_NEW_FILE => self.request_or_confirm_discard(PendingDiscard::NewDocument),
+            CTX_NEW_FOLDER => {
+                let name = self.next_available_folder_name();
+                (true, FilesCommand::CreateDir(name))
+            }
+            CTX_DELETE => {
+                if let Some(entry) = self.entries.get(self.selected_row).cloned() {
+                    (true, FilesCommand::DeleteEntry(entry.name))
                 } else {
                     (false, FilesCommand::None)
                 }
             }
-            UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => self.handle_click(x, y),
-            UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
-            UiEvent::Focus { focused: false } => {
-                if self.hovered.take().is_some() {
-                    (true, FilesCommand::None)
+            CTX_CUT => {
+                if self.editor.has_selection() && self.editor.is_writable() {
+                    let cut = String::from(self.editor.selected_text());
+                    self.editor.delete_selection();
+                    self.ensure_cursor_visible = true;
+                    (true, FilesCommand::ClipboardSet(cut))
                 } else {
                     (false, FilesCommand::None)
                 }
+            }
+            CTX_COPY => {
+                if self.editor.has_selection() {
+                    let copied = String::from(self.editor.selected_text());
+                    (false, FilesCommand::ClipboardSet(copied))
+                } else {
+                    (false, FilesCommand::None)
+                }
+            }
+            CTX_PASTE => {
+                if self.editor.is_writable() {
+                    (false, FilesCommand::ClipboardGet)
+                } else {
+                    (false, FilesCommand::None)
+                }
+            }
+            CTX_SELECT_ALL => {
+                self.editor.select_all();
+                (true, FilesCommand::None)
+            }
+            _ => (false, FilesCommand::None),
+        }
+    }
+
+    /// Handle one decoded [`UiEvent`] with a fallback non-double-click synthetic timestamp.
+    pub fn handle_event(&mut self, ev: UiEvent) -> (bool, FilesCommand) {
+        self.synthetic_clock_ns = self.synthetic_clock_ns.saturating_add(DOUBLE_CLICK_NS + 100_000_000);
+        let ts = self.synthetic_clock_ns;
+        self.handle_event_at(ev, ts)
+    }
+
+    /// Handle one decoded [`UiEvent`] at monotonic timestamp `now_ns` (enables accurate 400 ms double-click).
+    pub fn handle_event_at(&mut self, ev: UiEvent, now_ns: u64) -> (bool, FilesCommand) {
+        match ev {
+            UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch),
+            UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y),
+            UiEvent::PointerButton { button: 1, pressed: true, x, y, mods } => self.handle_left_down(x, y, now_ns, mods),
+            UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => self.handle_left_up(x, y),
+            UiEvent::PointerButton { button: 2, pressed: true, x, y, .. } => self.handle_right_down(x, y),
+            UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
+            UiEvent::PointerLeave => (self.clear_hovers(), FilesCommand::None),
+            UiEvent::Focus { focused: false } => {
+                self.context_menu.close();
+                self.editor_dragging = false;
+                (self.clear_hovers(), FilesCommand::None)
             }
             UiEvent::Close => (false, FilesCommand::WindowClose),
             _ => (false, FilesCommand::None),
         }
     }
 
-    fn hit_target_at(&self, x: i32, y: i32) -> Option<A11yTarget> {
-        for (idx, tr) in self.hits.header.tabs.iter().enumerate() {
-            if tr.contains(x, y) {
-                return Some(A11yTarget::Tab(idx));
-            }
+    fn clear_hovers(&mut self) -> bool {
+        let mut dirty = false;
+        if self.hovered_tab.take().is_some() {
+            dirty = true;
         }
-        if self.hits.new_btn.contains(x, y) {
-            return Some(A11yTarget::BtnNew);
+        if self.hovered_row.take().is_some() {
+            dirty = true;
         }
-        if self.hits.refresh_btn.contains(x, y) {
-            return Some(A11yTarget::BtnRefresh);
+        if self.hovered_editor {
+            self.hovered_editor = false;
+            dirty = true;
         }
-        if self.hits.up_btn.contains(x, y) {
-            return Some(A11yTarget::BtnUp);
+        if self.hovered_header_btn.take().is_some() {
+            dirty = true;
         }
-        if self.hits.save_btn.contains(x, y) {
-            return Some(A11yTarget::BtnSave);
+        if self.table_scrollbar.hovered {
+            self.table_scrollbar.pointer_leave();
+            dirty = true;
         }
-        if self.hits.back_btn.contains(x, y) {
-            return Some(A11yTarget::BtnBack);
+        if self.editor_scrollbar.hovered {
+            self.editor_scrollbar.pointer_leave();
+            dirty = true;
         }
-        for &(idx, r) in &self.hits.rows {
-            if r.contains(x, y) {
-                return Some(A11yTarget::Row(idx));
-            }
+        dirty |= self.up_btn_state.pointer_leave();
+        dirty |= self.new_btn_state.pointer_leave();
+        dirty |= self.refresh_btn_state.pointer_leave();
+        dirty |= self.save_btn_state.pointer_leave();
+        dirty |= self.back_btn_state.pointer_leave();
+        dirty |= self.banner_save_btn_state.pointer_leave();
+        dirty |= self.banner_discard_btn_state.pointer_leave();
+        dirty
+    }
+
+    fn header_btn_at(&self, x: i32, y: i32) -> Option<WindowHeaderButton> {
+        if self.hits.header.minimize.contains(x, y) {
+            Some(WindowHeaderButton::Minimize)
+        } else if self.hits.header.split.contains(x, y) {
+            Some(WindowHeaderButton::Split)
+        } else if self.hits.header.expand.contains(x, y) {
+            Some(WindowHeaderButton::Expand)
+        } else if self.hits.header.close.contains(x, y) {
+            Some(WindowHeaderButton::Close)
+        } else {
+            None
         }
-        None
+    }
+
+    fn editor_byte_at(&self, x: i32, y: i32) -> usize {
+        let tr = self.hits.editor_text_rect;
+        if tr.is_empty() {
+            return self.editor.cursor;
+        }
+        let ranges = self.editor.line_byte_ranges();
+        let rel_row = if y < tr.y { 0usize } else { ((y - tr.y) / EDITOR_LINE_H) as usize };
+        let line_idx = self.editor.scroll_lines.saturating_add(rel_row).min(ranges.len().saturating_sub(1));
+        let (ls, le) = ranges[line_idx];
+        let line = &self.editor.content[ls..le];
+        let rel_x = x - tr.x + self.editor.scroll_x;
+        let col_byte = char_index_at_x(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, line, rel_x);
+        ls + col_byte
     }
 
     fn handle_key(&mut self, usage: u16, mods: u8, ch: u32) -> (bool, FilesCommand) {
+        if self.context_menu.open {
+            let items = self.build_context_menu_items();
+            match self.context_menu.handle_key(usage, &items) {
+                ContextMenuEvent::Triggered(id) => return self.execute_context_menu_action(id),
+                ContextMenuEvent::Dismissed => return (true, FilesCommand::None),
+                ContextMenuEvent::None => return (true, FilesCommand::None),
+            }
+        }
+
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
         let alt_or_super = (mods & (MOD_ALT | MOD_SUPER)) != 0;
@@ -685,14 +1386,13 @@ impl FilesState {
                 } else {
                     (self.active_tab + 1) % SCOPE_TABS.len()
                 };
-                return (true, self.select_tab(next));
+                return self.request_or_confirm_discard(PendingDiscard::SwitchTab(next));
             }
             if usage == KEY_S || ch == b's' as u32 || ch == b'S' as u32 || ch == 0x13 {
                 return self.request_save();
             }
             if usage == KEY_N || ch == b'n' as u32 || ch == b'N' as u32 || ch == 0x0E {
-                self.open_new_document(DEFAULT_NEW_DOC_NAME);
-                return (true, FilesCommand::None);
+                return self.request_or_confirm_discard(PendingDiscard::NewDocument);
             }
             if usage == KEY_R || ch == b'r' as u32 || ch == b'R' as u32 || ch == 0x12 {
                 if self.mode == ViewMode::Table {
@@ -716,9 +1416,7 @@ impl FilesState {
             KEY_UP => {
                 if self.selected_row > 0 {
                     self.selected_row -= 1;
-                    if self.selected_row < self.scroll_row {
-                        self.scroll_row = self.selected_row;
-                    }
+                    self.ensure_selection_visible = true;
                     return (true, FilesCommand::None);
                 }
                 (false, FilesCommand::None)
@@ -726,6 +1424,7 @@ impl FilesState {
             KEY_DOWN => {
                 if !self.entries.is_empty() && self.selected_row + 1 < self.entries.len() {
                     self.selected_row += 1;
+                    self.ensure_selection_visible = true;
                     return (true, FilesCommand::None);
                 }
                 (false, FilesCommand::None)
@@ -734,6 +1433,7 @@ impl FilesState {
                 if self.selected_row != 0 {
                     self.selected_row = 0;
                     self.scroll_row = 0;
+                    self.ensure_selection_visible = true;
                     return (true, FilesCommand::None);
                 }
                 (false, FilesCommand::None)
@@ -742,6 +1442,7 @@ impl FilesState {
                 let last = self.entries.len().saturating_sub(1);
                 if self.selected_row != last {
                     self.selected_row = last;
+                    self.ensure_selection_visible = true;
                     return (true, FilesCommand::None);
                 }
                 (false, FilesCommand::None)
@@ -750,9 +1451,7 @@ impl FilesState {
                 let next = self.selected_row.saturating_sub(8);
                 if next != self.selected_row {
                     self.selected_row = next;
-                    if self.selected_row < self.scroll_row {
-                        self.scroll_row = self.selected_row;
-                    }
+                    self.ensure_selection_visible = true;
                     return (true, FilesCommand::None);
                 }
                 (false, FilesCommand::None)
@@ -762,6 +1461,7 @@ impl FilesState {
                 let next = self.selected_row.saturating_add(8).min(last);
                 if next != self.selected_row {
                     self.selected_row = next;
+                    self.ensure_selection_visible = true;
                     return (true, FilesCommand::None);
                 }
                 (false, FilesCommand::None)
@@ -774,122 +1474,541 @@ impl FilesState {
                     (false, FilesCommand::None)
                 }
             }
+            KEY_DELETE => {
+                if !self.revoked
+                    && self.volume_mounted
+                    && !self.volume_read_only
+                    && let Some(entry) = self.entries.get(self.selected_row).cloned()
+                {
+                    return (true, FilesCommand::DeleteEntry(entry.name));
+                }
+                (false, FilesCommand::None)
+            }
             _ => (false, FilesCommand::None),
         }
     }
 
     fn handle_editor_key(&mut self, usage: u16, mods: u8, ch: u32) -> (bool, FilesCommand) {
-        if (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0 {
+        let ctrl = (mods & MOD_CTRL) != 0;
+        let shift = (mods & MOD_SHIFT) != 0;
+        let alt_or_super = (mods & (MOD_ALT | MOD_SUPER)) != 0;
+
+        if alt_or_super {
             return (false, FilesCommand::None);
         }
-        let shift = (mods & MOD_SHIFT) != 0;
-        match usage {
-            KEY_ESC => {
-                self.close_editor();
-                (true, FilesCommand::None)
+
+        // Ctrl editor shortcuts: Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+Home, Ctrl+End
+        if ctrl {
+            match usage {
+                KEY_A => {
+                    self.editor.select_all();
+                    return (true, FilesCommand::None);
+                }
+                KEY_C => {
+                    if self.editor.has_selection() {
+                        return (false, FilesCommand::ClipboardSet(String::from(self.editor.selected_text())));
+                    }
+                    return (false, FilesCommand::None);
+                }
+                KEY_X => {
+                    if self.editor.has_selection() && self.editor.is_writable() {
+                        let cut = String::from(self.editor.selected_text());
+                        self.editor.delete_selection();
+                        self.ensure_cursor_visible = true;
+                        self.pending_discard = None;
+                        return (true, FilesCommand::ClipboardSet(cut));
+                    }
+                    return (false, FilesCommand::None);
+                }
+                KEY_V => {
+                    if self.editor.is_writable() {
+                        return (false, FilesCommand::ClipboardGet);
+                    }
+                    return (false, FilesCommand::None);
+                }
+                KEY_HOME => {
+                    let changed = self.editor.move_doc_start(shift);
+                    if changed {
+                        self.ensure_cursor_visible = true;
+                    }
+                    return (changed, FilesCommand::None);
+                }
+                KEY_END => {
+                    let changed = self.editor.move_doc_end(shift);
+                    if changed {
+                        self.ensure_cursor_visible = true;
+                    }
+                    return (changed, FilesCommand::None);
+                }
+                _ => return (false, FilesCommand::None),
             }
-            KEY_ENTER | KEY_KP_ENTER => (self.editor.insert_char('\n'), FilesCommand::None),
-            KEY_BACKSPACE => (self.editor.backspace(), FilesCommand::None),
-            KEY_DELETE => (self.editor.delete(), FilesCommand::None),
-            KEY_LEFT => (self.editor.move_left(), FilesCommand::None),
-            KEY_RIGHT => (self.editor.move_right(), FilesCommand::None),
-            KEY_UP => (self.editor.move_up(), FilesCommand::None),
-            KEY_DOWN => (self.editor.move_down(), FilesCommand::None),
-            KEY_HOME => (self.editor.move_home(), FilesCommand::None),
-            KEY_END => (self.editor.move_end(), FilesCommand::None),
-            KEY_TAB => (self.editor.insert_str("  "), FilesCommand::None),
+        }
+
+        match usage {
+            KEY_ESC => self.request_or_confirm_discard(PendingDiscard::CloseEditor),
+            KEY_ENTER | KEY_KP_ENTER => {
+                let changed = self.editor.insert_char('\n');
+                if changed {
+                    self.ensure_cursor_visible = true;
+                    self.pending_discard = None;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_BACKSPACE => {
+                let changed = self.editor.backspace();
+                if changed {
+                    self.ensure_cursor_visible = true;
+                    self.pending_discard = None;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_DELETE => {
+                let changed = self.editor.delete();
+                if changed {
+                    self.ensure_cursor_visible = true;
+                    self.pending_discard = None;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_LEFT => {
+                let changed = self.editor.move_left_sel(shift);
+                if changed {
+                    self.ensure_cursor_visible = true;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_RIGHT => {
+                let changed = self.editor.move_right_sel(shift);
+                if changed {
+                    self.ensure_cursor_visible = true;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_UP => {
+                let changed = self.editor.move_lines(-1, shift);
+                if changed {
+                    self.ensure_cursor_visible = true;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_DOWN => {
+                let changed = self.editor.move_lines(1, shift);
+                if changed {
+                    self.ensure_cursor_visible = true;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_PAGE_UP => {
+                let step = self.editor_vis_lines.max(1) as isize;
+                let changed = self.editor.move_lines(-step, shift);
+                if changed {
+                    self.ensure_cursor_visible = true;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_PAGE_DOWN => {
+                let step = self.editor_vis_lines.max(1) as isize;
+                let changed = self.editor.move_lines(step, shift);
+                if changed {
+                    self.ensure_cursor_visible = true;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_HOME => {
+                let changed = self.editor.move_home_sel(shift);
+                if changed {
+                    self.ensure_cursor_visible = true;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_END => {
+                let changed = self.editor.move_end_sel(shift);
+                if changed {
+                    self.ensure_cursor_visible = true;
+                }
+                (changed, FilesCommand::None)
+            }
+            KEY_TAB => {
+                let changed = self.editor.insert_str("  ");
+                if changed {
+                    self.ensure_cursor_visible = true;
+                    self.pending_discard = None;
+                }
+                (changed, FilesCommand::None)
+            }
             _ => {
                 let scalar = if ch == b'\r' as u32 || ch == b'\n' as u32 {
                     Some('\n')
                 } else if ch == 0x08 || ch == 0x7F {
-                    return (self.editor.backspace(), FilesCommand::None);
+                    let changed = self.editor.backspace();
+                    if changed {
+                        self.ensure_cursor_visible = true;
+                        self.pending_discard = None;
+                    }
+                    return (changed, FilesCommand::None);
                 } else if ch >= 0x20 && ch != 0x7F {
                     char::from_u32(ch)
                 } else {
                     hid_usage_to_ascii(usage, shift)
                 };
-                if let Some(c) = scalar { (self.editor.insert_char(c), FilesCommand::None) } else { (false, FilesCommand::None) }
+                if let Some(c) = scalar {
+                    let changed = self.editor.insert_char(c);
+                    if changed {
+                        self.ensure_cursor_visible = true;
+                        self.pending_discard = None;
+                    }
+                    (changed, FilesCommand::None)
+                } else {
+                    (false, FilesCommand::None)
+                }
             }
         }
     }
 
-    fn handle_click(&mut self, x: i32, y: i32) -> (bool, FilesCommand) {
-        if self.hits.header.close.contains(x, y) {
-            return (false, FilesCommand::WindowClose);
+    fn handle_pointer_move(&mut self, x: i32, y: i32) -> (bool, FilesCommand) {
+        if self.context_menu.open {
+            let items = self.build_context_menu_items();
+            let changed = self.context_menu.pointer_move(x, y, &self.context_menu_layout, &items);
+            return (changed, FilesCommand::None);
         }
-        if self.hits.header.expand.contains(x, y) {
-            return (false, FilesCommand::WindowExpand);
+
+        // Active scrollbar drags
+        if self.mode == ViewMode::Table && self.table_scrollbar.dragging {
+            if let ScrollbarEvent::Scrolled(off) = self.table_scrollbar.pointer_move(x, y, self.hits.table_scrollbar) {
+                self.scroll_row = off as usize;
+                self.ensure_selection_visible = false;
+                return (true, FilesCommand::None);
+            }
+            return (false, FilesCommand::None);
         }
-        if self.hits.header.split.contains(x, y) {
-            return (false, FilesCommand::WindowTile);
+        if self.mode == ViewMode::Editor && self.editor_scrollbar.dragging {
+            if let ScrollbarEvent::Scrolled(off) = self.editor_scrollbar.pointer_move(x, y, self.hits.editor_scrollbar) {
+                self.editor.scroll_lines = off as usize;
+                self.ensure_cursor_visible = false;
+                return (true, FilesCommand::None);
+            }
+            return (false, FilesCommand::None);
         }
+
+        // Active editor drag selection
+        if self.mode == ViewMode::Editor && self.editor_dragging {
+            let next_cur = self.editor_byte_at(x, y);
+            if next_cur != self.editor.cursor {
+                self.editor.cursor = next_cur;
+                self.ensure_cursor_visible = true;
+                return (true, FilesCommand::None);
+            }
+            return (false, FilesCommand::None);
+        }
+
+        let mut dirty = false;
+
+        let next_hdr = self.header_btn_at(x, y);
+        if next_hdr != self.hovered_header_btn {
+            self.hovered_header_btn = next_hdr;
+            dirty = true;
+        }
+
+        let next_tab = self.hits.header.tabs.iter().enumerate().find(|(_, r)| r.contains(x, y)).map(|(i, _)| i);
+        if next_tab != self.hovered_tab {
+            self.hovered_tab = next_tab;
+            dirty = true;
+        }
+
+        match self.mode {
+            ViewMode::Table => {
+                dirty |= self.up_btn_state.pointer_move(x, y, self.hits.up_btn);
+                dirty |= self.new_btn_state.pointer_move(x, y, self.hits.new_btn);
+                dirty |= self.refresh_btn_state.pointer_move(x, y, self.hits.refresh_btn);
+                if self.table_scrollbar.is_visible() {
+                    let prev = self.table_scrollbar.hovered;
+                    let _ = self.table_scrollbar.pointer_move(x, y, self.hits.table_scrollbar);
+                    if prev != self.table_scrollbar.hovered {
+                        dirty = true;
+                    }
+                }
+                let next_row = self.hits.rows.iter().find(|(_, r)| r.contains(x, y)).map(|&(idx, _)| idx);
+                if next_row != self.hovered_row {
+                    self.hovered_row = next_row;
+                    dirty = true;
+                }
+                self.hovered_editor = false;
+            }
+            ViewMode::Editor => {
+                let save_enabled = !self.revoked && self.editor.is_writable();
+                if save_enabled {
+                    dirty |= self.save_btn_state.pointer_move(x, y, self.hits.save_btn);
+                } else {
+                    dirty |= self.save_btn_state.pointer_leave();
+                }
+                dirty |= self.back_btn_state.pointer_move(x, y, self.hits.back_btn);
+                if self.pending_discard.is_some() {
+                    dirty |= self.banner_save_btn_state.pointer_move(x, y, self.hits.banner_save_btn);
+                    dirty |= self.banner_discard_btn_state.pointer_move(x, y, self.hits.banner_discard_btn);
+                }
+                if self.editor_scrollbar.is_visible() {
+                    let prev = self.editor_scrollbar.hovered;
+                    let _ = self.editor_scrollbar.pointer_move(x, y, self.hits.editor_scrollbar);
+                    if prev != self.editor_scrollbar.hovered {
+                        dirty = true;
+                    }
+                }
+                let next_ed_hov = self.hits.editor_area.contains(x, y) && !self.hits.editor_scrollbar.contains(x, y);
+                if next_ed_hov != self.hovered_editor {
+                    self.hovered_editor = next_ed_hov;
+                    dirty = true;
+                }
+                self.hovered_row = None;
+            }
+        }
+
+        (dirty, FilesCommand::None)
+    }
+
+    fn handle_left_down(&mut self, x: i32, y: i32, now_ns: u64, mods: u8) -> (bool, FilesCommand) {
+        if self.context_menu.open {
+            let items = self.build_context_menu_items();
+            match self.context_menu.pointer_down(x, y, &self.context_menu_layout, &items) {
+                ContextMenuEvent::Triggered(id) => return self.execute_context_menu_action(id),
+                ContextMenuEvent::Dismissed => return (true, FilesCommand::None),
+                ContextMenuEvent::None => return (false, FilesCommand::None),
+            }
+        }
+
+        // Window header buttons (press-capture-release-inside)
+        if let Some(btn) = self.header_btn_at(x, y) {
+            self.pressed_header_btn = Some(btn);
+            self.hovered_header_btn = Some(btn);
+            return (true, FilesCommand::None);
+        }
+
+        // Scope tabs
         for (idx, tab_rect) in self.hits.header.tabs.iter().enumerate() {
             if tab_rect.contains(x, y) {
-                return (true, self.select_tab(idx));
+                if idx == self.active_tab && self.mode == ViewMode::Table {
+                    return (false, FilesCommand::None);
+                }
+                return self.request_or_confirm_discard(PendingDiscard::SwitchTab(idx));
             }
         }
 
         match self.mode {
             ViewMode::Table => {
-                if self.hits.up_btn.contains(x, y) && !self.path_segments.is_empty() {
-                    return (true, FilesCommand::NavigateUp);
-                }
-                if self.hits.new_btn.contains(x, y) {
-                    self.open_new_document(DEFAULT_NEW_DOC_NAME);
+                if !self.path_segments.is_empty() && self.up_btn_state.pointer_down(x, y, self.hits.up_btn) {
                     return (true, FilesCommand::None);
                 }
-                if self.hits.refresh_btn.contains(x, y) {
-                    return (true, FilesCommand::Refresh);
+                if self.new_btn_state.pointer_down(x, y, self.hits.new_btn) {
+                    return (true, FilesCommand::None);
                 }
-                let hit_row = self.hits.rows.iter().find(|(_, r)| r.contains(x, y)).map(|(idx, _)| *idx);
+                if self.refresh_btn_state.pointer_down(x, y, self.hits.refresh_btn) {
+                    return (true, FilesCommand::None);
+                }
+                if self.table_scrollbar.is_visible() && self.hits.table_scrollbar.contains(x, y) {
+                    if let ScrollbarEvent::Scrolled(off) = self.table_scrollbar.pointer_down(x, y, self.hits.table_scrollbar) {
+                        self.scroll_row = off as usize;
+                        self.ensure_selection_visible = false;
+                    }
+                    return (true, FilesCommand::None);
+                }
+                let hit_row = self.hits.rows.iter().find(|(_, r)| r.contains(x, y)).map(|&(idx, _)| idx);
                 if let Some(idx) = hit_row {
-                    if self.selected_row == idx {
+                    let is_double = self
+                        .last_row_click
+                        .is_some_and(|(prev_idx, prev_ns)| prev_idx == idx && now_ns.saturating_sub(prev_ns) <= DOUBLE_CLICK_NS);
+                    self.selected_row = idx;
+                    if is_double {
+                        self.last_row_click = None;
                         return self.activate_selected_row();
                     }
-                    self.selected_row = idx;
+                    self.last_row_click = Some((idx, now_ns));
                     return (true, FilesCommand::None);
                 }
                 (false, FilesCommand::None)
             }
             ViewMode::Editor => {
-                if self.hits.save_btn.contains(x, y) {
-                    return self.request_save();
+                if self.pending_discard.is_some() {
+                    if self.banner_save_btn_state.pointer_down(x, y, self.hits.banner_save_btn) {
+                        return (true, FilesCommand::None);
+                    }
+                    if self.banner_discard_btn_state.pointer_down(x, y, self.hits.banner_discard_btn) {
+                        return (true, FilesCommand::None);
+                    }
                 }
-                if self.hits.back_btn.contains(x, y) {
-                    self.close_editor();
+                if !self.revoked && self.editor.is_writable() && self.save_btn_state.pointer_down(x, y, self.hits.save_btn) {
+                    return (true, FilesCommand::None);
+                }
+                if self.back_btn_state.pointer_down(x, y, self.hits.back_btn) {
+                    return (true, FilesCommand::None);
+                }
+                if self.editor_scrollbar.is_visible() && self.hits.editor_scrollbar.contains(x, y) {
+                    if let ScrollbarEvent::Scrolled(off) = self.editor_scrollbar.pointer_down(x, y, self.hits.editor_scrollbar) {
+                        self.editor.scroll_lines = off as usize;
+                        self.ensure_cursor_visible = false;
+                    }
+                    return (true, FilesCommand::None);
+                }
+                if self.hits.editor_area.contains(x, y) {
+                    let byte_pos = self.editor_byte_at(x, y);
+                    let is_double = self.last_editor_click.is_some_and(|(lx, ly, lt)| {
+                        now_ns.saturating_sub(lt) <= DOUBLE_CLICK_NS && (x - lx).abs() <= 6 && (y - ly).abs() <= 6
+                    });
+                    if is_double {
+                        self.last_editor_click = None;
+                        self.editor.select_word_at(byte_pos);
+                        self.editor_dragging = false;
+                    } else {
+                        self.last_editor_click = Some((x, y, now_ns));
+                        self.editor.cursor = byte_pos;
+                        if (mods & MOD_SHIFT) == 0 {
+                            self.editor.anchor = byte_pos;
+                        }
+                        self.editor_dragging = true;
+                    }
+                    self.ensure_cursor_visible = true;
                     return (true, FilesCommand::None);
                 }
                 (false, FilesCommand::None)
             }
         }
+    }
+
+    fn handle_left_up(&mut self, x: i32, y: i32) -> (bool, FilesCommand) {
+        if self.table_scrollbar.dragging {
+            self.table_scrollbar.pointer_up(x, y, self.hits.table_scrollbar);
+            return (true, FilesCommand::None);
+        }
+        if self.editor_scrollbar.dragging {
+            self.editor_scrollbar.pointer_up(x, y, self.hits.editor_scrollbar);
+            return (true, FilesCommand::None);
+        }
+        if self.editor_dragging {
+            self.editor_dragging = false;
+            return (false, FilesCommand::None);
+        }
+
+        if let Some(pressed) = self.pressed_header_btn.take() {
+            let hit = self.header_btn_at(x, y);
+            self.hovered_header_btn = hit;
+            if hit == Some(pressed) {
+                let cmd = match pressed {
+                    WindowHeaderButton::Minimize => FilesCommand::WindowMinimize,
+                    WindowHeaderButton::Split => FilesCommand::WindowTile,
+                    WindowHeaderButton::Expand => FilesCommand::WindowExpand,
+                    WindowHeaderButton::Close => FilesCommand::WindowClose,
+                };
+                return (true, cmd);
+            }
+            return (true, FilesCommand::None);
+        }
+
+        match self.mode {
+            ViewMode::Table => {
+                let any_armed = self.up_btn_state.pressed || self.new_btn_state.pressed || self.refresh_btn_state.pressed;
+                if self.up_btn_state.pointer_up(x, y, self.hits.up_btn) && !self.path_segments.is_empty() {
+                    return (true, FilesCommand::NavigateUp);
+                }
+                if self.new_btn_state.pointer_up(x, y, self.hits.new_btn) {
+                    return self.request_or_confirm_discard(PendingDiscard::NewDocument);
+                }
+                if self.refresh_btn_state.pointer_up(x, y, self.hits.refresh_btn) {
+                    return (true, FilesCommand::Refresh);
+                }
+                (any_armed, FilesCommand::None)
+            }
+            ViewMode::Editor => {
+                let any_armed = self.save_btn_state.pressed
+                    || self.back_btn_state.pressed
+                    || self.banner_save_btn_state.pressed
+                    || self.banner_discard_btn_state.pressed;
+                if self.pending_discard.is_some() {
+                    if self.banner_save_btn_state.pointer_up(x, y, self.hits.banner_save_btn) {
+                        return self.request_save();
+                    }
+                    if self.banner_discard_btn_state.pointer_up(x, y, self.hits.banner_discard_btn)
+                        && let Some(action) = self.pending_discard.take()
+                    {
+                        return self.execute_discard(action);
+                    }
+                }
+                if self.save_btn_state.pointer_up(x, y, self.hits.save_btn) {
+                    return self.request_save();
+                }
+                if self.back_btn_state.pointer_up(x, y, self.hits.back_btn) {
+                    return self.request_or_confirm_discard(PendingDiscard::CloseEditor);
+                }
+                (any_armed, FilesCommand::None)
+            }
+        }
+    }
+
+    fn handle_right_down(&mut self, x: i32, y: i32) -> (bool, FilesCommand) {
+        if self.mode == ViewMode::Table {
+            if let Some(&(idx, _)) = self.hits.rows.iter().find(|(_, r)| r.contains(x, y)) {
+                self.selected_row = idx;
+            }
+            if y >= self.hits.header.header.bottom() {
+                self.context_menu.open_at(x, y);
+                let items = self.build_context_menu_items();
+                self.context_menu_layout = self.context_menu.layout(&items, self.viewport_rect);
+                return (true, FilesCommand::None);
+            }
+        } else if self.mode == ViewMode::Editor && self.hits.editor_area.contains(x, y) {
+            self.context_menu.open_at(x, y);
+            let items = self.build_context_menu_items();
+            self.context_menu_layout = self.context_menu.layout(&items, self.viewport_rect);
+            return (true, FilesCommand::None);
+        }
+        (false, FilesCommand::None)
     }
 
     fn handle_wheel(&mut self, dy: i32) -> (bool, FilesCommand) {
         if dy == 0 {
             return (false, FilesCommand::None);
         }
+        if self.context_menu.open {
+            self.context_menu.close();
+            return (true, FilesCommand::None);
+        }
         match self.mode {
             ViewMode::Table => {
                 if self.entries.is_empty() {
                     return (false, FilesCommand::None);
                 }
+                self.ensure_selection_visible = false;
+                if self.table_scrollbar.is_visible() {
+                    if let ScrollbarEvent::Scrolled(off) = self.table_scrollbar.wheel(dy, 3) {
+                        self.scroll_row = off as usize;
+                        return (true, FilesCommand::None);
+                    }
+                    return (false, FilesCommand::None);
+                }
                 let prev = self.scroll_row;
+                let step = (dy.unsigned_abs() as usize).saturating_mul(3).max(1);
                 if dy > 0 {
-                    self.scroll_row = self.scroll_row.saturating_sub(dy as usize);
+                    self.scroll_row = self.scroll_row.saturating_sub(step);
                 } else {
                     let max_scroll = self.entries.len().saturating_sub(1);
-                    self.scroll_row = self.scroll_row.saturating_add((-dy) as usize).min(max_scroll);
+                    self.scroll_row = self.scroll_row.saturating_add(step).min(max_scroll);
                 }
                 (self.scroll_row != prev, FilesCommand::None)
             }
             ViewMode::Editor => {
-                let total_lines = self.editor.content.bytes().filter(|&b| b == b'\n').count() + 1;
+                self.ensure_cursor_visible = false;
+                if self.editor_scrollbar.is_visible() {
+                    if let ScrollbarEvent::Scrolled(off) = self.editor_scrollbar.wheel(dy, 3) {
+                        self.editor.scroll_lines = off as usize;
+                        return (true, FilesCommand::None);
+                    }
+                    return (false, FilesCommand::None);
+                }
+                let total_lines = self.editor.line_count();
                 let prev = self.editor.scroll_lines;
+                let step = (dy.unsigned_abs() as usize).saturating_mul(3).max(1);
                 if dy > 0 {
-                    self.editor.scroll_lines = self.editor.scroll_lines.saturating_sub(dy as usize);
+                    self.editor.scroll_lines = self.editor.scroll_lines.saturating_sub(step);
                 } else {
                     let max_scroll = total_lines.saturating_sub(1);
-                    self.editor.scroll_lines = self.editor.scroll_lines.saturating_add((-dy) as usize).min(max_scroll);
+                    self.editor.scroll_lines = self.editor.scroll_lines.saturating_add(step).min(max_scroll);
                 }
                 (self.editor.scroll_lines != prev, FilesCommand::None)
             }
@@ -912,10 +2031,11 @@ impl FilesState {
             return Err(A11yError::UnsupportedAction);
         };
         match (target, action) {
+            (A11yTarget::WindowMinimize, Action::Activate) => Ok((false, FilesCommand::WindowMinimize)),
             (A11yTarget::WindowTile, Action::Activate) => Ok((false, FilesCommand::WindowTile)),
             (A11yTarget::WindowExpand, Action::Activate) => Ok((false, FilesCommand::WindowExpand)),
             (A11yTarget::WindowClose, Action::Activate | Action::Dismiss) => Ok((false, FilesCommand::WindowClose)),
-            (A11yTarget::Tab(idx), Action::Activate) => Ok((true, self.select_tab(idx))),
+            (A11yTarget::Tab(idx), Action::Activate) => Ok(self.request_or_confirm_discard(PendingDiscard::SwitchTab(idx))),
             (A11yTarget::Row(idx), Action::Activate) => {
                 if idx < self.entries.len() {
                     self.selected_row = idx;
@@ -925,20 +2045,11 @@ impl FilesState {
                 }
             }
             (A11yTarget::BtnUp, Action::Activate) => Ok((true, FilesCommand::NavigateUp)),
-            (A11yTarget::BtnNew, Action::Activate) => {
-                self.open_new_document(DEFAULT_NEW_DOC_NAME);
-                Ok((true, FilesCommand::None))
-            }
+            (A11yTarget::BtnNew, Action::Activate) => Ok(self.request_or_confirm_discard(PendingDiscard::NewDocument)),
             (A11yTarget::BtnRefresh, Action::Activate) => Ok((true, FilesCommand::Refresh)),
             (A11yTarget::BtnSave, Action::Activate) => Ok(self.request_save()),
-            (A11yTarget::BtnBack, Action::Activate | Action::Dismiss) => {
-                self.close_editor();
-                Ok((true, FilesCommand::None))
-            }
-            (A11yTarget::Editor, Action::Dismiss) => {
-                self.close_editor();
-                Ok((true, FilesCommand::None))
-            }
+            (A11yTarget::BtnBack, Action::Activate | Action::Dismiss) => Ok(self.request_or_confirm_discard(PendingDiscard::CloseEditor)),
+            (A11yTarget::Editor, Action::Dismiss) => Ok(self.request_or_confirm_discard(PendingDiscard::CloseEditor)),
             _ => Err(A11yError::UnsupportedAction),
         }
     }
@@ -957,10 +2068,16 @@ impl FilesState {
 
         let th = theme(theme_kind);
         let full = Rect::new(0, 0, w, h);
+        self.viewport_rect = full;
+        let corner_r = if self.maximized_or_tiled { 0.0 } else { 12.0 };
 
-        // Clear to transparent and fill Tier-2 reading surface inside crisp 12 px rounded corners.
+        // Clear to transparent and fill Tier-2 reading surface inside crisp rounded/square corners.
         canvas.pixels.fill(0);
-        fill_rounded_rect(canvas, full, 12.0, th.surface_primary);
+        if corner_r > 0.0 {
+            fill_rounded_rect(canvas, full, corner_r, th.surface_primary);
+        } else {
+            canvas.fill_rect(full, th.surface_primary);
+        }
 
         let (pill_text, pill_ok) = self.status_pill();
         let win_id = a11y.push(
@@ -969,27 +2086,22 @@ impl FilesState {
                 .with_actions(ACTION_FOCUS | ACTION_DISMISS),
         );
 
-        // 1. Frosted-glass tabbed window header strip (68 px, zero left sidebar).
+        // 1. Frosted-glass tabbed window header strip (68 px, v2 with Minimize & Restore).
         let hdr_h = HEADER_HEIGHT.min(h);
         let hdr_rect = Rect::new(0, 0, w, hdr_h);
-        let hovered_tab = match self.hovered {
-            Some(A11yTarget::Tab(idx)) => Some(idx),
-            _ => None,
+        let opts = WindowHeaderOpts {
+            title: "Files",
+            badge: Some((pill_text, pill_ok)),
+            tabs: &SCOPE_TABS,
+            active_tab: self.active_tab,
+            hovered_tab: self.hovered_tab,
+            focused,
+            maximized_or_tiled: self.maximized_or_tiled,
+            hovered_btn: self.hovered_header_btn,
+            pressed_btn: self.pressed_header_btn,
         };
         let mut hdr_a11y = A11yTree::new();
-        let hdr_hits = draw_window_header_ex(
-            canvas,
-            atlas,
-            th,
-            hdr_rect,
-            "Files",
-            Some((pill_text, pill_ok)),
-            &SCOPE_TABS,
-            self.active_tab,
-            hovered_tab,
-            focused,
-            &mut hdr_a11y,
-        );
+        let hdr_hits = draw_window_header_v2(canvas, atlas, th, hdr_rect, &opts, &mut hdr_a11y);
         self.hits.header = hdr_hits;
         self.merge_header_a11y(a11y, win_id, &hdr_a11y);
 
@@ -1013,23 +2125,36 @@ impl FilesState {
             let banner_rect = Rect::new(body_rect.x + 12, cur_y + 8, body_rect.w.saturating_sub(24), 48);
             self.render_revoked_banner(canvas, atlas, th, banner_rect, body_id, a11y);
             cur_y = banner_rect.bottom() + 4;
+        } else if self.mode == ViewMode::Editor && self.pending_discard.is_some() && body_rect.bottom() - cur_y >= 52 {
+            let banner_rect = Rect::new(body_rect.x + 12, cur_y + 8, body_rect.w.saturating_sub(24), 40);
+            self.render_unsaved_banner(canvas, atlas, th, banner_rect, body_id, a11y);
+            cur_y = banner_rect.bottom() + 4;
+        } else if self.mode == ViewMode::Editor && !self.editor.is_writable() && body_rect.bottom() - cur_y >= 46 {
+            let banner_rect = Rect::new(body_rect.x + 12, cur_y + 8, body_rect.w.saturating_sub(24), 34);
+            self.render_readonly_banner(canvas, atlas, th, banner_rect, body_id, a11y);
+            cur_y = banner_rect.bottom() + 4;
         }
 
         // 2c. Main content pane (File Table or Built-in Document Editor).
         let rem_h = (body_rect.bottom() - cur_y).max(0) as u32;
-        if rem_h < 24 {
-            return;
-        }
-        let content_rect = Rect::new(body_rect.x, cur_y, body_rect.w, rem_h);
-
-        match self.mode {
-            ViewMode::Table => self.render_table(canvas, atlas, th, content_rect, focused, body_id, a11y),
-            ViewMode::Editor => self.render_editor(canvas, atlas, th, content_rect, focused, body_id, a11y),
+        if rem_h >= 24 {
+            let content_rect = Rect::new(body_rect.x, cur_y, body_rect.w, rem_h);
+            match self.mode {
+                ViewMode::Table => self.render_table(canvas, atlas, th, content_rect, focused, body_id, a11y),
+                ViewMode::Editor => self.render_editor(canvas, atlas, th, content_rect, focused, body_id, a11y),
+            }
         }
 
-        // Crisp 1 px rounded outer window hairline (12 px corners matching compositor).
+        // 3. Context menu overlay on top of everything when open.
+        if self.context_menu.open {
+            let items = self.build_context_menu_items();
+            self.context_menu_layout = self.context_menu.layout(&items, full);
+            draw_context_menu(canvas, atlas, &self.context_menu_layout, &items, &self.context_menu, th);
+        }
+
+        // Single crisp 1 px outer window hairline (12 px when floating, 0 px when maximized/tiled).
         let border_col = if focused { th.accent_primary.with_alpha(150) } else { th.glass_border };
-        stroke_rounded_rect(canvas, full, 12.0, 1.0, border_col);
+        stroke_rounded_rect(canvas, full, corner_r, 1.0, border_col);
     }
 
     fn merge_header_a11y(&mut self, dst: &mut A11yTree, win_id: u32, hdr_tree: &A11yTree) {
@@ -1048,8 +2173,11 @@ impl FilesState {
             id_map.push((src.id, new_id));
 
             match src.role {
+                Role::Button if src.name == "Minimize Window" => self.a11y_targets.push((new_id, A11yTarget::WindowMinimize)),
                 Role::Button if src.name == "Tile Window" => self.a11y_targets.push((new_id, A11yTarget::WindowTile)),
-                Role::Button if src.name == "Expand Window" => self.a11y_targets.push((new_id, A11yTarget::WindowExpand)),
+                Role::Button if src.name == "Expand Window" || src.name == "Restore Window" => {
+                    self.a11y_targets.push((new_id, A11yTarget::WindowExpand))
+                }
                 Role::Button if src.name == "Close Window" => self.a11y_targets.push((new_id, A11yTarget::WindowClose)),
                 Role::Tab => {
                     self.a11y_targets.push((new_id, A11yTarget::Tab(tab_idx)));
@@ -1080,11 +2208,10 @@ impl FilesState {
 
         match self.mode {
             ViewMode::Table => {
-                // Refresh button (rightmost)
-                let ref_w = 72u32;
+                let ref_w = 76u32;
                 if right_x - (ref_w as i32) > rect.x + 120 {
                     let r = Rect::new(right_x - (ref_w as i32), btn_y, ref_w, btn_h);
-                    draw_action_button(canvas, atlas, th, r, "Refresh", false, false, self.hovered == Some(A11yTarget::BtnRefresh));
+                    draw_button(canvas, atlas, r, "Refresh", None, ButtonStyle::Secondary, &self.refresh_btn_state, true, false, th);
                     self.hits.refresh_btn = r;
                     let id =
                         a11y.push(A11yNode::new(tb_id, Role::Button, "Refresh", "Ctrl+R", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
@@ -1092,11 +2219,10 @@ impl FilesState {
                     right_x = r.x - 8;
                 }
 
-                // New document button
-                let new_w = 104u32;
+                let new_w = 108u32;
                 if right_x - (new_w as i32) > rect.x + 100 {
                     let r = Rect::new(right_x - (new_w as i32), btn_y, new_w, btn_h);
-                    draw_action_button(canvas, atlas, th, r, "New (Ctrl+N)", true, false, self.hovered == Some(A11yTarget::BtnNew));
+                    draw_button(canvas, atlas, r, "New (Ctrl+N)", None, ButtonStyle::Primary, &self.new_btn_state, true, false, th);
                     self.hits.new_btn = r;
                     let id = a11y
                         .push(A11yNode::new(tb_id, Role::Button, "New Document", "Ctrl+N", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
@@ -1104,12 +2230,11 @@ impl FilesState {
                     right_x = r.x - 8;
                 }
 
-                // Up button (when nested in a subdirectory)
                 if !self.path_segments.is_empty() {
-                    let up_w = 44u32;
+                    let up_w = 48u32;
                     if right_x - (up_w as i32) > rect.x + 80 {
                         let r = Rect::new(right_x - (up_w as i32), btn_y, up_w, btn_h);
-                        draw_action_button(canvas, atlas, th, r, "Up", false, false, self.hovered == Some(A11yTarget::BtnUp));
+                        draw_button(canvas, atlas, r, "Up", None, ButtonStyle::Secondary, &self.up_btn_state, true, false, th);
                         self.hits.up_btn = r;
                         let id = a11y.push(
                             A11yNode::new(tb_id, Role::Button, "Parent Directory", "Backspace", r)
@@ -1121,23 +2246,25 @@ impl FilesState {
                 }
             }
             ViewMode::Editor => {
-                // Save (Ctrl+S) button (rightmost)
-                let save_w = 108u32;
+                let save_enabled = !self.revoked && self.editor.is_writable();
+                let save_w = 110u32;
                 if right_x - (save_w as i32) > rect.x + 120 {
                     let r = Rect::new(right_x - (save_w as i32), btn_y, save_w, btn_h);
-                    draw_action_button(
+                    draw_button(
                         canvas,
                         atlas,
-                        th,
                         r,
                         "Save (Ctrl+S)",
-                        !self.revoked,
-                        self.revoked,
-                        self.hovered == Some(A11yTarget::BtnSave),
+                        None,
+                        ButtonStyle::Primary,
+                        &self.save_btn_state,
+                        save_enabled,
+                        false,
+                        th,
                     );
                     self.hits.save_btn = r;
                     let mut node = A11yNode::new(tb_id, Role::Button, "Save", "Ctrl+S", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS);
-                    if self.revoked {
+                    if !save_enabled {
                         node = node.with_state(STATE_DISABLED);
                     }
                     let id = a11y.push(node);
@@ -1145,11 +2272,10 @@ impl FilesState {
                     right_x = r.x - 8;
                 }
 
-                // Back (Esc) button
-                let back_w = 88u32;
+                let back_w = 90u32;
                 if right_x - (back_w as i32) > rect.x + 100 {
                     let r = Rect::new(right_x - (back_w as i32), btn_y, back_w, btn_h);
-                    draw_action_button(canvas, atlas, th, r, "Back (Esc)", false, false, self.hovered == Some(A11yTarget::BtnBack));
+                    draw_button(canvas, atlas, r, "Back (Esc)", None, ButtonStyle::Secondary, &self.back_btn_state, true, false, th);
                     self.hits.back_btn = r;
                     let id = a11y.push(
                         A11yNode::new(tb_id, Role::Button, "Back", "Esc", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS | ACTION_DISMISS),
@@ -1214,6 +2340,78 @@ impl FilesState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_unsaved_banner(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        atlas: &mut GlyphAtlas,
+        th: &Theme,
+        rect: Rect,
+        parent_id: u32,
+        a11y: &mut A11yTree,
+    ) {
+        fill_rounded_rect(canvas, rect, 8.0, th.surface_elevated);
+        stroke_rounded_rect(canvas, rect, 8.0, 1.0, th.status_warn);
+
+        let btn_h = 26u32;
+        let btn_y = rect.y + ((rect.h as i32 - btn_h as i32) / 2);
+        let disc_w = 72u32;
+        let save_w = 64u32;
+        let disc_r = Rect::new(rect.right() - 10 - (disc_w as i32), btn_y, disc_w, btn_h);
+        let save_r = Rect::new(disc_r.x - 8 - (save_w as i32), btn_y, save_w, btn_h);
+        self.hits.banner_discard_btn = disc_r;
+        self.hits.banner_save_btn = save_r;
+
+        draw_button(canvas, atlas, save_r, "Save", None, ButtonStyle::Primary, &self.banner_save_btn_state, true, false, th);
+        draw_button(canvas, atlas, disc_r, "Discard", None, ButtonStyle::Danger, &self.banner_discard_btn_state, true, false, th);
+
+        let msg = "Unsaved changes — press again or click Discard / Save";
+        let max_w = (save_r.x - (rect.x + 12) - 8).max(40) as u32;
+        let (_, lh) = measure_text(FontFamily::Sans, 12, Weight::Medium, msg);
+        draw_text_truncated(
+            canvas,
+            atlas,
+            rect.x + 12,
+            rect.y + ((rect.h as i32 - lh as i32) / 2),
+            max_w,
+            FontFamily::Sans,
+            12,
+            Weight::Medium,
+            th.status_warn,
+            msg,
+        );
+        a11y.push(A11yNode::new(parent_id, Role::Badge, "Unsaved Changes", msg, rect));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_readonly_banner(
+        &self,
+        canvas: &mut Canvas<'_>,
+        atlas: &mut GlyphAtlas,
+        th: &Theme,
+        rect: Rect,
+        parent_id: u32,
+        a11y: &mut A11yTree,
+    ) {
+        fill_rounded_rect(canvas, rect, 8.0, th.surface_elevated);
+        stroke_rounded_rect(canvas, rect, 8.0, 1.0, th.status_warn);
+        let msg = self.editor.read_only_reason.as_deref().unwrap_or("Read-only file");
+        let (_, lh) = measure_text(FontFamily::Sans, 12, Weight::Medium, msg);
+        draw_text_truncated(
+            canvas,
+            atlas,
+            rect.x + 12,
+            rect.y + ((rect.h as i32 - lh as i32) / 2),
+            rect.w.saturating_sub(24),
+            FontFamily::Sans,
+            12,
+            Weight::Medium,
+            th.status_warn,
+            msg,
+        );
+        a11y.push(A11yNode::new(parent_id, Role::Badge, "Read-Only File", msg, rect));
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_table(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -1227,7 +2425,7 @@ impl FilesState {
         let table_val = if self.revoked {
             String::from("Access Revoked")
         } else if !self.volume_mounted {
-            String::from("No mounted data volume")
+            self.volume_label.clone()
         } else {
             format!("{} items · {}", self.entries.len(), self.volume_label)
         };
@@ -1235,9 +2433,19 @@ impl FilesState {
 
         // Column header strip (28 px).
         let col_hdr_h = 28u32.min(rect.h);
+        let rows_top = rect.y + (col_hdr_h as i32) + 4;
+        let rows_avail_h = (rect.bottom() - rows_top - 8).max(0) as u32;
+        let row_h = 36u32;
+        let visible_cap = (rows_avail_h / row_h).max(1) as usize;
+
+        // Update vertical scrollbar metrics (NEVER snap back unless ensure_selection_visible is true!).
+        self.table_scrollbar.set_metrics(self.entries.len() as u32, visible_cap as u32);
+        let sb_visible = self.table_scrollbar.is_visible();
+        let right_gutter: i32 = if sb_visible { 14 } else { 0 };
+
         let mod_col_w = 104i32.min((rect.w as i32) / 4);
         let size_col_w = 88i32.min((rect.w as i32) / 5);
-        let mod_col_x = rect.right() - 16 - mod_col_w;
+        let mod_col_x = rect.right() - 16 - right_gutter - mod_col_w;
         let size_col_x = mod_col_x - 12 - size_col_w;
         let name_col_x = rect.x + 48;
 
@@ -1246,18 +2454,20 @@ impl FilesState {
         draw_text(canvas, atlas, mod_col_x, rect.y + 7, FontFamily::Sans, 11, Weight::SemiBold, th.text_muted, "MODIFIED");
         canvas.blend_rect(Rect::new(rect.x + 12, rect.y + (col_hdr_h as i32) - 1, rect.w.saturating_sub(24), 1), th.divider_hairline);
 
-        let rows_top = rect.y + (col_hdr_h as i32) + 4;
-        let rows_avail_h = (rect.bottom() - rows_top - 8).max(0) as u32;
-        let row_h = 36u32;
-
         if self.entries.is_empty() {
             let empty_rect = Rect::new(rect.x + 16, rows_top, rect.w.saturating_sub(32).max(1), rows_avail_h.max(1));
             let (headline, subline) = if self.revoked {
                 ("Access Revoked", "Directory listing unavailable after capability revocation.")
             } else if !self.volume_mounted {
-                ("No mounted data volume", "Press Ctrl+N to draft notes.txt or attach a data volume.")
+                if self.active_tab == 2 {
+                    ("No USB drive connected", "Attach a FAT or exFAT removable drive and click Refresh.")
+                } else {
+                    ("No mounted data volume", "Press Ctrl+N to draft notes.txt or attach a data volume.")
+                }
+            } else if let Some(ref notice) = self.status_notice {
+                (notice.as_str(), "Click Refresh or switch tabs to browse another location.")
             } else {
-                ("Directory is empty", "Press Ctrl+N to create a new document (notes.txt).")
+                ("Directory is empty", "Press Ctrl+N to create a new document or right-click to add a folder.")
             };
             let cy = rows_top + (rows_avail_h as i32 / 3).max(12);
             let (hw, _) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, headline);
@@ -1292,15 +2502,22 @@ impl FilesState {
             return;
         }
 
-        let visible_cap = (rows_avail_h / row_h).max(1) as usize;
-        if self.selected_row < self.scroll_row {
-            self.scroll_row = self.selected_row;
-        } else if self.selected_row >= self.scroll_row + visible_cap {
-            self.scroll_row = self.selected_row + 1 - visible_cap;
+        // Only reveal selected_row when keyboard navigation asked for it — NEVER undo wheel/scrollbar scroll!
+        if self.ensure_selection_visible {
+            if self.selected_row < self.scroll_row {
+                self.scroll_row = self.selected_row;
+            } else if self.selected_row >= self.scroll_row + visible_cap {
+                self.scroll_row = self.selected_row + 1 - visible_cap;
+            }
+            self.ensure_selection_visible = false;
         }
+        let max_scroll = self.entries.len().saturating_sub(visible_cap);
+        self.scroll_row = self.scroll_row.min(max_scroll);
+        self.table_scrollbar.set_offset(self.scroll_row as u32);
 
         let name_max_w = (size_col_x - name_col_x - 12).max(40) as u32;
         let end_idx = (self.scroll_row + visible_cap).min(self.entries.len());
+        let row_w = rect.w.saturating_sub((16 + right_gutter) as u32);
 
         for (vis_idx, idx) in (self.scroll_row..end_idx).enumerate() {
             let entry = &self.entries[idx];
@@ -1308,9 +2525,9 @@ impl FilesState {
             if ry + (row_h as i32) > rect.bottom() {
                 break;
             }
-            let rr = Rect::new(rect.x + 8, ry, rect.w.saturating_sub(16), row_h);
+            let rr = Rect::new(rect.x + 8, ry, row_w, row_h);
             let is_sel = idx == self.selected_row;
-            let is_hov = self.hovered == Some(A11yTarget::Row(idx));
+            let is_hov = self.hovered_row == Some(idx);
 
             if vis_idx > 0 {
                 canvas.blend_rect(Rect::new(rr.x + 8, rr.y, rr.w.saturating_sub(16), 1), th.divider_hairline);
@@ -1381,6 +2598,12 @@ impl FilesState {
             );
             self.a11y_targets.push((row_id, A11yTarget::Row(idx)));
         }
+
+        if sb_visible && rows_avail_h > 16 {
+            let track = Rect::new(rect.right() - 12, rows_top, 8, rows_avail_h);
+            self.hits.table_scrollbar = track;
+            draw_scrollbar(canvas, track, &self.table_scrollbar, th);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1412,43 +2635,126 @@ impl FilesState {
         );
         self.a11y_targets.push((ed_id, A11yTarget::Editor));
 
-        // Monospace text layout (NotoSansMono 13 px / 20 px line height).
-        let line_h: i32 = 20;
         let inner = ed_rect.inset(8);
-        let gutter_w: i32 = 34;
-        let text_x = inner.x + gutter_w + 8;
-        let vis_lines = ((inner.h as i32) / line_h).max(1) as usize;
+        let line_ranges = self.editor.line_byte_ranges();
+        let total_lines = line_ranges.len().max(1);
+        let vis_lines = ((inner.h as i32) / EDITOR_LINE_H).max(1) as usize;
+        self.editor_vis_lines = vis_lines;
+
+        self.editor_scrollbar.set_metrics(total_lines as u32, vis_lines as u32);
+        let sb_visible = self.editor_scrollbar.is_visible();
+        let sb_reserve = if sb_visible { 12u32 } else { 0 };
+
         let (cur_line, cur_col) = self.editor.cursor_line_col();
 
-        if cur_line < self.editor.scroll_lines {
-            self.editor.scroll_lines = cur_line;
-        } else if cur_line >= self.editor.scroll_lines + vis_lines {
-            self.editor.scroll_lines = cur_line + 1 - vis_lines;
+        // Only auto-scroll vertically to keep cursor visible when keyboard/editing requested it!
+        if self.ensure_cursor_visible {
+            if cur_line < self.editor.scroll_lines {
+                self.editor.scroll_lines = cur_line;
+            } else if cur_line >= self.editor.scroll_lines + vis_lines {
+                self.editor.scroll_lines = cur_line + 1 - vis_lines;
+            }
         }
+        let max_vscroll = total_lines.saturating_sub(vis_lines);
+        self.editor.scroll_lines = self.editor.scroll_lines.min(max_vscroll);
+        self.editor_scrollbar.set_offset(self.editor.scroll_lines as u32);
 
         if !inner.is_empty() {
+            // Dynamic right-aligned gutter sized for total_lines so 4+ digit line numbers never bleed.
+            let max_num_s = format!("{total_lines}");
+            let (max_nw, _) = measure_text(FontFamily::Mono, 11, Weight::Regular, &max_num_s);
+            let gutter_w: i32 = (max_nw as i32 + 12).max(34).min((inner.w as i32) / 3);
+            let gutter_rect = Rect::new(inner.x, inner.y, gutter_w as u32, inner.h);
+            let text_x = inner.x + gutter_w + 8;
+            let text_w = inner.w.saturating_sub((gutter_w as u32) + 8 + sb_reserve).max(16);
+            let text_rect = Rect::new(text_x, inner.y, text_w, inner.h);
+            self.hits.editor_text_rect = text_rect;
+
+            // Keep caret horizontally visible inside `text_rect` when editing/navigating.
+            if self.ensure_cursor_visible {
+                let (ls, le) = line_ranges[cur_line.min(line_ranges.len() - 1)];
+                let line = &self.editor.content[ls..le];
+                let cur_in_line = self.editor.clamped_cursor().saturating_sub(ls).min(line.len());
+                let caret_rel_x = x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, line, cur_in_line);
+                let view_w = text_rect.w as i32;
+                if caret_rel_x - self.editor.scroll_x > view_w - 6 {
+                    self.editor.scroll_x = (caret_rel_x - (view_w - 6)).max(0);
+                } else if caret_rel_x - self.editor.scroll_x < 0 {
+                    self.editor.scroll_x = caret_rel_x.max(0);
+                }
+                self.ensure_cursor_visible = false;
+            }
+
             // Gutter separator hairline.
             canvas.blend_rect(Rect::new(inner.x + gutter_w, inner.y, 1, inner.h), th.divider_hairline);
 
-            let mut clipped = canvas.with_clip(inner);
-            let lines: Vec<&str> = self.editor.content.split('\n').collect();
             let start_line = self.editor.scroll_lines;
-            let end_line = (start_line + vis_lines).min(lines.len());
+            let end_line = (start_line + vis_lines).min(line_ranges.len());
+            let (sel_start, sel_end) = self.editor.selection_range();
 
-            for (vis_idx, line_idx) in (start_line..end_line).enumerate() {
-                let ly = inner.y + (vis_idx as i32) * line_h + 2;
-                let line_num = format!("{}", line_idx + 1);
-                draw_text(&mut clipped, atlas, inner.x + 2, ly, FontFamily::Mono, 11, Weight::Regular, th.text_muted, &line_num);
-
-                let line = lines[line_idx];
-                draw_text(&mut clipped, atlas, text_x, ly, FontFamily::Mono, 13, Weight::Regular, th.text_primary, line);
-
-                if line_idx == cur_line && focused {
-                    let prefix_end = byte_offset_for_col(line, 0, line.len(), cur_col);
-                    let (cw, _) = measure_text(FontFamily::Mono, 13, Weight::Regular, &line[..prefix_end]);
-                    let caret_x = text_x + (cw as i32);
-                    fill_rounded_rect(&mut clipped, Rect::new(caret_x, ly, 2, 16), 1.0, th.accent_primary);
+            // Draw right-aligned line numbers strictly clipped inside the gutter.
+            {
+                let mut gutter_clip = canvas.with_clip(gutter_rect);
+                for (vis_idx, line_idx) in (start_line..end_line).enumerate() {
+                    let ly = inner.y + (vis_idx as i32) * EDITOR_LINE_H + 3;
+                    let line_num = format!("{}", line_idx + 1);
+                    let (nw, _) = measure_text(FontFamily::Mono, 11, Weight::Regular, &line_num);
+                    let nx = gutter_rect.right() - 6 - (nw as i32);
+                    draw_text(&mut gutter_clip, atlas, nx, ly, FontFamily::Mono, 11, Weight::Regular, th.text_muted, &line_num);
                 }
+            }
+
+            // Draw selection highlight, horizontally-scrolled text, and caret strictly clipped to `text_rect`.
+            {
+                let mut text_clip = canvas.with_clip(text_rect);
+                for (vis_idx, line_idx) in (start_line..end_line).enumerate() {
+                    let ly = inner.y + (vis_idx as i32) * EDITOR_LINE_H + 2;
+                    let (ls, le) = line_ranges[line_idx];
+                    let line = &self.editor.content[ls..le];
+
+                    // Selection highlight intersecting this line
+                    if sel_start < sel_end && sel_end > ls && sel_start <= le {
+                        let s0 = sel_start.max(ls) - ls;
+                        let s1 = sel_end.min(le) - ls;
+                        let sx0 = text_rect.x + x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, line, s0)
+                            - self.editor.scroll_x;
+                        let mut sx1 = text_rect.x + x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, line, s1)
+                            - self.editor.scroll_x;
+                        // Extend highlight slightly across newline when selection spans past line end
+                        if sel_end > le {
+                            sx1 += 8;
+                        }
+                        if sx1 > sx0 {
+                            let sr = Rect::new(sx0, ly.saturating_sub(1), (sx1 - sx0) as u32, EDITOR_LINE_H as u32 - 2);
+                            fill_rounded_rect(&mut text_clip, sr, 3.0, th.selection_bg);
+                        }
+                    }
+
+                    draw_text(
+                        &mut text_clip,
+                        atlas,
+                        text_rect.x - self.editor.scroll_x,
+                        ly,
+                        FontFamily::Mono,
+                        EDITOR_FONT_SIZE,
+                        Weight::Regular,
+                        th.text_primary,
+                        line,
+                    );
+
+                    if line_idx == cur_line && focused {
+                        let cur_in_line = self.editor.clamped_cursor().saturating_sub(ls).min(line.len());
+                        let cw = x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, line, cur_in_line);
+                        let caret_x = text_rect.x + cw - self.editor.scroll_x;
+                        fill_rounded_rect(&mut text_clip, Rect::new(caret_x, ly, 2, 16), 1.0, th.accent_primary);
+                    }
+                }
+            }
+
+            if sb_visible && inner.h > 16 {
+                let track = Rect::new(ed_rect.right() - 12, inner.y, 8, inner.h);
+                self.hits.editor_scrollbar = track;
+                draw_scrollbar(canvas, track, &self.editor_scrollbar, th);
             }
         }
 
@@ -1457,7 +2763,9 @@ impl FilesState {
         let footer_avail = (rect.bottom() - footer_y).max(0) as u32;
         if footer_avail >= 12 {
             let footer_rect = Rect::new(rect.x + 12, footer_y, rect.w.saturating_sub(24).max(20), footer_avail.min(footer_h));
-            let note = self.editor.save_note.as_deref().unwrap_or(if self.editor.dirty {
+            let note = self.editor.save_note.as_deref().unwrap_or(if !self.editor.is_writable() {
+                "Read-only preview · Copy allowed"
+            } else if self.editor.dirty {
                 "Unsaved changes · Ctrl+S atomic write & sync"
             } else {
                 "Synced · Ctrl+S to commit"
@@ -1478,37 +2786,6 @@ impl FilesState {
             a11y.push(A11yNode::new(parent_id, Role::Label, "Editor Status", status_line, footer_rect));
         }
     }
-}
-
-/// Draw a sculpted `6 px`-radius toolbar button with crisp hover feedback.
-#[allow(clippy::too_many_arguments)]
-fn draw_action_button(
-    canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
-    th: &Theme,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    disabled: bool,
-    hovered: bool,
-) {
-    let (fill, border, fg): (Color, Color, Color) = if disabled {
-        (th.surface_elevated, th.divider_hairline, th.text_muted)
-    } else if primary && hovered {
-        (th.accent_primary, th.accent_primary, if th.kind.is_dark() { th.surface_primary } else { Color::rgb(255, 255, 255) })
-    } else if primary {
-        (th.accent_tint, th.accent_primary, th.accent_primary)
-    } else if hovered {
-        (th.accent_tint, th.accent_primary, th.text_primary)
-    } else {
-        (th.surface_elevated, th.divider_hairline, th.text_primary)
-    };
-    fill_rounded_rect(canvas, rect, 6.0, fill);
-    stroke_rounded_rect(canvas, rect, 6.0, 1.0, border);
-    let (tw, th_px) = measure_text(FontFamily::Sans, 11, Weight::Medium, label);
-    let tx = rect.x + ((rect.w as i32 - tw as i32) / 2);
-    let ty = rect.y + ((rect.h as i32 - th_px as i32) / 2);
-    draw_text(canvas, atlas, tx, ty, FontFamily::Sans, 11, Weight::Medium, fg, label);
 }
 
 /// Format a directory entry's size into a compact human-readable table label.
@@ -1697,6 +2974,8 @@ mod tests {
         let mut state = FilesState::new();
         assert_eq!(state.active_tab(), 0);
         assert_eq!(state.active_tab_name(), "Home Vault");
+        // Unmounted volume NEVER shows green Synced pill
+        assert_eq!(state.status_pill(), ("No Volume", false));
 
         // Ctrl+Tab cycles forward through all three horizontal tabs.
         let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, mods: MOD_CTRL, ch: 0 });
@@ -1722,6 +3001,12 @@ mod tests {
         state.render(&mut canvas, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
         assert_eq!(state.hits().header.tabs.len(), 3);
 
+        // Clicking already-active tab 1 is a no-op!
+        let tab1 = state.hits().header.tabs[1];
+        let (dirty, cmd) = state.handle_event(UiEvent::PointerButton { button: 1, pressed: true, x: tab1.x + 4, y: tab1.y + 4, mods: 0 });
+        assert!(!dirty);
+        assert_eq!(cmd, FilesCommand::None);
+
         // Pointer click on tab 0 ("Home Vault") switches cleanly back to tab 0.
         let tab0 = state.hits().header.tabs[0];
         let (dirty, cmd) = state.handle_event(UiEvent::PointerButton { button: 1, pressed: true, x: tab0.x + 4, y: tab0.y + 4, mods: 0 });
@@ -1731,59 +3016,213 @@ mod tests {
     }
 
     #[test]
+    fn wheel_scrolling_persists_across_render_in_table_and_editor() {
+        let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        let mut atlas = GlyphAtlas::new();
+        let mut a11y = A11yTree::new();
+
+        // 1. Table wheel scroll must NOT snap back to selected_row == 0 during render()!
+        let mut state = FilesState::new();
+        let many: Vec<FileEntry> = (0..40).map(|i| FileEntry::new(format!("file-{i:02}.txt"), false, 128, "Today")).collect();
+        state.set_entries(many, true, false, "Silica CoW");
+        {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
+        }
+        assert!(state.table_scrollbar().is_visible());
+        assert_eq!(state.scroll_row(), 0);
+
+        let (dirty, _) = state.handle_event(UiEvent::PointerWheel { dx: 0, dy: -2, mods: 0 });
+        assert!(dirty);
+        let scrolled = state.scroll_row();
+        assert!(scrolled > 0, "wheel down must scroll table");
+
+        // Re-render: MUST stay scrolled!
+        {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
+        }
+        assert_eq!(state.scroll_row(), scrolled, "render() must NEVER snap table scroll back to selected_row");
+
+        // 2. Editor wheel scroll must NOT snap back to cursor line during render()!
+        let mut doc = String::new();
+        for i in 0..80 {
+            doc.push_str(&format!("line {i:03} — silica durable document\n"));
+        }
+        state.open_editor("long.txt", doc);
+        {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
+        }
+        assert!(state.editor_scrollbar().is_visible());
+        let at_bottom = state.editor().scroll_lines;
+        assert!(at_bottom > 0);
+
+        let (dirty, _) = state.handle_event(UiEvent::PointerWheel { dx: 0, dy: 4, mods: 0 });
+        assert!(dirty);
+        let scrolled_up = state.editor().scroll_lines;
+        assert!(scrolled_up < at_bottom, "wheel up must scroll editor upward");
+
+        // Re-render: MUST stay scrolled!
+        {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
+        }
+        assert_eq!(state.editor().scroll_lines, scrolled_up, "render() must NEVER snap editor scroll back to cursor");
+    }
+
+    #[test]
+    fn single_click_row0_selects_without_opening_and_double_click_opens() {
+        let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        let mut atlas = GlyphAtlas::new();
+        let mut a11y = A11yTree::new();
+        let mut state = FilesState::new();
+        state.set_entries(sample_entries(), true, false, "Silica CoW");
+        {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
+        }
+
+        let row0_rect = state.hits().rows[0].1;
+        // Single-click on already-selected row 0 must NOT open it!
+        let (_, cmd1) = state.handle_event_at(
+            UiEvent::PointerButton { button: 1, pressed: true, x: row0_rect.x + 20, y: row0_rect.y + 12, mods: 0 },
+            1_000_000_000,
+        );
+        assert_eq!(cmd1, FilesCommand::None, "single click on row 0 must select without opening");
+        assert_eq!(state.selected_row(), 0);
+
+        // Slow second click (> 400 ms later) must still NOT open it!
+        let (_, cmd_slow) = state.handle_event_at(
+            UiEvent::PointerButton { button: 1, pressed: true, x: row0_rect.x + 20, y: row0_rect.y + 12, mods: 0 },
+            1_600_000_000,
+        );
+        assert_eq!(cmd_slow, FilesCommand::None, "click > 400ms later is not a double-click");
+
+        // Fast second click (within 400 ms) opens row 0 ("architecture")!
+        let (_, cmd_dbl) = state.handle_event_at(
+            UiEvent::PointerButton { button: 1, pressed: true, x: row0_rect.x + 20, y: row0_rect.y + 12, mods: 0 },
+            1_800_000_000,
+        );
+        assert_eq!(cmd_dbl, FilesCommand::OpenDir(String::from("architecture")));
+    }
+
+    #[test]
+    fn editor_click_caret_placement_drag_selection_clipboard_and_unsaved_guard() {
+        let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        let mut atlas = GlyphAtlas::new();
+        let mut a11y = A11yTree::new();
+        let mut state = FilesState::new();
+        state.set_entries(sample_entries(), true, false, "Silica CoW");
+        state.open_editor("notes.txt", "Hello Silica\nSecond line");
+        {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
+        }
+
+        // Click at start of "Silica" on line 0 and drag to end of "Silica"
+        let tr = state.hits().editor_text_rect;
+        let x0 = tr.x + x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, "Hello Silica", 6);
+        let x1 = tr.x + x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, "Hello Silica", 12);
+        let y0 = tr.y + 8;
+
+        state.handle_event_at(UiEvent::PointerButton { button: 1, pressed: true, x: x0, y: y0, mods: 0 }, 1_000_000_000);
+        assert_eq!(state.editor().cursor, 6);
+        state.handle_event_at(UiEvent::PointerMove { x: x1, y: y0, mods: 0 }, 1_050_000_000);
+        state.handle_event_at(UiEvent::PointerButton { button: 1, pressed: false, x: x1, y: y0, mods: 0 }, 1_080_000_000);
+        assert_eq!(state.editor().selected_text(), "Silica");
+
+        // Ctrl+C copies selection via ClipboardSet
+        let (_, copy_cmd) = state.handle_event(UiEvent::Key { usage: KEY_C, pressed: true, mods: MOD_CTRL, ch: 0 });
+        assert_eq!(copy_cmd, FilesCommand::ClipboardSet(String::from("Silica")));
+
+        // Ctrl+X cuts selection & marks dirty
+        let (dirty, cut_cmd) = state.handle_event(UiEvent::Key { usage: KEY_X, pressed: true, mods: MOD_CTRL, ch: 0 });
+        assert!(dirty);
+        assert_eq!(cut_cmd, FilesCommand::ClipboardSet(String::from("Silica")));
+        assert_eq!(state.editor().content, "Hello \nSecond line");
+        assert!(state.editor().dirty);
+
+        // Ctrl+V emits ClipboardGet and paste_text inserts cleanly
+        let (_, paste_cmd) = state.handle_event(UiEvent::Key { usage: KEY_V, pressed: true, mods: MOD_CTRL, ch: 0 });
+        assert_eq!(paste_cmd, FilesCommand::ClipboardGet);
+        assert!(state.paste_text("OS"));
+        assert_eq!(state.editor().content, "Hello OS\nSecond line");
+
+        // First Esc shows non-destructive unsaved-changes banner instead of discarding edits!
+        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, mods: 0, ch: 0 });
+        assert!(dirty);
+        assert_eq!(state.mode(), ViewMode::Editor);
+        assert!(state.has_pending_discard());
+
+        // Second Esc confirms discard cleanly
+        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, mods: 0, ch: 0 });
+        assert!(dirty);
+        assert_eq!(state.mode(), ViewMode::Table);
+
+        // Ctrl+N picks free name "notes-2.txt" because "notes.txt" already exists!
+        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_N, pressed: true, mods: MOD_CTRL, ch: 0 });
+        assert!(dirty);
+        assert_eq!(state.editor().filename, "notes-2.txt");
+
+        // Read-only binary / truncated file blocks edits & saves
+        state.open_editor_read_only("big.bin", "preview", "Read-only: binary file contains NUL bytes");
+        assert!(!state.editor().is_writable());
+        assert_eq!(state.status_pill(), ("Read-only", false));
+        let (edited, _) = state.handle_event(UiEvent::Key { usage: 0, pressed: true, mods: 0, ch: 'A' as u32 });
+        assert!(!edited);
+        let (_, save_cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, mods: MOD_CTRL, ch: 0 });
+        assert_eq!(save_cmd, FilesCommand::None);
+    }
+
+    #[test]
     fn row_navigation_editor_typing_dirty_flag_and_save_sync_confirmation() {
         let mut state = FilesState::new();
         state.set_entries(sample_entries(), true, false, "Silica CoW");
         assert_eq!(state.status_pill(), ("Encrypted · Synced", true));
         assert_eq!(state.selected_row(), 0);
-        // Directories sort first ("architecture" at row 0).
         assert!(state.entries()[0].is_dir);
 
         // Press Enter on directory -> emits OpenDir.
         let (_, cmd) = state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, mods: 0, ch: 0 });
         assert_eq!(cmd, FilesCommand::OpenDir(String::from("architecture")));
 
-        // Navigate down to "notes.txt" (index 2 after alphabetical sort: architecture, manifest.toml, notes.txt, silica-spec.md).
+        // Navigate down to "notes.txt"
         state.handle_event(UiEvent::Key { usage: KEY_DOWN, pressed: true, mods: 0, ch: 0 });
         state.handle_event(UiEvent::Key { usage: KEY_DOWN, pressed: true, mods: 0, ch: 0 });
         assert_eq!(state.entries()[state.selected_row()].name, "notes.txt");
 
-        // Press Enter on file -> emits LoadFile("notes.txt").
         let (_, cmd) = state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, mods: 0, ch: 0 });
         assert_eq!(cmd, FilesCommand::LoadFile(String::from("notes.txt")));
 
-        // Open file in editor and verify initial clean state.
         state.open_editor("notes.txt", "Hello");
         assert_eq!(state.mode(), ViewMode::Editor);
         assert!(!state.editor().dirty);
         assert_eq!(state.status_pill(), ("Encrypted · Synced", true));
 
-        // Type " Silica!" + newline + "ok", then backspace once.
         for c in " Silica!".chars() {
             let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: 0, pressed: true, mods: 0, ch: c as u32 });
             assert!(dirty);
             assert_eq!(cmd, FilesCommand::None);
         }
         state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, mods: 0, ch: 0 });
-        state.handle_event(UiEvent::Key { usage: 0x12, pressed: true, mods: 0, ch: 0 }); // 'o' via HID fallback
-        state.handle_event(UiEvent::Key { usage: 0x0E, pressed: true, mods: 0, ch: 0 }); // 'k' via HID fallback
+        state.handle_event(UiEvent::Key { usage: 0x12, pressed: true, mods: 0, ch: 0 }); // 'o'
+        state.handle_event(UiEvent::Key { usage: 0x0E, pressed: true, mods: 0, ch: 0 }); // 'k'
         state.handle_event(UiEvent::Key { usage: KEY_BACKSPACE, pressed: true, mods: 0, ch: 0 });
 
         assert_eq!(state.editor().content, "Hello Silica!\no");
         assert!(state.editor().dirty);
         assert_eq!(state.status_pill(), ("Modified · Ctrl+S", false));
 
-        // Ctrl+S emits SaveDocument with exact filename & bytes.
         let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::SaveDocument { name: String::from("notes.txt"), content: String::from("Hello Silica!\no") });
 
-        // Once durable File::sync + Directory::sync completes, mark_saved resets pill to green.
         state.mark_saved();
         assert!(!state.editor().dirty);
         assert_eq!(state.status_pill(), ("Encrypted · Synced", true));
 
-        // Esc returns cleanly to Table view.
+        // Esc returns cleanly to Table view when clean.
         state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, mods: 0, ch: 0 });
         assert_eq!(state.mode(), ViewMode::Table);
     }
@@ -1796,17 +3235,14 @@ mod tests {
         state.handle_event(UiEvent::Key { usage: 0, pressed: true, mods: 0, ch: 'X' as u32 });
         assert_eq!(state.status_pill(), ("Modified · Ctrl+S", false));
 
-        // Mid-run revocation via Capability Shield.
         state.set_revoked(true);
         assert!(state.is_revoked());
         assert_eq!(state.status_pill(), ("Access Revoked", false));
 
-        // Ctrl+S while revoked does NOT panic and blocks save cleanly.
         let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::None);
 
-        // Render both Editor and Table views while revoked and verify A11y publishes "Access Revoked".
         let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
         let mut atlas = GlyphAtlas::new();
         let mut a11y = A11yTree::new();
@@ -1859,7 +3295,6 @@ mod tests {
         assert_eq!(dark_tbl_a, dark_tbl_b, "Dark Prism table render must be deterministic");
         assert_ne!(light_tbl_a, dark_tbl_a, "Light and dark themes must produce distinct pixels");
 
-        // Verify Table view A11y roles.
         assert!(a11y_tbl.nodes().iter().any(|n| n.role == Role::Window && n.name == "Files"));
         assert!(a11y_tbl.nodes().iter().any(|n| n.role == Role::TabList));
         assert_eq!(a11y_tbl.nodes().iter().filter(|n| n.role == Role::Tab).count(), 3);
@@ -1877,7 +3312,6 @@ mod tests {
         assert_ne!(light_ed_a, dark_ed_a);
         assert_ne!(light_tbl_a, light_ed_a);
 
-        // Verify Editor view A11y roles.
         assert!(a11y_ed.nodes().iter().any(|n| n.role == Role::Window && n.name == "Files"));
         assert!(a11y_ed.nodes().iter().any(|n| n.role == Role::TextInput && n.name == "notes.txt"));
         assert!(a11y_ed.nodes().iter().any(|n| n.role == Role::Button && n.name == "Save"));
@@ -1892,7 +3326,6 @@ mod tests {
         let mut a11y = A11yTree::new();
         let viewport = Rect::new(0, 0, DEFAULT_WIDTH, DEFAULT_HEIGHT);
 
-        // Render empty unmounted volume state cleanly.
         {
             let mut canvas = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
             state.render(&mut canvas, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
@@ -1900,7 +3333,6 @@ mod tests {
         verify_entire_a11y_tree(&a11y, viewport);
         assert!(a11y.nodes().iter().any(|n| n.role == Role::Label && n.name == "No mounted data volume"));
 
-        // Activate "New Document" button via A11y perform.
         let new_id = a11y.nodes().iter().find(|n| n.role == Role::Button && n.name == "New Document").expect("New button").id;
         let (redraw, cmd) = state.perform_a11y_action(&mut a11y, new_id, Action::Activate).expect("activate New");
         assert!(redraw);
@@ -1908,7 +3340,6 @@ mod tests {
         assert_eq!(state.mode(), ViewMode::Editor);
         assert_eq!(state.editor().filename, DEFAULT_NEW_DOC_NAME);
 
-        // Re-render in editor mode and activate "Back" via A11y perform.
         {
             let mut canvas = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
             state.render(&mut canvas, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);

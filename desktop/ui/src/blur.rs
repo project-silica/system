@@ -1,15 +1,85 @@
-//! Bounded 2x-downsampled separable box/Kawase blur, optical glass panels with
-//! 1 px luminous top specular rim and Bayer dithering, and stationary backdrop tile caching.
+//! Bounded 2x-downsampled separable box/Kawase blur, reusable [`BlurScratch`],
+//! halo-padded partial-damage glass panels with 1 px luminous top specular rim and
+//! zero-DC-bias Bayer dithering, and stationary backdrop tile caching.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::draw::{sd_rounded_box, stroke_rounded_rect};
+use crate::draw::{draw_shadow_outside, sd_rounded_box, stroke_rounded_rect};
 use crate::gamma::{Canvas, Rect, blend_pixel_linear, dither_bgra};
+use crate::math::ceil_f32;
 use crate::tokens::Theme;
 
 /// Maximum downsampled pixels allocated for a single blur scratch buffer (~2 MiB cap).
 const MAX_BLUR_HALF_PIXELS: usize = 512 * 512;
+
+/// Reusable scratch buffers for zero-allocation repeated 2x separable blur passes.
+#[derive(Clone, Debug, Default)]
+pub struct BlurScratch {
+    half: Vec<u32>,
+    tmp: Vec<u32>,
+}
+
+impl BlurScratch {
+    /// Create an empty reusable blur scratch buffer.
+    pub const fn new() -> Self {
+        Self { half: Vec::new(), tmp: Vec::new() }
+    }
+
+    /// Release scratch memory.
+    pub fn clear(&mut self) {
+        self.half.clear();
+        self.tmp.clear();
+    }
+
+    /// Apply a fast 2x-downsampled 2-pass separable box/Kawase blur in-place on `rect`,
+    /// reusing internal scratch allocations and padding sampling by the blur halo.
+    pub fn blur_region_2x(&mut self, canvas: &mut Canvas<'_>, rect: Rect, radius: u32) {
+        let r = rect.intersect(canvas.clip).intersect(canvas.bounds());
+        if r.is_empty() || radius == 0 {
+            return;
+        }
+        let Some((sample_rect, hw, hh)) = blur_to_half_tile_into(canvas, r, radius, &mut self.half, &mut self.tmp) else {
+            return;
+        };
+        let stride = canvas.stride as usize;
+        let off_x = (r.x - sample_rect.x) as usize;
+        let off_y = (r.y - sample_rect.y) as usize;
+        let rx0 = r.x as usize;
+        let ry0 = r.y as usize;
+        for ly in 0..(r.h as usize) {
+            let row = (ry0 + ly) * stride + rx0;
+            let sy = off_y + ly;
+            for lx in 0..(r.w as usize) {
+                canvas.pixels[row + lx] = sample_half_bilinear(&self.half, hw, hh, off_x + lx, sy);
+            }
+        }
+    }
+
+    /// Draw an optical glass panel at `rect`, reusing scratch allocations across calls.
+    pub fn draw_glass_panel(&mut self, canvas: &mut Canvas<'_>, rect: Rect, radius: u32, theme: &Theme, shadow: bool) {
+        if rect.is_empty() {
+            return;
+        }
+        let clipped = rect.intersect(canvas.clip).intersect(canvas.bounds());
+        if clipped.is_empty() {
+            if shadow {
+                draw_shadow_outside(canvas, rect, radius as f32, theme.shadow_ambient, 16, 6);
+            }
+            return;
+        }
+        // Sample clean backdrop BEFORE drawing elevation shadow so shadow is never baked into the glass blur.
+        let blurred = blur_to_half_tile_into(canvas, clipped, 10, &mut self.half, &mut self.tmp);
+        if shadow {
+            draw_shadow_outside(canvas, rect, radius as f32, theme.shadow_ambient, 16, 6);
+        }
+        let Some((sample_rect, hw, hh)) = blurred else {
+            crate::draw::fill_rounded_rect(canvas, rect, radius as f32, theme.glass_fill);
+            stroke_rounded_rect(canvas, rect, radius as f32, 1.0, theme.glass_border);
+            return;
+        };
+        composite_glass_from_half(canvas, rect, clipped, sample_rect, radius, theme, hw, hh, &self.half);
+    }
+}
 
 /// Separable horizontal + vertical O(w*h) running-sum box blur on packed BGRA pixels.
 fn box_blur_separable(src: &mut [u32], tmp: &mut [u32], w: usize, h: usize, radius: usize) {
@@ -91,47 +161,70 @@ fn box_blur_separable(src: &mut [u32], tmp: &mut [u32], w: usize, h: usize, radi
     }
 }
 
-/// Downsample `rect` from `canvas` by 2x, run a 2-pass separable box/Kawase blur,
-/// and return `(hw, hh, half_pixels)`.
-fn blur_to_half_tile(canvas: &Canvas<'_>, rect: Rect, radius: u32) -> (usize, usize, Vec<u32>) {
-    let hw = (rect.w as usize).div_ceil(2);
-    let hh = (rect.h as usize).div_ceil(2);
-    if hw == 0 || hh == 0 || hw.saturating_mul(hh) > MAX_BLUR_HALF_PIXELS {
-        return (0, 0, Vec::new());
+/// Downsample `target_rect` padded by the 2-pass blur halo (clamped to `canvas.bounds()` and
+/// aligned to the global 2x grid) into `half_out` using `tmp_buf`, returning `(sample_rect, hw, hh)`.
+fn blur_to_half_tile_into(
+    canvas: &Canvas<'_>,
+    target_rect: Rect,
+    radius: u32,
+    half_out: &mut Vec<u32>,
+    tmp_buf: &mut Vec<u32>,
+) -> Option<(Rect, usize, usize)> {
+    let eff_rad = (radius.div_ceil(2).max(1) as usize).min(32);
+    let eff_rad2 = (eff_rad * 3 / 4).clamp(1, 32);
+    // Halo covers both separable passes plus 1 half-res texel for bilinear upsampling,
+    // aligned to even full-res coordinates so partial-damage repaints share the exact 2x phase.
+    let halo_full = ((eff_rad + eff_rad2 + 2) * 2) as i32;
+    let cw = canvas.width as i32;
+    let ch = canvas.height as i32;
+    let sx0 = (target_rect.x.saturating_sub(halo_full)).clamp(0, cw) & !1;
+    let sy0 = (target_rect.y.saturating_sub(halo_full)).clamp(0, ch) & !1;
+    let sx1 = (target_rect.right().saturating_add(halo_full)).clamp(sx0, cw);
+    let sy1 = (target_rect.bottom().saturating_add(halo_full)).clamp(sy0, ch);
+    let rw = (sx1 - sx0) as usize;
+    let rh = (sy1 - sy0) as usize;
+    if rw == 0 || rh == 0 {
+        return None;
     }
-    let mut half = vec![0u32; hw * hh];
+
+    let hw = rw.div_ceil(2);
+    let hh = rh.div_ceil(2);
+    let total = hw.saturating_mul(hh);
+    if total == 0 || total > MAX_BLUR_HALF_PIXELS {
+        return None;
+    }
+
+    half_out.resize(total, 0);
+    tmp_buf.resize(total, 0);
+
     let stride = canvas.stride as usize;
-    let rx0 = rect.x as usize;
-    let ry0 = rect.y as usize;
-    let rw = rect.w as usize;
-    let rh = rect.h as usize;
+    let rx0 = sx0 as usize;
+    let ry0 = sy0 as usize;
 
     // 2x2 box downsample (pure integer, zero floats).
     for hy in 0..hh {
-        let sy0 = ry0 + hy * 2;
-        let sy1 = ry0 + (hy * 2 + 1).min(rh - 1);
-        let r0 = sy0 * stride;
-        let r1 = sy1 * stride;
+        let py0 = ry0 + hy * 2;
+        let py1 = ry0 + (hy * 2 + 1).min(rh - 1);
+        let r0 = py0 * stride;
+        let r1 = py1 * stride;
         for hx in 0..hw {
-            let sx0 = rx0 + hx * 2;
-            let sx1 = rx0 + (hx * 2 + 1).min(rw - 1);
-            let p00 = canvas.pixels[r0 + sx0];
-            let p10 = canvas.pixels[r0 + sx1];
-            let p01 = canvas.pixels[r1 + sx0];
-            let p11 = canvas.pixels[r1 + sx1];
+            let px0 = rx0 + hx * 2;
+            let px1 = rx0 + (hx * 2 + 1).min(rw - 1);
+            let p00 = canvas.pixels[r0 + px0];
+            let p10 = canvas.pixels[r0 + px1];
+            let p01 = canvas.pixels[r1 + px0];
+            let p11 = canvas.pixels[r1 + px1];
             let b = ((p00 & 0xFF) + (p10 & 0xFF) + (p01 & 0xFF) + (p11 & 0xFF) + 2) >> 2;
             let g = (((p00 >> 8) & 0xFF) + ((p10 >> 8) & 0xFF) + ((p01 >> 8) & 0xFF) + ((p11 >> 8) & 0xFF) + 2) >> 2;
             let r = (((p00 >> 16) & 0xFF) + ((p10 >> 16) & 0xFF) + ((p01 >> 16) & 0xFF) + ((p11 >> 16) & 0xFF) + 2) >> 2;
-            half[hy * hw + hx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            half_out[hy * hw + hx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
         }
     }
 
-    let eff_rad = radius.div_ceil(2).max(1) as usize;
-    let mut tmp = vec![0u32; hw * hh];
     // Two separable box passes approximate a smooth Gaussian/Kawase kernel.
-    box_blur_separable(&mut half, &mut tmp, hw, hh, eff_rad);
-    box_blur_separable(&mut half, &mut tmp, hw, hh, (eff_rad * 3 / 4).max(1));
-    (hw, hh, half)
+    box_blur_separable(half_out, tmp_buf, hw, hh, eff_rad);
+    box_blur_separable(half_out, tmp_buf, hw, hh, eff_rad2);
+    Some((Rect::new(sx0, sy0, rw as u32, rh as u32), hw, hh))
 }
 
 /// Bilinearly sample a 2x-downsampled tile at full-res local coordinate `(lx, ly)`.
@@ -164,33 +257,21 @@ fn sample_half_bilinear(half: &[u32], hw: usize, hh: usize, lx: usize, ly: usize
 
 /// Apply a fast 2x-downsampled 2-pass separable box/Kawase blur in-place on `rect`.
 ///
-/// Strictly bounded to `rect.intersect(canvas.clip)` and `O(w*h)` independent of `radius`.
+/// Strictly bounded to `rect.intersect(canvas.clip)` (with halo-padded sampling so partial
+/// repaints have zero edge seams) and `O(w*h)` independent of `radius`.
 pub fn blur_region_2x(canvas: &mut Canvas<'_>, rect: Rect, radius: u32) {
-    let r = rect.intersect(canvas.clip).intersect(canvas.bounds());
-    if r.is_empty() || radius == 0 {
-        return;
-    }
-    let (hw, hh, half) = blur_to_half_tile(canvas, r, radius);
-    if half.is_empty() {
-        return;
-    }
-    let stride = canvas.stride as usize;
-    let rx0 = r.x as usize;
-    let ry0 = r.y as usize;
-    for ly in 0..(r.h as usize) {
-        let row = (ry0 + ly) * stride + rx0;
-        for lx in 0..(r.w as usize) {
-            canvas.pixels[row + lx] = sample_half_bilinear(&half, hw, hh, lx, ly);
-        }
-    }
+    let mut scratch = BlurScratch::new();
+    scratch.blur_region_2x(canvas, rect, radius);
 }
 
-/// Composite an optical glass panel over `canvas` using a pre-blurred 2x half-resolution tile.
+/// Composite an optical glass panel over `canvas` using a pre-blurred 2x half-resolution tile
+/// covering `sample_rect`, with an interior fast-path that skips SDF/sqrt outside rounded corners.
 #[allow(clippy::too_many_arguments)]
 fn composite_glass_from_half(
     canvas: &mut Canvas<'_>,
     rect: Rect,
     clipped: Rect,
+    sample_rect: Rect,
     radius: u32,
     theme: &Theme,
     hw: usize,
@@ -204,18 +285,39 @@ fn composite_glass_from_half(
     let cy = (rect.y as f32) + hy;
     let stride = canvas.stride as usize;
 
+    // Non-corner interior bounds where pixel coverage is guaranteed 255 (zero sqrt/SDF work).
+    let is_square = rf <= 0.25;
+    let ri = ceil_f32(rf + 1.0) as i32;
+    let inner_x0 = rect.x + ri;
+    let inner_x1 = rect.right() - ri;
+    let inner_y0 = rect.y + ri;
+    let inner_y1 = rect.bottom() - ri;
+
     for y in clipped.y..clipped.bottom() {
         let py = (y as f32) + 0.5;
-        let ly = (y - clipped.y) as usize;
+        let ly = (y - sample_rect.y) as usize;
         let row = (y as usize) * stride;
+        let in_mid_y = is_square || (y >= inner_y0 && y < inner_y1);
+        let in_vert_inner = is_square || (y > rect.y && y < rect.bottom() - 1);
+
         for x in clipped.x..clipped.right() {
+            let lx = (x - sample_rect.x) as usize;
+            let fast_inside =
+                is_square || (in_mid_y && x > rect.x && x < rect.right() - 1) || (in_vert_inner && x >= inner_x0 && x < inner_x1);
+
+            if fast_inside {
+                let blurred = sample_half_bilinear(half, hw, hh, lx, ly);
+                let glass = dither_bgra(blend_pixel_linear(blurred, theme.glass_fill, 255), x, y);
+                canvas.pixels[row + x as usize] = glass;
+                continue;
+            }
+
             let px = (x as f32) + 0.5;
             let d = sd_rounded_box(px, py, cx, cy, hx, hy, rf);
             let cov = ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             if cov == 0 {
                 continue;
             }
-            let lx = (x - clipped.x) as usize;
             let blurred = sample_half_bilinear(half, hw, hh, lx, ly);
             let glass = dither_bgra(blend_pixel_linear(blurred, theme.glass_fill, 255), x, y);
             let dst = &mut canvas.pixels[row + x as usize];
@@ -244,58 +346,47 @@ fn composite_glass_from_half(
     stroke_rounded_rect(canvas, rect, rf, 1.0, theme.glass_border);
 }
 
-/// Draw an optical glass panel at `rect` with corner radius `radius` (typically `8 px`).
+/// Draw an optical glass panel at `rect` with corner radius `radius` (typically `8 px` or `12 px`).
 ///
-/// 1. Optionally renders a soft ambient elevation shadow (`spread = 16`, `dy = 6`).
-/// 2. Blurs strictly the backdrop behind `rect` via 2x separable box/Kawase blur.
-/// 3. Composites linear-blended `theme.glass_fill` + 1-LSB Bayer dither inside the rounded rect.
+/// 1. Blurs the clean halo-padded backdrop behind `rect` via 2x separable box/Kawase blur.
+/// 2. Optionally renders a soft ambient elevation shadow strictly outside `rect` (`spread = 16`, `dy = 6`)
+///    so `shadow_ambient` is never baked into the glass blur.
+/// 3. Composites linear-blended `theme.glass_fill` + zero-DC-bias Bayer dither inside the rounded rect.
 /// 4. Draws a 1 px luminous `theme.glass_rim_top` specular edge along the top rim.
 /// 5. Strokes a 1 px `theme.glass_border` hairline around the outer edge.
 pub fn draw_glass_panel(canvas: &mut Canvas<'_>, rect: Rect, radius: u32, theme: &Theme, shadow: bool) {
-    if rect.is_empty() {
-        return;
-    }
-    if shadow {
-        crate::draw::draw_shadow(canvas, rect, radius as f32, theme.shadow_ambient, 16, 6);
-    }
-    let clipped = rect.intersect(canvas.clip).intersect(canvas.bounds());
-    if clipped.is_empty() {
-        return;
-    }
-    let (hw, hh, half) = blur_to_half_tile(canvas, clipped, 10);
-    if half.is_empty() {
-        crate::draw::fill_rounded_rect(canvas, rect, radius as f32, theme.glass_fill);
-        stroke_rounded_rect(canvas, rect, radius as f32, 1.0, theme.glass_border);
-        return;
-    }
-    composite_glass_from_half(canvas, rect, clipped, radius, theme, hw, hh, &half);
+    let mut scratch = BlurScratch::new();
+    scratch.draw_glass_panel(canvas, rect, radius, theme, shadow);
 }
 
 /// Cached 2x-blurred backdrop tile behind a stationary glass surface (such as the
 /// bottom Telemetry Rail or a stationary window header strip).
 ///
 /// While the wallpaper / backdrop generation is unchanged and the panel has not moved,
-/// re-compositing the glass panel skips the blur pass completely.
+/// re-compositing the glass panel (including partial-damage sub-rects) skips the blur pass completely.
 #[derive(Clone, Debug, Default)]
 pub struct BackdropCache {
     rect: Rect,
+    sample_rect: Rect,
     generation: u64,
     blur_radius: u32,
     hw: usize,
     hh: usize,
     half: Vec<u32>,
+    tmp: Vec<u32>,
 }
 
 impl BackdropCache {
     /// Create an empty backdrop cache.
     pub const fn new() -> Self {
-        Self { rect: Rect::EMPTY, generation: 0, blur_radius: 0, hw: 0, hh: 0, half: Vec::new() }
+        Self { rect: Rect::EMPTY, sample_rect: Rect::EMPTY, generation: 0, blur_radius: 0, hw: 0, hh: 0, half: Vec::new(), tmp: Vec::new() }
     }
 
     /// Drop any cached tile so the next draw re-samples and blurs the backdrop.
     pub fn invalidate(&mut self) {
         self.half.clear();
         self.rect = Rect::EMPTY;
+        self.sample_rect = Rect::EMPTY;
         self.hw = 0;
         self.hh = 0;
     }
@@ -306,7 +397,7 @@ impl BackdropCache {
     }
 
     /// Draw a glass panel at `rect`, reusing the cached blurred backdrop tile whenever
-    /// `(rect, backdrop_gen)` matches.
+    /// `(rect, backdrop_gen)` matches (even across partial-damage clips).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_glass_panel(
         &mut self,
@@ -321,27 +412,35 @@ impl BackdropCache {
         if rect.is_empty() {
             return;
         }
-        if shadow {
-            crate::draw::draw_shadow(canvas, rect, corner_radius as f32, theme.shadow_ambient, 16, 6);
-        }
+        let panel_on_screen = rect.intersect(canvas.bounds());
         let clipped = rect.intersect(canvas.clip).intersect(canvas.bounds());
         if clipped.is_empty() {
+            if shadow {
+                draw_shadow_outside(canvas, rect, corner_radius as f32, theme.shadow_ambient, 16, 6);
+            }
             return;
         }
-        if !self.is_valid(clipped, backdrop_gen, blur_radius) {
-            let (hw, hh, half) = blur_to_half_tile(canvas, clipped, blur_radius);
-            self.rect = clipped;
-            self.generation = backdrop_gen;
-            self.blur_radius = blur_radius;
-            self.hw = hw;
-            self.hh = hh;
-            self.half = half;
+        if !self.is_valid(panel_on_screen, backdrop_gen, blur_radius) {
+            if let Some((sample_rect, hw, hh)) = blur_to_half_tile_into(canvas, panel_on_screen, blur_radius, &mut self.half, &mut self.tmp)
+            {
+                self.rect = panel_on_screen;
+                self.sample_rect = sample_rect;
+                self.generation = backdrop_gen;
+                self.blur_radius = blur_radius;
+                self.hw = hw;
+                self.hh = hh;
+            } else {
+                self.invalidate();
+            }
+        }
+        if shadow {
+            draw_shadow_outside(canvas, rect, corner_radius as f32, theme.shadow_ambient, 16, 6);
         }
         if self.half.is_empty() {
             crate::draw::fill_rounded_rect(canvas, rect, corner_radius as f32, theme.glass_fill);
             stroke_rounded_rect(canvas, rect, corner_radius as f32, 1.0, theme.glass_border);
             return;
         }
-        composite_glass_from_half(canvas, rect, clipped, corner_radius, theme, self.hw, self.hh, &self.half);
+        composite_glass_from_half(canvas, rect, clipped, self.sample_rect, corner_radius, theme, self.hw, self.hh, &self.half);
     }
 }

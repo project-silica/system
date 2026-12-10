@@ -2,11 +2,12 @@
 //!
 //! Connects to `silica.ui.Compositor` (`FIRST_GRANT + 0`), queries live telemetry
 //! from `silica.system.Manager` (`FIRST_GRANT + 1`) and `silica.session.Manager`
-//! (`FIRST_GRANT + 2`), serves its `silica.ui.A11y` tree on the same single-thread
-//! event loop via `Listener::recv_listening(..., Wait::Forever)` with strictly `0`
-//! idle wakeups, recovers transparently from compositor restarts without losing
-//! terminal history or scrollback, and degrades gracefully when any capability is
-//! revoked mid-run.
+//! (`FIRST_GRANT + 2`), wires focus-gated clipboard (`clipboard_set` / `clipboard_get`),
+//! cursor shapes (`set_cursor`), serves its `silica.ui.A11y` tree on the same
+//! single-thread event loop via `Listener::recv_listening(..., Wait::Forever)` with
+//! strictly `0` idle wakeups, recovers transparently from compositor restarts without
+//! losing terminal history or scrollback, and degrades gracefully when any capability
+//! is revoked mid-run.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -28,7 +29,7 @@ use silica_protocols::system::manager as system_mgr;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, SurfaceRole};
 use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
-use silica_protocols::ui::surface::{self, Rect as WireRect, Tile};
+use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
 use silica_rt::mem::{OwnedObject, SharedMemory};
 use silica_rt::ring;
@@ -56,6 +57,13 @@ const UI_EVENT_RING_CAP: u32 = 128;
 
 /// IPC timeout for peer service calls so a stalled peer never hangs the Terminal UI.
 const SERVICE_CALL_LIMIT: u64 = 1_500_000_000;
+
+/// Upper surface resize clamp matching `silica-sdk` (`3840x2160`).
+const MAX_SURFACE_W: u32 = 3840;
+const MAX_SURFACE_H: u32 = 2160;
+
+/// Maximum UTF-8 bytes accepted by `silica.ui.Surface::clipboard_set`.
+const MAX_CLIPBOARD_BYTES: usize = 4096;
 
 /// Rights required for IPC endpoints carrying capabilities.
 const fn call_rights() -> Rights {
@@ -94,8 +102,24 @@ const fn tile_from_bits(raw: u32) -> Tile {
         2 => Tile::Left,
         3 => Tile::Right,
         4 => Tile::Maximized,
+        5 => Tile::Minimized,
         _ => Tile::Floating,
     }
+}
+
+const fn is_maximized_or_tiled(tile: Tile) -> bool {
+    matches!(tile, Tile::Left | Tile::Right | Tile::Maximized)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
 }
 
 /// Live capability-backed telemetry provider querying `silica.system.Manager` and
@@ -188,6 +212,7 @@ struct SurfaceConn {
     surface: surface::Client<Channel, Handle>,
     width: u32,
     height: u32,
+    last_cursor: Cursor,
     pixels_bits: u8,
     pixels_mem: SharedMemory,
     /// Kept alive for the lifetime of `events_consumer`.
@@ -260,8 +285,8 @@ impl TerminalApp {
             return false;
         }
 
-        let w = self.width.max(240);
-        let h = self.height.max(160);
+        let w = self.width.clamp(240, MAX_SURFACE_W);
+        let h = self.height.clamp(160, MAX_SURFACE_H);
         let Ok(created) = self.compositor.create_surface("Terminal", "terminal", SurfaceRole::Normal, w, h) else {
             return false;
         };
@@ -305,7 +330,6 @@ impl TerminalApp {
         };
         let _ = events_consumer.sleep();
 
-        // Register revocable `silica.ui.A11y` endpoint with the compositor.
         let a11y_gate = derive_handle(self.a11y_endpoint.cap(), call_rights(), 0);
         if let Some(ref gate) = a11y_gate
             && let Some(a11y_cap) = derive_handle(gate.cap(), call_rights(), 0)
@@ -317,11 +341,13 @@ impl TerminalApp {
         self.focused = cfg.focused;
         self.dark_theme = cfg.dark_theme;
         self.tile = cfg.tile;
+        self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(cfg.tile));
 
         self.surface = Some(SurfaceConn {
             surface: surf,
             width: w,
             height: h,
+            last_cursor: Cursor::Default,
             pixels_bits,
             pixels_mem,
             _event_ring_mem: event_ring_mem,
@@ -351,10 +377,10 @@ impl TerminalApp {
     }
 
     /// Resize the surface pixel buffer, re-attach to compositor, update glass regions,
-    /// and reflow the terminal character grid.
+    /// and reflow the terminal character grid safely up to `3840x2160`.
     fn resize_surface(&mut self, new_w: u32, new_h: u32) {
-        let w = new_w.clamp(200, 1920);
-        let h = new_h.clamp(120, 1200);
+        let w = new_w.clamp(200, MAX_SURFACE_W);
+        let h = new_h.clamp(120, MAX_SURFACE_H);
         let Some(px_count) = (w as usize).checked_mul(h as usize) else {
             return;
         };
@@ -367,19 +393,35 @@ impl TerminalApp {
         let mut resized = false;
         if let Some(conn) = self.surface.as_mut() {
             if need_bits > conn.pixels_bits {
-                // Free the scratch render buffer first so large resizes fit comfortably inside
-                // the app's Untyped memory budget before allocating the new frame.
                 self.render_buf = Vec::new();
                 let _ = silica_rt::mem::trim();
-                if let Ok(new_shm) = SharedMemory::new(need_bits) {
-                    conn.pixels_mem = new_shm;
-                    conn.pixels_bits = need_bits;
-                    let _ = silica_rt::mem::trim();
-                } else {
+                let Ok(mut new_shm) = SharedMemory::new(need_bits) else {
                     return;
+                };
+                if let Some(ro_pixels) = derive_handle(new_shm.frame(), Rights::READ, 0) {
+                    match conn.surface.attach(ro_pixels, w, h, w) {
+                        Ok(_) => {
+                            core::mem::swap(&mut conn.pixels_mem, &mut new_shm);
+                            drop(new_shm);
+                            conn.pixels_bits = need_bits;
+                            conn.width = w;
+                            conn.height = h;
+                            let _ = silica_rt::mem::trim();
+                            let glass = [WireRect { x: 0, y: 0, width: w, height: HEADER_HEIGHT.min(h) }];
+                            if matches!(
+                                conn.surface.set_glass_regions(Array::new(&glass)),
+                                Err(CallError::Transport(TransportError::PeerGone))
+                            ) {
+                                peer_gone = true;
+                            } else {
+                                resized = true;
+                            }
+                        }
+                        Err(CallError::Transport(TransportError::PeerGone)) => peer_gone = true,
+                        Err(_) => {}
+                    }
                 }
-            }
-            if let Some(ro_pixels) = derive_handle(conn.pixels_mem.frame(), Rights::READ, 0) {
+            } else if let Some(ro_pixels) = derive_handle(conn.pixels_mem.frame(), Rights::READ, 0) {
                 match conn.surface.attach(ro_pixels, w, h, w) {
                     Ok(_) => {
                         conn.width = w;
@@ -406,6 +448,20 @@ impl TerminalApp {
             self.width = w;
             self.height = h;
             self.terminal.resize_pixels(w, h);
+            // Invalidate old cached hits so subsequent pointer events in the same batch use
+            // TerminalState's freshly recomputed header button rects.
+            self.hits = WindowHeaderHits::default();
+        }
+    }
+
+    /// Push cursor shape update to compositor only when it changed.
+    fn sync_cursor(&mut self) {
+        let desired = self.terminal.desired_cursor();
+        if let Some(conn) = self.surface.as_mut()
+            && conn.last_cursor != desired
+            && conn.surface.set_cursor(desired).is_ok()
+        {
+            conn.last_cursor = desired;
         }
     }
 
@@ -448,19 +504,40 @@ impl TerminalApp {
         match action {
             TerminalAction::None => false,
             TerminalAction::Redraw => true,
+            TerminalAction::Copy(text) => {
+                if let Some(conn) = self.surface.as_mut() {
+                    let clip = truncate_utf8(&text, MAX_CLIPBOARD_BYTES);
+                    let _ = conn.surface.clipboard_set(clip);
+                }
+                false
+            }
+            TerminalAction::RequestPaste => {
+                let pasted = if let Some(conn) = self.surface.as_mut() {
+                    conn.surface.clipboard_get().ok().map(|rep| String::from(rep.text))
+                } else {
+                    None
+                };
+                if let Some(text) = pasted { self.terminal.paste_text(&text) } else { false }
+            }
+            TerminalAction::RequestMinimize => {
+                self.send_window_action(Tile::Minimized, false);
+                false
+            }
             TerminalAction::RequestSplit => {
                 let next_tile = match self.tile {
                     Tile::Left => Tile::Right,
                     Tile::Right => Tile::Floating,
                     _ => Tile::Left,
                 };
+                self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(next_tile));
                 self.send_window_action(next_tile, false);
-                false
+                true
             }
             TerminalAction::RequestExpand => {
                 let next_tile = if self.tile == Tile::Maximized { Tile::Floating } else { Tile::Maximized };
+                self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(next_tile));
                 self.send_window_action(next_tile, false);
-                false
+                true
             }
             TerminalAction::RequestClose => {
                 self.send_window_action(Tile::Floating, true);
@@ -530,6 +607,7 @@ impl TerminalApp {
                         dirty = true;
                     }
                     self.tile = tile;
+                    dirty |= self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(tile));
                     if width >= 200 && height >= 120 && (width != self.width || height != self.height) {
                         self.resize_surface(width, height);
                         dirty = true;
@@ -540,6 +618,9 @@ impl TerminalApp {
                         self.focused = focused;
                         dirty = true;
                     }
+                    let hits = self.hits.clone();
+                    let act = self.terminal.handle_ui_event(ev, &hits, &mut self.telemetry);
+                    dirty |= self.apply_action(act);
                 }
                 UiEvent::Theme { dark } => {
                     if self.dark_theme != dark {
@@ -554,6 +635,8 @@ impl TerminalApp {
                 }
             }
         }
+
+        self.sync_cursor();
 
         if dirty && !self.should_exit {
             self.render_and_commit();
@@ -615,10 +698,13 @@ impl TerminalApp {
                                 Ok(a11y::PerformReply {})
                             }
                             A11yAction::Activate => {
-                                if name == "Tile Window" {
+                                if name == "Minimize Window" {
+                                    follow_up = TerminalAction::RequestMinimize;
+                                    Ok(a11y::PerformReply {})
+                                } else if name == "Tile Window" {
                                     follow_up = TerminalAction::RequestSplit;
                                     Ok(a11y::PerformReply {})
-                                } else if name == "Expand Window" {
+                                } else if name == "Expand Window" || name == "Restore Window" {
                                     follow_up = TerminalAction::RequestExpand;
                                     Ok(a11y::PerformReply {})
                                 } else if name == "Close Window" {

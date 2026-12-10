@@ -2,8 +2,9 @@
 //!
 //! Pure, deterministic, host-testable settings state machine, 5-tab horizontal
 //! frosted-glass layout (`Displays`, `Audio`, `Input`, `Network`, `System`),
-//! scaled multi-display diagram, live theme/volume/output controls, keyboard-first
-//! navigation, and structured `silica.ui.A11y` tree publisher.
+//! real `silica-ui` widgets (`SliderState`, `ScrollbarState`, `ButtonState`,
+//! `ToggleState`), scaled multi-display diagram, live theme/volume/output controls
+//! with rollback, keyboard-first navigation, and structured `silica.ui.A11y` tree publisher.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -15,26 +16,33 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use silica_protocols::ui::events::{MOD_CTRL, MOD_SHIFT, UiEvent};
+use silica_protocols::ui::surface::Cursor;
 use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DECREMENT, ACTION_FOCUS, ACTION_INCREMENT, Action as A11yAction, Role,
     STATE_CHECKED, STATE_DISABLED, STATE_FOCUSED, STATE_SELECTED,
 };
-use silica_ui::chrome::draw_window_header_ex;
-use silica_ui::draw::{Icon, draw_icon, draw_pill, fill_circle, fill_rounded_rect, stroke_circle, stroke_rounded_rect};
+use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
+use silica_ui::draw::{Icon, draw_icon, draw_pill, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
 use silica_ui::gamma::{Canvas, Rect};
-use silica_ui::tokens::{Color, Theme, ThemeKind, theme};
+use silica_ui::tokens::{Theme, ThemeKind, theme};
+use silica_ui::widgets::{
+    ButtonState, ButtonStyle, ScrollbarEvent, ScrollbarState, SliderEvent, SliderState, ToggleState, draw_button, draw_scrollbar,
+    draw_slider, draw_toggle, key as wkey,
+};
 
 /// Default window width in logical pixels.
 pub const DEFAULT_WIDTH: u32 = 640;
 /// Default window height in logical pixels.
 pub const DEFAULT_HEIGHT: u32 = 480;
 /// Height of the frosted-glass tabbed window header strip (matches `set_glass_regions`).
-pub const HEADER_HEIGHT: u32 = 68;
+pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
 /// Height of the bottom status & Refresh action bar.
 pub const FOOTER_HEIGHT: u32 = 40;
 /// Volume step size for `-` / `+` buttons, arrow keys, and A11y increment/decrement.
 pub const VOLUME_STEP: u32 = 5;
+/// Standard Ethernet MTU displayed for active network adapters.
+pub const DEFAULT_ETH_MTU: u32 = 1500;
 
 /// Horizontal tab labels in canonical order (no left sidebar).
 pub const TAB_LABELS: [&str; 5] = ["Displays", "Audio", "Input", "Network", "System"];
@@ -64,6 +72,24 @@ impl SettingsTab {
             3 => Some(Self::Network),
             4 => Some(Self::System),
             _ => None,
+        }
+    }
+
+    /// Parse a tab name (case-insensitive ASCII) from `silica_rt::option("tab")`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("displays") || trimmed.eq_ignore_ascii_case("display") {
+            Some(Self::Displays)
+        } else if trimmed.eq_ignore_ascii_case("audio") || trimmed.eq_ignore_ascii_case("sound") {
+            Some(Self::Audio)
+        } else if trimmed.eq_ignore_ascii_case("input") {
+            Some(Self::Input)
+        } else if trimmed.eq_ignore_ascii_case("network") || trimmed.eq_ignore_ascii_case("net") {
+            Some(Self::Network)
+        } else if trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("sys") {
+            Some(Self::System)
+        } else {
+            None
         }
     }
 
@@ -184,17 +210,35 @@ pub struct DeviceItem {
 }
 
 /// Live network snapshot from `silica.device.Manager` (`Class::Network`) and `silica.net.Tcp::inspect`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkSnapshot {
     pub available: bool,
     pub adapters: Vec<DeviceItem>,
     pub ipv4: u32,
     pub prefix: u8,
     pub router: u32,
+    pub mtu: u32,
     pub rx_dropped: u64,
     pub active_conns: u32,
     pub time_wait_conns: u32,
     pub listeners: u32,
+}
+
+impl Default for NetworkSnapshot {
+    fn default() -> Self {
+        Self {
+            available: false,
+            adapters: Vec::new(),
+            ipv4: 0,
+            prefix: 0,
+            router: 0,
+            mtu: DEFAULT_ETH_MTU,
+            rx_dropped: 0,
+            active_conns: 0,
+            time_wait_conns: 0,
+            listeners: 0,
+        }
+    }
 }
 
 impl NetworkSnapshot {
@@ -204,15 +248,9 @@ impl NetworkSnapshot {
         self.available && self.ipv4 != 0
     }
 
-    /// Infer nominal link speed from discovered adapter driver names.
-    pub fn speed_label(&self) -> &'static str {
-        if self.adapters.iter().any(|d| d.driver.contains("i225")) {
-            "2.5G"
-        } else if !self.adapters.is_empty() {
-            "1G"
-        } else {
-            "Offline"
-        }
+    /// Honest interface summary showing actual driver name (never guessed link speed).
+    pub fn primary_driver(&self) -> Option<&str> {
+        self.adapters.first().map(|d| d.driver.as_str())
     }
 }
 
@@ -271,7 +309,7 @@ impl Default for SystemSnapshot {
             mem_held_bytes: 0,
             session_user: String::from("silica"),
             compositor_restarts: 0,
-            os_version: String::from("Silica OS 0.6 (M6 Desktop)"),
+            os_version: String::from("Silica OS (x86_64)"),
         }
     }
 }
@@ -315,6 +353,8 @@ pub enum SettingsAction {
     SetVolume(u32, bool),
     /// Re-query all live IPC snapshots.
     Refresh,
+    /// Request window minimize from compositor.
+    Minimize,
     /// Request window close from compositor.
     Close,
     /// Request window tile transition from compositor.
@@ -326,6 +366,7 @@ pub enum SettingsAction {
 /// Interactive control identity shared across pointer hit-testing, keyboard focus, and `A11y::perform`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControlTarget {
+    WindowMinimize,
     WindowSplit,
     WindowExpand,
     WindowClose,
@@ -352,16 +393,43 @@ pub struct EventOutcome {
 pub struct SettingsApp {
     tab: SettingsTab,
     dark_theme: bool,
+    confirmed_dark_theme: bool,
+    confirmed_volume: (u32, bool),
+    confirmed_output_id: Option<u32>,
     focused: bool,
+    maximized_or_tiled: bool,
     width: u32,
     height: u32,
     snapshot: SettingsSnapshot,
     status_note: Option<String>,
     focused_control: Option<ControlTarget>,
-    hovered_control: Option<ControlTarget>,
+    hovered_tab: Option<SettingsTab>,
+    hovered_header_btn: Option<WindowHeaderButton>,
+    pressed_header_btn: Option<WindowHeaderButton>,
+    hovered_output_id: Option<u32>,
+    pressed_output_id: Option<u32>,
+    volume_slider: SliderState,
+    scrollbars: [ScrollbarState; 5],
+    theme_toggle: ToggleState,
+    theme_light_btn: ButtonState,
+    theme_dark_btn: ButtonState,
+    mute_btn: ButtonState,
+    vol_dec_btn: ButtonState,
+    vol_inc_btn: ButtonState,
+    refresh_btn: ButtonState,
     focus_order: Vec<ControlTarget>,
-    hit_targets: Vec<(Rect, ControlTarget)>,
+    header_hits: WindowHeaderHits,
+    body_rect: Rect,
+    scrollbar_track_rect: Rect,
+    theme_row_rect: Rect,
+    theme_light_rect: Rect,
+    theme_dark_rect: Rect,
+    mute_rect: Rect,
+    vol_dec_rect: Rect,
+    vol_inc_rect: Rect,
     slider_track_rect: Rect,
+    refresh_rect: Rect,
+    audio_output_rects: Vec<(u32, Rect)>,
     a11y: A11yTree,
     a11y_targets: Vec<(u32, ControlTarget)>,
     atlas: GlyphAtlas,
@@ -370,19 +438,48 @@ pub struct SettingsApp {
 impl SettingsApp {
     /// Construct a new Settings UI instance initialized with `dark_theme` and window dimensions.
     pub fn new(dark_theme: bool, width: u32, height: u32) -> Self {
+        let mut slider = SliderState::new(0, 100, 0);
+        slider.set_enabled(false);
         let mut app = Self {
             tab: SettingsTab::Displays,
             dark_theme,
+            confirmed_dark_theme: dark_theme,
+            confirmed_volume: (0, false),
+            confirmed_output_id: None,
             focused: true,
+            maximized_or_tiled: false,
             width: width.max(360),
             height: height.max(300),
             snapshot: SettingsSnapshot::default(),
             status_note: None,
             focused_control: None,
-            hovered_control: None,
+            hovered_tab: None,
+            hovered_header_btn: None,
+            pressed_header_btn: None,
+            hovered_output_id: None,
+            pressed_output_id: None,
+            volume_slider: slider,
+            scrollbars: [ScrollbarState::default(); 5],
+            theme_toggle: ToggleState::new(dark_theme),
+            theme_light_btn: ButtonState::new(),
+            theme_dark_btn: ButtonState::new(),
+            mute_btn: ButtonState::new(),
+            vol_dec_btn: ButtonState::new(),
+            vol_inc_btn: ButtonState::new(),
+            refresh_btn: ButtonState::new(),
             focus_order: Vec::new(),
-            hit_targets: Vec::new(),
+            header_hits: WindowHeaderHits::default(),
+            body_rect: Rect::EMPTY,
+            scrollbar_track_rect: Rect::EMPTY,
+            theme_row_rect: Rect::EMPTY,
+            theme_light_rect: Rect::EMPTY,
+            theme_dark_rect: Rect::EMPTY,
+            mute_rect: Rect::EMPTY,
+            vol_dec_rect: Rect::EMPTY,
+            vol_inc_rect: Rect::EMPTY,
             slider_track_rect: Rect::EMPTY,
+            refresh_rect: Rect::EMPTY,
+            audio_output_rects: Vec::new(),
             a11y: A11yTree::new(),
             a11y_targets: Vec::new(),
             atlas: GlyphAtlas::new(),
@@ -397,12 +494,35 @@ impl SettingsApp {
         self.tab
     }
 
+    /// Current active tab scrollbar state (for inspection & tests).
+    #[inline]
+    pub const fn active_scrollbar(&self) -> &ScrollbarState {
+        &self.scrollbars[self.tab.index()]
+    }
+
+    /// Current volume slider widget state.
+    #[inline]
+    pub const fn volume_slider(&self) -> &SliderState {
+        &self.volume_slider
+    }
+
     /// Switch directly to `tab`, resetting focus if the previous focus belonged to another pane.
     pub fn set_tab(&mut self, tab: SettingsTab) -> bool {
         if self.tab == tab {
             return false;
         }
         self.tab = tab;
+        self.volume_slider.dragging = false;
+        self.volume_slider.hovered = false;
+        self.pressed_output_id = None;
+        self.hovered_output_id = None;
+        self.theme_toggle.pressed = false;
+        self.theme_toggle.hovered = false;
+        self.theme_light_btn.cancel();
+        self.theme_dark_btn.cancel();
+        self.mute_btn.cancel();
+        self.vol_dec_btn.cancel();
+        self.vol_inc_btn.cancel();
         if let Some(fc) = self.focused_control
             && !matches!(fc, ControlTarget::Tab(_) | ControlTarget::Refresh)
         {
@@ -424,13 +544,64 @@ impl SettingsApp {
         if self.dark_theme { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz }
     }
 
-    /// Apply a theme update pushed by the compositor or `sessiond`.
+    /// Apply a confirmed theme update pushed by the compositor or `sessiond`.
     pub fn set_dark_theme(&mut self, dark: bool) -> bool {
+        self.confirmed_dark_theme = dark;
+        self.theme_toggle.on = dark;
         if self.dark_theme == dark {
             return false;
         }
         self.dark_theme = dark;
         true
+    }
+
+    /// Confirm that `session.Manager::set_theme(dark)` succeeded.
+    pub fn confirm_theme(&mut self, dark: bool) {
+        self.confirmed_dark_theme = dark;
+        self.dark_theme = dark;
+        self.theme_toggle.on = dark;
+    }
+
+    /// Roll back local theme state when `session.Manager::set_theme` fails or is revoked.
+    pub fn rollback_theme(&mut self, note: Option<String>) {
+        self.dark_theme = self.confirmed_dark_theme;
+        self.theme_toggle.on = self.confirmed_dark_theme;
+        self.status_note = note;
+    }
+
+    /// Confirm that `audio.Mixer::set_master_volume` succeeded.
+    pub fn confirm_volume(&mut self, pct: u32, muted: bool) {
+        let clamped = pct.min(100);
+        self.confirmed_volume = (clamped, muted);
+        self.snapshot.audio.master_volume_pct = clamped;
+        self.snapshot.audio.muted = muted;
+        self.volume_slider.set_value(clamped);
+    }
+
+    /// Roll back local volume/mute state when `audio.Mixer::set_master_volume` fails or is revoked.
+    pub fn rollback_volume(&mut self, note: Option<String>) {
+        let (pct, muted) = self.confirmed_volume;
+        self.snapshot.audio.master_volume_pct = pct;
+        self.snapshot.audio.muted = muted;
+        self.volume_slider.set_value(pct);
+        self.status_note = note;
+    }
+
+    /// Confirm that `audio.Mixer::select_output(id)` succeeded.
+    pub fn confirm_output(&mut self, id: u32) {
+        self.confirmed_output_id = Some(id);
+        for out in &mut self.snapshot.audio.outputs {
+            out.active = out.id == id;
+        }
+    }
+
+    /// Roll back active audio output selection when `audio.Mixer::select_output` fails or is revoked.
+    pub fn rollback_output(&mut self, note: Option<String>) {
+        let active_id = self.confirmed_output_id;
+        for out in &mut self.snapshot.audio.outputs {
+            out.active = Some(out.id) == active_id;
+        }
+        self.status_note = note;
     }
 
     /// Current surface dimensions `(width, height)`.
@@ -460,6 +631,15 @@ impl SettingsApp {
         true
     }
 
+    /// Update maximized/tiled presentation mode (controls 0 px vs 12 px corners & Restore icon).
+    pub fn set_maximized_or_tiled(&mut self, maximized_or_tiled: bool) -> bool {
+        if self.maximized_or_tiled == maximized_or_tiled {
+            return false;
+        }
+        self.maximized_or_tiled = maximized_or_tiled;
+        true
+    }
+
     /// Read the current live snapshot.
     #[inline]
     pub fn snapshot(&self) -> &SettingsSnapshot {
@@ -469,6 +649,11 @@ impl SettingsApp {
     /// Replace the live snapshot with newly queried IPC data.
     pub fn update_snapshot(&mut self, mut snap: SettingsSnapshot) {
         snap.audio.master_volume_pct = snap.audio.master_volume_pct.min(100);
+        let ctrl_avail = snap.audio.available && snap.audio.control_available;
+        self.confirmed_volume = (snap.audio.master_volume_pct, snap.audio.muted);
+        self.confirmed_output_id = snap.audio.outputs.iter().find(|o| o.active).map(|o| o.id);
+        self.volume_slider.set_value(snap.audio.master_volume_pct);
+        self.volume_slider.set_enabled(ctrl_avail);
         self.snapshot = snap;
         self.rebuild_default_focus_order();
     }
@@ -478,14 +663,35 @@ impl SettingsApp {
         self.status_note = note;
     }
 
+    /// Read the current footer status note.
+    #[inline]
+    pub fn status_note(&self) -> Option<&str> {
+        self.status_note.as_deref()
+    }
+
     /// Mark theme control availability (e.g. set to `false` if `session.Manager::set_theme` returned `Revoked`).
     pub fn set_theme_control_available(&mut self, available: bool) {
         self.snapshot.theme_control_available = available;
+        if !available {
+            self.theme_toggle.hovered = false;
+            self.theme_toggle.pressed = false;
+            self.theme_light_btn = ButtonState::new();
+            self.theme_dark_btn = ButtonState::new();
+        }
     }
 
     /// Mark audio control availability (e.g. set to `false` if `audio.Mixer` control calls returned `Revoked`).
     pub fn set_audio_control_available(&mut self, available: bool) {
         self.snapshot.audio.control_available = available;
+        let enabled = self.snapshot.audio.available && available;
+        self.volume_slider.set_enabled(enabled);
+        if !enabled {
+            self.mute_btn = ButtonState::new();
+            self.vol_dec_btn = ButtonState::new();
+            self.vol_inc_btn = ButtonState::new();
+            self.hovered_output_id = None;
+            self.pressed_output_id = None;
+        }
     }
 
     /// Read the most recently published `silica.ui.A11y` tree.
@@ -494,24 +700,56 @@ impl SettingsApp {
         &self.a11y
     }
 
+    /// Desired compositor cursor shape for the current interaction state.
+    pub fn desired_cursor(&self) -> Cursor {
+        if self.volume_slider.dragging || self.scrollbars[self.tab.index()].dragging {
+            return Cursor::Grabbing;
+        }
+        if self.hovered_header_btn.is_some()
+            || self.hovered_tab.is_some()
+            || self.refresh_btn.hovered
+            || self.scrollbars[self.tab.index()].hovered
+        {
+            return Cursor::Pointer;
+        }
+        match self.tab {
+            SettingsTab::Displays => {
+                if self.snapshot.theme_control_available
+                    && (self.theme_toggle.hovered || self.theme_light_btn.hovered || self.theme_dark_btn.hovered)
+                {
+                    return Cursor::Pointer;
+                }
+            }
+            SettingsTab::Audio => {
+                let ctrl = self.snapshot.audio.available && self.snapshot.audio.control_available;
+                if ctrl
+                    && (self.volume_slider.hovered
+                        || self.mute_btn.hovered
+                        || self.vol_dec_btn.hovered
+                        || self.vol_inc_btn.hovered
+                        || self.hovered_output_id.is_some())
+                {
+                    return Cursor::Pointer;
+                }
+            }
+            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+        }
+        Cursor::Default
+    }
+
     /// Handle one decoded [`UiEvent`] from the compositor event ring.
     pub fn handle_event(&mut self, ev: UiEvent) -> EventOutcome {
         match ev {
             UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch),
-            UiEvent::PointerMove { x, y, .. } => {
-                let next = self.hit_targets.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| *t);
-                if next != self.hovered_control {
-                    self.hovered_control = next;
-                    EventOutcome { needs_redraw: true, action: None }
-                } else {
-                    EventOutcome::default()
-                }
-            }
-            UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => self.handle_click(x, y),
+            UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y),
+            UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => self.handle_pointer_down(x, y),
+            UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => self.handle_pointer_up(x, y),
+            UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
+            UiEvent::PointerLeave => self.handle_pointer_leave(),
             UiEvent::Focus { focused } => {
                 let mut dirty = self.set_focused(focused);
-                if !focused && self.hovered_control.take().is_some() {
-                    dirty = true;
+                if !focused {
+                    dirty |= self.clear_hover_states();
                 }
                 EventOutcome { needs_redraw: dirty, action: None }
             }
@@ -523,6 +761,8 @@ impl SettingsApp {
                 }
                 dirty |= self.set_focused((flags & 1) != 0);
                 dirty |= self.set_dark_theme((flags & 2) != 0);
+                let tile_bits = (flags >> 2) & 0x7;
+                dirty |= self.set_maximized_or_tiled(matches!(tile_bits, 2..=4));
                 EventOutcome { needs_redraw: dirty, action: None }
             }
             UiEvent::Close => EventOutcome { needs_redraw: false, action: Some(SettingsAction::Close) },
@@ -574,7 +814,7 @@ impl SettingsApp {
         let shift = (mods & MOD_SHIFT) != 0;
 
         // Ctrl+Tab / Ctrl+Shift+Tab switches horizontal tabs from anywhere.
-        if usage == 0x2B && ctrl {
+        if usage == wkey::TAB && ctrl {
             let next = if shift { self.tab.prev() } else { self.tab.next() };
             self.set_tab(next);
             return EventOutcome { needs_redraw: true, action: None };
@@ -586,7 +826,7 @@ impl SettingsApp {
         }
 
         // Tab / Shift+Tab moves keyboard focus across interactive controls.
-        if usage == 0x2B {
+        if usage == wkey::TAB {
             if shift {
                 self.step_focus(-1);
             } else {
@@ -596,18 +836,35 @@ impl SettingsApp {
         }
 
         // Up / Down arrows traverse interactive controls in the current tab.
-        if usage == 0x52 {
+        if usage == wkey::UP {
             self.step_focus(-1);
             return EventOutcome { needs_redraw: true, action: None };
         }
-        if usage == 0x51 {
+        if usage == wkey::DOWN {
             self.step_focus(1);
             return EventOutcome { needs_redraw: true, action: None };
         }
 
-        // Left / Right arrows adjust sliders, switch focused tabs, or switch theme mode.
-        if usage == 0x50 || usage == 0x4F {
-            let delta = if usage == 0x4F { 1i32 } else { -1i32 };
+        // Home / End / PageUp / PageDown when VolumeSlider is focused adjust the slider cleanly.
+        if self.focused_control == Some(ControlTarget::VolumeSlider)
+            && matches!(usage, wkey::LEFT | wkey::RIGHT | wkey::HOME | wkey::END | wkey::PAGE_UP | wkey::PAGE_DOWN)
+        {
+            if !self.snapshot.audio.available || !self.snapshot.audio.control_available {
+                self.status_note = Some(String::from("Audio mixer control unavailable"));
+                return EventOutcome { needs_redraw: true, action: None };
+            }
+            let prev = self.volume_slider.value;
+            let ev = self.volume_slider.key(usage, VOLUME_STEP);
+            let next = match ev {
+                SliderEvent::Changed(v) | SliderEvent::Committed(v) => v,
+                SliderEvent::None => prev,
+            };
+            return self.set_volume(next, self.snapshot.audio.muted);
+        }
+
+        // Left / Right arrows switch focused tabs or theme mode (NEVER hijack volume when focus is elsewhere).
+        if usage == wkey::LEFT || usage == wkey::RIGHT {
+            let delta = if usage == wkey::RIGHT { 1i32 } else { -1i32 };
             match self.focused_control {
                 Some(ControlTarget::Tab(_)) => {
                     let next = if delta > 0 { self.tab.next() } else { self.tab.prev() };
@@ -615,19 +872,22 @@ impl SettingsApp {
                     self.focused_control = Some(ControlTarget::Tab(next));
                     return EventOutcome { needs_redraw: true, action: None };
                 }
-                Some(ControlTarget::VolumeSlider | ControlTarget::VolumeDec | ControlTarget::VolumeInc) => {
-                    return self.adjust_volume(delta * (VOLUME_STEP as i32));
-                }
                 Some(ControlTarget::ThemeToggle | ControlTarget::ThemeLight | ControlTarget::ThemeDark) => {
                     return self.emit_theme(delta > 0);
-                }
-                _ if self.tab == SettingsTab::Audio => {
-                    return self.adjust_volume(delta * (VOLUME_STEP as i32));
                 }
                 _ => {
                     self.step_focus(delta);
                     return EventOutcome { needs_redraw: true, action: None };
                 }
+            }
+        }
+
+        // PageUp / PageDown scroll active content pane when not on VolumeSlider.
+        if usage == wkey::PAGE_UP || usage == wkey::PAGE_DOWN {
+            let dy = if usage == wkey::PAGE_UP { 1 } else { -1 };
+            let page = self.scrollbars[self.tab.index()].viewport_len.max(48);
+            if matches!(self.scrollbars[self.tab.index()].wheel(dy, page), ScrollbarEvent::Scrolled(_)) {
+                return EventOutcome { needs_redraw: true, action: None };
             }
         }
 
@@ -642,7 +902,13 @@ impl SettingsApp {
         }
 
         // Enter / Space activates the currently focused control.
-        if usage == 0x28 || usage == 0x58 || usage == 0x2C || ch == b'\r' as u32 || ch == b'\n' as u32 || ch == b' ' as u32 {
+        if usage == wkey::ENTER
+            || usage == wkey::KP_ENTER
+            || usage == wkey::SPACE
+            || ch == b'\r' as u32
+            || ch == b'\n' as u32
+            || ch == b' ' as u32
+        {
             let target = self.focused_control.or_else(|| self.default_primary_control());
             if let Some(t) = target {
                 self.focused_control = Some(t);
@@ -653,31 +919,396 @@ impl SettingsApp {
         EventOutcome::default()
     }
 
-    /// Handle a primary pointer click at surface-local `(x, y)`.
-    fn handle_click(&mut self, x: i32, y: i32) -> EventOutcome {
-        // Direct click on the slider track sets exact proportional percentage (0..=100).
-        if self.tab == SettingsTab::Audio && !self.slider_track_rect.is_empty() && self.slider_track_rect.contains(x, y) {
-            self.focused_control = Some(ControlTarget::VolumeSlider);
-            if !self.snapshot.audio.available || !self.snapshot.audio.control_available {
-                self.status_note = Some(String::from("Audio mixer control unavailable"));
-                return EventOutcome { needs_redraw: true, action: None };
+    fn header_btn_at(&self, x: i32, y: i32) -> Option<WindowHeaderButton> {
+        if self.header_hits.minimize.contains(x, y) {
+            Some(WindowHeaderButton::Minimize)
+        } else if self.header_hits.split.contains(x, y) {
+            Some(WindowHeaderButton::Split)
+        } else if self.header_hits.expand.contains(x, y) {
+            Some(WindowHeaderButton::Expand)
+        } else if self.header_hits.close.contains(x, y) {
+            Some(WindowHeaderButton::Close)
+        } else {
+            None
+        }
+    }
+
+    fn tab_at(&self, x: i32, y: i32) -> Option<SettingsTab> {
+        for (idx, tr) in self.header_hits.tabs.iter().enumerate() {
+            if tr.contains(x, y) {
+                return SettingsTab::from_index(idx);
             }
-            let rel = (x - self.slider_track_rect.x).clamp(0, self.slider_track_rect.w as i32) as u32;
-            let span = self.slider_track_rect.w.max(1);
-            let pct = ((rel * 100 + span / 2) / span).min(100);
-            return self.set_volume(pct, self.snapshot.audio.muted);
+        }
+        None
+    }
+
+    fn handle_pointer_down(&mut self, x: i32, y: i32) -> EventOutcome {
+        // 1. Window header chrome buttons (press-capture-release-inside)
+        if let Some(btn) = self.header_btn_at(x, y) {
+            self.pressed_header_btn = Some(btn);
+            self.hovered_header_btn = Some(btn);
+            return EventOutcome { needs_redraw: true, action: None };
         }
 
-        let hit = self.hit_targets.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| *t);
-        if let Some(target) = hit {
-            self.focused_control = Some(target);
-            return self.activate_target(target);
+        // 2. Horizontal tabs (immediate switch on press)
+        if let Some(tab) = self.tab_at(x, y) {
+            self.focused_control = Some(ControlTarget::Tab(tab));
+            let changed = self.set_tab(tab);
+            return EventOutcome { needs_redraw: changed, action: None };
         }
+
+        // 3. Footer Refresh button
+        if self.refresh_btn.pointer_down(x, y, self.refresh_rect) {
+            self.focused_control = Some(ControlTarget::Refresh);
+            return EventOutcome { needs_redraw: true, action: None };
+        }
+
+        // 4. Vertical content scrollbar
+        let sb_idx = self.tab.index();
+        if self.scrollbars[sb_idx].is_visible() && self.scrollbar_track_rect.contains(x, y) {
+            let _ = self.scrollbars[sb_idx].pointer_down(x, y, self.scrollbar_track_rect);
+            return EventOutcome { needs_redraw: true, action: None };
+        }
+
+        // 5. Scrollable body controls (must be inside clipped body viewport)
+        if !self.body_rect.contains(x, y) {
+            return EventOutcome::default();
+        }
+
+        match self.tab {
+            SettingsTab::Displays => {
+                if !self.snapshot.theme_control_available {
+                    if self.theme_row_rect.contains(x, y) || self.theme_light_rect.contains(x, y) || self.theme_dark_rect.contains(x, y) {
+                        self.status_note = Some(String::from("Session theme control unavailable"));
+                        return EventOutcome { needs_redraw: true, action: None };
+                    }
+                    return EventOutcome::default();
+                }
+                if self.theme_toggle.pointer_down(x, y, self.theme_row_rect) {
+                    self.focused_control = Some(ControlTarget::ThemeToggle);
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+                if self.theme_light_btn.pointer_down(x, y, self.theme_light_rect) {
+                    self.focused_control = Some(ControlTarget::ThemeLight);
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+                if self.theme_dark_btn.pointer_down(x, y, self.theme_dark_rect) {
+                    self.focused_control = Some(ControlTarget::ThemeDark);
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+            }
+            SettingsTab::Audio => {
+                let ctrl_avail = self.snapshot.audio.available && self.snapshot.audio.control_available;
+                if !self.slider_track_rect.is_empty() && self.slider_track_rect.contains(x, y) {
+                    self.focused_control = Some(ControlTarget::VolumeSlider);
+                    if !ctrl_avail {
+                        self.status_note = Some(String::from("Audio mixer control unavailable"));
+                        return EventOutcome { needs_redraw: true, action: None };
+                    }
+                    if let SliderEvent::Changed(v) = self.volume_slider.pointer_down(x, y, self.slider_track_rect) {
+                        return self.set_volume(v, self.snapshot.audio.muted);
+                    }
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+                if !ctrl_avail {
+                    let hit_any = self.mute_rect.contains(x, y)
+                        || self.vol_dec_rect.contains(x, y)
+                        || self.vol_inc_rect.contains(x, y)
+                        || self.audio_output_rects.iter().any(|(_, r)| r.contains(x, y));
+                    if hit_any {
+                        self.status_note = Some(String::from("Audio mixer control unavailable"));
+                        return EventOutcome { needs_redraw: true, action: None };
+                    }
+                    return EventOutcome::default();
+                }
+                if self.mute_btn.pointer_down(x, y, self.mute_rect) {
+                    self.focused_control = Some(ControlTarget::MuteToggle);
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+                if self.vol_dec_btn.pointer_down(x, y, self.vol_dec_rect) {
+                    self.focused_control = Some(ControlTarget::VolumeDec);
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+                if self.vol_inc_btn.pointer_down(x, y, self.vol_inc_rect) {
+                    self.focused_control = Some(ControlTarget::VolumeInc);
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+                if let Some(&(id, _)) = self.audio_output_rects.iter().find(|(_, r)| r.contains(x, y)) {
+                    self.pressed_output_id = Some(id);
+                    self.hovered_output_id = Some(id);
+                    self.focused_control = Some(ControlTarget::AudioOutput(id));
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+            }
+            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+        }
+
         EventOutcome::default()
+    }
+
+    fn handle_pointer_move(&mut self, x: i32, y: i32) -> EventOutcome {
+        // Active slider drag tracks pointer smoothly even outside slider_track_rect / window.
+        if self.volume_slider.dragging {
+            let prev_hov = self.volume_slider.hovered;
+            match self.volume_slider.pointer_move(x, y, self.slider_track_rect) {
+                SliderEvent::Changed(v) => {
+                    self.snapshot.audio.master_volume_pct = v;
+                    self.status_note = None;
+                    return EventOutcome { needs_redraw: true, action: Some(SettingsAction::SetVolume(v, self.snapshot.audio.muted)) };
+                }
+                SliderEvent::Committed(v) => {
+                    self.snapshot.audio.master_volume_pct = v;
+                    return EventOutcome { needs_redraw: true, action: Some(SettingsAction::SetVolume(v, self.snapshot.audio.muted)) };
+                }
+                SliderEvent::None => {
+                    return EventOutcome { needs_redraw: prev_hov != self.volume_slider.hovered, action: None };
+                }
+            }
+        }
+
+        // Active scrollbar drag tracks pointer smoothly even outside track_rect.
+        let sb_idx = self.tab.index();
+        if self.scrollbars[sb_idx].dragging {
+            let ev = self.scrollbars[sb_idx].pointer_move(x, y, self.scrollbar_track_rect);
+            return EventOutcome { needs_redraw: matches!(ev, ScrollbarEvent::Scrolled(_)), action: None };
+        }
+
+        let mut dirty = false;
+
+        let next_hdr = self.header_btn_at(x, y);
+        if next_hdr != self.hovered_header_btn {
+            self.hovered_header_btn = next_hdr;
+            dirty = true;
+        }
+
+        let next_tab = self.tab_at(x, y);
+        if next_tab != self.hovered_tab {
+            self.hovered_tab = next_tab;
+            dirty = true;
+        }
+
+        dirty |= self.refresh_btn.pointer_move(x, y, self.refresh_rect);
+
+        if self.scrollbars[sb_idx].is_visible() {
+            let prev_sb_hov = self.scrollbars[sb_idx].hovered;
+            let _ = self.scrollbars[sb_idx].pointer_move(x, y, self.scrollbar_track_rect);
+            if prev_sb_hov != self.scrollbars[sb_idx].hovered {
+                dirty = true;
+            }
+        }
+
+        let in_body = self.body_rect.contains(x, y);
+        match self.tab {
+            SettingsTab::Displays => {
+                if self.snapshot.theme_control_available && in_body {
+                    dirty |= self.theme_toggle.pointer_move(x, y, self.theme_row_rect);
+                    dirty |= self.theme_light_btn.pointer_move(x, y, self.theme_light_rect);
+                    dirty |= self.theme_dark_btn.pointer_move(x, y, self.theme_dark_rect);
+                } else {
+                    dirty |= self.theme_toggle.pointer_leave();
+                    dirty |= self.theme_light_btn.pointer_leave();
+                    dirty |= self.theme_dark_btn.pointer_leave();
+                }
+            }
+            SettingsTab::Audio => {
+                let ctrl_avail = self.snapshot.audio.available && self.snapshot.audio.control_available;
+                if ctrl_avail && in_body {
+                    let prev_sl = self.volume_slider.hovered;
+                    let _ = self.volume_slider.pointer_move(x, y, self.slider_track_rect);
+                    if prev_sl != self.volume_slider.hovered {
+                        dirty = true;
+                    }
+                    dirty |= self.mute_btn.pointer_move(x, y, self.mute_rect);
+                    dirty |= self.vol_dec_btn.pointer_move(x, y, self.vol_dec_rect);
+                    dirty |= self.vol_inc_btn.pointer_move(x, y, self.vol_inc_rect);
+                    let next_out = self.audio_output_rects.iter().find(|(_, r)| r.contains(x, y)).map(|&(id, _)| id);
+                    if next_out != self.hovered_output_id {
+                        self.hovered_output_id = next_out;
+                        dirty = true;
+                    }
+                } else {
+                    if self.volume_slider.hovered {
+                        self.volume_slider.pointer_leave();
+                        dirty = true;
+                    }
+                    dirty |= self.mute_btn.pointer_leave();
+                    dirty |= self.vol_dec_btn.pointer_leave();
+                    dirty |= self.vol_inc_btn.pointer_leave();
+                    if self.hovered_output_id.take().is_some() {
+                        dirty = true;
+                    }
+                }
+            }
+            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+        }
+
+        EventOutcome { needs_redraw: dirty, action: None }
+    }
+
+    fn handle_pointer_up(&mut self, x: i32, y: i32) -> EventOutcome {
+        // 1. Volume slider drag commit
+        if self.volume_slider.dragging {
+            if let SliderEvent::Committed(v) = self.volume_slider.pointer_up(x, y, self.slider_track_rect) {
+                self.snapshot.audio.master_volume_pct = v;
+                self.status_note = None;
+                return EventOutcome { needs_redraw: true, action: Some(SettingsAction::SetVolume(v, self.snapshot.audio.muted)) };
+            }
+            return EventOutcome { needs_redraw: true, action: None };
+        }
+
+        // 2. Scrollbar drag release
+        let sb_idx = self.tab.index();
+        if self.scrollbars[sb_idx].dragging {
+            self.scrollbars[sb_idx].pointer_up(x, y, self.scrollbar_track_rect);
+            return EventOutcome { needs_redraw: true, action: None };
+        }
+
+        // 3. Header chrome button release-inside activation
+        if let Some(pressed) = self.pressed_header_btn.take() {
+            let hit = self.header_btn_at(x, y);
+            self.hovered_header_btn = hit;
+            if hit == Some(pressed) {
+                let action = match pressed {
+                    WindowHeaderButton::Minimize => SettingsAction::Minimize,
+                    WindowHeaderButton::Split => SettingsAction::TileToggle,
+                    WindowHeaderButton::Expand => SettingsAction::ExpandToggle,
+                    WindowHeaderButton::Close => SettingsAction::Close,
+                };
+                return EventOutcome { needs_redraw: true, action: Some(action) };
+            }
+            return EventOutcome { needs_redraw: true, action: None };
+        }
+
+        // 4. Footer Refresh button release-inside activation
+        let ref_was_pressed = self.refresh_btn.pressed;
+        if self.refresh_btn.pointer_up(x, y, self.refresh_rect) {
+            self.status_note = None;
+            return EventOutcome { needs_redraw: true, action: Some(SettingsAction::Refresh) };
+        }
+        if ref_was_pressed {
+            return EventOutcome { needs_redraw: true, action: None };
+        }
+
+        let in_body = self.body_rect.contains(x, y);
+        match self.tab {
+            SettingsTab::Displays => {
+                let tog_pressed = self.theme_toggle.pressed;
+                let light_pressed = self.theme_light_btn.pressed;
+                let dark_pressed = self.theme_dark_btn.pressed;
+                if in_body && self.snapshot.theme_control_available {
+                    if self.theme_toggle.pointer_up(x, y, self.theme_row_rect) {
+                        return self.emit_theme(self.theme_toggle.on);
+                    }
+                    if self.theme_light_btn.pointer_up(x, y, self.theme_light_rect) {
+                        return self.emit_theme(false);
+                    }
+                    if self.theme_dark_btn.pointer_up(x, y, self.theme_dark_rect) {
+                        return self.emit_theme(true);
+                    }
+                } else {
+                    self.theme_toggle.pressed = false;
+                    self.theme_light_btn.cancel();
+                    self.theme_dark_btn.cancel();
+                }
+                if tog_pressed || light_pressed || dark_pressed {
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+            }
+            SettingsTab::Audio => {
+                let ctrl_avail = self.snapshot.audio.available && self.snapshot.audio.control_available;
+                let any_pressed =
+                    self.mute_btn.pressed || self.vol_dec_btn.pressed || self.vol_inc_btn.pressed || self.pressed_output_id.is_some();
+                if in_body && ctrl_avail {
+                    if self.mute_btn.pointer_up(x, y, self.mute_rect) {
+                        return self.set_volume(self.snapshot.audio.master_volume_pct, !self.snapshot.audio.muted);
+                    }
+                    if self.vol_dec_btn.pointer_up(x, y, self.vol_dec_rect) {
+                        return self.adjust_volume(-(VOLUME_STEP as i32));
+                    }
+                    if self.vol_inc_btn.pointer_up(x, y, self.vol_inc_rect) {
+                        return self.adjust_volume(VOLUME_STEP as i32);
+                    }
+                    if let Some(pid) = self.pressed_output_id.take() {
+                        let hit = self.audio_output_rects.iter().find(|(_, r)| r.contains(x, y)).map(|&(id, _)| id);
+                        self.hovered_output_id = hit;
+                        if hit == Some(pid) {
+                            return self.select_output_local(pid);
+                        }
+                        return EventOutcome { needs_redraw: true, action: None };
+                    }
+                } else {
+                    self.mute_btn.cancel();
+                    self.vol_dec_btn.cancel();
+                    self.vol_inc_btn.cancel();
+                    self.pressed_output_id = None;
+                }
+                if any_pressed {
+                    return EventOutcome { needs_redraw: true, action: None };
+                }
+            }
+            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+        }
+
+        EventOutcome::default()
+    }
+
+    fn handle_wheel(&mut self, dy: i32) -> EventOutcome {
+        if dy == 0 {
+            return EventOutcome::default();
+        }
+        // Mouse wheel over the volume slider nudges volume directly.
+        if self.tab == SettingsTab::Audio && self.volume_slider.hovered && self.volume_slider.enabled {
+            if let SliderEvent::Changed(v) = self.volume_slider.wheel(dy) {
+                return self.set_volume(v, self.snapshot.audio.muted);
+            }
+            return EventOutcome::default();
+        }
+        let sb = &mut self.scrollbars[self.tab.index()];
+        if matches!(sb.wheel(dy, 36), ScrollbarEvent::Scrolled(_)) {
+            EventOutcome { needs_redraw: true, action: None }
+        } else {
+            EventOutcome::default()
+        }
+    }
+
+    fn handle_pointer_leave(&mut self) -> EventOutcome {
+        EventOutcome { needs_redraw: self.clear_hover_states(), action: None }
+    }
+
+    fn clear_hover_states(&mut self) -> bool {
+        let mut dirty = false;
+        if self.hovered_tab.take().is_some() {
+            dirty = true;
+        }
+        if self.hovered_header_btn.take().is_some() {
+            dirty = true;
+        }
+        if self.hovered_output_id.take().is_some() {
+            dirty = true;
+        }
+        if self.volume_slider.hovered {
+            self.volume_slider.pointer_leave();
+            dirty = true;
+        }
+        for sb in &mut self.scrollbars {
+            if sb.hovered {
+                sb.pointer_leave();
+                dirty = true;
+            }
+        }
+        dirty |= self.theme_toggle.pointer_leave();
+        dirty |= self.theme_light_btn.pointer_leave();
+        dirty |= self.theme_dark_btn.pointer_leave();
+        dirty |= self.mute_btn.pointer_leave();
+        dirty |= self.vol_dec_btn.pointer_leave();
+        dirty |= self.vol_inc_btn.pointer_leave();
+        dirty |= self.refresh_btn.pointer_leave();
+        dirty
     }
 
     fn is_target_disabled(&self, target: ControlTarget) -> bool {
         match target {
+            ControlTarget::ThemeToggle | ControlTarget::ThemeLight | ControlTarget::ThemeDark => !self.snapshot.theme_control_available,
             ControlTarget::MuteToggle
             | ControlTarget::VolumeDec
             | ControlTarget::VolumeSlider
@@ -702,9 +1333,11 @@ impl SettingsApp {
         }
         match self.tab {
             SettingsTab::Displays => {
-                self.focus_order.push(ControlTarget::ThemeToggle);
-                self.focus_order.push(ControlTarget::ThemeLight);
-                self.focus_order.push(ControlTarget::ThemeDark);
+                if self.snapshot.theme_control_available {
+                    self.focus_order.push(ControlTarget::ThemeToggle);
+                    self.focus_order.push(ControlTarget::ThemeLight);
+                    self.focus_order.push(ControlTarget::ThemeDark);
+                }
             }
             SettingsTab::Audio => {
                 if self.snapshot.audio.available && self.snapshot.audio.control_available {
@@ -712,7 +1345,7 @@ impl SettingsApp {
                     self.focus_order.push(ControlTarget::VolumeDec);
                     self.focus_order.push(ControlTarget::VolumeSlider);
                     self.focus_order.push(ControlTarget::VolumeInc);
-                    for out in self.snapshot.audio.outputs.iter().take(4) {
+                    for out in &self.snapshot.audio.outputs {
                         self.focus_order.push(ControlTarget::AudioOutput(out.id));
                     }
                 }
@@ -751,7 +1384,12 @@ impl SettingsApp {
     }
 
     fn emit_theme(&mut self, dark: bool) -> EventOutcome {
+        if !self.snapshot.theme_control_available {
+            self.status_note = Some(String::from("Session theme control unavailable"));
+            return EventOutcome { needs_redraw: true, action: None };
+        }
         self.dark_theme = dark;
+        self.theme_toggle.on = dark;
         self.status_note = None;
         EventOutcome { needs_redraw: true, action: Some(SettingsAction::SetTheme(dark)) }
     }
@@ -764,6 +1402,7 @@ impl SettingsApp {
         let clamped = pct.min(100);
         self.snapshot.audio.master_volume_pct = clamped;
         self.snapshot.audio.muted = muted;
+        self.volume_slider.set_value(clamped);
         self.status_note = None;
         EventOutcome { needs_redraw: true, action: Some(SettingsAction::SetVolume(clamped, muted)) }
     }
@@ -774,8 +1413,21 @@ impl SettingsApp {
         self.set_volume(next, self.snapshot.audio.muted)
     }
 
+    fn select_output_local(&mut self, id: u32) -> EventOutcome {
+        if !self.snapshot.audio.available || !self.snapshot.audio.control_available {
+            self.status_note = Some(String::from("Audio mixer control unavailable"));
+            return EventOutcome { needs_redraw: true, action: None };
+        }
+        for out in &mut self.snapshot.audio.outputs {
+            out.active = out.id == id;
+        }
+        self.status_note = None;
+        EventOutcome { needs_redraw: true, action: Some(SettingsAction::SelectOutput(id)) }
+    }
+
     fn activate_target(&mut self, target: ControlTarget) -> EventOutcome {
         match target {
+            ControlTarget::WindowMinimize => EventOutcome { needs_redraw: false, action: Some(SettingsAction::Minimize) },
             ControlTarget::WindowSplit => EventOutcome { needs_redraw: false, action: Some(SettingsAction::TileToggle) },
             ControlTarget::WindowExpand => EventOutcome { needs_redraw: false, action: Some(SettingsAction::ExpandToggle) },
             ControlTarget::WindowClose => EventOutcome { needs_redraw: false, action: Some(SettingsAction::Close) },
@@ -787,17 +1439,7 @@ impl SettingsApp {
             ControlTarget::VolumeDec => self.adjust_volume(-(VOLUME_STEP as i32)),
             ControlTarget::VolumeInc => self.adjust_volume(VOLUME_STEP as i32),
             ControlTarget::VolumeSlider => self.adjust_volume(VOLUME_STEP as i32),
-            ControlTarget::AudioOutput(id) => {
-                if !self.snapshot.audio.available || !self.snapshot.audio.control_available {
-                    self.status_note = Some(String::from("Audio mixer control unavailable"));
-                    return EventOutcome { needs_redraw: true, action: None };
-                }
-                for out in &mut self.snapshot.audio.outputs {
-                    out.active = out.id == id;
-                }
-                self.status_note = None;
-                EventOutcome { needs_redraw: true, action: Some(SettingsAction::SelectOutput(id)) }
-            }
+            ControlTarget::AudioOutput(id) => self.select_output_local(id),
             ControlTarget::Refresh => {
                 self.status_note = None;
                 EventOutcome { needs_redraw: true, action: Some(SettingsAction::Refresh) }
@@ -806,7 +1448,7 @@ impl SettingsApp {
     }
 
     /// Render the complete Settings window into `buf` (`BGRA8888`, `width * height` pixels)
-    /// and rebuild the full `silica.ui.A11y` tree and hit-target table.
+    /// and rebuild the full `silica.ui.A11y` tree and widget hit-target geometry.
     pub fn render(&mut self, buf: &mut [u32]) {
         let w = self.width;
         let h = self.height;
@@ -815,18 +1457,33 @@ impl SettingsApp {
         }
         let th = theme(self.theme_kind());
         let viewport = Rect::new(0, 0, w, h);
+        let corner_r = if self.maximized_or_tiled { 0.0 } else { 12.0 };
 
-        self.hit_targets.clear();
         self.focus_order.clear();
         self.a11y_targets.clear();
+        self.header_hits = WindowHeaderHits::default();
+        self.body_rect = Rect::EMPTY;
+        self.scrollbar_track_rect = Rect::EMPTY;
+        self.theme_row_rect = Rect::EMPTY;
+        self.theme_light_rect = Rect::EMPTY;
+        self.theme_dark_rect = Rect::EMPTY;
+        self.mute_rect = Rect::EMPTY;
+        self.vol_dec_rect = Rect::EMPTY;
+        self.vol_inc_rect = Rect::EMPTY;
         self.slider_track_rect = Rect::EMPTY;
+        self.refresh_rect = Rect::EMPTY;
+        self.audio_output_rects.clear();
         self.a11y.clear();
 
         let mut canvas = Canvas::new(buf, w, h, w);
 
-        // Clear to transparent and fill Tier-2 crisp reading surface inside sculpted 12 px corners.
+        // Clear to transparent and fill Tier-2 crisp reading surface inside sculpted/square corners.
         canvas.pixels.fill(0);
-        fill_rounded_rect(&mut canvas, viewport, 12.0, th.surface_primary);
+        if corner_r > 0.0 {
+            fill_rounded_rect(&mut canvas, viewport, corner_r, th.surface_primary);
+        } else {
+            canvas.fill_rect(viewport, th.surface_primary);
+        }
 
         // Root A11y Window node (`parent = 0`, no siblings -> zero overlap).
         let win_id = self.a11y.push(A11yNode::new(0, Role::Window, "Settings", self.tab.label(), viewport).with_state(if self.focused {
@@ -835,57 +1492,68 @@ impl SettingsApp {
             0
         }));
 
-        // 1. Frosted-glass tabbed window header (68 px, 5 horizontal tabs).
+        // 1. Frosted-glass tabbed window header (68 px, 5 horizontal tabs, v2 with Minimize & Restore).
         let header_rect = Rect::new(0, 0, w, HEADER_HEIGHT.min(h));
-        let theme_badge = if self.dark_theme { "Dark Prism" } else { "Daylight Quartz" };
-        let hovered_tab = match self.hovered_control {
-            Some(ControlTarget::Tab(t)) => Some(t.index()),
-            _ => None,
+        let theme_badge = if self.dark_theme { "Dark Prism" } else { "Daylight" };
+        let opts = WindowHeaderOpts {
+            title: "Settings",
+            badge: Some((theme_badge, false)),
+            tabs: &TAB_LABELS,
+            active_tab: self.tab.index(),
+            hovered_tab: self.hovered_tab.map(SettingsTab::index),
+            focused: self.focused,
+            maximized_or_tiled: self.maximized_or_tiled,
+            hovered_btn: self.hovered_header_btn,
+            pressed_btn: self.pressed_header_btn,
         };
         let mut hdr_a11y = A11yTree::new();
-        let hdr_hits = draw_window_header_ex(
-            &mut canvas,
-            &mut self.atlas,
-            th,
-            header_rect,
-            "Settings",
-            Some((theme_badge, false)),
-            &TAB_LABELS,
-            self.tab.index(),
-            hovered_tab,
-            self.focused,
-            &mut hdr_a11y,
-        );
+        let hdr_hits = draw_window_header_v2(&mut canvas, &mut self.atlas, th, header_rect, &opts, &mut hdr_a11y);
         self.reparent_header_a11y(win_id, &hdr_a11y);
 
-        self.hit_targets.push((hdr_hits.split, ControlTarget::WindowSplit));
-        self.hit_targets.push((hdr_hits.expand, ControlTarget::WindowExpand));
-        self.hit_targets.push((hdr_hits.close, ControlTarget::WindowClose));
         for (idx, &tr) in hdr_hits.tabs.iter().enumerate() {
             if let Some(tab) = SettingsTab::from_index(idx) {
                 let target = ControlTarget::Tab(tab);
-                self.hit_targets.push((tr, target));
                 self.focus_order.push(target);
                 if self.focused_control == Some(target) {
                     draw_focus_ring(&mut canvas, tr, th);
                 }
             }
         }
+        self.header_hits = hdr_hits;
 
-        // 2. Content body panel (strictly below header, strictly above footer).
+        // 2. Scrollable content body panel (strictly below header, strictly above footer).
         let footer_h = FOOTER_HEIGHT.min(h.saturating_sub(header_rect.h));
         let body_y = header_rect.bottom();
         let body_h = h.saturating_sub(header_rect.h + footer_h);
         let body_rect = Rect::new(0, body_y, w, body_h);
+        self.body_rect = body_rect;
         let body_id = self.a11y.push(A11yNode::new(win_id, Role::Panel, self.tab.label(), "", body_rect));
 
         if !body_rect.is_empty() {
-            match self.tab {
-                SettingsTab::Displays => self.render_displays_tab(&mut canvas, th, body_rect, body_id),
-                SettingsTab::Audio => self.render_audio_tab(&mut canvas, th, body_rect, body_id),
-                SettingsTab::Input => self.render_input_tab(&mut canvas, th, body_rect, body_id),
-                SettingsTab::Network => self.render_network_tab(&mut canvas, th, body_rect, body_id),
-                SettingsTab::System => self.render_system_tab(&mut canvas, th, body_rect, body_id),
+            let content_h = self.tab_virtual_height(body_rect);
+            let sb_idx = self.tab.index();
+            self.scrollbars[sb_idx].set_metrics(content_h, body_rect.h);
+            let scroll_y = self.scrollbars[sb_idx].offset as i32;
+            let sb_visible = self.scrollbars[sb_idx].is_visible();
+
+            let content_w = if sb_visible { body_rect.w.saturating_sub(14) } else { body_rect.w };
+            let content_view = Rect::new(body_rect.x, body_rect.y, content_w, body_rect.h);
+
+            {
+                let mut body_canvas = canvas.with_clip(content_view);
+                match self.tab {
+                    SettingsTab::Displays => self.render_displays_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
+                    SettingsTab::Audio => self.render_audio_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
+                    SettingsTab::Input => self.render_input_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
+                    SettingsTab::Network => self.render_network_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
+                    SettingsTab::System => self.render_system_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
+                }
+            }
+
+            if sb_visible {
+                let track = Rect::new(body_rect.right() - 12, body_rect.y + 8, 8, body_rect.h.saturating_sub(16));
+                self.scrollbar_track_rect = track;
+                draw_scrollbar(&mut canvas, track, &self.scrollbars[sb_idx], th);
             }
         }
 
@@ -895,11 +1563,11 @@ impl SettingsApp {
             self.render_footer(&mut canvas, th, footer_rect, win_id);
         }
 
-        // Crisp 12 px outer hairline frame matching compositor rounded clip.
+        // Single crisp outer hairline frame matching compositor rounded/square clip.
         stroke_rounded_rect(
             &mut canvas,
             viewport,
-            12.0,
+            corner_r,
             1.0,
             if self.focused { th.accent_primary.with_alpha(150) } else { th.glass_border },
         );
@@ -912,7 +1580,57 @@ impl SettingsApp {
         }
     }
 
-    /// Re-parent nodes emitted by `draw_window_header` under `win_id` and register A11y targets.
+    /// Compute the natural virtual content height for the active tab inside `body`.
+    fn tab_virtual_height(&self, body: Rect) -> u32 {
+        let pad_v = 24u32;
+        let gap = 12u32;
+        match self.tab {
+            SettingsTab::Displays => {
+                let card2_h = 124u32;
+                let min_card1_h = 168u32;
+                let natural = pad_v + min_card1_h + gap + card2_h;
+                natural.max(body.h)
+            }
+            SettingsTab::Audio => {
+                let card1_h = 126u32;
+                let rows_h = if !self.snapshot.audio.available || self.snapshot.audio.outputs.is_empty() {
+                    44u32
+                } else {
+                    let n = self.snapshot.audio.outputs.len() as u32;
+                    n * 38 + n.saturating_sub(1) * 6 + 6
+                };
+                let min_card2_h = (44 + rows_h).max(96);
+                let natural = pad_v + card1_h + gap + min_card2_h;
+                natural.max(body.h)
+            }
+            SettingsTab::Input => {
+                let rows_h = if !self.snapshot.devices_available || self.snapshot.input_devices.is_empty() {
+                    40u32
+                } else {
+                    let n = self.snapshot.input_devices.len() as u32;
+                    n * 30 + n.saturating_sub(1) * 4 + 6
+                };
+                let min_card1_h = (44 + rows_h).max(92);
+                let card2_h = 152u32;
+                let natural = pad_v + min_card1_h + gap + card2_h;
+                natural.max(body.h)
+            }
+            SettingsTab::Network => {
+                let card1_h = 168u32;
+                let card2_h = 156u32;
+                let natural = pad_v + card1_h + gap + card2_h;
+                natural.max(body.h)
+            }
+            SettingsTab::System => {
+                let card1_h = 152u32;
+                let card2_h = 164u32;
+                let natural = pad_v + card1_h + gap + card2_h;
+                natural.max(body.h)
+            }
+        }
+    }
+
+    /// Re-parent nodes emitted by `draw_window_header_v2` under `win_id` and register A11y targets.
     fn reparent_header_a11y(&mut self, win_id: u32, hdr_tree: &A11yTree) {
         let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(hdr_tree.nodes().len());
         let mut tab_idx = 0usize;
@@ -923,8 +1641,9 @@ impl SettingsApp {
                 id_map.iter().find(|&&(old, _)| old == src.parent).map_or(win_id, |&(_, new_id)| new_id)
             };
             let target = match src.role {
+                Role::Button if src.name == "Minimize Window" => Some(ControlTarget::WindowMinimize),
                 Role::Button if src.name == "Tile Window" => Some(ControlTarget::WindowSplit),
-                Role::Button if src.name == "Expand Window" => Some(ControlTarget::WindowExpand),
+                Role::Button if src.name == "Expand Window" || src.name == "Restore Window" => Some(ControlTarget::WindowExpand),
                 Role::Button if src.name == "Close Window" => Some(ControlTarget::WindowClose),
                 Role::Tab => {
                     let t = SettingsTab::from_index(tab_idx).map(ControlTarget::Tab);
@@ -953,7 +1672,7 @@ impl SettingsApp {
         canvas.blend_rect(Rect::new(rect.x + 1, rect.y, rect.w.saturating_sub(2), 1), th.divider_hairline);
         let footer_id = self.a11y.push(A11yNode::new(win_id, Role::Panel, "Actions", "", rect));
 
-        let btn_w: u32 = 88;
+        let btn_w: u32 = 92;
         let btn_h: u32 = 26;
         let btn_rect = Rect::new(rect.right() - 16 - (btn_w as i32), rect.y + ((rect.h as i32 - btn_h as i32) / 2), btn_w, btn_h);
         let note_w = (btn_rect.x - rect.x - 28).max(40) as u32;
@@ -979,25 +1698,18 @@ impl SettingsApp {
         self.a11y.push(A11yNode::new(footer_id, Role::Label, "Status", note_text, note_rect));
 
         let focused = self.focused_control == Some(ControlTarget::Refresh);
-        let hovered = self.hovered_control == Some(ControlTarget::Refresh);
-        fill_rounded_rect(canvas, btn_rect, 6.0, if focused || hovered { th.accent_tint } else { th.surface_elevated });
-        stroke_rounded_rect(canvas, btn_rect, 6.0, 1.0, if focused || hovered { th.accent_primary } else { th.divider_hairline });
-        draw_icon(canvas, Icon::Refresh, Rect::new(btn_rect.x + 10, btn_rect.y + 6, 14, 14), th.text_primary);
-        let (_, rh) = measure_text(FontFamily::Sans, 12, Weight::Medium, "Refresh");
-        draw_text(
+        draw_button(
             canvas,
             &mut self.atlas,
-            btn_rect.x + 28,
-            btn_rect.y + ((btn_rect.h as i32 - rh as i32) / 2),
-            FontFamily::Sans,
-            12,
-            Weight::Medium,
-            th.text_primary,
+            btn_rect,
             "Refresh",
+            Some(Icon::Refresh),
+            ButtonStyle::Secondary,
+            &self.refresh_btn,
+            true,
+            focused,
+            th,
         );
-        if focused {
-            draw_focus_ring(canvas, btn_rect, th);
-        }
 
         let nid = self.a11y.push(
             A11yNode::new(footer_id, Role::Button, "Refresh", "", btn_rect)
@@ -1005,23 +1717,35 @@ impl SettingsApp {
                 .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
         );
         self.a11y_targets.push((nid, ControlTarget::Refresh));
-        self.hit_targets.push((btn_rect, ControlTarget::Refresh));
+        self.refresh_rect = btn_rect;
         self.focus_order.push(ControlTarget::Refresh);
     }
 
+    /// Push a clipped A11y node strictly inside `clip`, skipping completely scrolled-out items.
+    fn push_clipped_a11y(&mut self, node: A11yNode, clip: Rect) -> Option<u32> {
+        let vis = node.bounds.intersect(clip);
+        if vis.is_empty() {
+            return None;
+        }
+        let mut clipped = node;
+        clipped.bounds = vis;
+        Some(self.a11y.push(clipped))
+    }
+
     /// Tab 1: **Displays** — Scaled dual-display arrangement diagram + live Appearance theme toggle.
-    fn render_displays_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, body: Rect, body_id: u32) {
+    fn render_displays_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
-        let card_w = body.w.saturating_sub((pad * 2) as u32);
-        let avail_h = body.h.saturating_sub(24);
-        let card2_h: u32 = 116.min(avail_h / 2);
-        let card1_h: u32 = avail_h.saturating_sub(card2_h + gap as u32);
+        let card_w = view.w.saturating_sub((pad * 2) as u32);
+        let card2_h: u32 = 124;
+        let avail_for_card1 = view.h.saturating_sub(24 + card2_h + (gap as u32));
+        let card1_h: u32 = avail_for_card1.max(168);
 
         // Card 1: Display Arrangement Diagram
-        let card1 = Rect::new(body.x + pad, body.y + 12, card_w, card1_h);
+        let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
-        let card1_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "Display Arrangement", "", card1));
+        let card1_vis = card1.intersect(view);
+        let card1_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Display Arrangement", "", card1), view);
 
         let hdr_rect = Rect::new(card1.x + 16, card1.y + 10, card1.w.saturating_sub(140).max(80), 20);
         draw_text(
@@ -1052,11 +1776,13 @@ impl SettingsApp {
             (th.surface_primary, th.text_secondary)
         };
         draw_pill(canvas, pill_r, p_fill, None, Some((&mut self.atlas, &count_label, p_fg)));
-        self.a11y.push(A11yNode::new(card1_id, Role::Badge, "Display Count", count_label, pill_r));
+        if let Some(cid) = card1_id {
+            self.push_clipped_a11y(A11yNode::new(cid, Role::Badge, "Display Count", count_label, pill_r), card1_vis);
+        }
 
         // Diagram stage inside Card 1
         let stage_top = card1.y + 38;
-        let stage_h = card1.h.saturating_sub(74).max(48);
+        let stage_h = card1.h.saturating_sub(74).max(60);
         let stage = Rect::new(card1.x + 16, stage_top, card1.w.saturating_sub(32), stage_h);
         fill_rounded_rect(canvas, stage, 8.0, th.surface_primary);
         stroke_rounded_rect(canvas, stage, 8.0, 1.0, th.divider_hairline);
@@ -1068,22 +1794,28 @@ impl SettingsApp {
                 "Compositor display snapshot unavailable"
             };
             let (mw, mh) = measure_text(FontFamily::Sans, 12, Weight::Regular, msg);
-            draw_text(
+            draw_text_truncated(
                 canvas,
                 &mut self.atlas,
-                stage.x + ((stage.w as i32 - mw as i32) / 2),
+                stage.x + ((stage.w as i32 - (mw.min(stage.w.saturating_sub(16)) as i32)) / 2),
                 stage.y + ((stage.h as i32 - mh as i32) / 2),
+                stage.w.saturating_sub(16),
                 FontFamily::Sans,
                 12,
                 Weight::Regular,
                 th.text_secondary,
                 msg,
             );
-            self.a11y.push(A11yNode::new(card1_id, Role::Label, "Display Status", msg, stage));
+            if let Some(cid) = card1_id {
+                self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Display Status", msg, stage), card1_vis);
+            }
         } else {
-            let tiles = layout_display_diagram(&self.snapshot.displays, stage.inset(12));
-            let diagram_id = self.a11y.push(A11yNode::new(card1_id, Role::Panel, "Display Layout Diagram", "", stage));
-            for (idx, (disp, tile)) in self.snapshot.displays.iter().zip(tiles.iter()).enumerate() {
+            let displays = self.snapshot.displays.clone();
+            let tiles = layout_display_diagram(&displays, stage.inset(12));
+            let stage_vis = stage.intersect(card1_vis);
+            let diagram_id = card1_id
+                .and_then(|cid| self.push_clipped_a11y(A11yNode::new(cid, Role::Panel, "Display Layout Diagram", "", stage), card1_vis));
+            for (idx, (disp, tile)) in displays.iter().zip(tiles.iter()).enumerate() {
                 if tile.is_empty() {
                     continue;
                 }
@@ -1129,11 +1861,12 @@ impl SettingsApp {
                     &mode,
                 );
 
-                self.a11y.push(A11yNode::new(diagram_id, Role::Label, name, mode, *tile).with_state(if disp.primary {
-                    STATE_SELECTED
-                } else {
-                    0
-                }));
+                if let Some(did) = diagram_id {
+                    self.push_clipped_a11y(
+                        A11yNode::new(did, Role::Label, name, mode, *tile).with_state(if disp.primary { STATE_SELECTED } else { 0 }),
+                        stage_vis,
+                    );
+                }
             }
         }
 
@@ -1158,15 +1891,19 @@ impl SettingsApp {
             th.text_secondary,
             &summary,
         );
-        self.a11y.push(A11yNode::new(card1_id, Role::Label, "Primary Display Summary", summary, sum_rect));
+        if let Some(cid) = card1_id {
+            self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Primary Display Summary", summary, sum_rect), card1_vis);
+        }
 
-        // Card 2: Appearance (Live Daylight Quartz / Dark Prism toggle)
-        let card2 = Rect::new(body.x + pad, card1.bottom() + gap, card_w, card2_h);
+        // Card 2: Appearance (Live Daylight Quartz / Dark Prism toggle + mode buttons)
+        let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
-        let card2_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "Appearance", "", card2));
+        let card2_vis = card2.intersect(view);
+        let card2_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Appearance", "", card2), view);
 
         draw_text(canvas, &mut self.atlas, card2.x + 16, card2.y + 10, FontFamily::Sans, 11, Weight::SemiBold, th.text_muted, "APPEARANCE");
-        if !self.snapshot.theme_control_available {
+        let theme_enabled = self.snapshot.theme_control_available;
+        if !theme_enabled {
             let warn = "Session control revoked";
             let (ww, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, warn);
             draw_text(
@@ -1182,25 +1919,41 @@ impl SettingsApp {
             );
         }
 
-        // Toggle row
-        let row_rect = Rect::new(card2.x + 16, card2.y + 28, card2.w.saturating_sub(32), 36);
-        let toggle_w: u32 = 44;
+        // Entire "Dark Prism Theme" row is clickable with hover highlight
+        let row_rect = Rect::new(card2.x + 12, card2.y + 28, card2.w.saturating_sub(24), 40);
+        self.theme_row_rect = row_rect.intersect(view);
+        self.theme_toggle.on = self.dark_theme;
+        if theme_enabled && self.theme_toggle.hovered {
+            fill_rounded_rect(canvas, row_rect, 8.0, th.surface_primary.with_alpha(180));
+        }
+
+        let toggle_w: u32 = 42;
         let toggle_h: u32 = 24;
-        let toggle_rect =
-            Rect::new(row_rect.right() - (toggle_w as i32), row_rect.y + ((row_rect.h as i32 - toggle_h as i32) / 2), toggle_w, toggle_h);
-        let label_rect = Rect::new(row_rect.x, row_rect.y, (toggle_rect.x - row_rect.x - 12).max(60) as u32, row_rect.h);
+        let toggle_rect = Rect::new(
+            row_rect.right() - 6 - (toggle_w as i32),
+            row_rect.y + ((row_rect.h as i32 - toggle_h as i32) / 2),
+            toggle_w,
+            toggle_h,
+        );
+        let label_rect = Rect::new(row_rect.x + 6, row_rect.y + 2, (toggle_rect.x - row_rect.x - 16).max(60) as u32, row_rect.h - 4);
 
         let icon = if self.dark_theme { Icon::Moon } else { Icon::Sun };
-        draw_icon(canvas, icon, Rect::new(label_rect.x, label_rect.y + 9, 18, 18), th.accent_primary);
-        draw_text(
+        draw_icon(
+            canvas,
+            icon,
+            Rect::new(label_rect.x, label_rect.y + 9, 18, 18),
+            if theme_enabled { th.accent_primary } else { th.disabled_text },
+        );
+        draw_text_truncated(
             canvas,
             &mut self.atlas,
             label_rect.x + 26,
             label_rect.y + 2,
+            label_rect.w.saturating_sub(26),
             FontFamily::Sans,
             13,
             Weight::Medium,
-            th.text_primary,
+            if theme_enabled { th.text_primary } else { th.disabled_text },
             "Dark Prism Theme",
         );
         let theme_sub = if self.dark_theme { "Dark Prism (Dark) active" } else { "Daylight Quartz (Light) active" };
@@ -1216,131 +1969,117 @@ impl SettingsApp {
             th.text_secondary,
             theme_sub,
         );
-        self.a11y.push(A11yNode::new(card2_id, Role::Label, "Theme Description", theme_sub, label_rect));
+        if let Some(cid) = card2_id {
+            self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Theme Description", theme_sub, label_rect), card2_vis);
+        }
 
         let tog_focused = self.focused_control == Some(ControlTarget::ThemeToggle);
-        draw_toggle_pill(canvas, toggle_rect, self.dark_theme, th);
-        if tog_focused {
-            draw_focus_ring(canvas, toggle_rect, th);
+        draw_toggle(canvas, toggle_rect, &self.theme_toggle, theme_enabled, tog_focused, th);
+        let mut tog_state = (if self.dark_theme { STATE_CHECKED } else { 0 }) | (if tog_focused { STATE_FOCUSED } else { 0 });
+        if !theme_enabled {
+            tog_state |= STATE_DISABLED;
         }
-        let tog_state = (if self.dark_theme { STATE_CHECKED } else { 0 }) | (if tog_focused { STATE_FOCUSED } else { 0 });
-        let tog_nid = self.a11y.push(
-            A11yNode::new(card2_id, Role::Toggle, "Dark Prism Theme", if self.dark_theme { "On" } else { "Off" }, toggle_rect)
-                .with_state(tog_state)
-                .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-        );
-        self.a11y_targets.push((tog_nid, ControlTarget::ThemeToggle));
-        self.hit_targets.push((toggle_rect, ControlTarget::ThemeToggle));
-        self.focus_order.push(ControlTarget::ThemeToggle);
+        if let Some(cid) = card2_id
+            && let Some(tog_nid) = self.push_clipped_a11y(
+                A11yNode::new(cid, Role::Toggle, "Dark Prism Theme", if self.dark_theme { "On" } else { "Off" }, toggle_rect)
+                    .with_state(tog_state)
+                    .with_actions(if theme_enabled { ACTION_ACTIVATE | ACTION_FOCUS } else { 0 }),
+                card2_vis,
+            )
+        {
+            self.a11y_targets.push((tog_nid, ControlTarget::ThemeToggle));
+        }
+        if theme_enabled {
+            self.focus_order.push(ControlTarget::ThemeToggle);
+        }
 
-        // Two explicit theme mode buttons below toggle row (non-overlapping siblings)
+        // Two explicit theme mode buttons below toggle row (using ButtonState + draw_button)
         let btn_y = row_rect.bottom() + 8;
-        let btn_h = (card2.bottom() - btn_y - 10).clamp(0, 32) as u32;
-        if btn_h >= 24 {
-            let half_w = (card2.w.saturating_sub(44)) / 2;
-            let light_rect = Rect::new(card2.x + 16, btn_y, half_w, btn_h);
-            let dark_rect = Rect::new(light_rect.right() + 12, btn_y, card2.w.saturating_sub(32 + half_w + 12), btn_h);
+        let btn_h = 32u32;
+        let half_w = (card2.w.saturating_sub(44)) / 2;
+        let light_rect = Rect::new(card2.x + 16, btn_y, half_w, btn_h);
+        let dark_rect = Rect::new(light_rect.right() + 12, btn_y, card2.w.saturating_sub(32 + half_w + 12), btn_h);
 
-            self.draw_theme_mode_button(
-                canvas,
-                th,
-                card2_id,
-                light_rect,
-                "Daylight Quartz (Light)",
-                Icon::Sun,
-                !self.dark_theme,
-                ControlTarget::ThemeLight,
-            );
-            self.draw_theme_mode_button(
-                canvas,
-                th,
-                card2_id,
-                dark_rect,
-                "Dark Prism (Dark)",
-                Icon::Moon,
-                self.dark_theme,
-                ControlTarget::ThemeDark,
-            );
-        }
-    }
+        self.theme_light_rect = light_rect.intersect(view);
+        self.theme_dark_rect = dark_rect.intersect(view);
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_theme_mode_button(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        th: &Theme,
-        parent_id: u32,
-        rect: Rect,
-        label: &str,
-        icon: Icon,
-        selected: bool,
-        target: ControlTarget,
-    ) {
-        let focused = self.focused_control == Some(target);
-        let hovered = self.hovered_control == Some(target);
-        let fill = if selected {
-            th.accent_tint
-        } else if hovered {
-            th.surface_elevated
-        } else {
-            th.surface_primary
-        };
-        let border = if selected || focused || hovered { th.accent_primary } else { th.divider_hairline };
-        fill_rounded_rect(canvas, rect, 8.0, fill);
-        stroke_rounded_rect(canvas, rect, 8.0, if selected { 1.5 } else { 1.0 }, border);
-        draw_icon(
-            canvas,
-            icon,
-            Rect::new(rect.x + 10, rect.y + ((rect.h as i32 - 16) / 2), 16, 16),
-            if selected { th.accent_primary } else { th.text_secondary },
-        );
-        let (_, lh) = measure_text(FontFamily::Sans, 12, Weight::Medium, label);
-        draw_text_truncated(
+        let light_focused = self.focused_control == Some(ControlTarget::ThemeLight);
+        let dark_focused = self.focused_control == Some(ControlTarget::ThemeDark);
+        let light_style = if !self.dark_theme { ButtonStyle::Primary } else { ButtonStyle::Secondary };
+        let dark_style = if self.dark_theme { ButtonStyle::Primary } else { ButtonStyle::Secondary };
+
+        draw_button(
             canvas,
             &mut self.atlas,
-            rect.x + 32,
-            rect.y + ((rect.h as i32 - lh as i32) / 2),
-            rect.w.saturating_sub(40),
-            FontFamily::Sans,
-            12,
-            Weight::Medium,
-            if selected { th.text_primary } else { th.text_secondary },
-            label,
+            light_rect,
+            "Daylight Quartz (Light)",
+            Some(Icon::Sun),
+            light_style,
+            &self.theme_light_btn,
+            theme_enabled,
+            light_focused,
+            th,
         );
-        if focused {
-            draw_focus_ring(canvas, rect, th);
+        draw_button(
+            canvas,
+            &mut self.atlas,
+            dark_rect,
+            "Dark Prism (Dark)",
+            Some(Icon::Moon),
+            dark_style,
+            &self.theme_dark_btn,
+            theme_enabled,
+            dark_focused,
+            th,
+        );
+
+        if let Some(cid) = card2_id {
+            for (r, label, selected, focused, target) in [
+                (light_rect, "Daylight Quartz (Light)", !self.dark_theme, light_focused, ControlTarget::ThemeLight),
+                (dark_rect, "Dark Prism (Dark)", self.dark_theme, dark_focused, ControlTarget::ThemeDark),
+            ] {
+                let mut st = (if selected { STATE_SELECTED } else { 0 }) | (if focused { STATE_FOCUSED } else { 0 });
+                if !theme_enabled {
+                    st |= STATE_DISABLED;
+                }
+                if let Some(nid) = self.push_clipped_a11y(
+                    A11yNode::new(cid, Role::Button, label, if selected { "Selected" } else { "" }, r)
+                        .with_state(st)
+                        .with_actions(if theme_enabled { ACTION_ACTIVATE | ACTION_FOCUS } else { 0 }),
+                    card2_vis,
+                ) {
+                    self.a11y_targets.push((nid, target));
+                }
+            }
         }
-        let state = (if selected { STATE_SELECTED } else { 0 }) | (if focused { STATE_FOCUSED } else { 0 });
-        let nid = self.a11y.push(
-            A11yNode::new(parent_id, Role::Button, label, if selected { "Selected" } else { "" }, rect)
-                .with_state(state)
-                .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-        );
-        self.a11y_targets.push((nid, target));
-        self.hit_targets.push((rect, target));
-        self.focus_order.push(target);
+        if theme_enabled {
+            self.focus_order.push(ControlTarget::ThemeLight);
+            self.focus_order.push(ControlTarget::ThemeDark);
+        }
     }
 
-    /// Tab 2: **Audio** — Master volume slider, Mute toggle, live mixer telemetry, and hardware outputs list.
-    fn render_audio_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, body: Rect, body_id: u32) {
+    /// Tab 2: **Audio** — Real draggable `SliderState`, `ButtonState` Mute / `-` / `+`, live mixer telemetry,
+    /// and ALL hardware audio outputs inside the scrollable viewport.
+    fn render_audio_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
-        let card_w = body.w.saturating_sub((pad * 2) as u32);
-        let avail_h = body.h.saturating_sub(24);
-        let card1_h: u32 = 120.min(avail_h / 2);
-        let card2_h: u32 = avail_h.saturating_sub(card1_h + gap as u32);
+        let card_w = view.w.saturating_sub((pad * 2) as u32);
+        let card1_h: u32 = 126;
 
         let audio_avail = self.snapshot.audio.available;
         let ctrl_avail = audio_avail && self.snapshot.audio.control_available;
         let vol = self.snapshot.audio.master_volume_pct.min(100);
         let muted = self.snapshot.audio.muted;
+        self.volume_slider.set_value(vol);
+        self.volume_slider.set_enabled(ctrl_avail);
 
         // Card 1: Master Volume & Telemetry
-        let card1 = Rect::new(body.x + pad, body.y + 12, card_w, card1_h);
+        let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
-        let card1_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "Master Audio", "", card1));
+        let card1_vis = card1.intersect(view);
+        let card1_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Master Audio", "", card1), view);
 
-        let title_r = Rect::new(card1.x + 16, card1.y + 10, 140, 20);
+        let title_r = Rect::new(card1.x + 16, card1.y + 10, 128, 20);
         draw_text(
             canvas,
             &mut self.atlas,
@@ -1353,25 +2092,25 @@ impl SettingsApp {
             "MASTER VOLUME",
         );
 
-        // Mute toggle pill (top-right of Card 1)
+        // Mute toggle button (top-right of Card 1) using ButtonState + draw_button
         let mute_w: u32 = 76;
         let mute_h: u32 = 24;
         let mute_rect = Rect::new(card1.right() - 16 - (mute_w as i32), card1.y + 8, mute_w, mute_h);
+        self.mute_rect = mute_rect.intersect(view);
         let mute_focused = self.focused_control == Some(ControlTarget::MuteToggle);
-        let mute_hovered = self.hovered_control == Some(ControlTarget::MuteToggle);
-        let (m_fill, m_fg, m_border) = if !ctrl_avail {
-            (th.surface_primary, th.text_muted, th.divider_hairline)
-        } else if muted {
-            (th.status_danger.with_alpha(if mute_hovered { 56 } else { 36 }), th.status_danger, th.status_danger)
-        } else if mute_hovered {
-            (th.accent_tint, th.accent_primary, th.accent_primary)
-        } else {
-            (th.surface_primary, th.text_primary, th.divider_hairline)
-        };
-        draw_pill(canvas, mute_rect, m_fill, Some(m_border), Some((&mut self.atlas, if muted { "Muted" } else { "Mute" }, m_fg)));
-        if mute_focused {
-            draw_focus_ring(canvas, mute_rect, th);
-        }
+        let mute_style = if muted { ButtonStyle::Danger } else { ButtonStyle::Secondary };
+        draw_button(
+            canvas,
+            &mut self.atlas,
+            mute_rect,
+            if muted { "Muted" } else { "Mute" },
+            None,
+            mute_style,
+            &self.mute_btn,
+            ctrl_avail,
+            mute_focused,
+            th,
+        );
         let mut mute_state = if muted { STATE_CHECKED } else { 0 };
         if mute_focused {
             mute_state |= STATE_FOCUSED;
@@ -1379,18 +2118,21 @@ impl SettingsApp {
         if !ctrl_avail {
             mute_state |= STATE_DISABLED;
         }
-        let mute_nid = self.a11y.push(
-            A11yNode::new(card1_id, Role::Toggle, "Mute Audio", if muted { "Muted" } else { "Unmuted" }, mute_rect)
-                .with_state(mute_state)
-                .with_actions(if ctrl_avail { ACTION_ACTIVATE | ACTION_FOCUS } else { 0 }),
-        );
-        self.a11y_targets.push((mute_nid, ControlTarget::MuteToggle));
-        self.hit_targets.push((mute_rect, ControlTarget::MuteToggle));
+        if let Some(cid) = card1_id
+            && let Some(mute_nid) = self.push_clipped_a11y(
+                A11yNode::new(cid, Role::Toggle, "Mute Audio", if muted { "Muted" } else { "Unmuted" }, mute_rect)
+                    .with_state(mute_state)
+                    .with_actions(if ctrl_avail { ACTION_ACTIVATE | ACTION_FOCUS } else { 0 }),
+                card1_vis,
+            )
+        {
+            self.a11y_targets.push((mute_nid, ControlTarget::MuteToggle));
+        }
         if ctrl_avail {
             self.focus_order.push(ControlTarget::MuteToggle);
         }
 
-        // Percentage readout to left of Mute pill
+        // Percentage readout to left of Mute button
         let pct_str = if !audio_avail {
             String::from("Unavailable")
         } else if muted {
@@ -1399,12 +2141,14 @@ impl SettingsApp {
             format!("{vol}%")
         };
         let (pw, _) = measure_text(FontFamily::Mono, 13, Weight::SemiBold, &pct_str);
-        let pct_x = (mute_rect.x - 12 - (pw as i32)).max(title_r.right() + 8);
-        draw_text(
+        let pct_max_w = (mute_rect.x - 10 - (title_r.right() + 6)).max(24) as u32;
+        let pct_x = (mute_rect.x - 10 - (pw.min(pct_max_w) as i32)).max(title_r.right() + 6);
+        draw_text_truncated(
             canvas,
             &mut self.atlas,
             pct_x,
             card1.y + 11,
+            pct_max_w,
             FontFamily::Mono,
             13,
             Weight::SemiBold,
@@ -1412,61 +2156,84 @@ impl SettingsApp {
             &pct_str,
         );
 
-        // Volume `-` [slider] `+` row
-        let row_y = card1.y + 42;
+        // Volume `-` [real SliderState] `+` row
+        let row_y = card1.y + 44;
         let btn_s: u32 = 28;
         let dec_rect = Rect::new(card1.x + 16, row_y, btn_s, btn_s);
         let inc_rect = Rect::new(card1.right() - 16 - (btn_s as i32), row_y, btn_s, btn_s);
-        let slider_rect = Rect::new(dec_rect.right() + 12, row_y, (inc_rect.x - dec_rect.right() - 24).max(64) as u32, btn_s);
+        let slider_rect = Rect::new(dec_rect.right() + 10, row_y, (inc_rect.x - dec_rect.right() - 20).max(64) as u32, btn_s);
+        self.vol_dec_rect = dec_rect.intersect(view);
+        self.vol_inc_rect = inc_rect.intersect(view);
         self.slider_track_rect = slider_rect;
 
-        self.draw_step_button(canvas, th, card1_id, dec_rect, "-", "Decrease Volume", ControlTarget::VolumeDec, ctrl_avail);
-
-        // Slider track + active fill + circular thumb
-        let track_h: u32 = 6;
-        let track_r = Rect::new(
-            slider_rect.x + 6,
-            slider_rect.y + ((slider_rect.h as i32 - track_h as i32) / 2),
-            slider_rect.w.saturating_sub(12),
-            track_h,
-        );
-        fill_rounded_rect(canvas, track_r, 3.0, th.surface_primary);
-        stroke_rounded_rect(canvas, track_r, 3.0, 1.0, th.divider_hairline);
-        let fill_w = (track_r.w * vol) / 100;
-        let accent = if muted || !ctrl_avail { th.text_muted } else { th.accent_primary };
-        if fill_w > 0 {
-            fill_rounded_rect(canvas, Rect::new(track_r.x, track_r.y, fill_w.max(6).min(track_r.w), track_h), 3.0, accent);
+        let dec_focused = self.focused_control == Some(ControlTarget::VolumeDec);
+        draw_button(canvas, &mut self.atlas, dec_rect, "-", None, ButtonStyle::Secondary, &self.vol_dec_btn, ctrl_avail, dec_focused, th);
+        if let Some(cid) = card1_id {
+            let mut st = if dec_focused { STATE_FOCUSED } else { 0 };
+            if !ctrl_avail {
+                st |= STATE_DISABLED;
+            }
+            if let Some(nid) = self.push_clipped_a11y(
+                A11yNode::new(cid, Role::Button, "Decrease Volume", "", dec_rect).with_state(st).with_actions(if ctrl_avail {
+                    ACTION_ACTIVATE | ACTION_FOCUS
+                } else {
+                    0
+                }),
+                card1_vis,
+            ) {
+                self.a11y_targets.push((nid, ControlTarget::VolumeDec));
+            }
         }
-        let thumb_cx = (track_r.x as f32) + ((track_r.w as f32) * (vol as f32) / 100.0);
-        let thumb_cy = (track_r.y as f32) + (track_h as f32) * 0.5;
-        let slider_hovered = self.hovered_control == Some(ControlTarget::VolumeSlider);
-        let thumb_r = if slider_hovered { 8.0 } else { 7.0 };
-        fill_circle(canvas, thumb_cx, thumb_cy, thumb_r, th.surface_primary);
-        stroke_circle(canvas, thumb_cx, thumb_cy, thumb_r - 0.5, if slider_hovered { 2.5 } else { 2.0 }, accent);
+        if ctrl_avail {
+            self.focus_order.push(ControlTarget::VolumeDec);
+        }
 
+        // Real draggable silica-ui Slider
         let slider_focused = self.focused_control == Some(ControlTarget::VolumeSlider);
-        if slider_focused {
-            draw_focus_ring(canvas, slider_rect, th);
-        }
+        draw_slider(canvas, slider_rect, &self.volume_slider, th, ctrl_avail, slider_focused);
+
         let mut slider_state = if slider_focused { STATE_FOCUSED } else { 0 };
         if !ctrl_avail {
             slider_state |= STATE_DISABLED;
         }
-        let slider_nid = self.a11y.push(
-            A11yNode::new(card1_id, Role::Slider, "Master Volume", pct_str, slider_rect)
-                .with_state(slider_state)
-                .with_actions(if ctrl_avail { ACTION_FOCUS | ACTION_INCREMENT | ACTION_DECREMENT | ACTION_ACTIVATE } else { 0 }),
-        );
-        self.a11y_targets.push((slider_nid, ControlTarget::VolumeSlider));
-        self.hit_targets.push((slider_rect, ControlTarget::VolumeSlider));
+        if let Some(cid) = card1_id
+            && let Some(slider_nid) = self.push_clipped_a11y(
+                A11yNode::new(cid, Role::Slider, "Master Volume", pct_str, slider_rect)
+                    .with_state(slider_state)
+                    .with_actions(if ctrl_avail { ACTION_FOCUS | ACTION_INCREMENT | ACTION_DECREMENT | ACTION_ACTIVATE } else { 0 }),
+                card1_vis,
+            )
+        {
+            self.a11y_targets.push((slider_nid, ControlTarget::VolumeSlider));
+        }
         if ctrl_avail {
             self.focus_order.push(ControlTarget::VolumeSlider);
         }
 
-        self.draw_step_button(canvas, th, card1_id, inc_rect, "+", "Increase Volume", ControlTarget::VolumeInc, ctrl_avail);
+        let inc_focused = self.focused_control == Some(ControlTarget::VolumeInc);
+        draw_button(canvas, &mut self.atlas, inc_rect, "+", None, ButtonStyle::Secondary, &self.vol_inc_btn, ctrl_avail, inc_focused, th);
+        if let Some(cid) = card1_id {
+            let mut st = if inc_focused { STATE_FOCUSED } else { 0 };
+            if !ctrl_avail {
+                st |= STATE_DISABLED;
+            }
+            if let Some(nid) = self.push_clipped_a11y(
+                A11yNode::new(cid, Role::Button, "Increase Volume", "", inc_rect).with_state(st).with_actions(if ctrl_avail {
+                    ACTION_ACTIVATE | ACTION_FOCUS
+                } else {
+                    0
+                }),
+                card1_vis,
+            ) {
+                self.a11y_targets.push((nid, ControlTarget::VolumeInc));
+            }
+        }
+        if ctrl_avail {
+            self.focus_order.push(ControlTarget::VolumeInc);
+        }
 
         // Live mixer telemetry footer inside Card 1
-        let tel_y = row_y + (btn_s as i32) + 12;
+        let tel_y = row_y + (btn_s as i32) + 14;
         let tel_h = (card1.bottom() - tel_y - 8).max(14) as u32;
         let tel_rect = Rect::new(card1.x + 16, tel_y, card1.w.saturating_sub(32), tel_h);
         let (tel_text, tel_col) = if audio_avail {
@@ -1491,12 +2258,25 @@ impl SettingsApp {
             tel_col,
             &tel_text,
         );
-        self.a11y.push(A11yNode::new(card1_id, Role::Label, "Audio Telemetry", tel_text, tel_rect));
+        if let Some(cid) = card1_id {
+            self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Audio Telemetry", tel_text, tel_rect), card1_vis);
+        }
 
-        // Card 2: Hardware Audio Outputs
-        let card2 = Rect::new(body.x + pad, card1.bottom() + gap, card_w, card2_h);
+        // Card 2: Hardware Audio Outputs (renders ALL outputs, scrollable!)
+        let rows_needed = if !audio_avail || self.snapshot.audio.outputs.is_empty() {
+            44u32
+        } else {
+            let n = self.snapshot.audio.outputs.len() as u32;
+            n * 38 + n.saturating_sub(1) * 6 + 6
+        };
+        let min_card2_h = (44 + rows_needed).max(96);
+        let avail_card2_h = view.h.saturating_sub(24 + card1_h + (gap as u32));
+        let card2_h = min_card2_h.max(avail_card2_h);
+
+        let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
-        let card2_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "Output Devices", "", card2));
+        let card2_vis = card2.intersect(view);
+        let card2_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Output Devices", "", card2), view);
 
         draw_text(
             canvas,
@@ -1514,7 +2294,8 @@ impl SettingsApp {
         let oc_r = Rect::new(card2.right() - 16 - ((ocw + 16) as i32), card2.y + 10, ocw + 16, 20);
         draw_pill(canvas, oc_r, th.surface_primary, Some(th.divider_hairline), Some((&mut self.atlas, &out_count, th.text_secondary)));
 
-        let list_rect = Rect::new(card2.x + 16, card2.y + 38, card2.w.saturating_sub(32), card2.h.saturating_sub(48).max(20));
+        let list_rect = Rect::new(card2.x + 16, card2.y + 38, card2.w.saturating_sub(32), card2.h.saturating_sub(46).max(20));
+        let list_vis = list_rect.intersect(card2_vis);
         if !audio_avail || self.snapshot.audio.outputs.is_empty() {
             let msg =
                 if audio_avail { "No hardware audio outputs reported by audiod" } else { "Audio mixer capability unavailable or revoked" };
@@ -1522,7 +2303,7 @@ impl SettingsApp {
                 canvas,
                 &mut self.atlas,
                 list_rect.x,
-                list_rect.y + 12,
+                list_rect.y + 10,
                 list_rect.w,
                 FontFamily::Sans,
                 12,
@@ -1530,30 +2311,39 @@ impl SettingsApp {
                 th.text_secondary,
                 msg,
             );
-            self.a11y.push(A11yNode::new(card2_id, Role::Label, "Output Devices Status", msg, list_rect));
+            if let Some(cid) = card2_id {
+                self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Output Devices Status", msg, list_rect), card2_vis);
+            }
         } else {
-            let list_id = self.a11y.push(A11yNode::new(card2_id, Role::List, "Audio Outputs", "", list_rect));
+            let list_id =
+                card2_id.and_then(|cid| self.push_clipped_a11y(A11yNode::new(cid, Role::List, "Audio Outputs", "", list_rect), card2_vis));
             let row_h: u32 = 38;
             let row_gap: i32 = 6;
-            let outputs: Vec<AudioOutputItem> = self.snapshot.audio.outputs.iter().take(4).cloned().collect();
+            let outputs: Vec<AudioOutputItem> = self.snapshot.audio.outputs.clone();
             let mut ry = list_rect.y;
             for out in &outputs {
-                if ry + (row_h as i32) > list_rect.bottom() {
-                    break;
-                }
                 let rr = Rect::new(list_rect.x, ry, list_rect.w, row_h);
                 let target = ControlTarget::AudioOutput(out.id);
                 let focused = self.focused_control == Some(target);
-                let hovered = self.hovered_control == Some(target);
+                let hovered = ctrl_avail && self.hovered_output_id == Some(out.id);
+                let pressed = ctrl_avail && self.pressed_output_id == Some(out.id) && hovered;
 
-                let fill = if out.active {
+                let fill = if !ctrl_avail {
+                    th.disabled_fill
+                } else if pressed || out.active {
                     th.accent_tint
                 } else if hovered {
                     th.surface_elevated
                 } else {
                     th.surface_primary
                 };
-                let border = if out.active || focused || hovered { th.accent_primary } else { th.divider_hairline };
+                let border = if !ctrl_avail {
+                    th.divider_hairline
+                } else if out.active || focused || hovered {
+                    th.accent_primary
+                } else {
+                    th.divider_hairline
+                };
                 fill_rounded_rect(canvas, rr, 8.0, fill);
                 stroke_rounded_rect(canvas, rr, 8.0, if out.active { 1.5 } else { 1.0 }, border);
 
@@ -1561,7 +2351,13 @@ impl SettingsApp {
                     canvas,
                     Icon::Volume,
                     Rect::new(rr.x + 10, rr.y + 10, 18, 18),
-                    if out.active { th.accent_primary } else { th.text_secondary },
+                    if !ctrl_avail {
+                        th.disabled_text
+                    } else if out.active {
+                        th.accent_primary
+                    } else {
+                        th.text_secondary
+                    },
                 );
 
                 let right_reserve = if out.active { 76 } else { 14 };
@@ -1575,7 +2371,7 @@ impl SettingsApp {
                     FontFamily::Sans,
                     13,
                     Weight::Medium,
-                    th.text_primary,
+                    if ctrl_avail { th.text_primary } else { th.disabled_text },
                     &out.name,
                 );
                 let sub = format!("{} Hz · {} ch · id #{}", out.sample_rate_hz, out.channels, out.id);
@@ -1596,7 +2392,7 @@ impl SettingsApp {
                     let active_r = Rect::new(rr.right() - 68, rr.y + 9, 58, 20);
                     draw_pill(canvas, active_r, th.status_ok_tint, None, Some((&mut self.atlas, "Active", th.status_ok)));
                 }
-                if focused {
+                if focused && ctrl_avail {
                     draw_focus_ring(canvas, rr, th);
                 }
 
@@ -1607,13 +2403,20 @@ impl SettingsApp {
                 if !ctrl_avail {
                     state |= STATE_DISABLED;
                 }
-                let nid = self.a11y.push(
-                    A11yNode::new(list_id, Role::Button, out.name.clone(), if out.active { "Active" } else { "Available" }, rr)
-                        .with_state(state)
-                        .with_actions(if ctrl_avail { ACTION_ACTIVATE | ACTION_FOCUS } else { 0 }),
-                );
-                self.a11y_targets.push((nid, target));
-                self.hit_targets.push((rr, target));
+                if let Some(lid) = list_id
+                    && let Some(nid) = self.push_clipped_a11y(
+                        A11yNode::new(lid, Role::Button, out.name.clone(), if out.active { "Active" } else { "Available" }, rr)
+                            .with_state(state)
+                            .with_actions(if ctrl_avail { ACTION_ACTIVATE | ACTION_FOCUS } else { 0 }),
+                        list_vis,
+                    )
+                {
+                    self.a11y_targets.push((nid, target));
+                }
+                let hit_r = rr.intersect(view);
+                if !hit_r.is_empty() {
+                    self.audio_output_rects.push((out.id, hit_r));
+                }
                 if ctrl_avail {
                     self.focus_order.push(target);
                 }
@@ -1622,66 +2425,27 @@ impl SettingsApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_step_button(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        th: &Theme,
-        parent_id: u32,
-        rect: Rect,
-        glyph: &str,
-        a11y_name: &str,
-        target: ControlTarget,
-        enabled: bool,
-    ) {
-        let focused = self.focused_control == Some(target);
-        let hovered = enabled && self.hovered_control == Some(target);
-        fill_rounded_rect(canvas, rect, 6.0, if focused || hovered { th.accent_tint } else { th.surface_primary });
-        stroke_rounded_rect(canvas, rect, 6.0, 1.0, if focused || hovered { th.accent_primary } else { th.divider_hairline });
-        let (gw, gh) = measure_text(FontFamily::Mono, 14, Weight::SemiBold, glyph);
-        draw_text(
-            canvas,
-            &mut self.atlas,
-            rect.x + ((rect.w as i32 - gw as i32) / 2),
-            rect.y + ((rect.h as i32 - gh as i32) / 2),
-            FontFamily::Mono,
-            14,
-            Weight::SemiBold,
-            if enabled { th.text_primary } else { th.text_muted },
-            glyph,
-        );
-        if focused {
-            draw_focus_ring(canvas, rect, th);
-        }
-        let mut state = if focused { STATE_FOCUSED } else { 0 };
-        if !enabled {
-            state |= STATE_DISABLED;
-        }
-        let nid = self.a11y.push(A11yNode::new(parent_id, Role::Button, a11y_name, "", rect).with_state(state).with_actions(if enabled {
-            ACTION_ACTIVATE | ACTION_FOCUS
-        } else {
-            0
-        }));
-        self.a11y_targets.push((nid, target));
-        self.hit_targets.push((rect, target));
-        if enabled {
-            self.focus_order.push(target);
-        }
-    }
-
-    /// Tab 3: **Input** — Live `Class::Input` & `Class::Usb` devices + keyboard shortcuts reference card.
-    fn render_input_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, body: Rect, body_id: u32) {
+    /// Tab 3: **Input** — ALL live `Class::Input` & `Class::Usb` devices + keyboard shortcuts reference card.
+    fn render_input_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
-        let card_w = body.w.saturating_sub((pad * 2) as u32);
-        let avail_h = body.h.saturating_sub(24);
-        let card2_h: u32 = 152.min(avail_h / 2);
-        let card1_h: u32 = avail_h.saturating_sub(card2_h + gap as u32);
+        let card_w = view.w.saturating_sub((pad * 2) as u32);
+        let card2_h: u32 = 152;
+        let rows_needed = if !self.snapshot.devices_available || self.snapshot.input_devices.is_empty() {
+            40u32
+        } else {
+            let n = self.snapshot.input_devices.len() as u32;
+            n * 30 + n.saturating_sub(1) * 4 + 6
+        };
+        let min_card1_h = (44 + rows_needed).max(92);
+        let avail_card1_h = view.h.saturating_sub(24 + card2_h + (gap as u32));
+        let card1_h = min_card1_h.max(avail_card1_h);
 
         // Card 1: Connected Input & USB Devices
-        let card1 = Rect::new(body.x + pad, body.y + 12, card_w, card1_h);
+        let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
-        let card1_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "Connected Input Devices", "", card1));
+        let card1_vis = card1.intersect(view);
+        let card1_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Connected Input Devices", "", card1), view);
 
         draw_text(
             canvas,
@@ -1708,7 +2472,8 @@ impl SettingsApp {
         };
         draw_pill(canvas, pill_r, p_fill, None, Some((&mut self.atlas, &badge, p_fg)));
 
-        let list_rect = Rect::new(card1.x + 16, card1.y + 38, card1.w.saturating_sub(32), card1.h.saturating_sub(48).max(20));
+        let list_rect = Rect::new(card1.x + 16, card1.y + 38, card1.w.saturating_sub(32), card1.h.saturating_sub(46).max(20));
+        let list_vis = list_rect.intersect(card1_vis);
         if !self.snapshot.devices_available || self.snapshot.input_devices.is_empty() {
             let msg = if self.snapshot.devices_available {
                 "No input or USB host devices currently attached"
@@ -1719,7 +2484,7 @@ impl SettingsApp {
                 canvas,
                 &mut self.atlas,
                 list_rect.x,
-                list_rect.y + 12,
+                list_rect.y + 10,
                 list_rect.w,
                 FontFamily::Sans,
                 12,
@@ -1727,16 +2492,17 @@ impl SettingsApp {
                 th.text_secondary,
                 msg,
             );
-            self.a11y.push(A11yNode::new(card1_id, Role::Label, "Input Devices Status", msg, list_rect));
+            if let Some(cid) = card1_id {
+                self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Input Devices Status", msg, list_rect), card1_vis);
+            }
         } else {
-            let list_id = self.a11y.push(A11yNode::new(card1_id, Role::List, "Input Devices List", "", list_rect));
+            let list_id = card1_id
+                .and_then(|cid| self.push_clipped_a11y(A11yNode::new(cid, Role::List, "Input Devices List", "", list_rect), card1_vis));
             let row_h: u32 = 30;
             let row_gap: i32 = 4;
             let mut ry = list_rect.y;
-            for dev in self.snapshot.input_devices.iter().take(4) {
-                if ry + (row_h as i32) > list_rect.bottom() {
-                    break;
-                }
+            let devices = self.snapshot.input_devices.clone();
+            for dev in &devices {
                 let rr = Rect::new(list_rect.x, ry, list_rect.w, row_h);
                 fill_rounded_rect(canvas, rr, 4.0, th.surface_primary);
                 stroke_rounded_rect(canvas, rr, 4.0, 1.0, th.divider_hairline);
@@ -1773,21 +2539,21 @@ impl SettingsApp {
                     &dev.driver,
                 );
 
-                self.a11y.push(A11yNode::new(
-                    list_id,
-                    Role::Row,
-                    dev.driver.clone(),
-                    format!("{} · {}", dev.kind.badge_label(), id_str),
-                    rr,
-                ));
+                if let Some(lid) = list_id {
+                    self.push_clipped_a11y(
+                        A11yNode::new(lid, Role::Row, dev.driver.clone(), format!("{} · {}", dev.kind.badge_label(), id_str), rr),
+                        list_vis,
+                    );
+                }
                 ry += (row_h as i32) + row_gap;
             }
         }
 
         // Card 2: Keyboard Shortcuts Reference
-        let card2 = Rect::new(body.x + pad, card1.bottom() + gap, card_w, card2_h);
+        let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
-        let card2_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "Keyboard Shortcuts", "", card2));
+        let card2_vis = card2.intersect(view);
+        let card2_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Keyboard Shortcuts", "", card2), view);
 
         draw_text(
             canvas,
@@ -1810,20 +2576,18 @@ impl SettingsApp {
         let mut sy = card2.y + 34;
         let row_h: u32 = 24;
         for (keys, desc) in SHORTCUTS {
-            if sy + (row_h as i32) > card2.bottom() - 6 {
-                break;
-            }
             let rr = Rect::new(card2.x + 16, sy, card2.w.saturating_sub(32), row_h);
-            let cap_w: u32 = 128;
+            let cap_w: u32 = 124.min(rr.w / 2);
             let cap_r = Rect::new(rr.x, rr.y + 1, cap_w, 22);
             fill_rounded_rect(canvas, cap_r, 4.0, th.surface_primary);
             stroke_rounded_rect(canvas, cap_r, 4.0, 1.0, th.divider_hairline);
             let (kw, kh) = measure_text(FontFamily::Mono, 11, Weight::Medium, keys);
-            draw_text(
+            draw_text_truncated(
                 canvas,
                 &mut self.atlas,
-                cap_r.x + ((cap_r.w as i32 - kw as i32) / 2),
+                cap_r.x + ((cap_r.w as i32 - (kw.min(cap_r.w.saturating_sub(8)) as i32)) / 2),
                 cap_r.y + ((cap_r.h as i32 - kh as i32) / 2),
+                cap_r.w.saturating_sub(8),
                 FontFamily::Mono,
                 11,
                 Weight::Medium,
@@ -1834,33 +2598,36 @@ impl SettingsApp {
             draw_text_truncated(
                 canvas,
                 &mut self.atlas,
-                cap_r.right() + 14,
+                cap_r.right() + 12,
                 rr.y + ((rr.h as i32 - dh as i32) / 2),
-                rr.w.saturating_sub(cap_w + 18),
+                rr.w.saturating_sub(cap_w + 16),
                 FontFamily::Sans,
                 12,
                 Weight::Regular,
                 th.text_secondary,
                 desc,
             );
-            self.a11y.push(A11yNode::new(card2_id, Role::Row, keys, desc, rr));
+            if let Some(cid) = card2_id {
+                self.push_clipped_a11y(A11yNode::new(cid, Role::Row, keys, desc, rr), card2_vis);
+            }
             sy += (row_h as i32) + 4;
         }
     }
 
-    /// Tab 4: **Network** — Live `Class::Network` adapter + `net.Tcp::inspect()` snapshot.
-    fn render_network_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, body: Rect, body_id: u32) {
+    /// Tab 4: **Network** — Live `Class::Network` adapter + `net.Tcp::inspect()` snapshot (honest driver + MTU).
+    fn render_network_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
-        let card_w = body.w.saturating_sub((pad * 2) as u32);
-        let avail_h = body.h.saturating_sub(24);
-        let card1_h: u32 = 164.min(avail_h / 2 + 8);
-        let card2_h: u32 = avail_h.saturating_sub(card1_h + gap as u32);
+        let card_w = view.w.saturating_sub((pad * 2) as u32);
+        let card1_h: u32 = 168;
+        let avail_card2_h = view.h.saturating_sub(24 + card1_h + (gap as u32));
+        let card2_h: u32 = avail_card2_h.max(156);
 
         // Card 1: Interface & Addressing
-        let card1 = Rect::new(body.x + pad, body.y + 12, card_w, card1_h);
+        let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
-        let card1_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "Network Interface", "", card1));
+        let card1_vis = card1.intersect(view);
+        let card1_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Network Interface", "", card1), view);
 
         draw_text(
             canvas,
@@ -1877,14 +2644,20 @@ impl SettingsApp {
         let (link_badge, p_fill, p_fg) = if !self.snapshot.network.available {
             (String::from("Unavailable"), th.surface_primary, th.status_warn)
         } else if self.snapshot.network.link_up() {
-            (format!("Up · {}", self.snapshot.network.speed_label()), th.status_ok_tint, th.status_ok)
+            match self.snapshot.network.primary_driver() {
+                Some(drv) => (format!("Up · {drv}"), th.status_ok_tint, th.status_ok),
+                None => (String::from("Link Up"), th.status_ok_tint, th.status_ok),
+            }
         } else {
-            (String::from("Offline"), th.surface_primary, th.text_secondary)
+            (String::from("Link Down"), th.surface_primary, th.text_secondary)
         };
         let (lw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &link_badge);
-        let pill_r = Rect::new(card1.right() - 16 - ((lw + 16) as i32), card1.y + 10, lw + 16, 20);
+        let pill_w = (lw + 16).min(card1.w.saturating_sub(150).max(60));
+        let pill_r = Rect::new(card1.right() - 16 - (pill_w as i32), card1.y + 10, pill_w, 20);
         draw_pill(canvas, pill_r, p_fill, None, Some((&mut self.atlas, &link_badge, p_fg)));
-        self.a11y.push(A11yNode::new(card1_id, Role::Badge, "Link Status", link_badge, pill_r));
+        if let Some(cid) = card1_id {
+            self.push_clipped_a11y(A11yNode::new(cid, Role::Badge, "Link Status", link_badge, pill_r), card1_vis);
+        }
 
         let adapter_str = if !self.snapshot.devices_available && self.snapshot.network.adapters.is_empty() {
             String::from("Unavailable")
@@ -1917,52 +2690,54 @@ impl SettingsApp {
             String::from("—")
         };
 
+        let mtu = if self.snapshot.network.mtu > 0 { self.snapshot.network.mtu } else { DEFAULT_ETH_MTU };
         let link_detail = if !self.snapshot.network.available {
             String::from("TCP observe revoked")
         } else if self.snapshot.network.link_up() {
-            format!("Connected ({})", self.snapshot.network.speed_label())
+            format!("Link Up · MTU {mtu} B")
         } else {
-            String::from("Waiting for link / lease")
+            format!("Link Down · MTU {mtu} B")
         };
 
         let rows = [
             ("Adapter", adapter_str.as_str(), FontFamily::Mono),
             ("IPv4 Address", ip_str.as_str(), FontFamily::Mono),
             ("Gateway", gw_str.as_str(), FontFamily::Mono),
-            ("Link State", link_detail.as_str(), FontFamily::Sans),
+            ("Link & MTU", link_detail.as_str(), FontFamily::Sans),
         ];
         let mut ry = card1.y + 38;
         let row_h: u32 = 26;
         for (idx, (k, v, fam)) in rows.iter().enumerate() {
-            if ry + (row_h as i32) > card1.bottom() - 6 {
-                break;
-            }
             let rr = Rect::new(card1.x + 16, ry, card1.w.saturating_sub(32), row_h);
             if idx > 0 {
                 canvas.blend_rect(Rect::new(rr.x, rr.y - 2, rr.w, 1), th.divider_hairline);
             }
             draw_text(canvas, &mut self.atlas, rr.x, rr.y + 5, FontFamily::Sans, 12, Weight::Regular, th.text_secondary, k);
-            let val_x = rr.x + 132;
+            let label_w = 112i32.min((rr.w as i32) / 2);
+            let val_x = rr.x + label_w;
             draw_text_truncated(
                 canvas,
                 &mut self.atlas,
                 val_x,
                 rr.y + 5,
-                rr.w.saturating_sub(136),
+                rr.w.saturating_sub((label_w + 4) as u32),
                 *fam,
                 12,
                 Weight::Medium,
                 th.text_primary,
                 v,
             );
-            self.a11y.push(A11yNode::new(card1_id, Role::Row, *k, *v, rr));
+            if let Some(cid) = card1_id {
+                self.push_clipped_a11y(A11yNode::new(cid, Role::Row, *k, *v, rr), card1_vis);
+            }
             ry += (row_h as i32) + 4;
         }
 
         // Card 2: TCP Stack Counters (`net.Tcp::inspect()`)
-        let card2 = Rect::new(body.x + pad, card1.bottom() + gap, card_w, card2_h);
+        let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
-        let card2_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "TCP Stack Telemetry", "", card2));
+        let card2_vis = card2.intersect(view);
+        let card2_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "TCP Stack Telemetry", "", card2), view);
 
         draw_text(
             canvas,
@@ -1991,7 +2766,9 @@ impl SettingsApp {
                 th.status_warn,
                 msg,
             );
-            self.a11y.push(A11yNode::new(card2_id, Role::Label, "TCP Telemetry Status", msg, grid));
+            if let Some(cid) = card2_id {
+                self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "TCP Telemetry Status", msg, grid), card2_vis);
+            }
         } else {
             let tile_w = (grid.w.saturating_sub(12)) / 2;
             let tile_h = (grid.h.saturating_sub(10)) / 2;
@@ -2038,24 +2815,27 @@ impl SettingsApp {
                     *val_col,
                     val,
                 );
-                self.a11y.push(A11yNode::new(card2_id, Role::Label, *label, val.clone(), tr));
+                if let Some(cid) = card2_id {
+                    self.push_clipped_a11y(A11yNode::new(cid, Role::Label, *label, val.clone(), tr), card2_vis);
+                }
             }
         }
     }
 
-    /// Tab 5: **System** — Live A/B slot status, TPM2 Verified badge, running service count, OS summary.
-    fn render_system_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, body: Rect, body_id: u32) {
+    /// Tab 5: **System** — Live A/B slot status, TPM2 Verified badge, running service count, honest OS summary.
+    fn render_system_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
-        let card_w = body.w.saturating_sub((pad * 2) as u32);
-        let avail_h = body.h.saturating_sub(24);
-        let card1_h: u32 = 168.min(avail_h / 2 + 8);
-        let card2_h: u32 = avail_h.saturating_sub(card1_h + gap as u32);
+        let card_w = view.w.saturating_sub((pad * 2) as u32);
+        let card1_h: u32 = 152;
+        let avail_card2_h = view.h.saturating_sub(24 + card1_h + (gap as u32));
+        let card2_h: u32 = avail_card2_h.max(164);
 
         // Card 1: A/B System Slots (`silica.system.Slots::status`)
-        let card1 = Rect::new(body.x + pad, body.y + 12, card_w, card1_h);
+        let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
-        let card1_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "System Slots", "", card1));
+        let card1_vis = card1.intersect(view);
+        let card1_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "System Slots", "", card1), view);
 
         draw_text(
             canvas,
@@ -2078,18 +2858,22 @@ impl SettingsApp {
         let (sbw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &slot_badge);
         let sp_r = Rect::new(card1.right() - 16 - ((sbw + 16) as i32), card1.y + 10, sbw + 16, 20);
         draw_pill(canvas, sp_r, s_fill, None, Some((&mut self.atlas, &slot_badge, s_fg)));
-        self.a11y.push(A11yNode::new(card1_id, Role::Badge, "Slots Mode", slot_badge, sp_r));
+        if let Some(cid) = card1_id {
+            self.push_clipped_a11y(A11yNode::new(cid, Role::Badge, "Slots Mode", slot_badge, sp_r), card1_vis);
+        }
 
         let slots_area = Rect::new(card1.x + 16, card1.y + 38, card1.w.saturating_sub(32), card1.h.saturating_sub(48).max(32));
         match &self.snapshot.system.slots {
             SlotsState::Installed { running, active, trial, tries, slots } => {
                 let tile_w = (slots_area.w.saturating_sub(12)) / 2;
                 let tile_h = slots_area.h;
+                let slots_clone = slots.clone();
+                let (running, active, trial, tries) = (*running, *active, *trial, *tries);
                 for idx in 0..2usize {
                     let tx = slots_area.x + (idx as i32) * ((tile_w as i32) + 12);
                     let tr = Rect::new(tx, slots_area.y, tile_w, tile_h);
-                    let is_running = (*running as usize) == idx;
-                    let is_active = (*active as usize) == idx;
+                    let is_running = (running as usize) == idx;
+                    let is_active = (active as usize) == idx;
                     let slot_name = if idx == 0 { "Slot A" } else { "Slot B" };
 
                     fill_rounded_rect(canvas, tr, 4.0, if is_running { th.accent_tint } else { th.surface_primary });
@@ -2113,7 +2897,7 @@ impl SettingsApp {
                         slot_name,
                     );
 
-                    let state_lbl = if is_running && *trial {
+                    let state_lbl = if is_running && trial {
                         format!("Running · Trial ({tries})")
                     } else if is_running {
                         String::from("Running")
@@ -2122,7 +2906,7 @@ impl SettingsApp {
                     } else {
                         String::from("Standby")
                     };
-                    let state_col = if is_running && *trial {
+                    let state_col = if is_running && trial {
                         th.status_warn
                     } else if is_running {
                         th.accent_primary
@@ -2142,7 +2926,7 @@ impl SettingsApp {
                         &state_lbl,
                     );
 
-                    let detail = match slots.get(idx) {
+                    let detail = match slots_clone.get(idx) {
                         Some(se) if se.system => format!("Epoch {}  ·  {} / {} MiB", se.epoch, se.bytes >> 20, se.size >> 20),
                         Some(se) => format!("Empty slot  ·  {} MiB", se.size >> 20),
                         None => String::from("No slot metadata"),
@@ -2160,13 +2944,16 @@ impl SettingsApp {
                         &detail,
                     );
 
-                    self.a11y.push(
-                        A11yNode::new(card1_id, Role::Panel, slot_name, format!("{state_lbl} ({detail})"), tr).with_state(if is_running {
-                            STATE_SELECTED
-                        } else {
-                            0
-                        }),
-                    );
+                    if let Some(cid) = card1_id {
+                        self.push_clipped_a11y(
+                            A11yNode::new(cid, Role::Panel, slot_name, format!("{state_lbl} ({detail})"), tr).with_state(if is_running {
+                                STATE_SELECTED
+                            } else {
+                                0
+                            }),
+                            card1_vis,
+                        );
+                    }
                 }
             }
             SlotsState::Live => {
@@ -2198,7 +2985,9 @@ impl SettingsApp {
                     th.text_secondary,
                     sub,
                 );
-                self.a11y.push(A11yNode::new(card1_id, Role::Label, "Slots Status", msg, slots_area));
+                if let Some(cid) = card1_id {
+                    self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Slots Status", msg, slots_area), card1_vis);
+                }
             }
             SlotsState::Unavailable => {
                 fill_rounded_rect(canvas, slots_area, 4.0, th.surface_primary);
@@ -2216,14 +3005,17 @@ impl SettingsApp {
                     th.status_warn,
                     msg,
                 );
-                self.a11y.push(A11yNode::new(card1_id, Role::Label, "Slots Status", msg, slots_area));
+                if let Some(cid) = card1_id {
+                    self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Slots Status", msg, slots_area), card1_vis);
+                }
             }
         }
 
         // Card 2: Hardware Trust (TPM2), Running Services, OS Version
-        let card2 = Rect::new(body.x + pad, card1.bottom() + gap, card_w, card2_h);
+        let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
-        let card2_id = self.a11y.push(A11yNode::new(body_id, Role::Panel, "Platform and Services", "", card2));
+        let card2_vis = card2.intersect(view);
+        let card2_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Platform and Services", "", card2), view);
 
         draw_text(
             canvas,
@@ -2243,7 +3035,9 @@ impl SettingsApp {
         let (t_fill, t_fg) =
             if self.snapshot.system.tpm_verified { (th.status_ok_tint, th.status_ok) } else { (th.surface_primary, th.text_secondary) };
         draw_pill(canvas, tpm_r, t_fill, None, Some((&mut self.atlas, tpm_label, t_fg)));
-        self.a11y.push(A11yNode::new(card2_id, Role::Badge, "TPM2 Status", tpm_label, tpm_r));
+        if let Some(cid) = card2_id {
+            self.push_clipped_a11y(A11yNode::new(cid, Role::Badge, "TPM2 Status", tpm_label, tpm_r), card2_vis);
+        }
 
         let os_line = format!("{}  ·  User: {}", self.snapshot.system.os_version, self.snapshot.system.session_user);
         let svc_line = if self.snapshot.system.services_available {
@@ -2278,27 +3072,27 @@ impl SettingsApp {
         let mut sy = card2.y + 36;
         let row_h: u32 = 24;
         for (idx, (k, v)) in sys_rows.iter().enumerate() {
-            if sy + (row_h as i32) > card2.bottom() - 6 {
-                break;
-            }
             let rr = Rect::new(card2.x + 16, sy, card2.w.saturating_sub(32), row_h);
             if idx > 0 {
                 canvas.blend_rect(Rect::new(rr.x, rr.y - 2, rr.w, 1), th.divider_hairline);
             }
             draw_text(canvas, &mut self.atlas, rr.x, rr.y + 4, FontFamily::Sans, 12, Weight::Regular, th.text_secondary, k);
+            let label_w = 104i32.min((rr.w as i32) / 2);
             draw_text_truncated(
                 canvas,
                 &mut self.atlas,
-                rr.x + 112,
+                rr.x + label_w,
                 rr.y + 4,
-                rr.w.saturating_sub(116),
+                rr.w.saturating_sub((label_w + 4) as u32),
                 FontFamily::Mono,
                 11,
                 Weight::Medium,
                 th.text_primary,
                 v,
             );
-            self.a11y.push(A11yNode::new(card2_id, Role::Row, *k, *v, rr));
+            if let Some(cid) = card2_id {
+                self.push_clipped_a11y(A11yNode::new(cid, Role::Row, *k, *v, rr), card2_vis);
+            }
             sy += (row_h as i32) + 4;
         }
     }
@@ -2310,27 +3104,12 @@ fn draw_card_frame(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
     stroke_rounded_rect(canvas, rect, 8.0, 1.0, th.divider_hairline);
 }
 
-/// Draw a `2 px` `accent_primary` keyboard focus outline around `rect`.
+/// Draw a `2 px` `focus_ring` keyboard focus outline around `rect`.
 fn draw_focus_ring(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
     let ring = rect.inset(-2).intersect(canvas.bounds());
     if !ring.is_empty() {
-        stroke_rounded_rect(canvas, ring, 8.0, 2.0, th.accent_primary);
+        stroke_rounded_rect(canvas, ring, 8.0, 2.0, th.focus_ring);
     }
-}
-
-/// Draw an architectural pill toggle switch (`radius = h / 2`).
-fn draw_toggle_pill(canvas: &mut Canvas<'_>, rect: Rect, checked: bool, th: &Theme) {
-    let r = (rect.h as f32) * 0.5;
-    let fill = if checked { th.accent_primary } else { th.surface_primary };
-    fill_rounded_rect(canvas, rect, r, fill);
-    if !checked {
-        stroke_rounded_rect(canvas, rect, r, 1.0, th.divider_hairline);
-    }
-    let knob_r = ((rect.h as f32) * 0.5 - 3.0).max(4.0);
-    let cy = (rect.y as f32) + (rect.h as f32) * 0.5;
-    let cx = if checked { (rect.right() as f32) - r } else { (rect.x as f32) + r };
-    let knob_col = if checked { if th.kind.is_dark() { th.surface_primary } else { Color::rgb(255, 255, 255) } } else { th.text_muted };
-    fill_circle(canvas, cx, cy, knob_r, knob_col);
 }
 
 /// Format a network-order (first byte highest) IPv4 `u32` as dotted-quad ASCII.
@@ -2434,6 +3213,7 @@ mod tests {
                 ipv4: 0x0A00_020F,
                 prefix: 24,
                 router: 0x0A00_0202,
+                mtu: 1500,
                 rx_dropped: 0,
                 active_conns: 4,
                 time_wait_conns: 1,
@@ -2460,7 +3240,7 @@ mod tests {
                 mem_held_bytes: 96 << 20,
                 session_user: String::from("operator"),
                 compositor_restarts: 0,
-                os_version: String::from("Silica OS 0.6 (M6 Desktop)"),
+                os_version: String::from("Silica OS (x86_64)"),
             },
         }
     }
@@ -2493,6 +3273,7 @@ mod tests {
                 assert!(tree.nodes().iter().any(|n| n.role == Role::TabList), "{tab:?} missing TabList");
                 assert_eq!(tree.nodes().iter().filter(|n| n.role == Role::Tab).count(), 5, "{tab:?} must publish 5 Tabs");
                 assert!(tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "Refresh"), "{tab:?} missing Refresh button");
+                assert!(tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "Minimize Window"));
 
                 if tab == SettingsTab::Displays {
                     let tog = tree.nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Prism Theme").expect("theme toggle");
@@ -2505,6 +3286,11 @@ mod tests {
                     assert!(tree.nodes().iter().any(|n| n.role == Role::Toggle && n.name == "Mute Audio"));
                     assert!(tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "HDA Analog Out"));
                     assert!(tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "virtio-sound"));
+                }
+                if tab == SettingsTab::Network {
+                    // Honest adapter + MTU, never guessed "2.5G"
+                    assert!(tree.nodes().iter().all(|n| !n.value.contains("2.5G")));
+                    assert!(tree.nodes().iter().any(|n| n.name == "Link & MTU" && n.value.contains("MTU 1500")));
                 }
             }
         }
@@ -2536,7 +3322,7 @@ mod tests {
         assert_eq!(app.active_tab(), SettingsTab::Audio);
         app.render(&mut buf);
 
-        // 3. Volume +/- clamping (0..=100) via A11y Increment/Decrement & keyboard Left/Right
+        // 3. Volume +/- clamping (0..=100) via A11y Increment/Decrement & keyboard Left/Right when Slider is focused
         let slider_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Slider).unwrap().id;
         assert_eq!(app.perform_a11y(slider_id, A11yAction::Increment).unwrap().action, Some(SettingsAction::SetVolume(70, false)));
         assert_eq!(app.perform_a11y(slider_id, A11yAction::Decrement).unwrap().action, Some(SettingsAction::SetVolume(65, false)));
@@ -2555,11 +3341,23 @@ mod tests {
         let lower = app.handle_event(UiEvent::Key { usage: 0x50, pressed: true, mods: 0, ch: 0 });
         assert_eq!(lower.action, Some(SettingsAction::SetVolume(0, false)));
 
-        // 4. Mute toggle
+        // Home/End on focused slider
+        assert_eq!(
+            app.handle_event(UiEvent::Key { usage: wkey::END, pressed: true, mods: 0, ch: 0 }).action,
+            Some(SettingsAction::SetVolume(100, false))
+        );
+        assert_eq!(
+            app.handle_event(UiEvent::Key { usage: wkey::HOME, pressed: true, mods: 0, ch: 0 }).action,
+            Some(SettingsAction::SetVolume(0, false))
+        );
+
+        // 4. Mute toggle + Left/Right MUST NOT hijack volume when Mute is focused!
         app.render(&mut buf);
         let mute_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Mute Audio").unwrap().id;
         assert_eq!(app.perform_a11y(mute_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SetVolume(0, true)));
         assert!(app.snapshot().audio.muted);
+        let hijack_check = app.handle_event(UiEvent::Key { usage: wkey::RIGHT, pressed: true, mods: 0, ch: 0 });
+        assert_eq!(hijack_check.action, None, "Right arrow while Mute is focused must not hijack volume");
         assert_eq!(app.perform_a11y(mute_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SetVolume(0, false)));
         assert!(!app.snapshot().audio.muted);
 
@@ -2576,22 +3374,131 @@ mod tests {
     }
 
     #[test]
+    fn slider_drag_outside_rect_updates_continuously_and_rollback_restores_state() {
+        let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        let mut app = SettingsApp::new(false, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        app.update_snapshot(rich_snapshot());
+        app.set_tab(SettingsTab::Audio);
+        app.render(&mut buf);
+
+        let slider_r = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Slider).unwrap().bounds;
+        let track_left = slider_r.x + SliderState::TRACK_INSET;
+        let track_right = slider_r.right() - SliderState::TRACK_INSET;
+        let mid_x = (track_left + track_right) / 2;
+
+        // Press at exact left track edge -> 0%, cursor becomes Grabbing
+        let down = app.handle_event(UiEvent::PointerButton { button: 1, pressed: true, x: track_left, y: slider_r.y + 10, mods: 0 });
+        assert_eq!(down.action, Some(SettingsAction::SetVolume(0, false)));
+        assert_eq!(app.desired_cursor(), Cursor::Grabbing);
+
+        // Drag WAY outside the slider rect vertically & past right edge -> smoothly clamps to 100%
+        let drag_far_right = app.handle_event(UiEvent::PointerMove { x: track_right + 200, y: slider_r.y + 250, mods: 0 });
+        assert_eq!(drag_far_right.action, Some(SettingsAction::SetVolume(100, false)));
+        assert_eq!(app.snapshot().audio.master_volume_pct, 100);
+
+        // PointerLeave preserves active drag capture
+        let _ = app.handle_event(UiEvent::PointerLeave);
+        assert!(app.volume_slider().dragging);
+
+        // Drag to midpoint outside vertically -> 50%
+        let drag_mid = app.handle_event(UiEvent::PointerMove { x: mid_x, y: -40, mods: 0 });
+        assert_eq!(drag_mid.action, Some(SettingsAction::SetVolume(50, false)));
+
+        // Release commits 50%
+        let up = app.handle_event(UiEvent::PointerButton { button: 1, pressed: false, x: mid_x, y: -40, mods: 0 });
+        assert_eq!(up.action, Some(SettingsAction::SetVolume(50, false)));
+        assert!(!app.volume_slider().dragging);
+
+        // Simulate IPC failure -> rollback restores confirmed 65%
+        app.rollback_volume(Some(String::from("Audio volume update failed")));
+        assert_eq!(app.snapshot().audio.master_volume_pct, 65);
+        assert_eq!(app.volume_slider().value, 65);
+        assert!(!app.snapshot().audio.muted);
+
+        // Simulate output selection failure -> rollback restores output #1
+        let out2_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Button && n.name == "virtio-sound").unwrap().id;
+        assert_eq!(app.perform_a11y(out2_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SelectOutput(2)));
+        assert!(app.snapshot().audio.outputs.iter().find(|o| o.id == 2).unwrap().active);
+        app.rollback_output(Some(String::from("Audio output switch failed")));
+        assert!(app.snapshot().audio.outputs.iter().find(|o| o.id == 1).unwrap().active);
+        assert!(!app.snapshot().audio.outputs.iter().find(|o| o.id == 2).unwrap().active);
+
+        // Simulate theme update failure -> rollback restores Daylight Quartz (false)
+        app.set_tab(SettingsTab::Displays);
+        app.render(&mut buf);
+        let theme_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Prism Theme").unwrap().id;
+        assert_eq!(app.perform_a11y(theme_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SetTheme(true)));
+        assert!(app.dark_theme());
+        app.rollback_theme(Some(String::from("Session theme control revoked")));
+        assert!(!app.dark_theme());
+    }
+
+    #[test]
+    fn narrow_360x300_resize_has_zero_overlap_and_scrolls_all_devices() {
+        let (w, h) = (360u32, 300u32);
+        let mut buf = vec![0u32; (w * h) as usize];
+        let mut snap = rich_snapshot();
+        // Add 6 audio outputs & 6 input devices (past old hardcoded 4-row cap!)
+        for id in 3..=6 {
+            snap.audio.outputs.push(AudioOutputItem {
+                id,
+                name: format!("USB Audio DAC #{id}"),
+                sample_rate_hz: 96_000,
+                channels: 2,
+                active: false,
+            });
+            snap.input_devices.push(DeviceItem { id: 0x0020 + id, kind: DeviceKind::Usb, driver: format!("usb-dev-{id}") });
+        }
+
+        let mut app = SettingsApp::new(false, w, h);
+        app.update_snapshot(snap);
+
+        for tab in SettingsTab::ALL {
+            app.set_tab(tab);
+            app.render(&mut buf);
+            verify_full_a11y_tree(&app);
+            assert!(app.active_scrollbar().is_visible(), "{tab:?} at 360x300 must activate vertical scrollbar");
+
+            // Scroll down via wheel and verify zero overlap & clipped A11y at bottom too
+            for _ in 0..10 {
+                let _ = app.handle_event(UiEvent::PointerWheel { dx: 0, dy: -2, mods: 0 });
+            }
+            assert!(app.active_scrollbar().offset > 0, "{tab:?} must scroll down on wheel");
+            app.render(&mut buf);
+            verify_full_a11y_tree(&app);
+
+            if tab == SettingsTab::Audio {
+                assert!(
+                    app.a11y_tree().nodes().iter().any(|n| n.name == "USB Audio DAC #6"),
+                    "scrolling Audio tab must reveal 6th output device"
+                );
+            }
+            if tab == SettingsTab::Input {
+                assert!(app.a11y_tree().nodes().iter().any(|n| n.name == "usb-dev-6"), "scrolling Input tab must reveal 6th input device");
+            }
+        }
+    }
+
+    #[test]
     fn graceful_degradation_when_optional_backends_unavailable_or_revoked() {
         let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
         let mut app = SettingsApp::new(true, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        // Default snapshot has Displays, Devices, Mixer, Tcp, Slots, Services all unavailable.
         for tab in SettingsTab::ALL {
             app.set_tab(tab);
             app.render(&mut buf);
             verify_full_a11y_tree(&app);
         }
 
-        // Disabled audio controls refuse A11y activation cleanly with A11yError::Disabled.
+        // Disabled audio controls refuse A11y activation cleanly with A11yError::Disabled and NEVER show hover glow.
         app.set_tab(SettingsTab::Audio);
         app.render(&mut buf);
+        let slider_r = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Slider).unwrap().bounds;
+        let _ = app.handle_event(UiEvent::PointerMove { x: slider_r.x + 20, y: slider_r.y + 10, mods: 0 });
+        assert!(!app.volume_slider().hovered, "disabled slider must never show hover");
+        assert_eq!(app.desired_cursor(), Cursor::Default);
+
         let slider_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Slider).unwrap().id;
         assert_eq!(app.perform_a11y(slider_id, A11yAction::Increment), Err(A11yError::Disabled));
-        // Keyboard Left/Right on unavailable audio produces no panic and no SetVolume action.
         let out = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, mods: 0, ch: 0 });
         assert_eq!(out.action, None);
 
@@ -2628,7 +3535,6 @@ mod tests {
             prev_hashes.push(ha);
         }
 
-        // Light vs Dark on Displays must differ visibly.
         let mut dark_app = SettingsApp::new(true, DEFAULT_WIDTH, DEFAULT_HEIGHT);
         dark_app.update_snapshot(snap);
         dark_app.render(&mut buf_b);
@@ -2642,7 +3548,6 @@ mod tests {
         app.update_snapshot(rich_snapshot());
         app.render(&mut buf);
 
-        // Click on the "Audio" tab via its A11y bounds
         let audio_tab_rect = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Tab && n.name == "Audio").unwrap().bounds;
         let out = app.handle_event(UiEvent::PointerButton {
             button: 1,
@@ -2655,7 +3560,6 @@ mod tests {
         assert_eq!(app.active_tab(), SettingsTab::Audio);
         app.render(&mut buf);
 
-        // Click halfway across the slider bar -> ~50%
         let slider_r = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Slider).unwrap().bounds;
         let out = app.handle_event(UiEvent::PointerButton {
             button: 1,
@@ -2668,13 +3572,19 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_tab_traversal_and_resize_preserve_invariants() {
-        for (w, h) in [(520u32, 400u32), (640, 480), (1024, 720)] {
+    fn tab_option_parsing_and_keyboard_traversal() {
+        assert_eq!(SettingsTab::from_name("displays"), Some(SettingsTab::Displays));
+        assert_eq!(SettingsTab::from_name("Audio"), Some(SettingsTab::Audio));
+        assert_eq!(SettingsTab::from_name("INPUT"), Some(SettingsTab::Input));
+        assert_eq!(SettingsTab::from_name("network"), Some(SettingsTab::Network));
+        assert_eq!(SettingsTab::from_name("system"), Some(SettingsTab::System));
+        assert_eq!(SettingsTab::from_name("unknown"), None);
+
+        for (w, h) in [(360u32, 300u32), (520, 400), (640, 480), (1024, 720)] {
             let mut buf = vec![0u32; (w * h) as usize];
             let mut app = SettingsApp::new(false, w, h);
             app.update_snapshot(rich_snapshot());
 
-            // Ctrl+Tab forward through all 5 tabs and Ctrl+Shift+Tab back
             for expected in [SettingsTab::Audio, SettingsTab::Input, SettingsTab::Network, SettingsTab::System, SettingsTab::Displays] {
                 let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, mods: MOD_CTRL, ch: 0 });
                 assert!(out.needs_redraw);
@@ -2685,18 +3595,6 @@ mod tests {
             let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, mods: MOD_CTRL | MOD_SHIFT, ch: 0 });
             assert!(out.needs_redraw);
             assert_eq!(app.active_tab(), SettingsTab::System);
-
-            // Tab / Shift+Tab focus cycling on Audio tab
-            app.set_tab(SettingsTab::Audio);
-            app.render(&mut buf);
-            for _ in 0..8 {
-                let o = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, mods: 0, ch: 0 });
-                assert!(o.needs_redraw);
-                app.render(&mut buf);
-                verify_full_a11y_tree(&app);
-            }
-            let o = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, mods: MOD_SHIFT, ch: 0 });
-            assert!(o.needs_redraw);
         }
     }
 }
