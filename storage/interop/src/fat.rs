@@ -419,11 +419,12 @@ impl<M: Media> Fat<M> {
     /// Take a free cluster, marked as the last of a chain.
     fn allocate(&mut self) -> Result<u32, Error> {
         let span = self.end - 2;
+        let start = u64::from(self.hint - 2);
         for i in 0..span {
-            let c = 2 + (self.hint - 2 + i) % span;
+            let c = 2 + ((start + u64::from(i)) % u64::from(span)) as u32;
             if self.next(c)? == Some(0) {
                 self.set(c, None)?;
-                self.hint = c + 1;
+                self.hint = if c + 1 < self.end { c + 1 } else { 2 };
                 self.free = self.free.map(|f| f.saturating_sub(1));
                 return Ok(c);
             }
@@ -451,9 +452,16 @@ impl<M: Media> Fat<M> {
     }
 
     fn zero(&mut self, cluster: u32) -> Result<(), Error> {
-        let zeros = vec![0u8; self.cluster_bytes as usize];
-        let at = self.cluster_at(cluster)?;
-        self.put(at, &zeros)
+        const ZERO_CHUNK: usize = 64 << 10;
+        let zeros = vec![0u8; (self.cluster_bytes as usize).min(ZERO_CHUNK)];
+        let base = self.cluster_at(cluster)?;
+        let mut done = 0u64;
+        while done < self.cluster_bytes {
+            let n = (self.cluster_bytes - done).min(zeros.len() as u64) as usize;
+            self.put(base + done, &zeros[..n])?;
+            done += n as u64;
+        }
+        Ok(())
     }
 
     /// The directory that is the volume's root, as directories are named

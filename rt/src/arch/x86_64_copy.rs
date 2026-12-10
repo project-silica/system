@@ -198,7 +198,7 @@ unsafe fn move_bytes(dest: *mut u8, src: *const u8, n: usize) -> *mut u8 {
             out("ymm3") _,
             out("ymm4") _,
             out("ymm5") _,
-            options(nostack, preserves_flags),
+            options(nostack),
         );
     }
     dest

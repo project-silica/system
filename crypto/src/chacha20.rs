@@ -110,17 +110,16 @@ fn apply_wide(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8; 64
 /// call encrypts and decrypts. The counter does not wrap: `data` may be at
 /// most 2^32 - `counter` blocks long, as RFC 8439 requires.
 pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
+    let blocks = data.len().div_ceil(64) as u64;
+    assert!(blocks == 0 || u64::from(counter) + blocks - 1 <= u64::from(u32::MAX), "ChaCha20's block counter would wrap");
     let (wide, data) = data.as_chunks_mut::<{ 64 * WIDE }>();
     let mut counter = counter;
     for chunk in wide {
-        // The last block of the eight must exist: the counter does not wrap.
-        counter.checked_add(WIDE as u32 - 1).expect("ChaCha20's block counter would wrap");
         apply_wide(key, counter, nonce, chunk);
         counter = counter.wrapping_add(WIDE as u32);
     }
     for (n, chunk) in data.chunks_mut(64).enumerate() {
-        let counter = counter.checked_add(n as u32).expect("ChaCha20's block counter would wrap");
-        let mut ks = block(key, counter, nonce);
+        let mut ks = block(key, counter + n as u32, nonce);
         for (d, k) in chunk.iter_mut().zip(ks.iter()) {
             *d ^= k;
         }
@@ -184,5 +183,30 @@ mod wide_tests {
                 assert_eq!(data[..], want[..], "len {len} counter {counter}");
             }
         }
+    }
+
+    #[test]
+    fn counter_reaching_u32_max_exactly_succeeds() {
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; 12];
+        let mut data = [0x33u8; 512];
+        let mut want = data;
+        apply(&key, 0xFFFF_FFF8, &nonce, &mut data);
+        for (n, chunk) in want.chunks_mut(64).enumerate() {
+            let ks = block(&key, 0xFFFF_FFF8 + n as u32, &nonce);
+            for (d, k) in chunk.iter_mut().zip(ks.iter()) {
+                *d ^= k;
+            }
+        }
+        assert_eq!(data, want);
+    }
+
+    #[test]
+    #[should_panic(expected = "ChaCha20's block counter would wrap")]
+    fn counter_wrapping_past_u32_max_panics() {
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; 12];
+        let mut data = [0u8; 513];
+        apply(&key, 0xFFFF_FFF8, &nonce, &mut data);
     }
 }

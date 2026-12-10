@@ -155,6 +155,11 @@ pub const SHARED_BITS: u32 = 8;
 /// not completions: a client's own tags are below it.
 pub const EVENTS: u64 = 1 << 63;
 
+/// Most consecutive times [`Queue::wait`] / [`Queue::kick_wait`] retries
+/// when [`Link::sleep`] says work is present that `take` then discards
+/// (bounding spin against a hostile provider churning rings or event slots).
+const MAX_SLEEP_RETRIES: u32 = 64;
+
 /// The requests in flight, by tag: an open-addressed table with twice the
 /// most there can be, so a lookup is a probe or two (a `BTreeMap` here cost
 /// a tenth of the throughput at depth 32).
@@ -262,10 +267,13 @@ impl<C> Link<C> {
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
             let (tag, status, value) = (self.events.read64(at + 8), self.events.read32(at + 16), self.events.read32(at + 20));
             core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-            if self.events.read64(at) != seq || tag < EVENTS {
+            if self.events.read64(at) != seq {
                 continue;
             }
             self.seen[k] = seq;
+            if tag < EVENTS {
+                continue;
+            }
             return Some(Completion { tag, status, value });
         }
         None
@@ -816,6 +824,7 @@ impl<C: Control> Queue<C> {
     /// at once, and the processor is not shared with a client about to
     /// wait. What a request and its answer cost the processor.
     pub fn kick_wait(&mut self, deadline: Option<u64>) -> Result<Completion, Error> {
+        let mut spin_retries = 0u32;
         loop {
             if let Some(c) = self.take()? {
                 if self.pending {
@@ -824,13 +833,22 @@ impl<C: Control> Queue<C> {
                 return Ok(c);
             }
             if self.link.is_none() {
+                spin_retries = 0;
                 self.nap_until(deadline)?;
                 continue;
             }
             let asleep = self.link.as_mut().is_some_and(|l| l.sleep());
             if !asleep {
+                if deadline.is_some_and(|d| silica_rt::clock().now() >= d) {
+                    return Err(Error::Timeout);
+                }
+                spin_retries += 1;
+                if spin_retries >= MAX_SLEEP_RETRIES {
+                    return Err(Error::Protocol);
+                }
                 continue;
             }
+            spin_retries = 0;
             let w = if self.pending {
                 self.pending = false;
                 self.link.as_ref().filter(|l| l.requests.wake_needed()).map_or(Cap::NONE, |l| l.wake.cap())
@@ -852,18 +870,28 @@ impl<C: Control> Queue<C> {
     /// The next completion, waiting for it until the monotonic time
     /// `deadline` (nanoseconds; `None`: for ever).
     pub fn wait(&mut self, deadline: Option<u64>) -> Result<Completion, Error> {
+        let mut spin_retries = 0u32;
         loop {
             if let Some(c) = self.take()? {
                 return Ok(c);
             }
             if self.link.is_none() {
+                spin_retries = 0;
                 self.nap_until(deadline)?;
                 continue;
             }
             let asleep = self.link.as_mut().is_some_and(|l| l.sleep());
             if !asleep {
+                if deadline.is_some_and(|d| silica_rt::clock().now() >= d) {
+                    return Err(Error::Timeout);
+                }
+                spin_retries += 1;
+                if spin_retries >= MAX_SLEEP_RETRIES {
+                    return Err(Error::Protocol);
+                }
                 continue;
             }
+            spin_retries = 0;
             match sys::recv(self.note, deadline.map_or(Wait::Forever, Wait::Until)) {
                 Ok(m) if m.badge & self.bits.gone(self.generation) != 0 => self.disconnect(),
                 Ok(_) => {}
@@ -923,5 +951,47 @@ mod tests {
                 assert_eq!(t.iter().count(), model.len());
             }
         }
+    }
+
+    /// A hostile provider writing an event with `tag < EVENTS` must advance
+    /// `seen[k]` before discarding it so `Link::sleep()` returns `true` instead
+    /// of livelocking the client at 100% CPU.
+    #[test]
+    fn hostile_event_tag_below_events_does_not_livelock() {
+        let region = silica_rt::mmio::Mmio::test_region(1 << RINGS_BITS);
+        let req_area = region.part(0, COMPLETIONS_AT).unwrap();
+        let cpl_area = region.part(COMPLETIONS_AT, region.len() - COMPLETIONS_AT).unwrap();
+        let events = region.part(EVENTS_AT, EVENT_SLOTS * EVENT_BYTES).unwrap();
+        let mut link = Link {
+            control: (),
+            requests: Producer::new(req_area, QUEUE).unwrap(),
+            completions: Consumer::new(cpl_area, QUEUE).unwrap(),
+            events,
+            seen: [0; EVENT_SLOTS],
+            _notice: Handle::mint(Cap::NONE, Rights::NONE, 0),
+            wake: Handle::mint(Cap::NONE, Rights::NONE, 0),
+        };
+
+        // Hostile provider publishes an event with `tag < EVENTS` and even `seq = 2`.
+        events.write64(0, 1);
+        events.write64(8, 42);
+        events.write32(16, 0);
+        events.write32(20, 0);
+        events.write64(0, 2);
+
+        assert_eq!(link.event(), None, "invalid event tag < EVENTS must be discarded");
+        assert_eq!(link.seen[0], 2, "seen sequence must advance past discarded event");
+        assert!(link.sleep(), "client must be able to sleep without livelocking");
+
+        // A valid event later in the same slot is still delivered normally.
+        events.write64(0, 3);
+        events.write64(8, EVENTS + 7);
+        events.write32(16, 1);
+        events.write32(20, 99);
+        events.write64(0, 4);
+
+        assert_eq!(link.event(), Some(Completion { tag: EVENTS + 7, status: 1, value: 99 }));
+        assert_eq!(link.seen[0], 4);
+        assert!(link.sleep());
     }
 }

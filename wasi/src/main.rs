@@ -35,14 +35,13 @@
 
 extern crate alloc;
 
-mod host;
-
 use alloc::sync::Arc;
 use alloc::vec;
 use silica_rt::mem::Lent;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
 use silica_wasm::{Limits, Machine, Module, Trap};
+use wasi::host;
 
 silica_rt::main!(main);
 

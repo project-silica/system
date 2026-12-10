@@ -51,7 +51,10 @@ impl Display {
         let strip = Memory::new(bytes.next_power_of_two().max(4096).trailing_zeros() as u8).ok()?;
         let lent = crate::lend(strip.frame(), silica_rt::sys::Rights::READ, 0)?;
         client.attach(lent).ok()?;
-        let shown = silica_rt::alloc::vec![UNKNOWN; columns as usize * rows as usize];
+        let count = (columns as usize).checked_mul(rows as usize)?;
+        let mut shown = Vec::new();
+        shown.try_reserve_exact(count).ok()?;
+        shown.resize(count, UNKNOWN);
         Some((Display { client, _driver: driver, width: mode.width, bgrx: mode.format == Format::Bgrx, strip, shown }, columns, rows))
     }
 

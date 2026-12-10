@@ -10,7 +10,7 @@
 use crate::slots;
 use crate::sys::{self, Cap, Error, IpcBuffer, MsgInfo, Pass, Wait};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, ReplyBuf, Transport, TransportError};
 
 /// Slots the allocator manages: one bit each, set while the slot is free.
@@ -18,6 +18,39 @@ use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, ReplyBuf, Transp
 /// A CapSpace larger than this has its further slots left to the program.
 const MANAGED: usize = 16384;
 static FREE: [AtomicU64; MANAGED / 64] = [const { AtomicU64::new(0) }; MANAGED / 64];
+/// Count of IPC receive-slot entries across all threads that are currently `0`
+/// because `free_slot()` returned `None` during transient CapSpace exhaustion.
+/// Fast path checks this single atomic and skips scanning `IpcBuffer` when `0`.
+static MISSING_RECV_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn note_missing_recv_slot() {
+    MISSING_RECV_SLOTS.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn clear_missing_recv_slot() {
+    let mut cur = MISSING_RECV_SLOTS.load(Ordering::Acquire);
+    while cur > 0 {
+        match MISSING_RECV_SLOTS.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+/// Refill any `0` capability receive slots in `buf` if any thread previously
+/// encountered CapSpace exhaustion.
+fn refill_accept(buf: &IpcBuffer) {
+    if MISSING_RECV_SLOTS.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for i in 0..MAX_CAPS {
+        if buf.accepted(i) == 0 {
+            let Some(s) = free_slot() else { return };
+            buf.accept(i, s);
+            clear_missing_recv_slot();
+        }
+    }
+}
 /// Tell the transport where the first thread's IPC buffer is mapped and
 /// which slots of the CapSpace are free. Called by the runtime's start-up.
 /// Each thread registers slots for arriving capabilities in its own buffer
@@ -333,9 +366,16 @@ fn collect(buf: &IpcBuffer, arrived: usize, into: &mut CapList<Handle>) {
         if s != 0 {
             let ty = sys::ObjectType::from_u64((types >> (i * 8)) & 0xFF);
             let _ = into.push(Handle::with_type(Cap(s), ty));
+            match free_slot() {
+                Some(fresh) => buf.accept(i, fresh),
+                None => {
+                    buf.accept(i, 0);
+                    note_missing_recv_slot();
+                }
+            }
         }
-        buf.accept(i, free_slot().unwrap_or(0));
     }
+    refill_accept(buf);
 }
 
 fn info(bytes: usize, caps: usize) -> MsgInfo {
@@ -435,6 +475,7 @@ impl Transport<Handle> for Channel {
     ) -> Result<usize, TransportError> {
         let request = message.get(..len).filter(|s| s.len() <= MAX_MESSAGE).ok_or(TransportError::TooLarge)?;
         let buf = buffer();
+        refill_accept(&buf);
         let (slots, sent) = give(&buf, &mut caps);
         let words = pack(&buf, request);
         let ep = self.endpoint.cap();
@@ -485,10 +526,9 @@ pub fn serve(endpoint: Cap, handle: impl FnMut(u64, &[u8], CapList<Handle>, &mut
 
 /// [`serve`], for a provider whose replies are secrets (random bytes a
 /// client makes keys from): once each reply is sent, what of it the loop
-/// held is wiped, its copy on this stack and the words of it the IPC buffer
-/// still holds past the next request's. Kept, they stayed in the
-/// provider's memory until a later reply happened to overwrite them (the
-/// audit of 2026-11-27). The provider wipes its own copies.
+/// held is wiped — its copy on this stack, in registers, and in the IPC
+/// buffer — before blocking to receive the next request, so plaintext
+/// secrets never sit in memory while idle. The provider wipes its own copies.
 pub fn serve_secret(endpoint: Cap, handle: impl FnMut(u64, &[u8], CapList<Handle>, &mut [u8], &mut CapList<Handle>) -> usize) -> ! {
     serve_loop::<true>(endpoint, handle)
 }
@@ -501,6 +541,7 @@ fn serve_loop<const WIPE: bool>(
     let mut request = [0u8; MAX_MESSAGE];
     let mut reply = [0u8; MAX_MESSAGE];
     crate::serving();
+    refill_accept(&buf);
     let mut next = sys::recv(endpoint, Wait::Forever);
     loop {
         let m = match next {
@@ -512,16 +553,22 @@ fn serve_loop<const WIPE: bool>(
         let n = dispatch(&buf, &m, &mut request, &mut reply, &mut reply_caps, |req, caps, out, rc| handle(m.badge, req, caps, out, rc));
         let (slots, sent) = give(&buf, &mut reply_caps);
         let mut words = if WIPE { pack_wiped(&buf, &reply[..n]) } else { pack(&buf, &reply[..n]) };
-        next = sys::reply_recv(endpoint, info(n, sent), words);
-        given(&buf, slots, sent);
         if WIPE {
-            // The next request is in the IPC buffer's words up to its own
-            // length: every message word past it goes, the reply's and what
-            // the provider's own calls left there (a device's answer).
-            wipe_message_words_from(&buf, next.as_ref().map_or(0, |m| m.info.words()));
+            let _ = sys::reply(info(n, sent), words);
+            given(&buf, slots, sent);
+            // Wipe the IPC buffer, stack reply, and register copy immediately
+            // before blocking in `recv`, so plaintext secrets never sit in
+            // memory while the provider is idle.
+            wipe_message_words_from(&buf, 0);
             reply[..n].fill(0);
             words = [0; 4];
             core::hint::black_box((&reply, &words));
+            refill_accept(&buf);
+            next = sys::recv(endpoint, Wait::Forever);
+        } else {
+            refill_accept(&buf);
+            next = sys::reply_recv(endpoint, info(n, sent), words);
+            given(&buf, slots, sent);
         }
     }
 }
@@ -619,6 +666,7 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
     // that is gone (its notification with it) is not this loop's failure:
     // the wait goes ahead without the wake-up.
     let wake_and_wait = |handler: &mut dyn FnMut() -> (Option<Cap>, Option<u64>)| {
+        refill_accept(&buf);
         let (wake, deadline) = handler();
         match wake {
             None => sys::recv_listening(endpoint, notification, wait(deadline)),
@@ -628,6 +676,7 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
             },
         }
     };
+    refill_accept(&buf);
     let mut next = sys::recv_listening(endpoint, notification, wait(handler.deadline()));
     loop {
         let m = match next {
@@ -656,6 +705,7 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
             let _ = sys::signal(w);
         }
         let (slots, sent) = give(&buf, &mut reply_caps);
+        refill_accept(&buf);
         // A receive with a deadline does not fit beside a reply in one
         // system call: with a deadline pending, two.
         next = match handler.deadline() {
@@ -689,6 +739,7 @@ impl Listener {
     /// The next message, whatever it is.
     pub fn recv(&mut self, wait: Wait) -> Result<sys::Message, Error> {
         crate::serving();
+        refill_accept(&buffer());
         sys::recv(self.endpoint, wait)
     }
 
@@ -696,6 +747,7 @@ impl Listener {
     /// (`sys::Message::signals` says which).
     pub fn recv_listening(&mut self, notification: Cap, wait: Wait) -> Result<sys::Message, Error> {
         crate::serving();
+        refill_accept(&buffer());
         sys::recv_listening(self.endpoint, notification, wait)
     }
 
@@ -823,6 +875,7 @@ pub fn serve_parked(endpoint: Cap, notification: Cap, handler: &mut impl Waiting
     let mut reply = [0u8; MAX_MESSAGE];
     crate::serving();
     loop {
+        refill_accept(&buf);
         let park = take_park();
         let park_cap = park.map_or(Cap::NONE, |(_, c)| c);
         let m = match sys::recv_with(endpoint, notification, Wait::Forever, park_cap) {
@@ -906,5 +959,36 @@ mod tests {
             assert_eq!(unpack(&buf, &msg, &mut out), Some(len));
             assert_eq!(out[..len], message[..len]);
         }
+    }
+
+    #[test]
+    fn collect_refills_zeroed_slots_after_transient_exhaustion() {
+        let mut page = [0u64; 1024];
+        // SAFETY: this test owns the aligned page for the life of the buffer.
+        #[allow(unsafe_code)]
+        let buf = unsafe { IpcBuffer::new(page.as_mut_ptr() as usize) };
+        while free_slot().is_some() {}
+        for i in 0..MAX_CAPS {
+            buf.accept(i, 100 + i as u64);
+        }
+        let mut caps = CapList::new();
+        collect(&buf, 2, &mut caps);
+        assert_eq!(caps.len(), 2);
+        // Avoid calling `sys::cap_delete` in host tests when releasing test Handles.
+        for i in 0..2 {
+            let _ = caps.take(i).unwrap().into_cap();
+        }
+        assert_eq!(buf.accepted(0), 0);
+        assert_eq!(buf.accepted(1), 0);
+        assert_eq!(buf.accepted(2), 102);
+        assert!(MISSING_RECV_SLOTS.load(Ordering::Acquire) >= 2);
+
+        release_slot(200);
+        release_slot(201);
+        refill_accept(&buf);
+        let got = [buf.accepted(0), buf.accepted(1)];
+        assert!(got.contains(&200) && got.contains(&201), "zeroed slots were refilled: {got:?}");
+        assert_eq!(MISSING_RECV_SLOTS.load(Ordering::Acquire), 0);
+        while free_slot().is_some() {}
     }
 }

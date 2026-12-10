@@ -545,6 +545,14 @@ impl Log {
                     if let Some(i) = known {
                         self.release(i);
                         self.sources.swap_remove(i);
+                        let last = self.sources.len();
+                        for slot in [&mut self.open, &mut self.cut] {
+                            if *slot == Some(i) {
+                                *slot = None;
+                            } else if *slot == Some(last) {
+                                *slot = Some(i);
+                            }
+                        }
                     }
                     self.sources.push(Source {
                         name,

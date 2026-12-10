@@ -393,9 +393,13 @@ impl Store {
         let fail = |reply: &mut [u8], reply_caps: &mut CapList<Handle>, status| {
             status_reply(reply, reply_caps, dir::EntriesRequest::ORDINAL, dir::VERSION, status)
         };
+        let not_found = |reply: &mut [u8], reply_caps: &mut CapList<Handle>| {
+            encode_error_reply(reply, reply_caps, dir::EntriesRequest::ORDINAL, dir::VERSION, &DirError::NotFound)
+                .unwrap_or_else(|_| fail(reply, reply_caps, Status::ReplyTooLarge))
+        };
         let Ok(req) = dir::EntriesRequest::decode_message(request, caps) else { return fail(reply, reply_caps, Status::MalformedRequest) };
-        let Some((i, node)) = self.at else { return fail(reply, reply_caps, Status::MalformedRequest) };
-        let Some(m) = self.views[i].manifest.as_ref() else { return fail(reply, reply_caps, Status::MalformedRequest) };
+        let Some((i, node)) = self.at else { return not_found(reply, reply_caps) };
+        let Some(m) = self.views[i].manifest.as_ref() else { return not_found(reply, reply_caps) };
         // A cursor is the file to go on from, plus one (0: the start).
         let (mut page, mut cursor, mut room) = (Vec::new(), (req.cursor as u32).saturating_sub(1), 2400usize);
         let mut next = 0;
@@ -762,7 +766,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         if badge & OWN != 0 {
             // A bundle's directory: read, and nothing else.
             store.at = store.named(badge);
-            if store.at.is_some() && ordinal == Some(dir::EntriesRequest::ORDINAL) {
+            if ordinal == Some(dir::EntriesRequest::ORDINAL) {
                 return store.answer_entries(request, caps, reply, reply_caps);
             }
             return dir::dispatch_scoped(&mut store, Caller(scope::FS_READ), request, caps, reply, reply_caps);

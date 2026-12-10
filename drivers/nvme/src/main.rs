@@ -41,6 +41,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 use core::convert::Infallible;
 
@@ -58,7 +59,11 @@ use silica_rt::mmio::Mmio;
 use silica_rt::println;
 use silica_rt::sys::{self, Cap, Wait};
 
-use nvme::{MAX_NAMESPACES, NO_BLOCKS, Namespace, Queue, status};
+use nvme::{
+    MAX_INFLIGHT, MAX_IO_ENTRIES, MAX_NAMESPACES, MAX_TRANSFER, NO_BLOCKS, Namespace, PAGE, PRP_LIST_BYTES, PRP_POOL_ORDERS, PrpPlan,
+    Queue, ShutdownStatus, inflight_slots, max_transfer_bytes, min_inflight_slots, plan_prps, prp_frames_needed, prp_lists_per_frame,
+    prp_scaled_slots, prp_slot_location, shutdown_status, status,
+};
 
 silica_rt::main!(main);
 
@@ -90,13 +95,7 @@ const IO_FLUSH: u32 = 0x00;
 const IO_WRITE: u32 = 0x01;
 const IO_READ: u32 = 0x02;
 
-const PAGE: u64 = 4096;
 const ADMIN_ENTRIES: u16 = 32;
-const IO_ENTRIES: u16 = 256;
-/// The most one request moves. Its pages after the first fit a PRP list
-/// of `PRP_LIST_BYTES`, one per command identifier.
-const MAX_TRANSFER: u64 = 128 * 1024;
-const PRP_LIST_BYTES: usize = (MAX_TRANSFER / PAGE) as usize * 8;
 /// How long an admin command may take (the specification gives none).
 const ADMIN_TIMEOUT_NS: u64 = 5_000_000_000;
 /// How often a register is read while waiting for the controller.
@@ -309,6 +308,65 @@ fn active_namespaces(ctl: &mut Controller, buffer: &DmaMemory, version: u32, nam
     nvme::active_list(&buffer.shared(), namespaces)
 }
 
+/// Multi-frame PRP list pool backed by small 16 KiB (order-14) or 4 KiB
+/// (order-12) DMA frames, indexed in O(1) without hot-path allocations.
+struct PrpPool {
+    frames: Vec<DmaMemory>,
+    mems: Vec<Mmio>,
+    lists_per_frame: usize,
+    slots: u16,
+}
+
+/// Allocate a multi-frame PRP list pool trying larger DMA frame orders first
+/// (`256 KiB -> 128 KiB -> 64 KiB -> 16 KiB -> 4 KiB`) to minimize kernel
+/// Frame objects and VT-d IOTLB flushes on hot-unplug, while gracefully
+/// falling back and scaling `slots` down to at least `min_slots` under tight
+/// or fragmented memory.
+fn alloc_prp_pool(dma: &Dma, desired_slots: u16, min_slots: u16) -> Result<PrpPool, DeviceError> {
+    let try_order = |frame_bits: u8, lists_per_frame: usize| -> Result<Option<PrpPool>, DeviceError> {
+        let needed = prp_frames_needed(desired_slots, lists_per_frame);
+        let mut frames = Vec::new();
+        let mut mems = Vec::new();
+        for _ in 0..needed {
+            match dma.memory(frame_bits, false) {
+                Ok(frame) => {
+                    if frames.try_reserve(1).is_err() || mems.try_reserve(1).is_err() {
+                        break;
+                    }
+                    let shared = frame.shared();
+                    frames.push(frame);
+                    mems.push(shared);
+                }
+                Err(DeviceError::Kernel(sys::Error::NoMemory)) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(prp_scaled_slots(desired_slots, frames.len(), lists_per_frame, min_slots).map(|slots| PrpPool {
+            frames,
+            mems,
+            lists_per_frame,
+            slots,
+        }))
+    };
+
+    let desired_cap = (desired_slots as usize).max(1).next_power_of_two();
+    for (idx, &order) in PRP_POOL_ORDERS.iter().enumerate() {
+        let is_last = idx + 1 == PRP_POOL_ORDERS.len();
+        let lists = prp_lists_per_frame(order);
+        if lists == 0 || (!is_last && lists > desired_cap) {
+            continue;
+        }
+        if let Some(pool) = try_order(order, lists)?
+            && (pool.slots == desired_slots || is_last)
+        {
+            return Ok(pool);
+        }
+        // Drop partial larger-order pool before trying smaller frames so its
+        // memory is immediately reclaimed for the fallback order.
+    }
+    Err(DeviceError::Kernel(sys::Error::NoMemory))
+}
+
 /// The driver's part of the block service: the I/O queue pair.
 struct Disk {
     dma: Dma,
@@ -320,9 +378,10 @@ struct Disk {
     /// Per-namespace geometry `(nsid, block_bits, Info)`.
     ns_list: Vec<(u32, u32, Info)>,
     io: Queue,
-    /// One PRP list per command identifier, read by the device.
-    prp: DmaMemory,
-    prp_mem: Mmio,
+    /// Multi-frame PRP list pool (16 KiB or 4 KiB DMA frames), read by the device.
+    prp_frames: Vec<DmaMemory>,
+    prp_mems: Vec<Mmio>,
+    prp_lists_per_frame: usize,
     /// The request each command identifier carries, while the device has
     /// it, and when it was started.
     tickets: Vec<Option<(Ticket, u64)>>,
@@ -331,6 +390,8 @@ struct Disk {
     free: Vec<u16>,
     /// Commands pushed since the doorbell was last rung.
     unrung: bool,
+    /// Cached monotonic timestamp for the current submission batch (reset in `kick`).
+    batch_now: u64,
     /// The bit the I/O queue's interrupt signals: `IO_BIT`, or `ADMIN_BIT`
     /// when both queues share a vector (which interrupt an injected
     /// `missed` loses).
@@ -350,26 +411,21 @@ impl Disk {
     /// The PRP entries of `blocks` blocks at device address `address`, the
     /// list (if one is needed) written in command `cid`'s place.
     fn prps(&self, cid: u16, address: u64, blocks: u32, max_blocks: u32, block_bits: u32) -> Option<(u64, u64)> {
-        if blocks == 0 || blocks > max_blocks || address & 3 != 0 {
-            return None;
+        match plan_prps(address, blocks, max_blocks, block_bits, PRP_LIST_BYTES)? {
+            PrpPlan::Single { prp1 } => Some((prp1, 0)),
+            PrpPlan::Double { prp1, prp2 } => Some((prp1, prp2)),
+            PrpPlan::List { prp1, first_list_page, list_entries } => {
+                let (frame_idx, list_off) = prp_slot_location(cid, self.prp_lists_per_frame)?;
+                let prp_frame = self.prp_frames.get(frame_idx)?;
+                let prp_mem = self.prp_mems.get(frame_idx)?;
+                let mut page = first_list_page;
+                for i in 0..list_entries {
+                    prp_mem.write64(list_off + i * 8, page);
+                    page += PAGE;
+                }
+                Some((prp1, prp_frame.device_address() + list_off as u64))
+            }
         }
-        let end = address.checked_add((blocks as u64) << block_bits)?;
-        let second = (address | (PAGE - 1)).checked_add(1)?;
-        if end <= second {
-            return Some((address, 0));
-        }
-        if end <= second + PAGE {
-            return Some((address, second));
-        }
-        let list = cid as usize * PRP_LIST_BYTES;
-        let mut page = second;
-        let mut i = 0;
-        while page < end && i < PRP_LIST_BYTES {
-            self.prp_mem.write64(list + i, page);
-            page += PAGE;
-            i += 8;
-        }
-        Some((address, self.prp.device_address() + list as u64))
     }
 }
 
@@ -440,7 +496,13 @@ impl BlockDevice for Disk {
             c[11] = (request.block >> 32) as u32;
             c[12] = request.blocks - 1;
         }
-        let at = now();
+        let at = if self.batch_now != 0 {
+            self.batch_now
+        } else {
+            let t = now();
+            self.batch_now = t;
+            t
+        };
         self.tickets[cid as usize] = Some((ticket, at));
         let tickets = &self.tickets;
         self.oldest.started(cid as u32, at, tickets.len(), |s, t| tickets[s as usize].is_some_and(|(_, x)| x == t));
@@ -456,6 +518,7 @@ impl BlockDevice for Disk {
     }
 
     fn kick(&mut self) {
+        self.batch_now = 0;
         // An injected fault: the controller resets itself instead.
         #[cfg(feature = "harness")]
         if inject::pending(Fault::Reset) {
@@ -476,7 +539,7 @@ impl BlockDevice for Disk {
         if bits & self.io_bit != 0 && inject::pending(Fault::Missed) {
             return;
         }
-        let mut taken = 0;
+        let mut taken = 0usize;
         loop {
             let c = match self.io.pop() {
                 Ok(Some(c)) => c,
@@ -526,10 +589,21 @@ impl BlockDevice for Disk {
         // it holds durable. A controller turned off without it records an
         // unsafe shutdown and may lose what its cache held.
         let cc = self.regs.read32(CC);
+        if cc == u32::MAX {
+            println!("nvme: controller gone during shutdown; skipping shutdown wait");
+            return;
+        }
         self.regs.write32(CC, cc & !(3 << 14) | 1 << 14);
         let regs = &self.regs;
-        match silica_driver::settle(self.shutdown_ns, "CSTS.SHST to say the shutdown is complete", || Ok(regs.read32(CSTS) >> 2 & 3 == 2)) {
+        match silica_driver::settle(self.shutdown_ns, "CSTS.SHST to say the shutdown is complete", || {
+            match shutdown_status(regs.read32(CSTS)) {
+                ShutdownStatus::Complete => Ok(true),
+                ShutdownStatus::Pending => Ok(false),
+                ShutdownStatus::Aborted => Err(DeviceError::Protocol("controller gone or fatal during shutdown")),
+            }
+        }) {
             Ok(()) => println!("nvme: the controller shut down in order"),
+            Err(DeviceError::Protocol(why)) => println!("nvme: aborting shutdown wait: {why}"),
             Err(_) => println!("nvme: the controller did not finish its shutdown within {} ms", self.shutdown_ns / 1_000_000),
         }
     }
@@ -568,7 +642,7 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
     if cap >> 48 & 0xF != 0 {
         return Err(DeviceError::Missing("4 KiB memory pages"));
     }
-    let io_entries = nvme::queue_entries(cap, IO_ENTRIES);
+    let io_entries = nvme::queue_entries(cap, MAX_IO_ENTRIES);
     let stride = 4usize << (cap >> 32 & 0xF);
     let version = regs.read32(VS);
 
@@ -601,7 +675,7 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
     let buffer = dma.memory(12, true)?;
     let m = buffer.shared();
     ctl.identify(&buffer, 1, 0, "Identify Controller")?;
-    let mdts = m.read8(77) as u32;
+    let mdts = m.read8(77);
     let (sqes, cqes) = (m.read8(512), m.read8(513));
     if sqes & 0xF > 6 || sqes >> 4 < 6 || cqes & 0xF > 4 || cqes >> 4 < 4 {
         return Err(DeviceError::Missing("64-byte submission and 16-byte completion entries"));
@@ -621,10 +695,7 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
     }
 
     // All active namespaces this driver can serve; the first is the default.
-    let mut max_bytes = MAX_TRANSFER;
-    if mdts != 0 && mdts < 32 {
-        max_bytes = max_bytes.min(PAGE << mdts);
-    }
+    let max_bytes = max_transfer_bytes(mdts, MAX_TRANSFER);
     let mut ns_ids: Vec<u32> = Vec::new();
     let mut ns_list: Vec<(u32, u32, Info)> = Vec::new();
     for nsid in active_namespaces(&mut ctl, &buffer, version, namespaces)? {
@@ -644,6 +715,7 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
             Err(why) => println!("nvme: namespace {nsid}: not served: {why}"),
         }
     }
+    drop(buffer);
     let Some(&(default_nsid, _, ref default_info)) = ns_list.first() else {
         // Nothing here this driver will ever serve: ending well leaves the
         // controller alone, where a failure would have it started again.
@@ -678,7 +750,17 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         println!("nvme: namespace {id}: {} blocks of {} bytes, served", info_ns.blocks, info_ns.block_size);
     }
 
-    let prp = dma.memory(bits_for(io_entries as usize * PRP_LIST_BYTES), false)?;
+    let desired_slots = inflight_slots(io_entries, MAX_INFLIGHT);
+    let min_slots = min_inflight_slots(io_entries);
+    let PrpPool { frames: prp_frames, mems: prp_mems, lists_per_frame: prp_lists_per_frame, slots } =
+        alloc_prp_pool(&dma, desired_slots, min_slots)?;
+    if slots < desired_slots {
+        println!(
+            "nvme: PRP pool scaled to {slots} in-flight slots ({} x {} KiB frames)",
+            prp_frames.len(),
+            (prp_lists_per_frame * PRP_LIST_BYTES) / 1024
+        );
+    }
     let disk = Disk {
         dma,
         info: info_out,
@@ -686,12 +768,14 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         nsid: default_nsid,
         ns_ids,
         ns_list,
-        prp_mem: prp.shared(),
-        prp,
-        tickets: (0..io_entries).map(|_| None).collect(),
-        oldest: Oldest::for_slots(io_entries as usize)?,
-        free: (0..io_entries).rev().collect(),
+        prp_frames,
+        prp_mems,
+        prp_lists_per_frame,
+        tickets: (0..slots).map(|_| None).collect(),
+        oldest: Oldest::for_slots(slots as usize)?,
+        free: (0..slots).rev().collect(),
         unrung: false,
+        batch_now: 0,
         #[cfg(feature = "harness")]
         io_bit,
         shutdown_ns,

@@ -5,7 +5,6 @@
 
 extern crate alloc;
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 /// A character cell's width and height in pixels (the console's font).
@@ -15,13 +14,29 @@ pub const CELL: (u32, u32) = (8, 16);
 /// driver's mistake or its lie, and a grid and a strip sized from it would
 /// take more memory than the console has.
 pub const MAX_SIDE: u32 = 16384;
+/// The most character cells a grid may hold: bounds the console's `Grid`
+/// and `Display` cell buffers (256 KiB each) within its 8 MiB budget even
+/// if a display driver reports a huge mode.
+pub const MAX_CELLS: u32 = 65_536;
 
 /// The grid's columns and rows for a display mode of `width` by `height`
 /// pixels, or `None` for one no grid is made for: too small for a cell,
-/// or larger than [`MAX_SIDE`].
+/// larger than [`MAX_SIDE`], or more than [`MAX_CELLS`] cells.
 pub fn grid_size(width: u32, height: u32) -> Option<(u32, u32)> {
     let (columns, rows) = (width / CELL.0, height / CELL.1);
-    (columns > 0 && rows > 0 && width <= MAX_SIDE && height <= MAX_SIDE).then_some((columns, rows))
+    let cells = u64::from(columns) * u64::from(rows);
+    (columns > 0 && rows > 0 && width <= MAX_SIDE && height <= MAX_SIDE && cells <= u64::from(MAX_CELLS)).then_some((columns, rows))
+}
+
+fn alloc_cells(columns: u32, rows: u32) -> Option<Vec<char>> {
+    let n = usize::try_from(u64::from(columns).checked_mul(u64::from(rows))?).ok()?;
+    if n == 0 || n > MAX_CELLS as usize {
+        return None;
+    }
+    let mut cells = Vec::new();
+    cells.try_reserve_exact(n).ok()?;
+    cells.resize(n, ' ');
+    Some(cells)
 }
 
 /// The text and the cursor.
@@ -35,8 +50,9 @@ pub struct Grid {
 }
 
 impl Grid {
-    pub fn new(columns: u32, rows: u32) -> Grid {
-        Grid { columns, rows, cells: vec![' '; columns as usize * rows as usize], column: 0, row: 0 }
+    pub fn new(columns: u32, rows: u32) -> Option<Grid> {
+        let cells = alloc_cells(columns, rows)?;
+        Some(Grid { columns, rows, cells, column: 0, row: 0 })
     }
 
     /// Columns and rows of characters.
@@ -52,12 +68,13 @@ impl Grid {
     /// Make the grid `columns` by `rows` (a display at another size took
     /// the last one's place), keeping the newest text: the rows up to the
     /// cursor's, each cut or padded to the new width, the cursor on the
-    /// same text.
-    pub fn resize(&mut self, columns: u32, rows: u32) {
+    /// same text. Returns `false` without changing the grid if the size
+    /// exceeds [`MAX_CELLS`] or allocation fails.
+    pub fn resize(&mut self, columns: u32, rows: u32) -> bool {
+        let Some(mut cells) = alloc_cells(columns, rows) else { return false };
         let (oc, nc) = (self.columns as usize, columns as usize);
         let kept = (self.row + 1).min(rows);
         let first = self.row + 1 - kept;
-        let mut cells = vec![' '; nc * rows as usize];
         for r in 0..kept as usize {
             let from = &self.cells[(first as usize + r) * oc..][..oc.min(nc)];
             cells[r * nc..r * nc + from.len()].copy_from_slice(from);
@@ -66,6 +83,7 @@ impl Grid {
         (self.columns, self.rows) = (columns, rows);
         self.row = kept - 1;
         self.column = self.column.min(columns);
+        true
     }
 
     fn newline(&mut self) {
@@ -123,7 +141,12 @@ mod tests {
     #[test]
     fn a_display_mode_sizes_the_grid_only_within_bounds() {
         assert_eq!(grid_size(1024, 768), Some((128, 48)));
-        assert_eq!(grid_size(MAX_SIDE, MAX_SIDE), Some((2048, 1024)));
+        assert_eq!(grid_size(3840, 2160), Some((480, 135)));
+        assert_eq!(grid_size(MAX_SIDE, 512), Some((2048, 32)));
+        assert_eq!(grid_size(MAX_SIDE, 528), None);
+        // Hostile 16384x16384 mode would need 2M cells (~8 MiB per buffer): rejected.
+        assert_eq!(grid_size(MAX_SIDE, MAX_SIDE), None);
+        assert!(Grid::new(2048, 1024).is_none());
         assert_eq!(grid_size(7, 768), None);
         assert_eq!(grid_size(1024, 15), None);
         assert_eq!(grid_size(MAX_SIDE + 8, 768), None);
@@ -136,11 +159,11 @@ mod tests {
     /// writing goes on where it was.
     #[test]
     fn the_grid_follows_a_display_of_another_size() {
-        let mut g = Grid::new(10, 4);
+        let mut g = Grid::new(10, 4).unwrap();
         g.write("one\ntwo\nthree\nfour\nfive");
         assert_eq!((row(&g, 0), row(&g, 3)), ("two".into(), "five".into()));
         // Narrower and shorter: the last two rows, cut.
-        g.resize(4, 2);
+        assert!(g.resize(4, 2));
         assert_eq!((g.size(), row(&g, 0), row(&g, 1)), ((4, 2), "four".into(), "five".into()));
         assert_eq!(g.cells().len(), 8);
         // The cursor at the end of a full row: the next character wraps.
@@ -150,9 +173,12 @@ mod tests {
         g.write("six");
         assert_eq!((row(&g, 0), row(&g, 1)), ("five".into(), "six".into()));
         // Wider and taller: everything kept, the cursor where it was.
-        g.resize(20, 6);
+        assert!(g.resize(20, 6));
         assert_eq!((row(&g, 0), row(&g, 1), row(&g, 2)), ("five".into(), "six".into(), "".into()));
         g.write("teen");
         assert_eq!(row(&g, 1), "sixteen");
+        // Oversized resize is rejected cleanly without disturbing existing text.
+        assert!(!g.resize(2048, 1024));
+        assert_eq!((g.size(), row(&g, 1)), ((20, 6), "sixteen".into()));
     }
 }

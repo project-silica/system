@@ -362,8 +362,8 @@ fn display(devices: &mut manager::Client<Channel, Handle>, note: Cap, grid: &mut
     let (mut d, columns, rows) = Display::new(open(devices, manager::Class::Display, note, DISPLAY_GONE)?)?;
     // A driver started again may have set another mode: the text
     // follows the display, rather than the display being given up.
-    if grid.size() != (columns, rows) {
-        grid.resize(columns, rows);
+    if grid.size() != (columns, rows) && !grid.resize(columns, rows) {
+        return None;
     }
     d.show(grid).then_some(d)
 }
@@ -415,9 +415,15 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     };
     // The grid is the display's size, or a serial terminal's.
     let first = open(&mut devices, manager::Class::Display, note.cap(), DISPLAY_GONE).and_then(Display::new);
-    let (display, grid) = match first {
-        Some((d, columns, rows)) => (Some(d), Grid::new(columns, rows)),
-        None => (None, Grid::new(80, 25)),
+    let (display, grid) = match first.and_then(|(d, columns, rows)| Grid::new(columns, rows).map(|g| (d, g))) {
+        Some((d, g)) => (Some(d), g),
+        None => match Grid::new(80, 25) {
+            Some(g) => (None, g),
+            None => {
+                println!("ERROR: console: no memory for the text grid");
+                return 1;
+            }
+        },
     };
     let keys = keyboard(&mut devices, note.cap());
     let port = console_port(&mut devices, note.cap());

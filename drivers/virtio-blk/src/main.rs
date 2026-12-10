@@ -23,6 +23,7 @@
 //! client, which sends them again to the next driver.
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 use silica_block::device::{Error, Info};
 use silica_block::service::{CLIENT, Completions, Refusal, Service, Ticket};
@@ -188,18 +189,20 @@ impl silica_block::service::Device for Disk {
                 Ok(Some((token, written))) => {
                     any = true;
                     let Some((ticket, _, wants)) = self.slots.get_mut(token as usize).and_then(Option::take) else { continue };
-                    // A read the device says it wrote less of than its data
-                    // and status would hand the client whatever its buffer
-                    // held before (virtio 1.2, 2.7.8.2: the device writes at
-                    // least `len` bytes): the device is not believed, and the
-                    // request goes to the driver started in its place.
-                    if u64::from(written) < wants {
+                    let status = self.status.shared().read8(token as usize);
+                    // A read the device says succeeded (`status == 0`) but wrote
+                    // less of than its data and status would hand the client
+                    // whatever its buffer held before (virtio 1.2, 2.7.8.2 & 5.2.6):
+                    // the device is not believed, and the request goes to the
+                    // driver started in its place. A failed read (`status != 0`)
+                    // writes only the 1-byte status, not the data buffer.
+                    if status == 0 && u64::from(written) < wants {
                         self.give_up(DeviceError::Protocol("the device completed a read without writing its data"));
                     }
                     self.free.push(token as u16);
                     done(
                         ticket,
-                        match self.status.shared().read8(token as usize) {
+                        match status {
                             0 => Ok(()),
                             2 => Err(Status::Invalid),
                             _ => Err(Status::Io),
@@ -244,7 +247,12 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     transport.config_interrupt(config_vector)?;
     // A processor idling for a completion sees the device write it, without
     // waiting for the interrupt to arrive (spec/ARCHITECTURE.md section 7).
-    if let Err(e) = queue.watch(&interrupt) {
+    // Only when the queue has its own vector: on a single-vector device,
+    // vector 0 also carries configuration/reset notifications that a watched
+    // interrupt would swallow when the used ring did not move.
+    if config_vector != 0
+        && let Err(e) = queue.watch(&interrupt)
+    {
         println!("virtio-blk: completions wait for the interrupt alone: {e:?}");
     }
     let config = transport.device_config().ok_or(DeviceError::Missing("the block device's configuration"))?;

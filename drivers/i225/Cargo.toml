@@ -1,0 +1,31 @@
+[package]
+name = "i225"
+description = "Intel I225-V / I225-LM / I226-V 2.5GbE network driver: silica.net.Device."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.silica]
+drivers = ["pci 8086:15f3", "pci 8086:15f2", "pci 8086:125c"]
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "i225"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-driver = { workspace = true }
+silica-net = { workspace = true }
+
+[features]
+harness = ["silica-driver/harness"]
+
+[lints]
+workspace = true

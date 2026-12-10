@@ -47,6 +47,17 @@ name = "console-grid"
 version = "0.0.0"
 
 [[package]]
+name = "devcheck"
+version = "0.0.0"
+dependencies = [
+ "silica-audio",
+ "silica-idl-rt",
+ "silica-input",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "devmgr"
 version = "0.0.0"
 dependencies = [
@@ -166,6 +177,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "hda"
+version = "0.0.0"
+dependencies = [
+ "silica-audio",
+ "silica-driver",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "hello"
 version = "0.0.0"
 dependencies = [
@@ -186,6 +208,15 @@ dependencies = [
 name = "httpd"
 version = "0.0.0"
 dependencies = [
+ "silica-net",
+ "silica-rt",
+]
+
+[[package]]
+name = "i225"
+version = "0.0.0"
+dependencies = [
+ "silica-driver",
  "silica-net",
  "silica-rt",
 ]
@@ -626,11 +657,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "virtio-gpu"
+version = "0.0.0"
+dependencies = [
+ "silica-driver",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "virtio-input"
 version = "0.0.0"
 dependencies = [
  "silica-driver",
  "silica-idl-rt",
+ "silica-input",
  "silica-protocols",
  "silica-rt",
 ]
@@ -659,6 +701,17 @@ name = "virtio-rogue"
 version = "0.0.0"
 dependencies = [
  "silica-driver",
+ "silica-rt",
+]
+
+[[package]]
+name = "virtio-sound"
+version = "0.0.0"
+dependencies = [
+ "silica-audio",
+ "silica-driver",
+ "silica-idl-rt",
+ "silica-protocols",
  "silica-rt",
 ]
 
@@ -724,6 +777,17 @@ version = "0.0.0"
 dependencies = [
  "silica-driver",
  "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "xhci"
+version = "0.0.0"
+dependencies = [
+ "silica-driver",
+ "silica-idl-rt",
+ "silica-input",
  "silica-protocols",
  "silica-rt",
 ]

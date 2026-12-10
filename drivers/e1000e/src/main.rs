@@ -20,6 +20,17 @@
 //!   added on transmit (IFCS), short frames padded (TCTL.PSP).
 //! - MSI-X: receive on entry 0, transmit on 1, everything else (the link)
 //!   on 2 (IVAR), or all three causes on entry 0 where fewer are granted.
+//!   Data vectors are throttled via `EITR` (~32.8 us, ~30.5 kIRQ/s max) while
+//!   the link/other vector is unthrottled (0); the first interrupt after idle
+//!   fires immediately so single-packet latency is unaffected.
+//! - Hardware offloads: TX TCP/UDP checksum (`OFFLOAD_CHECKSUM`) and TCP/IPv4
+//!   segmentation (`OFFLOAD_TCP4_SEGMENT`) via 82574L context + extended data
+//!   descriptors; RX IPv4 and TCP/UDP checksum verification via `RXCSUM`
+//!   (`IPOFLD | TUOFLD`), dropping frames with hardware-flagged `IPE`/`TCPE`
+//!   errors as `Status::Io` (when `IXSM` is clear and the matching `IPCS` /
+//!   `TCPCS` / `UDPCS` bit is set). `silica.net.Device` v3 carries only the
+//!   frame length in receive completions, so `netd` still verifies checksums
+//!   until the class protocol adds RX checksum-validated flags.
 //! - The Ethernet address is the one the device loaded from its NVM into
 //!   receive address 0 (RAL0/RAH0); without one the driver makes a locally
 //!   administered one from the device's identity and sets it there.
@@ -41,15 +52,19 @@
 //! `missed`, a look at the rings skipped as if the interrupt never came;
 //! `reset`, the device reset (CTRL.RST) as a transmit is handed over.
 //!
-//! Not yet: checksum and segmentation offloads, more than one queue pair,
-//! interrupt moderation (ITR), and a watched receive queue
-//! (`Interrupt::watch`).
+//! Not yet: more than one queue pair, RX checksum-validated completion flags
+//! (pending `silica.net.Device` protocol support), and a watched receive
+//! queue (`Interrupt::watch`).
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 
 #[cfg(feature = "harness")]
 use e1000e::DD;
-use e1000e::{DESC, RECEIVE_BYTES, RING, Ring, TX_EOP, TX_IFCS, TX_RS, receive};
+use e1000e::{
+    DESC, EITR, EITR_COUNT, EITR_DATA_US, ITR, RECEIVE_BYTES, RING, RXCSUM, RXCSUM_IPOFLD, RXCSUM_TUOFLD, Ring, TX_EOP, TX_IFCS, TX_RS,
+    eitr_interval, offload_bounds_ok, receive,
+};
 use silica_driver::dma::{self, Dma, DmaMemory, Shared};
 #[cfg(feature = "harness")]
 use silica_driver::inject::{self, Fault};
@@ -91,6 +106,7 @@ const TDBAH: usize = 0x3804;
 const TDLEN: usize = 0x3808;
 const TDH: usize = 0x3810;
 const TDT: usize = 0x3818;
+const TXDCTL: usize = 0x3828;
 const MTA: usize = 0x5200;
 const RAL0: usize = 0x5400;
 const RAH0: usize = 0x5404;
@@ -108,6 +124,7 @@ const RCTL_BAM: u32 = 1 << 15;
 const RCTL_SECRC: u32 = 1 << 26;
 const TCTL_EN: u32 = 1 << 1;
 const TCTL_PSP: u32 = 1 << 3;
+const TXDCTL_ENABLE: u32 = 1 << 25;
 /// Collision threshold 15, collision distance 63 (full duplex), as reset.
 const TCTL_CT_COLD: u32 = 0x0F << 4 | 0x3F << 12;
 /// Inter-packet gap for copper (IPGT 8, IPGR1 8, IPGR2 6).
@@ -134,6 +151,8 @@ const RESET_TIMEOUT_NS: u64 = 100_000_000;
 /// How long the NVM may take to load after a reset (Intel's own drivers
 /// wait 10 ms).
 const NVM_TIMEOUT_NS: u64 = 10_000_000;
+/// How long a TX queue disable (`TXDCTL.ENABLE`) may take to drain in-flight DMA.
+const QUEUE_TIMEOUT_NS: u64 = 10_000_000;
 
 fn now() -> u64 {
     silica_rt::clock().now()
@@ -158,6 +177,8 @@ struct Nic {
     #[cfg_attr(not(feature = "harness"), allow(dead_code))]
     rings: [DmaMemory; 2],
     info: Info,
+    /// Cached timestamp for the current submission batch (reset in `kick`).
+    batch_now: u64,
     _interrupts: Vec<Interrupt>,
     /// What an injected fault left the device doing.
     #[cfg(feature = "harness")]
@@ -209,9 +230,21 @@ impl Nic {
     /// while TCTL.EN is clear).
     fn drop_transmits(&mut self, done: &mut Completions<'_>) {
         let tctl = self.regs.read32(TCTL);
+        let txdctl = self.regs.read32(TXDCTL);
+        if tctl == u32::MAX || txdctl == u32::MAX {
+            self.give_up(DeviceError::Protocol("the registers read as all ones: the device is gone"));
+        }
         self.regs.write32(TCTL, tctl & !TCTL_EN);
-        // The write reaches the device before the ring is taken back.
+        self.regs.write32(TXDCTL, txdctl & !TXDCTL_ENABLE);
+        // The writes reach the device and in-flight TX DMA drains before the
+        // ring head/tail and descriptors are reset.
         let _ = self.regs.read32(STATUS);
+        if let Err(e) = silica_driver::settle(QUEUE_TIMEOUT_NS, "TXDCTL.ENABLE to clear", || match self.regs.read32(TXDCTL) {
+            u32::MAX => Err(DeviceError::Protocol("the registers read as all ones: the device is gone")),
+            v => Ok(v & TXDCTL_ENABLE == 0),
+        }) {
+            self.give_up(e);
+        }
         let mut dropped = 0;
         self.tx.drain(|ticket| {
             dropped += 1;
@@ -219,6 +252,7 @@ impl Nic {
         });
         self.regs.write32(TDH, 0);
         self.regs.write32(TDT, 0);
+        self.regs.write32(TXDCTL, txdctl);
         self.regs.write32(TCTL, tctl);
         if dropped != 0 {
             println!("e1000e: {dropped} frames dropped with the link");
@@ -256,10 +290,17 @@ impl silica_net::service::Device for Nic {
                 self.injected.unplugged = true;
             }
         }
+        let at = if self.batch_now != 0 {
+            self.batch_now
+        } else {
+            let t = now();
+            self.batch_now = t;
+            t
+        };
         match r.op {
             // The device writes the length back; the buffer is RECEIVE_BYTES
             // (the service checked the request has that many).
-            Op::Receive => self.rx.add(address, 0, 0, ticket, now()).then_some(()).ok_or(Refusal::Busy),
+            Op::Receive => self.rx.add(address, 0, 0, ticket, at).then_some(()).ok_or(Refusal::Busy),
             Op::Transmit => {
                 // With the link down nothing is sent: the frame is dropped at
                 // once, as a cable pulled drops it, rather than held for a
@@ -268,6 +309,9 @@ impl silica_net::service::Device for Nic {
                     return Err(Refusal::Fail(Status::Io));
                 }
                 let ok = if r.offload.checksum {
+                    if !offload_bounds_ok(r.length, r.offload.checksum_start, r.offload.checksum_offset, r.offload.header_bytes) {
+                        return Err(Refusal::Fail(Status::Invalid));
+                    }
                     self.tx.add_offload(
                         address,
                         r.length,
@@ -277,11 +321,11 @@ impl silica_net::service::Device for Nic {
                         r.offload.header_bytes,
                         r.offload.segment,
                         ticket,
-                        now(),
+                        at,
                     )
                 } else {
                     let length = u16::try_from(r.length).map_err(|_| Refusal::Fail(Status::Invalid))?;
-                    self.tx.add(address, length, TX_EOP | TX_IFCS | TX_RS, ticket, now())
+                    self.tx.add(address, length, TX_EOP | TX_IFCS | TX_RS, ticket, at)
                 };
                 if !ok {
                     return Err(Refusal::Busy);
@@ -314,6 +358,7 @@ impl silica_net::service::Device for Nic {
     }
 
     fn kick(&mut self) {
+        self.batch_now = 0;
         // Descriptors are written before the tail that hands them over.
         if self.rx.added || self.tx.added {
             dma::write_barrier();
@@ -350,6 +395,18 @@ impl silica_net::service::Device for Nic {
         };
         #[cfg(not(feature = "harness"))]
         let (missed, holding) = (false, false);
+        // Read clear-on-read ICR BEFORE draining rings and unmasking IMS: in
+        // single-vector mode `bits` carries `RX | TX | OTHER`, so reading ICR
+        // after unmasking IMS would wipe freshly latched RX/TX causes.
+        let check_link = if bits & OTHER != 0 {
+            let icr = self.regs.read32(ICR);
+            if icr == u32::MAX {
+                self.give_up(DeviceError::Protocol("the registers read as all ones: the device is gone"));
+            }
+            icr & (INT_LSC | INT_OTHER) != 0 || bits == OTHER
+        } else {
+            false
+        };
         while let Some(d) = if missed { None } else { self.rx.pop() } {
             match receive(&d) {
                 Ok(Ok(length)) => done(d.ticket, Ok(length)),
@@ -367,11 +424,7 @@ impl silica_net::service::Device for Nic {
         if unmask != 0 {
             self.regs.write32(IMS, unmask);
         }
-        if bits & OTHER != 0 {
-            // Reading the causes clears them; the link is what STATUS says.
-            if self.regs.read32(ICR) == u32::MAX {
-                self.give_up(DeviceError::Protocol("the registers read as all ones: the device is gone"));
-            }
+        if check_link {
             let up = self.link_up();
             if up != self.info.link_up {
                 self.info.link_up = up;
@@ -445,8 +498,15 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     // before the load is done, RAL/RAH hold nothing yet, and the driver
     // would replace the burned-in address with one of its own (82574
     // datasheet, EECD.AUTO_RD).
-    if silica_driver::settle(NVM_TIMEOUT_NS, "the NVM to load (EECD.AUTO_RD)", || Ok(regs.read32(EECD) & EECD_AUTO_RD != 0)).is_err() {
-        println!("e1000e: the NVM did not finish loading within 10 ms; its address may be missing");
+    match silica_driver::settle(NVM_TIMEOUT_NS, "the NVM to load (EECD.AUTO_RD)", || match regs.read32(EECD) {
+        u32::MAX => Err(DeviceError::Protocol("the registers read as all ones: the device is gone")),
+        v => Ok(v & EECD_AUTO_RD != 0),
+    }) {
+        Ok(()) => {}
+        Err(DeviceError::Timeout(_)) => {
+            println!("e1000e: the NVM did not finish loading within 10 ms; its address may be missing");
+        }
+        Err(e) => return Err(e),
     }
     // The Ethernet address: the NVM's, or one made from the device's identity.
     let (low, high) = (regs.read32(RAL0), regs.read32(RAH0));
@@ -495,6 +555,23 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     // frame while the driver is still taking the last ones.
     regs.write32(EIAC, INT_RXQ0 | INT_TXQ0);
     regs.write32(IAM, INT_RXQ0 | INT_TXQ0);
+    // Interrupt moderation (82574L datasheet §10.2.4.1, §10.2.4.9): clear
+    // legacy ITR (this driver uses MSI-X exclusively) and set EITR on data
+    // vectors to ~32.8 us (~30.5 kIRQ/s max) while keeping Link/Other at 0.
+    regs.write32(ITR, 0);
+    let data_eitr = eitr_interval(EITR_DATA_US);
+    if entries >= 3 {
+        regs.write32(EITR, data_eitr);
+        regs.write32(EITR + 4, data_eitr);
+        for v in 2..EITR_COUNT {
+            regs.write32(EITR + 4 * v, 0);
+        }
+    } else {
+        regs.write32(EITR, data_eitr);
+        for v in 1..EITR_COUNT {
+            regs.write32(EITR + 4 * v, 0);
+        }
+    }
 
     // The rings, then the queues on.
     let (rx_memory, rx) = ring(&dma)?;
@@ -510,6 +587,8 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     regs.write32(RDTR, 0);
     regs.write32(TIPG, TIPG_COPPER);
     regs.write32(TCTL, TCTL_EN | TCTL_PSP | TCTL_CT_COLD);
+    // Enable hardware IPv4 and TCP/UDP RX checksum verification before RX is on.
+    regs.write32(RXCSUM, RXCSUM_IPOFLD | RXCSUM_TUOFLD);
     regs.write32(RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
     regs.write32(IMS, INT_RXQ0 | INT_TXQ0 | INT_OTHER | INT_LSC);
 
@@ -527,6 +606,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         rx,
         tx,
         rings: [rx_memory, tx_memory],
+        batch_now: 0,
         _interrupts: interrupts,
         #[cfg(feature = "harness")]
         injected: Injected::default(),

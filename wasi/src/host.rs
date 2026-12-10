@@ -21,7 +21,7 @@ use silica_protocols::fs::file::{self as file, Error as FileError};
 use silica_rt::ipc::{Channel, Handle};
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, Wait};
-use silica_wasm::{Machine, Module, Trap};
+use silica_wasm::{Machine, Module, Trap, ValType};
 
 type Dir = dir::Client<Channel, Handle>;
 type File = file::Client<Channel, Handle>;
@@ -32,6 +32,10 @@ type Held = (Rc<RefCell<Dir>>, u8);
 
 /// The most a message carries of a file's bytes.
 const CHUNK: usize = 4096;
+/// Maximum live resource handles a program may hold at once.
+const MAX_HANDLES: usize = 4096;
+/// Maximum pollables accepted by a single `poll` call.
+const MAX_POLL: usize = 1024;
 /// The directory service's scopes.
 const READ: u32 = 1;
 const WRITE: u32 = 2;
@@ -297,6 +301,37 @@ fn function(module: &str, name: &str) -> Result<F, &'static str> {
     })
 }
 
+/// The exact core WebAssembly signature `(params, results)` that the
+/// canonical ABI lowers each WASI 0.2 function to.
+fn signature(f: F) -> (&'static [ValType], &'static [ValType]) {
+    use F::*;
+    use ValType::{I32, I64};
+    match f {
+        ReadViaStream | WriteViaStream => (&[I32, I64, I32], &[]),
+        AppendViaStream | GetType | GetFlags | Stat | ReadDirectory | ReadDirectoryEntry | Sync | MetadataHash | FilesystemErrorCode
+        | CheckWrite | OutFlush | ErrorToDebugString => (&[I32, I32], &[]),
+        StatAt | MetadataHashAt => (&[I32, I32, I32, I32, I32], &[]),
+        OpenAt => (&[I32, I32, I32, I32, I32, I32, I32], &[]),
+        Read => (&[I32, I64, I64, I32], &[]),
+        Write => (&[I32, I32, I32, I64, I32], &[]),
+        CreateDirectoryAt | RemoveDirectoryAt | UnlinkFileAt => (&[I32, I32, I32, I32], &[]),
+        RenameAt => (&[I32, I32, I32, I32, I32, I32, I32], &[]),
+        SetSize => (&[I32, I64, I32], &[]),
+        IsSameObject => (&[I32, I32], &[I32]),
+        DropDescriptor | DropDirStream | DropIn | DropOut | DropError | DropPollable | PollableBlock | Exit | DropTerminal => (&[I32], &[]),
+        GetDirectories | WallNow | WallResolution | InsecureSeed | GetEnvironment | GetArguments | InitialCwd | NoTerminal => (&[I32], &[]),
+        InRead | InSkip | WriteZeroes => (&[I32, I64, I32], &[]),
+        InSubscribe | OutSubscribe | PollableReady => (&[I32], &[I32]),
+        OutWrite => (&[I32, I32, I32, I32], &[]),
+        Poll => (&[I32, I32, I32], &[]),
+        MonotonicNow | MonotonicResolution | RandomU64 => (&[], &[I64]),
+        SubscribeInstant | SubscribeDuration => (&[I64], &[I32]),
+        RandomBytes => (&[I64, I32], &[]),
+        GetStdin | GetStdout | GetStderr => (&[], &[I32]),
+        Missing => (&[], &[]),
+    }
+}
+
 /// A path's names, walked from a directory: never above it, never from
 /// anywhere else.
 fn names(path: &str) -> Result<Vec<&str>, u8> {
@@ -323,6 +358,9 @@ pub struct Host {
     preopens: Vec<(u32, String)>,
     args: Vec<String>,
     realloc: Option<u32>,
+    /// True while invoking the program's `cabi_realloc`: reentrant WASI
+    /// host calls are forbidden by the canonical ABI.
+    in_alloc: bool,
     /// What standard output and error hold of a line not yet ended.
     line: Vec<u8>,
     /// What failed last, for a trap's message.
@@ -335,22 +373,36 @@ impl Host {
     pub fn new(module: &Module, name: &str) -> Host {
         let mut funcs = Vec::new();
         let mut missing = Vec::new();
-        for i in &module.imports {
+        for (idx, i) in module.imports.iter().enumerate() {
             match function(&i.module, &i.name) {
-                Ok(f) => funcs.push(f),
+                Ok(f) => {
+                    let (params, results) = signature(f);
+                    let ty = module.func_type(idx as u32);
+                    if ty.params.as_slice() == params && ty.results.as_slice() == results {
+                        funcs.push(f);
+                    } else {
+                        funcs.push(F::Missing);
+                        missing.push((format!("{}#{}", i.module, i.name), "import signature does not match WASI 0.2"));
+                    }
+                }
                 Err(why) => {
                     funcs.push(F::Missing);
                     missing.push((format!("{}#{}", i.module, i.name), why));
                 }
             }
         }
+        let realloc = module.export_func("cabi_realloc").filter(|&f| {
+            let ty = module.func_type(f);
+            ty.params.as_slice() == [ValType::I32; 4] && ty.results.as_slice() == [ValType::I32]
+        });
         let mut h = Host {
             funcs,
             missing,
             res: Vec::new(),
             preopens: Vec::new(),
             args: Vec::new(),
-            realloc: module.export_func("cabi_realloc"),
+            realloc,
+            in_alloc: false,
             line: Vec::new(),
             why: String::new(),
             note: None,
@@ -373,8 +425,9 @@ impl Host {
                 // say it, so a program is refused at open, as WASI says.
                 let flags = if parts.next() == Some("r") { FLAG_READ } else { FLAG_READ | FLAG_WRITE | FLAG_MUTATE_DIRECTORY };
                 let d = Dir::from(Channel::new(Cap(slots::FIRST_GRANT + g)));
-                let handle = h.add(Res::Dir { d: Rc::new(RefCell::new(d)), flags });
-                h.preopens.push((handle, String::from(n)));
+                if let Ok(handle) = h.add(Res::Dir { d: Rc::new(RefCell::new(d)), flags }) {
+                    h.preopens.push((handle, String::from(n)));
+                }
             }
         }
         h
@@ -399,13 +452,17 @@ impl Host {
         }
     }
 
-    fn add(&mut self, r: Res) -> u32 {
+    fn add(&mut self, r: Res) -> Result<u32, Trap> {
         if let Some(i) = self.res.iter().position(Option::is_none) {
             self.res[i] = Some(r);
-            return i as u32 + 1;
+            return Ok(i as u32 + 1);
         }
+        if self.res.len() >= MAX_HANDLES {
+            return Err(self.refuse("too many open handles"));
+        }
+        self.res.try_reserve(1).map_err(|_| self.refuse("too many open handles"))?;
         self.res.push(Some(r));
-        self.res.len() as u32
+        Ok(self.res.len() as u32)
     }
 
     fn get(&mut self, h: u64) -> Result<&mut Res, Trap> {
@@ -436,7 +493,14 @@ impl Host {
             return Ok(align);
         }
         let Some(f) = self.realloc else { return Err(self.refuse("the program exports no cabi_realloc to return a list in")) };
-        let r = m.invoke(self, f, &[0, 0, align as u64, n as u64])?;
+        if self.in_alloc {
+            self.why = String::from("reentrant host call inside cabi_realloc");
+            return Err(Trap::StackExhausted);
+        }
+        self.in_alloc = true;
+        let r = m.invoke(self, f, &[0, 0, align as u64, n as u64]);
+        self.in_alloc = false;
+        let r = r?;
         let p = r.first().copied().unwrap_or(0) as u32;
         // What it gave must be its memory.
         m.bytes(p, n)?;
@@ -492,13 +556,13 @@ impl Host {
 
     /// The directory `path` is in, from descriptor `h`, and its last name.
     fn at(&mut self, m: &Machine, h: u64, p: u64, n: u64) -> Result<Result<Place, u8>, Trap> {
-        let path = String::from(self.string(m, p, n)?);
+        let path = self.string(m, p, n)?;
         let d = match self.dir(h)? {
             Ok(d) => d,
             Err(e) => return Ok(Err(e)),
         };
         Ok((|| {
-            let names = names(&path)?;
+            let names = names(path)?;
             let Some((last, parents)) = names.split_last() else { return Err(code::INVALID) };
             Ok((Self::walk(&d, parents)?, String::from(*last)))
         })())
@@ -514,7 +578,7 @@ impl Host {
     }
 
     fn open_at(&mut self, m: &Machine, h: u64, p: u64, n: u64, open: u32, flags: u8) -> Result<Result<u32, u8>, Trap> {
-        let path = String::from(self.string(m, p, n)?);
+        let path = self.string(m, p, n)?;
         let (d, held) = match self.dir_flags(h)? {
             Ok(d) => d,
             Err(e) => return Ok(Err(e)),
@@ -529,7 +593,7 @@ impl Host {
         }
         let flags = flags & held;
         let r = (|| -> Result<Res, u8> {
-            let names = names(&path)?;
+            let names = names(path)?;
             let Some((last, parents)) = names.split_last() else {
                 // The directory itself: another handle to it.
                 if open & (OPEN_CREATE | OPEN_EXCLUSIVE) != 0 {
@@ -569,7 +633,10 @@ impl Host {
             }
             Ok(Res::File { f: Rc::new(RefCell::new(f)), flags })
         })();
-        Ok(r.map(|r| self.add(r)))
+        match r {
+            Ok(res) => Ok(Ok(self.add(res)?)),
+            Err(e) => Ok(Err(e)),
+        }
     }
 
     /// `descriptor-stat` for descriptor `r`: its type, size and time.
@@ -632,7 +699,7 @@ impl Host {
             In::File { f, at } => match f.borrow_mut().read(*at, len.min(CHUNK as u64) as u32) {
                 Ok(r) if r.data.is_empty() && len > 0 => Ok(None),
                 Ok(r) => {
-                    *at += r.data.len() as u64;
+                    *at = at.saturating_add(r.data.len() as u64);
                     Ok(Some(r.data.to_vec()))
                 }
                 Err(e) => Err(format!("reading a file: error-code {}", file_code(e))),
@@ -645,14 +712,16 @@ impl Host {
         let Res::Out(o) = self.get(h)? else { return Err(self.refuse("a handle that is not an output-stream")) };
         match o {
             Out::Log => {
-                self.line.extend_from_slice(bytes);
-                while let Some(i) = self.line.iter().position(|&b| b == b'\n') {
-                    let rest = self.line.split_off(i + 1);
-                    let line = core::mem::replace(&mut self.line, rest);
-                    print(&line);
-                }
-                if self.line.len() > 4096 {
-                    self.flush();
+                for chunk in bytes.chunks(CHUNK) {
+                    self.line.extend_from_slice(chunk);
+                    while let Some(i) = self.line.iter().position(|&b| b == b'\n') {
+                        let rest = self.line.split_off(i + 1);
+                        let line = core::mem::replace(&mut self.line, rest);
+                        print(&line);
+                    }
+                    if self.line.len() > CHUNK {
+                        self.flush();
+                    }
                 }
                 Ok(Ok(()))
             }
@@ -666,7 +735,7 @@ impl Host {
                 }
                 for chunk in bytes.chunks(CHUNK) {
                     match f.write(*at, chunk) {
-                        Ok(r) if r.written as usize == chunk.len() => *at += chunk.len() as u64,
+                        Ok(r) if r.written as usize == chunk.len() => *at = at.saturating_add(chunk.len() as u64),
                         Ok(_) => return Ok(Err(String::from("writing a file: a short write"))),
                         Err(e) => return Ok(Err(format!("writing a file: error-code {}", file_code(e)))),
                     }
@@ -676,25 +745,15 @@ impl Host {
         }
     }
 
-    /// A stream's failure, written at `at` as `stream-error`'s
-    /// `last-operation-failed`, or `closed` when `why` is `None`.
-    fn stream_error(&mut self, m: &mut Machine, at: u32, why: Option<String>) -> Result<(), Trap> {
-        match why {
-            Some(w) => {
-                let e = self.add(Res::Error(w));
-                put8(m, at, 0)?;
-                m.write_u32(at + 4, e)
-            }
-            None => put8(m, at, 1),
-        }
-    }
-
     fn sleep_until(&mut self, t: u64) {
+        if monotonic() >= t {
+            return;
+        }
         if self.note.is_none() {
             self.note = silica_rt::mem::Object::new(silica_rt::sys::ObjectType::Notification, 0).ok();
         }
         let Some(note) = &self.note else { return };
-        while silica_rt::clock().now() < t {
+        while monotonic() < t {
             let _ = sys::recv(note.cap(), Wait::Until(t.max(2)));
         }
     }
@@ -709,90 +768,134 @@ impl Host {
         align: u32,
         mut put: impl FnMut(&mut Self, &mut Machine, usize, u32) -> Result<(), Trap>,
     ) -> Result<u32, Trap> {
-        let total = (n as u32).checked_mul(size).ok_or(Trap::MemoryOutOfBounds)?;
+        let count = u32::try_from(n).map_err(|_| Trap::MemoryOutOfBounds)?;
+        let total = count.checked_mul(size).ok_or(Trap::MemoryOutOfBounds)?;
         let base = self.alloc(m, total, align)?;
         for i in 0..n {
-            put(self, m, i, base + i as u32 * size)?;
+            let off = (i as u32).checked_mul(size).and_then(|o| base.checked_add(o)).ok_or(Trap::MemoryOutOfBounds)?;
+            put(self, m, i, off)?;
         }
         Ok(base)
     }
 }
 
-fn put8(m: &mut Machine, at: u32, v: u8) -> Result<(), Trap> {
-    m.bytes_mut(at, 1)?[0] = v;
-    Ok(())
+/// A bounds-checked slice of guest linear memory for writing a lowered ABI
+/// return or record struct without `u32` offset overflow.
+struct Put<'a>(&'a mut [u8]);
+
+impl<'a> Put<'a> {
+    fn at(m: &'a mut Machine, base: u32, size: u32) -> Result<Self, Trap> {
+        Ok(Self(m.bytes_mut(base, size)?))
+    }
+
+    fn zero(&mut self) {
+        self.0.fill(0);
+    }
+
+    fn u8(&mut self, off: usize, v: u8) {
+        self.0[off] = v;
+    }
+
+    fn u32(&mut self, off: usize, v: u32) {
+        self.0[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn u64(&mut self, off: usize, v: u64) {
+        self.0[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// A stream's failure, written at `off` as `stream-error`'s
+/// `last-operation-failed`, or `closed` when `err` is `None`.
+fn put_stream_error(p: &mut Put<'_>, off: usize, err: Option<u32>) {
+    match err {
+        Some(e) => {
+            p.u8(off, 0);
+            p.u32(off + 4, e);
+        }
+        None => p.u8(off, 1),
+    }
 }
 
 /// `result<_, error-code>` at `at`.
 fn put_unit(m: &mut Machine, at: u32, r: Result<(), u8>) -> Result<(), Trap> {
+    let mut p = Put::at(m, at, 2)?;
     match r {
-        Ok(()) => put8(m, at, 0),
+        Ok(()) => p.u8(0, 0),
         Err(e) => {
-            put8(m, at, 1)?;
-            put8(m, at + 1, e)
+            p.u8(0, 1);
+            p.u8(1, e);
         }
     }
+    Ok(())
 }
 
 /// `result<T, error-code>` at `at` for a 4-byte `T` (a handle).
 fn put_u32(m: &mut Machine, at: u32, r: Result<u32, u8>) -> Result<(), Trap> {
+    let mut p = Put::at(m, at, 8)?;
     match r {
         Ok(v) => {
-            put8(m, at, 0)?;
-            m.write_u32(at + 4, v)
+            p.u8(0, 0);
+            p.u32(4, v);
         }
         Err(e) => {
-            put8(m, at, 1)?;
-            put8(m, at + 4, e)
+            p.u8(0, 1);
+            p.u8(4, e);
         }
     }
+    Ok(())
 }
 
 /// `result<T, error-code>` at `at` for an 8-byte `T`.
 fn put_u64(m: &mut Machine, at: u32, r: Result<u64, u8>) -> Result<(), Trap> {
+    let mut p = Put::at(m, at, 16)?;
     match r {
         Ok(v) => {
-            put8(m, at, 0)?;
-            m.write_u64(at + 8, v)
+            p.u8(0, 0);
+            p.u64(8, v);
         }
         Err(e) => {
-            put8(m, at, 1)?;
-            put8(m, at + 8, e)
+            p.u8(0, 1);
+            p.u8(8, e);
         }
     }
+    Ok(())
 }
 
 /// `result<u8-sized T, error-code>` at `at`.
 fn put_byte(m: &mut Machine, at: u32, r: Result<u8, u8>) -> Result<(), Trap> {
+    let mut p = Put::at(m, at, 2)?;
     let (d, v) = match r {
         Ok(v) => (0, v),
         Err(e) => (1, e),
     };
-    put8(m, at, d)?;
-    put8(m, at + 1, v)
+    p.u8(0, d);
+    p.u8(1, v);
+    Ok(())
 }
 
 /// `result<descriptor-stat, error-code>` at `at`: the type, one link, the
 /// size, and the time of the last change (no access or status times).
 fn put_stat(m: &mut Machine, at: u32, r: Result<(u8, u64, u64), u8>) -> Result<(), Trap> {
+    let mut p = Put::at(m, at, 104)?;
     match r {
         Ok((t, size, modified)) => {
-            m.bytes_mut(at, 104)?.fill(0);
-            put8(m, at, 0)?;
-            let s = at + 8;
-            put8(m, s, t)?;
-            m.write_u64(s + 8, 1)?;
-            m.write_u64(s + 16, size)?;
+            p.zero();
+            p.u8(0, 0);
+            p.u8(8, t);
+            p.u64(16, 1);
+            p.u64(24, size);
             // data-modification-timestamp: some(datetime).
-            put8(m, s + 48, 1)?;
-            m.write_u64(s + 56, modified / 1_000_000_000)?;
-            m.write_u32(s + 64, (modified % 1_000_000_000) as u32)
+            p.u8(56, 1);
+            p.u64(64, modified / 1_000_000_000);
+            p.u32(72, (modified % 1_000_000_000) as u32);
         }
         Err(e) => {
-            put8(m, at, 1)?;
-            put8(m, at + 8, e)
+            p.u8(0, 1);
+            p.u8(8, e);
         }
     }
+    Ok(())
 }
 
 /// A line, its end with it, to the log.
@@ -809,6 +912,10 @@ fn monotonic() -> u64 {
 
 impl silica_wasm::Host for Host {
     fn call(&mut self, m: &mut Machine, import: u32, a: &[u64], out: &mut [u64]) -> Result<(), Trap> {
+        if self.in_alloc {
+            self.why = String::from("reentrant host call inside cabi_realloc");
+            return Err(Trap::StackExhausted);
+        }
         let f = self.funcs.get(import as usize).copied().unwrap_or(F::Missing);
         let arg = |i: usize| a.get(i).copied().unwrap_or(0);
         // The result pointer: the last argument, where there is one.
@@ -824,12 +931,15 @@ impl silica_wasm::Host for Host {
                 let pre = self.preopens.clone();
                 let base = self.records(m, pre.len(), 12, 4, |h, m, i, at| {
                     let (s, n) = h.list(m, pre[i].1.as_bytes())?;
-                    m.write_u32(at, pre[i].0)?;
-                    m.write_u32(at + 4, s)?;
-                    m.write_u32(at + 8, n)
+                    let mut p = Put::at(m, at, 12)?;
+                    p.u32(0, pre[i].0);
+                    p.u32(4, s);
+                    p.u32(8, n);
+                    Ok(())
                 })?;
-                m.write_u32(ret, base)?;
-                m.write_u32(ret + 4, pre.len() as u32)?;
+                let mut p = Put::at(m, ret, 8)?;
+                p.u32(0, base);
+                p.u32(4, pre.len() as u32);
             }
             OpenAt => {
                 let r = self.open_at(m, arg(0), arg(2), arg(3), arg(4) as u32, arg(5) as u8)?;
@@ -842,7 +952,7 @@ impl silica_wasm::Host for Host {
                         ReadViaStream => Res::In(In::File { f: file, at: arg(1) }),
                         WriteViaStream => Res::Out(Out::File { f: file, at: arg(1), append: false }),
                         _ => Res::Out(Out::File { f: file, at: 0, append: true }),
-                    })),
+                    })?),
                     Err(e) => Err(e),
                 };
                 put_u32(m, ret, r)?;
@@ -880,69 +990,80 @@ impl silica_wasm::Host for Host {
                 };
                 match r {
                     Ok(data) => {
-                        let (p, n) = self.list(m, &data)?;
-                        put8(m, ret, 0)?;
-                        m.write_u32(ret + 4, p)?;
-                        m.write_u32(ret + 8, n)?;
-                        put8(m, ret + 12, ((n as u64) < arg(1).min(CHUNK as u64)) as u8)?;
+                        let (ptr, n) = self.list(m, &data)?;
+                        let mut p = Put::at(m, ret, 16)?;
+                        p.u8(0, 0);
+                        p.u32(4, ptr);
+                        p.u32(8, n);
+                        p.u8(12, ((n as u64) < arg(1).min(CHUNK as u64)) as u8);
                     }
                     Err(e) => {
-                        put8(m, ret, 1)?;
-                        put8(m, ret + 4, e)?;
+                        let mut p = Put::at(m, ret, 16)?;
+                        p.u8(0, 1);
+                        p.u8(4, e);
                     }
                 }
             }
             Write => {
-                let data = m.bytes(arg(1) as u32, arg(2) as u32)?.to_vec();
-                let r = match self.file(arg(0), FLAG_WRITE)? {
-                    Ok(f) => {
-                        let mut f = f.borrow_mut();
-                        let mut done = 0u64;
-                        let mut r = Ok(0);
-                        for chunk in data.chunks(CHUNK) {
-                            match f.write(arg(3) + done, chunk) {
-                                Ok(w) => {
-                                    done += w.written as u64;
-                                    r = Ok(done);
-                                    if (w.written as usize) < chunk.len() {
+                let r = {
+                    let data = m.bytes(arg(1) as u32, arg(2) as u32)?;
+                    match self.file(arg(0), FLAG_WRITE)? {
+                        Ok(f) => {
+                            let mut f = f.borrow_mut();
+                            let mut done = 0u64;
+                            let mut r = Ok(0);
+                            for chunk in data.chunks(CHUNK) {
+                                let Some(off) = arg(3).checked_add(done) else {
+                                    r = if done > 0 { Ok(done) } else { Err(code::INVALID) };
+                                    break;
+                                };
+                                match f.write(off, chunk) {
+                                    Ok(w) => {
+                                        done += w.written as u64;
+                                        r = Ok(done);
+                                        if (w.written as usize) < chunk.len() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        r = if done > 0 { Ok(done) } else { Err(file_code(e)) };
                                         break;
                                     }
                                 }
-                                Err(e) => {
-                                    r = if done > 0 { Ok(done) } else { Err(file_code(e)) };
-                                    break;
-                                }
                             }
+                            r
                         }
-                        r
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
                 };
                 put_u64(m, ret, r)?;
             }
             ReadDirectory => {
                 let r = match self.dir(arg(0))? {
-                    Ok(d) => Ok(self.add(Res::DirStream { d, cursor: 0, done: false, pending: VecDeque::new() })),
+                    Ok(d) => Ok(self.add(Res::DirStream { d, cursor: 0, done: false, pending: VecDeque::new() })?),
                     Err(e) => Err(e),
                 };
                 put_u32(m, ret, r)?;
             }
             ReadDirectoryEntry => match self.next_entry(arg(0))? {
                 Ok(Some((t, name))) => {
-                    let (p, n) = self.list(m, name.as_bytes())?;
-                    put8(m, ret, 0)?;
-                    put8(m, ret + 4, 1)?;
-                    put8(m, ret + 8, t)?;
-                    m.write_u32(ret + 12, p)?;
-                    m.write_u32(ret + 16, n)?;
+                    let (ptr, n) = self.list(m, name.as_bytes())?;
+                    let mut p = Put::at(m, ret, 20)?;
+                    p.u8(0, 0);
+                    p.u8(4, 1);
+                    p.u8(8, t);
+                    p.u32(12, ptr);
+                    p.u32(16, n);
                 }
                 Ok(None) => {
-                    put8(m, ret, 0)?;
-                    put8(m, ret + 4, 0)?;
+                    let mut p = Put::at(m, ret, 20)?;
+                    p.u8(0, 0);
+                    p.u8(4, 0);
                 }
                 Err(e) => {
-                    put8(m, ret, 1)?;
-                    put8(m, ret + 4, e)?;
+                    let mut p = Put::at(m, ret, 20)?;
+                    p.u8(0, 1);
+                    p.u8(4, e);
                 }
             },
             CreateDirectoryAt | RemoveDirectoryAt | UnlinkFileAt => {
@@ -1038,78 +1159,121 @@ impl silica_wasm::Host for Host {
                 let Res::Error(w) = self.get(arg(0))? else { return Err(self.refuse("a handle that is not an error")) };
                 // "error-code N": the code it carries.
                 let c = w.rsplit_once("error-code ").and_then(|(_, n)| n.parse::<u8>().ok());
+                let mut p = Put::at(m, ret, 2)?;
                 match c {
                     Some(c) => {
-                        put8(m, ret, 1)?;
-                        put8(m, ret + 1, c)?;
+                        p.u8(0, 1);
+                        p.u8(1, c);
                     }
-                    None => put8(m, ret, 0)?,
+                    None => p.u8(0, 0),
                 }
             }
             InRead => match self.read_in(arg(0), arg(1))? {
                 Ok(Some(data)) => {
-                    let (p, n) = self.list(m, &data)?;
-                    put8(m, ret, 0)?;
-                    m.write_u32(ret + 4, p)?;
-                    m.write_u32(ret + 8, n)?;
+                    let (ptr, n) = self.list(m, &data)?;
+                    let mut p = Put::at(m, ret, 12)?;
+                    p.u8(0, 0);
+                    p.u32(4, ptr);
+                    p.u32(8, n);
                 }
                 Ok(None) => {
-                    put8(m, ret, 1)?;
-                    self.stream_error(m, ret + 4, None)?;
+                    let mut p = Put::at(m, ret, 12)?;
+                    p.u8(0, 1);
+                    put_stream_error(&mut p, 4, None);
                 }
                 Err(w) => {
-                    put8(m, ret, 1)?;
-                    self.stream_error(m, ret + 4, Some(w))?;
+                    let e = self.add(Res::Error(w))?;
+                    let mut p = Put::at(m, ret, 12)?;
+                    p.u8(0, 1);
+                    put_stream_error(&mut p, 4, Some(e));
                 }
             },
             InSkip => match self.read_in(arg(0), arg(1))? {
                 Ok(Some(data)) => {
-                    put8(m, ret, 0)?;
-                    m.write_u64(ret + 8, data.len() as u64)?;
+                    let mut p = Put::at(m, ret, 16)?;
+                    p.u8(0, 0);
+                    p.u64(8, data.len() as u64);
                 }
                 Ok(None) => {
-                    put8(m, ret, 1)?;
-                    self.stream_error(m, ret + 8, None)?;
+                    let mut p = Put::at(m, ret, 16)?;
+                    p.u8(0, 1);
+                    put_stream_error(&mut p, 8, None);
                 }
                 Err(w) => {
-                    put8(m, ret, 1)?;
-                    self.stream_error(m, ret + 8, Some(w))?;
+                    let e = self.add(Res::Error(w))?;
+                    let mut p = Put::at(m, ret, 16)?;
+                    p.u8(0, 1);
+                    put_stream_error(&mut p, 8, Some(e));
                 }
             },
             InSubscribe | OutSubscribe => {
                 // Files and the log are always ready.
                 self.get(arg(0))?;
-                out[0] = self.add(Res::Pollable(0)) as u64;
+                out[0] = self.add(Res::Pollable(0))? as u64;
             }
             CheckWrite => {
                 self.get(arg(0))?;
-                put8(m, ret, 0)?;
-                m.write_u64(ret + 8, 1 << 20)?;
+                let mut p = Put::at(m, ret, 16)?;
+                p.u8(0, 0);
+                p.u64(8, 1 << 20);
             }
-            OutWrite | WriteZeroes => {
-                let data = if f == OutWrite {
-                    m.bytes(arg(1) as u32, arg(2) as u32)?.to_vec()
-                } else {
-                    alloc::vec![0u8; arg(1).min(1 << 24) as usize]
+            OutWrite => {
+                let res = {
+                    let data = m.bytes(arg(1) as u32, arg(2) as u32)?;
+                    self.write_out(arg(0), data)?
                 };
-                match self.write_out(arg(0), &data)? {
-                    Ok(()) => put8(m, ret, 0)?,
+                match res {
+                    Ok(()) => {
+                        let mut p = Put::at(m, ret, 12)?;
+                        p.u8(0, 0);
+                    }
                     Err(w) => {
-                        put8(m, ret, 1)?;
-                        self.stream_error(m, ret + 4, Some(w))?;
+                        let e = self.add(Res::Error(w))?;
+                        let mut p = Put::at(m, ret, 12)?;
+                        p.u8(0, 1);
+                        put_stream_error(&mut p, 4, Some(e));
+                    }
+                }
+            }
+            WriteZeroes => {
+                static ZEROES: [u8; CHUNK] = [0; CHUNK];
+                let mut left = arg(1).min(1 << 24) as usize;
+                let mut res = if left == 0 { self.write_out(arg(0), &[])? } else { Ok(()) };
+                while left > 0 {
+                    let n = left.min(CHUNK);
+                    match self.write_out(arg(0), &ZEROES[..n])? {
+                        Ok(()) => left -= n,
+                        Err(w) => {
+                            res = Err(w);
+                            break;
+                        }
+                    }
+                }
+                match res {
+                    Ok(()) => {
+                        let mut p = Put::at(m, ret, 12)?;
+                        p.u8(0, 0);
+                    }
+                    Err(w) => {
+                        let e = self.add(Res::Error(w))?;
+                        let mut p = Put::at(m, ret, 12)?;
+                        p.u8(0, 1);
+                        put_stream_error(&mut p, 4, Some(e));
                     }
                 }
             }
             OutFlush => {
                 self.get(arg(0))?;
-                put8(m, ret, 0)?;
+                let mut p = Put::at(m, ret, 12)?;
+                p.u8(0, 0);
             }
             ErrorToDebugString => {
                 let Res::Error(w) = self.get(arg(0))? else { return Err(self.refuse("a handle that is not an error")) };
                 let w = w.clone();
-                let (p, n) = self.list(m, w.as_bytes())?;
-                m.write_u32(ret, p)?;
-                m.write_u32(ret + 4, n)?;
+                let (ptr, n) = self.list(m, w.as_bytes())?;
+                let mut p = Put::at(m, ret, 8)?;
+                p.u32(0, ptr);
+                p.u32(4, n);
             }
             PollableReady => {
                 let Res::Pollable(t) = self.get(arg(0))? else { return Err(self.refuse("a handle that is not a pollable")) };
@@ -1122,76 +1286,105 @@ impl silica_wasm::Host for Host {
             }
             Poll => {
                 let (p, n) = (arg(0) as u32, arg(1) as u32);
-                let mut until = Vec::new();
-                for i in 0..n {
-                    let h = m.read_u32(p.wrapping_add(i.wrapping_mul(4)))?;
-                    let Res::Pollable(t) = self.get(h as u64)? else { return Err(self.refuse("a handle that is not a pollable")) };
-                    until.push(*t);
-                }
-                if until.is_empty() {
+                if n == 0 {
                     return Err(self.refuse("poll of nothing"));
+                }
+                if n as usize > MAX_POLL {
+                    return Err(self.refuse("poll list too large"));
+                }
+                let byte_len = n.checked_mul(4).ok_or(Trap::MemoryOutOfBounds)?;
+                let mut until = Vec::new();
+                until.try_reserve_exact(n as usize).map_err(|_| self.refuse("out of memory in poll"))?;
+                {
+                    let raw = m.bytes(p, byte_len)?;
+                    for chunk in raw.as_chunks::<4>().0 {
+                        let h = u32::from_le_bytes(*chunk);
+                        let Res::Pollable(t) = self.get(h as u64)? else { return Err(self.refuse("a handle that is not a pollable")) };
+                        until.push(*t);
+                    }
                 }
                 let first = until.iter().copied().min().unwrap_or(0);
                 self.sleep_until(first);
                 let now = monotonic();
-                let ready: Vec<u32> = (0..n).filter(|&i| until[i as usize] <= now).collect();
+                let mut ready = Vec::new();
+                ready.try_reserve_exact(until.len()).map_err(|_| self.refuse("out of memory in poll"))?;
+                for (i, &t) in until.iter().enumerate() {
+                    if t <= now {
+                        ready.push(i as u32);
+                    }
+                }
                 let base = self.records(m, ready.len(), 4, 4, |_, m, i, at| m.write_u32(at, ready[i]))?;
-                m.write_u32(ret, base)?;
-                m.write_u32(ret + 4, ready.len() as u32)?;
+                let mut r = Put::at(m, ret, 8)?;
+                r.u32(0, base);
+                r.u32(4, ready.len() as u32);
             }
             MonotonicNow => out[0] = monotonic(),
             MonotonicResolution => out[0] = 1,
-            SubscribeInstant => out[0] = self.add(Res::Pollable(arg(0))) as u64,
-            SubscribeDuration => out[0] = self.add(Res::Pollable(monotonic().saturating_add(arg(0)))) as u64,
+            SubscribeInstant => out[0] = self.add(Res::Pollable(arg(0)))? as u64,
+            SubscribeDuration => out[0] = self.add(Res::Pollable(monotonic().saturating_add(arg(0))))? as u64,
             WallNow | WallResolution => {
                 let ns = if f == WallNow { silica_rt::time::now().map_or(0, |w| w.ns) } else { 1 };
-                m.write_u64(ret, ns / 1_000_000_000)?;
-                m.write_u32(ret + 8, (ns % 1_000_000_000) as u32)?;
+                let mut p = Put::at(m, ret, 16)?;
+                p.u64(0, ns / 1_000_000_000);
+                p.u32(8, (ns % 1_000_000_000) as u32);
             }
             RandomBytes => {
-                let n = arg(0).min(1 << 20) as usize;
-                let mut b = alloc::vec![0u8; n];
-                silica_rt::random::fill(&mut b);
-                let (p, n) = self.list(m, &b)?;
-                m.write_u32(ret, p)?;
-                m.write_u32(ret + 4, n)?;
+                let n = arg(0).min(1 << 20) as u32;
+                let ptr = self.alloc(m, n, 1)?;
+                silica_rt::random::fill(m.bytes_mut(ptr, n)?);
+                let mut p = Put::at(m, ret, 8)?;
+                p.u32(0, ptr);
+                p.u32(4, n);
             }
             RandomU64 => out[0] = silica_rt::random::u64(),
             InsecureSeed => {
-                m.write_u64(ret, silica_rt::random::u64())?;
-                m.write_u64(ret + 8, silica_rt::random::u64())?;
+                let mut p = Put::at(m, ret, 16)?;
+                p.u64(0, silica_rt::random::u64());
+                p.u64(8, silica_rt::random::u64());
             }
             GetEnvironment => {
                 let env: Vec<(&str, &str)> = silica_rt::options().split_ascii_whitespace().filter_map(|w| w.split_once('=')).collect();
                 let base = self.records(m, env.len(), 16, 4, |h, m, i, at| {
                     let (k, kn) = h.list(m, env[i].0.as_bytes())?;
                     let (v, vn) = h.list(m, env[i].1.as_bytes())?;
-                    m.write_u32(at, k)?;
-                    m.write_u32(at + 4, kn)?;
-                    m.write_u32(at + 8, v)?;
-                    m.write_u32(at + 12, vn)
+                    let mut p = Put::at(m, at, 16)?;
+                    p.u32(0, k);
+                    p.u32(4, kn);
+                    p.u32(8, v);
+                    p.u32(12, vn);
+                    Ok(())
                 })?;
-                m.write_u32(ret, base)?;
-                m.write_u32(ret + 4, env.len() as u32)?;
+                let mut p = Put::at(m, ret, 8)?;
+                p.u32(0, base);
+                p.u32(4, env.len() as u32);
             }
             GetArguments => {
                 let args = self.args.clone();
                 let base = self.records(m, args.len(), 8, 4, |h, m, i, at| {
-                    let (p, n) = h.list(m, args[i].as_bytes())?;
-                    m.write_u32(at, p)?;
-                    m.write_u32(at + 4, n)
+                    let (ptr, n) = h.list(m, args[i].as_bytes())?;
+                    let mut p = Put::at(m, at, 8)?;
+                    p.u32(0, ptr);
+                    p.u32(4, n);
+                    Ok(())
                 })?;
-                m.write_u32(ret, base)?;
-                m.write_u32(ret + 4, args.len() as u32)?;
+                let mut p = Put::at(m, ret, 8)?;
+                p.u32(0, base);
+                p.u32(4, args.len() as u32);
             }
-            InitialCwd => put8(m, ret, 0)?,
+            InitialCwd => {
+                let mut p = Put::at(m, ret, 12)?;
+                p.u8(0, 0);
+            }
             Exit => {
                 self.flush();
                 return Err(Trap::Exit(if arg(0) as u32 == 0 { 0 } else { 1 }));
             }
-            GetStdin => out[0] = self.add(Res::In(In::Empty)) as u64,
-            GetStdout | GetStderr => out[0] = self.add(Res::Out(Out::Log)) as u64,
-            NoTerminal => put8(m, ret, 0)?,
+            GetStdin => out[0] = self.add(Res::In(In::Empty))? as u64,
+            GetStdout | GetStderr => out[0] = self.add(Res::Out(Out::Log))? as u64,
+            NoTerminal => {
+                let mut p = Put::at(m, ret, 8)?;
+                p.u8(0, 0);
+            }
         }
         Ok(())
     }
@@ -1209,16 +1402,388 @@ impl Host {
 
     /// `result<metadata-hash-value, error-code>` at `at`.
     fn put_hash(m: &mut Machine, at: u32, h: Option<u64>) -> Result<(), Trap> {
+        let mut p = Put::at(m, at, 24)?;
         match h {
             Some(h) => {
-                put8(m, at, 0)?;
-                m.write_u64(at + 8, h)?;
-                m.write_u64(at + 16, h.rotate_left(32))
+                p.u8(0, 0);
+                p.u64(8, h);
+                p.u64(16, h.rotate_left(32));
             }
             None => {
-                put8(m, at, 1)?;
-                put8(m, at + 8, code::IO)
+                p.u8(0, 1);
+                p.u8(8, code::IO);
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use alloc::vec;
+    use silica_wasm::Limits;
+
+    fn leb_u32(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn leb_s32(out: &mut Vec<u8>, mut v: i32) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && b & 0x40 == 0) || (v == -1 && b & 0x40 != 0);
+            if !done {
+                b |= 0x80;
+            }
+            out.push(b);
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
+        out.push(id);
+        leb_u32(out, body.len() as u32);
+        out.extend_from_slice(body);
+    }
+
+    fn name(out: &mut Vec<u8>, s: &str) {
+        leb_u32(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn wrong_signature_wasi_import_is_rejected() {
+        // Import `wasi:clocks/monotonic-clock@0.2.0#now` with WRONG signature `() -> ()`
+        // (0 results instead of `[I64]`), and call it from `run`.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        // type 0: () -> ()
+        section(&mut w, 1, &[1, 0x60, 0, 0]);
+        // import 0: monotonic-clock#now with type 0
+        let mut imp = vec![1];
+        name(&mut imp, "wasi:clocks/monotonic-clock@0.2.0");
+        name(&mut imp, "now");
+        imp.extend([0, 0]);
+        section(&mut w, 2, &imp);
+        // func 1: () -> ()
+        section(&mut w, 3, &[1, 0]);
+        // export "run" -> 1
+        let mut exp = vec![1];
+        name(&mut exp, "run");
+        exp.extend([0, 1]);
+        section(&mut w, 7, &exp);
+        // body: call 0; end
+        section(&mut w, 10, &[1, 4, 0, 0x10, 0, 0x0b]);
+
+        let module = Arc::new(Module::parse(&w).expect("valid wasm"));
+        let mut host = Host::new(&module, "test");
+        let missing: Vec<_> = host.missing().collect();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].0.contains("monotonic-clock@0.2.0#now"));
+        assert!(missing[0].1.contains("signature"));
+
+        let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
+        let run = module.export_func("run").unwrap();
+        // Must trap cleanly via F::Missing, NOT panic indexing out[0] OOB.
+        assert_eq!(mach.invoke(&mut host, run, &[]), Err(Trap::Host(1)));
+        assert!(host.why().contains("does not provide"));
+    }
+
+    #[test]
+    fn ret_pointer_overflow_traps_memory_out_of_bounds() {
+        // Module with 1 page of memory importing:
+        //   0: wasi:clocks/wall-clock@0.2.0#resolution (i32) -> ()
+        //   1: wasi:cli/environment@0.2.0#get-arguments (i32) -> ()
+        //   2: wasi:io/poll@0.2.0#poll (i32, i32, i32) -> ()
+        //   3: wasi:clocks/monotonic-clock@0.2.0#subscribe-instant (i64) -> (i32)
+        //   4: wasi:cli/stdout@0.2.0#get-stdout () -> (i32)
+        //   5: wasi:io/streams@0.2.0#[method]output-stream.write (i32, i32, i32, i32) -> ()
+        //   6: wasi:io/streams@0.2.0#[method]output-stream.check-write (i32, i32) -> ()
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        // types:
+        // 0: (i32) -> ()
+        // 1: (i32, i32, i32) -> ()
+        // 2: (i64) -> (i32)
+        // 3: () -> (i32)
+        // 4: (i32, i32, i32, i32) -> ()
+        // 5: (i32, i32, i32, i32) -> (i32)  (cabi_realloc)
+        // 6: (i32, i32) -> ()
+        let mut tys = vec![7];
+        tys.extend([0x60, 1, 0x7f, 0]);
+        tys.extend([0x60, 3, 0x7f, 0x7f, 0x7f, 0]);
+        tys.extend([0x60, 1, 0x7e, 1, 0x7f]);
+        tys.extend([0x60, 0, 1, 0x7f]);
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]);
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
+        tys.extend([0x60, 2, 0x7f, 0x7f, 0]);
+        section(&mut w, 1, &tys);
+
+        let mut imp = vec![7];
+        for (m, n, ty) in [
+            ("wasi:clocks/wall-clock@0.2.0", "resolution", 0u8),
+            ("wasi:cli/environment@0.2.0", "get-arguments", 0),
+            ("wasi:io/poll@0.2.0", "poll", 1),
+            ("wasi:clocks/monotonic-clock@0.2.0", "subscribe-instant", 2),
+            ("wasi:cli/stdout@0.2.0", "get-stdout", 3),
+            ("wasi:io/streams@0.2.0", "[method]output-stream.write", 4),
+            ("wasi:io/streams@0.2.0", "[method]output-stream.check-write", 6),
+        ] {
+            name(&mut imp, m);
+            name(&mut imp, n);
+            imp.extend([0, ty]);
+        }
+        section(&mut w, 2, &imp);
+
+        // func 7: cabi_realloc -> returns address 128
+        section(&mut w, 3, &[1, 5]);
+        // 1 page of memory
+        section(&mut w, 5, &[1, 0x00, 1]);
+
+        let mut exp = vec![8];
+        for (idx, ename) in
+            [(0u8, "wall"), (1, "args"), (2, "poll"), (3, "sub"), (4, "stdout"), (5, "write"), (6, "check_write"), (7, "cabi_realloc")]
+        {
+            name(&mut exp, ename);
+            exp.extend([0, idx]);
+        }
+        section(&mut w, 7, &exp);
+        // cabi_realloc body: i32.const 128; end
+        let mut realloc_body = vec![0, 0x41];
+        leb_s32(&mut realloc_body, 128);
+        realloc_body.push(0x0b);
+        let mut code = vec![1];
+        leb_u32(&mut code, realloc_body.len() as u32);
+        code.extend(realloc_body);
+        section(&mut w, 10, &code);
+
+        let module = Arc::new(Module::parse(&w).expect("valid wasm"));
+        let mut host = Host::new(&module, "test");
+        assert!(host.missing().next().is_none());
+        let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
+
+        let wall = module.export_func("wall").unwrap();
+        let args = module.export_func("args").unwrap();
+        let poll = module.export_func("poll").unwrap();
+        let sub = module.export_func("sub").unwrap();
+        let stdout = module.export_func("stdout").unwrap();
+        let write = module.export_func("write").unwrap();
+        let check_write = module.export_func("check_write").unwrap();
+        let out_h = mach.invoke(&mut host, stdout, &[]).unwrap()[0];
+
+        for bad_ret in [u32::MAX, u32::MAX - 2, u32::MAX - 4, u32::MAX - 8, 65532, 65536] {
+            assert_eq!(mach.invoke(&mut host, wall, &[bad_ret as u64]), Err(Trap::MemoryOutOfBounds), "wall ret={bad_ret:#x}");
+            assert_eq!(mach.invoke(&mut host, args, &[bad_ret as u64]), Err(Trap::MemoryOutOfBounds), "args ret={bad_ret:#x}");
+            assert_eq!(
+                mach.invoke(&mut host, check_write, &[out_h, bad_ret as u64]),
+                Err(Trap::MemoryOutOfBounds),
+                "check_write ret={bad_ret:#x}"
+            );
+        }
+        // Valid ret succeeds and writes into low memory without touching anything else.
+        assert_eq!(mach.invoke(&mut host, wall, &[0]), Ok(vec![]));
+        assert_eq!(mach.invoke(&mut host, args, &[16]), Ok(vec![]));
+        assert!(mach.invoke(&mut host, check_write, &[32, 32]).is_err()); // bad handle
+        assert_eq!(mach.invoke(&mut host, check_write, &[out_h, 32]), Ok(vec![]));
+
+        // Poll with wrapping input pointer `p = u32::MAX - 2, n = 2` traps cleanly instead of wrapping to low memory.
+        assert_eq!(mach.invoke(&mut host, poll, &[(u32::MAX - 2) as u64, 2, 0]), Err(Trap::MemoryOutOfBounds));
+        // Poll with valid handle but overflowing ret traps cleanly.
+        let p_handle = mach.invoke(&mut host, sub, &[0]).unwrap()[0] as u32;
+        mach.write_u32(64, p_handle).unwrap();
+        assert_eq!(mach.invoke(&mut host, poll, &[64, 1, (u32::MAX - 2) as u64]), Err(Trap::MemoryOutOfBounds));
+
+        // Output stream write with bad ret traps cleanly.
+        assert_eq!(mach.invoke(&mut host, write, &[out_h, 0, 4, (u32::MAX - 2) as u64]), Err(Trap::MemoryOutOfBounds));
+    }
+
+    #[test]
+    fn reentrant_cabi_realloc_traps_cleanly() {
+        // Module imports `wasi:cli/environment@0.2.0#get-arguments` (i32) -> ()
+        // and exports `cabi_realloc` (i32, i32, i32, i32) -> (i32) whose body
+        // reentrantly calls `get-arguments(0)`.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        // type 0: (i32) -> ()
+        // type 1: (i32, i32, i32, i32) -> (i32)
+        // type 2: () -> ()
+        let mut tys = vec![3];
+        tys.extend([0x60, 1, 0x7f, 0]);
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
+        tys.extend([0x60, 0, 0]);
+        section(&mut w, 1, &tys);
+
+        let mut imp = vec![1];
+        name(&mut imp, "wasi:cli/environment@0.2.0");
+        name(&mut imp, "get-arguments");
+        imp.extend([0, 0]);
+        section(&mut w, 2, &imp);
+
+        // func 1: cabi_realloc (type 1); func 2: run (type 2)
+        section(&mut w, 3, &[2, 1, 2]);
+        // 1 page of memory
+        section(&mut w, 5, &[1, 0x00, 1]);
+
+        let mut exp = vec![2];
+        name(&mut exp, "cabi_realloc");
+        exp.extend([0, 1]);
+        name(&mut exp, "run");
+        exp.extend([0, 2]);
+        section(&mut w, 7, &exp);
+
+        // cabi_realloc: i32.const 0; call 0 (get-arguments); i32.const 64; end
+        let b_realloc = [0, 0x41, 0, 0x10, 0, 0x41, 64, 0x0b];
+        // run: i32.const 0; call 0 (get-arguments); end
+        let b_run = [0, 0x41, 0, 0x10, 0, 0x0b];
+        let mut code = vec![2];
+        code.push(b_realloc.len() as u8);
+        code.extend(b_realloc);
+        code.push(b_run.len() as u8);
+        code.extend(b_run);
+        section(&mut w, 10, &code);
+
+        let module = Arc::new(Module::parse(&w).expect("valid wasm"));
+        let mut host = Host::new(&module, "reenter");
+        assert!(host.missing().next().is_none());
+        let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
+        let run = module.export_func("run").unwrap();
+
+        assert_eq!(mach.invoke(&mut host, run, &[]), Err(Trap::StackExhausted));
+        assert!(host.why().contains("reentrant"), "why={}", host.why());
+        // Guard is reset after trap: host is not permanently wedged.
+        assert!(!host.in_alloc);
+    }
+
+    #[test]
+    fn handle_table_flood_traps_cleanly() {
+        // Module imports:
+        //   0: wasi:clocks/monotonic-clock@0.2.0#subscribe-duration (i64) -> (i32)
+        //   1: wasi:io/poll@0.2.0#[resource-drop]pollable (i32) -> ()
+        // Exports "flood" calling subscribe-duration in a loop 5000 times.
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        let mut tys = vec![3];
+        tys.extend([0x60, 1, 0x7e, 1, 0x7f]); // 0: (i64) -> (i32)
+        tys.extend([0x60, 1, 0x7f, 0]); // 1: (i32) -> ()
+        tys.extend([0x60, 0, 0]); // 2: () -> ()
+        section(&mut w, 1, &tys);
+
+        let mut imp = vec![2];
+        name(&mut imp, "wasi:clocks/monotonic-clock@0.2.0");
+        name(&mut imp, "subscribe-duration");
+        imp.extend([0, 0]);
+        name(&mut imp, "wasi:io/poll@0.2.0");
+        name(&mut imp, "[resource-drop]pollable");
+        imp.extend([0, 1]);
+        section(&mut w, 2, &imp);
+
+        // func 2: flood () -> ()
+        section(&mut w, 3, &[1, 2]);
+
+        let mut exp = vec![3];
+        name(&mut exp, "sub");
+        exp.extend([0, 0]);
+        name(&mut exp, "drop");
+        exp.extend([0, 1]);
+        name(&mut exp, "flood");
+        exp.extend([0, 2]);
+        section(&mut w, 7, &exp);
+
+        // flood: local 0 = 5000; loop { call sub(0); drop; local0 -= 1; br_if 0 }
+        let mut body = Vec::new();
+        body.extend([1, 1, 0x7f]); // 1 local of i32
+        body.push(0x41);
+        leb_s32(&mut body, (MAX_HANDLES + 100) as i32);
+        body.extend([0x21, 0]); // local.set 0
+        body.extend([0x03, 0x40]); // loop
+        body.extend([0x42, 0, 0x10, 0, 0x1a]); // i64.const 0; call 0; drop
+        body.extend([0x20, 0, 0x41, 1, 0x6b, 0x22, 0]); // local.tee 0 (local0 - 1)
+        body.extend([0x0d, 0]); // br_if 0
+        body.extend([0x0b, 0x0b]); // end loop; end func
+        let mut code = vec![1];
+        leb_u32(&mut code, body.len() as u32);
+        code.extend(body);
+        section(&mut w, 10, &code);
+
+        let module = Arc::new(Module::parse(&w).expect("valid wasm"));
+        let mut host = Host::new(&module, "flood");
+        assert!(host.missing().next().is_none());
+        let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
+        let flood = module.export_func("flood").unwrap();
+        let sub = module.export_func("sub").unwrap();
+        let drop_p = module.export_func("drop").unwrap();
+
+        assert_eq!(mach.invoke(&mut host, flood, &[]), Err(Trap::Host(1)));
+        assert!(host.why().contains("too many open handles"), "why={}", host.why());
+        assert_eq!(host.res.len(), MAX_HANDLES);
+
+        // Dropping a handle frees a slot so a subsequent allocation succeeds.
+        assert_eq!(mach.invoke(&mut host, drop_p, &[1]), Ok(vec![]));
+        assert_eq!(mach.invoke(&mut host, sub, &[0]), Ok(vec![1]));
+    }
+
+    #[test]
+    fn poll_limit_and_streaming_write_zeroes_hold() {
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        let mut tys = vec![4];
+        tys.extend([0x60, 3, 0x7f, 0x7f, 0x7f, 0]); // 0: poll
+        tys.extend([0x60, 0, 1, 0x7f]); // 1: get-stdout
+        tys.extend([0x60, 3, 0x7f, 0x7e, 0x7f, 0]); // 2: write-zeroes
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 3: out-write
+        section(&mut w, 1, &tys);
+
+        let mut imp = vec![4];
+        for (m, n, ty) in [
+            ("wasi:io/poll@0.2.0", "poll", 0u8),
+            ("wasi:cli/stdout@0.2.0", "get-stdout", 1),
+            ("wasi:io/streams@0.2.0", "[method]output-stream.write-zeroes", 2),
+            ("wasi:io/streams@0.2.0", "[method]output-stream.write", 3),
+        ] {
+            name(&mut imp, m);
+            name(&mut imp, n);
+            imp.extend([0, ty]);
+        }
+        section(&mut w, 2, &imp);
+        section(&mut w, 5, &[1, 0x00, 1]); // 1 page
+
+        let mut exp = vec![4];
+        for (idx, ename) in [(0u8, "poll"), (1, "stdout"), (2, "zeroes"), (3, "write")] {
+            name(&mut exp, ename);
+            exp.extend([0, idx]);
+        }
+        section(&mut w, 7, &exp);
+
+        let module = Arc::new(Module::parse(&w).expect("valid wasm"));
+        let mut host = Host::new(&module, "stream");
+        assert!(host.missing().next().is_none());
+        let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
+
+        let poll = module.export_func("poll").unwrap();
+        let stdout = module.export_func("stdout").unwrap();
+        let zeroes = module.export_func("zeroes").unwrap();
+        let write = module.export_func("write").unwrap();
+
+        // Poll > MAX_POLL traps cleanly.
+        assert_eq!(mach.invoke(&mut host, poll, &[0, (MAX_POLL + 1) as u64, 0]), Err(Trap::Host(1)));
+        assert!(host.why().contains("poll list too large"));
+        // Poll 0 traps cleanly.
+        assert_eq!(mach.invoke(&mut host, poll, &[0, 0, 0]), Err(Trap::Host(1)));
+
+        // Streaming WriteZeroes (64 KiB) and OutWrite (64 KiB) keep host.line bounded.
+        let out_h = mach.invoke(&mut host, stdout, &[]).unwrap()[0];
+        assert_eq!(mach.invoke(&mut host, zeroes, &[out_h, 65536, 0]), Ok(vec![]));
+        assert!(host.line.len() <= CHUNK);
+        assert_eq!(mach.invoke(&mut host, write, &[out_h, 0, 65536, 0]), Ok(vec![]));
+        assert!(host.line.len() <= CHUNK);
     }
 }

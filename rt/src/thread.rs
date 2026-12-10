@@ -59,7 +59,12 @@ pub fn runtime_word() -> usize {
 /// the thread whose buffer is `buf` carry.
 pub(crate) fn accept_all(buf: &IpcBuffer) {
     for i in 0..MAX_CAPS {
-        buf.accept(i, free_slot().unwrap_or(0));
+        if let Some(s) = free_slot() {
+            buf.accept(i, s);
+        } else {
+            buf.accept(i, 0);
+            crate::ipc::note_missing_recv_slot();
+        }
     }
 }
 
@@ -132,7 +137,13 @@ impl Drop for Thread {
             for i in 0..MAX_CAPS {
                 let s = buf.accepted(i);
                 if s != 0 {
+                    // SAFETY: the thread is gone, so nothing else names this
+                    // receive slot; delete any capability delivered into it
+                    // before returning the slot to the allocator.
+                    let _ = unsafe { sys::cap_delete(Cap(s)) };
                     release_slot(s);
+                } else {
+                    crate::ipc::clear_missing_recv_slot();
                 }
             }
             drop(ipc);

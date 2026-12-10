@@ -46,6 +46,7 @@ members = [
     "wasicheck",
     "checks/pkgcheck",
     "checks/tpmcheck",
+    "checks/devcheck",
     "checks/netcheck",
     "netd",
     "checks/netload",
@@ -72,12 +73,17 @@ members = [
     "drivers/watchdog-esb",
     "drivers/virtio-console",
     "drivers/fbdisplay",
+    "drivers/xhci",
+    "drivers/i225",
+    "drivers/hda",
+    "drivers/virtio-gpu",
+    "drivers/virtio-sound",
     "console",
     "console/grid",
     "shell",
 ]
 # The libraries also build on the host, for clippy; the programs need the Silica target.
-default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "net", "inet", "crypto", "remote/proto", "drivers/framework", "console/grid", "storage/fs"]
+default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/interop", "net", "inet", "crypto", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs"]
 
 [workspace.package]
 version = "0.0.0"
@@ -108,6 +114,8 @@ silica-inet = { path = "inet" }
 silica-crypto = { path = "crypto" }
 silica-remote = { path = "remote/proto" }
 silica-protocols = { path = "protocols" }
+silica-audio = { path = "audio" }
+silica-input = { path = "input" }
 silica-manifest = { path = "init/manifest" }
 silica-block = { path = "storage/block" }
 silica-fs = { path = "storage/fs" }

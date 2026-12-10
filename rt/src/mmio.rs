@@ -48,6 +48,18 @@ impl Mmio {
         Mmio { base, len }
     }
 
+    /// Host-only zeroed, 8-byte-aligned backing memory for unit tests in
+    /// crates that forbid `unsafe`.
+    #[cfg(not(target_os = "silica"))]
+    #[doc(hidden)]
+    pub fn test_region(len: usize) -> Mmio {
+        let words = crate::alloc::vec![0u64; len.div_ceil(8)].into_boxed_slice();
+        let ptr = crate::alloc::boxed::Box::leak(words).as_mut_ptr() as usize;
+        // SAFETY: leaked 8-byte-aligned zeroed host memory of at least `len`
+        // bytes, valid for the remainder of the test process.
+        unsafe { Mmio::new(ptr, len) }
+    }
+
     /// The address the range is mapped at.
     pub const fn addr(&self) -> usize {
         self.base
@@ -209,5 +221,25 @@ impl Mmio {
             unsafe { core::ptr::write_volatile((base + i) as *mut u8, *src.add(i)) };
             i += 1;
         }
+    }
+
+    /// Stream `len` bytes from `src[src_off..]` into write-combining device
+    /// memory `self[dst..]` (such as a linear GOP framebuffer).
+    ///
+    /// On `x86_64` with AVX2 (Silica's mandatory `x86-64-v3` baseline), aligns
+    /// the destination to 32 bytes and streams 64 bytes/iteration with
+    /// non-temporal stores (`vmovntdq`) followed by `sfence`, saturating
+    /// PCIe/iGPU write-combining bandwidth without polluting CPU L1/L2 caches.
+    /// Falls back to aligned 64-bit streaming bursts on other targets.
+    /// Panics if either range lies out of bounds.
+    pub fn copy_from_wc(&self, dst: usize, src: &Mmio, src_off: usize, len: usize) {
+        assert!(dst.checked_add(len).is_some_and(|e| e <= self.len), "WC destination copy outside its range");
+        assert!(src_off.checked_add(len).is_some_and(|e| e <= src.len), "WC source copy outside its range");
+        if len == 0 {
+            return;
+        }
+        // SAFETY: Both ranges were bounds-checked against `self.len` and `src.len`,
+        // which `Mmio::new`'s callers guaranteed are valid mapped memory.
+        unsafe { crate::arch::wc_copy::copy_wc(self.base + dst, src.base + src_off, len) };
     }
 }

@@ -158,9 +158,11 @@ impl<M: Media> Exfat<M> {
         // The root's length is its chain's.
         let mut len = 0;
         let mut c = root;
+        let mut seen = 0u32;
         loop {
+            seen += 1;
             len += cluster_bytes;
-            if len > u64::from(DIR_ENTRIES) * 32 {
+            if seen > clusters || len > u64::from(DIR_ENTRIES) * 32 {
                 return Err(Error::Corrupt);
             }
             match e.next(c)? {
@@ -252,6 +254,9 @@ impl<M: Media> Exfat<M> {
     fn seek(&mut self, chain: Chain, n: u64) -> Result<Option<u32>, Error> {
         if n >= chain.len.div_ceil(self.cluster_bytes) {
             return Ok(None);
+        }
+        if n >= u64::from(self.end - 2) {
+            return Err(Error::Corrupt);
         }
         if chain.contiguous {
             let c = u64::from(chain.first) + n;
@@ -366,21 +371,33 @@ impl<M: Media> Exfat<M> {
         self.put(106, &new.to_le_bytes())
     }
 
+    fn zero_cluster(&mut self, cluster: u32) -> Result<(), Error> {
+        const ZERO_CHUNK: usize = 64 << 10;
+        let zeros = vec![0u8; (self.cluster_bytes as usize).min(ZERO_CHUNK)];
+        let base = self.cluster_at(cluster)?;
+        let mut done = 0u64;
+        while done < self.cluster_bytes {
+            let n = (self.cluster_bytes - done).min(zeros.len() as u64) as usize;
+            self.put(base + done, &zeros[..n])?;
+            done += n as u64;
+        }
+        Ok(())
+    }
+
     /// Take a free cluster: marked used, the end of a chain, zeroed if
     /// asked.
     fn allocate(&mut self, zero: bool) -> Result<u32, Error> {
         let span = self.end - 2;
+        let start = u64::from(self.hint - 2);
         for i in 0..span {
-            let c = 2 + (self.hint - 2 + i) % span;
+            let c = 2 + ((start + u64::from(i)) % u64::from(span)) as u32;
             if !self.used(c)? {
                 self.mark(c, true)?;
                 self.link(c, None)?;
                 if zero {
-                    let zeros = vec![0u8; self.cluster_bytes as usize];
-                    let at = self.cluster_at(c)?;
-                    self.put(at, &zeros)?;
+                    self.zero_cluster(c)?;
                 }
-                self.hint = c + 1;
+                self.hint = if c + 1 < self.end { c + 1 } else { 2 };
                 return Ok(c);
             }
         }
@@ -393,9 +410,13 @@ impl<M: Media> Exfat<M> {
         if keep >= count {
             return Ok(());
         }
+        let max_steps = u64::from(self.end - 2);
         let mut c = self.seek(chain, keep)?.ok_or(Error::Corrupt)?;
         self.forget_reached(chain.first);
         for i in keep..count {
+            if i - keep >= max_steps {
+                return Err(Error::Corrupt);
+            }
             // The next is read before this one is no longer the chain's.
             let next = if chain.contiguous {
                 c.checked_add(1)
@@ -783,13 +804,16 @@ impl<M: Media> Exfat<M> {
         let valid = le64(&set, 40).min(old.len);
         set.clear();
         let chain = self.grow(old, new, false)?;
-        let zeros = vec![0u8; self.cluster_bytes as usize];
+        const ZERO_CHUNK: usize = 64 << 10;
         let fill_to = if data.is_empty() { new } else { old.len.max(offset) };
-        let mut at = valid;
-        while at < fill_to {
-            let n = (fill_to - at).min(zeros.len() as u64);
-            self.write_chain(chain, at, &zeros[..n as usize])?;
-            at += n;
+        if valid < fill_to {
+            let zeros = vec![0u8; (fill_to - valid).min(ZERO_CHUNK as u64) as usize];
+            let mut at = valid;
+            while at < fill_to {
+                let n = (fill_to - at).min(zeros.len() as u64);
+                self.write_chain(chain, at, &zeros[..n as usize])?;
+                at += n;
+            }
         }
         self.write_chain(chain, offset, data)?;
         f.chain = chain;
@@ -985,5 +1009,179 @@ impl<M: Media> Volume for Exfat<M> {
 
     fn failed(&self) -> bool {
         self.failed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+
+    /// Sparse in-memory media that tracks the largest single write so tests can
+    /// verify large-cluster zeroing never allocates a whole 32 MiB buffer.
+    struct SparseMedia {
+        len: u64,
+        pages: BTreeMap<u64, [u8; 4096]>,
+        max_write: usize,
+        zero_writes: u64,
+        track_from: u64,
+    }
+
+    impl SparseMedia {
+        fn new(len: u64) -> Self {
+            Self { len, pages: BTreeMap::new(), max_write: 0, zero_writes: 0, track_from: u64::MAX }
+        }
+    }
+
+    impl Media for SparseMedia {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn read(&mut self, at: u64, out: &mut [u8]) -> Result<(), Error> {
+            let mut done = 0;
+            while done < out.len() {
+                let pos = at + done as u64;
+                let page = pos / 4096;
+                let off = (pos % 4096) as usize;
+                let n = (4096 - off).min(out.len() - done);
+                match self.pages.get(&page) {
+                    Some(p) => out[done..done + n].copy_from_slice(&p[off..off + n]),
+                    None => out[done..done + n].fill(0),
+                }
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn write(&mut self, at: u64, data: &[u8]) -> Result<(), Error> {
+            self.max_write = self.max_write.max(data.len());
+            if at >= self.track_from && data.iter().all(|&b| b == 0) {
+                self.zero_writes += data.len() as u64;
+            }
+            let mut done = 0;
+            while done < data.len() {
+                let pos = at + done as u64;
+                let page = pos / 4096;
+                let off = (pos % 4096) as usize;
+                let n = (4096 - off).min(data.len() - done);
+                // Avoid storing all-zero pages during 32 MiB zeroing so test stays fast & tiny.
+                if data[done..done + n].iter().all(|&b| b == 0) {
+                    if let Some(p) = self.pages.get_mut(&page) {
+                        p[off..off + n].fill(0);
+                    }
+                } else {
+                    let p = self.pages.entry(page).or_insert([0u8; 4096]);
+                    p[off..off + n].copy_from_slice(&data[done..done + n]);
+                }
+                done += n;
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    /// Build a minimal valid exFAT volume on `SparseMedia` with `clusters`
+    /// clusters of `1 << (sector_shift + cluster_shift)` bytes each.
+    fn synthetic_exfat(sector_shift: u8, cluster_shift: u8, clusters: u32) -> Exfat<SparseMedia> {
+        let sector = 1u64 << sector_shift;
+        let cluster_bytes = sector << cluster_shift;
+        let fat_offset = 24u32;
+        let fat_length = ((u64::from(clusters) + 2) * 4).div_ceil(sector) as u32;
+        let heap = fat_offset + fat_length;
+        let total = u64::from(heap) * sector + u64::from(clusters) * cluster_bytes;
+        let mut m = SparseMedia::new(total);
+
+        // Boot sector.
+        let mut boot = [0u8; 512];
+        boot[3..11].copy_from_slice(b"EXFAT   ");
+        boot[80..84].copy_from_slice(&fat_offset.to_le_bytes());
+        boot[84..88].copy_from_slice(&fat_length.to_le_bytes());
+        boot[88..92].copy_from_slice(&heap.to_le_bytes());
+        boot[92..96].copy_from_slice(&clusters.to_le_bytes());
+        // Root directory at cluster 4; bitmap at cluster 2; upcase at cluster 3.
+        boot[96..100].copy_from_slice(&4u32.to_le_bytes());
+        boot[108] = sector_shift;
+        boot[109] = cluster_shift;
+        boot[110] = 1; // 1 FAT
+        boot[510] = 0x55;
+        boot[511] = 0xAA;
+        m.write(0, &boot).unwrap();
+
+        let fat_at = u64::from(fat_offset) * sector;
+        let heap_at = u64::from(heap) * sector;
+        // Mark clusters 2 (bitmap), 3 (upcase), 4 (root) as EOF in FAT.
+        for c in 2u32..=4 {
+            m.write(fat_at + u64::from(c) * 4, &u32::MAX.to_le_bytes()).unwrap();
+        }
+        // Allocation bitmap (cluster 2): mark clusters 2, 3, 4 as used (bits 0, 1, 2).
+        m.write(heap_at, &[0b0000_0111]).unwrap();
+        // Upcase table (cluster 3): empty valid compressed table (0 bytes).
+        // Root directory (cluster 4): bitmap entry (0x81) and upcase entry (0x82).
+        let root_at = heap_at + 2 * cluster_bytes;
+        let mut bm_ent = [0u8; 32];
+        bm_ent[0] = 0x81;
+        bm_ent[20..24].copy_from_slice(&2u32.to_le_bytes());
+        bm_ent[24..32].copy_from_slice(&u64::from(clusters).div_ceil(8).to_le_bytes());
+        m.write(root_at, &bm_ent).unwrap();
+
+        let mut uc_ent = [0u8; 32];
+        uc_ent[0] = 0x82;
+        uc_ent[20..24].copy_from_slice(&3u32.to_le_bytes());
+        uc_ent[24..32].copy_from_slice(&0u64.to_le_bytes());
+        m.write(root_at + 32, &uc_ent).unwrap();
+
+        Exfat::mount(m, false).unwrap()
+    }
+
+    #[test]
+    fn seek_and_release_reject_cluster_cycles_within_volume_bound() {
+        let mut vol = synthetic_exfat(9, 3, 16); // 4 KiB clusters, 16 clusters (2..18)
+        // Create a 2-cluster cycle: 5 -> 6 -> 5, marked used in bitmap.
+        vol.mark(5, true).unwrap();
+        vol.mark(6, true).unwrap();
+        vol.link(5, Some(6)).unwrap();
+        vol.link(6, Some(5)).unwrap();
+
+        // A corrupt chain claiming far more clusters than exist on the volume.
+        let cyclic = Chain { first: 5, contiguous: false, len: 1000 * vol.cluster_bytes };
+
+        // Seeking at or beyond the total cluster count (self.end - 2 == 16) fails with Corrupt.
+        assert_eq!(vol.seek(cyclic, 16), Err(Error::Corrupt));
+        assert_eq!(vol.seek(cyclic, 500), Err(Error::Corrupt));
+
+        // Releasing the cyclic chain terminates within self.end - 2 steps and reports Corrupt.
+        assert_eq!(vol.release(cyclic, 0), Err(Error::Corrupt));
+        assert!(!vol.used(5).unwrap());
+        assert!(!vol.used(6).unwrap());
+    }
+
+    #[test]
+    fn large_cluster_zeroing_uses_bounded_chunks() {
+        // 4 KiB sectors, 32 MiB clusters (sector_shift=12, cluster_shift=13 -> 1 << 25).
+        let mut vol = synthetic_exfat(12, 13, 8);
+        assert_eq!(vol.cluster_bytes, 32 << 20);
+        // Track writes inside cluster 5 (allocated next).
+        let c5_at = vol.cluster_at(5).unwrap();
+        vol.m.max_write = 0;
+        vol.m.track_from = c5_at;
+        vol.m.zero_writes = 0;
+
+        let c = vol.allocate(true).unwrap();
+        assert_eq!(c, 5);
+        assert!(vol.m.max_write <= (64 << 10), "single write exceeded 64 KiB chunk: {}", vol.m.max_write);
+        assert_eq!(vol.m.zero_writes, 32 << 20);
+
+        // Also verify sparse resize_write zeroes holes in bounded chunks.
+        let file_id = vol.create(ROOT, "big.bin", Kind::File, 0).unwrap();
+        vol.m.max_write = 0;
+        vol.write(file_id, 200_000, b"tail", 0).unwrap();
+        assert!(vol.m.max_write <= (64 << 10), "resize_write exceeded 64 KiB chunk: {}", vol.m.max_write);
+        let mut got = [0u8; 4];
+        vol.read_with(file_id, 200_000, 4, &mut |off, d| got[off..off + d.len()].copy_from_slice(d)).unwrap();
+        assert_eq!(&got, b"tail");
     }
 }

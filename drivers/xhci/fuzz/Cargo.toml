@@ -1,0 +1,26 @@
+[package]
+name = "xhci-fuzz"
+description = "Coverage-guided fuzz target for xHCI USB/HID descriptors, HID reports, and Event TRB ring decoding (run by tools/fuzz.sh)."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+xhci = { path = ".." }
+
+[[bin]]
+name = "xhci_hid"
+path = "fuzz_targets/xhci_hid.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug = 1

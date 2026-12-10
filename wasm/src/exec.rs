@@ -9,6 +9,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub const PAGE: usize = 65_536;
+/// Maximum nested host-call depth (bounds native Rust stack recursion when
+/// a host function re-enters the module, e.g. `cabi_realloc`).
+const MAX_HOST_DEPTH: usize = 16;
 
 /// How much a module may make its embedder hold: what the embedder pays
 /// for (its memory), so it says how much.
@@ -16,7 +19,7 @@ pub const PAGE: usize = 65_536;
 pub struct Limits {
     /// Linear memory, in 64 KiB pages.
     pub memory_pages: u32,
-    /// Elements of each table.
+    /// Total elements across all tables.
     pub table_elems: u32,
     /// Values on the stack (locals and operands of every frame), 8 bytes
     /// each.
@@ -48,12 +51,15 @@ pub struct Machine {
     max_pages: u32,
     pub globals: Vec<u64>,
     tables: Vec<(Vec<u64>, u32)>,
+    total_table_elems: u32,
     dropped_data: Vec<bool>,
     dropped_elem: Vec<bool>,
     stack: Vec<u64>,
     limits: Limits,
     /// Calls in progress, across host functions calling back in.
     depth: usize,
+    /// Nested host calls in progress.
+    host_depth: usize,
 }
 
 struct Frame {
@@ -89,22 +95,28 @@ impl Machine {
             max_pages,
             globals: Vec::new(),
             tables: Vec::new(),
+            total_table_elems: 0,
             dropped_data: vec![false; module.datas.len()],
             dropped_elem: vec![false; module.elems.len()],
             stack: Vec::new(),
             limits,
             depth: 0,
+            host_depth: 0,
         };
         for g in &module.globals {
             let v = m.constant(g.init);
             m.globals.push(v);
         }
+        let mut total_table_elems = 0u32;
         for t in &module.tables {
-            if t.min > limits.table_elems {
-                return Err(Error::TooBig("table"));
-            }
-            m.tables.push((vec![NULL; t.min as usize], t.max.unwrap_or(u32::MAX).min(limits.table_elems)));
+            total_table_elems =
+                total_table_elems.checked_add(t.min).filter(|&tot| tot <= limits.table_elems).ok_or(Error::TooBig("table"))?;
+            let mut elems = Vec::new();
+            elems.try_reserve_exact(t.min as usize).map_err(|_| Error::TooBig("table: elements cannot be held"))?;
+            elems.resize(t.min as usize, NULL);
+            m.tables.push((elems, t.max.unwrap_or(u32::MAX).min(limits.table_elems)));
         }
+        m.total_table_elems = total_table_elems;
         Ok(m)
     }
 
@@ -164,10 +176,12 @@ impl Machine {
 
     /// Bytes `at..at+len` of memory.
     pub fn bytes(&self, at: u32, len: u32) -> Result<&[u8], Trap> {
-        self.memory.get(at as usize..at as usize + len as usize).ok_or(Trap::MemoryOutOfBounds)
+        let end = (at as usize).checked_add(len as usize).ok_or(Trap::MemoryOutOfBounds)?;
+        self.memory.get(at as usize..end).ok_or(Trap::MemoryOutOfBounds)
     }
     pub fn bytes_mut(&mut self, at: u32, len: u32) -> Result<&mut [u8], Trap> {
-        self.memory.get_mut(at as usize..at as usize + len as usize).ok_or(Trap::MemoryOutOfBounds)
+        let end = (at as usize).checked_add(len as usize).ok_or(Trap::MemoryOutOfBounds)?;
+        self.memory.get_mut(at as usize..end).ok_or(Trap::MemoryOutOfBounds)
     }
     pub fn read_u32(&self, at: u32) -> Result<u32, Trap> {
         Ok(u32::from_le_bytes(self.bytes(at, 4)?.try_into().unwrap_or([0; 4])))
@@ -193,20 +207,27 @@ impl Machine {
     }
 
     fn table_init(&mut self, t: u32, e: u32, dst: u32, src: u32, n: u32) -> Result<(), Trap> {
-        let module = self.module.clone();
-        let items: &[Const] = if self.dropped_elem[e as usize] { &[] } else { &module.elems[e as usize].items };
+        let items: &[Const] = if self.dropped_elem[e as usize] { &[] } else { &self.module.elems[e as usize].items };
         let src_end = (src as usize).checked_add(n as usize).filter(|&x| x <= items.len()).ok_or(Trap::TableOutOfBounds)?;
-        let vals: Vec<u64> = items[src as usize..src_end].iter().map(|&c| self.constant(c)).collect();
+        let dst_end = (dst as usize).checked_add(n as usize).ok_or(Trap::TableOutOfBounds)?;
         let table = &mut self.tables.get_mut(t as usize).ok_or(Trap::TableOutOfBounds)?.0;
-        let dst = table.get_mut(dst as usize..dst as usize + n as usize).ok_or(Trap::TableOutOfBounds)?;
-        dst.copy_from_slice(&vals);
+        let out = table.get_mut(dst as usize..dst_end).ok_or(Trap::TableOutOfBounds)?;
+        let globals = &self.globals;
+        for (slot, &c) in out.iter_mut().zip(&items[src as usize..src_end]) {
+            *slot = match c {
+                Const::Value(v) => v,
+                Const::Global(g) => globals.get(g as usize).copied().unwrap_or(0),
+                Const::Func(f) => f as u64,
+            };
+        }
         Ok(())
     }
 
     fn memory_init(&mut self, d: u32, dst: u32, src: u32, n: u32) -> Result<(), Trap> {
         let module = self.module.clone();
         let bytes: &[u8] = if self.dropped_data[d as usize] { &[] } else { &module.datas[d as usize].bytes };
-        let s = bytes.get(src as usize..src as usize + n as usize).ok_or(Trap::MemoryOutOfBounds)?;
+        let src_end = (src as usize).checked_add(n as usize).ok_or(Trap::MemoryOutOfBounds)?;
+        let s = bytes.get(src as usize..src_end).ok_or(Trap::MemoryOutOfBounds)?;
         self.bytes_mut(dst, n)?.copy_from_slice(s);
         Ok(())
     }
@@ -243,11 +264,16 @@ impl Machine {
     }
 
     fn call_host(&mut self, host: &mut dyn Host, module: &Module, f: u32) -> Result<(), Trap> {
+        if self.host_depth >= MAX_HOST_DEPTH || self.depth >= self.limits.frames {
+            return Err(Trap::StackExhausted);
+        }
         let ty = module.func_type(f);
         let args = self.stack.split_off(self.stack.len() - ty.params.len());
         let mut results = vec![0u64; ty.results.len()];
         self.depth += 1;
+        self.host_depth += 1;
         let r = host.call(self, f, &args, &mut results);
+        self.host_depth -= 1;
         self.depth -= 1;
         r?;
         self.stack.extend_from_slice(&results);
@@ -394,11 +420,14 @@ impl Machine {
                 Op::TableGrow(t) => {
                     let n = self.pop() as u32;
                     let v = self.pop();
+                    let limit = self.limits.table_elems;
+                    let total_ok = self.total_table_elems.checked_add(n).filter(|&tot| tot <= limit);
                     let (table, max) = &mut self.tables[t as usize];
                     let old = table.len() as u32;
-                    let r = match old.checked_add(n).filter(|x| x <= max) {
-                        Some(new) if table.try_reserve_exact(n as usize).is_ok() => {
+                    let r = match (total_ok, old.checked_add(n).filter(|x| x <= max)) {
+                        (Some(new_total), Some(new)) if table.try_reserve_exact(n as usize).is_ok() => {
                             table.resize(new as usize, v);
+                            self.total_table_elems = new_total;
                             old
                         }
                         _ => u32::MAX,
@@ -409,21 +438,27 @@ impl Machine {
                     let n = self.pop() as u32 as usize;
                     let v = self.pop();
                     let i = self.pop() as u32 as usize;
+                    let end = i.checked_add(n).ok_or(Trap::TableOutOfBounds)?;
                     let table = &mut self.tables[t as usize].0;
-                    table.get_mut(i..i + n).ok_or(Trap::TableOutOfBounds)?.fill(v);
+                    table.get_mut(i..end).ok_or(Trap::TableOutOfBounds)?.fill(v);
                 }
                 Op::TableCopy { dst, src } => {
                     let n = self.pop() as u32 as usize;
                     let s = self.pop() as u32 as usize;
                     let d = self.pop() as u32 as usize;
-                    if s + n > self.tables[src as usize].0.len() || d + n > self.tables[dst as usize].0.len() {
+                    let s_end = s.checked_add(n).ok_or(Trap::TableOutOfBounds)?;
+                    let d_end = d.checked_add(n).ok_or(Trap::TableOutOfBounds)?;
+                    if s_end > self.tables[src as usize].0.len() || d_end > self.tables[dst as usize].0.len() {
                         return Err(Trap::TableOutOfBounds);
                     }
                     if src == dst {
-                        self.tables[dst as usize].0.copy_within(s..s + n, d);
+                        self.tables[dst as usize].0.copy_within(s..s_end, d);
+                    } else if src < dst {
+                        let (left, right) = self.tables.split_at_mut(dst as usize);
+                        right[0].0[d..d_end].copy_from_slice(&left[src as usize].0[s..s_end]);
                     } else {
-                        let v: Vec<u64> = self.tables[src as usize].0[s..s + n].to_vec();
-                        self.tables[dst as usize].0[d..d + n].copy_from_slice(&v);
+                        let (left, right) = self.tables.split_at_mut(src as usize);
+                        left[dst as usize].0[d..d_end].copy_from_slice(&right[0].0[s..s_end]);
                     }
                 }
                 Op::TableInit { table, elem } => {
@@ -511,16 +546,19 @@ impl Machine {
                     let n = self.pop() as u32 as usize;
                     let s = self.pop() as u32 as usize;
                     let d = self.pop() as u32 as usize;
-                    if s + n > self.memory.len() || d + n > self.memory.len() {
+                    let s_end = s.checked_add(n).ok_or(Trap::MemoryOutOfBounds)?;
+                    let d_end = d.checked_add(n).ok_or(Trap::MemoryOutOfBounds)?;
+                    if s_end > self.memory.len() || d_end > self.memory.len() {
                         return Err(Trap::MemoryOutOfBounds);
                     }
-                    self.memory.copy_within(s..s + n, d);
+                    self.memory.copy_within(s..s_end, d);
                 }
                 Op::MemoryFill => {
                     let n = self.pop() as u32 as usize;
                     let v = self.pop() as u8;
                     let d = self.pop() as u32 as usize;
-                    self.memory.get_mut(d..d + n).ok_or(Trap::MemoryOutOfBounds)?.fill(v);
+                    let end = d.checked_add(n).ok_or(Trap::MemoryOutOfBounds)?;
+                    self.memory.get_mut(d..end).ok_or(Trap::MemoryOutOfBounds)?.fill(v);
                 }
                 Op::Const(c) => self.stack.push(c),
                 Op::RefIsNull => {
