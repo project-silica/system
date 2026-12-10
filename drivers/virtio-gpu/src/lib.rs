@@ -403,13 +403,22 @@ pub fn encode_update_cursor(pos: CursorPos, resource_id: u32, hot_x: u32, hot_y:
 }
 
 /// Encode `VIRTIO_GPU_CMD_MOVE_CURSOR` (56 bytes).
-pub fn encode_move_cursor(pos: CursorPos) -> [u8; CURSOR_CMD_LEN] {
+///
+/// Carries the active `resource_id` and hotspot (`hot_x`, `hot_y`) alongside
+/// `pos`: QEMU's virtio-gpu cursor handler checks `resource_id != 0` when
+/// updating display cursor visibility, so leaving `resource_id == 0` hides the
+/// hardware cursor on pointer movement.
+pub fn encode_move_cursor(pos: CursorPos, resource_id: u32, hot_x: u32, hot_y: u32) -> [u8; CURSOR_CMD_LEN] {
     let mut buf = [0u8; CURSOR_CMD_LEN];
     CtrlHdr::new(CMD_MOVE_CURSOR).encode(&mut buf);
     put_u32(&mut buf, 24, pos.scanout_id);
     put_u32(&mut buf, 28, pos.x as u32);
     put_u32(&mut buf, 32, pos.y as u32);
     put_u32(&mut buf, 36, 0);
+    put_u32(&mut buf, 40, resource_id);
+    put_u32(&mut buf, 44, hot_x);
+    put_u32(&mut buf, 48, hot_y);
+    put_u32(&mut buf, 52, 0);
     buf
 }
 
@@ -1043,13 +1052,15 @@ mod tests {
         assert_eq!(get_u32(&upd, 44), 12);
         assert_eq!(get_u32(&upd, 48), 34);
 
-        let mov = encode_move_cursor(CursorPos { scanout_id: 0, x: 400, y: 300 });
+        let mov = encode_move_cursor(CursorPos { scanout_id: 0, x: 400, y: 300 }, 101, 12, 34);
         assert_eq!(mov.len(), 56);
         assert_eq!(get_u32(&mov, 0), CMD_MOVE_CURSOR);
         assert_eq!(get_u32(&mov, 24), 0);
         assert_eq!(get_u32(&mov, 28), 400);
         assert_eq!(get_u32(&mov, 32), 300);
-        assert_eq!(get_u32(&mov, 40), 0);
+        assert_eq!(get_u32(&mov, 40), 101);
+        assert_eq!(get_u32(&mov, 44), 12);
+        assert_eq!(get_u32(&mov, 48), 34);
     }
 
     #[test]

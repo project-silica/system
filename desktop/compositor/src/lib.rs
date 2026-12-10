@@ -72,6 +72,7 @@ pub mod hid {
     pub const KEY_2: u16 = 0x1F;
     pub const KEY_3: u16 = 0x20;
     pub const KEY_4: u16 = 0x21;
+    pub const KEY_5: u16 = 0x22;
     pub const KEY_0: u16 = 0x27;
     pub const KEY_ENTER: u16 = 0x28;
     pub const KEY_ESC: u16 = 0x29;
@@ -419,7 +420,7 @@ struct PrismEntry {
     action: PrismAction,
 }
 
-const PRISM_CATALOG: [PrismEntry; 6] = [
+const PRISM_CATALOG: [PrismEntry; 7] = [
     PrismEntry {
         category: "Applications",
         title: "Terminal",
@@ -440,6 +441,13 @@ const PRISM_CATALOG: [PrismEntry; 6] = [
         subtitle: "Displays, audio, theme & updates",
         icon: Icon::Settings,
         action: PrismAction::Launch("settings"),
+    },
+    PrismEntry {
+        category: "Applications",
+        title: "Browser",
+        subtitle: "Capability-isolated Servo web browser",
+        icon: Icon::Browser,
+        action: PrismAction::Launch("browser"),
     },
     PrismEntry {
         category: "Capabilities",
@@ -1141,6 +1149,9 @@ impl CompositorCore {
                 return Some(DockHover::App(i));
             }
         }
+        if !dl.browser.is_empty() && dl.browser.contains(px, py) {
+            return Some(DockHover::Browser);
+        }
         if dl.clock.contains(px, py) {
             return Some(DockHover::Clock);
         }
@@ -1516,7 +1527,7 @@ impl CompositorCore {
                     }
                     return ShellAction::default();
                 }
-                // Super+1..4: Dock slot launcher / switcher.
+                // Super+1..5: Dock slot launcher / switcher.
                 match usage {
                     hid::KEY_1 => {
                         self.toggle_prism(now_ns);
@@ -1525,6 +1536,7 @@ impl CompositorCore {
                     hid::KEY_2 => return self.focus_or_launch_app("terminal"),
                     hid::KEY_3 => return self.focus_or_launch_app("files"),
                     hid::KEY_4 => return self.focus_or_launch_app("settings"),
+                    hid::KEY_5 => return self.focus_or_launch_app("browser"),
                     _ => {}
                 }
             }
@@ -1892,6 +1904,9 @@ impl CompositorCore {
                 if dl.apps[3].contains(px, py) || dl.audio.contains(px, py) || dl.network.contains(px, py) {
                     return self.focus_or_launch_app("settings");
                 }
+                if !dl.browser.is_empty() && dl.browser.contains(px, py) {
+                    return self.focus_or_launch_app("browser");
+                }
                 if dl.shield.contains(px, py) {
                     self.toggle_cap_popover(now_ns);
                     return ShellAction::default();
@@ -1994,6 +2009,7 @@ impl CompositorCore {
             (A11yTarget::DockApp(1), A11yAction::Activate) => Ok(self.focus_or_launch_app("terminal")),
             (A11yTarget::DockApp(2), A11yAction::Activate) => Ok(self.focus_or_launch_app("files")),
             (A11yTarget::DockApp(3), A11yAction::Activate) => Ok(self.focus_or_launch_app("settings")),
+            (A11yTarget::DockApp(4), A11yAction::Activate) => Ok(self.focus_or_launch_app("browser")),
             (A11yTarget::DockShield, A11yAction::Activate) => {
                 self.toggle_cap_popover(now_ns);
                 Ok(ShellAction::default())
@@ -2321,14 +2337,20 @@ impl CompositorCore {
             let dock_a11y_start = self.a11y.nodes().len();
             draw_dock(&mut canvas, &mut self.atlas, th, &dock_layout, &dock_state, &mut self.a11y);
             // Bind dock A11y nodes to semantic action targets (order matches `draw_dock`:
-            // +0 Dock, +1..=4 apps[0..4], +5 Clock, +6 Network, +7 Audio, +8 Shield).
+            // +0 Dock, +1..=4 apps[0..4], [+5 Browser if available], then Clock, Network, Audio, Shield).
             let nodes = self.a11y.nodes();
             for i in 0..4 {
                 if let Some(n) = nodes.get(dock_a11y_start + 1 + i) {
                     self.a11y_targets.push((n.id, A11yTarget::DockApp(i)));
                 }
             }
-            if let Some(n) = nodes.get(dock_a11y_start + 8) {
+            if dock_state.browser_available
+                && let Some(n) = nodes.get(dock_a11y_start + 5)
+            {
+                self.a11y_targets.push((n.id, A11yTarget::DockApp(4)));
+            }
+            let shield_idx = dock_a11y_start + if dock_state.browser_available { 9 } else { 8 };
+            if let Some(n) = nodes.get(shield_idx) {
                 self.a11y_targets.push((n.id, A11yTarget::DockShield));
             }
 
@@ -2475,6 +2497,10 @@ impl CompositorCore {
                 r.x += p.x;
                 r.y += p.y;
             }
+            if !dl.browser.is_empty() {
+                dl.browser.x += p.x;
+                dl.browser.y += p.y;
+            }
             dl.separator.x += p.x;
             dl.separator.y += p.y;
             dl.clock.x += p.x;
@@ -2521,11 +2547,19 @@ fn build_dock_state_from<'a>(
 ) -> DockState<'a> {
     let mut running = [prism_open, false, false, false];
     let mut focused_app = if prism_open { Some(0) } else { None };
+    let mut browser_running = false;
+    let mut browser_focused = false;
     for w in windows {
         if !w.visible || w.role == SurfaceRole::Login {
             continue;
         }
-        if let Some(idx) = dock_slot_for_app(&w.app_id) {
+        if w.app_id.eq_ignore_ascii_case("browser") {
+            browser_running = true;
+            if w.focused && !prism_open {
+                browser_focused = true;
+                focused_app = None;
+            }
+        } else if let Some(idx) = dock_slot_for_app(&w.app_id) {
             running[idx] = true;
             if w.focused && !prism_open {
                 focused_app = Some(idx);
@@ -2546,6 +2580,9 @@ fn build_dock_state_from<'a>(
         audio_muted: telemetry.audio_muted,
         active_grants: telemetry.active_grants.max(grants_len as u32),
         shield_open: cap_popover_open,
+        browser_available: true,
+        browser_running,
+        browser_focused,
     }
 }
 

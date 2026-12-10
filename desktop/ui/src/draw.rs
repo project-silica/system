@@ -328,6 +328,7 @@ pub enum Icon {
     Terminal,
     Files,
     Settings,
+    Browser,
     Shield,
     Close,
     Expand,
@@ -416,6 +417,25 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
                 let ca = cos_f32(ang);
                 let sa = sin_f32(ang);
                 draw_line_aa(canvas, cx + ca * r * 0.68, cy + sa * r * 0.68, cx + ca * r * 0.98, cy + sa * r * 0.98, stroke * 1.15, color);
+            }
+        }
+        Icon::Browser => {
+            // Minimalist monochrome globe: outer circle + equator + curved meridian arcs.
+            let gr = r * 0.92;
+            stroke_circle(canvas, cx, cy, gr, stroke, color);
+            draw_line_aa(canvas, cx - gr, cy, cx + gr, cy, stroke * 0.85, color);
+            for &sign in &[-1.0f32, 1.0f32] {
+                let mx = gr * 0.44 * sign;
+                let mut px = cx;
+                let mut py = cy - gr;
+                for step in 1..=8 {
+                    let ang = -core::f32::consts::FRAC_PI_2 + (step as f32) * (core::f32::consts::PI / 8.0);
+                    let nx = cx + cos_f32(ang) * mx;
+                    let ny = cy + sin_f32(ang) * gr;
+                    draw_line_aa(canvas, px, py, nx, ny, stroke * 0.85, color);
+                    px = nx;
+                    py = ny;
+                }
             }
         }
         Icon::Shield => {
