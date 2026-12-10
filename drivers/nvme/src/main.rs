@@ -61,8 +61,8 @@ use silica_rt::sys::{self, Cap, Wait};
 
 use nvme::{
     MAX_INFLIGHT, MAX_IO_ENTRIES, MAX_NAMESPACES, MAX_TRANSFER, NO_BLOCKS, Namespace, PAGE, PRP_LIST_BYTES, PRP_POOL_ORDERS, PrpPlan,
-    Queue, ShutdownStatus, inflight_slots, max_transfer_bytes, min_inflight_slots, plan_prps, prp_frames_needed, prp_lists_per_frame,
-    prp_scaled_slots, prp_slot_location, shutdown_status, status,
+    Queue, RDY_SETTLE_DELAY_NS, ShutdownStatus, inflight_slots, max_transfer_bytes, min_inflight_slots, needs_rdy_settle_delay, plan_prps,
+    prp_frames_needed, prp_lists_per_frame, prp_scaled_slots, prp_slot_location, shutdown_status, status,
 };
 
 silica_rt::main!(main);
@@ -304,8 +304,11 @@ fn active_namespaces(ctl: &mut Controller, buffer: &DmaMemory, version: u32, nam
         // ones told apart by Identify Namespace.
         return Ok((1..=namespaces.min(MAX_NAMESPACES as u32)).collect());
     }
-    ctl.identify(buffer, 2, 0, "Identify Active Namespace List")?;
-    nvme::active_list(&buffer.shared(), namespaces)
+    match ctl.identify(buffer, 2, 0, "Identify Active Namespace List") {
+        Ok(()) => nvme::active_list(&buffer.shared(), namespaces),
+        Err(DeviceError::Refused(..)) => Ok((1..=namespaces.min(MAX_NAMESPACES as u32)).collect()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Multi-frame PRP list pool backed by small 16 KiB (order-14) or 4 KiB
@@ -404,7 +407,7 @@ struct Disk {
     _admin: Queue,
     _admin_mem: (DmaMemory, DmaMemory),
     _io_mem: (DmaMemory, DmaMemory),
-    _interrupts: (Interrupt, Option<Interrupt>),
+    _interrupts: (Option<Interrupt>, Option<Interrupt>),
 }
 
 impl Disk {
@@ -615,17 +618,30 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
     if regs.len() < DOORBELLS + 8 {
         return Err(DeviceError::Missing("BAR 0 large enough for the admin doorbells"));
     }
-    let vectors = device.config().msix().ok_or(DeviceError::Missing("MSI-X"))?.vectors;
+    let cfg = device.config();
+    let vendor = cfg.registers().read16(0x00);
+    let dev_id = cfg.registers().read16(0x02);
+    let rdy_settle = needs_rdy_settle_delay(vendor, dev_id);
     let lines = device.lines.end.saturating_sub(device.lines.start);
-    if vectors == 0 || lines == 0 {
+    if lines == 0 {
         return Err(DeviceError::Missing("an interrupt"));
     }
     let dma = Dma::new(&device)?;
     let signals = Signals::new()?;
-    let admin_irq = Interrupt::bind_to(&device, 0, signals.sender(ADMIN_BIT)?)?;
-    // The I/O queue gets an interrupt of its own where there are two;
-    // otherwise it shares the admin queue's.
-    let io_irq = if vectors >= 2 && lines >= 2 { Some(Interrupt::bind_to(&device, 1, signals.sender(IO_BIT)?)?) } else { None };
+    let (admin_irq, io_irq) = if let Some(msix) = cfg.msix() {
+        if msix.vectors == 0 {
+            return Err(DeviceError::Missing("an interrupt"));
+        }
+        let admin = Interrupt::bind_to(&device, 0, signals.sender(ADMIN_BIT)?)?;
+        let io = if msix.vectors >= 2 && lines >= 2 { Some(Interrupt::bind_to(&device, 1, signals.sender(IO_BIT)?)?) } else { None };
+        (Some(admin), io)
+    } else if cfg.msi().is_some() {
+        // Single-vector PCI MSI is already bound by `devmgr` to `slots::EVENTS`
+        // on `pci::MSI_SIGNAL` (which equals `ADMIN_BIT`).
+        (None, None)
+    } else {
+        return Err(DeviceError::Missing("MSI-X or MSI"));
+    };
     // Injected interrupts arrive as the I/O queue's would.
     #[cfg(feature = "harness")]
     let io_bit = if io_irq.is_some() { IO_BIT } else { ADMIN_BIT };
@@ -663,6 +679,9 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         // Let an enable in progress finish first; a controller in fatal state never will.
         let _ = ctl.wait_ready(true);
         regs.write32(CC, cc & !CC_EN);
+        if rdy_settle && let Some(bits) = signals.wait(Some(silica_rt::clock().now().saturating_add(RDY_SETTLE_DELAY_NS))) {
+            ctl.taken |= bits;
+        }
     }
     ctl.wait_ready(false)?;
     let a = ADMIN_ENTRIES as u32 - 1;
@@ -670,6 +689,9 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
     write64(&regs, ASQ, asq);
     write64(&regs, ACQ, acq);
     regs.write32(CC, CC_ENTRY_SIZES | CC_EN);
+    if rdy_settle && let Some(bits) = signals.wait(Some(silica_rt::clock().now().saturating_add(RDY_SETTLE_DELAY_NS))) {
+        ctl.taken |= bits;
+    }
     ctl.wait_ready(true)?;
 
     let buffer = dma.memory(12, true)?;

@@ -1,0 +1,19 @@
+[package]
+name = "silica-ui"
+description = "Silica OS M6 optical design system, TrueType typography, glass chrome, accessibility tree, and software renderer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+ttf-parser = { workspace = true }
+silica-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-idl-rt = { workspace = true }

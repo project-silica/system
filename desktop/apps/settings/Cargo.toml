@@ -1,0 +1,26 @@
+[package]
+name = "settings"
+description = "Silica OS M6 capability-scoped desktop Settings application."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "settings"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-ui = { workspace = true }
+
+[lints]
+workspace = true

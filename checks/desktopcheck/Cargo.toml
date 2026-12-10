@@ -1,0 +1,36 @@
+[package]
+name = "desktopcheck"
+description = "In-OS QEMU verification binary exercising the full Silica OS M6 desktop stack (sessiond, compositor, audiod, desktop apps, theme capture, A11y tree, O(1) revocation, zero idle wakeups, and live compositor restart recovery)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# How the service manager runs it (init documents the fields).
+[package.metadata.silica.service]
+needs = [
+    "silica.session.Manager:observe+control",
+    "silica.ui.Compositor:surface+shell+a11y",
+    "silica.audio.Mixer:play+control",
+    "silica.system.Manager:observe+control",
+]
+controls = ["compositor", "audiod", "sessiond"]
+memory = 24
+start = "check:desktop"
+restart = "never"
+
+[[bin]]
+name = "desktopcheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-audio = { workspace = true }
+silica-ui = { workspace = true }
+
+[lints]
+workspace = true

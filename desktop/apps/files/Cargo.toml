@@ -1,0 +1,26 @@
+[package]
+name = "files"
+description = "Silica OS capability-scoped Files browser and lightweight CoW document editor."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "files"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-ui = { workspace = true }
+
+[lints]
+workspace = true

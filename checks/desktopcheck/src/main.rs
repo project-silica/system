@@ -1,0 +1,663 @@
+//! Live in-OS QEMU verification suite for the Silica OS M6 desktop stack
+//! (`start = "check:desktop"`).
+//!
+//! Runs 8 sequential end-to-end sub-suites in one boot against the live
+//! `sessiond`, `compositor`, `audiod`, desktop apps (`terminal`, `files`,
+//! `settings`), display driver (`fbdisplay` / `virtio-gpu`), and audio driver
+//! (`hda` / `virtio-sound`):
+//!
+//! 1. `desktop.login`         — wait for `Locked` session + display, authenticate.
+//! 2. `desktop.apps`          — launch `terminal`, `files`, `settings`; verify surfaces.
+//! 3. `desktop.theme_capture` — capture `DaylightQuartz` vs `DarkPrism` frames, hash & compare.
+//! 4. `desktop.a11y`          — paginate root desktop A11y tree; validate Dock, Telemetry, Shield, windows & bounds.
+//! 5. `desktop.audio`         — list outputs, set master volume, stream PCM periods with 0 underruns.
+//! 6. `desktop.revoke`        — O(1) revoke `"files"` `"Home Vault (RW)"` grant; verify `"files"` stays alive.
+//! 7. `desktop.quiet`         — settle animations, sleep 3 s, assert strictly 0 idle wakeups in compositor & audiod.
+//! 8. `desktop.faults`        — restart `compositor` via `silica.system.Manager`; verify session & apps reconnect.
+//!
+//! Prints `TEST desktop.<case> PASS` per sub-suite and `DESKTOPCHECK OK` on exit 0.
+#![no_std]
+#![no_main]
+#![forbid(unsafe_code)]
+
+use silica_audio::{OFF_CAPACITY, OFF_READ_POS, OFF_WAKE_FLAGS, OFF_WRITE_POS, frame_spans, free_frames};
+use silica_idl_rt::CallError;
+use silica_protocols::audio::mixer;
+use silica_protocols::session::manager::{self as session_mgr, State as SessionState};
+use silica_protocols::system::manager as sys_mgr;
+use silica_protocols::ui::a11y::{self, Role};
+use silica_protocols::ui::compositor::{self, Theme};
+use silica_rt::alloc::format;
+use silica_rt::alloc::string::String;
+use silica_rt::alloc::vec::Vec;
+use silica_rt::ipc::{Channel, Handle};
+use silica_rt::mem::{OwnedObject, SharedMemory};
+use silica_rt::mmio::Mmio;
+use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
+use silica_rt::{ProcessInfo, println, slots};
+use silica_ui::gamma::Rect;
+
+silica_rt::main!(main);
+
+const MILLI: u64 = 1_000_000;
+const SECOND: u64 = 1_000_000_000;
+const RPC_LIMIT: u64 = 10 * SECOND;
+const RW: Rights = Rights(Rights::READ.0 | Rights::WRITE.0);
+
+/// Audio playback test ring size (`2^16 = 64 KiB`, >= 16 periods @ 48 kHz stereo s16).
+const AUDIO_RING_BITS: u8 = 16;
+
+/// Capability grants matching `needs` order in `Cargo.toml`.
+const SESSION_CAP: Cap = Cap(slots::FIRST_GRANT);
+const COMPOSITOR_CAP: Cap = Cap(slots::FIRST_GRANT + 1);
+const MIXER_CAP: Cap = Cap(slots::FIRST_GRANT + 2);
+const SYSTEM_CAP: Cap = Cap(slots::FIRST_GRANT + 3);
+
+type SessionClient = session_mgr::Client<Channel, Handle>;
+type CompositorClient = compositor::Client<Channel, Handle>;
+type MixerClient = mixer::Client<Channel, Handle>;
+type SystemClient = sys_mgr::Client<Channel, Handle>;
+type A11yClient = a11y::Client<Channel, Handle>;
+
+fn main(_info: &'static ProcessInfo) -> i64 {
+    match run() {
+        Ok(()) => {
+            println!("DESKTOPCHECK OK");
+            0
+        }
+        Err(e) => {
+            println!("ERROR: desktopcheck: {e}");
+            1
+        }
+    }
+}
+
+fn new_note() -> Result<OwnedObject, String> {
+    OwnedObject::new(ObjectType::Notification, 0).map_err(|e| format!("notification alloc: {e:?}"))
+}
+
+fn sleep_ns(note: &OwnedObject, ns: u64) {
+    let deadline = silica_rt::clock().now().saturating_add(ns);
+    let _ = sys::recv(note.cap(), Wait::Until(deadline));
+}
+
+fn lend(cap: Cap, rights: Rights, badge: u64) -> Result<Handle, String> {
+    let slot = silica_rt::ipc::free_slot().ok_or_else(|| String::from("no free cap slot"))?;
+    if let Err(e) = sys::cap_derive(slots::SPACE, slot, cap, rights, badge) {
+        silica_rt::ipc::release_slot(slot);
+        return Err(format!("cap_derive: {e:?}"));
+    }
+    Ok(Handle::new(Cap(slot)))
+}
+
+fn scanout_bits(width: u32, height: u32) -> Result<u8, String> {
+    let bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| format!("capture frame size overflow for {width}x{height}"))?;
+    let pow2 = bytes.max(4096).next_power_of_two();
+    Ok(pow2.trailing_zeros() as u8)
+}
+
+#[derive(Clone, Copy)]
+struct DisplayGeom {
+    id: u32,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    primary: bool,
+}
+
+fn fetch_displays(comp: &mut CompositorClient) -> Result<Vec<DisplayGeom>, String> {
+    let rep = comp.displays().map_err(|e| format!("compositor.displays: {e:?}"))?;
+    Ok(rep
+        .displays
+        .iter()
+        .map(|d| DisplayGeom { id: d.id, x: d.x, y: d.y, width: d.width, height: d.height, primary: d.primary })
+        .collect())
+}
+
+fn primary_display(displays: &[DisplayGeom]) -> Result<DisplayGeom, String> {
+    displays
+        .iter()
+        .copied()
+        .find(|d| d.primary)
+        .or_else(|| displays.first().copied())
+        .ok_or_else(|| String::from("compositor reported 0 displays"))
+}
+
+fn desktop_bounds(displays: &[DisplayGeom]) -> Rect {
+    let mut bounds = Rect::EMPTY;
+    for d in displays {
+        bounds = bounds.union(Rect::new(d.x, d.y, d.width, d.height));
+    }
+    bounds
+}
+
+/// Capture `output_id` into `frame`, returning `(fnv1a_hash, distinct_pixel_colors)`.
+fn capture_and_hash(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory) -> Result<(u64, usize), String> {
+    let rep = comp
+        .capture_frame(output_id, lend(frame.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0)?)
+        .map_err(|e| format!("compositor.capture_frame({output_id}): {e:?}"))?;
+    if rep.width == 0 || rep.height == 0 || rep.stride < rep.width {
+        return Err(format!("capture_frame returned invalid geometry {}x{} stride={}", rep.width, rep.height, rep.stride));
+    }
+
+    let mem = frame.shared();
+    let total_px = (rep.width as usize).checked_mul(rep.height as usize).ok_or_else(|| String::from("capture pixel count overflow"))?;
+    let total_bytes = total_px.checked_mul(4).ok_or_else(|| String::from("capture byte count overflow"))?;
+    if total_bytes > mem.len() {
+        return Err(format!("capture bytes {total_bytes} exceed shared frame len {}", mem.len()));
+    }
+
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    const CHUNK_PX: usize = 512;
+
+    let mut hash = FNV_OFFSET;
+    let mut raw = [0u8; CHUNK_PX * 4];
+    let mut first_px: Option<u32> = None;
+    let mut distinct = 0usize;
+    let mut done = 0usize;
+
+    while done < total_px {
+        let n = (total_px - done).min(CHUNK_PX);
+        let byte_len = n * 4;
+        mem.read_bytes(done * 4, &mut raw[..byte_len]);
+        for i in 0..n {
+            let b = i * 4;
+            let px = u32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]]);
+            hash ^= u64::from(px);
+            hash = hash.wrapping_mul(FNV_PRIME);
+            match first_px {
+                None => {
+                    first_px = Some(px);
+                    distinct = 1;
+                }
+                Some(first) if distinct < 2 && px != first => {
+                    distinct = 2;
+                }
+                _ => {}
+            }
+        }
+        done += n;
+    }
+
+    Ok((hash, distinct))
+}
+
+struct OwnedA11yNode {
+    id: u32,
+    role: Role,
+    name: String,
+    value: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn collect_a11y_tree(comp: &mut CompositorClient) -> Result<(Vec<OwnedA11yNode>, u32), String> {
+    let ep = comp.open_a11y().map_err(|e| format!("compositor.open_a11y: {e:?}"))?.a11y;
+    let mut client = A11yClient::from(Channel::owned_within(ep, RPC_LIMIT));
+    let mut nodes = Vec::new();
+    let mut start = 0u32;
+
+    let total = loop {
+        let rep = client.snapshot(start).map_err(|e| format!("a11y.snapshot({start}): {e:?}"))?;
+        let total = rep.total;
+        let mut count = 0u32;
+        for n in rep.nodes.iter() {
+            nodes.push(OwnedA11yNode {
+                id: n.id,
+                role: n.role,
+                name: String::from(n.name),
+                value: String::from(n.value),
+                x: n.x,
+                y: n.y,
+                width: n.width,
+                height: n.height,
+            });
+            count += 1;
+        }
+        if count == 0 || start.saturating_add(count) >= total {
+            break total;
+        }
+        start = start.saturating_add(count);
+    };
+
+    Ok((nodes, total))
+}
+
+fn write_pcm_ramp(mem: &Mmio, mut off: usize, mut len: usize, phase: &mut u32) {
+    let mut buf = [0u8; 256];
+    while len > 0 {
+        let chunk = len.min(buf.len()) & !3;
+        if chunk == 0 {
+            break;
+        }
+        let frames = chunk / 4;
+        for f in 0..frames {
+            // Smooth triangle-wave stereo s16le test tone (~375 Hz @ 48 kHz, low amplitude).
+            let p = *phase & 127;
+            let tri: i32 = if p < 64 { (p as i32) - 32 } else { 96 - (p as i32) };
+            let sample_l = (tri * 120) as i16;
+            let sample_r = (-tri * 120) as i16;
+            let lb = sample_l.to_le_bytes();
+            let rb = sample_r.to_le_bytes();
+            let o = f * 4;
+            buf[o] = lb[0];
+            buf[o + 1] = lb[1];
+            buf[o + 2] = rb[0];
+            buf[o + 3] = rb[1];
+            *phase = phase.wrapping_add(1);
+        }
+        mem.write_bytes(off, &buf[..chunk]);
+        off += chunk;
+        len -= chunk;
+    }
+}
+
+fn push_audio_frames(mem: &Mmio, wp: &mut u32, cap_frames: u32, fb: usize, want_frames: u32, phase: &mut u32) -> u32 {
+    let rp = mem.load_acquire32(OFF_READ_POS);
+    let free = free_frames(*wp, rp, cap_frames);
+    let count = free.min(want_frames);
+    if count == 0 {
+        return 0;
+    }
+    if let Some((o1, l1, o2, l2)) = frame_spans(*wp, count, cap_frames, fb) {
+        if l1 > 0 {
+            write_pcm_ramp(mem, o1, l1, phase);
+        }
+        if l2 > 0 {
+            write_pcm_ramp(mem, o2, l2, phase);
+        }
+        *wp = wp.wrapping_add(count);
+        mem.store_release32(OFF_WRITE_POS, *wp);
+        count
+    } else {
+        0
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut session = SessionClient::from(Channel::within(SESSION_CAP, RPC_LIMIT));
+    let mut comp = CompositorClient::from(Channel::within(COMPOSITOR_CAP, RPC_LIMIT));
+    let mut mixer = MixerClient::from(Channel::within(MIXER_CAP, RPC_LIMIT));
+    let mut system = SystemClient::from(Channel::within(SYSTEM_CAP, RPC_LIMIT));
+    let timer = new_note()?;
+
+    // -----------------------------------------------------------------------
+    // Sub-suite 1: desktop.login
+    // -----------------------------------------------------------------------
+    let displays = check_login(&mut session, &mut comp, &timer)?;
+    println!("TEST desktop.login PASS");
+
+    // -----------------------------------------------------------------------
+    // Sub-suite 2: desktop.apps
+    // -----------------------------------------------------------------------
+    check_apps(&mut session, &mut comp, &timer)?;
+    println!("TEST desktop.apps PASS");
+
+    // -----------------------------------------------------------------------
+    // Sub-suite 3: desktop.theme_capture
+    // -----------------------------------------------------------------------
+    let primary = primary_display(&displays)?;
+    check_theme_capture(&mut session, &mut comp, primary, &timer)?;
+    println!("TEST desktop.theme_capture PASS");
+
+    // -----------------------------------------------------------------------
+    // Sub-suite 4: desktop.a11y
+    // -----------------------------------------------------------------------
+    let bounds = desktop_bounds(&displays);
+    check_a11y(&mut comp, bounds, &timer)?;
+    println!("TEST desktop.a11y PASS");
+
+    // -----------------------------------------------------------------------
+    // Sub-suite 5: desktop.audio
+    // -----------------------------------------------------------------------
+    check_audio(&mut mixer, &timer)?;
+    println!("TEST desktop.audio PASS");
+
+    // -----------------------------------------------------------------------
+    // Sub-suite 6: desktop.revoke
+    // -----------------------------------------------------------------------
+    check_revoke(&mut session, &timer)?;
+    println!("TEST desktop.revoke PASS");
+
+    // -----------------------------------------------------------------------
+    // Sub-suite 7: desktop.quiet
+    // -----------------------------------------------------------------------
+    check_quiet(&mut session, &mut comp, &mut mixer, &timer)?;
+    println!("TEST desktop.quiet PASS");
+
+    // -----------------------------------------------------------------------
+    // Sub-suite 8: desktop.faults
+    // -----------------------------------------------------------------------
+    check_faults(&mut session, &mut comp, &mut system, &timer)?;
+    println!("TEST desktop.faults PASS");
+
+    Ok(())
+}
+
+fn check_login(session: &mut SessionClient, comp: &mut CompositorClient, timer: &OwnedObject) -> Result<Vec<DisplayGeom>, String> {
+    let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
+    let displays = loop {
+        let sess_ready = matches!(session.status(), Ok(r) if r.status.state == SessionState::Locked);
+        let disp_list = fetch_displays(comp).unwrap_or_default();
+        if sess_ready && !disp_list.is_empty() {
+            break disp_list;
+        }
+        if silica_rt::clock().now() >= deadline {
+            let st = session.status().map(|r| r.status.state).ok();
+            return Err(format!("timed out waiting for Locked session + display (state={st:?}, displays={})", disp_list.len()));
+        }
+        sleep_ns(timer, 100 * MILLI);
+    };
+
+    session.login("silica", "silica").map_err(|e| format!("session.login: {e:?}"))?;
+    let after = session.status().map_err(|e| format!("session.status after login: {e:?}"))?.status.state;
+    if after != SessionState::Active {
+        return Err(format!("expected SessionState::Active after login, got {after:?}"));
+    }
+    println!("desktopcheck: logged in (displays={})", displays.len());
+    Ok(displays)
+}
+
+fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
+    const REQUIRED: [&str; 3] = ["terminal", "files", "settings"];
+    for app_id in REQUIRED {
+        session.launch(app_id).map_err(|e| format!("session.launch({app_id}): {e:?}"))?;
+    }
+
+    let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
+    loop {
+        let running_count = match session.status() {
+            Ok(rep) => REQUIRED.iter().filter(|&&want| rep.status.apps.iter().any(|a| a.app_id == want && a.running)).count(),
+            Err(_) => 0,
+        };
+        let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
+        if running_count == REQUIRED.len() && open_surfaces >= 3 {
+            println!("desktopcheck: all 3 desktop apps running (open_surfaces={open_surfaces})");
+            return Ok(());
+        }
+        if silica_rt::clock().now() >= deadline {
+            return Err(format!("timed out waiting for apps + surfaces (running={running_count}/3, open_surfaces={open_surfaces})"));
+        }
+        sleep_ns(timer, 100 * MILLI);
+    }
+}
+
+fn wait_theme(comp: &mut CompositorClient, want: Theme, timeout_ns: u64, timer: &OwnedObject) -> Result<(), String> {
+    let deadline = silica_rt::clock().now().saturating_add(timeout_ns);
+    loop {
+        if let Ok(rep) = comp.stats()
+            && rep.stats.theme == want
+        {
+            return Ok(());
+        }
+        if silica_rt::clock().now() >= deadline {
+            let got = comp.stats().map(|r| r.stats.theme).ok();
+            return Err(format!("timed out waiting for theme {want:?} (got {got:?})"));
+        }
+        sleep_ns(timer, 50 * MILLI);
+    }
+}
+
+fn check_theme_capture(
+    session: &mut SessionClient,
+    comp: &mut CompositorClient,
+    primary: DisplayGeom,
+    timer: &OwnedObject,
+) -> Result<(), String> {
+    // Ensure we start in DaylightQuartz so the light vs dark transition is deterministic.
+    session.set_theme(false).map_err(|e| format!("session.set_theme(false): {e:?}"))?;
+    wait_theme(comp, Theme::DaylightQuartz, 3 * SECOND, timer)?;
+    sleep_ns(timer, 150 * MILLI);
+
+    let bits = scanout_bits(primary.width, primary.height)?;
+    let frame = SharedMemory::new(bits).map_err(|e| format!("capture frame alloc(bits={bits}): {e:?}"))?;
+
+    let (h_light, distinct_light) = capture_and_hash(comp, primary.id, &frame)?;
+    if distinct_light < 2 {
+        return Err(format!("DaylightQuartz capture was blank (distinct_colors={distinct_light})"));
+    }
+
+    session.set_theme(true).map_err(|e| format!("session.set_theme(true): {e:?}"))?;
+    wait_theme(comp, Theme::DarkPrism, 3 * SECOND, timer)?;
+    sleep_ns(timer, 150 * MILLI);
+
+    let (h_dark, distinct_dark) = capture_and_hash(comp, primary.id, &frame)?;
+    if distinct_dark < 2 {
+        return Err(format!("DarkPrism capture was blank (distinct_colors={distinct_dark})"));
+    }
+    if h_dark == h_light {
+        return Err(format!("DarkPrism frame hash matched DaylightQuartz ({h_light:#018x})"));
+    }
+    println!("desktopcheck: captured {}x{} light={h_light:#018x} dark={h_dark:#018x}", primary.width, primary.height);
+    Ok(())
+}
+
+fn check_a11y(comp: &mut CompositorClient, bounds: Rect, timer: &OwnedObject) -> Result<(), String> {
+    let deadline = silica_rt::clock().now().saturating_add(4 * SECOND);
+    let (nodes, total) = loop {
+        let (nodes, total) = collect_a11y_tree(comp)?;
+        let win_count = nodes.iter().filter(|n| n.role == Role::Window).count();
+        if total > 0 && win_count >= 1 {
+            break (nodes, total);
+        }
+        if silica_rt::clock().now() >= deadline {
+            return Err(format!("A11y tree missing windows after 4 s (total={total}, collected={})", nodes.len()));
+        }
+        sleep_ns(timer, 100 * MILLI);
+    };
+
+    if nodes.is_empty() || total == 0 {
+        return Err(format!("A11y snapshot returned empty tree (total={total})"));
+    }
+
+    let has_dock = nodes.iter().any(|n| n.role == Role::Dock || n.name == "Telemetry Rail");
+    let has_shield = nodes.iter().any(|n| n.name == "Active Capabilities");
+    let has_clock = nodes.iter().any(|n| n.name == "Clock");
+    let has_window = nodes.iter().any(|n| n.role == Role::Window);
+    if !has_dock {
+        return Err(String::from("A11y tree missing Dock / Telemetry Rail node"));
+    }
+    if !has_shield {
+        return Err(String::from("A11y tree missing Capability Shield ('Active Capabilities') node"));
+    }
+    if !has_clock {
+        return Err(String::from("A11y tree missing Telemetry 'Clock' node"));
+    }
+    if !has_window {
+        return Err(String::from("A11y tree missing application Window nodes"));
+    }
+
+    let min_x = bounds.x;
+    let min_y = bounds.y;
+    let max_x = bounds.right();
+    let max_y = bounds.bottom();
+
+    for n in &nodes {
+        if n.width == 0 || n.height == 0 {
+            return Err(format!("A11y node id={} '{}' has zero size {}x{}", n.id, n.name, n.width, n.height));
+        }
+        let right = n.x.saturating_add(n.width as i32);
+        let bottom = n.y.saturating_add(n.height as i32);
+        if n.x < min_x || n.y < min_y || right > max_x || bottom > max_y {
+            return Err(format!(
+                "A11y node id={} '{}' ('{}') bounds ({},{}) {}x{} outside display ({},{})..({},{})",
+                n.id, n.name, n.value, n.x, n.y, n.width, n.height, min_x, min_y, max_x, max_y
+            ));
+        }
+    }
+
+    println!("desktopcheck: a11y verified {total} nodes within {}x{} display bounds", bounds.w, bounds.h);
+    Ok(())
+}
+
+fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), String> {
+    let out_count = mixer.list_outputs().map_err(|e| format!("mixer.list_outputs: {e:?}"))?.outputs.len();
+    mixer.set_master_volume(75, false).map_err(|e| format!("mixer.set_master_volume: {e:?}"))?;
+
+    if out_count >= 1 {
+        let ring = SharedMemory::new(AUDIO_RING_BITS).map_err(|e| format!("audio ring alloc: {e:?}"))?;
+        let ev = new_note()?;
+        let opened = mixer
+            .open_playback("desktopcheck", lend(ring.frame(), RW, 0)?, lend(ev.cap(), Rights::WRITE, 1)?)
+            .map_err(|e| format!("mixer.open_playback: {e:?}"))?;
+
+        let mem = ring.shared();
+        let cap_frames = mem.load_acquire32(OFF_CAPACITY);
+        if cap_frames == 0 {
+            let _ = mixer.close_stream(opened.stream_id);
+            return Err(String::from("mixer.open_playback left ring capacity == 0"));
+        }
+        mem.store_release32(OFF_WAKE_FLAGS, 1);
+
+        let fb = (opened.channels as usize).max(2) * 2;
+        let period = opened.period_frames.max(256);
+        let mut wp = mem.load_acquire32(OFF_READ_POS);
+        let mut phase = 0u32;
+
+        // Pre-fill 4 periods so hardware DMA starts without underrun while consuming 2+ periods.
+        push_audio_frames(&mem, &mut wp, cap_frames, fb, period.saturating_mul(4), &mut phase);
+
+        let deadline = silica_rt::clock().now().saturating_add(5 * SECOND);
+        let mut mixed = 0u64;
+        let mut underruns = 0u64;
+        while silica_rt::clock().now() < deadline {
+            let _ = sys::recv(ev.cap(), Wait::Until(silica_rt::clock().now().saturating_add(100 * MILLI)));
+            push_audio_frames(&mem, &mut wp, cap_frames, fb, period.saturating_mul(2), &mut phase);
+            let st = mixer.stats().map_err(|e| format!("mixer.stats(streaming): {e:?}"))?.stats;
+            mixed = st.frames_mixed;
+            underruns = st.underruns;
+            if mixed >= u64::from(period.saturating_mul(2)) {
+                break;
+            }
+        }
+
+        mixer.close_stream(opened.stream_id).map_err(|e| format!("mixer.close_stream: {e:?}"))?;
+        // Allow hardware DMA stop & ring cleanup to settle before quiet-idle check.
+        sleep_ns(timer, 150 * MILLI);
+
+        if mixed == 0 {
+            return Err(format!("mixer mixed 0 frames across {out_count} output(s)"));
+        }
+        if underruns != 0 {
+            return Err(format!("mixer reported {underruns} underruns during playback"));
+        }
+        println!("desktopcheck: audio mixed {mixed} frames across {out_count} output(s) with 0 underruns");
+    } else {
+        println!("desktopcheck: no hardware audio outputs present; verified mixer control path");
+    }
+
+    let st = mixer.stats().map_err(|e| format!("mixer.stats: {e:?}"))?.stats;
+    if st.master_volume_pct != 75 || st.muted {
+        return Err(format!("unexpected mixer volume state after set_master_volume(75, false): {st:?}"));
+    }
+    Ok(())
+}
+
+fn check_revoke(session: &mut SessionClient, timer: &OwnedObject) -> Result<(), String> {
+    let grant_id = {
+        let rep = session.list_grants().map_err(|e| format!("session.list_grants: {e:?}"))?;
+        rep.grants
+            .iter()
+            .find(|g| g.app_id == "files" && g.scope_label == "Home Vault (RW)" && g.active)
+            .or_else(|| rep.grants.iter().find(|g| g.app_id == "files" && g.scope_label == "Volumes" && g.active))
+            .map(|g| g.grant_id)
+            .ok_or_else(|| String::from("no active 'files' volume grant found to revoke"))?
+    };
+
+    session.revoke_grant(grant_id).map_err(|e| format!("session.revoke_grant({grant_id}): {e:?}"))?;
+
+    let still_active = {
+        let rep = session.list_grants().map_err(|e| format!("session.list_grants after revoke: {e:?}"))?;
+        rep.grants.iter().any(|g| g.grant_id == grant_id && g.active)
+    };
+    if still_active {
+        return Err(format!("grant {grant_id} remained active after revoke_grant"));
+    }
+
+    sleep_ns(timer, 300 * MILLI);
+
+    let files_alive = {
+        let rep = session.status().map_err(|e| format!("session.status after revoke: {e:?}"))?;
+        rep.status.apps.iter().any(|a| a.app_id == "files" && a.running)
+    };
+    if !files_alive {
+        return Err(String::from("'files' exited or crashed after capability revocation"));
+    }
+    println!("desktopcheck: revoked grant {grant_id}; 'files' remained alive");
+    Ok(())
+}
+
+fn check_quiet(
+    session: &mut SessionClient,
+    comp: &mut CompositorClient,
+    mixer: &mut MixerClient,
+    timer: &OwnedObject,
+) -> Result<(), String> {
+    session.set_theme(false).map_err(|e| format!("session.set_theme(false) before quiet: {e:?}"))?;
+    wait_theme(comp, Theme::DaylightQuartz, 3 * SECOND, timer)?;
+    // Allow any 140 ms chrome/window animations to settle completely.
+    sleep_ns(timer, 400 * MILLI);
+
+    let c0 = comp.stats().map_err(|e| format!("compositor.stats(c0): {e:?}"))?.stats.idle_wakeups;
+    let a0 = mixer.stats().map_err(|e| format!("mixer.stats(a0): {e:?}"))?.stats.idle_wakeups;
+
+    sleep_ns(timer, 3 * SECOND);
+
+    let c1 = comp.stats().map_err(|e| format!("compositor.stats(c1): {e:?}"))?.stats.idle_wakeups;
+    let a1 = mixer.stats().map_err(|e| format!("mixer.stats(a1): {e:?}"))?.stats.idle_wakeups;
+
+    if c1 != c0 {
+        return Err(format!("compositor idle_wakeups increased over 3 s idle window ({c0} -> {c1})"));
+    }
+    if a1 != a0 {
+        return Err(format!("audiod idle_wakeups increased over 3 s idle window ({a0} -> {a1})"));
+    }
+    println!("desktopcheck: 3 s idle quiet check passed (compositor={c1}, audiod={a1} idle wakeups)");
+    Ok(())
+}
+
+fn check_faults(
+    session: &mut SessionClient,
+    comp: &mut CompositorClient,
+    system: &mut SystemClient,
+    timer: &OwnedObject,
+) -> Result<(), String> {
+    let restarts_before = session.status().map_err(|e| format!("session.status before restart: {e:?}"))?.status.compositor_restarts;
+
+    let t0 = silica_rt::clock().now();
+    system.restart("compositor").map_err(|e| format!("system.restart(compositor): {e:?}"))?;
+
+    let deadline = silica_rt::clock().now().saturating_add(8 * SECOND);
+    loop {
+        let disp_ok = match comp.displays() {
+            Ok(r) => !r.displays.is_empty(),
+            Err(CallError::Transport(_)) | Err(CallError::Error(_)) => false,
+        };
+        let (active_ok, restarts_now) = match session.status() {
+            Ok(r) => (r.status.state == SessionState::Active, r.status.compositor_restarts),
+            Err(_) => (false, restarts_before),
+        };
+        let surfaces_now = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
+
+        if disp_ok && active_ok && restarts_now >= restarts_before.saturating_add(1) && surfaces_now >= 2 {
+            let elapsed_ms = (silica_rt::clock().now() - t0) / MILLI;
+            println!(
+                "desktopcheck: compositor restarted & recovered in {elapsed_ms} ms (restarts={restarts_now}, open_surfaces={surfaces_now})"
+            );
+            return Ok(());
+        }
+        if silica_rt::clock().now() >= deadline {
+            return Err(format!(
+                "timed out waiting for compositor restart recovery (disp_ok={disp_ok}, active={active_ok}, restarts={restarts_now} vs {restarts_before}, open_surfaces={surfaces_now})"
+            ));
+        }
+        sleep_ns(timer, 100 * MILLI);
+    }
+}

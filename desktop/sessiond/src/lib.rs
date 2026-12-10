@@ -1,0 +1,857 @@
+//! Pure `#![no_std]` session, authentication, capability-grant ledger,
+//! telemetry formatting, and workspace-state persistence core for `sessiond`
+//! (`silica.session.Manager`).
+//!
+//! Kept free of kernel syscalls and `unsafe` so the entire state machine,
+//! constant-time credential verification, revocation ledger, compositor
+//! restart recovery, and workspace serialization can be verified directly
+//! on the host with `cargo test`.
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use silica_formats::blake2s::Blake2s;
+use silica_protocols::session::manager::{Error, State};
+use silica_rt::time::Civil;
+
+/// Default desktop operator account for initial M6 bring-up.
+pub const DEFAULT_USER: &str = "silica";
+/// Maximum accepted passphrase length in UTF-8 bytes.
+pub const MAX_PASSPHRASE_BYTES: usize = 64;
+/// Maximum serialized workspace state bytes persisted in `slots::KEEP`.
+pub const MAX_WORKSPACE_STATE_BYTES: usize = 512;
+
+/// Domain-separation key for constant-time credential hashing.
+const AUTH_DOMAIN: &[u8] = b"silica.sessiond.auth.v1";
+
+/// Desktop applications supervised by `sessiond`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AppId {
+    Terminal,
+    Files,
+    Settings,
+}
+
+impl AppId {
+    /// All known desktop applications in canonical Dock / manifest order.
+    pub const ALL: [AppId; 3] = [AppId::Terminal, AppId::Files, AppId::Settings];
+
+    /// Parse a canonical application identifier (`"terminal"`, `"files"`, `"settings"`).
+    pub fn parse(s: &str) -> Option<AppId> {
+        match s {
+            "terminal" => Some(AppId::Terminal),
+            "files" => Some(AppId::Files),
+            "settings" => Some(AppId::Settings),
+            _ => None,
+        }
+    }
+
+    /// Zero-based index into [`AppId::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            AppId::Terminal => 0,
+            AppId::Files => 1,
+            AppId::Settings => 2,
+        }
+    }
+
+    /// Canonical identifier matching `files = [...]` and `silica.session.Manager::launch`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AppId::Terminal => "terminal",
+            AppId::Files => "files",
+            AppId::Settings => "settings",
+        }
+    }
+
+    /// Human-readable application title shown in the Capability Shield and status views.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            AppId::Terminal => "Terminal",
+            AppId::Files => "Files",
+            AppId::Settings => "Settings",
+        }
+    }
+
+    /// Exact scoped capability templates minted for this application on spawn.
+    pub const fn capability_templates(self) -> &'static [&'static str] {
+        match self {
+            AppId::Terminal => &["Surface", "A11y", "Terminal"],
+            AppId::Files => &["Surface", "A11y", "Home Vault (RW)", "Volumes"],
+            AppId::Settings => &["Surface", "A11y", "Device Observe", "Audio Control", "Network Observe", "System Observe"],
+        }
+    }
+}
+
+/// Wipe a byte slice so temporary credential or digest material is not left in memory.
+#[inline(never)]
+pub fn wipe_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(buf);
+}
+
+/// Wipe a `String`'s backing buffer before clearing it.
+#[inline(never)]
+pub fn wipe_string(s: &mut String) {
+    // Clearing via a temporary Vec<u8> owns the same allocation without `unsafe`.
+    let mut bytes = core::mem::take(s).into_bytes();
+    wipe_bytes(&mut bytes);
+    bytes.clear();
+}
+
+/// Constant-time 32-byte equality comparison.
+#[inline(never)]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= core::hint::black_box(a[i]) ^ core::hint::black_box(b[i]);
+    }
+    core::hint::black_box(diff) == 0
+}
+
+/// Compute the domain-separated BLAKE2s-256 credential digest for `(user, pass)`.
+fn credential_digest(user: &str, pass: &str) -> [u8; 32] {
+    let mut hasher = Blake2s::keyed(AUTH_DOMAIN);
+    hasher.update(&(user.len() as u64).to_le_bytes());
+    hasher.update(user.as_bytes());
+    hasher.update(&(pass.len() as u64).to_le_bytes());
+    hasher.update(pass.as_bytes());
+    hasher.finish()
+}
+
+/// Verify `(user, pass)` in constant time against the session operator credential.
+///
+/// Rejects empty usernames or passphrases, compares fixed-size BLAKE2s-256 digests
+/// without data-dependent branches, wipes all temporary digest buffers, and never
+/// logs or prints passphrase contents.
+pub fn verify_passphrase(user: &str, pass: &str) -> bool {
+    let non_empty = !user.is_empty() && !pass.is_empty() && pass.len() <= MAX_PASSPHRASE_BYTES;
+    let mut candidate = credential_digest(user, pass);
+    let mut expected = credential_digest(DEFAULT_USER, DEFAULT_USER);
+    let matches = ct_eq_32(&candidate, &expected);
+    wipe_bytes(&mut candidate);
+    wipe_bytes(&mut expected);
+    non_empty && matches
+}
+
+/// One live (or revoked) capability grant held by a desktop application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantEntry {
+    pub grant_id: u64,
+    pub app_id: AppId,
+    pub scope_label: &'static str,
+    pub active: bool,
+    pub revocable: bool,
+}
+
+/// Runtime tracking record for one desktop application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppRecord {
+    pub app_id: AppId,
+    pub running: bool,
+    pub restarts: u32,
+    pub should_run: bool,
+}
+
+impl AppRecord {
+    const fn new(app_id: AppId) -> Self {
+        Self { app_id, running: false, restarts: 0, should_run: false }
+    }
+}
+
+/// Formatted live telemetry ready for `silica.ui.Compositor::set_telemetry` and the Login card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelemetrySnapshot {
+    pub clock_hm: String,
+    pub date_short: String,
+    pub date_long: String,
+    pub net_label: String,
+    pub net_up: bool,
+    pub audio_pct: u32,
+    pub audio_muted: bool,
+    pub active_grants: u32,
+}
+
+/// Persisted workspace preferences restored across `sessiond` restarts and reboots.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceState {
+    pub dark_theme: bool,
+    pub apps: Vec<AppId>,
+}
+
+/// Pure session, authentication, grant-ledger, and workspace state machine.
+#[derive(Clone, Debug)]
+pub struct SessionCore {
+    state: State,
+    user: String,
+    dark_theme: bool,
+    tpm_verified: bool,
+    compositor_restarts: u32,
+    apps: [AppRecord; 3],
+    grants: Vec<GrantEntry>,
+    next_grant_id: u64,
+}
+
+impl Default for SessionCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SessionCore {
+    /// Create a fresh locked session with truthful initial telemetry (`tpm_verified = false`).
+    pub fn new() -> Self {
+        Self {
+            state: State::Locked,
+            user: String::from(DEFAULT_USER),
+            dark_theme: false,
+            tpm_verified: false,
+            compositor_restarts: 0,
+            apps: [AppRecord::new(AppId::Terminal), AppRecord::new(AppId::Files), AppRecord::new(AppId::Settings)],
+            grants: Vec::new(),
+            next_grant_id: 1,
+        }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub fn dark_theme(&self) -> bool {
+        self.dark_theme
+    }
+
+    pub fn set_dark_theme(&mut self, dark: bool) {
+        self.dark_theme = dark;
+    }
+
+    pub fn tpm_verified(&self) -> bool {
+        self.tpm_verified
+    }
+
+    pub fn set_tpm_verified(&mut self, verified: bool) {
+        self.tpm_verified = verified;
+    }
+
+    pub fn compositor_restarts(&self) -> u32 {
+        self.compositor_restarts
+    }
+
+    pub fn apps(&self) -> &[AppRecord; 3] {
+        &self.apps
+    }
+
+    pub fn app(&self, id: AppId) -> &AppRecord {
+        &self.apps[id.index()]
+    }
+
+    /// All grant entries currently tracked in the ledger.
+    pub fn grants(&self) -> &[GrantEntry] {
+        &self.grants
+    }
+
+    /// Iterator over currently active grants.
+    pub fn active_grants(&self) -> impl Iterator<Item = &GrantEntry> {
+        self.grants.iter().filter(|g| g.active)
+    }
+
+    /// Count of currently active capability grants.
+    pub fn active_grant_count(&self) -> u32 {
+        self.grants.iter().filter(|g| g.active).count() as u32
+    }
+
+    /// Authenticate `(user, passphrase)` in constant time and transition `Locked -> Active`.
+    ///
+    /// Returns the list of workspace applications marked `should_run` that are not yet running
+    /// so the supervisor can restore them immediately upon unlock.
+    pub fn login(&mut self, user: &str, passphrase: &str) -> Result<Vec<AppId>, Error> {
+        if self.state == State::Active {
+            return Err(Error::AlreadyActive);
+        }
+        if !verify_passphrase(user, passphrase) {
+            return Err(Error::BadCredentials);
+        }
+        self.user.clear();
+        self.user.push_str(user);
+        self.state = State::Active;
+        Ok(self.apps.iter().filter(|a| a.should_run && !a.running).map(|a| a.app_id).collect())
+    }
+
+    /// Lock the desktop session immediately (idempotent if already locked).
+    pub fn lock(&mut self) -> Result<(), Error> {
+        self.state = State::Locked;
+        Ok(())
+    }
+
+    /// Validate `Active` state and request launching `app_id`.
+    ///
+    /// Returns `Ok(true)` if the application needs to be spawned, or `Ok(false)` if it is
+    /// already running (idempotent single-instance launch).
+    pub fn launch(&mut self, app_id: AppId) -> Result<bool, Error> {
+        if self.state != State::Active {
+            return Err(Error::Locked);
+        }
+        let rec = &mut self.apps[app_id.index()];
+        rec.should_run = true;
+        Ok(!rec.running)
+    }
+
+    /// Parse `app_id` and call [`SessionCore::launch`]. Refuses with `Error::Locked` first
+    /// whenever the session is locked.
+    pub fn launch_by_name(&mut self, app_id: &str) -> Result<(AppId, bool), Error> {
+        if self.state != State::Active {
+            return Err(Error::Locked);
+        }
+        let id = AppId::parse(app_id).ok_or(Error::UnknownApp)?;
+        let needs_spawn = self.launch(id)?;
+        Ok((id, needs_spawn))
+    }
+
+    /// Record that `app_id` has been spawned and mint its fresh scoped [`GrantEntry`] records.
+    pub fn on_app_spawned(&mut self, app_id: AppId) -> Vec<GrantEntry> {
+        let rec = &mut self.apps[app_id.index()];
+        rec.running = true;
+        rec.should_run = true;
+        // Drop any stale inactive grants for this app before minting fresh ones.
+        self.grants.retain(|g| g.app_id != app_id);
+        let mut minted = Vec::new();
+        for &scope_label in app_id.capability_templates() {
+            let grant_id = self.next_grant_id;
+            self.next_grant_id = self.next_grant_id.saturating_add(1);
+            let entry = GrantEntry { grant_id, app_id, scope_label, active: true, revocable: true };
+            self.grants.push(entry.clone());
+            minted.push(entry);
+        }
+        minted
+    }
+
+    /// Record that `app_id` exited (cleanly or due to a crash/fault).
+    ///
+    /// Deactivates and removes all capability grants held by `app_id`, increments its
+    /// restart counter on crash, and returns whether the supervisor should restart it.
+    pub fn on_app_exited(&mut self, app_id: AppId, crashed: bool) -> bool {
+        let rec = &mut self.apps[app_id.index()];
+        rec.running = false;
+        if crashed {
+            rec.restarts = rec.restarts.saturating_add(1);
+        } else {
+            rec.should_run = false;
+        }
+        self.grants.retain(|g| g.app_id != app_id);
+        rec.should_run && self.state == State::Active
+    }
+
+    /// Mark `grant_id` inactive and return its [`GrantEntry`] so the service binary can
+    /// invoke O(1) kernel capability revocation (`cap_revoke` / `cap_delete`).
+    ///
+    /// Idempotent: revoking an unknown or already-revoked `grant_id` returns `Err(Error::UnknownGrant)`.
+    pub fn revoke_grant(&mut self, grant_id: u64) -> Result<GrantEntry, Error> {
+        let entry = self.grants.iter_mut().find(|g| g.grant_id == grant_id && g.active).ok_or(Error::UnknownGrant)?;
+        entry.active = false;
+        Ok(entry.clone())
+    }
+
+    /// Handle a compositor restart notification: increments `compositor_restarts`, transitions
+    /// briefly through `State::Restoring` before returning to the previous state, and returns
+    /// the list of running apps to notify/re-sync.
+    pub fn on_compositor_restarted(&mut self) -> Vec<AppId> {
+        let prev = self.state;
+        self.state = State::Restoring;
+        self.compositor_restarts = self.compositor_restarts.saturating_add(1);
+        let running: Vec<AppId> = self.apps.iter().filter(|a| a.running).map(|a| a.app_id).collect();
+        self.state = prev;
+        running
+    }
+
+    /// Format live telemetry bound to this session's active grant count.
+    pub fn format_telemetry(
+        &self,
+        wall_secs: Option<u64>,
+        uptime_secs: u64,
+        net_up: bool,
+        net_speed_label: &str,
+        audio_pct: u32,
+        audio_muted: bool,
+    ) -> TelemetrySnapshot {
+        format_telemetry(wall_secs, uptime_secs, net_up, net_speed_label, audio_pct, audio_muted, self.active_grant_count())
+    }
+
+    /// Snapshot current workspace preferences (`theme` and active `should_run` apps).
+    pub fn workspace_state(&self) -> WorkspaceState {
+        WorkspaceState { dark_theme: self.dark_theme, apps: self.apps.iter().filter(|a| a.should_run).map(|a| a.app_id).collect() }
+    }
+
+    /// Encode current workspace preferences as compact `key=value` text.
+    pub fn encode_state(&self) -> String {
+        encode_state(&self.workspace_state())
+    }
+
+    /// Apply a decoded [`WorkspaceState`] onto this session (restoring theme and app list).
+    pub fn apply_workspace_state(&mut self, ws: &WorkspaceState) {
+        self.dark_theme = ws.dark_theme;
+        for rec in &mut self.apps {
+            rec.should_run = ws.apps.contains(&rec.app_id);
+        }
+    }
+}
+
+const MONTHS_SHORT: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+const MONTHS_LONG: [&str; 12] =
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// Format UTC wall-clock (or monotonic uptime fallback), network link label, audio level,
+/// and active capability grant count for the bottom Telemetry Rail and Login screen.
+pub fn format_telemetry(
+    wall_secs: Option<u64>,
+    uptime_secs: u64,
+    net_up: bool,
+    net_speed_label: &str,
+    audio_pct: u32,
+    audio_muted: bool,
+    active_grants: u32,
+) -> TelemetrySnapshot {
+    let (clock_hm, date_short, date_long) = match wall_secs {
+        Some(secs) => {
+            let civil = Civil::from_unix(secs);
+            let m_idx = (civil.month.saturating_sub(1) as usize).min(11);
+            // 1970-01-01 was Thursday (index 4 when Sunday = 0).
+            let dow = ((secs / 86_400).wrapping_add(4) % 7) as usize;
+            (
+                format!("{:02}:{:02}", civil.hour, civil.minute),
+                format!("{} {}", MONTHS_SHORT[m_idx], civil.day),
+                format!("{}, {} {}", WEEKDAYS[dow], MONTHS_LONG[m_idx], civil.day),
+            )
+        }
+        None => {
+            let days = uptime_secs / 86_400;
+            let hours = (uptime_secs / 3600) % 24;
+            let mins = (uptime_secs / 60) % 60;
+            (format!("{:02}:{:02}", hours, mins), format!("UP {}d", days), format!("Uptime {}d {:02}h {:02}m", days, hours, mins))
+        }
+    };
+
+    let net_label = if net_up && !net_speed_label.is_empty() { String::from(net_speed_label) } else { String::from("Offline") };
+
+    TelemetrySnapshot { clock_hm, date_short, date_long, net_label, net_up, audio_pct: audio_pct.min(100), audio_muted, active_grants }
+}
+
+/// Serialize a [`WorkspaceState`] into compact `key=value` text:
+/// ```text
+/// theme=dark
+/// apps=terminal,files
+/// ```
+pub fn encode_state(state: &WorkspaceState) -> String {
+    let theme_val = if state.dark_theme { "dark" } else { "light" };
+    let mut apps_str = String::new();
+    for (i, app) in state.apps.iter().enumerate() {
+        if i > 0 {
+            apps_str.push(',');
+        }
+        apps_str.push_str(app.as_str());
+    }
+    format!("theme={theme_val}\napps={apps_str}\n")
+}
+
+/// Decode a [`WorkspaceState`] from `key=value` text.
+///
+/// Totally resilient to truncated, empty, malformed, oversized, or hostile input:
+/// ignores unknown keys/apps, deduplicates apps, and never panics.
+pub fn decode_state(input: &str) -> WorkspaceState {
+    let mut out = WorkspaceState::default();
+    let bounded = match input.get(..MAX_WORKSPACE_STATE_BYTES) {
+        Some(prefix) => prefix,
+        None => input,
+    };
+    for raw_line in bounded.lines().take(32) {
+        let line = raw_line.trim();
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "theme" => match value {
+                "dark" => out.dark_theme = true,
+                "light" => out.dark_theme = false,
+                _ => {}
+            },
+            "apps" => {
+                out.apps.clear();
+                for token in value.split(',').take(8) {
+                    if let Some(app) = AppId::parse(token.trim())
+                        && !out.apps.contains(&app)
+                    {
+                        out.apps.push(app);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Decode a USB HID keyboard usage (page 7) into an ASCII printable character when
+/// a surface event carries `ch == 0` (e.g. raw HID key injection).
+pub fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
+    let ch = match usage {
+        0x04..=0x1D => {
+            let base = if shift { b'A' } else { b'a' };
+            (base + (usage as u8 - 0x04)) as char
+        }
+        0x1E => {
+            if shift {
+                '!'
+            } else {
+                '1'
+            }
+        }
+        0x1F => {
+            if shift {
+                '@'
+            } else {
+                '2'
+            }
+        }
+        0x20 => {
+            if shift {
+                '#'
+            } else {
+                '3'
+            }
+        }
+        0x21 => {
+            if shift {
+                '$'
+            } else {
+                '4'
+            }
+        }
+        0x22 => {
+            if shift {
+                '%'
+            } else {
+                '5'
+            }
+        }
+        0x23 => {
+            if shift {
+                '^'
+            } else {
+                '6'
+            }
+        }
+        0x24 => {
+            if shift {
+                '&'
+            } else {
+                '7'
+            }
+        }
+        0x25 => {
+            if shift {
+                '*'
+            } else {
+                '8'
+            }
+        }
+        0x26 => {
+            if shift {
+                '('
+            } else {
+                '9'
+            }
+        }
+        0x27 => {
+            if shift {
+                ')'
+            } else {
+                '0'
+            }
+        }
+        0x2C => ' ',
+        0x2D => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        }
+        0x2E => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        }
+        0x2F => {
+            if shift {
+                '{'
+            } else {
+                '['
+            }
+        }
+        0x30 => {
+            if shift {
+                '}'
+            } else {
+                ']'
+            }
+        }
+        0x31 => {
+            if shift {
+                '|'
+            } else {
+                '\\'
+            }
+        }
+        0x33 => {
+            if shift {
+                ':'
+            } else {
+                ';'
+            }
+        }
+        0x34 => {
+            if shift {
+                '"'
+            } else {
+                '\''
+            }
+        }
+        0x35 => {
+            if shift {
+                '~'
+            } else {
+                '`'
+            }
+        }
+        0x36 => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        }
+        0x37 => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        }
+        0x38 => {
+            if shift {
+                '?'
+            } else {
+                '/'
+            }
+        }
+        _ => return None,
+    };
+    Some(ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn constant_time_passphrase_verification() {
+        assert!(verify_passphrase("silica", "silica"));
+        assert!(!verify_passphrase("silica", "wrong"));
+        assert!(!verify_passphrase("silica", "silica "));
+        assert!(!verify_passphrase("SILICA", "silica"));
+        assert!(!verify_passphrase("root", "silica"));
+        assert!(!verify_passphrase("", "silica"));
+        assert!(!verify_passphrase("silica", ""));
+        assert!(!verify_passphrase("", ""));
+        // Overlong passphrase rejected cleanly
+        let long = "a".repeat(MAX_PASSPHRASE_BYTES + 1);
+        assert!(!verify_passphrase("silica", &long));
+    }
+
+    #[test]
+    fn locked_session_refuses_launch_and_login_unlocks() {
+        let mut core = SessionCore::new();
+        assert_eq!(core.state(), State::Locked);
+        assert_eq!(core.launch(AppId::Terminal), Err(Error::Locked));
+        assert_eq!(core.launch_by_name("terminal"), Err(Error::Locked));
+        assert_eq!(core.launch_by_name("bogus"), Err(Error::Locked));
+
+        // Bad credentials stay locked
+        assert_eq!(core.login("silica", "badpass"), Err(Error::BadCredentials));
+        assert_eq!(core.state(), State::Locked);
+
+        // Valid login unlocks
+        let restore = core.login("silica", "silica").expect("valid login");
+        assert!(restore.is_empty());
+        assert_eq!(core.state(), State::Active);
+        assert_eq!(core.user(), "silica");
+
+        // Second login returns AlreadyActive
+        assert_eq!(core.login("silica", "silica"), Err(Error::AlreadyActive));
+
+        // Active session allows known apps and rejects unknown ones
+        assert_eq!(core.launch_by_name("unknown"), Err(Error::UnknownApp));
+        assert_eq!(core.launch(AppId::Terminal), Ok(true));
+        assert!(core.app(AppId::Terminal).should_run);
+
+        // Lock transitions back to Locked and is idempotent
+        assert_eq!(core.lock(), Ok(()));
+        assert_eq!(core.state(), State::Locked);
+        assert_eq!(core.lock(), Ok(()));
+        assert_eq!(core.launch(AppId::Files), Err(Error::Locked));
+    }
+
+    #[test]
+    fn grant_creation_listing_and_o1_revocation() {
+        let mut core = SessionCore::new();
+        core.login("silica", "silica").unwrap();
+
+        let term_grants = core.on_app_spawned(AppId::Terminal);
+        assert_eq!(term_grants.len(), 3);
+        assert_eq!(term_grants.iter().map(|g| g.scope_label).collect::<Vec<_>>(), vec!["Surface", "A11y", "Terminal"]);
+        assert_eq!(core.active_grant_count(), 3);
+
+        let files_grants = core.on_app_spawned(AppId::Files);
+        assert_eq!(files_grants.len(), 4);
+        assert_eq!(files_grants.iter().map(|g| g.scope_label).collect::<Vec<_>>(), vec!["Surface", "A11y", "Home Vault (RW)", "Volumes"]);
+
+        let settings_grants = core.on_app_spawned(AppId::Settings);
+        assert_eq!(settings_grants.len(), 6);
+        assert_eq!(
+            settings_grants.iter().map(|g| g.scope_label).collect::<Vec<_>>(),
+            vec!["Surface", "A11y", "Device Observe", "Audio Control", "Network Observe", "System Observe"]
+        );
+        assert_eq!(core.active_grant_count(), 13);
+
+        // Idempotent launch of already-running app returns Ok(false)
+        assert_eq!(core.launch(AppId::Files), Ok(false));
+
+        // Revoke one grant and verify second revoke is idempotent UnknownGrant
+        let target_id = files_grants[2].grant_id;
+        let revoked = core.revoke_grant(target_id).expect("revoke active grant");
+        assert_eq!(revoked.app_id, AppId::Files);
+        assert_eq!(revoked.scope_label, "Home Vault (RW)");
+        assert!(!revoked.active);
+        assert_eq!(core.active_grant_count(), 12);
+        assert_eq!(core.revoke_grant(target_id), Err(Error::UnknownGrant));
+        assert_eq!(core.revoke_grant(999_999), Err(Error::UnknownGrant));
+
+        // Crash exit removes app's grants, bumps restart count, and asks to restart
+        assert!(core.on_app_exited(AppId::Terminal, true));
+        assert!(!core.app(AppId::Terminal).running);
+        assert_eq!(core.app(AppId::Terminal).restarts, 1);
+        assert_eq!(core.active_grant_count(), 9);
+
+        // Clean exit (window closed) clears should_run and does not restart
+        assert!(!core.on_app_exited(AppId::Settings, false));
+        assert!(!core.app(AppId::Settings).should_run);
+        assert_eq!(core.app(AppId::Settings).restarts, 0);
+        assert_eq!(core.active_grant_count(), 3);
+    }
+
+    #[test]
+    fn compositor_restart_recovery_tracks_count_and_running_apps() {
+        let mut core = SessionCore::new();
+        core.login("silica", "silica").unwrap();
+        core.on_app_spawned(AppId::Terminal);
+        core.on_app_spawned(AppId::Files);
+
+        let to_resync = core.on_compositor_restarted();
+        assert_eq!(core.compositor_restarts(), 1);
+        assert_eq!(core.state(), State::Active);
+        assert_eq!(to_resync, vec![AppId::Terminal, AppId::Files]);
+
+        // Compositor restart while locked preserves Locked state
+        core.lock().unwrap();
+        let locked_resync = core.on_compositor_restarted();
+        assert_eq!(core.compositor_restarts(), 2);
+        assert_eq!(core.state(), State::Locked);
+        assert_eq!(locked_resync, vec![AppId::Terminal, AppId::Files]);
+    }
+
+    #[test]
+    fn telemetry_formatting_wall_clock_and_uptime() {
+        // 2026-12-09T03:45:00Z -> Wednesday, December 9
+        // Days from 1970-01-01 to 2026-12-09:
+        // 2026-11-24T01:23:45Z is 1_795_483_425 (verified in silica_rt::time::tests).
+        // 2026-11-24T00:00:00Z = 1_795_483_425 - (1*3600 + 23*60 + 45) = 1_795_478_400.
+        // + 15 days (Nov 24 -> Dec 9) = 1_795_478_400 + 15 * 86_400 = 1_796_774_400.
+        // + 3h 45m = 13_500 -> 1_796_787_900.
+        let dec9_0345 = 1_796_787_900u64;
+        let t = format_telemetry(Some(dec9_0345), 120, true, "2.5G", 65, false, 3);
+        assert_eq!(t.clock_hm, "03:45");
+        assert_eq!(t.date_short, "DEC 9");
+        assert_eq!(t.date_long, "Wednesday, December 9");
+        assert_eq!(t.net_label, "2.5G");
+        assert!(t.net_up);
+        assert_eq!(t.audio_pct, 65);
+        assert!(!t.audio_muted);
+        assert_eq!(t.active_grants, 3);
+
+        // Offline network & clamped volume & uptime fallback
+        let off = format_telemetry(None, 3 * 3600 + 12 * 60 + 5, false, "1G", 250, true, 0);
+        assert_eq!(off.clock_hm, "03:12");
+        assert_eq!(off.date_short, "UP 0d");
+        assert_eq!(off.net_label, "Offline");
+        assert!(!off.net_up);
+        assert_eq!(off.audio_pct, 100);
+        assert!(off.audio_muted);
+        assert_eq!(off.active_grants, 0);
+    }
+
+    #[test]
+    fn workspace_state_roundtrip_and_hostile_input_resilience() {
+        let mut core = SessionCore::new();
+        core.set_dark_theme(true);
+        core.login("silica", "silica").unwrap();
+        core.launch(AppId::Terminal).unwrap();
+        core.launch(AppId::Files).unwrap();
+
+        let encoded = core.encode_state();
+        assert_eq!(encoded, "theme=dark\napps=terminal,files\n");
+
+        let decoded = decode_state(&encoded);
+        assert!(decoded.dark_theme);
+        assert_eq!(decoded.apps, vec![AppId::Terminal, AppId::Files]);
+
+        // Applying restored workspace state restores apps upon login
+        let mut restored = SessionCore::new();
+        restored.apply_workspace_state(&decoded);
+        assert!(restored.dark_theme());
+        let to_launch = restored.login("silica", "silica").unwrap();
+        assert_eq!(to_launch, vec![AppId::Terminal, AppId::Files]);
+
+        // Hostile, truncated, duplicate, garbage inputs never panic and stay clean
+        assert_eq!(decode_state(""), WorkspaceState::default());
+        assert_eq!(
+            decode_state("theme=garbage\napps=evil,../bin,terminal,terminal,files"),
+            WorkspaceState { dark_theme: false, apps: vec![AppId::Terminal, AppId::Files] }
+        );
+        assert_eq!(decode_state("no_equals_at_all\n=\n==\n\0\0\0"), WorkspaceState::default());
+        let huge = "theme=dark\napps=settings\n".repeat(100);
+        let parsed_huge = decode_state(&huge);
+        assert!(parsed_huge.dark_theme);
+        assert_eq!(parsed_huge.apps, vec![AppId::Settings]);
+    }
+
+    #[test]
+    fn hid_usage_fallback_decodes_ascii() {
+        assert_eq!(hid_usage_to_ascii(0x16, false), Some('s'));
+        assert_eq!(hid_usage_to_ascii(0x16, true), Some('S'));
+        assert_eq!(hid_usage_to_ascii(0x1E, false), Some('1'));
+        assert_eq!(hid_usage_to_ascii(0x1E, true), Some('!'));
+        assert_eq!(hid_usage_to_ascii(0x2C, false), Some(' '));
+        assert_eq!(hid_usage_to_ascii(0xFF, false), None);
+    }
+}

@@ -5,10 +5,15 @@ fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../idl/protocols/silica");
     let files: Vec<PathBuf> = [
         "audio/device.idl",
+        "audio/mixer.idl",
         "device/manager.idl",
         "system/manager.idl",
         "input/device.idl",
         "display/device.idl",
+        "ui/a11y.idl",
+        "ui/surface.idl",
+        "ui/compositor.idl",
+        "session/manager.idl",
         "console/terminal.idl",
         "console/port.idl",
         "log/reader.idl",
