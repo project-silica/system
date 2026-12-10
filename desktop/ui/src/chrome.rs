@@ -82,6 +82,16 @@ pub fn render_wallpaper(buf: &mut [u32], width: u32, height: u32, kind: ThemeKin
     }
 }
 
+/// Interactive item currently hovered or pressed in the bottom Telemetry Rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockHover {
+    App(usize),
+    Clock,
+    Network,
+    Audio,
+    Shield,
+}
+
 /// Live data bound into the bottom Telemetry Rail dock.
 #[derive(Clone, Copy, Debug)]
 pub struct DockState<'a> {
@@ -89,6 +99,10 @@ pub struct DockState<'a> {
     pub running: [bool; 4],
     /// Currently focused dock app index (`0..4`), if any.
     pub focused_app: Option<usize>,
+    /// Currently hovered dock item for live visual feedback + tooltip pill.
+    pub hovered: Option<DockHover>,
+    /// Currently pressed dock item for tactile click feedback.
+    pub pressed: Option<DockHover>,
     /// Clock hours:minutes string (e.g. `"3:45"`).
     pub clock_hm: &'a str,
     /// Short 3-letter month (e.g. `"DEC"`).
@@ -114,6 +128,8 @@ impl Default for DockState<'static> {
         Self {
             running: [false, true, true, false],
             focused_app: Some(1),
+            hovered: None,
+            pressed: None,
             clock_hm: "3:45",
             date_month: "DEC",
             date_day: "9",
@@ -208,22 +224,36 @@ pub fn draw_dock(
     state: &DockState<'_>,
     a11y: &mut A11yTree,
 ) {
-    draw_glass_panel(canvas, layout.dock, 8, th, true);
+    draw_glass_panel(canvas, layout.dock, 12, th, true);
 
     let dock_id = a11y.push(A11yNode::new(0, Role::Dock, "Telemetry Rail", "", layout.dock));
 
     const APP_ICONS: [Icon; 4] = [Icon::Prism, Icon::Terminal, Icon::Files, Icon::Settings];
     const APP_NAMES: [&str; 4] = ["Command Prism", "Terminal", "Files", "Settings"];
+    let hover_fill = if th.kind.is_dark() { th.surface_elevated.with_alpha(200) } else { th.surface_elevated.with_alpha(215) };
+    let press_fill = th.accent_primary.with_alpha(if th.kind.is_dark() { 64 } else { 44 });
 
     for i in 0..4 {
         let r = layout.apps[i];
         let is_focused = state.focused_app == Some(i);
         let is_running = state.running[i];
-        if is_focused {
-            fill_rounded_rect(canvas, r, 4.0, th.accent_tint);
+        let is_hovered = state.hovered == Some(DockHover::App(i));
+        let is_pressed = state.pressed == Some(DockHover::App(i));
+        if is_pressed {
+            fill_rounded_rect(canvas, r, 8.0, press_fill);
+            stroke_rounded_rect(canvas, r, 8.0, 1.0, th.accent_primary);
+        } else if is_focused {
+            fill_rounded_rect(canvas, r, 8.0, th.accent_tint);
+            if is_hovered {
+                stroke_rounded_rect(canvas, r, 8.0, 1.0, th.accent_primary.with_alpha(180));
+            }
+        } else if is_hovered {
+            fill_rounded_rect(canvas, r, 8.0, hover_fill);
+            stroke_rounded_rect(canvas, r, 8.0, 1.0, th.divider_hairline);
         }
-        let icon_rect = Rect::new(r.x + 8, r.y + 8, 20, 20);
-        let icon_color = if is_focused { th.accent_primary } else { th.text_primary };
+        let lift_y = if is_hovered && !is_pressed { -1 } else { 0 };
+        let icon_rect = Rect::new(r.x + 8, r.y + 8 + lift_y, 20, 20);
+        let icon_color = if is_focused || is_pressed || is_hovered { th.accent_primary } else { th.text_primary };
         draw_icon(canvas, APP_ICONS[i], icon_rect, icon_color);
 
         // 18x2 px active running indicator centered 3 px above dock bottom edge.
@@ -254,9 +284,17 @@ pub fn draw_dock(
 
     // 1. Clock Chip: 14 px SemiBold HM + stacked 9 px Medium MONTH / DAY
     let cr = layout.clock;
-    let chip_fill = th.surface_elevated.with_alpha(if th.kind.is_dark() { 150 } else { 185 });
-    fill_rounded_rect(canvas, cr, 4.0, chip_fill);
-    stroke_rounded_rect(canvas, cr, 4.0, 1.0, th.divider_hairline);
+    let clock_hov = state.hovered == Some(DockHover::Clock);
+    let clock_prs = state.pressed == Some(DockHover::Clock);
+    let chip_fill = if clock_prs {
+        press_fill
+    } else if clock_hov {
+        hover_fill
+    } else {
+        th.surface_elevated.with_alpha(if th.kind.is_dark() { 150 } else { 185 })
+    };
+    fill_rounded_rect(canvas, cr, 8.0, chip_fill);
+    stroke_rounded_rect(canvas, cr, 8.0, 1.0, if clock_hov || clock_prs { th.accent_primary } else { th.divider_hairline });
     let (hm_w, hm_h) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, state.clock_hm);
     let hm_x = cr.x + 8;
     let hm_y = cr.y + ((cr.h as i32 - hm_h as i32) / 2);
@@ -271,10 +309,21 @@ pub fn draw_dock(
 
     // 2. Network Pill: 6 px status dot + 12 px Medium label
     let nr = layout.network;
-    let pill_fill = if state.net_up { th.status_ok_tint } else { chip_fill };
+    let net_hov = state.hovered == Some(DockHover::Network);
+    let net_prs = state.pressed == Some(DockHover::Network);
+    let pill_fill = if net_prs {
+        press_fill
+    } else if state.net_up {
+        th.status_ok_tint
+    } else if net_hov {
+        hover_fill
+    } else {
+        th.surface_elevated.with_alpha(if th.kind.is_dark() { 150 } else { 185 })
+    };
     let dot_col = if state.net_up { th.status_ok } else { th.text_muted };
     let label_col = if state.net_up { th.status_ok } else { th.text_secondary };
-    draw_pill(canvas, nr, pill_fill, Some(th.divider_hairline), None);
+    let net_border = if net_hov || net_prs { th.accent_primary } else { th.divider_hairline };
+    draw_pill(canvas, nr, pill_fill, Some(net_border), None);
     fill_circle(canvas, (nr.x + 12) as f32, (nr.y as f32) + (nr.h as f32) * 0.5, 3.0, dot_col);
     let (_, nh) = measure_text(FontFamily::Sans, 12, Weight::Medium, state.net_label);
     draw_text(
@@ -301,6 +350,15 @@ pub fn draw_dock(
 
     // 3. Audio Waveform: 5 crisp vertical rounded bars (2 px wide)
     let ar = layout.audio;
+    let audio_hov = state.hovered == Some(DockHover::Audio);
+    let audio_prs = state.pressed == Some(DockHover::Audio);
+    if audio_prs {
+        fill_rounded_rect(canvas, ar, 8.0, press_fill);
+        stroke_rounded_rect(canvas, ar, 8.0, 1.0, th.accent_primary);
+    } else if audio_hov {
+        fill_rounded_rect(canvas, ar, 8.0, hover_fill);
+        stroke_rounded_rect(canvas, ar, 8.0, 1.0, th.divider_hairline);
+    }
     let bar_profiles: [u32; 5] = [55, 90, 100, 75, 45];
     let bars_total_w = 5 * 2 + 4 * 3; // 22 px
     let bx0 = ar.x + ((ar.w as i32 - bars_total_w) / 2);
@@ -309,7 +367,13 @@ pub fn draw_dock(
     for (idx, &profile) in bar_profiles.iter().enumerate() {
         let bh = if state.audio_muted { 3u32 } else { ((16 * vol_pct * profile) / 10_000).clamp(3, 16) };
         let bar_rect = Rect::new(bx0 + (idx as i32) * 5, cy - (bh as i32) / 2, 2, bh);
-        let bar_col = if state.audio_muted { th.text_muted } else { th.text_primary };
+        let bar_col = if state.audio_muted {
+            th.text_muted
+        } else if audio_hov || audio_prs {
+            th.accent_primary
+        } else {
+            th.text_primary
+        };
         fill_rounded_rect(canvas, bar_rect, 1.0, bar_col);
     }
     a11y.push(
@@ -325,11 +389,27 @@ pub fn draw_dock(
 
     // 4. Capability Shield + 14 px circular count badge
     let sr = layout.shield;
-    if state.shield_open {
-        fill_rounded_rect(canvas, sr, 4.0, th.accent_tint);
+    let shield_hov = state.hovered == Some(DockHover::Shield);
+    let shield_prs = state.pressed == Some(DockHover::Shield);
+    if shield_prs {
+        fill_rounded_rect(canvas, sr, 8.0, press_fill);
+        stroke_rounded_rect(canvas, sr, 8.0, 1.0, th.accent_primary);
+    } else if state.shield_open {
+        fill_rounded_rect(canvas, sr, 8.0, th.accent_tint);
+        if shield_hov {
+            stroke_rounded_rect(canvas, sr, 8.0, 1.0, th.accent_primary);
+        }
+    } else if shield_hov {
+        fill_rounded_rect(canvas, sr, 8.0, hover_fill);
+        stroke_rounded_rect(canvas, sr, 8.0, 1.0, th.divider_hairline);
     }
     let shield_icon_rect = Rect::new(sr.x + 6, sr.y + 6, 20, 20);
-    draw_icon(canvas, Icon::Shield, shield_icon_rect, if state.shield_open { th.accent_primary } else { th.text_primary });
+    draw_icon(
+        canvas,
+        Icon::Shield,
+        shield_icon_rect,
+        if state.shield_open || shield_hov || shield_prs { th.accent_primary } else { th.text_primary },
+    );
     if state.active_grants > 0 {
         let bcx = (sr.right() - 8) as f32;
         let bcy = (sr.y + 8) as f32;
@@ -353,6 +433,44 @@ pub fn draw_dock(
         A11yNode::new(dock_id, Role::Button, "Active Capabilities", format!("{} grants", state.active_grants), sr)
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
+
+    // 5. Floating frosted-glass tooltip pill above hovered dock item (suppressed when shield popover is open over shield).
+    if let Some(hov) = state.hovered {
+        let (anchor, tip): (Rect, String) = match hov {
+            DockHover::App(i) if i < 4 => (layout.apps[i], String::from(APP_NAMES[i])),
+            DockHover::Clock => (layout.clock, format!("{} {} {}", state.clock_hm, state.date_month, state.date_day)),
+            DockHover::Network => {
+                (layout.network, if state.net_up { format!("Network · {}", state.net_label) } else { String::from("Network · Offline") })
+            }
+            DockHover::Audio => (
+                layout.audio,
+                if state.audio_muted { String::from("Audio · Muted") } else { format!("Audio · {}%", state.audio_pct.min(100)) },
+            ),
+            DockHover::Shield if !state.shield_open => (layout.shield, format!("Capabilities · {} active", state.active_grants)),
+            _ => (Rect::EMPTY, String::new()),
+        };
+        if !anchor.is_empty() && !tip.is_empty() {
+            let (tw, th_px) = measure_text(FontFamily::Sans, 11, Weight::Medium, &tip);
+            let pill_w = tw + 18;
+            let pill_h: u32 = 24;
+            let max_x = (canvas.width as i32) - (pill_w as i32) - 8;
+            let pill_x = (anchor.x + (anchor.w as i32 - pill_w as i32) / 2).clamp(8, max_x.max(8));
+            let pill_y = (layout.dock.y - (pill_h as i32) - 8).max(4);
+            let tip_rect = Rect::new(pill_x, pill_y, pill_w, pill_h);
+            draw_glass_panel(canvas, tip_rect, 8, th, false);
+            draw_text(
+                canvas,
+                atlas,
+                tip_rect.x + 9,
+                tip_rect.y + ((tip_rect.h as i32 - th_px as i32) / 2),
+                FontFamily::Sans,
+                11,
+                Weight::Medium,
+                th.text_primary,
+                &tip,
+            );
+        }
+    }
 }
 
 /// Interactive hit regions returned by [`draw_window_header`].
@@ -381,20 +499,38 @@ pub fn draw_window_header(
     focused: bool,
     a11y: &mut A11yTree,
 ) -> WindowHeaderHits {
+    draw_window_header_ex(canvas, atlas, th, rect, title, badge_opt, tabs, active_tab, None, focused, a11y)
+}
+
+/// Interactive variant of [`draw_window_header`] supporting hovered tab feedback.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_window_header_ex(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    rect: Rect,
+    title: &str,
+    badge_opt: Option<(&str, bool)>,
+    tabs: &[&str],
+    active_tab: usize,
+    hovered_tab: Option<usize>,
+    focused: bool,
+    a11y: &mut A11yTree,
+) -> WindowHeaderHits {
     let mut hits = WindowHeaderHits { header: rect, ..Default::default() };
     if rect.is_empty() {
         return hits;
     }
 
     {
-        // Extend the rounded panel 8 px past the bottom while clipping to `rect`
-        // so the header has 8 px faceted top corners and a flush square bottom
+        // Extend the rounded panel 12 px past the bottom while clipping to `rect`
+        // so the header has sculpted 12 px top corners and a flush square bottom
         // edge meeting the window body cleanly.
         let mut hdr_canvas = canvas.with_clip(rect);
-        let extended = Rect::new(rect.x, rect.y, rect.w, rect.h.saturating_add(8));
-        draw_glass_panel(&mut hdr_canvas, extended, 8, th, false);
+        let extended = Rect::new(rect.x, rect.y, rect.w, rect.h.saturating_add(12));
+        draw_glass_panel(&mut hdr_canvas, extended, 12, th, false);
         if focused {
-            stroke_rounded_rect(&mut hdr_canvas, extended, 8.0, 1.5, th.accent_primary);
+            stroke_rounded_rect(&mut hdr_canvas, extended, 12.0, 1.5, th.accent_primary);
         }
     }
     // Bottom hairline separating header from content surface.
@@ -458,7 +594,12 @@ pub fn draw_window_header(
             }
             let tr = Rect::new(tx, tab_bar.y + 2, tab_w, tab_bar.h.saturating_sub(3));
             let is_active = i == active_tab;
-            let fg = if is_active { th.text_primary } else { th.text_secondary };
+            let is_hovered = hovered_tab == Some(i);
+            if is_hovered && !is_active {
+                let pill = Rect::new(tr.x, tr.y + 2, tr.w, tr.h.saturating_sub(4));
+                fill_rounded_rect(canvas, pill, 6.0, th.surface_elevated.with_alpha(180));
+            }
+            let fg = if is_active || is_hovered { th.text_primary } else { th.text_secondary };
             let ly = tr.y + ((tr.h as i32 - lh as i32) / 2);
             draw_text(canvas, atlas, tr.x + 6, ly, FontFamily::Sans, 13, Weight::Medium, fg, label);
             if is_active {
@@ -487,6 +628,13 @@ pub struct PrismItem<'a> {
     pub icon: Icon,
 }
 
+/// Hit targets returned by [`draw_command_prism_hits`].
+#[derive(Clone, Debug, Default)]
+pub struct PrismHits {
+    pub card: Rect,
+    pub rows: Vec<Rect>,
+}
+
 /// Render the centered Command Prism (Spotlight) overlay and publish its `A11y` tree.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_command_prism(
@@ -500,6 +648,22 @@ pub fn draw_command_prism(
     selected: usize,
     a11y: &mut A11yTree,
 ) -> Rect {
+    draw_command_prism_hits(canvas, atlas, th, screen_w, screen_h, query, items, selected, a11y).card
+}
+
+/// Render Command Prism and return exact clickable/hoverable row hit rectangles.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_command_prism_hits(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    screen_w: u32,
+    screen_h: u32,
+    query: &str,
+    items: &[PrismItem<'_>],
+    selected: usize,
+    a11y: &mut A11yTree,
+) -> PrismHits {
     let card_w = 560u32.min(screen_w.saturating_sub(32));
     let search_h: u32 = 56;
     let row_h: u32 = 42;
@@ -527,7 +691,7 @@ pub fn draw_command_prism(
     let card_y = ((screen_h as i32) / 5).min(((screen_h as i32) - (card_h as i32) - 80).max(16));
     let card = Rect::new(card_x, card_y, card_w, card_h);
 
-    draw_glass_panel(canvas, card, 8, th, true);
+    draw_glass_panel(canvas, card, 12, th, true);
     let dlg_id = a11y.push(A11yNode::new(0, Role::Dialog, "Command Prism", query, card).with_actions(ACTION_DISMISS));
 
     // Search input row
@@ -535,8 +699,8 @@ pub fn draw_command_prism(
     draw_icon(canvas, Icon::Search, Rect::new(input_rect.x + 4, input_rect.y + 10, 20, 20), th.accent_primary);
 
     let esc_rect = Rect::new(input_rect.right() - 40, input_rect.y + 9, 36, 22);
-    fill_rounded_rect(canvas, esc_rect, 4.0, th.surface_elevated);
-    stroke_rounded_rect(canvas, esc_rect, 4.0, 1.0, th.divider_hairline);
+    fill_rounded_rect(canvas, esc_rect, 6.0, th.surface_elevated);
+    stroke_rounded_rect(canvas, esc_rect, 6.0, 1.0, th.divider_hairline);
     let (ew, eh) = measure_text(FontFamily::Sans, 11, Weight::Medium, "Esc");
     draw_text(
         canvas,
@@ -589,6 +753,7 @@ pub fn draw_command_prism(
 
     let mut cur_y = list_top + 4;
     let mut prev_cat = "";
+    let mut rows = Vec::new();
     for (idx, item) in items[..max_items].iter().enumerate() {
         if item.category != prev_cat {
             if cur_y + (cat_h as i32) > list_bottom {
@@ -605,8 +770,8 @@ pub fn draw_command_prism(
         let rr = Rect::new(list_rect.x + 4, cur_y, list_rect.w.saturating_sub(8), row_h - 2);
         let is_sel = idx == selected;
         if is_sel {
-            fill_rounded_rect(canvas, rr, 4.0, th.accent_tint);
-            fill_rounded_rect(canvas, Rect::new(rr.x, rr.y + 6, 2, rr.h.saturating_sub(12)), 1.0, th.accent_primary);
+            fill_rounded_rect(canvas, rr, 8.0, th.accent_tint);
+            fill_rounded_rect(canvas, Rect::new(rr.x + 2, rr.y + 7, 3, rr.h.saturating_sub(14)), 1.5, th.accent_primary);
         }
         draw_icon(canvas, item.icon, Rect::new(rr.x + 12, rr.y + 11, 18, 18), if is_sel { th.accent_primary } else { th.text_secondary });
 
@@ -629,8 +794,8 @@ pub fn draw_command_prism(
 
         if is_sel {
             let enter_rect = Rect::new(rr.right() - 52, rr.y + 9, 44, 22);
-            fill_rounded_rect(canvas, enter_rect, 4.0, th.surface_elevated);
-            stroke_rounded_rect(canvas, enter_rect, 4.0, 1.0, th.divider_hairline);
+            fill_rounded_rect(canvas, enter_rect, 6.0, th.surface_elevated);
+            stroke_rounded_rect(canvas, enter_rect, 6.0, 1.0, th.divider_hairline);
             let (kw, kh) = measure_text(FontFamily::Sans, 11, Weight::Medium, "Enter");
             draw_text(
                 canvas,
@@ -645,6 +810,7 @@ pub fn draw_command_prism(
             );
         }
 
+        rows.push(rr);
         a11y.push(
             A11yNode::new(list_id, Role::ListItem, item.title, item.subtitle, rr)
                 .with_state(if is_sel { STATE_SELECTED } else { 0 })
@@ -667,7 +833,7 @@ pub fn draw_command_prism(
         "Up/Down select   Enter launch   Esc dismiss",
     );
 
-    card
+    PrismHits { card, rows }
 }
 
 /// View model for one active capability grant displayed in the Capability Shield popover.
@@ -711,7 +877,7 @@ pub fn draw_cap_popover(
     let pop_y = (dock_top_y - 8 - (pop_h as i32)).max(16);
     let bounds = Rect::new(pop_x, pop_y, pop_w, pop_h);
 
-    draw_glass_panel(canvas, bounds, 8, th, true);
+    draw_glass_panel(canvas, bounds, 12, th, true);
 
     let pop_id = a11y.push(
         A11yNode::new(0, Role::Popover, "Active Capabilities", format!("{} grants", grants.len()), bounds).with_actions(ACTION_DISMISS),
@@ -789,8 +955,8 @@ pub fn draw_cap_popover(
             let fill = if hovered { th.status_danger } else { th.surface_elevated };
             let fg = if hovered { Color::rgb(255, 255, 255) } else { th.status_danger };
             let border = if hovered { th.status_danger } else { th.divider_hairline };
-            fill_rounded_rect(canvas, btn_rect, 4.0, fill);
-            stroke_rounded_rect(canvas, btn_rect, 4.0, 1.0, border);
+            fill_rounded_rect(canvas, btn_rect, 6.0, fill);
+            stroke_rounded_rect(canvas, btn_rect, 6.0, 1.0, border);
             let (rw, rh) = measure_text(FontFamily::Sans, 11, Weight::Medium, "Revoke");
             draw_text(
                 canvas,
@@ -828,7 +994,16 @@ pub struct LoginHits {
     pub theme_toggle: Rect,
 }
 
-/// Render the Silica OS Login screen: `56 px` Light clock, centered `8 px` frosted-glass
+/// Interactive hover/press visual feedback state for [`draw_login_card_interactive`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoginInteraction {
+    pub hovered_submit: bool,
+    pub pressed_submit: bool,
+    pub hovered_theme: bool,
+    pub hovered_input: bool,
+}
+
+/// Render the Silica OS Login screen: `56 px` Light clock, centered `12 px` frosted-glass
 /// Prism card, passphrase input, `Measured Boot · TPM2 Verified` pill, and live theme toggle.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_login_card(
@@ -846,10 +1021,55 @@ pub fn draw_login_card(
     dark: bool,
     a11y: &mut A11yTree,
 ) -> LoginHits {
+    draw_login_card_interactive(
+        canvas,
+        atlas,
+        th,
+        screen_w,
+        screen_h,
+        clock_hm,
+        date_str,
+        user,
+        pass_len,
+        tpm_verified,
+        error_msg,
+        dark,
+        LoginInteraction::default(),
+        a11y,
+    )
+}
+
+/// Interactive variant of [`draw_login_card`] with hover and press feedback on controls.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_login_card_interactive(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    screen_w: u32,
+    screen_h: u32,
+    clock_hm: &str,
+    date_str: &str,
+    user: &str,
+    pass_len: usize,
+    tpm_verified: bool,
+    error_msg: Option<&str>,
+    dark: bool,
+    ui: LoginInteraction,
+    a11y: &mut A11yTree,
+) -> LoginHits {
     // Top-right live theme toggle button
     let theme_toggle = Rect::new((screen_w as i32) - 56, 20, 36, 36);
-    draw_glass_panel(canvas, theme_toggle, 8, th, false);
-    draw_icon(canvas, if dark { Icon::Sun } else { Icon::Moon }, theme_toggle.inset(8), th.text_primary);
+    draw_glass_panel(canvas, theme_toggle, 10, th, false);
+    if ui.hovered_theme {
+        fill_rounded_rect(canvas, theme_toggle, 10.0, th.accent_tint);
+        stroke_rounded_rect(canvas, theme_toggle, 10.0, 1.5, th.accent_primary);
+    }
+    draw_icon(
+        canvas,
+        if dark { Icon::Sun } else { Icon::Moon },
+        theme_toggle.inset(8),
+        if ui.hovered_theme { th.accent_primary } else { th.text_primary },
+    );
     a11y.push(
         A11yNode::new(0, Role::Toggle, "Theme Toggle", if dark { "Dark Prism" } else { "Daylight Quartz" }, theme_toggle)
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
@@ -871,17 +1091,17 @@ pub fn draw_login_card(
     let date_x = ((screen_w as i32) - (dw as i32)) / 2;
     draw_text(canvas, atlas, date_x, top_y + (ch as i32) + 4, FontFamily::Sans, 14, Weight::Regular, th.text_secondary, date_str);
 
-    // Centered 8 px frosted-glass Prism card
+    // Centered 12 px frosted-glass Prism card
     let card_x = ((screen_w as i32) - (card_w as i32)) / 2;
     let card_y = top_y + (clock_block_h as i32) + 24;
     let card = Rect::new(card_x, card_y, card_w, card_h);
-    draw_glass_panel(canvas, card, 8, th, true);
+    draw_glass_panel(canvas, card, 12, th, true);
 
     let dlg_id = a11y.push(A11yNode::new(0, Role::Dialog, "Session Login", user, card));
 
     // Prism emblem + User header
     let emblem_rect = Rect::new(card.x + ((card.w as i32 - 36) / 2), card.y + 20, 36, 36);
-    fill_rounded_rect(canvas, emblem_rect, 8.0, th.accent_tint);
+    fill_rounded_rect(canvas, emblem_rect, 10.0, th.accent_tint);
     draw_icon(canvas, Icon::Prism, emblem_rect.inset(7), th.accent_primary);
 
     let (uw, _) = measure_text(FontFamily::Sans, 16, Weight::SemiBold, user);
@@ -897,10 +1117,10 @@ pub fn draw_login_card(
         user,
     );
 
-    // Passphrase input (4 px inner radius)
+    // Passphrase input (8 px inner radius + live caret + focus/hover ring)
     let pass_input = Rect::new(card.x + 24, card.y + 98, card.w.saturating_sub(48), 38);
-    fill_rounded_rect(canvas, pass_input, 4.0, th.surface_primary);
-    stroke_rounded_rect(canvas, pass_input, 4.0, 1.5, th.accent_primary);
+    fill_rounded_rect(canvas, pass_input, 8.0, th.surface_primary);
+    stroke_rounded_rect(canvas, pass_input, 8.0, if ui.hovered_input { 2.0 } else { 1.5 }, th.accent_primary);
     draw_icon(canvas, Icon::Lock, Rect::new(pass_input.x + 10, pass_input.y + 11, 16, 16), th.text_muted);
 
     if pass_len == 0 {
@@ -916,12 +1136,15 @@ pub fn draw_login_card(
             th.text_muted,
             "Enter passphrase",
         );
+        fill_rounded_rect(canvas, Rect::new(pass_input.x + 33, pass_input.y + 10, 2, 18), 1.0, th.accent_primary);
     } else {
         let shown_dots = pass_len.min(20);
         let cy = (pass_input.y as f32) + (pass_input.h as f32) * 0.5;
         for i in 0..shown_dots {
             fill_circle(canvas, (pass_input.x + 38 + (i as i32) * 11) as f32, cy, 3.2, th.text_primary);
         }
+        let caret_x = (pass_input.x + 38 + (shown_dots as i32) * 11).min(pass_input.right() - 12);
+        fill_rounded_rect(canvas, Rect::new(caret_x, pass_input.y + 10, 2, 18), 1.0, th.accent_primary);
     }
     a11y.push(
         A11yNode::new(dlg_id, Role::TextInput, "Passphrase", format!("{} characters", pass_len), pass_input)
@@ -946,9 +1169,19 @@ pub fn draw_login_card(
         cur_y += err_h as i32;
     }
 
-    // Unlock button
+    // Unlock button (8 px radius + clear hover / pressed visual feedback)
     let submit_btn = Rect::new(card.x + 24, cur_y, card.w.saturating_sub(48), 36);
-    fill_rounded_rect(canvas, submit_btn, 4.0, th.accent_primary);
+    let btn_fill = if ui.pressed_submit {
+        Color::rgb(th.accent_primary.r.saturating_sub(24), th.accent_primary.g.saturating_sub(24), th.accent_primary.b.saturating_sub(24))
+    } else if ui.hovered_submit {
+        Color::rgb(th.accent_primary.r.saturating_add(16), th.accent_primary.g.saturating_add(16), th.accent_primary.b.saturating_add(16))
+    } else {
+        th.accent_primary
+    };
+    fill_rounded_rect(canvas, submit_btn, 8.0, btn_fill);
+    if ui.hovered_submit && !ui.pressed_submit {
+        stroke_rounded_rect(canvas, submit_btn, 8.0, 1.0, th.glass_rim_top);
+    }
     let btn_fg = if th.kind.is_dark() { th.surface_primary } else { Color::rgb(255, 255, 255) };
     let (sw, sh) = measure_text(FontFamily::Sans, 13, Weight::SemiBold, "Unlock Session");
     draw_text(

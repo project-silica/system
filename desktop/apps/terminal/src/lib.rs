@@ -1143,20 +1143,20 @@ impl TerminalState {
             return WindowHeaderHits::default();
         }
 
-        // Clear to transparent so the 8 px outer rounded corners composite cleanly.
+        // Clear to transparent so the 12 px outer rounded corners composite cleanly.
         canvas.pixels.fill(0);
 
         let header_h = HEADER_HEIGHT.min(bounds.h);
         let header_rect = Rect::new(0, 0, bounds.w, header_h);
         let pane_rect = Rect::new(0, header_h as i32, bounds.w, bounds.h.saturating_sub(header_h));
 
-        // 1. Pre-tint the top header backing with `canvas_bg_mid` inside the 8 px top corners
+        // 1. Pre-tint the top header backing with `canvas_bg_mid` inside the 12 px top corners
         //    so `draw_window_header`'s optical glass fill blends to WCAG-verified contrast
         //    in both Daylight Quartz and Dark Prism.
         {
             let mut hdr_clip = canvas.with_clip(header_rect);
-            let extended_top = Rect::new(0, 0, bounds.w, header_h.saturating_add(8));
-            fill_rounded_rect(&mut hdr_clip, extended_top, 8.0, th.canvas_bg_mid);
+            let extended_top = Rect::new(0, 0, bounds.w, header_h.saturating_add(12));
+            fill_rounded_rect(&mut hdr_clip, extended_top, 12.0, th.canvas_bg_mid);
         }
 
         // 2. Render single-row frosted-glass window header (`36 px`, "Terminal", `[local]` badge,
@@ -1166,11 +1166,11 @@ impl TerminalState {
         let hits = draw_window_header(canvas, atlas, th, header_rect, "Terminal", Some(("local", false)), &[], 0, focused, &mut hdr_a11y);
 
         // 3. Render Tier-2 high-contrast ink terminal pane (`theme.surface_terminal` in BOTH themes)
-        //    with flush top meeting the header and 8 px faceted bottom corners.
+        //    with flush top meeting the header and 12 px sculpted bottom corners.
         if !pane_rect.is_empty() {
             let mut pane_clip = canvas.with_clip(pane_rect);
-            let extended_bot = Rect::new(0, pane_rect.y - 8, bounds.w, pane_rect.h.saturating_add(8));
-            fill_rounded_rect(&mut pane_clip, extended_bot, 8.0, th.surface_terminal);
+            let extended_bot = Rect::new(0, pane_rect.y - 12, bounds.w, pane_rect.h.saturating_add(12));
+            fill_rounded_rect(&mut pane_clip, extended_bot, 12.0, th.surface_terminal);
 
             let cols = self.grid.size().0 as usize;
             let cells = self.grid.cells();
@@ -1321,7 +1321,7 @@ impl TerminalState {
 
             // Crisp 1 px outer perimeter border around the terminal pane (accent when focused).
             let border_col = if focused { th.accent_primary } else { th.glass_border };
-            stroke_rounded_rect(&mut pane_clip, extended_bot, 8.0, if focused { 1.5 } else { 1.0 }, border_col);
+            stroke_rounded_rect(&mut pane_clip, extended_bot, 12.0, if focused { 1.5 } else { 1.0 }, border_col);
         }
 
         // 6. Populate complete `A11yTree` (Window -> Header controls + Terminal pane)

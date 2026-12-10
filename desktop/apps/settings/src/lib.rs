@@ -19,7 +19,7 @@ use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DECREMENT, ACTION_FOCUS, ACTION_INCREMENT, Action as A11yAction, Role,
     STATE_CHECKED, STATE_DISABLED, STATE_FOCUSED, STATE_SELECTED,
 };
-use silica_ui::chrome::draw_window_header;
+use silica_ui::chrome::draw_window_header_ex;
 use silica_ui::draw::{Icon, draw_icon, draw_pill, fill_circle, fill_rounded_rect, stroke_circle, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
 use silica_ui::gamma::{Canvas, Rect};
@@ -358,6 +358,7 @@ pub struct SettingsApp {
     snapshot: SettingsSnapshot,
     status_note: Option<String>,
     focused_control: Option<ControlTarget>,
+    hovered_control: Option<ControlTarget>,
     focus_order: Vec<ControlTarget>,
     hit_targets: Vec<(Rect, ControlTarget)>,
     slider_track_rect: Rect,
@@ -378,6 +379,7 @@ impl SettingsApp {
             snapshot: SettingsSnapshot::default(),
             status_note: None,
             focused_control: None,
+            hovered_control: None,
             focus_order: Vec::new(),
             hit_targets: Vec::new(),
             slider_track_rect: Rect::EMPTY,
@@ -496,8 +498,23 @@ impl SettingsApp {
     pub fn handle_event(&mut self, ev: UiEvent) -> EventOutcome {
         match ev {
             UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch),
+            UiEvent::PointerMove { x, y, .. } => {
+                let next = self.hit_targets.iter().rev().find(|(r, _)| r.contains(x, y)).map(|(_, t)| *t);
+                if next != self.hovered_control {
+                    self.hovered_control = next;
+                    EventOutcome { needs_redraw: true, action: None }
+                } else {
+                    EventOutcome::default()
+                }
+            }
             UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => self.handle_click(x, y),
-            UiEvent::Focus { focused } => EventOutcome { needs_redraw: self.set_focused(focused), action: None },
+            UiEvent::Focus { focused } => {
+                let mut dirty = self.set_focused(focused);
+                if !focused && self.hovered_control.take().is_some() {
+                    dirty = true;
+                }
+                EventOutcome { needs_redraw: dirty, action: None }
+            }
             UiEvent::Theme { dark } => EventOutcome { needs_redraw: self.set_dark_theme(dark), action: None },
             UiEvent::Configure { width, height, flags } => {
                 let mut dirty = false;
@@ -807,9 +824,9 @@ impl SettingsApp {
 
         let mut canvas = Canvas::new(buf, w, h, w);
 
-        // Tier-2 crisp opaque reading surface + outer hairline frame.
-        canvas.fill_rect(viewport, th.surface_primary);
-        stroke_rounded_rect(&mut canvas, viewport, 8.0, 1.0, th.glass_border);
+        // Clear to transparent and fill Tier-2 crisp reading surface inside sculpted 12 px corners.
+        canvas.pixels.fill(0);
+        fill_rounded_rect(&mut canvas, viewport, 12.0, th.surface_primary);
 
         // Root A11y Window node (`parent = 0`, no siblings -> zero overlap).
         let win_id = self.a11y.push(A11yNode::new(0, Role::Window, "Settings", self.tab.label(), viewport).with_state(if self.focused {
@@ -821,8 +838,12 @@ impl SettingsApp {
         // 1. Frosted-glass tabbed window header (68 px, 5 horizontal tabs).
         let header_rect = Rect::new(0, 0, w, HEADER_HEIGHT.min(h));
         let theme_badge = if self.dark_theme { "Dark Prism" } else { "Daylight Quartz" };
+        let hovered_tab = match self.hovered_control {
+            Some(ControlTarget::Tab(t)) => Some(t.index()),
+            _ => None,
+        };
         let mut hdr_a11y = A11yTree::new();
-        let hdr_hits = draw_window_header(
+        let hdr_hits = draw_window_header_ex(
             &mut canvas,
             &mut self.atlas,
             th,
@@ -831,6 +852,7 @@ impl SettingsApp {
             Some((theme_badge, false)),
             &TAB_LABELS,
             self.tab.index(),
+            hovered_tab,
             self.focused,
             &mut hdr_a11y,
         );
@@ -872,6 +894,15 @@ impl SettingsApp {
             let footer_rect = Rect::new(0, (h - footer_h) as i32, w, footer_h);
             self.render_footer(&mut canvas, th, footer_rect, win_id);
         }
+
+        // Crisp 12 px outer hairline frame matching compositor rounded clip.
+        stroke_rounded_rect(
+            &mut canvas,
+            viewport,
+            12.0,
+            1.0,
+            if self.focused { th.accent_primary.with_alpha(150) } else { th.glass_border },
+        );
 
         // Sync A11y tree focus state with `self.focused_control`.
         if let Some(fc) = self.focused_control
@@ -948,8 +979,9 @@ impl SettingsApp {
         self.a11y.push(A11yNode::new(footer_id, Role::Label, "Status", note_text, note_rect));
 
         let focused = self.focused_control == Some(ControlTarget::Refresh);
-        fill_rounded_rect(canvas, btn_rect, 4.0, if focused { th.accent_tint } else { th.surface_elevated });
-        stroke_rounded_rect(canvas, btn_rect, 4.0, 1.0, if focused { th.accent_primary } else { th.divider_hairline });
+        let hovered = self.hovered_control == Some(ControlTarget::Refresh);
+        fill_rounded_rect(canvas, btn_rect, 6.0, if focused || hovered { th.accent_tint } else { th.surface_elevated });
+        stroke_rounded_rect(canvas, btn_rect, 6.0, 1.0, if focused || hovered { th.accent_primary } else { th.divider_hairline });
         draw_icon(canvas, Icon::Refresh, Rect::new(btn_rect.x + 10, btn_rect.y + 6, 14, 14), th.text_primary);
         let (_, rh) = measure_text(FontFamily::Sans, 12, Weight::Medium, "Refresh");
         draw_text(
@@ -1026,8 +1058,8 @@ impl SettingsApp {
         let stage_top = card1.y + 38;
         let stage_h = card1.h.saturating_sub(74).max(48);
         let stage = Rect::new(card1.x + 16, stage_top, card1.w.saturating_sub(32), stage_h);
-        fill_rounded_rect(canvas, stage, 4.0, th.surface_primary);
-        stroke_rounded_rect(canvas, stage, 4.0, 1.0, th.divider_hairline);
+        fill_rounded_rect(canvas, stage, 8.0, th.surface_primary);
+        stroke_rounded_rect(canvas, stage, 8.0, 1.0, th.divider_hairline);
 
         if self.snapshot.displays.is_empty() {
             let msg = if self.snapshot.displays_available {
@@ -1058,8 +1090,8 @@ impl SettingsApp {
                 let fill = if disp.primary { th.accent_tint } else { th.surface_elevated };
                 let border = if disp.primary { th.accent_primary } else { th.divider_hairline };
                 let stroke_w = if disp.primary { 2.0 } else { 1.0 };
-                fill_rounded_rect(canvas, *tile, 4.0, fill);
-                stroke_rounded_rect(canvas, *tile, 4.0, stroke_w, border);
+                fill_rounded_rect(canvas, *tile, 6.0, fill);
+                stroke_rounded_rect(canvas, *tile, 6.0, stroke_w, border);
 
                 let name = if disp.primary { format!("Display {} · Primary", idx + 1) } else { format!("Display {}", idx + 1) };
                 let mode = disp.mode_label();
@@ -1245,10 +1277,17 @@ impl SettingsApp {
         target: ControlTarget,
     ) {
         let focused = self.focused_control == Some(target);
-        let fill = if selected { th.accent_tint } else { th.surface_primary };
-        let border = if selected || focused { th.accent_primary } else { th.divider_hairline };
-        fill_rounded_rect(canvas, rect, 4.0, fill);
-        stroke_rounded_rect(canvas, rect, 4.0, if selected { 1.5 } else { 1.0 }, border);
+        let hovered = self.hovered_control == Some(target);
+        let fill = if selected {
+            th.accent_tint
+        } else if hovered {
+            th.surface_elevated
+        } else {
+            th.surface_primary
+        };
+        let border = if selected || focused || hovered { th.accent_primary } else { th.divider_hairline };
+        fill_rounded_rect(canvas, rect, 8.0, fill);
+        stroke_rounded_rect(canvas, rect, 8.0, if selected { 1.5 } else { 1.0 }, border);
         draw_icon(
             canvas,
             icon,
@@ -1319,10 +1358,13 @@ impl SettingsApp {
         let mute_h: u32 = 24;
         let mute_rect = Rect::new(card1.right() - 16 - (mute_w as i32), card1.y + 8, mute_w, mute_h);
         let mute_focused = self.focused_control == Some(ControlTarget::MuteToggle);
+        let mute_hovered = self.hovered_control == Some(ControlTarget::MuteToggle);
         let (m_fill, m_fg, m_border) = if !ctrl_avail {
             (th.surface_primary, th.text_muted, th.divider_hairline)
         } else if muted {
-            (th.status_danger.with_alpha(36), th.status_danger, th.status_danger)
+            (th.status_danger.with_alpha(if mute_hovered { 56 } else { 36 }), th.status_danger, th.status_danger)
+        } else if mute_hovered {
+            (th.accent_tint, th.accent_primary, th.accent_primary)
         } else {
             (th.surface_primary, th.text_primary, th.divider_hairline)
         };
@@ -1397,8 +1439,10 @@ impl SettingsApp {
         }
         let thumb_cx = (track_r.x as f32) + ((track_r.w as f32) * (vol as f32) / 100.0);
         let thumb_cy = (track_r.y as f32) + (track_h as f32) * 0.5;
-        fill_circle(canvas, thumb_cx, thumb_cy, 7.0, th.surface_primary);
-        stroke_circle(canvas, thumb_cx, thumb_cy, 6.5, 2.0, accent);
+        let slider_hovered = self.hovered_control == Some(ControlTarget::VolumeSlider);
+        let thumb_r = if slider_hovered { 8.0 } else { 7.0 };
+        fill_circle(canvas, thumb_cx, thumb_cy, thumb_r, th.surface_primary);
+        stroke_circle(canvas, thumb_cx, thumb_cy, thumb_r - 0.5, if slider_hovered { 2.5 } else { 2.0 }, accent);
 
         let slider_focused = self.focused_control == Some(ControlTarget::VolumeSlider);
         if slider_focused {
@@ -1500,11 +1544,18 @@ impl SettingsApp {
                 let rr = Rect::new(list_rect.x, ry, list_rect.w, row_h);
                 let target = ControlTarget::AudioOutput(out.id);
                 let focused = self.focused_control == Some(target);
+                let hovered = self.hovered_control == Some(target);
 
-                let fill = if out.active { th.accent_tint } else { th.surface_primary };
-                let border = if out.active || focused { th.accent_primary } else { th.divider_hairline };
-                fill_rounded_rect(canvas, rr, 4.0, fill);
-                stroke_rounded_rect(canvas, rr, 4.0, if out.active { 1.5 } else { 1.0 }, border);
+                let fill = if out.active {
+                    th.accent_tint
+                } else if hovered {
+                    th.surface_elevated
+                } else {
+                    th.surface_primary
+                };
+                let border = if out.active || focused || hovered { th.accent_primary } else { th.divider_hairline };
+                fill_rounded_rect(canvas, rr, 8.0, fill);
+                stroke_rounded_rect(canvas, rr, 8.0, if out.active { 1.5 } else { 1.0 }, border);
 
                 draw_icon(
                     canvas,
@@ -1584,8 +1635,9 @@ impl SettingsApp {
         enabled: bool,
     ) {
         let focused = self.focused_control == Some(target);
-        fill_rounded_rect(canvas, rect, 4.0, if focused { th.accent_tint } else { th.surface_primary });
-        stroke_rounded_rect(canvas, rect, 4.0, 1.0, if focused { th.accent_primary } else { th.divider_hairline });
+        let hovered = enabled && self.hovered_control == Some(target);
+        fill_rounded_rect(canvas, rect, 6.0, if focused || hovered { th.accent_tint } else { th.surface_primary });
+        stroke_rounded_rect(canvas, rect, 6.0, 1.0, if focused || hovered { th.accent_primary } else { th.divider_hairline });
         let (gw, gh) = measure_text(FontFamily::Mono, 14, Weight::SemiBold, glyph);
         draw_text(
             canvas,
@@ -2252,17 +2304,17 @@ impl SettingsApp {
     }
 }
 
-/// Draw a standard Tier-2 elevated Settings card (`4 px` radius, 1 px hairline border).
+/// Draw a standard Tier-2 elevated Settings card (`8 px` radius, 1 px hairline border).
 fn draw_card_frame(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
-    fill_rounded_rect(canvas, rect, 4.0, th.surface_elevated);
-    stroke_rounded_rect(canvas, rect, 4.0, 1.0, th.divider_hairline);
+    fill_rounded_rect(canvas, rect, 8.0, th.surface_elevated);
+    stroke_rounded_rect(canvas, rect, 8.0, 1.0, th.divider_hairline);
 }
 
 /// Draw a `2 px` `accent_primary` keyboard focus outline around `rect`.
 fn draw_focus_ring(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
     let ring = rect.inset(-2).intersect(canvas.bounds());
     if !ring.is_empty() {
-        stroke_rounded_rect(canvas, ring, 6.0, 2.0, th.accent_primary);
+        stroke_rounded_rect(canvas, ring, 8.0, 2.0, th.accent_primary);
     }
 }
 

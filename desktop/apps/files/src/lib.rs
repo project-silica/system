@@ -18,7 +18,7 @@ use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action, Role, STATE_DISABLED, STATE_FOCUSED,
     STATE_SELECTED,
 };
-use silica_ui::chrome::{WindowHeaderHits, draw_window_header};
+use silica_ui::chrome::{WindowHeaderHits, draw_window_header_ex};
 use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
 use silica_ui::gamma::{Canvas, Rect};
@@ -333,6 +333,7 @@ pub struct FilesState {
     volume_read_only: bool,
     volume_label: String,
     status_notice: Option<String>,
+    hovered: Option<A11yTarget>,
     hits: FilesHits,
     a11y_targets: Vec<(u32, A11yTarget)>,
 }
@@ -359,6 +360,7 @@ impl FilesState {
             volume_read_only: true,
             volume_label: String::from("No mounted data volume"),
             status_notice: None,
+            hovered: None,
             hits: FilesHits::default(),
             a11y_targets: Vec::new(),
         }
@@ -618,11 +620,56 @@ impl FilesState {
     pub fn handle_event(&mut self, ev: UiEvent) -> (bool, FilesCommand) {
         match ev {
             UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch),
+            UiEvent::PointerMove { x, y, .. } => {
+                let next = self.hit_target_at(x, y);
+                if next != self.hovered {
+                    self.hovered = next;
+                    (true, FilesCommand::None)
+                } else {
+                    (false, FilesCommand::None)
+                }
+            }
             UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => self.handle_click(x, y),
             UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
+            UiEvent::Focus { focused: false } => {
+                if self.hovered.take().is_some() {
+                    (true, FilesCommand::None)
+                } else {
+                    (false, FilesCommand::None)
+                }
+            }
             UiEvent::Close => (false, FilesCommand::WindowClose),
             _ => (false, FilesCommand::None),
         }
+    }
+
+    fn hit_target_at(&self, x: i32, y: i32) -> Option<A11yTarget> {
+        for (idx, tr) in self.hits.header.tabs.iter().enumerate() {
+            if tr.contains(x, y) {
+                return Some(A11yTarget::Tab(idx));
+            }
+        }
+        if self.hits.new_btn.contains(x, y) {
+            return Some(A11yTarget::BtnNew);
+        }
+        if self.hits.refresh_btn.contains(x, y) {
+            return Some(A11yTarget::BtnRefresh);
+        }
+        if self.hits.up_btn.contains(x, y) {
+            return Some(A11yTarget::BtnUp);
+        }
+        if self.hits.save_btn.contains(x, y) {
+            return Some(A11yTarget::BtnSave);
+        }
+        if self.hits.back_btn.contains(x, y) {
+            return Some(A11yTarget::BtnBack);
+        }
+        for &(idx, r) in &self.hits.rows {
+            if r.contains(x, y) {
+                return Some(A11yTarget::Row(idx));
+            }
+        }
+        None
     }
 
     fn handle_key(&mut self, usage: u16, mods: u8, ch: u32) -> (bool, FilesCommand) {
@@ -911,8 +958,9 @@ impl FilesState {
         let th = theme(theme_kind);
         let full = Rect::new(0, 0, w, h);
 
-        // Tier-2 opaque reading surface backdrop.
-        canvas.fill_rect(full, th.surface_primary);
+        // Clear to transparent and fill Tier-2 reading surface inside crisp 12 px rounded corners.
+        canvas.pixels.fill(0);
+        fill_rounded_rect(canvas, full, 12.0, th.surface_primary);
 
         let (pill_text, pill_ok) = self.status_pill();
         let win_id = a11y.push(
@@ -924,8 +972,12 @@ impl FilesState {
         // 1. Frosted-glass tabbed window header strip (68 px, zero left sidebar).
         let hdr_h = HEADER_HEIGHT.min(h);
         let hdr_rect = Rect::new(0, 0, w, hdr_h);
+        let hovered_tab = match self.hovered {
+            Some(A11yTarget::Tab(idx)) => Some(idx),
+            _ => None,
+        };
         let mut hdr_a11y = A11yTree::new();
-        let hdr_hits = draw_window_header(
+        let hdr_hits = draw_window_header_ex(
             canvas,
             atlas,
             th,
@@ -934,6 +986,7 @@ impl FilesState {
             Some((pill_text, pill_ok)),
             &SCOPE_TABS,
             self.active_tab,
+            hovered_tab,
             focused,
             &mut hdr_a11y,
         );
@@ -974,11 +1027,9 @@ impl FilesState {
             ViewMode::Editor => self.render_editor(canvas, atlas, th, content_rect, focused, body_id, a11y),
         }
 
-        // Crisp 1 px outer window hairline (sides and bottom; header owns top rim).
+        // Crisp 1 px rounded outer window hairline (12 px corners matching compositor).
         let border_col = if focused { th.accent_primary.with_alpha(150) } else { th.glass_border };
-        canvas.blend_rect(Rect::new(0, hdr_h as i32, 1, h.saturating_sub(hdr_h)), border_col);
-        canvas.blend_rect(Rect::new((w as i32) - 1, hdr_h as i32, 1, h.saturating_sub(hdr_h)), border_col);
-        canvas.blend_rect(Rect::new(0, (h as i32) - 1, w, 1), border_col);
+        stroke_rounded_rect(canvas, full, 12.0, 1.0, border_col);
     }
 
     fn merge_header_a11y(&mut self, dst: &mut A11yTree, win_id: u32, hdr_tree: &A11yTree) {
@@ -1033,7 +1084,7 @@ impl FilesState {
                 let ref_w = 72u32;
                 if right_x - (ref_w as i32) > rect.x + 120 {
                     let r = Rect::new(right_x - (ref_w as i32), btn_y, ref_w, btn_h);
-                    draw_action_button(canvas, atlas, th, r, "Refresh", false, false);
+                    draw_action_button(canvas, atlas, th, r, "Refresh", false, false, self.hovered == Some(A11yTarget::BtnRefresh));
                     self.hits.refresh_btn = r;
                     let id =
                         a11y.push(A11yNode::new(tb_id, Role::Button, "Refresh", "Ctrl+R", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
@@ -1045,7 +1096,7 @@ impl FilesState {
                 let new_w = 104u32;
                 if right_x - (new_w as i32) > rect.x + 100 {
                     let r = Rect::new(right_x - (new_w as i32), btn_y, new_w, btn_h);
-                    draw_action_button(canvas, atlas, th, r, "New (Ctrl+N)", true, false);
+                    draw_action_button(canvas, atlas, th, r, "New (Ctrl+N)", true, false, self.hovered == Some(A11yTarget::BtnNew));
                     self.hits.new_btn = r;
                     let id = a11y
                         .push(A11yNode::new(tb_id, Role::Button, "New Document", "Ctrl+N", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
@@ -1058,7 +1109,7 @@ impl FilesState {
                     let up_w = 44u32;
                     if right_x - (up_w as i32) > rect.x + 80 {
                         let r = Rect::new(right_x - (up_w as i32), btn_y, up_w, btn_h);
-                        draw_action_button(canvas, atlas, th, r, "Up", false, false);
+                        draw_action_button(canvas, atlas, th, r, "Up", false, false, self.hovered == Some(A11yTarget::BtnUp));
                         self.hits.up_btn = r;
                         let id = a11y.push(
                             A11yNode::new(tb_id, Role::Button, "Parent Directory", "Backspace", r)
@@ -1074,7 +1125,16 @@ impl FilesState {
                 let save_w = 108u32;
                 if right_x - (save_w as i32) > rect.x + 120 {
                     let r = Rect::new(right_x - (save_w as i32), btn_y, save_w, btn_h);
-                    draw_action_button(canvas, atlas, th, r, "Save (Ctrl+S)", !self.revoked, self.revoked);
+                    draw_action_button(
+                        canvas,
+                        atlas,
+                        th,
+                        r,
+                        "Save (Ctrl+S)",
+                        !self.revoked,
+                        self.revoked,
+                        self.hovered == Some(A11yTarget::BtnSave),
+                    );
                     self.hits.save_btn = r;
                     let mut node = A11yNode::new(tb_id, Role::Button, "Save", "Ctrl+S", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS);
                     if self.revoked {
@@ -1089,7 +1149,7 @@ impl FilesState {
                 let back_w = 88u32;
                 if right_x - (back_w as i32) > rect.x + 100 {
                     let r = Rect::new(right_x - (back_w as i32), btn_y, back_w, btn_h);
-                    draw_action_button(canvas, atlas, th, r, "Back (Esc)", false, false);
+                    draw_action_button(canvas, atlas, th, r, "Back (Esc)", false, false, self.hovered == Some(A11yTarget::BtnBack));
                     self.hits.back_btn = r;
                     let id = a11y.push(
                         A11yNode::new(tb_id, Role::Button, "Back", "Esc", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS | ACTION_DISMISS),
@@ -1120,8 +1180,8 @@ impl FilesState {
         parent_id: u32,
         a11y: &mut A11yTree,
     ) {
-        fill_rounded_rect(canvas, rect, 4.0, th.surface_elevated);
-        stroke_rounded_rect(canvas, rect, 4.0, 1.0, th.status_danger);
+        fill_rounded_rect(canvas, rect, 8.0, th.surface_elevated);
+        stroke_rounded_rect(canvas, rect, 8.0, 1.0, th.status_danger);
 
         draw_icon(canvas, Icon::Shield, Rect::new(rect.x + 12, rect.y + 14, 20, 20), th.status_danger);
         let tx = rect.x + 42;
@@ -1250,13 +1310,16 @@ impl FilesState {
             }
             let rr = Rect::new(rect.x + 8, ry, rect.w.saturating_sub(16), row_h);
             let is_sel = idx == self.selected_row;
+            let is_hov = self.hovered == Some(A11yTarget::Row(idx));
 
             if vis_idx > 0 {
                 canvas.blend_rect(Rect::new(rr.x + 8, rr.y, rr.w.saturating_sub(16), 1), th.divider_hairline);
             }
             if is_sel {
-                fill_rounded_rect(canvas, Rect::new(rr.x, rr.y + 2, rr.w, rr.h.saturating_sub(4)), 4.0, th.accent_tint);
-                fill_rounded_rect(canvas, Rect::new(rr.x, rr.y + 6, 2, rr.h.saturating_sub(12)), 1.0, th.accent_primary);
+                fill_rounded_rect(canvas, Rect::new(rr.x, rr.y + 2, rr.w, rr.h.saturating_sub(4)), 6.0, th.accent_tint);
+                fill_rounded_rect(canvas, Rect::new(rr.x + 2, rr.y + 6, 3, rr.h.saturating_sub(12)), 1.5, th.accent_primary);
+            } else if is_hov {
+                fill_rounded_rect(canvas, Rect::new(rr.x, rr.y + 2, rr.w, rr.h.saturating_sub(4)), 6.0, th.surface_elevated);
             }
 
             let icon = if entry.is_dir { Icon::Folder } else { Icon::File };
@@ -1417,17 +1480,31 @@ impl FilesState {
     }
 }
 
-/// Draw a compact `4 px`-radius toolbar button.
-fn draw_action_button(canvas: &mut Canvas<'_>, atlas: &mut GlyphAtlas, th: &Theme, rect: Rect, label: &str, primary: bool, disabled: bool) {
+/// Draw a sculpted `6 px`-radius toolbar button with crisp hover feedback.
+#[allow(clippy::too_many_arguments)]
+fn draw_action_button(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    disabled: bool,
+    hovered: bool,
+) {
     let (fill, border, fg): (Color, Color, Color) = if disabled {
         (th.surface_elevated, th.divider_hairline, th.text_muted)
+    } else if primary && hovered {
+        (th.accent_primary, th.accent_primary, if th.kind.is_dark() { th.surface_primary } else { Color::rgb(255, 255, 255) })
     } else if primary {
         (th.accent_tint, th.accent_primary, th.accent_primary)
+    } else if hovered {
+        (th.accent_tint, th.accent_primary, th.text_primary)
     } else {
         (th.surface_elevated, th.divider_hairline, th.text_primary)
     };
-    fill_rounded_rect(canvas, rect, 4.0, fill);
-    stroke_rounded_rect(canvas, rect, 4.0, 1.0, border);
+    fill_rounded_rect(canvas, rect, 6.0, fill);
+    stroke_rounded_rect(canvas, rect, 6.0, 1.0, border);
     let (tw, th_px) = measure_text(FontFamily::Sans, 11, Weight::Medium, label);
     let tx = rect.x + ((rect.w as i32 - tw as i32) / 2);
     let ty = rect.y + ((rect.h as i32 - th_px as i32) / 2);

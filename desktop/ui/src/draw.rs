@@ -10,7 +10,7 @@ use crate::tokens::Color;
 /// with half-extents `(hx, hy)` and corner radius `r`.
 /// Negative inside, positive outside.
 #[inline]
-pub(crate) fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+pub fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
     let qy = (py - cy).abs() - (hy - r);
     let ox = if qx > 0.0 { qx } else { 0.0 };

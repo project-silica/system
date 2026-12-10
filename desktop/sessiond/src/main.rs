@@ -52,7 +52,7 @@ use silica_rt::ring;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
 use silica_ui::a11y::A11yTree;
-use silica_ui::chrome::{LoginHits, draw_login_card, render_wallpaper};
+use silica_ui::chrome::{LoginHits, LoginInteraction, draw_login_card_interactive, render_wallpaper};
 use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{ThemeKind, theme};
@@ -186,6 +186,7 @@ struct LoginSurface {
     atlas: GlyphAtlas,
     a11y: A11yTree,
     hits: LoginHits,
+    ui: LoginInteraction,
 }
 
 impl Drop for LoginSurface {
@@ -475,6 +476,7 @@ impl SessionService {
             atlas: GlyphAtlas::new(),
             a11y: A11yTree::new(),
             hits: LoginHits::default(),
+            ui: LoginInteraction::default(),
         });
         self.render_login_surface();
     }
@@ -503,7 +505,7 @@ impl SessionService {
 
         let th = theme(if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
         let mut canvas = Canvas::new(&mut ls.render_buf, ls.width, ls.height, ls.width);
-        ls.hits = draw_login_card(
+        ls.hits = draw_login_card_interactive(
             &mut canvas,
             &mut ls.atlas,
             th,
@@ -516,6 +518,7 @@ impl SessionService {
             tpm_verified,
             err,
             dark,
+            ls.ui,
             &mut ls.a11y,
         );
         let full = Rect::new(0, 0, ls.width, ls.height);
@@ -590,8 +593,23 @@ impl SessionService {
                             }
                         }
                     }
+                    UiEvent::PointerMove { x, y, .. } => {
+                        let next = LoginInteraction {
+                            hovered_submit: ls.hits.submit_btn.contains(x, y),
+                            pressed_submit: ls.ui.pressed_submit && ls.hits.submit_btn.contains(x, y),
+                            hovered_theme: ls.hits.theme_toggle.contains(x, y),
+                            hovered_input: ls.hits.pass_input.contains(x, y),
+                        };
+                        if next != ls.ui {
+                            ls.ui = next;
+                            if action == LoginAction::None {
+                                action = LoginAction::Redraw;
+                            }
+                        }
+                    }
                     UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => {
                         if ls.hits.submit_btn.contains(x, y) {
+                            ls.ui.pressed_submit = true;
                             action = LoginAction::Submit;
                             break;
                         } else if ls.hits.theme_toggle.contains(x, y) {
@@ -599,6 +617,14 @@ impl SessionService {
                             break;
                         } else if ls.hits.pass_input.contains(x, y) {
                             action = LoginAction::Redraw;
+                        }
+                    }
+                    UiEvent::PointerButton { button: 1, pressed: false, .. } => {
+                        if ls.ui.pressed_submit {
+                            ls.ui.pressed_submit = false;
+                            if action == LoginAction::None {
+                                action = LoginAction::Redraw;
+                            }
                         }
                     }
                     UiEvent::Theme { dark } => {

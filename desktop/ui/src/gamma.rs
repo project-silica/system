@@ -63,7 +63,12 @@ pub fn dither_bgra(px: u32, x: i32, y: i32) -> u32 {
 }
 
 /// Gamma-correct (2.2) Porter-Duff source-over blend of `fg` scaled by `coverage`
-/// (`0..=255`) onto opaque `dst_bgra` (`0xAARRGGBB`).
+/// (`0..=255`) onto `dst_bgra` (`0xAARRGGBB`).
+///
+/// Preserves straight alpha when `dst_bgra` is transparent (`dst_a < 255`) so
+/// antialiased rounded corners rendered into offscreen client surfaces composite
+/// cleanly with zero dark fringes, while keeping the zero-overhead fast path for
+/// opaque (`dst_a == 255`) framebuffers.
 #[inline]
 pub fn blend_pixel_linear(dst_bgra: u32, fg: Color, coverage: u8) -> u32 {
     let eff_a = ((fg.a as u32) * (coverage as u32) + 127) / 255;
@@ -73,21 +78,39 @@ pub fn blend_pixel_linear(dst_bgra: u32, fg: Color, coverage: u8) -> u32 {
     if eff_a >= 255 {
         return fg.with_alpha(255).to_bgra_u32();
     }
+    let dst_a = (dst_bgra >> 24) & 0xFF;
+    if dst_a == 0 {
+        return (eff_a << 24) | ((fg.r as u32) << 16) | ((fg.g as u32) << 8) | (fg.b as u32);
+    }
     let inv_a = 255 - eff_a;
 
     let db = (dst_bgra & 0xFF) as usize;
     let dg = ((dst_bgra >> 8) & 0xFF) as usize;
     let dr = ((dst_bgra >> 16) & 0xFF) as usize;
 
-    let lb = (SRGB_TO_LIN[fg.b as usize] as u32 * eff_a + SRGB_TO_LIN[db] as u32 * inv_a + 127) / 255;
-    let lg = (SRGB_TO_LIN[fg.g as usize] as u32 * eff_a + SRGB_TO_LIN[dg] as u32 * inv_a + 127) / 255;
-    let lr = (SRGB_TO_LIN[fg.r as usize] as u32 * eff_a + SRGB_TO_LIN[dr] as u32 * inv_a + 127) / 255;
+    if dst_a == 255 {
+        let lb = (SRGB_TO_LIN[fg.b as usize] as u32 * eff_a + SRGB_TO_LIN[db] as u32 * inv_a + 127) / 255;
+        let lg = (SRGB_TO_LIN[fg.g as usize] as u32 * eff_a + SRGB_TO_LIN[dg] as u32 * inv_a + 127) / 255;
+        let lr = (SRGB_TO_LIN[fg.r as usize] as u32 * eff_a + SRGB_TO_LIN[dr] as u32 * inv_a + 127) / 255;
+
+        let ob = LIN_TO_SRGB[lb.min(4095) as usize] as u32;
+        let og = LIN_TO_SRGB[lg.min(4095) as usize] as u32;
+        let or = LIN_TO_SRGB[lr.min(4095) as usize] as u32;
+        return 0xFF00_0000 | (or << 16) | (og << 8) | ob;
+    }
+
+    // Translucent destination: straight-alpha Porter-Duff source-over in linear light.
+    let dst_w = (dst_a * inv_a + 127) / 255;
+    let out_a = (eff_a + dst_w).min(255);
+    let half = out_a / 2;
+    let lb = (SRGB_TO_LIN[fg.b as usize] as u32 * eff_a + SRGB_TO_LIN[db] as u32 * dst_w + half) / out_a;
+    let lg = (SRGB_TO_LIN[fg.g as usize] as u32 * eff_a + SRGB_TO_LIN[dg] as u32 * dst_w + half) / out_a;
+    let lr = (SRGB_TO_LIN[fg.r as usize] as u32 * eff_a + SRGB_TO_LIN[dr] as u32 * dst_w + half) / out_a;
 
     let ob = LIN_TO_SRGB[lb.min(4095) as usize] as u32;
     let og = LIN_TO_SRGB[lg.min(4095) as usize] as u32;
     let or = LIN_TO_SRGB[lr.min(4095) as usize] as u32;
-
-    0xFF00_0000 | (or << 16) | (og << 8) | ob
+    (out_a << 24) | (or << 16) | (og << 8) | ob
 }
 
 /// Axis-aligned pixel rectangle in logical coordinates.
