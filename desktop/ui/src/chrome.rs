@@ -86,6 +86,7 @@ pub fn render_wallpaper(buf: &mut [u32], width: u32, height: u32, kind: ThemeKin
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockHover {
     App(usize),
+    Browser,
     Clock,
     Network,
     Audio,
@@ -121,6 +122,12 @@ pub struct DockState<'a> {
     pub active_grants: u32,
     /// Whether the Capability Shield popover is currently open.
     pub shield_open: bool,
+    /// Whether the optional Browser app slot is shown in the Dock.
+    pub browser_available: bool,
+    /// Whether a Browser window is currently open.
+    pub browser_running: bool,
+    /// Whether a Browser window currently has focus.
+    pub browser_focused: bool,
 }
 
 impl Default for DockState<'static> {
@@ -139,6 +146,9 @@ impl Default for DockState<'static> {
             audio_muted: false,
             active_grants: 3,
             shield_open: false,
+            browser_available: false,
+            browser_running: false,
+            browser_focused: false,
         }
     }
 }
@@ -149,6 +159,8 @@ pub struct DockLayout {
     pub dock: Rect,
     /// App slots: `[Prism, Terminal, Files, Settings]`.
     pub apps: [Rect; 4],
+    /// Optional 5th app slot (`Browser`), `Rect::EMPTY` when `browser_available == false`.
+    pub browser: Rect,
     pub separator: Rect,
     pub clock: Rect,
     pub network: Rect,
@@ -179,7 +191,8 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
     let audio_w: u32 = 36;
     let shield_w: u32 = 36;
 
-    let apps_w = 4 * APP_SIZE + 3 * APP_GAP;
+    let app_count = if state.browser_available { 5u32 } else { 4u32 };
+    let apps_w = app_count * APP_SIZE + (app_count - 1) * APP_GAP;
     let sep_block_w = SEP_PAD + 1 + SEP_PAD;
     let telemetry_w = clock_w + TILE_GAP + net_w + TILE_GAP + audio_w + TILE_GAP + shield_w;
     let total_w = (PAD_X * 2 + apps_w + sep_block_w + telemetry_w).min(screen_w.saturating_sub(16));
@@ -195,6 +208,13 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
         *slot = Rect::new(cur_x, app_y, APP_SIZE, APP_SIZE);
         cur_x += (APP_SIZE + APP_GAP) as i32;
     }
+    let browser = if state.browser_available {
+        let r = Rect::new(cur_x, app_y, APP_SIZE, APP_SIZE);
+        cur_x += (APP_SIZE + APP_GAP) as i32;
+        r
+    } else {
+        Rect::EMPTY
+    };
     // Remove trailing APP_GAP and add SEP_PAD
     cur_x = cur_x - (APP_GAP as i32) + (SEP_PAD as i32);
     let separator = Rect::new(cur_x, dock.y + 12, 1, 24);
@@ -212,7 +232,7 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
 
     let shield = Rect::new(cur_x, tile_y, shield_w, TILE_H);
 
-    DockLayout { dock, apps, separator, clock, network, audio, shield }
+    DockLayout { dock, apps, browser, separator, clock, network, audio, shield }
 }
 
 /// Render the floating bottom Telemetry Rail dock and append its nodes to `a11y`.
@@ -277,6 +297,44 @@ pub fn draw_dock(
         a11y.push(
             A11yNode::new(dock_id, Role::Button, APP_NAMES[i], val, r).with_state(flags).with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
         );
+    }
+
+    if state.browser_available && !layout.browser.is_empty() {
+        let r = layout.browser;
+        let is_focused = state.browser_focused;
+        let is_running = state.browser_running;
+        let is_hovered = state.hovered == Some(DockHover::Browser);
+        let is_pressed = state.pressed == Some(DockHover::Browser);
+        if is_pressed {
+            fill_rounded_rect(canvas, r, 8.0, press_fill);
+            stroke_rounded_rect(canvas, r, 8.0, 1.0, th.accent_primary);
+        } else if is_focused {
+            fill_rounded_rect(canvas, r, 8.0, th.accent_tint);
+            if is_hovered {
+                stroke_rounded_rect(canvas, r, 8.0, 1.0, th.accent_primary.with_alpha(180));
+            }
+        } else if is_hovered {
+            fill_rounded_rect(canvas, r, 8.0, hover_fill);
+            stroke_rounded_rect(canvas, r, 8.0, 1.0, th.divider_hairline);
+        }
+        let lift_y = if is_hovered && !is_pressed { -1 } else { 0 };
+        let icon_rect = Rect::new(r.x + 8, r.y + 8 + lift_y, 20, 20);
+        let icon_color = if is_focused || is_pressed || is_hovered { th.accent_primary } else { th.text_primary };
+        draw_icon(canvas, Icon::Browser, icon_rect, icon_color);
+        if is_running || is_focused {
+            let ind = Rect::new(r.x + ((r.w as i32 - 18) / 2), layout.dock.bottom() - 5, 18, 2);
+            let ind_col = if is_focused { th.accent_primary } else { th.text_secondary };
+            fill_rounded_rect(canvas, ind, 1.0, ind_col);
+        }
+        let flags = if is_focused { STATE_SELECTED } else { 0 };
+        let val = if is_focused {
+            "Focused"
+        } else if is_running {
+            "Running"
+        } else {
+            "Pinned"
+        };
+        a11y.push(A11yNode::new(dock_id, Role::Button, "Browser", val, r).with_state(flags).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
     }
 
     // 1x24 px hairline separator
@@ -438,6 +496,7 @@ pub fn draw_dock(
     if let Some(hov) = state.hovered {
         let (anchor, tip): (Rect, String) = match hov {
             DockHover::App(i) if i < 4 => (layout.apps[i], String::from(APP_NAMES[i])),
+            DockHover::Browser if state.browser_available => (layout.browser, String::from("Browser")),
             DockHover::Clock => (layout.clock, format!("{} {} {}", state.clock_hm, state.date_month, state.date_day)),
             DockHover::Network => {
                 (layout.network, if state.net_up { format!("Network · {}", state.net_label) } else { String::from("Network · Offline") })

@@ -52,6 +52,7 @@ use silica_protocols::session::manager::{
     self as session_mgr, AppInfo, Error, GrantRecord, LaunchReply, ListGrantsReply, ListGrantsRequest, LockReply, LoginReply,
     RevokeGrantReply, SessionStatus, SetThemeReply, State, StatusReply, StatusRequest,
 };
+use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, CapGrantInfo, SurfaceRole, Telemetry, Theme as WireTheme};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, RECORD_SIZE, UiEvent};
@@ -234,6 +235,7 @@ struct SessionService {
     mixer: mixer::Client<Channel, Handle>,
     net: tcp::Client<Channel, Handle>,
     devices: dev_mgr::Client<Channel, Handle>,
+    system: sys_mgr::Client<Channel, Handle>,
     volumes: volumes::Client<Channel, Handle>,
     pkgstore: pkg_store::Client<Channel, Handle>,
     keep: Option<Mmio>,
@@ -271,6 +273,7 @@ impl SessionService {
             mixer: mixer::Client::from(Channel::within(MIXER, SERVICE_CALL_LIMIT)),
             net: tcp::Client::from(Channel::within(NET_TCP, SERVICE_CALL_LIMIT)),
             devices: dev_mgr::Client::from(Channel::within(DEVICES, SERVICE_CALL_LIMIT)),
+            system: sys_mgr::Client::from(Channel::within(SYSTEM, SERVICE_CALL_LIMIT)),
             volumes: volumes::Client::from(Channel::within(VOLUMES, SERVICE_CALL_LIMIT)),
             pkgstore: pkg_store::Client::from(Channel::within(PKG_STORE, SERVICE_CALL_LIMIT)),
             keep,
@@ -515,7 +518,9 @@ impl SessionService {
             Err(_) => (1280, 800),
         };
         let avail = mem::available();
-        if avail >= (12 << 20) {
+        if avail >= (16 << 20) {
+            (disp_w.min(1920), disp_h.min(1080))
+        } else if avail >= (12 << 20) {
             (disp_w.min(1280), disp_h.min(800))
         } else if avail >= (5 << 20) {
             (disp_w.min(640), disp_h.min(480))
@@ -810,15 +815,25 @@ impl SessionService {
         Ok(())
     }
 
-    /// Launch or focus a built-in (`"terminal"`, `"files"`, `"settings"`) or installed
-    /// `pkgstore` application by canonical `app_id`.
+    /// Launch or focus a built-in (`"terminal"`, `"files"`, `"settings"`), installed
+    /// `pkgstore` application, or on-demand `"browser"` service (`servodesktop`).
     fn launch_inner(&mut self, app_name: &str) -> Result<(), Error> {
         let resolved = match self.core.launch_target(app_name) {
             Ok(res) => res,
             Err(Error::UnknownApp) => {
                 // Re-scan pkgstore in case a new bundle was imported since startup.
                 self.discover_pkg_apps();
-                self.core.launch_target(app_name)?
+                match self.core.launch_target(app_name) {
+                    Ok(res) => res,
+                    Err(Error::UnknownApp) if app_name.eq_ignore_ascii_case("browser") => {
+                        if self.system.start("servodesktop").is_ok() {
+                            println!("sessiond: started on-demand browser service 'servodesktop'");
+                            return Ok(());
+                        }
+                        return Err(Error::UnknownApp);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             Err(e) => return Err(e),
         };

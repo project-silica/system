@@ -1031,7 +1031,10 @@ impl device::Server<Handle> for Gpu {
                 }
             }
             CursorAction::Move { x, y } => {
-                let mov = encode_move_cursor(CursorPos { scanout_id, x, y });
+                let Some((res_id, hx, hy)) = self.outputs[idx].cursor.as_ref().map(|c| (c.resource_id, c.hot_x, c.hot_y)) else {
+                    return Ok(SetCursorReply {});
+                };
+                let mov = encode_move_cursor(CursorPos { scanout_id, x, y }, res_id, hx, hy);
                 if let Err(e) = self.send_cursor(&mov, io_limit(CMD_TIMEOUT_NS), "MOVE_CURSOR") {
                     self.give_up(e);
                 }
