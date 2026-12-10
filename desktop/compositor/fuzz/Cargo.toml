@@ -1,0 +1,28 @@
+[package]
+name = "compositor-fuzz"
+description = "Coverage-guided fuzz target for CompositorCore damage accumulation, window geometry, keyboard/pointer routing, locked-mode invariants, and A11y tree bounds (run by tools/fuzz.sh)."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+compositor = { path = ".." }
+silica-protocols = { path = "../../../protocols" }
+silica-ui = { path = "../../ui" }
+
+[[bin]]
+name = "compositor_damage"
+path = "fuzz_targets/compositor_damage.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug = 1

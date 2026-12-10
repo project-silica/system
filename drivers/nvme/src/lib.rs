@@ -47,6 +47,23 @@ pub const PRP_FALLBACK_FRAME_BITS: u8 = 12;
 /// minimize kernel Frame capabilities and VT-d IOTLB invalidations on hot-unplug
 /// while preserving graceful fallback under tight or fragmented memory.
 pub const PRP_POOL_ORDERS: [u8; 5] = [18, 17, 16, PRP_FRAME_BITS, PRP_FALLBACK_FRAME_BITS];
+
+/// PCI vendor ID for Kingston NVMe SSDs (e.g. `2646:5008`, Phison E8 OEM).
+pub const VENDOR_KINGSTON: u16 = 0x2646;
+/// PCI vendor ID for Phison NVMe SSDs (e.g. `1987:5008`, PS5008-E8).
+pub const VENDOR_PHISON: u16 = 0x1987;
+
+/// Delay (10 ms) after writing `CC.EN` before polling `CSTS.RDY` on controllers
+/// with the `DELAY_BEFORE_CHK_RDY` quirk (Phison E8 / Kingston `5008`), so a
+/// fast first MMIO read cannot observe stale `CSTS.RDY` mid-transition.
+pub const RDY_SETTLE_DELAY_NS: u64 = 10_000_000;
+
+/// Returns `true` when `(vendor, device)` requires the `CC.EN` settle delay
+/// before polling `CSTS.RDY` (Phison `1987:*` / Kingston `2646:*` controllers,
+/// including `5008` PS5008-E8 SSDs).
+pub const fn needs_rdy_settle_delay(vendor: u16, _device: u16) -> bool {
+    vendor == VENDOR_PHISON || vendor == VENDOR_KINGSTON
+}
 /// Number of 1 KiB PRP lists per 16 KiB (order-14) DMA frame.
 pub const PRP_LISTS_PER_16K_FRAME: usize = (1 << PRP_FRAME_BITS) / PRP_LIST_BYTES;
 /// Number of 1 KiB PRP lists per 4 KiB (order-12) DMA frame.
@@ -537,6 +554,14 @@ mod tests {
 
         // Exceeding list_bytes returns None instead of truncating.
         assert_eq!(plan_prps(0x10200, max_blocks_512, max_blocks_512, 9, 127 * 8), None);
+    }
+
+    #[test]
+    fn phison_kingston_rdy_settle_quirk() {
+        assert!(needs_rdy_settle_delay(VENDOR_KINGSTON, 0x5008));
+        assert!(needs_rdy_settle_delay(VENDOR_PHISON, 0x5008));
+        assert!(!needs_rdy_settle_delay(0x1B36, 0x0010));
+        assert!(!needs_rdy_settle_delay(0x8086, 0x0A54));
     }
 
     #[test]

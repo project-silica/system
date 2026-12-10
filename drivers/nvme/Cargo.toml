@@ -8,7 +8,7 @@ publish.workspace = true
 
 # What the device manager starts this driver for (silica_driver documents the forms).
 [package.metadata.silica]
-drivers = ["class 01.08.02"]
+drivers = ["pci 2646:5008", "pci 1987:5008", "class 01.08.02"]
 
 [lib]
 path = "src/lib.rs"

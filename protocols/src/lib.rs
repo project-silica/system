@@ -25,9 +25,23 @@
 //! `manager::Client::<Channel, Handle>::from(Channel::new(cap))`.
 #![no_std]
 
-/// `silica.audio.Device`.
+/// `silica.audio.Device` and `silica.audio.Mixer`.
 pub mod audio {
     include!(concat!(env!("OUT_DIR"), "/silica_audio_device.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_audio_mixer.rs"));
+}
+
+/// `silica.ui.A11y`, `silica.ui.Surface`, `silica.ui.Compositor`, and shared UI event ring records.
+pub mod ui {
+    include!(concat!(env!("OUT_DIR"), "/silica_ui_a11y.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_ui_surface.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_ui_compositor.rs"));
+    pub mod events;
+}
+
+/// `silica.session.Manager`.
+pub mod session {
+    include!(concat!(env!("OUT_DIR"), "/silica_session_manager.rs"));
 }
 
 /// `silica.device.Manager`.
@@ -258,6 +272,25 @@ pub mod scope {
     /// `silica.net.Tcp`: read-only `inspect` snapshot of stack state.
     pub const TCP_OBSERVE: u64 = 1 << 18;
 
+    /// `silica.ui.Compositor`: create application surfaces.
+    pub const COMPOSITOR_SURFACE: u64 = 1 << 0;
+    /// `silica.ui.Compositor`: drive shell chrome, theme, telemetry, lock, and capture.
+    pub const COMPOSITOR_SHELL: u64 = 1 << 1;
+    /// `silica.ui.Compositor`: read and invoke actions on the desktop accessibility tree.
+    pub const COMPOSITOR_A11Y: u64 = 1 << 2;
+
+    /// `silica.audio.Mixer`: playback streams.
+    pub const MIXER_PLAY: u64 = 1 << 0;
+    /// `silica.audio.Mixer`: capture streams.
+    pub const MIXER_CAPTURE: u64 = 1 << 1;
+    /// `silica.audio.Mixer`: hardware output selection and master volume/mute.
+    pub const MIXER_CONTROL: u64 = 1 << 2;
+
+    /// `silica.session.Manager`: observe session state and active grants.
+    pub const SESSION_OBSERVE: u64 = 1 << 0;
+    /// `silica.session.Manager`: login, lock, launch, theme, and grant revocation.
+    pub const SESSION_CONTROL: u64 = 1 << 1;
+
     /// The port `badge`'s `silica.net.Tcp` capability names, whichever use.
     pub const fn tcp_port(badge: u64) -> Option<u16> {
         match (of(badge) >> TCP_PORT_SHIFT) as u16 {
@@ -316,6 +349,9 @@ pub mod scope {
             "silica.pkg.Store" => &[("read", PKG_READ), ("import", PKG_IMPORT), ("remove", PKG_REMOVE)],
             "silica.system.Slots" => &[("read", SLOTS_READ), ("update", SLOTS_UPDATE), ("install", SLOTS_INSTALL)],
             "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE)],
+            "silica.ui.Compositor" => &[("surface", COMPOSITOR_SURFACE), ("shell", COMPOSITOR_SHELL), ("a11y", COMPOSITOR_A11Y)],
+            "silica.audio.Mixer" => &[("play", MIXER_PLAY), ("capture", MIXER_CAPTURE), ("control", MIXER_CONTROL)],
+            "silica.session.Manager" => &[("observe", SESSION_OBSERVE), ("control", SESSION_CONTROL)],
             _ => return None,
         })
     }

@@ -65,22 +65,15 @@ fn check_empty(client: &mut echo::Client<Channel, Handle>) -> bool {
     match client.echo_records(Array::new(&[])) {
         Err(CallError::Error(echo::EchoError::Empty)) => true,
         Err(CallError::Error(_)) => {
-            silica_rt::println!(
-                "trial-client: FAILED: echo_records with no record failed with another error than `empty`"
-            );
+            silica_rt::println!("trial-client: FAILED: echo_records with no record failed with another error than `empty`");
             false
         }
         Err(CallError::Transport(failure)) => {
-            silica_rt::println!(
-                "trial-client: FAILED: echo_records with no record: the call failed: {}",
-                failure
-            );
+            silica_rt::println!("trial-client: FAILED: echo_records with no record: the call failed: {}", failure);
             false
         }
         Ok(_) => {
-            silica_rt::println!(
-                "trial-client: FAILED: echo_records with no record succeeded; expected the error `empty`"
-            );
+            silica_rt::println!("trial-client: FAILED: echo_records with no record succeeded; expected the error `empty`");
             false
         }
     }
@@ -103,8 +96,6 @@ fn main(info: &silica_rt::ProcessInfo) -> i64 {
     if !check_empty(&mut client) {
         return 3;
     }
-    silica_rt::println!(
-        "trial-client: ok: echo returned 5 and 2000 bytes unchanged, echo_records with no record failed with `empty`"
-    );
+    silica_rt::println!("trial-client: ok: echo returned 5 and 2000 bytes unchanged, echo_records with no record failed with `empty`");
     0
 }

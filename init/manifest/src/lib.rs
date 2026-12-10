@@ -137,6 +137,7 @@ pub const ROOT_PROTOCOL: &str = "silica.system.Manager";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Start {
     Boot,
+    Desktop,
     Check(&'static str),
 }
 
@@ -286,6 +287,7 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
                 ("files", f) => s.files = f.split(',').filter(|n| !n.is_empty()).collect(),
                 ("logs", n) => s.logs = n.parse().ok().filter(|n| *n <= 64).ok_or("a service's logs is not a number up to 64")?,
                 ("start", "boot") => s.start = Start::Boot,
+                ("start", "desktop") => s.start = Start::Desktop,
                 ("start", c) if c.starts_with("check:") => s.start = Start::Check(&c[6..]),
                 ("restart", "always") => s.restart = true,
                 ("restart", "never") => s.restart = false,

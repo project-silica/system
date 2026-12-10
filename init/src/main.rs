@@ -2019,8 +2019,14 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         }
         off
     };
+    #[cfg(feature = "harness")]
+    let desktop_mode = option(cmdline, "desktop") == Some(b"1") || checks.iter().any(|c| *c == b"desktop" || c.starts_with(b"desktop_"));
     for &i in &order {
-        if m.services[i].start != Start::Boot {
+        #[cfg(feature = "harness")]
+        let want = m.services[i].start == Start::Boot || (desktop_mode && m.services[i].start == Start::Desktop);
+        #[cfg(not(feature = "harness"))]
+        let want = m.services[i].start == Start::Boot;
+        if !want {
             continue;
         }
         #[cfg(feature = "harness")]

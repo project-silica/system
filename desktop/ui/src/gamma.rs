@@ -1,0 +1,386 @@
+//! Gamma-2.2 linear light lookup tables, ordered Bayer dithering, rectangle geometry,
+//! and clipped BGRA8888 software [`Canvas`].
+
+use crate::math::pow_f64;
+use crate::tokens::Color;
+
+/// Precomputed sRGB (`0..=255`) to linear light (`0..=4095`, gamma 2.2) lookup table.
+pub static SRGB_TO_LIN: [u16; 256] = build_srgb_to_lin();
+
+/// Precomputed linear light (`0..=4095`) to sRGB (`0..=255`, gamma `1/2.2`) lookup table.
+pub static LIN_TO_SRGB: [u8; 4096] = build_lin_to_srgb();
+
+/// 4x4 ordered Bayer 1-LSB dither matrix (`-8..=7`, scaled by caller to ±0.5..1 LSB).
+pub const BAYER4: [[i8; 4]; 4] = [[-8, 0, -6, 2], [4, -4, 6, -2], [-5, 3, -7, 1], [7, -1, 5, -3]];
+
+const fn build_srgb_to_lin() -> [u16; 256] {
+    let mut lut = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        let s = (i as f64) / 255.0;
+        let lin = pow_f64(s, 2.2) * 4095.0 + 0.5;
+        let v = if lin <= 0.0 {
+            0
+        } else if lin >= 4095.0 {
+            4095
+        } else {
+            lin as u16
+        };
+        lut[i] = v;
+        i += 1;
+    }
+    lut
+}
+
+const fn build_lin_to_srgb() -> [u8; 4096] {
+    let mut lut = [0u8; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        let l = (i as f64) / 4095.0;
+        let s = pow_f64(l, 1.0 / 2.2) * 255.0 + 0.5;
+        let v = if s <= 0.0 {
+            0
+        } else if s >= 255.0 {
+            255
+        } else {
+            s as u8
+        };
+        lut[i] = v;
+        i += 1;
+    }
+    lut
+}
+
+/// Apply a subtle 1-LSB ordered Bayer dither offset at pixel `(x, y)` to prevent
+/// 8-bit banding on gradients and optical glass washes.
+#[inline]
+pub fn dither_bgra(px: u32, x: i32, y: i32) -> u32 {
+    let d = BAYER4[(y as usize) & 3][(x as usize) & 3] >> 2; // -2..=1
+    let b = ((px & 0xFF) as i32 + d as i32).clamp(0, 255) as u32;
+    let g = (((px >> 8) & 0xFF) as i32 + d as i32).clamp(0, 255) as u32;
+    let r = (((px >> 16) & 0xFF) as i32 + d as i32).clamp(0, 255) as u32;
+    (px & 0xFF00_0000) | (r << 16) | (g << 8) | b
+}
+
+/// Gamma-correct (2.2) Porter-Duff source-over blend of `fg` scaled by `coverage`
+/// (`0..=255`) onto `dst_bgra` (`0xAARRGGBB`).
+///
+/// Preserves straight alpha when `dst_bgra` is transparent (`dst_a < 255`) so
+/// antialiased rounded corners rendered into offscreen client surfaces composite
+/// cleanly with zero dark fringes, while keeping the zero-overhead fast path for
+/// opaque (`dst_a == 255`) framebuffers.
+#[inline]
+pub fn blend_pixel_linear(dst_bgra: u32, fg: Color, coverage: u8) -> u32 {
+    let eff_a = ((fg.a as u32) * (coverage as u32) + 127) / 255;
+    if eff_a == 0 {
+        return dst_bgra;
+    }
+    if eff_a >= 255 {
+        return fg.with_alpha(255).to_bgra_u32();
+    }
+    let dst_a = (dst_bgra >> 24) & 0xFF;
+    if dst_a == 0 {
+        return (eff_a << 24) | ((fg.r as u32) << 16) | ((fg.g as u32) << 8) | (fg.b as u32);
+    }
+    let inv_a = 255 - eff_a;
+
+    let db = (dst_bgra & 0xFF) as usize;
+    let dg = ((dst_bgra >> 8) & 0xFF) as usize;
+    let dr = ((dst_bgra >> 16) & 0xFF) as usize;
+
+    if dst_a == 255 {
+        let lb = (SRGB_TO_LIN[fg.b as usize] as u32 * eff_a + SRGB_TO_LIN[db] as u32 * inv_a + 127) / 255;
+        let lg = (SRGB_TO_LIN[fg.g as usize] as u32 * eff_a + SRGB_TO_LIN[dg] as u32 * inv_a + 127) / 255;
+        let lr = (SRGB_TO_LIN[fg.r as usize] as u32 * eff_a + SRGB_TO_LIN[dr] as u32 * inv_a + 127) / 255;
+
+        let ob = LIN_TO_SRGB[lb.min(4095) as usize] as u32;
+        let og = LIN_TO_SRGB[lg.min(4095) as usize] as u32;
+        let or = LIN_TO_SRGB[lr.min(4095) as usize] as u32;
+        return 0xFF00_0000 | (or << 16) | (og << 8) | ob;
+    }
+
+    // Translucent destination: straight-alpha Porter-Duff source-over in linear light.
+    let dst_w = (dst_a * inv_a + 127) / 255;
+    let out_a = (eff_a + dst_w).min(255);
+    let half = out_a / 2;
+    let lb = (SRGB_TO_LIN[fg.b as usize] as u32 * eff_a + SRGB_TO_LIN[db] as u32 * dst_w + half) / out_a;
+    let lg = (SRGB_TO_LIN[fg.g as usize] as u32 * eff_a + SRGB_TO_LIN[dg] as u32 * dst_w + half) / out_a;
+    let lr = (SRGB_TO_LIN[fg.r as usize] as u32 * eff_a + SRGB_TO_LIN[dr] as u32 * dst_w + half) / out_a;
+
+    let ob = LIN_TO_SRGB[lb.min(4095) as usize] as u32;
+    let og = LIN_TO_SRGB[lg.min(4095) as usize] as u32;
+    let or = LIN_TO_SRGB[lr.min(4095) as usize] as u32;
+    (out_a << 24) | (or << 16) | (og << 8) | ob
+}
+
+/// Axis-aligned pixel rectangle in logical coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl Rect {
+    /// Construct a rectangle at `(x, y)` with size `(w, h)`.
+    #[inline]
+    pub const fn new(x: i32, y: i32, w: u32, h: u32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    /// Empty rectangle at origin.
+    pub const EMPTY: Self = Self { x: 0, y: 0, w: 0, h: 0 };
+
+    /// Right edge (`x + w`, saturating).
+    #[inline]
+    pub const fn right(self) -> i32 {
+        self.x.saturating_add(self.w as i32)
+    }
+
+    /// Bottom edge (`y + h`, saturating).
+    #[inline]
+    pub const fn bottom(self) -> i32 {
+        self.y.saturating_add(self.h as i32)
+    }
+
+    /// Whether the rectangle has zero area.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.w == 0 || self.h == 0
+    }
+
+    /// Whether point `(px, py)` lies inside `[x, x+w) x [y, y+h)`.
+    #[inline]
+    pub const fn contains(self, px: i32, py: i32) -> bool {
+        !self.is_empty() && px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
+    }
+
+    /// Intersection of two rectangles (`EMPTY` if disjoint).
+    #[inline]
+    pub const fn intersect(self, other: Rect) -> Rect {
+        if self.is_empty() || other.is_empty() {
+            return Rect::EMPTY;
+        }
+        let x0 = if self.x > other.x { self.x } else { other.x };
+        let y0 = if self.y > other.y { self.y } else { other.y };
+        let r0 = self.right();
+        let r1 = other.right();
+        let x1 = if r0 < r1 { r0 } else { r1 };
+        let b0 = self.bottom();
+        let b1 = other.bottom();
+        let y1 = if b0 < b1 { b0 } else { b1 };
+        if x1 <= x0 || y1 <= y0 { Rect::EMPTY } else { Rect { x: x0, y: y0, w: (x1 - x0) as u32, h: (y1 - y0) as u32 } }
+    }
+
+    /// Bounding union of two rectangles.
+    #[inline]
+    pub const fn union(self, other: Rect) -> Rect {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let x0 = if self.x < other.x { self.x } else { other.x };
+        let y0 = if self.y < other.y { self.y } else { other.y };
+        let r0 = self.right();
+        let r1 = other.right();
+        let x1 = if r0 > r1 { r0 } else { r1 };
+        let b0 = self.bottom();
+        let b1 = other.bottom();
+        let y1 = if b0 > b1 { b0 } else { b1 };
+        Rect { x: x0, y: y0, w: (x1 - x0) as u32, h: (y1 - y0) as u32 }
+    }
+
+    /// Inset all four sides by `px` pixels (negative values expand).
+    #[inline]
+    pub const fn inset(self, px: i32) -> Rect {
+        let double = px.saturating_mul(2);
+        let nw = (self.w as i64) - (double as i64);
+        let nh = (self.h as i64) - (double as i64);
+        if nw <= 0 || nh <= 0 {
+            Rect::EMPTY
+        } else {
+            Rect { x: self.x.saturating_add(px), y: self.y.saturating_add(px), w: nw as u32, h: nh as u32 }
+        }
+    }
+}
+
+/// Borrowed BGRA8888 pixel canvas with an active clip rectangle.
+pub struct Canvas<'a> {
+    pub pixels: &'a mut [u32],
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub clip: Rect,
+}
+
+impl<'a> Canvas<'a> {
+    /// Wrap a BGRA8888 pixel slice with dimensions `(width, height)` and row `stride` (in pixels).
+    pub fn new(pixels: &'a mut [u32], width: u32, height: u32, stride: u32) -> Self {
+        let usable_h = if stride == 0 { 0 } else { height.min((pixels.len() / stride as usize) as u32) };
+        let usable_w = width.min(stride);
+        Self { pixels, width: usable_w, height: usable_h, stride, clip: Rect::new(0, 0, usable_w, usable_h) }
+    }
+
+    /// Full bounds rectangle of this canvas.
+    #[inline]
+    pub const fn bounds(&self) -> Rect {
+        Rect::new(0, 0, self.width, self.height)
+    }
+
+    /// Borrow a sub-view of this canvas with the clip intersected by `clip`.
+    #[inline]
+    pub fn with_clip(&mut self, clip: Rect) -> Canvas<'_> {
+        let next_clip = self.clip.intersect(clip).intersect(self.bounds());
+        Canvas { pixels: self.pixels, width: self.width, height: self.height, stride: self.stride, clip: next_clip }
+    }
+
+    /// Read a pixel at `(x, y)` if inside canvas bounds.
+    #[inline]
+    pub fn get_pixel(&self, x: i32, y: i32) -> Option<u32> {
+        if x < 0 || y < 0 || (x as u32) >= self.width || (y as u32) >= self.height {
+            return None;
+        }
+        let idx = (y as usize) * (self.stride as usize) + (x as usize);
+        self.pixels.get(idx).copied()
+    }
+
+    /// Blend a single pixel at `(x, y)` with `color` and coverage `cov` (`0..=255`).
+    #[inline]
+    pub fn put_pixel_aa(&mut self, x: i32, y: i32, color: Color, cov: u8) {
+        if cov == 0 || !self.clip.contains(x, y) {
+            return;
+        }
+        let idx = (y as usize) * (self.stride as usize) + (x as usize);
+        if let Some(dst) = self.pixels.get_mut(idx) {
+            *dst = blend_pixel_linear(*dst, color, cov);
+        }
+    }
+
+    /// Fill `rect` with an opaque color (ignoring alpha; use [`blend_rect`](Self::blend_rect) for alpha).
+    pub fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let r = rect.intersect(self.clip);
+        if r.is_empty() {
+            return;
+        }
+        let px = color.with_alpha(255).to_bgra_u32();
+        let stride = self.stride as usize;
+        let x0 = r.x as usize;
+        let x1 = x0 + r.w as usize;
+        for y in r.y..r.bottom() {
+            let row = (y as usize) * stride;
+            self.pixels[row + x0..row + x1].fill(px);
+        }
+    }
+
+    /// Alpha-blend `rect` using gamma-2.2 linear compositing.
+    pub fn blend_rect(&mut self, rect: Rect, color: Color) {
+        if color.a == 0 {
+            return;
+        }
+        if color.a == 255 {
+            self.fill_rect(rect, color);
+            return;
+        }
+        let r = rect.intersect(self.clip);
+        if r.is_empty() {
+            return;
+        }
+        let stride = self.stride as usize;
+        let x0 = r.x as usize;
+        let x1 = x0 + r.w as usize;
+        for y in r.y..r.bottom() {
+            let row = (y as usize) * stride;
+            for p in &mut self.pixels[row + x0..row + x1] {
+                *p = blend_pixel_linear(*p, color, 255);
+            }
+        }
+    }
+
+    /// Blit another [`Canvas`] onto `self` at `(dst_x, dst_y)`, respecting clip and source alpha.
+    pub fn blit_canvas(&mut self, src: &Canvas<'_>, dst_x: i32, dst_y: i32) {
+        self.blit_bgra(src.pixels, src.width, src.height, src.stride, dst_x, dst_y);
+    }
+
+    /// Blit a raw `BGRA8888` pixel buffer onto `self` at `(dst_x, dst_y)`.
+    ///
+    /// Fully opaque pixels (`a == 255`) copy directly; semi-transparent pixels blend in
+    /// linear light; fully transparent pixels (`a == 0`) are skipped.
+    pub fn blit_bgra(&mut self, src: &[u32], src_w: u32, src_h: u32, src_stride: u32, dst_x: i32, dst_y: i32) {
+        if src_w == 0 || src_h == 0 || src_stride == 0 {
+            return;
+        }
+        let dst_rect = Rect::new(dst_x, dst_y, src_w, src_h).intersect(self.clip);
+        if dst_rect.is_empty() {
+            return;
+        }
+        let sx0 = (dst_rect.x - dst_x) as usize;
+        let sy0 = (dst_rect.y - dst_y) as usize;
+        let copy_w = dst_rect.w as usize;
+        let copy_h = dst_rect.h as usize;
+        let d_stride = self.stride as usize;
+        let s_stride = src_stride as usize;
+
+        for row in 0..copy_h {
+            let sy = sy0 + row;
+            let dy = (dst_rect.y as usize) + row;
+            let s_off = sy * s_stride + sx0;
+            let d_off = dy * d_stride + (dst_rect.x as usize);
+            if s_off + copy_w > src.len() || d_off + copy_w > self.pixels.len() {
+                break;
+            }
+            let s_row = &src[s_off..s_off + copy_w];
+            let d_row = &mut self.pixels[d_off..d_off + copy_w];
+            for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
+                let a = (s >> 24) as u8;
+                if a == 255 {
+                    *d = s;
+                } else if a != 0 {
+                    *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
+                }
+            }
+        }
+    }
+
+    /// Stream `dirty` pixels from this canvas to a mapped device framebuffer (`Mmio`)
+    /// with row stride `dst_stride` (in pixels). 100% safe (`#![forbid(unsafe_code)]`).
+    pub fn copy_to_mmio(&self, dst: &silica_rt::mmio::Mmio, dst_stride: u32, dirty: Rect) {
+        let r = dirty.intersect(self.bounds());
+        if r.is_empty() || dst_stride == 0 {
+            return;
+        }
+        // Convert scanline spans in fixed stack chunks so there is zero heap allocation
+        // and Mmio::write_bytes uses 128-bit volatile bursts.
+        const CHUNK_PIXELS: usize = 512;
+        let mut buf = [0u8; CHUNK_PIXELS * 4];
+        let s_stride = self.stride as usize;
+        let d_stride = dst_stride as usize;
+
+        for y in r.y..r.bottom() {
+            let y_u = y as usize;
+            let mut x_rem = r.w as usize;
+            let mut x_cur = r.x as usize;
+            while x_rem > 0 {
+                let n = x_rem.min(CHUNK_PIXELS);
+                let s_off = y_u * s_stride + x_cur;
+                let d_byte_off = (y_u * d_stride + x_cur) * 4;
+                let byte_len = n * 4;
+                if s_off + n > self.pixels.len() || d_byte_off + byte_len > dst.len() {
+                    break;
+                }
+                for i in 0..n {
+                    let b = self.pixels[s_off + i].to_le_bytes();
+                    buf[i * 4] = b[0];
+                    buf[i * 4 + 1] = b[1];
+                    buf[i * 4 + 2] = b[2];
+                    buf[i * 4 + 3] = b[3];
+                }
+                dst.write_bytes(d_byte_off, &buf[..byte_len]);
+                x_cur += n;
+                x_rem -= n;
+            }
+        }
+    }
+}

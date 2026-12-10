@@ -1,0 +1,1291 @@
+//! Capability-scoped Silica OS desktop compositor service (`compositor`).
+//!
+//! Serves `silica.ui.Compositor` (with `dispatch_scoped` enforcing `surface`,
+//! `shell`, and `a11y` scopes), per-surface `silica.ui.Surface` endpoints, and
+//! the aggregated root `silica.ui.A11y` endpoint — all multiplexed over a single
+//! endpoint via kernel-verified capability badges (Move #2: 1 event loop, O(1)
+//! routing, zero extra threads).
+//!
+//! Grants: 0 its `silica.ui.Compositor` endpoint, 1 `silica.device.Manager:display+input+list`.
+#![no_std]
+#![no_main]
+#![forbid(unsafe_code)]
+
+use ::compositor::{
+    CompositorCore, EVENT_RING_CAPACITY, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedTelemetry, render_hw_cursor_rgba,
+    theme_to_wire, wire_to_theme,
+};
+use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, refusal, status_reply};
+use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
+use silica_protocols::device::manager;
+use silica_protocols::display::device::{self as display_dev, Format, Rect as DisplayRect};
+use silica_protocols::input::device as input_dev;
+use silica_protocols::paging::PART_BYTES;
+use silica_protocols::scope;
+use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError, PerformReply, SnapshotReply, SnapshotRequest};
+use silica_protocols::ui::compositor::{
+    self as comp_proto, CapGrantInfo, CaptureFrameReply, CreateSurfaceReply, DisplayInfo, DisplaysReply, Error as CompError,
+    InjectInputReply, OpenA11yReply, PollShellActionReply, SetLockedReply, SetTelemetryReply, SetThemeReply, Stats as WireStats,
+    StatsReply, SurfaceRole, Telemetry as WireTelemetry, Theme as WireTheme,
+};
+use silica_protocols::ui::events::RECORD_SIZE as UI_EVENT_RECORD_SIZE;
+use silica_protocols::ui::surface::{
+    self, AckConfigureReply, AttachEventsReply, AttachReply, CommitReply, Error as SurfError, Rect as SurfRect, RequestActionReply,
+    SetA11yReply, SetGlassRegionsReply, SetTitleReply, Tile,
+};
+use silica_rt::alloc::string::String;
+use silica_rt::alloc::vec::Vec;
+use silica_rt::ipc::{Channel, DRIVER_CALL_LIMIT, Events, Handle, free_slot, release_slot, serve_events};
+use silica_rt::mem::{self, SharedMemory};
+use silica_rt::ring::{Consumer, Producer};
+use silica_rt::sys::{self, Cap, ObjectType, Rights};
+use silica_rt::{ProcessInfo, println, slots};
+use silica_ui::a11y::{A11yNode, A11yTree};
+use silica_ui::gamma::Rect;
+
+silica_rt::main!(main);
+
+/// Grants: 0 its service endpoint, 1 `silica.device.Manager:display+input+list`.
+const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
+const DEVICES: Cap = Cap(slots::FIRST_GRANT + 1);
+
+/// Notification bitmasks on `slots::EVENTS` (below `UP = 1 << 30`, `END = 1 << 31`).
+const SIG_DEVMGR_RESTART: u64 = 1 << 0;
+const SIG_DISPLAY_CHANGED: u64 = 1 << 16;
+const SIG_DISPLAY_GONE: u64 = 1 << 17;
+const SIG_INPUT_CHANGED: u64 = 1 << 18;
+const SIG_INPUT_GONE: u64 = 1 << 19;
+const SIG_INPUT_DATA: u64 = 1 << 20;
+
+/// Single-endpoint badge routing bits (bit 63 is always 0 for service-manager grants).
+const BADGE_CHILD_BIT: u64 = 1 << 63;
+const BADGE_A11Y_BIT: u64 = 1 << 62;
+const BADGE_SURFACE_ID_MASK: u64 = 0xFFFF_FFFF;
+
+/// Maximum simultaneous `Class::Input` devices connected at once.
+const MAX_INPUT_DEVICES: usize = 8;
+/// Maximum surface width/height accepted from untrusted clients.
+const MAX_SURFACE_DIM: u32 = 4096;
+/// Maximum A11y child nodes pulled from a single client surface per snapshot.
+const MAX_APP_A11Y_NODES: usize = 128;
+
+const _: () = {
+    assert!(comp_proto::scope::SURFACE == scope::COMPOSITOR_SURFACE);
+    assert!(comp_proto::scope::SHELL == scope::COMPOSITOR_SHELL);
+    assert!(comp_proto::scope::A11Y == scope::COMPOSITOR_A11Y);
+};
+
+/// Derive a capability from `cap` with `rights` and `badge` in a free CapSpace slot.
+fn lend(cap: Cap, rights: Rights, badge: u64) -> Option<Handle> {
+    let slot = free_slot()?;
+    if sys::cap_derive(slots::SPACE, slot, cap, rights, badge).is_err() {
+        release_slot(slot);
+        return None;
+    }
+    Some(Handle::new(Cap(slot)))
+}
+
+/// Active display output scanout buffer and compositing framebuffer.
+struct OutputBuffer {
+    id: u32,
+    width: u32,
+    height: u32,
+    format: Format,
+    x: i32,
+    y: i32,
+    refresh_mhz: u32,
+    shm: SharedMemory,
+    fb: Vec<u32>,
+    hw_cursor: bool,
+    hw_cursor_visible: bool,
+}
+
+/// Active connection to the primary `silica.display.Device` driver.
+struct DisplayConn {
+    device_id: u32,
+    driver_name: String,
+    client: display_dev::Client<Channel, Handle>,
+    v3: bool,
+    outputs: Vec<OutputBuffer>,
+    cursor_shm: Option<SharedMemory>,
+}
+
+/// Active connection to one `silica.input.Device` driver.
+struct InputConn {
+    device_id: u32,
+    consumer: Consumer<8>,
+    _ring: SharedMemory,
+    _driver: Handle,
+}
+
+/// Client-lent read-only BGRA8888 pixel frame for one surface.
+struct SurfacePixels {
+    frame: Handle,
+    mapped: mem::Lent,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+impl SurfacePixels {
+    fn is_alive(&self) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, self.frame.cap().0), Ok(Some(s)) if s.ty == ObjectType::Frame)
+    }
+
+    fn read_row(&self, row_y: u32, x_start: u32, dst: &mut [u32]) -> bool {
+        if row_y >= self.height || x_start >= self.width {
+            return false;
+        }
+        let max_px = (self.width - x_start) as usize;
+        let count = dst.len().min(max_px);
+        let region = self.mapped.region();
+        let row_base = (u64::from(row_y) * u64::from(self.stride) + u64::from(x_start)) * 4;
+        if row_base + (count as u64) * 4 > region.len() as u64 {
+            return false;
+        }
+        const CHUNK_PX: usize = 512;
+        let mut raw = [0u8; CHUNK_PX * 4];
+        let mut done = 0usize;
+        while done < count {
+            let n = (count - done).min(CHUNK_PX);
+            let off = (row_base as usize) + done * 4;
+            region.read_bytes(off, &mut raw[..n * 4]);
+            for i in 0..n {
+                let b = i * 4;
+                dst[done + i] = u32::from_le_bytes([raw[b], raw[b + 1], raw[b + 2], raw[b + 3]]);
+            }
+            done += n;
+        }
+        true
+    }
+}
+
+/// Client-lent 4 KiB `UiEvent` ring + wakeup notification.
+struct SurfaceEvents {
+    ring_cap: Handle,
+    _mapped: mem::Lent,
+    producer: Producer<UI_EVENT_RECORD_SIZE>,
+    wake: Handle,
+}
+
+impl SurfaceEvents {
+    fn is_alive(&self) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, self.ring_cap.cap().0), Ok(Some(s)) if s.ty == ObjectType::Frame)
+    }
+}
+
+/// Per-surface kernel capability/memory bindings paired with `CompositorCore` state.
+struct SurfaceRuntime {
+    id: u32,
+    pixels: Option<SurfacePixels>,
+    events: Option<SurfaceEvents>,
+    pending_frame_done: Option<Handle>,
+    a11y: Option<a11y::Client<Channel, Handle>>,
+}
+
+impl SurfaceRuntime {
+    fn has_revoked_memory(&self) -> bool {
+        let px_dead = self.pixels.as_ref().is_some_and(|p| !p.is_alive());
+        let ev_dead = self.events.as_ref().is_some_and(|e| !e.is_alive());
+        px_dead || ev_dead
+    }
+}
+
+/// Runtime state of the `compositor` service.
+struct CompositorService {
+    devices: manager::Client<Channel, Handle>,
+    core: CompositorCore,
+    display: Option<DisplayConn>,
+    inputs: Vec<InputConn>,
+    surfaces: Vec<SurfaceRuntime>,
+    /// Active surface ID during a `silica.ui.Surface` dispatch.
+    active_surface_id: u32,
+    /// Optional notification armed by `sessiond` via `poll_shell_action`.
+    shell_action_wake: Option<Handle>,
+    /// Reusable reply buffers borrowed by `Compositor::Server` methods.
+    idl_displays: Vec<DisplayInfo>,
+    idl_launch_app: String,
+    /// Whether display recovery is in progress after a driver death notice.
+    pending_display_recovery: bool,
+}
+
+impl CompositorService {
+    fn new(devices: manager::Client<Channel, Handle>) -> Self {
+        Self {
+            devices,
+            core: CompositorCore::new(),
+            display: None,
+            inputs: Vec::new(),
+            surfaces: Vec::new(),
+            active_surface_id: 0,
+            shell_action_wake: None,
+            idl_displays: Vec::new(),
+            idl_launch_app: String::new(),
+            pending_display_recovery: false,
+        }
+    }
+
+    /// Register `devmgr` watches for both `Class::Display` and `Class::Input` hotplug/restart.
+    fn register_watches(&mut self) {
+        if let Some(changed) = lend(slots::EVENTS, Rights::WRITE, SIG_DISPLAY_CHANGED) {
+            let _ = self.devices.watch(manager::Class::Display, changed);
+        }
+        if let Some(changed) = lend(slots::EVENTS, Rights::WRITE, SIG_INPUT_CHANGED) {
+            let _ = self.devices.watch(manager::Class::Input, changed);
+        }
+    }
+
+    /// Reap any surface whose client revoked its pixel frame or event ring.
+    fn reap_revoked_surfaces(&mut self) {
+        let mut i = 0;
+        while i < self.surfaces.len() {
+            if self.surfaces[i].has_revoked_memory() {
+                let removed = self.surfaces.remove(i);
+                self.core.remove_surface(removed.id);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Open and attach to the primary `Class::Display` driver (`virtio-gpu` preferred, then `fbdisplay`).
+    fn attach_display(&mut self) {
+        if self.display.is_some() {
+            return;
+        }
+        let mut candidates: Vec<(u32, String)> = Vec::new();
+        let mut from = 0u32;
+        while let Ok(listed) = self.devices.list(manager::Class::Display, from) {
+            for d in listed.devices.iter() {
+                if !candidates.iter().any(|(id, _)| *id == d.id) {
+                    candidates.push((d.id, String::from(d.driver)));
+                }
+            }
+            if listed.next == 0 || listed.next <= from {
+                break;
+            }
+            from = listed.next;
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        // Prefer `virtio-gpu` (multi-output + ZeroCopy + HW cursor) ahead of `fbdisplay`.
+        candidates.sort_by_key(|(_, name)| if name == "virtio-gpu" { 0u8 } else { 1u8 });
+
+        for (dev_id, driver_name) in candidates {
+            if let Some(conn) = self.try_open_display(dev_id, &driver_name) {
+                let geoms: Vec<OutputGeometry> = conn
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, o)| OutputGeometry {
+                        id: o.id,
+                        x: o.x,
+                        y: o.y,
+                        width: o.width,
+                        height: o.height,
+                        refresh_mhz: o.refresh_mhz,
+                        primary: idx == 0,
+                    })
+                    .collect();
+                let count = geoms.len();
+                self.core.set_outputs(geoms);
+                self.display = Some(conn);
+                if self.pending_display_recovery {
+                    self.pending_display_recovery = false;
+                    println!("compositor: recovered display {dev_id:#x} ({driver_name}, {count} output(s))");
+                } else {
+                    println!("compositor: attached display {dev_id:#x} ({driver_name}, {count} output(s))");
+                }
+                self.flush_outputs();
+                return;
+            }
+        }
+    }
+
+    fn try_open_display(&mut self, device_id: u32, driver_name: &str) -> Option<DisplayConn> {
+        let gone = lend(slots::EVENTS, Rights::WRITE, SIG_DISPLAY_GONE)?;
+        let opened = self.devices.open(device_id, Some(gone)).ok()?;
+        let mut client = display_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, DRIVER_CALL_LIMIT));
+
+        struct RawOutput {
+            id: u32,
+            width: u32,
+            height: u32,
+            format: Format,
+            x: i32,
+            y: i32,
+            refresh_mhz: u32,
+        }
+
+        // Enumerate outputs via v3 `outputs()`, falling back to v1/v2 `mode()`.
+        let (v3, raw_outputs): (bool, Vec<RawOutput>) = match client.outputs() {
+            Ok(rep) => {
+                let mut list = Vec::new();
+                for o in rep.outputs.iter() {
+                    if !o.connected || o.mode.width == 0 || o.mode.height == 0 {
+                        continue;
+                    }
+                    if list.len() >= MAX_OUTPUTS {
+                        break;
+                    }
+                    list.push(RawOutput {
+                        id: o.id,
+                        width: o.mode.width,
+                        height: o.mode.height,
+                        format: o.mode.format,
+                        x: o.x,
+                        y: o.y,
+                        refresh_mhz: o.refresh_mhz,
+                    });
+                }
+                (true, list)
+            }
+            Err(_) => {
+                let mode = client.mode().ok()?.mode;
+                if mode.width == 0 || mode.height == 0 {
+                    return None;
+                }
+                let list = silica_rt::alloc::vec![RawOutput {
+                    id: 0,
+                    width: mode.width,
+                    height: mode.height,
+                    format: mode.format,
+                    x: 0,
+                    y: 0,
+                    refresh_mhz: 60_000,
+                }];
+                (false, list)
+            }
+        };
+        if raw_outputs.is_empty() {
+            return None;
+        }
+
+        // Prepare optional 64x64 RGBA hardware cursor buffer (16 KiB).
+        let cursor_shm = SharedMemory::new(14).ok().inspect(|shm| {
+            let mut rgba = [0u8; 64 * 64 * 4];
+            render_hw_cursor_rgba(&mut rgba);
+            shm.shared().write_bytes(0, &rgba);
+        });
+
+        let mut outputs = Vec::new();
+        for RawOutput { id, width, height, format, x, y, refresh_mhz } in raw_outputs {
+            let px_count = (width as usize).checked_mul(height as usize)?;
+            let scanout_bytes = px_count.checked_mul(4)?;
+            let bits = scanout_bytes.next_power_of_two().max(4096).trailing_zeros() as u8;
+            let Ok(shm) = SharedMemory::new(bits) else {
+                continue;
+            };
+            let Some(frame_cap) = lend(shm.frame(), Rights::READ, 0) else {
+                continue;
+            };
+            let attached = if v3 { client.attach_output(id, frame_cap).is_ok() } else { client.attach(frame_cap).is_ok() };
+            if !attached {
+                continue;
+            }
+            let mut fb = Vec::new();
+            if fb.try_reserve_exact(px_count).is_err() {
+                continue;
+            }
+            fb.resize(px_count, 0);
+
+            // Probe hardware cursor plane on v3 outputs (succeeds on virtio-gpu, cleanly refused on fbdisplay).
+            let mut hw_cursor = false;
+            if v3
+                && let Some(cshm) = &cursor_shm
+                && let Some(ccap) = lend(cshm.frame(), Rights::READ, 0)
+                && client.set_cursor(id, Some(ccap), (width / 2) as i32, (height / 2) as i32, 1, 1).is_ok()
+            {
+                hw_cursor = true;
+            }
+
+            outputs.push(OutputBuffer {
+                id,
+                width,
+                height,
+                format,
+                x,
+                y,
+                refresh_mhz: if refresh_mhz == 0 { 60_000 } else { refresh_mhz },
+                shm,
+                fb,
+                hw_cursor,
+                hw_cursor_visible: hw_cursor,
+            });
+        }
+        if outputs.is_empty() {
+            return None;
+        }
+        Some(DisplayConn { device_id, driver_name: String::from(driver_name), client, v3, outputs, cursor_shm })
+    }
+
+    fn handle_display_gone(&mut self) {
+        if let Some(d) = self.display.take() {
+            println!("compositor: display {:#x} ({}) gone; waiting for restart", d.device_id, d.driver_name);
+        }
+        self.pending_display_recovery = true;
+        self.attach_display();
+    }
+
+    /// Synchronize connected `Class::Input` devices with `devmgr` (handles hotplug & driver restarts).
+    fn sync_inputs(&mut self) {
+        let mut listed_ids: Vec<u32> = Vec::new();
+        let mut from = 0u32;
+        while let Ok(listed) = self.devices.list(manager::Class::Input, from) {
+            for d in listed.devices.iter() {
+                if !listed_ids.contains(&d.id) {
+                    listed_ids.push(d.id);
+                }
+            }
+            if listed.next == 0 || listed.next <= from {
+                break;
+            }
+            from = listed.next;
+        }
+
+        // Drop devices that disappeared from `devmgr`.
+        self.inputs.retain(|inp| listed_ids.contains(&inp.device_id));
+
+        // Open any newly arrived or restarted input devices.
+        for dev_id in listed_ids {
+            if self.inputs.len() >= MAX_INPUT_DEVICES {
+                break;
+            }
+            if self.inputs.iter().any(|inp| inp.device_id == dev_id) {
+                continue;
+            }
+            let Some(gone) = lend(slots::EVENTS, Rights::WRITE, SIG_INPUT_GONE) else {
+                break;
+            };
+            let Ok(opened) = self.devices.open(dev_id, Some(gone)) else {
+                continue;
+            };
+            let driver = opened.driver;
+            let mut client = input_dev::Client::<Channel, Handle>::from(Channel::within(driver.cap(), DRIVER_CALL_LIMIT));
+            let Ok(ring_mem) = SharedMemory::new(12) else {
+                continue;
+            };
+            let Some(mut consumer) = Consumer::<8>::new(ring_mem.shared(), INPUT_RING_RECORDS) else {
+                continue;
+            };
+            if !consumer.sleep() {
+                continue;
+            }
+            let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+            let (Some(ring_cap), Some(wake_cap)) = (lend(ring_mem.frame(), rw, 0), lend(slots::EVENTS, Rights::WRITE, SIG_INPUT_DATA))
+            else {
+                continue;
+            };
+            if client.connect(ring_cap, wake_cap).is_ok() {
+                self.inputs.push(InputConn { device_id: dev_id, consumer, _ring: ring_mem, _driver: driver });
+            }
+        }
+    }
+
+    /// Whether the primary output uses a hardware cursor plane.
+    fn primary_hw_cursor(&self) -> bool {
+        self.display.as_ref().and_then(|d| d.outputs.first()).is_some_and(|o| o.hw_cursor)
+    }
+
+    /// Update hardware cursor position on outputs that support `set_cursor`.
+    fn update_hw_cursors(&mut self) {
+        let (cx, cy, visible) = self.core.cursor();
+        if !visible {
+            return;
+        }
+        let Some(disp) = &mut self.display else {
+            return;
+        };
+        let mut transport_failed = false;
+        for out in &mut disp.outputs {
+            if !out.hw_cursor {
+                continue;
+            }
+            let lx = cx - out.x;
+            let ly = cy - out.y;
+            let inside = lx >= 0 && ly >= 0 && (lx as u32) < out.width && (ly as u32) < out.height;
+            if inside {
+                let res = if out.hw_cursor_visible {
+                    disp.client.set_cursor(out.id, None, lx, ly, 1, 1)
+                } else if let Some(cshm) = &disp.cursor_shm
+                    && let Some(ccap) = lend(cshm.frame(), Rights::READ, 0)
+                {
+                    disp.client.set_cursor(out.id, Some(ccap), lx, ly, 1, 1)
+                } else {
+                    continue;
+                };
+                match res {
+                    Ok(_) => out.hw_cursor_visible = true,
+                    Err(CallError::Transport(_)) => {
+                        transport_failed = true;
+                        break;
+                    }
+                    Err(CallError::Error(_)) => {
+                        out.hw_cursor = false;
+                        out.hw_cursor_visible = false;
+                    }
+                }
+            }
+        }
+        if transport_failed {
+            self.handle_display_gone();
+        }
+    }
+
+    /// Drain all pending hardware input events from connected `silica.input.Device` rings.
+    fn drain_inputs(&mut self) {
+        let now_ns = silica_rt::clock().now();
+        let hw_cursor = self.primary_hw_cursor();
+        let mut moved = false;
+        let mut broken_indices: Vec<usize> = Vec::new();
+
+        for idx in 0..self.inputs.len() {
+            loop {
+                match self.inputs[idx].consumer.pop() {
+                    Ok(Some(raw)) => {
+                        if let Some(ev) = InputEvent::decode(raw) {
+                            match ev {
+                                InputEvent::Key { usage, down } => {
+                                    let _ = self.core.handle_key(usage, down, now_ns);
+                                }
+                                InputEvent::RelMotion { dx, dy } => {
+                                    self.core.handle_pointer_rel(i32::from(dx), i32::from(dy), hw_cursor);
+                                    moved = true;
+                                }
+                                InputEvent::AbsMotion { x, y } => {
+                                    self.core.handle_pointer_abs(x, y, hw_cursor);
+                                    moved = true;
+                                }
+                                InputEvent::Button { code, down } => {
+                                    let _ = self.core.handle_pointer_button(code, down, now_ns);
+                                }
+                                InputEvent::Wheel { dx, dy } => {
+                                    self.core.handle_pointer_wheel(i32::from(dx), i32::from(dy));
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if self.inputs[idx].consumer.sleep() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        broken_indices.push(idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        for idx in broken_indices.into_iter().rev() {
+            self.inputs.remove(idx);
+        }
+
+        self.flush_surface_events();
+        self.notify_shell_if_pending();
+        if moved && hw_cursor {
+            self.update_hw_cursors();
+        }
+        if self.core.any_dirty() {
+            self.flush_outputs();
+        }
+    }
+
+    /// Push all queued `UiEvent`s into each surface's client-lent `Producer<16>` ring.
+    fn flush_surface_events(&mut self) {
+        let events = self.core.drain_surface_events();
+        if events.is_empty() {
+            return;
+        }
+        for (sid, ev) in events {
+            if let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid)
+                && let Some(ev_state) = &mut sr.events
+            {
+                let encoded = ev.encode();
+                if ev_state.producer.push(&encoded).is_ok() && ev_state.producer.wake_needed() {
+                    let _ = sys::signal(ev_state.wake.cap());
+                }
+            }
+        }
+    }
+
+    /// Wake `sessiond` if a shell action is queued and a wakeup notification is armed.
+    fn notify_shell_if_pending(&mut self) {
+        if self.core.has_pending_shell_action()
+            && let Some(wake) = &self.shell_action_wake
+            && sys::signal(wake.cap()).is_err()
+        {
+            self.shell_action_wake = None;
+        }
+    }
+
+    /// Composite all dirty outputs into their scanout `SharedMemory` and present them.
+    fn flush_outputs(&mut self) {
+        self.reap_revoked_surfaces();
+        if !self.core.any_dirty() || self.display.is_none() {
+            return;
+        }
+
+        let start_ns = silica_rt::clock().now();
+        let mut transport_failed = false;
+
+        if let Some(disp) = &mut self.display {
+            let out_count = disp.outputs.len();
+            let surfaces = &self.surfaces;
+            for idx in 0..out_count {
+                if !self.core.output_dirty(idx) {
+                    continue;
+                }
+                let out = &mut disp.outputs[idx];
+                let width = out.width;
+                let hw_cursor = out.hw_cursor;
+                let dirty_opt = self.core.compose_output(idx, &mut out.fb, width, hw_cursor, |sid, sy, sx0, dst| {
+                    surfaces.iter().find(|s| s.id == sid).and_then(|s| s.pixels.as_ref()).is_some_and(|p| p.read_row(sy, sx0, dst))
+                });
+                let Some(dirty) = dirty_opt else {
+                    continue;
+                };
+
+                // Stream ONLY the dirty rectangle into scanout `SharedMemory`.
+                copy_rect_to_shm(&out.fb, out.width, out.format, &out.shm, dirty);
+
+                let drect = DisplayRect { x: dirty.x as u32, y: dirty.y as u32, width: dirty.w, height: dirty.h };
+                let offset = (u64::from(dirty.y as u32) * u64::from(out.width) + u64::from(dirty.x as u32)) * 4;
+                let res = if disp.v3 {
+                    disp.client.present_output(out.id, drect, offset, out.width, None).map(|_| ())
+                } else {
+                    disp.client.present(drect, offset, out.width).map(|_| ())
+                };
+                if matches!(res, Err(CallError::Transport(_))) {
+                    transport_failed = true;
+                    break;
+                }
+            }
+        }
+
+        let elapsed_us = silica_rt::clock().now().saturating_sub(start_ns) / 1000;
+        self.core.record_frame_us(elapsed_us);
+
+        // Signal pending `frame_done` notifications on committed surfaces.
+        for sr in &mut self.surfaces {
+            if let Some(note) = sr.pending_frame_done.take() {
+                let _ = sys::signal(note.cap());
+            }
+        }
+
+        if transport_failed {
+            self.handle_display_gone();
+        }
+    }
+
+    /// Build the aggregated root desktop accessibility tree (compositor chrome + attached app subtrees).
+    fn build_aggregated_a11y(&mut self) -> A11yTree {
+        // Ensure root chrome tree is populated even if no frame has been flushed yet.
+        if self.core.a11y_tree().nodes().is_empty() && self.core.any_dirty() {
+            self.flush_outputs();
+        }
+        let mut tree = self.core.a11y_tree().clone();
+        let win_ids: Vec<(u32, u32)> = self.core.window_a11y_ids().to_vec();
+        let locked = self.core.is_locked();
+
+        for (sid, win_node_id) in win_ids {
+            let Some((wx, wy, role)) = self.core.window(sid).map(|w| (w.rect.x, w.rect.y, w.role)) else {
+                continue;
+            };
+            if locked && role != SurfaceRole::Login {
+                continue;
+            }
+            let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
+                continue;
+            };
+            let Some(client) = &mut sr.a11y else {
+                continue;
+            };
+            let base = (sid & 0xFFFF) << 16;
+            let mut fetched = 0usize;
+            let mut start = 0u32;
+            let mut disconnected = false;
+            while fetched < MAX_APP_A11Y_NODES {
+                match client.snapshot(start) {
+                    Ok(rep) => {
+                        let mut page_count = 0u32;
+                        for n in rep.nodes.iter() {
+                            if fetched >= MAX_APP_A11Y_NODES {
+                                break;
+                            }
+                            let remapped_id = base | (n.id & 0xFFFF);
+                            let remapped_parent = if n.parent == 0 { win_node_id } else { base | (n.parent & 0xFFFF) };
+                            let mut owned = A11yNode::new(
+                                remapped_parent,
+                                n.role,
+                                n.name,
+                                n.value,
+                                Rect::new(n.x.saturating_add(wx), n.y.saturating_add(wy), n.width, n.height),
+                            )
+                            .with_state(n.state_flags)
+                            .with_actions(n.actions);
+                            owned.id = remapped_id;
+                            tree.push(owned);
+                            fetched += 1;
+                            page_count += 1;
+                        }
+                        if page_count == 0 || start.saturating_add(page_count) >= rep.total {
+                            break;
+                        }
+                        start = start.saturating_add(page_count);
+                    }
+                    Err(CallError::Transport(_)) => {
+                        disconnected = true;
+                        break;
+                    }
+                    Err(CallError::Error(_)) => break,
+                }
+            }
+            if disconnected {
+                sr.a11y = None;
+            }
+        }
+        tree
+    }
+
+    /// Answer `silica.ui.A11y::snapshot` directly so wire `Node<'_>` slices borrow locally.
+    fn answer_a11y_snapshot(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+        let req = match SnapshotRequest::decode_message(request, caps) {
+            Ok(r) => r,
+            Err(e) => return status_reply(reply, reply_caps, SnapshotRequest::ORDINAL, a11y::VERSION, refusal(e)),
+        };
+        let tree = self.build_aggregated_a11y();
+        let (page, total, generation) = tree.snapshot_page(req.start_index, PART_BYTES);
+        let wire_nodes: Vec<a11y::Node<'_>> = page.iter().map(A11yNode::to_wire).collect();
+        let rep = SnapshotReply { nodes: Array::new(&wire_nodes), total, generation };
+        match rep.encode_message(reply, reply_caps) {
+            Ok(n) => n,
+            Err(_) => status_reply(reply, reply_caps, SnapshotRequest::ORDINAL, a11y::VERSION, Status::ReplyTooLarge),
+        }
+    }
+
+    /// Clean shutdown on `silica_rt::END`.
+    fn shutdown(&mut self) -> ! {
+        self.surfaces.clear();
+        self.inputs.clear();
+        self.display = None;
+        self.shell_action_wake = None;
+        silica_rt::exit(0)
+    }
+}
+
+/// Stream damaged BGRA8888 rectangle `dirty` from `fb` into scanout `SharedMemory`,
+/// performing BGRA->RGBX swap only when the hardware display expects `Format::Rgbx`.
+fn copy_rect_to_shm(fb: &[u32], width: u32, format: Format, shm: &SharedMemory, dirty: Rect) {
+    if dirty.is_empty() || width == 0 {
+        return;
+    }
+    const CHUNK_PX: usize = 512;
+    let mut raw = [0u8; CHUNK_PX * 4];
+    let dst = shm.shared();
+    let stride = width as usize;
+    let swap_rb = format == Format::Rgbx;
+
+    for y in dirty.y..dirty.bottom() {
+        let y_u = y as usize;
+        let mut x_cur = dirty.x as usize;
+        let mut x_rem = dirty.w as usize;
+        while x_rem > 0 {
+            let n = x_rem.min(CHUNK_PX);
+            let s_off = y_u * stride + x_cur;
+            let d_off = s_off * 4;
+            if s_off + n > fb.len() || d_off + n * 4 > dst.len() {
+                break;
+            }
+            if swap_rb {
+                for i in 0..n {
+                    let px = fb[s_off + i];
+                    let b = (px & 0xFF) as u8;
+                    let g = ((px >> 8) & 0xFF) as u8;
+                    let r = ((px >> 16) & 0xFF) as u8;
+                    let a = ((px >> 24) & 0xFF) as u8;
+                    let o = i * 4;
+                    raw[o] = r;
+                    raw[o + 1] = g;
+                    raw[o + 2] = b;
+                    raw[o + 3] = a;
+                }
+            } else {
+                for i in 0..n {
+                    let bytes = fb[s_off + i].to_le_bytes();
+                    let o = i * 4;
+                    raw[o] = bytes[0];
+                    raw[o + 1] = bytes[1];
+                    raw[o + 2] = bytes[2];
+                    raw[o + 3] = bytes[3];
+                }
+            }
+            dst.write_bytes(d_off, &raw[..n * 4]);
+            x_cur += n;
+            x_rem -= n;
+        }
+    }
+}
+
+impl comp_proto::Server<Handle> for CompositorService {
+    fn create_surface<'a>(
+        &'a mut self,
+        title: &'a str,
+        app_id: &'a str,
+        role: SurfaceRole,
+        width: u32,
+        height: u32,
+    ) -> Result<CreateSurfaceReply<Handle>, CompError> {
+        self.reap_revoked_surfaces();
+        if self.surfaces.len() >= MAX_SURFACES {
+            return Err(CompError::TooManySurfaces);
+        }
+        let w = width.clamp(1, MAX_SURFACE_DIM);
+        let h = height.clamp(1, MAX_SURFACE_DIM);
+        let surface_id = self.core.create_surface(title, app_id, role, w, h).ok_or(CompError::TooManySurfaces)?;
+        self.surfaces.push(SurfaceRuntime { id: surface_id, pixels: None, events: None, pending_frame_done: None, a11y: None });
+        self.flush_surface_events();
+        let badge = BADGE_CHILD_BIT | u64::from(surface_id);
+        let surface = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
+        Ok(CreateSurfaceReply { surface, surface_id })
+    }
+
+    fn displays<'a>(&'a mut self) -> DisplaysReply<'a> {
+        self.idl_displays.clear();
+        for o in self.core.outputs() {
+            self.idl_displays.push(DisplayInfo {
+                id: o.id,
+                x: o.x,
+                y: o.y,
+                width: o.width,
+                height: o.height,
+                refresh_mhz: o.refresh_mhz,
+                primary: o.primary,
+            });
+        }
+        DisplaysReply { displays: Array::new(&self.idl_displays), theme: theme_to_wire(self.core.theme_kind()) }
+    }
+
+    fn set_theme(&mut self, theme: WireTheme) -> Result<SetThemeReply, CompError> {
+        self.core.set_theme(wire_to_theme(theme));
+        self.flush_surface_events();
+        self.flush_outputs();
+        Ok(SetThemeReply {})
+    }
+
+    fn set_telemetry<'a>(
+        &'a mut self,
+        telemetry: WireTelemetry<'a>,
+        grants: Array<'a, CapGrantInfo<'a>>,
+    ) -> Result<SetTelemetryReply, CompError> {
+        let owned_tel = OwnedTelemetry {
+            clock_hm: String::from(telemetry.clock_hm),
+            date_short: String::from(telemetry.date_short),
+            net_label: String::from(telemetry.net_label),
+            net_up: telemetry.net_up,
+            audio_pct: telemetry.audio_pct.min(100),
+            audio_muted: telemetry.audio_muted,
+            active_grants: telemetry.active_grants,
+        };
+        let mut owned_grants = Vec::new();
+        for g in grants.iter().take(16) {
+            owned_grants.push(OwnedGrant {
+                grant_id: g.grant_id,
+                app_name: String::from(g.app_name),
+                scope_label: String::from(g.scope_label),
+                revocable: g.revocable,
+            });
+        }
+        self.core.set_telemetry(owned_tel, owned_grants);
+        self.flush_outputs();
+        Ok(SetTelemetryReply {})
+    }
+
+    fn set_locked(&mut self, locked: bool) -> Result<SetLockedReply, CompError> {
+        self.core.set_locked(locked);
+        self.flush_surface_events();
+        self.flush_outputs();
+        Ok(SetLockedReply {})
+    }
+
+    fn stats(&mut self) -> StatsReply {
+        self.reap_revoked_surfaces();
+        let s = self.core.stats();
+        StatsReply {
+            stats: WireStats {
+                frames_rendered: s.frames_rendered,
+                idle_wakeups: s.idle_wakeups,
+                last_frame_us: s.last_frame_us,
+                damage_pixels: s.damage_pixels,
+                open_surfaces: self.core.windows().len() as u32,
+                theme: theme_to_wire(self.core.theme_kind()),
+                locked: self.core.is_locked(),
+            },
+        }
+    }
+
+    fn capture_frame(&mut self, output: u32, pixels: Handle) -> Result<CaptureFrameReply, CompError> {
+        if self.core.any_dirty() {
+            self.flush_outputs();
+        }
+        let disp = self.display.as_ref().ok_or(CompError::NoDisplay)?;
+        let out = disp.outputs.iter().find(|o| o.id == output).ok_or(CompError::NoDisplay)?;
+        let required_bytes =
+            (out.width as usize).checked_mul(out.height as usize).and_then(|n| n.checked_mul(4)).ok_or(CompError::BadMemory)?;
+
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let bits = match sys::inspect_slot(slots::SPACE, pixels.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(rw)
+                    && 1usize.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= required_bytes) =>
+            {
+                s.bits
+            }
+            _ => return Err(CompError::BadMemory),
+        };
+        let lent = mem::Lent::map(pixels.cap(), bits, rw).map_err(|_| CompError::BadMemory)?;
+        let dst = lent.region();
+
+        const CHUNK_PX: usize = 512;
+        let mut raw = [0u8; CHUNK_PX * 4];
+        let total_px = (out.width as usize) * (out.height as usize);
+        let mut done = 0usize;
+        while done < total_px {
+            let n = (total_px - done).min(CHUNK_PX);
+            for i in 0..n {
+                let bytes = out.fb[done + i].to_le_bytes();
+                let o = i * 4;
+                raw[o] = bytes[0];
+                raw[o + 1] = bytes[1];
+                raw[o + 2] = bytes[2];
+                raw[o + 3] = bytes[3];
+            }
+            dst.write_bytes(done * 4, &raw[..n * 4]);
+            done += n;
+        }
+        Ok(CaptureFrameReply { width: out.width, height: out.height, stride: out.width })
+    }
+
+    fn open_a11y(&mut self) -> Result<OpenA11yReply<Handle>, CompError> {
+        let badge = BADGE_CHILD_BIT | BADGE_A11Y_BIT;
+        let a11y = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
+        Ok(OpenA11yReply { a11y })
+    }
+
+    fn poll_shell_action<'a>(&'a mut self, events: Option<Handle>) -> PollShellActionReply<'a> {
+        if let Some(note) = events
+            && matches!(sys::inspect_slot(slots::SPACE, note.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE))
+        {
+            self.shell_action_wake = Some(note);
+        }
+        let act = self.core.take_shell_action();
+        self.idl_launch_app = act.launch_app.unwrap_or_default();
+        PollShellActionReply {
+            launch_app: &self.idl_launch_app,
+            revoke_grant_id: act.revoke_grant_id.unwrap_or(0),
+            lock_requested: act.lock_requested,
+            toggle_theme: act.toggle_theme,
+        }
+    }
+
+    fn inject_input(&mut self, kind: u32, code: u32, value_a: i32, value_b: i32) -> Result<InjectInputReply, CompError> {
+        let now_ns = silica_rt::clock().now();
+        let hw_cursor = self.primary_hw_cursor();
+        let mut moved = false;
+        match kind {
+            0 => {
+                let _ = self.core.handle_key(code as u16, value_a != 0, now_ns);
+            }
+            1 => {
+                self.core.handle_pointer_rel(value_a, value_b, hw_cursor);
+                moved = true;
+            }
+            2 => {
+                self.core.handle_pointer_move(value_a, value_b, hw_cursor);
+                moved = true;
+            }
+            3 => {
+                let _ = self.core.handle_pointer_button(code as u16, value_a != 0, now_ns);
+            }
+            4 => {
+                self.core.handle_pointer_wheel(value_a, value_b);
+            }
+            _ => return Err(CompError::Unsupported),
+        }
+        self.flush_surface_events();
+        self.notify_shell_if_pending();
+        if moved && hw_cursor {
+            self.update_hw_cursors();
+        }
+        if self.core.any_dirty() {
+            self.flush_outputs();
+        }
+        Ok(InjectInputReply {})
+    }
+}
+
+impl surface::Server<Handle> for CompositorService {
+    fn attach(&mut self, pixels: Handle, width: u32, height: u32, stride: u32) -> Result<AttachReply, SurfError> {
+        let sid = self.active_surface_id;
+        if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM || stride < width || stride > MAX_SURFACE_DIM {
+            return Err(SurfError::InvalidSize);
+        }
+        let need_bytes = u64::from(stride).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(4)).ok_or(SurfError::InvalidSize)?;
+        let bits = match sys::inspect_slot(slots::SPACE, pixels.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(Rights::READ)
+                    && 1u64.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= need_bytes) =>
+            {
+                s.bits
+            }
+            _ => return Err(SurfError::BadMemory),
+        };
+        let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
+            return Err(SurfError::Closed);
+        };
+        // Release the old lent mapping first so its virtual address range is
+        // immediately reused for the resized frame.
+        sr.pixels = None;
+        let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        sr.pixels = Some(SurfacePixels { frame: pixels, mapped, width, height, stride });
+        if !self.core.attach_surface(sid, width, height, stride) {
+            return Err(SurfError::Closed);
+        }
+        Ok(AttachReply {})
+    }
+
+    fn commit<'a>(&'a mut self, damage: Array<'a, SurfRect>, frame_done: Option<Handle>) -> Result<CommitReply, SurfError> {
+        let sid = self.active_surface_id;
+        let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
+            return Err(SurfError::Closed);
+        };
+        let Some(px) = &sr.pixels else {
+            return Err(SurfError::NotAttached);
+        };
+        if !px.is_alive() {
+            sr.pixels = None;
+            return Err(SurfError::NotAttached);
+        }
+        if let Some(note) = frame_done {
+            match sys::inspect_slot(slots::SPACE, note.cap().0) {
+                Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {
+                    sr.pending_frame_done = Some(note);
+                }
+                _ => return Err(SurfError::BadMemory),
+            }
+        }
+        let mut rects = Vec::new();
+        for r in damage.iter().take(32) {
+            if r.width > 0 && r.height > 0 {
+                rects.push(Rect::new(r.x, r.y, r.width, r.height));
+            }
+        }
+        if !self.core.commit_surface(sid, &rects) {
+            return Err(SurfError::Closed);
+        }
+        self.flush_outputs();
+        Ok(CommitReply {})
+    }
+
+    fn set_title<'a>(&'a mut self, title: &'a str, app_id: &'a str) -> Result<SetTitleReply, SurfError> {
+        let sid = self.active_surface_id;
+        if !self.core.set_surface_title(sid, title, app_id) {
+            return Err(SurfError::Closed);
+        }
+        Ok(SetTitleReply {})
+    }
+
+    fn set_glass_regions<'a>(&'a mut self, regions: Array<'a, SurfRect>) -> Result<SetGlassRegionsReply, SurfError> {
+        let sid = self.active_surface_id;
+        let mut rects = Vec::new();
+        for r in regions.iter().take(16) {
+            if r.width > 0 && r.height > 0 {
+                rects.push(Rect::new(r.x, r.y, r.width, r.height));
+            }
+        }
+        if !self.core.set_surface_glass_regions(sid, &rects) {
+            return Err(SurfError::Closed);
+        }
+        Ok(SetGlassRegionsReply {})
+    }
+
+    fn attach_events(&mut self, ring: Handle, events: Handle) -> Result<AttachEventsReply, SurfError> {
+        let sid = self.active_surface_id;
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Frame && s.bits >= 12 && s.rights.has(rw) => s.bits,
+            _ => return Err(SurfError::BadMemory),
+        };
+        match sys::inspect_slot(slots::SPACE, events.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {}
+            _ => return Err(SurfError::BadMemory),
+        }
+        let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
+            return Err(SurfError::Closed);
+        };
+        let mapped = mem::Lent::map(ring.cap(), bits, rw).map_err(|_| SurfError::BadMemory)?;
+        let producer = Producer::<UI_EVENT_RECORD_SIZE>::new(mapped.region(), EVENT_RING_CAPACITY).ok_or(SurfError::BadMemory)?;
+        sr.events = Some(SurfaceEvents { ring_cap: ring, _mapped: mapped, producer, wake: events });
+        let configure = self.core.configure_for(sid).ok_or(SurfError::Closed)?;
+        Ok(AttachEventsReply { configure })
+    }
+
+    fn ack_configure(&mut self, serial: u64) -> Result<AckConfigureReply, SurfError> {
+        if !self.core.ack_configure(self.active_surface_id, serial) {
+            return Err(SurfError::Closed);
+        }
+        Ok(AckConfigureReply {})
+    }
+
+    fn request_action(&mut self, tile: Tile, close: bool) -> Result<RequestActionReply, SurfError> {
+        let sid = self.active_surface_id;
+        let now_ns = silica_rt::clock().now();
+        if close {
+            if let Some(pos) = self.surfaces.iter().position(|s| s.id == sid) {
+                self.surfaces.remove(pos);
+            }
+            if !self.core.remove_surface(sid) {
+                return Err(SurfError::Closed);
+            }
+            self.flush_surface_events();
+            self.flush_outputs();
+            return Ok(RequestActionReply {});
+        }
+        if !self.core.request_surface_action(sid, tile, false, now_ns) {
+            return Err(SurfError::Closed);
+        }
+        self.flush_surface_events();
+        self.flush_outputs();
+        Ok(RequestActionReply {})
+    }
+
+    fn set_a11y(&mut self, a11y_ep: Handle) -> Result<SetA11yReply, SurfError> {
+        let sid = self.active_surface_id;
+        match sys::inspect_slot(slots::SPACE, a11y_ep.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Endpoint && s.rights.has(Rights::WRITE) => {}
+            _ => return Err(SurfError::BadMemory),
+        }
+        let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
+            return Err(SurfError::Closed);
+        };
+        sr.a11y = Some(a11y::Client::<Channel, Handle>::from(Channel::owned_within(a11y_ep, DRIVER_CALL_LIMIT)));
+        Ok(SetA11yReply {})
+    }
+}
+
+impl a11y::Server<Handle> for CompositorService {
+    fn snapshot<'a>(&'a mut self, _start_index: u32) -> SnapshotReply<'a> {
+        // Handled directly in `Events::call` via `answer_a11y_snapshot`.
+        SnapshotReply { nodes: Array::new(&[]), total: 0, generation: self.core.a11y_tree().generation() }
+    }
+
+    fn perform(&mut self, node_id: u32, action: A11yAction) -> Result<PerformReply, A11yError> {
+        let surface_prefix = node_id >> 16;
+        if surface_prefix != 0 {
+            let local_id = node_id & 0xFFFF;
+            let Some(sr) = self.surfaces.iter_mut().find(|s| (s.id & 0xFFFF) == surface_prefix) else {
+                return Err(A11yError::UnknownNode);
+            };
+            let Some(client) = &mut sr.a11y else {
+                return Err(A11yError::UnknownNode);
+            };
+            match client.perform(local_id, action) {
+                Ok(_) => return Ok(PerformReply {}),
+                Err(CallError::Error(e)) => return Err(e),
+                Err(CallError::Transport(_)) => {
+                    sr.a11y = None;
+                    return Err(A11yError::UnknownNode);
+                }
+            }
+        }
+
+        let now_ns = silica_rt::clock().now();
+        let _ = self.core.perform_a11y_action(node_id, action, now_ns)?;
+        self.flush_surface_events();
+        self.notify_shell_if_pending();
+        if self.core.any_dirty() {
+            self.flush_outputs();
+        }
+        Ok(PerformReply {})
+    }
+}
+
+impl Events for CompositorService {
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        if badge & BADGE_CHILD_BIT == 0 {
+            let scopes = scope::of(badge);
+            return comp_proto::dispatch_scoped(self, Caller::new(scopes), request, caps, reply, reply_caps);
+        }
+        if badge & BADGE_A11Y_BIT != 0 {
+            if let Ok(h) = Header::decode(request)
+                && !h.reply
+                && h.ordinal == SnapshotRequest::ORDINAL
+            {
+                return self.answer_a11y_snapshot(request, caps, reply.buf(), reply_caps);
+            }
+            return a11y::dispatch(self, request, caps, reply, reply_caps);
+        }
+        self.active_surface_id = (badge & BADGE_SURFACE_ID_MASK) as u32;
+        surface::dispatch(self, request, caps, reply, reply_caps)
+    }
+
+    fn signals(&mut self, bits: u64) {
+        if bits & silica_rt::END != 0 {
+            self.shutdown();
+        }
+        if bits & SIG_DEVMGR_RESTART != 0 {
+            self.register_watches();
+            self.attach_display();
+            self.sync_inputs();
+        }
+        if bits & SIG_DISPLAY_GONE != 0 {
+            self.handle_display_gone();
+        }
+        if bits & SIG_DISPLAY_CHANGED != 0 {
+            self.attach_display();
+        }
+        if bits & (SIG_INPUT_GONE | SIG_INPUT_CHANGED) != 0 {
+            self.sync_inputs();
+        }
+        if bits & SIG_INPUT_DATA != 0 {
+            self.drain_inputs();
+        }
+    }
+
+    fn deadline(&self) -> Option<u64> {
+        // Strictly `None` whenever no animation is active -> 0 idle wakeups over 60 s.
+        self.core.animation_deadline()
+    }
+
+    fn timer(&mut self) {
+        let now_ns = silica_rt::clock().now();
+        if self.core.tick_animation(now_ns) {
+            self.flush_outputs();
+        } else {
+            self.core.record_idle_wakeup();
+        }
+    }
+}
+
+fn main(_info: &'static ProcessInfo) -> i64 {
+    let devices = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));
+    let mut service = CompositorService::new(devices);
+    service.register_watches();
+    service.attach_display();
+    service.sync_inputs();
+    if service.display.is_none() {
+        println!("compositor: no display yet; watching device manager");
+    }
+    serve_events(ENDPOINT, slots::EVENTS, &mut service)
+}
