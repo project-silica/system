@@ -8,8 +8,8 @@ publish.workspace = true
 
 [package.metadata.silica.service]
 needs = ["silica.fs.Directory:read+write+create+delete", "silica.system.Manager:logs"]
-logs = 3
-files = ["wasi", "wasi-files", "wasi-hog", "wasi-forge"]
+logs = 4
+files = ["wasi", "wasi-files", "wasi-hog", "wasi-forge", "wasi-component"]
 memory = 25
 start = "check:wasi"
 

@@ -15,6 +15,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_formats::blake2s::Blake2s;
+use silica_pkg::DIGEST as PKG_DIGEST;
+use silica_pkg::app::{AppManifest, RESERVED_IDS};
 use silica_protocols::session::manager::{Error, State};
 use silica_rt::time::Civil;
 
@@ -24,6 +26,8 @@ pub const DEFAULT_USER: &str = "silica";
 pub const MAX_PASSPHRASE_BYTES: usize = 64;
 /// Maximum serialized workspace state bytes persisted in `slots::KEEP`.
 pub const MAX_WORKSPACE_STATE_BYTES: usize = 512;
+/// Maximum number of third-party `pkgstore` desktop applications tracked at once.
+pub const MAX_PKG_APPS: usize = 32;
 
 /// Domain-separation key for constant-time credential hashing.
 const AUTH_DOMAIN: &[u8] = b"silica.sessiond.auth.v1";
@@ -138,12 +142,67 @@ pub fn verify_passphrase(user: &str, pass: &str) -> bool {
     non_empty && matches
 }
 
+/// Identifies either a built-in desktop application or a dynamically discovered
+/// `pkgstore` application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AppTarget {
+    /// Core built-in desktop application (`terminal`, `files`, `settings`).
+    Builtin(AppId),
+    /// Third-party application discovered from `pkgstore` via `silica-app.toml`.
+    Package { id: String, name: String },
+}
+
+impl AppTarget {
+    /// Canonical lowercase identifier (`app_id`).
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Builtin(id) => id.as_str(),
+            Self::Package { id, .. } => id.as_str(),
+        }
+    }
+
+    /// Human-readable display title shown in Capability Shield and `status`.
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Builtin(id) => id.display_name(),
+            Self::Package { name, .. } => name.as_str(),
+        }
+    }
+}
+
+/// Launch target resolved from `silica.session.Manager::launch(app_id)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchTarget {
+    Builtin(AppId),
+    Package(String),
+}
+
+impl LaunchTarget {
+    /// Canonical application identifier string.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Builtin(id) => id.as_str(),
+            Self::Package(id) => id.as_str(),
+        }
+    }
+}
+
+/// Runtime tracking record for one third-party `pkgstore` application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PkgAppRecord {
+    pub bundle_id: [u8; PKG_DIGEST],
+    pub manifest: AppManifest,
+    pub running: bool,
+    pub restarts: u32,
+    pub should_run: bool,
+}
+
 /// One live (or revoked) capability grant held by a desktop application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantEntry {
     pub grant_id: u64,
-    pub app_id: AppId,
-    pub scope_label: &'static str,
+    pub app: AppTarget,
+    pub scope_label: String,
     pub active: bool,
     pub revocable: bool,
 }
@@ -192,6 +251,7 @@ pub struct SessionCore {
     tpm_verified: bool,
     compositor_restarts: u32,
     apps: [AppRecord; 3],
+    pkg_apps: Vec<PkgAppRecord>,
     grants: Vec<GrantEntry>,
     next_grant_id: u64,
 }
@@ -212,6 +272,7 @@ impl SessionCore {
             tpm_verified: false,
             compositor_restarts: 0,
             apps: [AppRecord::new(AppId::Terminal), AppRecord::new(AppId::Files), AppRecord::new(AppId::Settings)],
+            pkg_apps: Vec::new(),
             grants: Vec::new(),
             next_grant_id: 1,
         }
@@ -251,6 +312,72 @@ impl SessionCore {
 
     pub fn app(&self, id: AppId) -> &AppRecord {
         &self.apps[id.index()]
+    }
+
+    /// Discovered third-party `pkgstore` applications.
+    pub fn pkg_apps(&self) -> &[PkgAppRecord] {
+        &self.pkg_apps
+    }
+
+    /// Look up one discovered third-party `pkgstore` application by manifest `id`.
+    pub fn pkg_app(&self, id: &str) -> Option<&PkgAppRecord> {
+        self.pkg_apps.iter().find(|p| p.manifest.id == id)
+    }
+
+    /// Register or refresh one discovered third-party `pkgstore` application.
+    ///
+    /// Rejects reserved built-in IDs and enforces [`MAX_PKG_APPS`].
+    pub fn register_pkg_app(&mut self, bundle_id: [u8; PKG_DIGEST], manifest: AppManifest) -> bool {
+        if RESERVED_IDS.contains(&manifest.id.as_str()) {
+            return false;
+        }
+        if let Some(existing) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == manifest.id) {
+            existing.bundle_id = bundle_id;
+            existing.manifest = manifest;
+            return true;
+        }
+        if self.pkg_apps.len() >= MAX_PKG_APPS {
+            return false;
+        }
+        self.pkg_apps.push(PkgAppRecord { bundle_id, manifest, running: false, restarts: 0, should_run: false });
+        true
+    }
+
+    /// Replace the discovered `pkgstore` application table with `discovered`,
+    /// preserving runtime state for still-present or currently-running apps.
+    pub fn sync_pkg_apps(&mut self, discovered: Vec<([u8; PKG_DIGEST], AppManifest)>) {
+        let mut next = Vec::new();
+        for (bundle_id, manifest) in discovered {
+            if RESERVED_IDS.contains(&manifest.id.as_str()) {
+                continue;
+            }
+            if next.iter().any(|p: &PkgAppRecord| p.manifest.id == manifest.id) {
+                continue;
+            }
+            if next.len() >= MAX_PKG_APPS {
+                break;
+            }
+            let prev = self.pkg_apps.iter().find(|p| p.manifest.id == manifest.id);
+            next.push(PkgAppRecord {
+                bundle_id,
+                manifest,
+                running: prev.is_some_and(|p| p.running),
+                restarts: prev.map_or(0, |p| p.restarts),
+                should_run: prev.is_some_and(|p| p.should_run),
+            });
+        }
+        // Keep any still-running package app in the table until it exits.
+        for prev in &self.pkg_apps {
+            if prev.running && !next.iter().any(|p| p.manifest.id == prev.manifest.id) && next.len() < MAX_PKG_APPS {
+                next.push(prev.clone());
+            }
+        }
+        self.pkg_apps = next;
+    }
+
+    /// All currently running third-party package app IDs.
+    pub fn running_pkg_apps(&self) -> Vec<String> {
+        self.pkg_apps.iter().filter(|p| p.running).map(|p| p.manifest.id.clone()).collect()
     }
 
     /// All grant entries currently tracked in the ledger.
@@ -315,18 +442,64 @@ impl SessionCore {
         Ok((id, needs_spawn))
     }
 
+    /// Resolve `app_id` against both built-in apps and discovered `pkgstore` apps.
+    ///
+    /// Refuses with `Error::Locked` whenever the session is locked, and returns
+    /// `Ok((target, needs_spawn))` with idempotent single-instance tracking.
+    pub fn launch_target(&mut self, app_id: &str) -> Result<(LaunchTarget, bool), Error> {
+        if self.state != State::Active {
+            return Err(Error::Locked);
+        }
+        if let Some(builtin) = AppId::parse(app_id) {
+            let needs_spawn = self.launch(builtin)?;
+            return Ok((LaunchTarget::Builtin(builtin), needs_spawn));
+        }
+        let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == app_id) else {
+            return Err(Error::UnknownApp);
+        };
+        rec.should_run = true;
+        Ok((LaunchTarget::Package(rec.manifest.id.clone()), !rec.running))
+    }
+
     /// Record that `app_id` has been spawned and mint its fresh scoped [`GrantEntry`] records.
     pub fn on_app_spawned(&mut self, app_id: AppId) -> Vec<GrantEntry> {
         let rec = &mut self.apps[app_id.index()];
         rec.running = true;
         rec.should_run = true;
         // Drop any stale inactive grants for this app before minting fresh ones.
-        self.grants.retain(|g| g.app_id != app_id);
+        self.grants.retain(|g| g.app != AppTarget::Builtin(app_id));
         let mut minted = Vec::new();
         for &scope_label in app_id.capability_templates() {
             let grant_id = self.next_grant_id;
             self.next_grant_id = self.next_grant_id.saturating_add(1);
-            let entry = GrantEntry { grant_id, app_id, scope_label, active: true, revocable: true };
+            let entry = GrantEntry {
+                grant_id,
+                app: AppTarget::Builtin(app_id),
+                scope_label: String::from(scope_label),
+                active: true,
+                revocable: true,
+            };
+            self.grants.push(entry.clone());
+            minted.push(entry);
+        }
+        minted
+    }
+
+    /// Record that third-party package app `app_id` has been spawned and mint fresh
+    /// revocable [`GrantEntry`] records for each granted scope label.
+    pub fn on_pkg_app_spawned(&mut self, app_id: &str, scope_labels: &[String]) -> Vec<GrantEntry> {
+        let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == app_id) else {
+            return Vec::new();
+        };
+        rec.running = true;
+        rec.should_run = true;
+        let target = AppTarget::Package { id: rec.manifest.id.clone(), name: rec.manifest.name.clone() };
+        self.grants.retain(|g| g.app.as_str() != app_id);
+        let mut minted = Vec::with_capacity(scope_labels.len());
+        for label in scope_labels {
+            let grant_id = self.next_grant_id;
+            self.next_grant_id = self.next_grant_id.saturating_add(1);
+            let entry = GrantEntry { grant_id, app: target.clone(), scope_label: label.clone(), active: true, revocable: true };
             self.grants.push(entry.clone());
             minted.push(entry);
         }
@@ -345,7 +518,22 @@ impl SessionCore {
         } else {
             rec.should_run = false;
         }
-        self.grants.retain(|g| g.app_id != app_id);
+        self.grants.retain(|g| g.app != AppTarget::Builtin(app_id));
+        rec.should_run && self.state == State::Active
+    }
+
+    /// Record that third-party package app `app_id` exited (cleanly or crashed).
+    pub fn on_pkg_app_exited(&mut self, app_id: &str, crashed: bool) -> bool {
+        self.grants.retain(|g| g.app.as_str() != app_id);
+        let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == app_id) else {
+            return false;
+        };
+        rec.running = false;
+        if crashed {
+            rec.restarts = rec.restarts.saturating_add(1);
+        } else {
+            rec.should_run = false;
+        }
         rec.should_run && self.state == State::Active
     }
 
@@ -719,17 +907,20 @@ mod tests {
 
         let term_grants = core.on_app_spawned(AppId::Terminal);
         assert_eq!(term_grants.len(), 3);
-        assert_eq!(term_grants.iter().map(|g| g.scope_label).collect::<Vec<_>>(), vec!["Surface", "A11y", "Terminal"]);
+        assert_eq!(term_grants.iter().map(|g| g.scope_label.as_str()).collect::<Vec<_>>(), vec!["Surface", "A11y", "Terminal"]);
         assert_eq!(core.active_grant_count(), 3);
 
         let files_grants = core.on_app_spawned(AppId::Files);
         assert_eq!(files_grants.len(), 4);
-        assert_eq!(files_grants.iter().map(|g| g.scope_label).collect::<Vec<_>>(), vec!["Surface", "A11y", "Home Vault (RW)", "Volumes"]);
+        assert_eq!(
+            files_grants.iter().map(|g| g.scope_label.as_str()).collect::<Vec<_>>(),
+            vec!["Surface", "A11y", "Home Vault (RW)", "Volumes"]
+        );
 
         let settings_grants = core.on_app_spawned(AppId::Settings);
         assert_eq!(settings_grants.len(), 6);
         assert_eq!(
-            settings_grants.iter().map(|g| g.scope_label).collect::<Vec<_>>(),
+            settings_grants.iter().map(|g| g.scope_label.as_str()).collect::<Vec<_>>(),
             vec!["Surface", "A11y", "Device Observe", "Audio Control", "Network Observe", "System Observe"]
         );
         assert_eq!(core.active_grant_count(), 13);
@@ -740,7 +931,7 @@ mod tests {
         // Revoke one grant and verify second revoke is idempotent UnknownGrant
         let target_id = files_grants[2].grant_id;
         let revoked = core.revoke_grant(target_id).expect("revoke active grant");
-        assert_eq!(revoked.app_id, AppId::Files);
+        assert_eq!(revoked.app, AppTarget::Builtin(AppId::Files));
         assert_eq!(revoked.scope_label, "Home Vault (RW)");
         assert!(!revoked.active);
         assert_eq!(core.active_grant_count(), 12);
@@ -853,5 +1044,83 @@ mod tests {
         assert_eq!(hid_usage_to_ascii(0x1E, true), Some('!'));
         assert_eq!(hid_usage_to_ascii(0x2C, false), Some(' '));
         assert_eq!(hid_usage_to_ascii(0xFF, false), None);
+    }
+
+    #[test]
+    fn pkgstore_app_registration_launch_and_o1_revocation() {
+        use silica_pkg::app::{AppManifest, AppManifestError};
+
+        let mut core = SessionCore::new();
+
+        // Forbidden capability manifest is rejected at parse time (fail closed).
+        let evil = r#"
+[app]
+id = "evil-app"
+name = "Evil"
+version = "1.0"
+bin = "bin/evil"
+caps = ["ui", "system:power"]
+"#;
+        assert_eq!(AppManifest::parse(evil), Err(AppManifestError::ForbiddenCap(String::from("system:power"))));
+
+        // Valid third-party manifest registers cleanly.
+        let notepad_toml = r#"
+[app]
+id = "notepad"
+name = "Notepad"
+version = "0.2.0"
+bin = "bin/notepad"
+memory_bits = 24
+caps = ["ui", "session:observe", "dir:notes:rw"]
+"#;
+        let manifest = AppManifest::parse(notepad_toml).expect("valid manifest");
+        assert!(core.register_pkg_app([0xAB; PKG_DIGEST], manifest.clone()));
+        assert_eq!(core.pkg_apps().len(), 1);
+        assert_eq!(core.pkg_app("notepad").unwrap().manifest.name, "Notepad");
+
+        // Reserved built-in ID cannot hijack built-in apps even if forged.
+        let mut spoofed = manifest.clone();
+        spoofed.id = String::from("terminal");
+        assert!(!core.register_pkg_app([0xCD; PKG_DIGEST], spoofed));
+
+        // Locked session refuses third-party launch.
+        assert_eq!(core.launch_target("notepad"), Err(Error::Locked));
+
+        core.login("silica", "silica").unwrap();
+        assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), true)));
+        assert_eq!(core.launch_target("unknown-pkg"), Err(Error::UnknownApp));
+
+        // Spawn mints exact capability shield grant entries.
+        let labels: Vec<String> = manifest.caps.iter().map(|c| c.scope_label()).collect();
+        let minted = core.on_pkg_app_spawned("notepad", &labels);
+        assert_eq!(minted.len(), 3);
+        assert_eq!(minted[0].app.as_str(), "notepad");
+        assert_eq!(minted[0].app.display_name(), "Notepad");
+        assert_eq!(minted[2].scope_label, "Dir notes (RW)");
+        assert_eq!(core.active_grant_count(), 3);
+
+        // Idempotent second launch while running returns needs_spawn = false.
+        assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), false)));
+        assert_eq!(core.running_pkg_apps(), vec![String::from("notepad")]);
+
+        // O(1) grant revocation marks the third-party grant inactive and is idempotent.
+        let dir_grant_id = minted[2].grant_id;
+        let revoked = core.revoke_grant(dir_grant_id).expect("revoke third-party dir grant");
+        assert_eq!(revoked.app.as_str(), "notepad");
+        assert_eq!(revoked.scope_label, "Dir notes (RW)");
+        assert!(!revoked.active);
+        assert_eq!(core.active_grant_count(), 2);
+        assert_eq!(core.revoke_grant(dir_grant_id), Err(Error::UnknownGrant));
+
+        // Crash exit removes remaining grants, bumps restarts, and requests restart.
+        assert!(core.on_pkg_app_exited("notepad", true));
+        assert_eq!(core.pkg_app("notepad").unwrap().restarts, 1);
+        assert_eq!(core.active_grant_count(), 0);
+
+        // Clean exit clears should_run and does not restart.
+        core.on_pkg_app_spawned("notepad", &labels);
+        assert!(!core.on_pkg_app_exited("notepad", false));
+        assert!(!core.pkg_app("notepad").unwrap().should_run);
+        assert_eq!(core.active_grant_count(), 0);
     }
 }

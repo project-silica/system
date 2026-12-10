@@ -9,6 +9,10 @@
 //! alignment). A list the host returns is put in memory the program
 //! allocates (its `cabi_realloc` export).
 
+use crate::http::{
+    BodyBuf, Fields, FutureIncomingResponse, FutureTrailers, HttpError, HttpMethod, HttpScheme, IncomingBody, IncomingResponse,
+    MAX_REQUEST_BODY_BYTES, OutgoingBody, OutgoingRequest, RequestOptions, is_valid_path_with_query, parse_authority, perform_outgoing,
+};
 use crate::sockets::{ResolveStream, TcpConn, TcpPool, TcpSocket, TcpSocketState, UdpBound, UdpSocket, UdpSocketState, net_code, udp_code};
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -226,6 +230,15 @@ enum Res {
     UdpIn(Rc<RefCell<UdpBound>>),
     UdpOut(Rc<RefCell<UdpBound>>),
     ResolveStream(ResolveStream),
+    // wasi:http/types@0.2.*
+    HttpFields(Rc<RefCell<Fields>>),
+    HttpRequest(OutgoingRequest),
+    HttpOutBody(OutgoingBody),
+    HttpOptions(RequestOptions),
+    HttpFuture(FutureIncomingResponse),
+    HttpResponse(IncomingResponse),
+    HttpInBody(IncomingBody),
+    HttpFutureTrailers(FutureTrailers),
 }
 
 enum In {
@@ -255,6 +268,8 @@ enum Out {
         append: bool,
     },
     Tcp(Rc<RefCell<TcpConn>>),
+    /// Bounded in-memory outgoing HTTP request body buffer.
+    HttpBody(BodyBuf),
 }
 
 /// One of WASI 0.2's functions, as an import names it.
@@ -318,6 +333,7 @@ enum F {
     GetArguments,
     InitialCwd,
     Exit,
+    ExitWithCode,
     GetStdin,
     GetStdout,
     GetStderr,
@@ -382,6 +398,55 @@ enum F {
     ResolveNextAddress,
     ResolveSubscribe,
     DropResolveStream,
+    // wasi:http/*
+    HttpErrorCode,
+    FieldsNew,
+    FieldsFromList,
+    FieldsGet,
+    FieldsHas,
+    FieldsSet,
+    FieldsDelete,
+    FieldsAppend,
+    FieldsEntries,
+    FieldsClone,
+    DropFields,
+    OutReqNew,
+    OutReqBody,
+    OutReqMethod,
+    OutReqSetMethod,
+    OutReqPath,
+    OutReqSetPath,
+    OutReqScheme,
+    OutReqSetScheme,
+    OutReqAuthority,
+    OutReqSetAuthority,
+    OutReqHeaders,
+    DropOutReq,
+    ReqOptsNew,
+    ReqOptsConnectTimeout,
+    ReqOptsSetConnectTimeout,
+    ReqOptsFirstByteTimeout,
+    ReqOptsSetFirstByteTimeout,
+    ReqOptsBetweenBytesTimeout,
+    ReqOptsSetBetweenBytesTimeout,
+    DropReqOpts,
+    OutBodyWrite,
+    OutBodyFinish,
+    DropOutBody,
+    FutureRespSubscribe,
+    FutureRespGet,
+    DropFutureResp,
+    InRespStatus,
+    InRespHeaders,
+    InRespConsume,
+    DropInResp,
+    InBodyStream,
+    InBodyFinish,
+    DropInBody,
+    FutureTrailersSubscribe,
+    FutureTrailersGet,
+    DropFutureTrailers,
+    HttpHandle,
     Missing,
 }
 
@@ -456,6 +521,7 @@ fn function(module: &str, name: &str) -> Result<F, &'static str> {
         ("wasi:cli/environment", "get-arguments") => GetArguments,
         ("wasi:cli/environment", "initial-cwd") => InitialCwd,
         ("wasi:cli/exit", "exit") => Exit,
+        ("wasi:cli/exit", "exit-with-code") => ExitWithCode,
         ("wasi:cli/stdin", "get-stdin") => GetStdin,
         ("wasi:cli/stdout", "get-stdout") => GetStdout,
         ("wasi:cli/stderr", "get-stderr") => GetStderr,
@@ -532,6 +598,57 @@ fn function(module: &str, name: &str) -> Result<F, &'static str> {
             "[resource-drop]resolve-address-stream" => DropResolveStream,
             _ => return Err("unknown ip-name-lookup function"),
         },
+        ("wasi:http/types", n) => match n {
+            "http-error-code" => HttpErrorCode,
+            "[constructor]fields" => FieldsNew,
+            "[static]fields.from-list" => FieldsFromList,
+            "[method]fields.get" => FieldsGet,
+            "[method]fields.has" => FieldsHas,
+            "[method]fields.set" => FieldsSet,
+            "[method]fields.delete" => FieldsDelete,
+            "[method]fields.append" => FieldsAppend,
+            "[method]fields.entries" => FieldsEntries,
+            "[method]fields.clone" => FieldsClone,
+            "[resource-drop]fields" => DropFields,
+            "[constructor]outgoing-request" => OutReqNew,
+            "[method]outgoing-request.body" => OutReqBody,
+            "[method]outgoing-request.method" => OutReqMethod,
+            "[method]outgoing-request.set-method" => OutReqSetMethod,
+            "[method]outgoing-request.path-with-query" => OutReqPath,
+            "[method]outgoing-request.set-path-with-query" => OutReqSetPath,
+            "[method]outgoing-request.scheme" => OutReqScheme,
+            "[method]outgoing-request.set-scheme" => OutReqSetScheme,
+            "[method]outgoing-request.authority" => OutReqAuthority,
+            "[method]outgoing-request.set-authority" => OutReqSetAuthority,
+            "[method]outgoing-request.headers" => OutReqHeaders,
+            "[resource-drop]outgoing-request" => DropOutReq,
+            "[constructor]request-options" => ReqOptsNew,
+            "[method]request-options.connect-timeout" => ReqOptsConnectTimeout,
+            "[method]request-options.set-connect-timeout" => ReqOptsSetConnectTimeout,
+            "[method]request-options.first-byte-timeout" => ReqOptsFirstByteTimeout,
+            "[method]request-options.set-first-byte-timeout" => ReqOptsSetFirstByteTimeout,
+            "[method]request-options.between-bytes-timeout" => ReqOptsBetweenBytesTimeout,
+            "[method]request-options.set-between-bytes-timeout" => ReqOptsSetBetweenBytesTimeout,
+            "[resource-drop]request-options" => DropReqOpts,
+            "[method]outgoing-body.write" => OutBodyWrite,
+            "[static]outgoing-body.finish" => OutBodyFinish,
+            "[resource-drop]outgoing-body" => DropOutBody,
+            "[method]future-incoming-response.subscribe" => FutureRespSubscribe,
+            "[method]future-incoming-response.get" => FutureRespGet,
+            "[resource-drop]future-incoming-response" => DropFutureResp,
+            "[method]incoming-response.status" => InRespStatus,
+            "[method]incoming-response.headers" => InRespHeaders,
+            "[method]incoming-response.consume" => InRespConsume,
+            "[resource-drop]incoming-response" => DropInResp,
+            "[method]incoming-body.stream" => InBodyStream,
+            "[static]incoming-body.finish" => InBodyFinish,
+            "[resource-drop]incoming-body" => DropInBody,
+            "[method]future-trailers.subscribe" => FutureTrailersSubscribe,
+            "[method]future-trailers.get" => FutureTrailersGet,
+            "[resource-drop]future-trailers" => DropFutureTrailers,
+            _ => return Err("unknown wasi:http/types function"),
+        },
+        ("wasi:http/outgoing-handler", "handle") => HttpHandle,
         _ => return Err("not an interface or function this host provides"),
     })
 }
@@ -544,18 +661,63 @@ fn signature(f: F) -> (&'static [ValType], &'static [ValType]) {
     const I32_15: &[ValType] = &[I32; 15];
     match f {
         ReadViaStream | WriteViaStream => (&[I32, I64, I32], &[]),
-        AppendViaStream | GetType | GetFlags | Stat | ReadDirectory | ReadDirectoryEntry | Sync | MetadataHash | FilesystemErrorCode
-        | CheckWrite | OutFlush | ErrorToDebugString | CreateTcpSocket | TcpFinishBind | TcpFinishConnect | TcpStartListen
-        | TcpFinishListen | TcpAccept | TcpLocalAddress | TcpRemoteAddress | TcpKeepAliveEnabled | TcpKeepAliveIdle
-        | TcpKeepAliveInterval | TcpKeepAliveCount | TcpHopLimit | TcpRecvBufSize | TcpSendBufSize | CreateUdpSocket | UdpFinishBind
-        | UdpLocalAddress | UdpRemoteAddress | UdpHopLimit | UdpRecvBufSize | UdpSendBufSize | UdpOutCheckSend | ResolveNextAddress => {
-            (&[I32, I32], &[])
-        }
+        AppendViaStream
+        | GetType
+        | GetFlags
+        | Stat
+        | ReadDirectory
+        | ReadDirectoryEntry
+        | Sync
+        | MetadataHash
+        | FilesystemErrorCode
+        | CheckWrite
+        | OutFlush
+        | ErrorToDebugString
+        | CreateTcpSocket
+        | TcpFinishBind
+        | TcpFinishConnect
+        | TcpStartListen
+        | TcpFinishListen
+        | TcpAccept
+        | TcpLocalAddress
+        | TcpRemoteAddress
+        | TcpKeepAliveEnabled
+        | TcpKeepAliveIdle
+        | TcpKeepAliveInterval
+        | TcpKeepAliveCount
+        | TcpHopLimit
+        | TcpRecvBufSize
+        | TcpSendBufSize
+        | CreateUdpSocket
+        | UdpFinishBind
+        | UdpLocalAddress
+        | UdpRemoteAddress
+        | UdpHopLimit
+        | UdpRecvBufSize
+        | UdpSendBufSize
+        | UdpOutCheckSend
+        | ResolveNextAddress
+        | HttpErrorCode
+        | FieldsEntries
+        | OutReqBody
+        | OutReqMethod
+        | OutReqPath
+        | OutReqScheme
+        | OutReqAuthority
+        | ReqOptsConnectTimeout
+        | ReqOptsFirstByteTimeout
+        | ReqOptsBetweenBytesTimeout
+        | OutBodyWrite
+        | FutureRespGet
+        | InRespConsume
+        | InBodyStream
+        | FutureTrailersGet => (&[I32, I32], &[]),
         StatAt | MetadataHashAt => (&[I32, I32, I32, I32, I32], &[]),
         OpenAt => (&[I32, I32, I32, I32, I32, I32, I32], &[]),
         Read => (&[I32, I64, I64, I32], &[]),
         Write => (&[I32, I32, I32, I64, I32], &[]),
-        CreateDirectoryAt | RemoveDirectoryAt | UnlinkFileAt | ResolveAddresses | UdpOutSend => (&[I32, I32, I32, I32], &[]),
+        CreateDirectoryAt | RemoveDirectoryAt | UnlinkFileAt | ResolveAddresses | UdpOutSend | FieldsGet | FieldsDelete | OutBodyFinish
+        | HttpHandle => (&[I32, I32, I32, I32], &[]),
         RenameAt => (&[I32, I32, I32, I32, I32, I32, I32], &[]),
         SetSize
         | TcpSetBacklog
@@ -567,18 +729,43 @@ fn signature(f: F) -> (&'static [ValType], &'static [ValType]) {
         | UdpSetSendBufSize
         | UdpInReceive => (&[I32, I64, I32], &[]),
         IsSameObject => (&[I32, I32], &[I32]),
-        DropDescriptor | DropDirStream | DropIn | DropOut | DropError | DropPollable | PollableBlock | Exit | DropTerminal
-        | DropNetwork | DropTcpSocket | DropUdpSocket | DropUdpIn | DropUdpOut | DropResolveStream => (&[I32], &[]),
+        DropDescriptor | DropDirStream | DropIn | DropOut | DropError | DropPollable | PollableBlock | Exit | ExitWithCode
+        | DropTerminal | DropNetwork | DropTcpSocket | DropUdpSocket | DropUdpIn | DropUdpOut | DropResolveStream | DropFields
+        | DropOutReq | DropReqOpts | DropOutBody | DropFutureResp | DropInResp | DropInBody | DropFutureTrailers => (&[I32], &[]),
         GetDirectories | WallNow | WallResolution | InsecureSeed | GetEnvironment | GetArguments | InitialCwd | NoTerminal => (&[I32], &[]),
         InRead | InBlockingRead | InSkip | InBlockingSkip | WriteZeroes => (&[I32, I64, I32], &[]),
-        InSubscribe | OutSubscribe | PollableReady | TcpIsListening | TcpAddressFamily | TcpSubscribe | UdpAddressFamily | UdpSubscribe
-        | UdpInSubscribe | UdpOutSubscribe | ResolveSubscribe => (&[I32], &[I32]),
+        InSubscribe
+        | OutSubscribe
+        | PollableReady
+        | TcpIsListening
+        | TcpAddressFamily
+        | TcpSubscribe
+        | UdpAddressFamily
+        | UdpSubscribe
+        | UdpInSubscribe
+        | UdpOutSubscribe
+        | ResolveSubscribe
+        | FieldsClone
+        | OutReqNew
+        | OutReqHeaders
+        | FutureRespSubscribe
+        | InRespStatus
+        | InRespHeaders
+        | InBodyFinish
+        | FutureTrailersSubscribe => (&[I32], &[I32]),
         OutWrite | OutBlockingWrite => (&[I32, I32, I32, I32], &[]),
-        Poll | TcpSetKeepAliveEnabled | TcpSetKeepAliveCount | TcpSetHopLimit | TcpShutdown | UdpSetHopLimit => (&[I32, I32, I32], &[]),
+        Poll | TcpSetKeepAliveEnabled | TcpSetKeepAliveCount | TcpSetHopLimit | TcpShutdown | UdpSetHopLimit | FieldsFromList => {
+            (&[I32, I32, I32], &[])
+        }
+        FieldsHas => (&[I32, I32, I32], &[I32]),
+        FieldsSet | FieldsAppend => (&[I32, I32, I32, I32, I32, I32], &[]),
+        OutReqSetMethod | OutReqSetPath | OutReqSetAuthority => (&[I32, I32, I32, I32], &[I32]),
+        OutReqSetScheme => (&[I32, I32, I32, I32, I32], &[I32]),
+        ReqOptsSetConnectTimeout | ReqOptsSetFirstByteTimeout | ReqOptsSetBetweenBytesTimeout => (&[I32, I32, I64], &[I32]),
         MonotonicNow | MonotonicResolution | RandomU64 => (&[], &[I64]),
         SubscribeInstant | SubscribeDuration => (&[I64], &[I32]),
         RandomBytes => (&[I64, I32], &[]),
-        GetStdin | GetStdout | GetStderr | InstanceNetwork => (&[], &[I32]),
+        GetStdin | GetStdout | GetStderr | InstanceNetwork | FieldsNew | ReqOptsNew => (&[], &[I32]),
         TcpStartBind | TcpStartConnect | UdpStartBind | UdpStream => (I32_15, &[]),
         Missing => (&[], &[]),
     }
@@ -624,9 +811,11 @@ pub struct Host {
     stdin_buf: Option<StdinBuf>,
     stdout_buf: Option<OutBuf>,
     stderr_buf: Option<OutBuf>,
-    /// Optional explicit network capabilities (`tcp=` and `dns=` options).
+    /// Optional explicit network capabilities (`tcp=`, `dns=`, `http=1`, `ca=`).
     tcp_cap: Option<Cap>,
     dns_cap: Option<Cap>,
+    http_enabled: bool,
+    ca_cap: Option<Cap>,
     tcp_pool: Option<Rc<RefCell<TcpPool>>>,
     /// What failed last, for a trap's message.
     why: String,
@@ -702,6 +891,8 @@ impl Host {
             stderr_buf: None,
             tcp_cap: parse_option(options, "tcp").and_then(grant_cap),
             dns_cap: parse_option(options, "dns").and_then(grant_cap),
+            http_enabled: parse_option(options, "http") == Some("1"),
+            ca_cap: parse_option(options, "ca").and_then(grant_cap),
             tcp_pool: None,
             why: String::new(),
             note: None,
@@ -1125,6 +1316,14 @@ impl Host {
                 Ok(Ok(()))
             }
             Out::Tcp(conn) => Ok(conn.borrow_mut().write(bytes, blocking).map_err(String::from)),
+            Out::HttpBody(buf) => {
+                let mut b = buf.borrow_mut();
+                if b.len().saturating_add(bytes.len()) > MAX_REQUEST_BODY_BYTES {
+                    return Ok(Err(String::from("http outgoing body exceeded maximum size")));
+                }
+                b.extend_from_slice(bytes);
+                Ok(Ok(()))
+            }
         }
     }
 
@@ -1394,7 +1593,8 @@ impl Host {
                 put_hash(m, mem, ret, r)?;
             }
             DropDescriptor | DropDirStream | DropIn | DropOut | DropError | DropPollable | DropNetwork | DropTcpSocket | DropUdpSocket
-            | DropUdpIn | DropUdpOut | DropResolveStream => {
+            | DropUdpIn | DropUdpOut | DropResolveStream | DropFields | DropOutReq | DropReqOpts | DropOutBody | DropFutureResp
+            | DropInResp | DropInBody | DropFutureTrailers => {
                 let r = self.take(arg(0))?;
                 let ok = matches!(
                     (f, &r),
@@ -1410,6 +1610,14 @@ impl Host {
                         | (DropUdpIn, Res::UdpIn(_))
                         | (DropUdpOut, Res::UdpOut(_))
                         | (DropResolveStream, Res::ResolveStream(_))
+                        | (DropFields, Res::HttpFields(_))
+                        | (DropOutReq, Res::HttpRequest(_))
+                        | (DropReqOpts, Res::HttpOptions(_))
+                        | (DropOutBody, Res::HttpOutBody(_))
+                        | (DropFutureResp, Res::HttpFuture(_))
+                        | (DropInResp, Res::HttpResponse(_))
+                        | (DropInBody, Res::HttpInBody(_))
+                        | (DropFutureTrailers, Res::HttpFutureTrailers(_))
                 );
                 if matches!(r, Res::Out(Out::Log)) {
                     self.flush();
@@ -1477,6 +1685,7 @@ impl Host {
                 let res = match self.get(arg(0))? {
                     Res::Out(Out::Tcp(conn)) => conn.borrow().check_write().map_err(String::from),
                     Res::Out(Out::Ring(ring)) => Ok(ring.borrow().producer.room() as u64),
+                    Res::Out(Out::HttpBody(buf)) => Ok(MAX_REQUEST_BODY_BYTES.saturating_sub(buf.borrow().len()) as u64),
                     Res::Out(_) => Ok(1 << 20),
                     _ => return Err(self.refuse("a handle that is not an output-stream")),
                 };
@@ -1659,6 +1868,10 @@ impl Host {
             Exit => {
                 self.finish();
                 return Err(Trap::Exit(if arg(0) as u32 == 0 { 0 } else { 1 }));
+            }
+            ExitWithCode => {
+                self.finish();
+                return Err(Trap::Exit((arg(0) as u8) as u32));
             }
             GetStdin => {
                 let inp = if let Some(r) = &self.stdin_ring {
@@ -2355,6 +2568,487 @@ impl Host {
                 };
                 out[0] = self.add(Res::Pollable(0))? as u64;
             }
+
+            // ---- Capability-scoped, default-deny `wasi:http/*` ----
+            HttpErrorCode => {
+                let Res::Error(_) = self.get(arg(0))? else {
+                    return Err(self.refuse("a handle that is not an error"));
+                };
+                let mut p = Put::at(m, mem, ret, 40)?;
+                p.zero();
+            }
+            FieldsNew => {
+                out[0] = self.add(Res::HttpFields(Rc::new(RefCell::new(Fields::new()))))? as u64;
+            }
+            FieldsFromList => {
+                let (list_ptr, list_len) = (arg(0) as u32, arg(1) as u32);
+                let byte_len = list_len.checked_mul(16).ok_or(Trap::MemoryOutOfBounds)?;
+                let mut pairs = Vec::new();
+                if list_len > 0 {
+                    let raw = m.bytes_in(mem, list_ptr, byte_len)?.to_vec();
+                    for chunk in raw.as_chunks::<16>().0 {
+                        let kp = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        let kn = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                        let vp = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                        let vn = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+                        let k = String::from(self.string(m, kp as u64, kn as u64)?);
+                        let v = m.bytes_in(mem, vp, vn)?.to_vec();
+                        pairs.push((k, v));
+                    }
+                }
+                let r = match Fields::from_list(pairs) {
+                    Ok(f) => Ok(self.add(Res::HttpFields(Rc::new(RefCell::new(f))))?),
+                    Err(e) => Err(e),
+                };
+                put_u32(m, mem, ret, r)?;
+            }
+            FieldsGet => {
+                let name = String::from(self.string(m, arg(1), arg(2))?);
+                let vals = match self.get(arg(0))? {
+                    Res::HttpFields(f) => f.borrow().get(&name),
+                    _ => return Err(self.refuse("not a fields handle")),
+                };
+                let base = self.records(m, vals.len(), 8, 4, |h, m, i, at| {
+                    let (vp, vn) = h.list(m, &vals[i])?;
+                    let mut p = Put::at(m, mem, at, 8)?;
+                    p.u32(0, vp);
+                    p.u32(4, vn);
+                    Ok(())
+                })?;
+                let mut p = Put::at(m, mem, ret, 8)?;
+                p.u32(0, base);
+                p.u32(4, vals.len() as u32);
+            }
+            FieldsHas => {
+                let name = String::from(self.string(m, arg(1), arg(2))?);
+                let has = match self.get(arg(0))? {
+                    Res::HttpFields(f) => f.borrow().has(&name),
+                    _ => return Err(self.refuse("not a fields handle")),
+                };
+                out[0] = u64::from(has);
+            }
+            FieldsSet => {
+                let name = String::from(self.string(m, arg(1), arg(2))?);
+                let (vals_ptr, vals_len) = (arg(3) as u32, arg(4) as u32);
+                let byte_len = vals_len.checked_mul(8).ok_or(Trap::MemoryOutOfBounds)?;
+                let mut vals = Vec::new();
+                if vals_len > 0 {
+                    let raw = m.bytes_in(mem, vals_ptr, byte_len)?.to_vec();
+                    for chunk in raw.as_chunks::<8>().0 {
+                        let vp = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        let vn = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                        vals.push(m.bytes_in(mem, vp, vn)?.to_vec());
+                    }
+                }
+                let r = match self.get(arg(0))? {
+                    Res::HttpFields(f) => f.borrow_mut().set(&name, vals),
+                    _ => return Err(self.refuse("not a fields handle")),
+                };
+                put_unit(m, mem, ret, r)?;
+            }
+            FieldsDelete => {
+                let name = String::from(self.string(m, arg(1), arg(2))?);
+                let r = match self.get(arg(0))? {
+                    Res::HttpFields(f) => f.borrow_mut().delete(&name),
+                    _ => return Err(self.refuse("not a fields handle")),
+                };
+                put_unit(m, mem, ret, r)?;
+            }
+            FieldsAppend => {
+                let name = String::from(self.string(m, arg(1), arg(2))?);
+                let val = m.bytes_in(mem, arg(3) as u32, arg(4) as u32)?.to_vec();
+                let r = match self.get(arg(0))? {
+                    Res::HttpFields(f) => f.borrow_mut().append(&name, val),
+                    _ => return Err(self.refuse("not a fields handle")),
+                };
+                put_unit(m, mem, ret, r)?;
+            }
+            FieldsEntries => {
+                let entries = match self.get(arg(0))? {
+                    Res::HttpFields(f) => f.borrow().entries().to_vec(),
+                    _ => return Err(self.refuse("not a fields handle")),
+                };
+                let base = self.records(m, entries.len(), 16, 4, |h, m, i, at| {
+                    let (kp, kn) = h.list(m, entries[i].0.as_bytes())?;
+                    let (vp, vn) = h.list(m, &entries[i].1)?;
+                    let mut p = Put::at(m, mem, at, 16)?;
+                    p.u32(0, kp);
+                    p.u32(4, kn);
+                    p.u32(8, vp);
+                    p.u32(12, vn);
+                    Ok(())
+                })?;
+                let mut p = Put::at(m, mem, ret, 8)?;
+                p.u32(0, base);
+                p.u32(4, entries.len() as u32);
+            }
+            FieldsClone => {
+                let cloned = match self.get(arg(0))? {
+                    Res::HttpFields(f) => f.borrow().clone_mutable(),
+                    _ => return Err(self.refuse("not a fields handle")),
+                };
+                out[0] = self.add(Res::HttpFields(Rc::new(RefCell::new(cloned))))? as u64;
+            }
+            OutReqNew => {
+                let Res::HttpFields(f) = self.take(arg(0))? else {
+                    return Err(self.refuse("outgoing-request requires a fields handle"));
+                };
+                let mut headers = f.borrow().clone_mutable();
+                headers.immutable = false;
+                out[0] = self.add(Res::HttpRequest(OutgoingRequest::new(headers)))? as u64;
+            }
+            OutReqBody => {
+                let buf = match self.get(arg(0))? {
+                    Res::HttpRequest(r) => {
+                        if r.body_taken {
+                            None
+                        } else {
+                            r.body_taken = true;
+                            Some(r.body_buf.clone())
+                        }
+                    }
+                    _ => return Err(self.refuse("not an outgoing-request")),
+                };
+                let res = match buf {
+                    Some(b) => Ok(self.add(Res::HttpOutBody(OutgoingBody { buf: b, stream_taken: false }))?),
+                    None => Err(0u8),
+                };
+                put_u32(m, mem, ret, res)?;
+            }
+            OutReqMethod => {
+                let method = match self.get(arg(0))? {
+                    Res::HttpRequest(r) => r.method.clone(),
+                    _ => return Err(self.refuse("not an outgoing-request")),
+                };
+                let other = match &method {
+                    HttpMethod::Other(s) => Some(self.list(m, s.as_bytes())?),
+                    _ => None,
+                };
+                let mut p = Put::at(m, mem, ret, 12)?;
+                p.zero();
+                p.u8(0, method.disc());
+                if let Some((ptr, len)) = other {
+                    p.u32(4, ptr);
+                    p.u32(8, len);
+                }
+            }
+            OutReqSetMethod => {
+                let disc = arg(1) as u32;
+                let other = if disc == 9 { Some(String::from(self.string(m, arg(2), arg(3))?)) } else { None };
+                let parsed = HttpMethod::from_abi(disc, other.as_deref());
+                let Res::HttpRequest(r) = self.get(arg(0))? else {
+                    return Err(self.refuse("not an outgoing-request"));
+                };
+                match parsed {
+                    Some(meth) => {
+                        r.method = meth;
+                        out[0] = 0;
+                    }
+                    None => out[0] = 1,
+                }
+            }
+            OutReqPath => {
+                let path = match self.get(arg(0))? {
+                    Res::HttpRequest(r) => r.path_with_query.clone(),
+                    _ => return Err(self.refuse("not an outgoing-request")),
+                };
+                let allocated = match &path {
+                    Some(s) => Some(self.list(m, s.as_bytes())?),
+                    None => None,
+                };
+                let mut p = Put::at(m, mem, ret, 12)?;
+                p.zero();
+                if let Some((ptr, len)) = allocated {
+                    p.u8(0, 1);
+                    p.u32(4, ptr);
+                    p.u32(8, len);
+                }
+            }
+            OutReqSetPath => {
+                let new_path = if arg(1) != 0 { Some(String::from(self.string(m, arg(2), arg(3))?)) } else { None };
+                let valid = new_path.as_deref().is_none_or(is_valid_path_with_query);
+                let Res::HttpRequest(r) = self.get(arg(0))? else {
+                    return Err(self.refuse("not an outgoing-request"));
+                };
+                if valid {
+                    r.path_with_query = new_path;
+                    out[0] = 0;
+                } else {
+                    out[0] = 1;
+                }
+            }
+            OutReqScheme => {
+                let scheme = match self.get(arg(0))? {
+                    Res::HttpRequest(r) => r.scheme.clone(),
+                    _ => return Err(self.refuse("not an outgoing-request")),
+                };
+                let other = match &scheme {
+                    Some(HttpScheme::Other(s)) => Some(self.list(m, s.as_bytes())?),
+                    _ => None,
+                };
+                let mut p = Put::at(m, mem, ret, 16)?;
+                p.zero();
+                if let Some(sc) = scheme {
+                    p.u8(0, 1);
+                    p.u8(4, sc.disc());
+                    if let Some((ptr, len)) = other {
+                        p.u32(8, ptr);
+                        p.u32(12, len);
+                    }
+                }
+            }
+            OutReqSetScheme => {
+                let parsed = if arg(1) == 0 {
+                    Some(None)
+                } else {
+                    let disc = arg(2) as u32;
+                    let other = if disc == 2 { Some(String::from(self.string(m, arg(3), arg(4))?)) } else { None };
+                    HttpScheme::from_abi(disc, other.as_deref()).map(Some)
+                };
+                let Res::HttpRequest(r) = self.get(arg(0))? else {
+                    return Err(self.refuse("not an outgoing-request"));
+                };
+                match parsed {
+                    Some(sc) => {
+                        r.scheme = sc;
+                        out[0] = 0;
+                    }
+                    None => out[0] = 1,
+                }
+            }
+            OutReqAuthority => {
+                let auth = match self.get(arg(0))? {
+                    Res::HttpRequest(r) => r.authority.clone(),
+                    _ => return Err(self.refuse("not an outgoing-request")),
+                };
+                let allocated = match &auth {
+                    Some(s) => Some(self.list(m, s.as_bytes())?),
+                    None => None,
+                };
+                let mut p = Put::at(m, mem, ret, 12)?;
+                p.zero();
+                if let Some((ptr, len)) = allocated {
+                    p.u8(0, 1);
+                    p.u32(4, ptr);
+                    p.u32(8, len);
+                }
+            }
+            OutReqSetAuthority => {
+                let new_auth = if arg(1) != 0 { Some(String::from(self.string(m, arg(2), arg(3))?)) } else { None };
+                let valid = new_auth.as_deref().is_none_or(|a| parse_authority(a, 80).is_ok());
+                let Res::HttpRequest(r) = self.get(arg(0))? else {
+                    return Err(self.refuse("not an outgoing-request"));
+                };
+                if valid {
+                    r.authority = new_auth;
+                    out[0] = 0;
+                } else {
+                    out[0] = 1;
+                }
+            }
+            OutReqHeaders => {
+                let headers = match self.get(arg(0))? {
+                    Res::HttpRequest(r) => r.headers.clone(),
+                    _ => return Err(self.refuse("not an outgoing-request")),
+                };
+                out[0] = self.add(Res::HttpFields(headers))? as u64;
+            }
+            ReqOptsNew => {
+                out[0] = self.add(Res::HttpOptions(RequestOptions::default()))? as u64;
+            }
+            ReqOptsConnectTimeout | ReqOptsFirstByteTimeout | ReqOptsBetweenBytesTimeout => {
+                let Res::HttpOptions(o) = self.get(arg(0))? else {
+                    return Err(self.refuse("not a request-options handle"));
+                };
+                let val = match f {
+                    ReqOptsConnectTimeout => o.connect_timeout,
+                    ReqOptsFirstByteTimeout => o.first_byte_timeout,
+                    _ => o.between_bytes_timeout,
+                };
+                let mut p = Put::at(m, mem, ret, 16)?;
+                p.zero();
+                if let Some(d) = val {
+                    p.u8(0, 1);
+                    p.u64(8, d);
+                }
+            }
+            ReqOptsSetConnectTimeout | ReqOptsSetFirstByteTimeout | ReqOptsSetBetweenBytesTimeout => {
+                let Res::HttpOptions(o) = self.get(arg(0))? else {
+                    return Err(self.refuse("not a request-options handle"));
+                };
+                let val = if arg(1) != 0 { Some(arg(2)) } else { None };
+                match f {
+                    ReqOptsSetConnectTimeout => o.connect_timeout = val,
+                    ReqOptsSetFirstByteTimeout => o.first_byte_timeout = val,
+                    _ => o.between_bytes_timeout = val,
+                }
+                out[0] = 0;
+            }
+            OutBodyWrite => {
+                let buf = match self.get(arg(0))? {
+                    Res::HttpOutBody(b) => {
+                        if b.stream_taken {
+                            None
+                        } else {
+                            b.stream_taken = true;
+                            Some(b.buf.clone())
+                        }
+                    }
+                    _ => return Err(self.refuse("not an outgoing-body")),
+                };
+                let res = match buf {
+                    Some(b) => Ok(self.add(Res::Out(Out::HttpBody(b)))?),
+                    None => Err(0u8),
+                };
+                put_u32(m, mem, ret, res)?;
+            }
+            OutBodyFinish => {
+                let Res::HttpOutBody(_) = self.take(arg(0))? else {
+                    return Err(self.refuse("not an outgoing-body"));
+                };
+                if arg(1) != 0 {
+                    let Res::HttpFields(_) = self.take(arg(2))? else {
+                        return Err(self.refuse("trailers must be a fields handle"));
+                    };
+                }
+                let mut p = Put::at(m, mem, ret, 40)?;
+                p.zero();
+            }
+            HttpHandle => {
+                let Res::HttpRequest(req) = self.take(arg(0))? else {
+                    return Err(self.refuse("handle requires an outgoing-request"));
+                };
+                let opts = if arg(1) != 0 {
+                    let Res::HttpOptions(o) = self.take(arg(2))? else {
+                        return Err(self.refuse("handle options must be request-options"));
+                    };
+                    o
+                } else {
+                    RequestOptions::default()
+                };
+
+                // Default-deny capability isolation: without BOTH `http=1` AND `tcp=<grant>`,
+                // fail closed immediately with `HTTP-request-denied` — ZERO network access!
+                if !self.http_enabled || self.tcp_cap.is_none() {
+                    let mut p = Put::at(m, mem, ret, 40)?;
+                    p.zero();
+                    p.u8(0, 1); // Result::Err
+                    write_http_error(&mut p, 8, &HttpError::HttpRequestDenied, None);
+                } else {
+                    let result = perform_outgoing(self.http_enabled, self.tcp_cap, self.dns_cap, self.ca_cap, &req, &opts);
+                    let fut_h = self.add(Res::HttpFuture(FutureIncomingResponse { result: Some(result) }))?;
+                    let mut p = Put::at(m, mem, ret, 40)?;
+                    p.zero();
+                    p.u8(0, 0); // Result::Ok
+                    p.u32(8, fut_h);
+                }
+            }
+            FutureRespSubscribe => {
+                let Res::HttpFuture(_) = self.get(arg(0))? else {
+                    return Err(self.refuse("not a future-incoming-response"));
+                };
+                out[0] = self.add(Res::Pollable(0))? as u64;
+            }
+            FutureRespGet => {
+                let taken = match self.get(arg(0))? {
+                    Res::HttpFuture(f) => f.result.take(),
+                    _ => return Err(self.refuse("not a future-incoming-response")),
+                };
+                match taken {
+                    None => {
+                        // Already consumed -> Some(Err(()))
+                        let mut p = Put::at(m, mem, ret, 56)?;
+                        p.zero();
+                        p.u8(0, 1); // Some
+                        p.u8(8, 1); // outer Err (already taken)
+                    }
+                    Some(Ok(resp)) => {
+                        let resp_h = self.add(Res::HttpResponse(resp))?;
+                        let mut p = Put::at(m, mem, ret, 56)?;
+                        p.zero();
+                        p.u8(0, 1); // Some
+                        p.u8(8, 0); // outer Ok
+                        p.u8(16, 0); // inner Ok
+                        p.u32(24, resp_h);
+                    }
+                    Some(Err(err)) => {
+                        let msg = match &err {
+                            HttpError::InternalError(s) if !s.is_empty() => Some(self.list(m, s.as_bytes())?),
+                            _ => None,
+                        };
+                        let mut p = Put::at(m, mem, ret, 56)?;
+                        p.zero();
+                        p.u8(0, 1); // Some
+                        p.u8(8, 0); // outer Ok
+                        p.u8(16, 1); // inner Err
+                        write_http_error(&mut p, 24, &err, msg);
+                    }
+                }
+            }
+            InRespStatus => {
+                let Res::HttpResponse(r) = self.get(arg(0))? else {
+                    return Err(self.refuse("not an incoming-response"));
+                };
+                out[0] = u64::from(r.status);
+            }
+            InRespHeaders => {
+                let mut h = match self.get(arg(0))? {
+                    Res::HttpResponse(r) => r.headers.clone(),
+                    _ => return Err(self.refuse("not an incoming-response")),
+                };
+                h.immutable = true;
+                out[0] = self.add(Res::HttpFields(Rc::new(RefCell::new(h))))? as u64;
+            }
+            InRespConsume => {
+                let body = match self.get(arg(0))? {
+                    Res::HttpResponse(r) => r.body.take(),
+                    _ => return Err(self.refuse("not an incoming-response")),
+                };
+                let res = match body {
+                    Some(b) => Ok(self.add(Res::HttpInBody(IncomingBody { body: Some(b) }))?),
+                    None => Err(0u8),
+                };
+                put_u32(m, mem, ret, res)?;
+            }
+            InBodyStream => {
+                let body = match self.get(arg(0))? {
+                    Res::HttpInBody(b) => b.body.take(),
+                    _ => return Err(self.refuse("not an incoming-body")),
+                };
+                let res = match body {
+                    Some(b) => Ok(self.add(Res::In(In::Buffer(Rc::new(RefCell::new((b, 0))))))?),
+                    None => Err(0u8),
+                };
+                put_u32(m, mem, ret, res)?;
+            }
+            InBodyFinish => {
+                let Res::HttpInBody(_) = self.take(arg(0))? else {
+                    return Err(self.refuse("not an incoming-body"));
+                };
+                out[0] = self.add(Res::HttpFutureTrailers(FutureTrailers { consumed: false }))? as u64;
+            }
+            FutureTrailersSubscribe => {
+                let Res::HttpFutureTrailers(_) = self.get(arg(0))? else {
+                    return Err(self.refuse("not a future-trailers"));
+                };
+                out[0] = self.add(Res::Pollable(0))? as u64;
+            }
+            FutureTrailersGet => {
+                let Res::HttpFutureTrailers(ft) = self.get(arg(0))? else {
+                    return Err(self.refuse("not a future-trailers"));
+                };
+                let mut p = Put::at(m, mem, ret, 56)?;
+                p.zero();
+                p.u8(0, 1); // Some
+                if ft.consumed {
+                    p.u8(8, 1); // outer Err (already taken)
+                } else {
+                    ft.consumed = true;
+                    p.u8(8, 0); // outer Ok
+                    p.u8(16, 0); // inner Ok
+                    p.u8(24, 0); // option<trailers>::None
+                }
+            }
         }
         Ok(())
     }
@@ -2515,6 +3209,34 @@ fn put_socket_addr(m: &mut Machine, mem: u32, at: u32, r: Result<(u32, u16), u8>
         }
     }
     Ok(())
+}
+
+/// Write a 32-byte canonical ABI `wasi:http/types::error-code` at `off` inside
+/// a zero-initialized [`Put`] slice.
+fn write_http_error(p: &mut Put<'_>, off: usize, err: &HttpError, internal_msg: Option<(u32, u32)>) {
+    p.u8(off, err.tag());
+    match err {
+        HttpError::TlsAlertReceived(id) => {
+            p.u8(off + 8, 1); // alert-id: Some
+            p.u8(off + 9, *id);
+        }
+        HttpError::HttpResponseHeaderSectionSize(sz) => {
+            p.u8(off + 8, 1); // option<u32>::Some
+            p.u32(off + 12, *sz);
+        }
+        HttpError::HttpResponseBodySize(sz) => {
+            p.u8(off + 8, 1); // option<u64>::Some
+            p.u64(off + 16, *sz);
+        }
+        HttpError::InternalError(_) => {
+            if let Some((ptr, len)) = internal_msg {
+                p.u8(off + 8, 1); // option<string>::Some
+                p.u32(off + 12, ptr);
+                p.u32(off + 16, len);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A line, its end with it, to the log.
@@ -2943,7 +3665,7 @@ mod tests {
         section(&mut w, 10, &code);
 
         let module = Arc::new(Module::parse(&w).expect("valid wasm"));
-        let opts = "module=0 name=app dirs=work:1,ro:2:r pages=16 tcp=3 dns=4 stdin=5 stdout=6 stderr=7 args=a,b env=FOO=bar env=URL=http://x?a=1 env==bad";
+        let opts = "module=0 name=app dirs=work:1,ro:2:r pages=16 tcp=3 dns=4 http=1 ca=8 stdin=5 stdout=6 stderr=7 args=a,b env=FOO=bar env=URL=http://x?a=1 env==bad";
         let mut host = Host::new_with_options(&module, "app", opts);
         assert!(host.missing().next().is_none());
         let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
@@ -3217,5 +3939,168 @@ mod tests {
         let run = inst.find_wasi_run().expect("run export");
         assert_eq!(inst.invoke(&mut host, run, &[]), Ok(vec![0]));
         assert_eq!(*captured.borrow(), b"from stdin pipe!");
+    }
+
+    #[test]
+    fn attack_ungranted_http_outgoing_handler_and_crlf_headers_via_wasi_abi() {
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        let mut tys = vec![6];
+        tys.extend([0x60, 0, 1, 0x7f]); // 0: () -> (i32)
+        tys.extend([0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 1: fields.append
+        tys.extend([0x60, 1, 0x7f, 1, 0x7f]); // 2: outgoing-request constructor
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]); // 3: set-authority / set-path
+        tys.extend([0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]); // 4: set-scheme
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 5: outgoing-handler.handle
+        section(&mut w, 1, &tys);
+
+        let mut imp = vec![7];
+        for (m, n, ty) in [
+            ("wasi:http/types@0.2.0", "[constructor]fields", 0u8),
+            ("wasi:http/types@0.2.0", "[method]fields.append", 1),
+            ("wasi:http/types@0.2.0", "[constructor]outgoing-request", 2),
+            ("wasi:http/types@0.2.0", "[method]outgoing-request.set-authority", 3),
+            ("wasi:http/types@0.2.0", "[method]outgoing-request.set-path-with-query", 3),
+            ("wasi:http/types@0.2.0", "[method]outgoing-request.set-scheme", 4),
+            ("wasi:http/outgoing-handler@0.2.0", "handle", 5),
+        ] {
+            name(&mut imp, m);
+            name(&mut imp, n);
+            imp.extend([0, ty]);
+        }
+        section(&mut w, 2, &imp);
+        section(&mut w, 5, &[1, 0x00, 1]);
+
+        let mut exp = vec![7];
+        for (idx, ename) in
+            [(0u8, "mk_fields"), (1, "append"), (2, "mk_req"), (3, "set_auth"), (4, "set_path"), (5, "set_scheme"), (6, "handle")]
+        {
+            name(&mut exp, ename);
+            exp.extend([0, idx]);
+        }
+        section(&mut w, 7, &exp);
+
+        let module = Arc::new(Module::parse(&w).expect("valid wasm"));
+
+        // Verify default-deny across all three ungranted combinations:
+        // neither granted, tcp-only, and http-only.
+        for opts in ["pages=4", "pages=4 tcp=3 dns=4", "pages=4 http=1"] {
+            let mut host = Host::new_with_options(&module, "httptest", opts);
+            assert!(host.missing().next().is_none(), "missing: {:?}", host.missing().collect::<Vec<_>>());
+            let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
+
+            let fh = mach.invoke(&mut host, module.export_func("mk_fields").unwrap(), &[]).unwrap()[0];
+            // CRLF injection attempt MUST return Err(header_error::INVALID_SYNTAX = 0).
+            mach.bytes_mut(0, 6).unwrap().copy_from_slice(b"x-evil");
+            mach.bytes_mut(16, 11).unwrap().copy_from_slice(b"ok\r\nEvil: 1");
+            mach.invoke(&mut host, module.export_func("append").unwrap(), &[fh, 0, 6, 16, 11, 64]).unwrap();
+            assert_eq!(mach.bytes(64, 2).unwrap(), &[1, crate::http::header_error::INVALID_SYNTAX]);
+
+            // Valid header succeeds.
+            mach.bytes_mut(32, 4).unwrap().copy_from_slice(b"good");
+            mach.invoke(&mut host, module.export_func("append").unwrap(), &[fh, 0, 6, 32, 4, 64]).unwrap();
+            assert_eq!(mach.bytes(64, 1).unwrap(), &[0]);
+
+            let req_h = mach.invoke(&mut host, module.export_func("mk_req").unwrap(), &[fh]).unwrap()[0];
+            // CRLF injection in path rejected (returns 1 = Err).
+            mach.bytes_mut(80, 12).unwrap().copy_from_slice(b"/bad\r\nX: 1\r\n");
+            assert_eq!(mach.invoke(&mut host, module.export_func("set_path").unwrap(), &[req_h, 1, 80, 12]).unwrap(), vec![1]);
+
+            // Valid scheme, authority, and path succeed.
+            assert_eq!(mach.invoke(&mut host, module.export_func("set_scheme").unwrap(), &[req_h, 1, 0, 0, 0]).unwrap(), vec![0]);
+            mach.bytes_mut(100, 12).unwrap().copy_from_slice(b"127.0.0.1:80");
+            assert_eq!(mach.invoke(&mut host, module.export_func("set_auth").unwrap(), &[req_h, 1, 100, 12]).unwrap(), vec![0]);
+            mach.bytes_mut(120, 4).unwrap().copy_from_slice(b"/api");
+            assert_eq!(mach.invoke(&mut host, module.export_func("set_path").unwrap(), &[req_h, 1, 120, 4]).unwrap(), vec![0]);
+
+            // outgoing-handler::handle MUST fail closed immediately with HTTP_REQUEST_DENIED (15).
+            mach.invoke(&mut host, module.export_func("handle").unwrap(), &[req_h, 0, 0, 256]).unwrap();
+            assert_eq!(mach.bytes(256, 1).unwrap()[0], 1, "opts={opts}");
+            assert_eq!(mach.bytes(264, 1).unwrap()[0], crate::http::error_code::HTTP_REQUEST_DENIED, "opts={opts}");
+        }
+    }
+
+    #[test]
+    fn http_future_response_and_body_stream_canonical_abi() {
+        let mut w = b"\0asm\x01\0\0\0".to_vec();
+        let mut tys = vec![5];
+        tys.extend([0x60, 2, 0x7f, 0x7f, 0]); // 0: (i32, i32) -> ()
+        tys.extend([0x60, 1, 0x7f, 1, 0x7f]); // 1: (i32) -> (i32)
+        tys.extend([0x60, 3, 0x7f, 0x7e, 0x7f, 0]); // 2: input-stream.read
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]); // 3: cabi_realloc
+        tys.extend([0x60, 1, 0x7f, 0]); // 4: (i32) -> ()
+        section(&mut w, 1, &tys);
+
+        let mut imp = vec![6];
+        for (m, n, ty) in [
+            ("wasi:http/types@0.2.0", "[method]future-incoming-response.get", 0u8),
+            ("wasi:http/types@0.2.0", "[method]incoming-response.status", 1),
+            ("wasi:http/types@0.2.0", "[method]incoming-response.consume", 0),
+            ("wasi:http/types@0.2.0", "[method]incoming-body.stream", 0),
+            ("wasi:io/streams@0.2.0", "[method]input-stream.read", 2),
+            ("wasi:http/types@0.2.0", "[resource-drop]future-incoming-response", 4),
+        ] {
+            name(&mut imp, m);
+            name(&mut imp, n);
+            imp.extend([0, ty]);
+        }
+        section(&mut w, 2, &imp);
+        section(&mut w, 3, &[1, 3]); // func 6: cabi_realloc
+        section(&mut w, 5, &[1, 0x00, 1]);
+        let mut exp = vec![7];
+        for (idx, ename) in
+            [(0u8, "fut_get"), (1, "status"), (2, "consume"), (3, "stream"), (4, "read"), (5, "drop_fut"), (6, "cabi_realloc")]
+        {
+            name(&mut exp, ename);
+            exp.extend([0, idx]);
+        }
+        section(&mut w, 7, &exp);
+        let realloc_body = [0, 0x41, 0x80, 0x04, 0x0b]; // returns 512
+        let mut code = vec![1];
+        leb_u32(&mut code, realloc_body.len() as u32);
+        code.extend(realloc_body);
+        section(&mut w, 10, &code);
+
+        let module = Arc::new(Module::parse(&w).expect("valid wasm"));
+        let mut host = Host::new_with_options(&module, "httpresp", "");
+        assert!(host.missing().next().is_none());
+
+        let fut_h = host
+            .add(Res::HttpFuture(FutureIncomingResponse {
+                result: Some(Ok(IncomingResponse { status: 200, headers: Fields::new(), body: Some(b"hello-http-stream".to_vec()) })),
+            }))
+            .unwrap() as u64;
+
+        let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
+        // First future.get -> Some(Ok(Ok(resp_h)))
+        mach.invoke(&mut host, module.export_func("fut_get").unwrap(), &[fut_h, 0]).unwrap();
+        assert_eq!(mach.bytes(0, 1).unwrap()[0], 1); // Some
+        assert_eq!(mach.bytes(8, 1).unwrap()[0], 0); // outer Ok
+        assert_eq!(mach.bytes(16, 1).unwrap()[0], 0); // inner Ok
+        let resp_h = mach.read_u32(24).unwrap() as u64;
+
+        // Second future.get -> Some(Err(())) (already consumed)
+        mach.invoke(&mut host, module.export_func("fut_get").unwrap(), &[fut_h, 64]).unwrap();
+        assert_eq!(mach.bytes(64, 1).unwrap()[0], 1);
+        assert_eq!(mach.bytes(72, 1).unwrap()[0], 1);
+
+        // status == 200
+        assert_eq!(mach.invoke(&mut host, module.export_func("status").unwrap(), &[resp_h]).unwrap(), vec![200]);
+
+        // consume -> incoming-body -> stream -> input-stream.read
+        mach.invoke(&mut host, module.export_func("consume").unwrap(), &[resp_h, 128]).unwrap();
+        assert_eq!(mach.bytes(128, 1).unwrap()[0], 0);
+        let body_h = mach.read_u32(132).unwrap() as u64;
+
+        mach.invoke(&mut host, module.export_func("stream").unwrap(), &[body_h, 144]).unwrap();
+        assert_eq!(mach.bytes(144, 1).unwrap()[0], 0);
+        let stream_h = mach.read_u32(148).unwrap() as u64;
+
+        mach.invoke(&mut host, module.export_func("read").unwrap(), &[stream_h, 64, 160]).unwrap();
+        assert_eq!(mach.bytes(160, 1).unwrap()[0], 0);
+        let ptr = mach.read_u32(164).unwrap();
+        let len = mach.read_u32(168).unwrap();
+        assert_eq!(mach.bytes(ptr, len).unwrap(), b"hello-http-stream");
+
+        mach.invoke(&mut host, module.export_func("drop_fut").unwrap(), &[fut_h]).unwrap();
     }
 }

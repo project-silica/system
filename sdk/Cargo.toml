@@ -1,0 +1,20 @@
+[package]
+name = "silica-sdk"
+description = "Silica native desktop and service application SDK (safe capability-scoped windowing, events, A11y, and app manifests)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-ui = { workspace = true }
+silica-pkg = { workspace = true }
+
+[lints]
+workspace = true

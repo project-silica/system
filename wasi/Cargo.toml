@@ -21,6 +21,8 @@ bench = false
 silica-rt = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
+silica-net = { workspace = true }
+silica-tls = { workspace = true }
 silica-wasm = { path = "../wasm" }
 
 [lints]
