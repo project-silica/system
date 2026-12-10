@@ -10,15 +10,15 @@ use silica_protocols::paging::PART_BYTES;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, SurfaceRole};
 use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
-use silica_protocols::ui::surface::{self, Rect as WireRect, Tile};
+use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
 use silica_rt::mem::{self, OwnedObject, SharedMemory};
 use silica_rt::ring;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{ProcessInfo, slots};
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_DISMISS, ACTION_FOCUS, Role, STATE_FOCUSED};
-use silica_ui::chrome::{WindowHeaderHits, draw_window_header_ex};
-use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
+use silica_ui::chrome::{WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
+use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{Theme, ThemeKind, theme};
@@ -30,9 +30,9 @@ pub const MIN_SURFACE_WIDTH: u32 = 240;
 /// Minimum supported surface height in logical pixels.
 pub const MIN_SURFACE_HEIGHT: u32 = 160;
 /// Maximum supported surface width in logical pixels (fits within bounded Untyped RAM).
-pub const MAX_SURFACE_WIDTH: u32 = 1920;
+pub const MAX_SURFACE_WIDTH: u32 = 3840;
 /// Maximum supported surface height in logical pixels.
-pub const MAX_SURFACE_HEIGHT: u32 = 1200;
+pub const MAX_SURFACE_HEIGHT: u32 = 2160;
 /// Default single-row frosted-glass window header height in pixels.
 pub const DEFAULT_HEADER_HEIGHT: u32 = 36;
 /// Standard two-row tabbed frosted-glass window header height in pixels.
@@ -81,6 +81,7 @@ pub const fn tile_from_configure_flags(flags: u32) -> Tile {
         2 => Tile::Left,
         3 => Tile::Right,
         4 => Tile::Maximized,
+        5 => Tile::Minimized,
         _ => Tile::Floating,
     }
 }
@@ -102,9 +103,11 @@ pub const fn next_expand_tile(current: Tile) -> Tile {
     }
 }
 
-/// One of the three top-right Silica window header buttons.
+/// One of the four top-right Silica window header buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderControl {
+    /// Minimize the window to the Dock.
+    Minimize,
     /// Cycle floating / left-half / right-half tiling.
     Split,
     /// Toggle maximized / floating state.
@@ -120,6 +123,8 @@ pub enum HeaderAction {
     None,
     /// Visual hover or press state changed; repaint header.
     Redraw,
+    /// User activated the Minimize window control.
+    Minimize,
     /// User activated the Split window control.
     Split,
     /// User activated the Expand window control.
@@ -128,7 +133,7 @@ pub enum HeaderAction {
     Close,
 }
 
-/// Tracks hover and press state of the three Silica window header controls.
+/// Tracks hover and press state of the four Silica window header controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeaderState {
     /// Control currently under the pointer, if any.
@@ -146,9 +151,20 @@ impl HeaderState {
             Some(HeaderControl::Expand)
         } else if hits.split.contains(x, y) {
             Some(HeaderControl::Split)
+        } else if hits.minimize.contains(x, y) {
+            Some(HeaderControl::Minimize)
         } else {
             None
         }
+    }
+
+    fn to_ui_button(ctrl: Option<HeaderControl>) -> Option<WindowHeaderButton> {
+        ctrl.map(|c| match c {
+            HeaderControl::Minimize => WindowHeaderButton::Minimize,
+            HeaderControl::Split => WindowHeaderButton::Split,
+            HeaderControl::Expand => WindowHeaderButton::Expand,
+            HeaderControl::Close => WindowHeaderButton::Close,
+        })
     }
 
     /// Update hover/press state from a [`UiEvent`] and return any resulting [`HeaderAction`].
@@ -156,10 +172,16 @@ impl HeaderState {
         match ev {
             UiEvent::PointerMove { x, y, .. } => {
                 let next_hover = Self::hit_test(hits, x, y);
-                let next_press = self.pressed.filter(|&p| Some(p) == next_hover);
-                if next_hover != self.hovered || next_press != self.pressed {
+                if next_hover != self.hovered {
                     self.hovered = next_hover;
-                    self.pressed = next_press;
+                    HeaderAction::Redraw
+                } else {
+                    HeaderAction::None
+                }
+            }
+            UiEvent::PointerLeave => {
+                if self.hovered.is_some() {
+                    self.hovered = None;
                     HeaderAction::Redraw
                 } else {
                     HeaderAction::None
@@ -178,8 +200,9 @@ impl HeaderState {
                 let prev = self.pressed.take();
                 self.hovered = Self::hit_test(hits, x, y);
                 if let Some(ctrl) = prev {
-                    if Self::hit_test(hits, x, y) == Some(ctrl) {
+                    if self.hovered == Some(ctrl) {
                         match ctrl {
+                            HeaderControl::Minimize => HeaderAction::Minimize,
                             HeaderControl::Split => HeaderAction::Split,
                             HeaderControl::Expand => HeaderAction::Expand,
                             HeaderControl::Close => HeaderAction::Close,
@@ -309,16 +332,26 @@ impl<'a> RenderCtx<'a> {
         Rect::new(0, hh as i32, self.width, self.height.saturating_sub(hh))
     }
 
-    /// Clear the surface to transparent and fill the 12 px rounded window body
+    /// Corner radius of this window (`0.0` when maximized or tiled, `12.0` when floating).
+    pub const fn corner_radius(&self) -> f32 {
+        if matches!(self.tile, Tile::Floating) { WINDOW_CORNER_RADIUS } else { 0.0 }
+    }
+
+    /// Clear the surface to transparent and fill the window body
     /// with the active theme's `surface_primary` background.
     pub fn clear_window_surface(&mut self) {
         self.canvas.pixels.fill(0);
         let full = Rect::new(0, 0, self.width, self.height);
-        fill_rounded_rect(&mut self.canvas, full, WINDOW_CORNER_RADIUS, self.theme.surface_primary);
+        let r = self.corner_radius();
+        if r == 0.0 {
+            self.canvas.fill_rect(full, self.theme.surface_primary);
+        } else {
+            fill_rounded_rect(&mut self.canvas, full, r, self.theme.surface_primary);
+        }
     }
 
-    /// Draw Silica's 12 px translucent rounded frosted-glass window header with
-    /// interactive hover/press states for the `[split] [expand] [x]` controls.
+    /// Draw Silica's translucent rounded frosted-glass window header with
+    /// interactive hover/press states for the `[min] [split] [expand] [x]` controls.
     ///
     /// Automatically stores the returned [`WindowHeaderHits`] so [`AppWindow`]
     /// handles pointer clicks and A11y actions on the window controls.
@@ -341,32 +374,35 @@ impl<'a> RenderCtx<'a> {
         if hdr_rect.is_empty() {
             return WindowHeaderHits::default();
         }
+        let r = self.corner_radius();
+        let maximized_or_tiled = !matches!(self.tile, Tile::Floating);
 
-        // Pre-tint the top rounded corners so the optical glass panel meets WCAG AA
+        // Pre-tint the top region so the optical glass panel meets WCAG AA
         // contrast in both Daylight Quartz and Dark Prism.
         {
             let mut hdr_clip = self.canvas.with_clip(hdr_rect);
-            let extended_top = Rect::new(0, 0, self.width, hh.saturating_add(12));
-            fill_rounded_rect(&mut hdr_clip, extended_top, WINDOW_CORNER_RADIUS, self.theme.canvas_bg_mid);
+            if r == 0.0 {
+                hdr_clip.fill_rect(hdr_rect, self.theme.canvas_bg_mid);
+            } else {
+                let extended_top = Rect::new(0, 0, self.width, hh.saturating_add(12));
+                fill_rounded_rect(&mut hdr_clip, extended_top, r, self.theme.canvas_bg_mid);
+            }
         }
 
         let mut hdr_a11y = A11yTree::new();
-        let hits = draw_window_header_ex(
-            &mut self.canvas,
-            self.atlas,
-            self.theme,
-            hdr_rect,
+        let pressed_active = self.header_state.pressed.filter(|&p| self.header_state.hovered == Some(p));
+        let opts = WindowHeaderOpts {
             title,
             badge,
             tabs,
             active_tab,
             hovered_tab,
-            self.focused,
-            &mut hdr_a11y,
-        );
-
-        // Paint hover/press pills and re-stroke the hovered/pressed window control icon.
-        draw_control_feedback(&mut self.canvas, self.theme, &hits, self.header_state, self.focused);
+            focused: self.focused,
+            maximized_or_tiled,
+            hovered_btn: HeaderState::to_ui_button(self.header_state.hovered),
+            pressed_btn: HeaderState::to_ui_button(pressed_active),
+        };
+        let hits = draw_window_header_v2(&mut self.canvas, self.atlas, self.theme, hdr_rect, &opts, &mut hdr_a11y);
 
         // Merge header A11y nodes under the window root node (or as roots if none yet).
         let parent_root = self.window_a11y_id;
@@ -389,11 +425,15 @@ impl<'a> RenderCtx<'a> {
         hits
     }
 
-    /// Stroke the crisp 1 px rounded outer hairline border around the entire window.
+    /// Stroke the crisp 1 px outer hairline border around the entire floating window.
     pub fn draw_window_border(&mut self) {
+        let r = self.corner_radius();
+        if r == 0.0 {
+            return;
+        }
         let full = Rect::new(0, 0, self.width, self.height);
         let border = if self.focused { self.theme.accent_primary.with_alpha(150) } else { self.theme.divider_hairline };
-        stroke_rounded_rect(&mut self.canvas, full, WINDOW_CORNER_RADIUS, 1.0, border);
+        stroke_rounded_rect(&mut self.canvas, full, r, 1.0, border);
     }
 }
 
@@ -406,10 +446,13 @@ pub struct EventCtx<'a> {
     tile: Tile,
     grants: &'a Grants,
     header_hits: &'a WindowHeaderHits,
+    surface_client: Option<&'a mut surface::Client<Channel, Handle>>,
+    last_cursor: &'a mut Cursor,
     redraw: bool,
     close_requested: bool,
     tile_request: Option<Tile>,
     badge_update: Option<Option<(String, bool)>>,
+    title_update: Option<String>,
 }
 
 impl<'a> EventCtx<'a> {
@@ -479,6 +522,34 @@ impl<'a> EventCtx<'a> {
     pub fn clear_badge(&mut self) {
         self.badge_update = Some(None);
         self.redraw = true;
+    }
+
+    /// Dynamically update the window title shown in the header and Dock.
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.title_update = Some(title.into());
+        self.redraw = true;
+    }
+
+    /// Set the pointer cursor shape shown while the pointer is over or captured
+    /// by this window (deduplicated against the last requested cursor).
+    pub fn set_cursor(&mut self, cursor: Cursor) {
+        if *self.last_cursor == cursor {
+            return;
+        }
+        *self.last_cursor = cursor;
+        if let Some(surf) = self.surface_client.as_mut() {
+            let _ = surf.set_cursor(cursor);
+        }
+    }
+
+    /// Write UTF-8 text to the focus-gated desktop clipboard.
+    pub fn clipboard_set(&mut self, text: &str) -> bool {
+        self.surface_client.as_mut().is_some_and(|s| s.clipboard_set(text).is_ok())
+    }
+
+    /// Read UTF-8 text from the focus-gated desktop clipboard.
+    pub fn clipboard_get(&mut self) -> Option<String> {
+        self.surface_client.as_mut().and_then(|s| s.clipboard_get().ok().map(|r| String::from(r.text)))
     }
 }
 
@@ -569,6 +640,7 @@ pub struct AppWindow {
     focused: bool,
     dark_theme: bool,
     tile: Tile,
+    last_cursor: Cursor,
     should_exit: bool,
 }
 
@@ -608,6 +680,7 @@ impl AppWindow {
             focused: true,
             dark_theme: initial_dark,
             tile: Tile::Floating,
+            last_cursor: Cursor::Default,
             should_exit: false,
         })
     }
@@ -900,6 +973,10 @@ impl AppWindow {
         match action {
             HeaderAction::None => false,
             HeaderAction::Redraw => true,
+            HeaderAction::Minimize => {
+                self.send_window_action(Tile::Minimized, false);
+                false
+            }
             HeaderAction::Split => {
                 let next = next_split_tile(self.tile);
                 self.send_window_action(next, false);
@@ -914,6 +991,15 @@ impl AppWindow {
                 self.send_window_action(Tile::Floating, true);
                 self.should_exit = true;
                 false
+            }
+        }
+    }
+
+    fn apply_title_update(&mut self, title: String) {
+        if self.config.title != title {
+            self.config.title = title;
+            if let Some(conn) = self.surface.as_mut() {
+                let _ = conn.surface.set_title(&self.config.title, &self.config.app_id);
             }
         }
     }
@@ -992,16 +1078,16 @@ impl AppWindow {
                 _ => {}
             }
 
-            // First check built-in header controls (`split` / `expand` / `close`).
+            // First check built-in header controls (`minimize` / `split` / `expand` / `close`).
             let hdr_act = self.header_state.handle_event(ev, &self.header_hits);
             if hdr_act != HeaderAction::None {
                 dirty |= self.apply_header_action(hdr_act);
-                if matches!(hdr_act, HeaderAction::Split | HeaderAction::Expand | HeaderAction::Close) {
+                if matches!(hdr_act, HeaderAction::Minimize | HeaderAction::Split | HeaderAction::Expand | HeaderAction::Close) {
                     continue;
                 }
             }
 
-            let (app_dirty, ev_redraw, tile_request, close_requested, badge_update) = {
+            let (app_dirty, ev_redraw, tile_request, close_requested, badge_update, title_update) = {
                 let mut ev_ctx = EventCtx {
                     width: self.width,
                     height: self.height,
@@ -1010,16 +1096,22 @@ impl AppWindow {
                     tile: self.tile,
                     grants: &self.grants,
                     header_hits: &self.header_hits,
+                    surface_client: self.surface.as_mut().map(|c| &mut c.surface),
+                    last_cursor: &mut self.last_cursor,
                     redraw: false,
                     close_requested: false,
                     tile_request: None,
                     badge_update: None,
+                    title_update: None,
                 };
                 let app_dirty = app.on_event(ev, &mut ev_ctx);
-                (app_dirty, ev_ctx.redraw, ev_ctx.tile_request, ev_ctx.close_requested, ev_ctx.badge_update)
+                (app_dirty, ev_ctx.redraw, ev_ctx.tile_request, ev_ctx.close_requested, ev_ctx.badge_update, ev_ctx.title_update)
             };
             if let Some(badge) = badge_update {
                 self.config.header_badge = badge;
+            }
+            if let Some(title) = title_update {
+                self.apply_title_update(title);
             }
             dirty |= app_dirty || ev_redraw;
             if let Some(req_tile) = tile_request {
@@ -1070,6 +1162,7 @@ impl AppWindow {
                 };
                 let mut follow_up = HeaderAction::None;
                 let mut badge_update: Option<Option<(String, bool)>> = None;
+                let mut title_update: Option<String> = None;
                 let mut tile_request: Option<Tile> = None;
                 let res: Result<a11y::PerformReply, A11yError> = match self.a11y.find(req.node_id) {
                     None => Err(A11yError::UnknownNode),
@@ -1085,15 +1178,22 @@ impl AppWindow {
                                 tile: self.tile,
                                 grants: &self.grants,
                                 header_hits: &self.header_hits,
+                                surface_client: self.surface.as_mut().map(|c| &mut c.surface),
+                                last_cursor: &mut self.last_cursor,
                                 redraw: false,
                                 close_requested: false,
                                 tile_request: None,
                                 badge_update: None,
+                                title_update: None,
                             };
                             let _ = app.on_a11y_action(req.node_id, A11yAction::Focus, &mut ev_ctx);
                             badge_update = ev_ctx.badge_update;
+                            title_update = ev_ctx.title_update;
                             tile_request = ev_ctx.tile_request;
                             follow_up = if ev_ctx.close_requested { HeaderAction::Close } else { HeaderAction::Redraw };
+                            Ok(a11y::PerformReply {})
+                        } else if req.action == A11yAction::Activate && name == "Minimize Window" {
+                            follow_up = HeaderAction::Minimize;
                             Ok(a11y::PerformReply {})
                         } else if req.action == A11yAction::Activate && name == "Tile Window" {
                             follow_up = HeaderAction::Split;
@@ -1113,13 +1213,17 @@ impl AppWindow {
                                 tile: self.tile,
                                 grants: &self.grants,
                                 header_hits: &self.header_hits,
+                                surface_client: self.surface.as_mut().map(|c| &mut c.surface),
+                                last_cursor: &mut self.last_cursor,
                                 redraw: false,
                                 close_requested: false,
                                 tile_request: None,
                                 badge_update: None,
+                                title_update: None,
                             };
                             if app.on_a11y_action(req.node_id, req.action, &mut ev_ctx) {
                                 badge_update = ev_ctx.badge_update;
+                                title_update = ev_ctx.title_update;
                                 tile_request = ev_ctx.tile_request;
                                 follow_up = if ev_ctx.close_requested { HeaderAction::Close } else { HeaderAction::Redraw };
                                 Ok(a11y::PerformReply {})
@@ -1131,6 +1235,9 @@ impl AppWindow {
                 };
                 if let Some(badge) = badge_update {
                     self.config.header_badge = badge;
+                }
+                if let Some(title) = title_update {
+                    self.apply_title_update(title);
                 }
                 if let Some(req_tile) = tile_request {
                     self.send_window_action(req_tile, false);
@@ -1159,7 +1266,7 @@ impl AppWindow {
         }
         let custom = bits & !(silica_rt::END | SIG_COMPOSITOR_RESTART | SIG_SURFACE_EVENTS);
         if custom != 0 && !self.should_exit {
-            let (app_dirty, ev_redraw, tile_request, close_requested, badge_update) = {
+            let (app_dirty, ev_redraw, tile_request, close_requested, badge_update, title_update) = {
                 let mut ev_ctx = EventCtx {
                     width: self.width,
                     height: self.height,
@@ -1168,16 +1275,22 @@ impl AppWindow {
                     tile: self.tile,
                     grants: &self.grants,
                     header_hits: &self.header_hits,
+                    surface_client: self.surface.as_mut().map(|c| &mut c.surface),
+                    last_cursor: &mut self.last_cursor,
                     redraw: false,
                     close_requested: false,
                     tile_request: None,
                     badge_update: None,
+                    title_update: None,
                 };
                 let app_dirty = app.on_signal(custom, &mut ev_ctx);
-                (app_dirty, ev_ctx.redraw, ev_ctx.tile_request, ev_ctx.close_requested, ev_ctx.badge_update)
+                (app_dirty, ev_ctx.redraw, ev_ctx.tile_request, ev_ctx.close_requested, ev_ctx.badge_update, ev_ctx.title_update)
             };
             if let Some(badge) = badge_update {
                 self.config.header_badge = badge;
+            }
+            if let Some(title) = title_update {
+                self.apply_title_update(title);
             }
             if let Some(req_tile) = tile_request {
                 self.send_window_action(req_tile, false);
@@ -1209,32 +1322,6 @@ pub fn run_app_with_config<A: App>(config: WindowConfig, info: &ProcessInfo, mut
     match AppWindow::open_with_info(config, info) {
         Ok(win) => win.run(&mut app),
         Err(_) => 1,
-    }
-}
-
-fn draw_control_feedback(canvas: &mut Canvas<'_>, th: &Theme, hits: &WindowHeaderHits, state: HeaderState, focused: bool) {
-    let controls = [
-        (HeaderControl::Split, hits.split, Icon::Split, false),
-        (HeaderControl::Expand, hits.expand, Icon::Expand, false),
-        (HeaderControl::Close, hits.close, Icon::Close, true),
-    ];
-    for (ctrl, rect, icon, is_close) in controls {
-        let is_pressed = state.pressed == Some(ctrl);
-        let is_hovered = state.hovered == Some(ctrl);
-        if !is_hovered && !is_pressed {
-            continue;
-        }
-        let (fill, fg) = if is_close {
-            let alpha = if is_pressed { 220 } else { 48 };
-            let icon_fg = if is_pressed { th.surface_primary } else { th.status_danger };
-            (th.status_danger.with_alpha(alpha), icon_fg)
-        } else if is_pressed {
-            (th.accent_primary.with_alpha(56), th.accent_primary)
-        } else {
-            (th.surface_elevated.with_alpha(200), if focused { th.text_primary } else { th.text_secondary })
-        };
-        fill_rounded_rect(canvas, rect, 6.0, fill);
-        draw_icon(canvas, icon, rect.inset(5), fg);
     }
 }
 

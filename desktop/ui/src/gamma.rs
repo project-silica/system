@@ -51,11 +51,14 @@ const fn build_lin_to_srgb() -> [u8; 4096] {
     lut
 }
 
-/// Apply a subtle 1-LSB ordered Bayer dither offset at pixel `(x, y)` to prevent
+/// Apply a subtle zero-DC-bias ±1-LSB ordered Bayer dither offset at pixel `(x, y)` to prevent
 /// 8-bit banding on gradients and optical glass washes.
 #[inline]
 pub fn dither_bgra(px: u32, x: i32, y: i32) -> u32 {
-    let d = BAYER4[(y as usize) & 3][(x as usize) & 3] >> 2; // -2..=1
+    // BAYER4 spans -8..=7 (mean -0.5). Adding +4 before arithmetic shift >> 3 maps:
+    // -8..-5 -> -1 (4 entries), -4..=3 -> 0 (8 entries), 4..=7 -> +1 (4 entries).
+    // Exact 0.0 DC bias and strictly symmetric ±1 LSB around 0.
+    let d = (BAYER4[(y as usize) & 3][(x as usize) & 3] + 4) >> 3;
     let b = ((px & 0xFF) as i32 + d as i32).clamp(0, 255) as u32;
     let g = (((px >> 8) & 0xFF) as i32 + d as i32).clamp(0, 255) as u32;
     let r = (((px >> 16) & 0xFF) as i32 + d as i32).clamp(0, 255) as u32;
@@ -132,16 +135,18 @@ impl Rect {
     /// Empty rectangle at origin.
     pub const EMPTY: Self = Self { x: 0, y: 0, w: 0, h: 0 };
 
-    /// Right edge (`x + w`, saturating).
+    /// Right edge (`x + w`, saturating without `u32 -> i32` wrap).
     #[inline]
     pub const fn right(self) -> i32 {
-        self.x.saturating_add(self.w as i32)
+        let w_i = if self.w > i32::MAX as u32 { i32::MAX } else { self.w as i32 };
+        self.x.saturating_add(w_i)
     }
 
-    /// Bottom edge (`y + h`, saturating).
+    /// Bottom edge (`y + h`, saturating without `u32 -> i32` wrap).
     #[inline]
     pub const fn bottom(self) -> i32 {
-        self.y.saturating_add(self.h as i32)
+        let h_i = if self.h > i32::MAX as u32 { i32::MAX } else { self.h as i32 };
+        self.y.saturating_add(h_i)
     }
 
     /// Whether the rectangle has zero area.
@@ -261,7 +266,7 @@ impl<'a> Canvas<'a> {
 
     /// Fill `rect` with an opaque color (ignoring alpha; use [`blend_rect`](Self::blend_rect) for alpha).
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
-        let r = rect.intersect(self.clip);
+        let r = rect.intersect(self.clip).intersect(self.bounds());
         if r.is_empty() {
             return;
         }
@@ -284,7 +289,7 @@ impl<'a> Canvas<'a> {
             self.fill_rect(rect, color);
             return;
         }
-        let r = rect.intersect(self.clip);
+        let r = rect.intersect(self.clip).intersect(self.bounds());
         if r.is_empty() {
             return;
         }
@@ -312,7 +317,7 @@ impl<'a> Canvas<'a> {
         if src_w == 0 || src_h == 0 || src_stride == 0 {
             return;
         }
-        let dst_rect = Rect::new(dst_x, dst_y, src_w, src_h).intersect(self.clip);
+        let dst_rect = Rect::new(dst_x, dst_y, src_w, src_h).intersect(self.clip).intersect(self.bounds());
         if dst_rect.is_empty() {
             return;
         }

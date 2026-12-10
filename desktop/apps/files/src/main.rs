@@ -4,11 +4,12 @@
 //! - Horizontal scope tabs (`Home Vault`, `Documents`, `USB Drive`) in a 68 px
 //!   frosted-glass window header strip (`set_glass_regions([0, 0, w, 68])`).
 //! - Live `silica.fs.Volumes` -> `silica.fs.Directory` -> `silica.fs.File`
-//!   browsing and atomic save with explicit `File::sync()` + `Directory::sync()`.
-//! - Graceful mid-run capability revocation (`TransportError::Revoked` transitions
-//!   immediately to the `"Access Revoked"` banner without panicking).
-//! - Full `silica.ui.A11y` endpoint, compositor restart reconnection (`slots::EVENTS`
-//!   bit 0), and strictly zero idle wakeups (`Wait::Forever`).
+//!   browsing, folder creation/deletion, and atomic save with explicit
+//!   `File::sync()` + `Directory::sync()`.
+//! - Focus-gated system clipboard (`clipboard_set` / `clipboard_get`), cursor
+//!   shape sync (`set_cursor`), graceful mid-run capability revocation,
+//!   full `silica.ui.A11y` endpoint, compositor restart reconnection, and
+//!   strictly zero idle wakeups (`Wait::Forever`).
 //!
 //! Grants received from `sessiond` (`silica_rt::slots::FIRST_GRANT + n`):
 //! - `0`: `silica.ui.Compositor` (`surface`)
@@ -33,7 +34,7 @@ use silica_protocols::session::manager as session_mgr;
 use silica_protocols::ui::a11y;
 use silica_protocols::ui::compositor::{self, SurfaceRole};
 use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
-use silica_protocols::ui::surface::{self, Rect as WireRect, Tile};
+use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
 use silica_rt::mem::{self, OwnedObject, SharedMemory};
 use silica_rt::ring;
@@ -72,6 +73,13 @@ const FILE_RW_RIGHTS: u32 = (1 << 0) | (1 << 1);
 /// Chunk size for inline `File::read` / `File::write` calls (`<= 4096` protocol limit).
 const FILE_CHUNK_BYTES: usize = 3584;
 
+/// Maximum UTF-8 bytes accepted by `silica.ui.Surface::clipboard_set`.
+const MAX_CLIPBOARD_BYTES: usize = 4096;
+
+/// Upper surface resize clamp matching `silica-sdk` (`3840x2160`).
+const MAX_SURFACE_W: u32 = 3840;
+const MAX_SURFACE_H: u32 = 2160;
+
 type VolumesClient = volumes::Client<Channel, Handle>;
 type DirClient = dir::Client<Channel, Handle>;
 type FileClient = file::Client<Channel, Handle>;
@@ -89,13 +97,29 @@ fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
-fn tile_from_raw(raw: u32) -> Tile {
+const fn tile_from_raw(raw: u32) -> Tile {
     match raw {
         2 => Tile::Left,
         3 => Tile::Right,
         4 => Tile::Maximized,
+        5 => Tile::Minimized,
         _ => Tile::Floating,
     }
+}
+
+const fn is_maximized_or_tiled(tile: Tile) -> bool {
+    matches!(tile, Tile::Left | Tile::Right | Tile::Maximized)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
 }
 
 fn format_label(fmt: Format, read_only: bool) -> &'static str {
@@ -122,6 +146,7 @@ struct ActiveSurface {
     surface: surface::Client<Channel, Handle>,
     width: u32,
     height: u32,
+    last_cursor: Cursor,
     pixels_mem: SharedMemory,
     _event_ring_mem: SharedMemory,
     events_consumer: ring::Consumer<RECORD_SIZE>,
@@ -213,6 +238,7 @@ impl FilesApp {
             self.focused = att.configure.focused;
             self.theme = if att.configure.dark_theme { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
             self.tile = att.configure.tile;
+            self.state.set_maximized_or_tiled(is_maximized_or_tiled(self.tile));
             if att.configure.width >= 240 && att.configure.height >= 200 {
                 let (cw, ch) = clamp_surface_dims(att.configure.width, att.configure.height, 0);
                 w = cw;
@@ -249,6 +275,7 @@ impl FilesApp {
             surface,
             width: w,
             height: h,
+            last_cursor: Cursor::Default,
             pixels_mem,
             _event_ring_mem: event_ring_mem,
             events_consumer,
@@ -258,7 +285,8 @@ impl FilesApp {
         self.render_and_commit();
     }
 
-    /// Resize the surface pixel buffers safely if memory permits, updating `glass_regions`.
+    /// Resize the surface pixel buffers safely without shrinking `render_buf` before `attach`
+    /// succeeds, eliminating buffer-size mismatch panics.
     fn resize_surface(&mut self, req_w: u32, req_h: u32) {
         let Some(active) = self.surface.as_mut() else {
             return;
@@ -270,54 +298,124 @@ impl FilesApp {
             return;
         }
 
-        let new_px_count = (w as usize).saturating_mul(h as usize);
-        let need_bits = new_px_count.saturating_mul(4).next_power_of_two().trailing_zeros().max(12) as u8;
+        let Some(new_px_count) = (w as usize).checked_mul(h as usize) else {
+            return;
+        };
+        let Some(byte_len) = new_px_count.checked_mul(4) else {
+            return;
+        };
+        let need_bits = byte_len.next_power_of_two().trailing_zeros().max(12) as u8;
         let need_shm_bytes = 1u64 << need_bits;
+        let old_px = (active.width as usize).saturating_mul(active.height as usize);
 
-        // Free old CPU render buffer first so large resizes (e.g. maximize to 1280x720 / 1920x1080)
-        // never hold both old and new backing buffers simultaneously.
-        active.render_buf = Vec::new();
-        let _ = mem::trim();
-
-        if need_shm_bytes > cur_shm_bytes {
-            let Ok(new_mem) = SharedMemory::new(need_bits) else {
-                // Restore render_buf at old dimensions so the window stays live.
-                let old_px = (active.width as usize).saturating_mul(active.height as usize);
-                if active.render_buf.try_reserve_exact(old_px).is_ok() {
+        if need_shm_bytes <= cur_shm_bytes {
+            // Existing SHM already fits: attach FIRST before resizing render_buf!
+            let Some(ro_pixels) = derive_handle(active.pixels_mem.frame(), Rights::READ, 0) else {
+                return;
+            };
+            if active.surface.attach(ro_pixels, w, h, w).is_err() {
+                return;
+            }
+            if new_px_count > active.render_buf.len() {
+                #[allow(clippy::slow_vector_initialization)]
+                let mut next_buf = Vec::new();
+                if next_buf.try_reserve_exact(new_px_count).is_ok() {
+                    next_buf.resize(new_px_count, 0u32);
+                    active.render_buf = next_buf;
+                } else {
+                    active.render_buf = Vec::new();
+                    let _ = mem::trim();
+                    if active.render_buf.try_reserve_exact(new_px_count).is_err() {
+                        if active.render_buf.try_reserve_exact(old_px).is_ok() {
+                            active.render_buf.resize(old_px, 0u32);
+                        }
+                        if let Some(old_ro) = derive_handle(active.pixels_mem.frame(), Rights::READ, 0) {
+                            let _ = active.surface.attach(old_ro, active.width, active.height, active.width);
+                        }
+                        return;
+                    }
+                    active.render_buf.resize(new_px_count, 0u32);
+                }
+            } else {
+                active.render_buf.truncate(new_px_count);
+            }
+        } else {
+            // Need larger SHM: keep old SHM intact until `attach` succeeds.
+            let mut new_mem = match SharedMemory::new(need_bits) {
+                Ok(m) => m,
+                Err(_) => {
+                    active.render_buf = Vec::new();
+                    let _ = mem::trim();
+                    match SharedMemory::new(need_bits) {
+                        Ok(m) => m,
+                        Err(_) => {
+                            if active.render_buf.try_reserve_exact(old_px).is_ok() {
+                                active.render_buf.resize(old_px, 0u32);
+                            }
+                            return;
+                        }
+                    }
+                }
+            };
+            let Some(ro_pixels) = derive_handle(new_mem.frame(), Rights::READ, 0) else {
+                drop(new_mem);
+                if active.render_buf.len() < old_px && active.render_buf.try_reserve_exact(old_px).is_ok() {
                     active.render_buf.resize(old_px, 0u32);
                 }
                 return;
             };
-            active.pixels_mem = new_mem;
-            let _ = mem::trim();
-        }
-
-        if active.render_buf.try_reserve_exact(new_px_count).is_err() {
-            let old_px = (active.width as usize).saturating_mul(active.height as usize);
-            if active.render_buf.try_reserve_exact(old_px).is_ok() {
-                active.render_buf.resize(old_px, 0u32);
+            if active.surface.attach(ro_pixels, w, h, w).is_err() {
+                drop(new_mem);
+                if active.render_buf.len() < old_px && active.render_buf.try_reserve_exact(old_px).is_ok() {
+                    active.render_buf.resize(old_px, 0u32);
+                }
+                return;
             }
-            return;
-        }
-        active.render_buf.resize(new_px_count, 0u32);
+            core::mem::swap(&mut active.pixels_mem, &mut new_mem);
+            drop(new_mem);
+            let _ = mem::trim();
 
-        let Some(ro_pixels) = derive_handle(active.pixels_mem.frame(), Rights::READ, 0) else {
-            return;
-        };
-        if active.surface.attach(ro_pixels, w, h, w).is_err() {
-            return;
+            if active.render_buf.len() != new_px_count {
+                active.render_buf = Vec::new();
+                let _ = mem::trim();
+                if active.render_buf.try_reserve_exact(new_px_count).is_err() {
+                    if active.render_buf.try_reserve_exact(old_px).is_ok() {
+                        active.render_buf.resize(old_px, 0u32);
+                    }
+                    if let Some(old_ro) = derive_handle(active.pixels_mem.frame(), Rights::READ, 0) {
+                        let _ = active.surface.attach(old_ro, active.width, active.height, active.width);
+                    }
+                    return;
+                }
+                active.render_buf.resize(new_px_count, 0u32);
+            }
         }
+
         let glass = [WireRect { x: 0, y: 0, width: w, height: HEADER_HEIGHT.min(h) }];
         let _ = active.surface.set_glass_regions(Array::new(&glass));
-
         active.width = w;
         active.height = h;
+    }
+
+    /// Push cursor shape update to compositor only when it changed.
+    fn sync_cursor(&mut self) {
+        let desired = self.state.desired_cursor();
+        if let Some(active) = self.surface.as_mut()
+            && active.last_cursor != desired
+            && active.surface.set_cursor(desired).is_ok()
+        {
+            active.last_cursor = desired;
+        }
     }
 
     /// Render the UI into the client pixel buffer and commit damage to the compositor.
     fn render_and_commit(&mut self) {
         let mut peer_gone = false;
         if let Some(active) = self.surface.as_mut() {
+            let need_px = (active.width as usize).saturating_mul(active.height as usize);
+            if active.render_buf.len() < need_px {
+                return;
+            }
             let mut canvas = Canvas::new(&mut active.render_buf, active.width, active.height, active.width);
             self.state.render(&mut canvas, &mut self.atlas, self.theme, self.focused, &mut self.a11y);
             let full = Rect::new(0, 0, active.width, active.height);
@@ -352,7 +450,8 @@ impl FilesApp {
             }
             Err(_) => {
                 self.dir_read_only = true;
-                self.dir_volume_label = String::from("No mounted data volume");
+                self.dir_volume_label =
+                    if tab_idx == 2 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
                 self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
                 return;
             }
@@ -364,25 +463,24 @@ impl FilesApp {
         if candidates.is_empty() {
             self.dir_read_only = true;
             self.dir_volume_label =
-                if tab_idx == 2 { String::from("No USB drive mounted") } else { String::from("No mounted data volume") };
+                if tab_idx == 2 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
             self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
             return;
         }
 
         let chosen = match tab_idx {
-            // USB Drive tab: prefer FAT / exFAT volume (or secondary volume when multiple exist).
-            2 => candidates
-                .iter()
-                .find(|(_, _, _, fmt)| matches!(fmt, Format::Fat | Format::Exfat))
-                .or_else(|| candidates.get(1))
-                .or_else(|| candidates.first())
-                .copied(),
+            // USB Drive tab: ONLY match removable FAT/exFAT or a secondary mounted volume.
+            // NEVER silently fall back to candidates.first() (Home Vault)!
+            2 => candidates.iter().find(|(_, _, _, fmt)| matches!(fmt, Format::Fat | Format::Exfat)).or_else(|| candidates.get(1)).copied(),
             // Home Vault & Documents tabs: prefer primary writable volume.
             _ => candidates.iter().find(|(_, _, _, fmt)| !format_is_readonly(*fmt)).or_else(|| candidates.first()).copied(),
         };
 
         let Some((device, whole, _, fmt)) = chosen else {
-            self.state.set_entries(Vec::new(), false, true, "No mounted data volume");
+            self.dir_read_only = true;
+            self.dir_volume_label =
+                if tab_idx == 2 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
+            self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
             return;
         };
 
@@ -419,27 +517,41 @@ impl FilesApp {
         self.dir_read_only = read_only;
         self.dir_volume_label = String::from(format_label(fmt, read_only));
 
-        // On the "Documents" tab, enter a `Documents` / `documents` directory if present.
+        // On the "Documents" tab, enter `Documents` / `documents` and sync `path_segments` with `dir_stack`.
+        // If missing, do NOT silently duplicate Home Vault entries under the Documents tab!
         if tab_idx == 1 {
             let sub_rights = if read_only { DIR_RO_RIGHTS } else { DIR_RW_RIGHTS };
-            let sub = root_dir.open_dir("Documents", sub_rights).or_else(|_| root_dir.open_dir("documents", sub_rights));
-            match sub {
-                Ok(rep) => {
-                    self.dir_stack.push(root_dir);
-                    self.dir_stack.push(DirClient::from(Channel::owned_within(rep.dir, CALL_LIMIT_NS)));
-                }
+            let sub = match root_dir.open_dir("Documents", sub_rights) {
+                Ok(rep) => Ok(("Documents", rep.dir)),
                 Err(CallError::Transport(TransportError::Revoked)) => {
                     self.on_revoked();
                     return;
                 }
-                Err(_) => {
+                Err(_) => match root_dir.open_dir("documents", sub_rights) {
+                    Ok(rep) => Ok(("documents", rep.dir)),
+                    Err(CallError::Transport(TransportError::Revoked)) => {
+                        self.on_revoked();
+                        return;
+                    }
+                    Err(_) => Err(()),
+                },
+            };
+            match sub {
+                Ok((sub_name, sub_ep)) => {
                     self.dir_stack.push(root_dir);
+                    self.dir_stack.push(DirClient::from(Channel::owned_within(sub_ep, CALL_LIMIT_NS)));
+                    self.state.push_dir(sub_name);
+                    self.refresh_active_dir();
+                }
+                Err(()) => {
+                    self.state.set_entries(Vec::new(), true, read_only, self.dir_volume_label.clone());
+                    self.state.set_notice(Some(String::from("No Documents folder found on volume")));
                 }
             }
-        } else {
-            self.dir_stack.push(root_dir);
+            return;
         }
 
+        self.dir_stack.push(root_dir);
         self.refresh_active_dir();
     }
 
@@ -525,7 +637,65 @@ impl FilesApp {
         }
     }
 
+    /// Create a new subdirectory `name` and durably sync the parent directory.
+    fn create_subdir(&mut self, name: &str) {
+        if self.state.is_revoked() {
+            return;
+        }
+        let Some(active_dir) = self.dir_stack.last_mut() else {
+            self.state.set_notice(Some(String::from("No mounted data volume")));
+            return;
+        };
+        if self.dir_read_only {
+            self.state.set_notice(Some(String::from("Volume is read-only")));
+            return;
+        }
+        match active_dir.create_dir(name) {
+            Ok(_) => {
+                let _ = active_dir.sync();
+                self.refresh_active_dir();
+            }
+            Err(CallError::Transport(TransportError::Revoked)) => self.on_revoked(),
+            Err(CallError::Error(DirError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => {
+                self.dir_read_only = true;
+                self.state.set_notice(Some(String::from("Volume is read-only")));
+            }
+            Err(_) => self.state.set_notice(Some(format!("Could not create folder '{name}'"))),
+        }
+    }
+
+    /// Remove a file or empty directory `name` and durably sync the parent directory.
+    fn delete_entry(&mut self, name: &str) {
+        if self.state.is_revoked() {
+            return;
+        }
+        let Some(active_dir) = self.dir_stack.last_mut() else {
+            self.state.set_notice(Some(String::from("No mounted data volume")));
+            return;
+        };
+        if self.dir_read_only {
+            self.state.set_notice(Some(String::from("Volume is read-only")));
+            return;
+        }
+        match active_dir.unlink(name) {
+            Ok(_) => {
+                let _ = active_dir.sync();
+                self.refresh_active_dir();
+            }
+            Err(CallError::Transport(TransportError::Revoked)) => self.on_revoked(),
+            Err(CallError::Error(DirError::NotEmpty)) => {
+                self.state.set_notice(Some(format!("Cannot delete '{name}': folder is not empty")));
+            }
+            Err(CallError::Error(DirError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => {
+                self.dir_read_only = true;
+                self.state.set_notice(Some(String::from("Volume is read-only")));
+            }
+            Err(_) => self.state.set_notice(Some(format!("Could not delete '{name}'"))),
+        }
+    }
+
     /// Load a text file from the active directory into the built-in lightweight document editor.
+    /// Files exceeding `MAX_DOC_BYTES` or containing NUL bytes open read-only to prevent silent corruption.
     fn load_file(&mut self, name: &str) {
         if self.state.is_revoked() {
             return;
@@ -547,13 +717,16 @@ impl FilesApp {
             }
         };
 
-        let file_size = match f.stat() {
-            Ok(rep) => (rep.stat.size as usize).min(MAX_DOC_BYTES),
+        let (file_size, mut truncated) = match f.stat() {
+            Ok(rep) => {
+                let sz = rep.stat.size;
+                (usize::try_from(sz).unwrap_or(MAX_DOC_BYTES).min(MAX_DOC_BYTES), sz > MAX_DOC_BYTES as u64)
+            }
             Err(CallError::Transport(TransportError::Revoked)) => {
                 self.on_revoked();
                 return;
             }
-            Err(_) => MAX_DOC_BYTES,
+            Err(_) => (MAX_DOC_BYTES, false),
         };
 
         let mut bytes = Vec::with_capacity(file_size.min(4096));
@@ -577,8 +750,33 @@ impl FilesApp {
             }
         }
 
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        self.state.open_editor(name, text);
+        // If `stat()` was unavailable and we filled MAX_DOC_BYTES, probe 1 extra byte to catch truncation.
+        if !truncated
+            && bytes.len() == MAX_DOC_BYTES
+            && let Ok(probe) = f.read(MAX_DOC_BYTES as u64, 1)
+            && !probe.data.is_empty()
+        {
+            truncated = true;
+        }
+
+        let has_nul = bytes.contains(&0);
+        if has_nul {
+            let text: String = String::from_utf8_lossy(&bytes).chars().map(|c| if c == '\0' { '\u{FFFD}' } else { c }).collect();
+            self.state.open_editor_read_only(name, text, "Read-only: binary file (contains NUL bytes)");
+        } else if truncated {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            self.state.open_editor_read_only(
+                name,
+                text,
+                format!("Read-only: file exceeds {} KiB editor limit (truncated preview)", MAX_DOC_BYTES / 1024),
+            );
+        } else if self.dir_read_only {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            self.state.open_editor_read_only(name, text, "Read-only: mounted volume is read-only");
+        } else {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            self.state.open_editor(name, text);
+        }
     }
 
     /// Write `content` atomically to `name` in the active mounted `Directory`, explicitly calling
@@ -645,6 +843,28 @@ impl FilesApp {
             FilesCommand::SaveDocument { name, content } => {
                 self.save_document(&name, &content);
             }
+            FilesCommand::CreateDir(name) => {
+                self.create_subdir(&name);
+            }
+            FilesCommand::DeleteEntry(name) => {
+                self.delete_entry(&name);
+            }
+            FilesCommand::ClipboardSet(text) => {
+                if let Some(active) = self.surface.as_mut() {
+                    let clip = truncate_utf8(&text, MAX_CLIPBOARD_BYTES);
+                    let _ = active.surface.clipboard_set(clip);
+                }
+            }
+            FilesCommand::ClipboardGet => {
+                let pasted = if let Some(active) = self.surface.as_mut() {
+                    active.surface.clipboard_get().ok().map(|rep| String::from(rep.text))
+                } else {
+                    None
+                };
+                if let Some(text) = pasted {
+                    let _ = self.state.paste_text(&text);
+                }
+            }
             FilesCommand::Refresh => {
                 if self.dir_stack.is_empty() {
                     self.mount_tab_volume(self.state.active_tab());
@@ -652,13 +872,20 @@ impl FilesApp {
                     self.refresh_active_dir();
                 }
             }
+            FilesCommand::WindowMinimize => {
+                self.tile = Tile::Minimized;
+                if let Some(active) = self.surface.as_mut() {
+                    let _ = active.surface.request_action(Tile::Minimized, false);
+                }
+            }
             FilesCommand::WindowTile => {
                 let next = match self.tile {
-                    Tile::Floating => Tile::Left,
+                    Tile::Floating | Tile::Minimized => Tile::Left,
                     Tile::Left => Tile::Right,
                     Tile::Right | Tile::Maximized | Tile::Unknown(_) => Tile::Floating,
                 };
                 self.tile = next;
+                self.state.set_maximized_or_tiled(is_maximized_or_tiled(next));
                 if let Some(active) = self.surface.as_mut() {
                     let _ = active.surface.request_action(next, false);
                 }
@@ -666,6 +893,7 @@ impl FilesApp {
             FilesCommand::WindowExpand => {
                 let next = if self.tile == Tile::Maximized { Tile::Floating } else { Tile::Maximized };
                 self.tile = next;
+                self.state.set_maximized_or_tiled(is_maximized_or_tiled(next));
                 if let Some(active) = self.surface.as_mut() {
                     let _ = active.surface.request_action(next, false);
                 }
@@ -702,12 +930,19 @@ impl FilesApp {
             }
         }
 
+        let now_ns = silica_rt::clock().now();
         let mut needs_redraw = false;
         for ev in events {
             match ev {
                 UiEvent::Focus { focused } => {
                     if self.focused != focused {
                         self.focused = focused;
+                        needs_redraw = true;
+                    }
+                    let (dirty, cmd) = self.state.handle_event_at(ev, now_ns);
+                    needs_redraw |= dirty;
+                    if cmd != FilesCommand::None {
+                        self.execute_command(cmd);
                         needs_redraw = true;
                     }
                 }
@@ -725,6 +960,7 @@ impl FilesApp {
                     self.focused = next_focus;
                     self.theme = next_theme;
                     self.tile = next_tile;
+                    self.state.set_maximized_or_tiled(is_maximized_or_tiled(next_tile));
                     if width >= 240 && height >= 200 {
                         self.resize_surface(width, height);
                     }
@@ -734,7 +970,7 @@ impl FilesApp {
                     self.execute_command(FilesCommand::WindowClose);
                 }
                 other => {
-                    let (dirty, cmd) = self.state.handle_event(other);
+                    let (dirty, cmd) = self.state.handle_event_at(other, now_ns);
                     if dirty {
                         needs_redraw = true;
                     }
@@ -745,6 +981,8 @@ impl FilesApp {
                 }
             }
         }
+
+        self.sync_cursor();
 
         if needs_redraw {
             self.render_and_commit();
@@ -821,7 +1059,10 @@ fn write_all_and_sync(f: &mut FileClient, data: &[u8]) -> SaveOutcome {
         let end = (off + FILE_CHUNK_BYTES).min(data.len());
         match f.write(off as u64, &data[off..end]) {
             Ok(rep) => {
-                let wrote = (rep.written as usize).max(1);
+                let wrote = rep.written as usize;
+                if wrote == 0 {
+                    return SaveOutcome::Failed("file write made no progress");
+                }
                 off = off.saturating_add(wrote);
             }
             Err(CallError::Transport(TransportError::Revoked)) => return SaveOutcome::Revoked,
@@ -924,8 +1165,8 @@ fn save_direct_and_sync(dir: &mut DirClient, name: &str, data: &[u8]) -> SaveOut
 /// Clamp requested surface dimensions so the `SharedMemory` frame + render buffer fit safely
 /// inside the app's remaining Untyped memory budget (never OOMing on maximize).
 fn clamp_surface_dims(req_w: u32, req_h: u32, reclaimable_bytes: u64) -> (u32, u32) {
-    let mut w = req_w.clamp(320, 1920);
-    let mut h = req_h.clamp(240, 1200);
+    let mut w = req_w.clamp(320, MAX_SURFACE_W);
+    let mut h = req_h.clamp(240, MAX_SURFACE_H);
     let budget = mem::available().saturating_add(reclaimable_bytes);
     loop {
         let px_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
@@ -939,8 +1180,8 @@ fn clamp_surface_dims(req_w: u32, req_h: u32, reclaimable_bytes: u64) -> (u32, u
 }
 
 fn alloc_pixel_buffers(w: u32, h: u32) -> Option<(SharedMemory, Vec<u32>)> {
-    let px_count = (w as usize).saturating_mul(h as usize);
-    let byte_len = px_count.saturating_mul(4);
+    let px_count = (w as usize).checked_mul(h as usize)?;
+    let byte_len = px_count.checked_mul(4)?;
     let bits = byte_len.next_power_of_two().trailing_zeros().max(12) as u8;
     let shm = SharedMemory::new(bits).ok()?;
     let mut buf = Vec::new();

@@ -4,9 +4,10 @@
 //! synchronization, command history, control-character sanitization via
 //! `silica_rt::text::printable`, interactive Silica shell commands backed by
 //! injected `silica.system.Manager` & `silica.session.Manager` telemetry,
-//! keyboard/pointer event handling, frosted-glass single-row window chrome +
-//! high-contrast ink rendering (`silica-ui`), and full `silica.ui.A11y` tree
-//! publication.
+//! real `silica-ui` widgets (`ScrollbarState`, `ButtonState`, `ContextMenuState`),
+//! click-and-drag text selection + focus-gated clipboard (`Ctrl+Shift+C`/`V`),
+//! frosted-glass single-row window chrome (`draw_window_header_v2`) + high-contrast
+//! ink rendering, and full `silica.ui.A11y` tree publication.
 //!
 //! Strictly `#![no_std]` and `#![forbid(unsafe_code)]` with zero kernel
 //! syscalls so the entire engine and renderer are tested directly on the host.
@@ -22,24 +23,31 @@ use core::fmt::Write as _;
 
 use console_grid::Grid;
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
+use silica_protocols::ui::surface::Cursor;
 use silica_rt::text::printable;
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_FOCUS, ACTION_SCROLL_DOWN, ACTION_SCROLL_UP, Role, STATE_FOCUSED};
-use silica_ui::chrome::{WindowHeaderHits, draw_window_header};
+use silica_ui::chrome::{WINDOW_HEADER_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
 use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
-use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, measure_text};
+use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text, measure_text, x_for_char_index};
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{Color, DARK_PRISM, ThemeKind, theme};
+use silica_ui::widgets::{
+    ButtonState, ContextMenuEvent, ContextMenuItem, ContextMenuLayout, ContextMenuState, ScrollbarEvent, ScrollbarState, draw_context_menu,
+    draw_scrollbar,
+};
 
 /// Default logical window width in pixels.
 pub const DEFAULT_WIDTH: u32 = 640;
 /// Default logical window height in pixels.
 pub const DEFAULT_HEIGHT: u32 = 420;
-/// Single-row frosted-glass header height in pixels (`36 px` per M6 design system).
-pub const HEADER_HEIGHT: u32 = 36;
+/// Single-row frosted-glass header height in pixels (`36 px` matching compositor).
+pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_H;
 /// Horizontal inner padding inside the terminal ink pane (strict 4 px grid).
 pub const PANE_PAD_X: i32 = 16;
 /// Vertical inner padding inside the terminal ink pane (strict 4 px grid).
 pub const PANE_PAD_Y: i32 = 12;
+/// Reserved right-side scrollbar gutter width so text and block cursor never clip.
+const SCROLLBAR_GUTTER_W: u32 = 16;
 /// Monospace font size in pixels (`NotoSansMono`, `13 px / 20 px`).
 pub const FONT_SIZE_PX: u16 = 13;
 /// Line height in pixels for terminal rows (`20 px`).
@@ -55,14 +63,24 @@ pub const DEFAULT_USER: &str = "silica";
 /// Host label shown in the local prompt (`<user>@workstation:~$ `).
 pub const PROMPT_HOST: &str = "workstation";
 
+// Right-click context menu item IDs.
+const CTX_COPY: u32 = 1;
+const CTX_PASTE: u32 = 2;
+const CTX_CLEAR: u32 = 3;
+
 /// USB HID keyboard usage codes (Page 7) handled by the terminal.
 pub mod hid {
     pub const KEY_A: u16 = 0x04;
     pub const KEY_C: u16 = 0x06;
+    pub const KEY_D: u16 = 0x07;
     pub const KEY_E: u16 = 0x08;
+    pub const KEY_K: u16 = 0x0E;
     pub const KEY_L: u16 = 0x0F;
     pub const KEY_U: u16 = 0x18;
+    pub const KEY_V: u16 = 0x19;
+    pub const KEY_W: u16 = 0x1A;
     pub const KEY_ENTER: u16 = 0x28;
+    pub const KEY_ESC: u16 = 0x29;
     pub const KEY_BACKSPACE: u16 = 0x2A;
     pub const KEY_HOME: u16 = 0x4A;
     pub const KEY_PAGE_UP: u16 = 0x4B;
@@ -162,17 +180,23 @@ pub trait TelemetryProvider {
 }
 
 /// High-level action requested by terminal input or pointer handling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalAction {
     /// No visible state changed.
     None,
     /// Terminal contents or cursor changed; redraw & commit surface.
     Redraw,
+    /// Store selected UTF-8 text in the focus-gated desktop clipboard (`surface.clipboard_set`).
+    Copy(String),
+    /// Request UTF-8 text from the focus-gated desktop clipboard (`surface.clipboard_get`).
+    RequestPaste,
+    /// User clicked `[minimize]` hairline chrome button.
+    RequestMinimize,
     /// User clicked `[split]` hairline chrome button.
     RequestSplit,
-    /// User clicked `[expand]` hairline chrome button.
+    /// User clicked `[expand]` / `[restore]` hairline chrome button.
     RequestExpand,
-    /// User clicked `[x]` hairline button or ran `exit`.
+    /// User clicked `[x]` hairline button, ran `exit`, or pressed `Ctrl+D` on empty line.
     RequestClose,
 }
 
@@ -224,83 +248,19 @@ pub fn sanitize_inline(raw: &str) -> String {
     out
 }
 
-/// Decode a USB HID keyboard usage (Page 7) to an ASCII printable character when a
-/// `UiEvent::Key` carries `ch == 0`.
+/// Decode a USB HID keyboard usage (Page 7, including keypad digits/operators) to an ASCII
+/// printable character when a `UiEvent::Key` carries `ch == 0`.
 pub fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
     let ch = match usage {
         0x04..=0x1D => {
             let base = if shift { b'A' } else { b'a' };
             (base + (usage as u8 - 0x04)) as char
         }
-        0x1E => {
-            if shift {
-                '!'
-            } else {
-                '1'
-            }
-        }
-        0x1F => {
-            if shift {
-                '@'
-            } else {
-                '2'
-            }
-        }
-        0x20 => {
-            if shift {
-                '#'
-            } else {
-                '3'
-            }
-        }
-        0x21 => {
-            if shift {
-                '$'
-            } else {
-                '4'
-            }
-        }
-        0x22 => {
-            if shift {
-                '%'
-            } else {
-                '5'
-            }
-        }
-        0x23 => {
-            if shift {
-                '^'
-            } else {
-                '6'
-            }
-        }
-        0x24 => {
-            if shift {
-                '&'
-            } else {
-                '7'
-            }
-        }
-        0x25 => {
-            if shift {
-                '*'
-            } else {
-                '8'
-            }
-        }
-        0x26 => {
-            if shift {
-                '('
-            } else {
-                '9'
-            }
-        }
-        0x27 => {
-            if shift {
-                ')'
-            } else {
-                '0'
-            }
+        0x1E..=0x27 => {
+            const DIGITS: &[u8; 10] = b"1234567890";
+            const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
+            let i = (usage - 0x1E) as usize;
+            (if shift { SHIFTED[i] } else { DIGITS[i] }) as char
         }
         0x2C => ' ',
         0x2D => {
@@ -380,6 +340,14 @@ pub fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
                 '/'
             }
         }
+        // Keypad operators & digits
+        0x54 => '/',
+        0x55 => '*',
+        0x56 => '-',
+        0x57 => '+',
+        0x59..=0x61 => (b'1' + (usage as u8 - 0x59)) as char,
+        0x62 => '0',
+        0x63 => '.',
         _ => return None,
     };
     Some(ch)
@@ -397,13 +365,30 @@ pub struct TerminalState {
     scroll_offset: usize,
     width: u32,
     height: u32,
+    maximized_or_tiled: bool,
     cell_w: u32,
     cols: u32,
     rows: u32,
     grid: Grid,
+    cached_visual_rows: Vec<VisualRow>,
+    viewport_start_row: usize,
     visible_meta: Vec<(LineKind, usize)>,
     cursor_visual_row: Option<usize>,
     cursor_visual_col: usize,
+    scrollbar: ScrollbarState,
+    scrollbar_track_rect: Rect,
+    pill_btn: ButtonState,
+    pill_rect: Rect,
+    pane_rect: Rect,
+    header_hits: WindowHeaderHits,
+    hovered_header_btn: Option<WindowHeaderButton>,
+    pressed_header_btn: Option<WindowHeaderButton>,
+    hovered_pane: bool,
+    sel_anchor: Option<(usize, usize)>,
+    sel_cursor: Option<(usize, usize)>,
+    selecting: bool,
+    context_menu: ContextMenuState,
+    context_menu_layout: ContextMenuLayout,
 }
 
 impl Default for TerminalState {
@@ -416,7 +401,9 @@ impl TerminalState {
     /// Construct a fresh terminal sized for `(width, height)` logical pixels with a welcome banner.
     pub fn new(width: u32, height: u32) -> Self {
         let cell_w = measure_text(FontFamily::Mono, FONT_SIZE_PX, Weight::Regular, "M").0.max(7);
-        let (cols, rows) = compute_grid_dims(width, height, cell_w);
+        let w = width.max(1);
+        let h = height.max(1);
+        let (cols, rows) = compute_grid_dims(w, h, cell_w);
         let grid = Grid::new(cols, rows).unwrap_or_else(|| Grid::new(1, 1).expect("1x1 grid fits"));
         let mut term = Self {
             user: String::from(DEFAULT_USER),
@@ -427,16 +414,34 @@ impl TerminalState {
             input: Vec::new(),
             cursor: 0,
             scroll_offset: 0,
-            width: width.max(1),
-            height: height.max(1),
+            width: w,
+            height: h,
+            maximized_or_tiled: false,
             cell_w,
             cols,
             rows,
             grid,
+            cached_visual_rows: Vec::new(),
+            viewport_start_row: 0,
             visible_meta: Vec::new(),
             cursor_visual_row: Some(0),
             cursor_visual_col: 0,
+            scrollbar: ScrollbarState::default(),
+            scrollbar_track_rect: Rect::EMPTY,
+            pill_btn: ButtonState::new(),
+            pill_rect: Rect::EMPTY,
+            pane_rect: Rect::new(0, HEADER_HEIGHT.min(h) as i32, w, h.saturating_sub(HEADER_HEIGHT.min(h))),
+            header_hits: WindowHeaderHits::default(),
+            hovered_header_btn: None,
+            pressed_header_btn: None,
+            hovered_pane: false,
+            sel_anchor: None,
+            sel_cursor: None,
+            selecting: false,
+            context_menu: ContextMenuState::new(),
+            context_menu_layout: ContextMenuLayout::default(),
         };
+        term.recompute_layout_rects();
         term.push_welcome_banner();
         term.sync_grid();
         term
@@ -447,6 +452,15 @@ impl TerminalState {
         self.push_line("Silica Terminal — capability-scoped local shell", LineKind::Accent);
         self.push_line("Type 'help' for commands, 'status --capabilities' for live grants.", LineKind::Muted);
         self.sync_grid();
+    }
+
+    /// Update maximized/tiled presentation mode (0 px vs 12 px corners & Restore icon).
+    pub fn set_maximized_or_tiled(&mut self, val: bool) -> bool {
+        if self.maximized_or_tiled == val {
+            return false;
+        }
+        self.maximized_or_tiled = val;
+        true
     }
 
     /// Update the active username displayed in the prompt (sanitized).
@@ -510,8 +524,151 @@ impl TerminalState {
         self.scroll_offset
     }
 
-    /// Resize the terminal to `(width, height)` logical pixels, reflowing wrapped rows
-    /// and resizing `console_grid::Grid`.
+    /// Current vertical scrollbar widget state.
+    #[inline]
+    pub const fn scrollbar(&self) -> &ScrollbarState {
+        &self.scrollbar
+    }
+
+    /// Current scrollbar track rect from the most recent layout/render.
+    #[inline]
+    pub const fn scrollbar_track_rect(&self) -> Rect {
+        self.scrollbar_track_rect
+    }
+
+    /// Current clickable `"+N lines"` pill rect (empty when `scroll_offset == 0`).
+    #[inline]
+    pub const fn pill_rect(&self) -> Rect {
+        self.pill_rect
+    }
+
+    /// Current terminal pane rect.
+    #[inline]
+    pub const fn pane_rect(&self) -> Rect {
+        self.pane_rect
+    }
+
+    /// Whether a non-empty text selection is active.
+    pub fn has_selection(&self) -> bool {
+        matches!((self.sel_anchor, self.sel_cursor), (Some(a), Some(b)) if a != b)
+    }
+
+    /// Extract currently selected text across wrapped visual rows, joining rows with `'\n'`.
+    pub fn selected_text(&self) -> Option<String> {
+        let (Some(a), Some(b)) = (self.sel_anchor, self.sel_cursor) else {
+            return None;
+        };
+        if a == b || self.cached_visual_rows.is_empty() {
+            return None;
+        }
+        let ((r0, c0), (r1, c1)) = if a <= b { (a, b) } else { (b, a) };
+        let last_row = self.cached_visual_rows.len().saturating_sub(1);
+        let r0 = r0.min(last_row);
+        let r1 = r1.min(last_row);
+        let mut out = String::new();
+        for (r, vrow) in self.cached_visual_rows.iter().enumerate().take(r1 + 1).skip(r0) {
+            if r > r0 {
+                out.push('\n');
+            }
+            let row_chars: Vec<char> = vrow.text.chars().collect();
+            let start = if r == r0 { c0.min(row_chars.len()) } else { 0 };
+            let end = if r == r1 { c1.min(row_chars.len()) } else { row_chars.len() };
+            if start < end {
+                let seg: String = row_chars[start..end].iter().collect();
+                out.push_str(seg.trim_end_matches(' '));
+            }
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
+    /// Clear any active mouse text selection.
+    pub fn clear_selection(&mut self) {
+        self.sel_anchor = None;
+        self.sel_cursor = None;
+        self.selecting = false;
+    }
+
+    /// Paste UTF-8 text received from `surface.clipboard_get()` at the input cursor.
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        let clean = sanitize_inline(text);
+        if clean.is_empty() {
+            return false;
+        }
+        let mut inserted = false;
+        for ch in clean.chars() {
+            if self.input.len() >= MAX_INPUT_CHARS {
+                break;
+            }
+            if !ch.is_control() {
+                self.input.insert(self.cursor, ch);
+                self.cursor += 1;
+                inserted = true;
+            }
+        }
+        if inserted {
+            self.scroll_offset = 0;
+            self.clear_selection();
+            self.sync_grid();
+        }
+        inserted
+    }
+
+    /// Desired compositor cursor shape for the current hover/drag state.
+    pub fn desired_cursor(&self) -> Cursor {
+        if self.scrollbar.dragging {
+            return Cursor::Grabbing;
+        }
+        if self.context_menu.open {
+            if self.context_menu.hovered.is_some() {
+                return Cursor::Pointer;
+            }
+            return Cursor::Default;
+        }
+        if self.hovered_header_btn.is_some() || self.scrollbar.hovered || self.pill_btn.hovered {
+            return Cursor::Pointer;
+        }
+        if self.selecting || self.hovered_pane {
+            return Cursor::Text;
+        }
+        Cursor::Default
+    }
+
+    /// Recompute pane, scrollbar track, and header button rects immediately after resize
+    /// so hits are NEVER stale even when `Configure` + pointer events arrive in the same batch.
+    fn recompute_layout_rects(&mut self) {
+        let w = self.width;
+        let h = self.height;
+        let header_h = HEADER_HEIGHT.min(h);
+        let header_rect = Rect::new(0, 0, w, header_h);
+        self.pane_rect = Rect::new(0, header_h as i32, w, h.saturating_sub(header_h));
+
+        // Exact header button geometry matching `draw_window_header_v2` (single-row 36 px)
+        let ctrl_size: u32 = 24;
+        let ctrl_gap: i32 = 4;
+        let ctrl_y = (header_h as i32 - ctrl_size as i32) / 2;
+        let close_x = (w as i32) - 10 - (ctrl_size as i32);
+        let expand_x = close_x - ctrl_gap - (ctrl_size as i32);
+        let split_x = expand_x - ctrl_gap - (ctrl_size as i32);
+        let min_x = split_x - ctrl_gap - (ctrl_size as i32);
+        self.header_hits = WindowHeaderHits {
+            header: header_rect,
+            minimize: Rect::new(min_x, ctrl_y, ctrl_size, ctrl_size),
+            split: Rect::new(split_x, ctrl_y, ctrl_size, ctrl_size),
+            expand: Rect::new(expand_x, ctrl_y, ctrl_size, ctrl_size),
+            close: Rect::new(close_x, ctrl_y, ctrl_size, ctrl_size),
+            tabs: Vec::new(),
+        };
+
+        if self.pane_rect.h > 32 && self.pane_rect.w > 48 {
+            self.scrollbar_track_rect =
+                Rect::new(self.pane_rect.right() - 12, self.pane_rect.y + 10, 8, self.pane_rect.h.saturating_sub(20));
+        } else {
+            self.scrollbar_track_rect = Rect::EMPTY;
+        }
+    }
+
+    /// Resize the terminal to `(width, height)` logical pixels, reflowing wrapped rows,
+    /// updating layout rects immediately, and resizing `console_grid::Grid`.
     pub fn resize_pixels(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
@@ -523,6 +680,8 @@ impl TerminalState {
             self.rows = rows;
             let _ = self.grid.resize(cols, rows);
         }
+        self.clear_selection();
+        self.recompute_layout_rects();
         self.sync_grid();
     }
 
@@ -551,6 +710,7 @@ impl TerminalState {
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
         self.scroll_offset = 0;
+        self.clear_selection();
         self.sync_grid();
     }
 
@@ -585,39 +745,293 @@ impl TerminalState {
         }
     }
 
+    /// Jump smoothly to the oldest scrollback row.
+    pub fn scroll_to_top(&mut self) -> bool {
+        let max_off = self.max_scroll_offset();
+        if self.scroll_offset != max_off {
+            self.scroll_offset = max_off;
+            self.sync_grid();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Jump smoothly to the live prompt at the bottom (`scroll_offset = 0`).
+    pub fn scroll_to_bottom(&mut self) -> bool {
+        if self.scroll_offset != 0 {
+            self.scroll_offset = 0;
+            self.sync_grid();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Handle pointer scroll wheel deltas (`dy > 0` scrolls up into history, `dy < 0` down).
     pub fn handle_wheel(&mut self, dy: i32) -> TerminalAction {
         if dy == 0 {
             return TerminalAction::None;
+        }
+        if self.context_menu.open {
+            self.context_menu.close();
+            return TerminalAction::Redraw;
         }
         let step = (dy.unsigned_abs() as usize).saturating_mul(3).clamp(1, 12);
         let changed = if dy > 0 { self.scroll_up(step) } else { self.scroll_down(step) };
         if changed { TerminalAction::Redraw } else { TerminalAction::None }
     }
 
-    /// Handle a pointer button event against the latest [`WindowHeaderHits`].
-    pub fn handle_pointer_button(&mut self, button: u16, pressed: bool, x: i32, y: i32, hits: &WindowHeaderHits) -> TerminalAction {
-        if button != 1 || !pressed {
-            return TerminalAction::None;
+    fn header_btn_at(&self, x: i32, y: i32, hits: &WindowHeaderHits) -> Option<WindowHeaderButton> {
+        if hits.minimize.contains(x, y) {
+            Some(WindowHeaderButton::Minimize)
+        } else if hits.split.contains(x, y) {
+            Some(WindowHeaderButton::Split)
+        } else if hits.expand.contains(x, y) {
+            Some(WindowHeaderButton::Expand)
+        } else if hits.close.contains(x, y) {
+            Some(WindowHeaderButton::Close)
+        } else {
+            None
         }
-        if hits.close.contains(x, y) {
-            return TerminalAction::RequestClose;
-        }
-        if hits.expand.contains(x, y) {
-            return TerminalAction::RequestExpand;
-        }
-        if hits.split.contains(x, y) {
-            return TerminalAction::RequestSplit;
-        }
-        TerminalAction::None
     }
 
-    /// Handle a decoded [`UiEvent`] (keyboard, pointer wheel, pointer button).
+    fn build_context_menu_items(&self) -> Vec<ContextMenuItem<'static>> {
+        alloc::vec![
+            ContextMenuItem {
+                id: CTX_COPY,
+                label: "Copy",
+                shortcut: "Ctrl+Shift+C",
+                enabled: self.has_selection(),
+                separator_after: false
+            },
+            ContextMenuItem { id: CTX_PASTE, label: "Paste", shortcut: "Ctrl+Shift+V", enabled: true, separator_after: true },
+            ContextMenuItem {
+                id: CTX_CLEAR,
+                label: "Clear Scrollback",
+                shortcut: "Ctrl+L",
+                enabled: !self.scrollback.is_empty(),
+                separator_after: false,
+            },
+        ]
+    }
+
+    fn execute_context_menu_action(&mut self, id: u32) -> TerminalAction {
+        match id {
+            CTX_COPY => match self.selected_text() {
+                Some(text) => TerminalAction::Copy(text),
+                None => TerminalAction::None,
+            },
+            CTX_PASTE => TerminalAction::RequestPaste,
+            CTX_CLEAR => {
+                self.clear_scrollback();
+                TerminalAction::Redraw
+            }
+            _ => TerminalAction::None,
+        }
+    }
+
+    fn cell_pos_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+        if self.cached_visual_rows.is_empty() || self.pane_rect.is_empty() {
+            return None;
+        }
+        let base_y = self.pane_rect.y + PANE_PAD_Y;
+        let vis_row = if y < base_y { 0usize } else { ((y - base_y) / (LINE_HEIGHT_PX as i32)) as usize };
+        let abs_row = self.viewport_start_row.saturating_add(vis_row).min(self.cached_visual_rows.len() - 1);
+        let row_text = &self.cached_visual_rows[abs_row].text;
+        let rel_x = x - PANE_PAD_X;
+        let byte_idx = char_index_at_x(FontFamily::Mono, FONT_SIZE_PX, Weight::Regular, row_text, rel_x);
+        let char_col = row_text[..byte_idx].chars().count();
+        Some((abs_row, char_col))
+    }
+
+    /// Handle a pointer button event against the latest [`WindowHeaderHits`].
+    pub fn handle_pointer_button(&mut self, button: u16, pressed: bool, x: i32, y: i32, hits: &WindowHeaderHits) -> TerminalAction {
+        // Right-click opens context menu inside terminal pane
+        if button == 2 && pressed {
+            if self.pane_rect.contains(x, y) {
+                self.context_menu.open_at(x, y);
+                let items = self.build_context_menu_items();
+                let vp = Rect::new(0, 0, self.width, self.height);
+                self.context_menu_layout = self.context_menu.layout(&items, vp);
+                return TerminalAction::Redraw;
+            }
+            return TerminalAction::None;
+        }
+
+        if button != 1 {
+            return TerminalAction::None;
+        }
+
+        if pressed {
+            // 1. Open context menu intercepts left click
+            if self.context_menu.open {
+                let items = self.build_context_menu_items();
+                return match self.context_menu.pointer_down(x, y, &self.context_menu_layout, &items) {
+                    ContextMenuEvent::Triggered(id) => self.execute_context_menu_action(id),
+                    ContextMenuEvent::Dismissed => TerminalAction::Redraw,
+                    ContextMenuEvent::None => TerminalAction::None,
+                };
+            }
+
+            // 2. Header buttons (arm press-capture)
+            if let Some(btn) = self.header_btn_at(x, y, hits) {
+                self.pressed_header_btn = Some(btn);
+                self.hovered_header_btn = Some(btn);
+                return TerminalAction::Redraw;
+            }
+
+            // 3. Clickable "+N lines" pill
+            if self.scroll_offset > 0 && self.pill_btn.pointer_down(x, y, self.pill_rect) {
+                return TerminalAction::Redraw;
+            }
+
+            // 4. Draggable vertical scrollbar
+            if self.scrollbar.is_visible() && self.scrollbar_track_rect.contains(x, y) {
+                if let ScrollbarEvent::Scrolled(sb_off) = self.scrollbar.pointer_down(x, y, self.scrollbar_track_rect) {
+                    self.scroll_offset = self.scrollbar.max_offset().saturating_sub(sb_off) as usize;
+                    self.sync_grid();
+                }
+                return TerminalAction::Redraw;
+            }
+
+            // 5. Start text selection inside terminal pane
+            if self.pane_rect.contains(x, y)
+                && let Some(pos) = self.cell_pos_at(x, y)
+            {
+                let had_sel = self.has_selection();
+                self.sel_anchor = Some(pos);
+                self.sel_cursor = Some(pos);
+                self.selecting = true;
+                return if had_sel { TerminalAction::Redraw } else { TerminalAction::None };
+            }
+            TerminalAction::None
+        } else {
+            // Left button release
+            if self.scrollbar.dragging {
+                self.scrollbar.pointer_up(x, y, self.scrollbar_track_rect);
+                return TerminalAction::Redraw;
+            }
+
+            if self.selecting {
+                self.selecting = false;
+                if self.sel_anchor == self.sel_cursor {
+                    self.sel_anchor = None;
+                    self.sel_cursor = None;
+                }
+                return TerminalAction::Redraw;
+            }
+
+            if let Some(pressed_btn) = self.pressed_header_btn.take() {
+                let hit = self.header_btn_at(x, y, hits);
+                self.hovered_header_btn = hit;
+                if hit == Some(pressed_btn) {
+                    return match pressed_btn {
+                        WindowHeaderButton::Minimize => TerminalAction::RequestMinimize,
+                        WindowHeaderButton::Split => TerminalAction::RequestSplit,
+                        WindowHeaderButton::Expand => TerminalAction::RequestExpand,
+                        WindowHeaderButton::Close => TerminalAction::RequestClose,
+                    };
+                }
+                return TerminalAction::Redraw;
+            }
+
+            let pill_was_armed = self.pill_btn.pressed;
+            if self.pill_btn.pointer_up(x, y, self.pill_rect) {
+                self.scroll_to_bottom();
+                return TerminalAction::Redraw;
+            }
+            if pill_was_armed {
+                return TerminalAction::Redraw;
+            }
+
+            TerminalAction::None
+        }
+    }
+
+    fn handle_pointer_move(&mut self, x: i32, y: i32, hits: &WindowHeaderHits) -> TerminalAction {
+        if self.context_menu.open {
+            let items = self.build_context_menu_items();
+            return if self.context_menu.pointer_move(x, y, &self.context_menu_layout, &items) {
+                TerminalAction::Redraw
+            } else {
+                TerminalAction::None
+            };
+        }
+
+        if self.scrollbar.dragging {
+            if let ScrollbarEvent::Scrolled(sb_off) = self.scrollbar.pointer_move(x, y, self.scrollbar_track_rect) {
+                self.scroll_offset = self.scrollbar.max_offset().saturating_sub(sb_off) as usize;
+                self.sync_grid();
+                return TerminalAction::Redraw;
+            }
+            return TerminalAction::None;
+        }
+
+        if self.selecting {
+            if let Some(pos) = self.cell_pos_at(x, y)
+                && self.sel_cursor != Some(pos)
+            {
+                self.sel_cursor = Some(pos);
+                return TerminalAction::Redraw;
+            }
+            return TerminalAction::None;
+        }
+
+        let mut dirty = false;
+        let next_hdr = self.header_btn_at(x, y, hits);
+        if next_hdr != self.hovered_header_btn {
+            self.hovered_header_btn = next_hdr;
+            dirty = true;
+        }
+
+        if self.scroll_offset > 0 {
+            dirty |= self.pill_btn.pointer_move(x, y, self.pill_rect);
+        } else if self.pill_btn.hovered {
+            dirty |= self.pill_btn.pointer_leave();
+        }
+
+        if self.scrollbar.is_visible() {
+            let prev_sb = self.scrollbar.hovered;
+            let _ = self.scrollbar.pointer_move(x, y, self.scrollbar_track_rect);
+            if prev_sb != self.scrollbar.hovered {
+                dirty = true;
+            }
+        }
+
+        self.hovered_pane = self.pane_rect.contains(x, y) && !self.scrollbar.hovered && !self.pill_btn.hovered;
+
+        if dirty { TerminalAction::Redraw } else { TerminalAction::None }
+    }
+
+    fn handle_pointer_leave(&mut self) -> TerminalAction {
+        let mut dirty = false;
+        if self.hovered_header_btn.take().is_some() {
+            dirty = true;
+        }
+        if self.scrollbar.hovered {
+            self.scrollbar.pointer_leave();
+            dirty = true;
+        }
+        dirty |= self.pill_btn.pointer_leave();
+        self.hovered_pane = false;
+        if dirty { TerminalAction::Redraw } else { TerminalAction::None }
+    }
+
+    /// Handle a decoded [`UiEvent`] (keyboard, pointer wheel, pointer move/button/leave).
     pub fn handle_ui_event(&mut self, ev: UiEvent, hits: &WindowHeaderHits, provider: &mut impl TelemetryProvider) -> TerminalAction {
+        let eff_hits = if hits.header.is_empty() { self.header_hits.clone() } else { hits.clone() };
         match ev {
             UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch, provider),
             UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
-            UiEvent::PointerButton { button, pressed, x, y, .. } => self.handle_pointer_button(button, pressed, x, y, hits),
+            UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y, &eff_hits),
+            UiEvent::PointerButton { button, pressed, x, y, .. } => self.handle_pointer_button(button, pressed, x, y, &eff_hits),
+            UiEvent::PointerLeave => self.handle_pointer_leave(),
+            UiEvent::Focus { focused: false } => {
+                self.context_menu.close();
+                self.selecting = false;
+                self.handle_pointer_leave()
+            }
             UiEvent::Close => TerminalAction::RequestClose,
             _ => TerminalAction::None,
         }
@@ -625,11 +1039,35 @@ impl TerminalState {
 
     /// Process a single key press event.
     pub fn handle_key(&mut self, usage: u16, mods: u8, ch: u32, provider: &mut impl TelemetryProvider) -> TerminalAction {
+        if self.context_menu.open {
+            let items = self.build_context_menu_items();
+            return match self.context_menu.handle_key(usage, &items) {
+                ContextMenuEvent::Triggered(id) => self.execute_context_menu_action(id),
+                ContextMenuEvent::Dismissed | ContextMenuEvent::None => TerminalAction::Redraw,
+            };
+        }
+
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
         let alt_or_super = (mods & (MOD_ALT | MOD_SUPER)) != 0;
 
-        // Ctrl shortcuts
+        // Ctrl+Shift+C (copy selection WITHOUT cancelling command line!) & Ctrl+Shift+V (paste)
+        if ctrl && shift && !alt_or_super {
+            match usage {
+                hid::KEY_C => {
+                    return match self.selected_text() {
+                        Some(text) => TerminalAction::Copy(text),
+                        None => TerminalAction::None,
+                    };
+                }
+                hid::KEY_V => {
+                    return TerminalAction::RequestPaste;
+                }
+                _ => return TerminalAction::None,
+            }
+        }
+
+        // Ctrl shortcuts (without Shift)
         if ctrl && !alt_or_super {
             match usage {
                 hid::KEY_L => {
@@ -646,6 +1084,7 @@ impl TerminalState {
                     self.history_cursor = None;
                     self.draft_input.clear();
                     self.scroll_offset = 0;
+                    self.clear_selection();
                     self.sync_grid();
                     return TerminalAction::Redraw;
                 }
@@ -676,6 +1115,44 @@ impl TerminalState {
                     }
                     return TerminalAction::None;
                 }
+                hid::KEY_K => {
+                    if self.cursor < self.input.len() {
+                        self.input.truncate(self.cursor);
+                        self.scroll_offset = 0;
+                        self.sync_grid();
+                        return TerminalAction::Redraw;
+                    }
+                    return TerminalAction::None;
+                }
+                hid::KEY_W => {
+                    if self.cursor > 0 {
+                        let mut start = self.cursor;
+                        while start > 0 && self.input[start - 1].is_whitespace() {
+                            start -= 1;
+                        }
+                        while start > 0 && !self.input[start - 1].is_whitespace() {
+                            start -= 1;
+                        }
+                        self.input.drain(start..self.cursor);
+                        self.cursor = start;
+                        self.scroll_offset = 0;
+                        self.sync_grid();
+                        return TerminalAction::Redraw;
+                    }
+                    return TerminalAction::None;
+                }
+                hid::KEY_D => {
+                    if self.input.is_empty() {
+                        return TerminalAction::RequestClose;
+                    }
+                    if self.cursor < self.input.len() {
+                        self.input.remove(self.cursor);
+                        self.scroll_offset = 0;
+                        self.sync_grid();
+                        return TerminalAction::Redraw;
+                    }
+                    return TerminalAction::None;
+                }
                 _ => return TerminalAction::None,
             }
         }
@@ -684,7 +1161,7 @@ impl TerminalState {
             return TerminalAction::None;
         }
 
-        // Scrollback paging (`Shift+PgUp` / `Shift+PgDn`, or bare `PgUp` / `PgDn`)
+        // Scrollback paging (`Shift+PgUp` / `Shift+PgDn` / `PgUp` / `PgDn`, `Shift+Home` / `Shift+End`)
         if usage == hid::KEY_PAGE_UP {
             let page = ((self.rows as usize) / 2).max(1);
             return if self.scroll_up(page) { TerminalAction::Redraw } else { TerminalAction::None };
@@ -693,8 +1170,14 @@ impl TerminalState {
             let page = ((self.rows as usize) / 2).max(1);
             return if self.scroll_down(page) { TerminalAction::Redraw } else { TerminalAction::None };
         }
+        if shift && usage == hid::KEY_HOME {
+            return if self.scroll_to_top() { TerminalAction::Redraw } else { TerminalAction::None };
+        }
+        if shift && usage == hid::KEY_END {
+            return if self.scroll_to_bottom() { TerminalAction::Redraw } else { TerminalAction::None };
+        }
 
-        // Enter: submit command
+        // Enter / Keypad Enter: submit command
         if usage == hid::KEY_ENTER || usage == hid::KEY_KP_ENTER || ch == b'\r' as u32 || ch == b'\n' as u32 {
             let line = self.input_text();
             self.input.clear();
@@ -702,6 +1185,7 @@ impl TerminalState {
             self.history_cursor = None;
             self.draft_input.clear();
             self.scroll_offset = 0;
+            self.clear_selection();
             return self.execute_line(&line, provider);
         }
 
@@ -780,6 +1264,7 @@ impl TerminalState {
             self.input.insert(self.cursor, c);
             self.cursor += 1;
             self.scroll_offset = 0;
+            self.clear_selection();
             self.sync_grid();
             return TerminalAction::Redraw;
         }
@@ -863,14 +1348,14 @@ impl TerminalState {
                 self.push_line("  services                 List services from silica.system.Manager", LineKind::Normal);
                 self.push_line("  grants                   List active grants from silica.session.Manager", LineKind::Normal);
                 self.push_line("  exit                     Close this Terminal window", LineKind::Normal);
-                self.push_line("Keys: Up/Down history · Shift+PgUp/PgDn scroll · Ctrl+L clear · Ctrl+C cancel", LineKind::Muted);
+                self.push_line("Keys: Ctrl+Shift+C/V copy/paste · Ctrl+W/K/U/D edit · Shift+PgUp/Home/End scroll", LineKind::Muted);
             }
             "clear" => {
                 self.scrollback.clear();
                 self.scroll_offset = 0;
             }
             "uname" => {
-                self.push_line("Silica OS 0.1 (capability-microkernel, no_std, userspace-drivers)", LineKind::Normal);
+                self.push_line("Silica OS (x86_64, capability-microkernel)", LineKind::Normal);
             }
             "uptime" => {
                 let secs = provider.uptime_secs();
@@ -1060,8 +1545,6 @@ impl TerminalState {
         let cursor_linear = prompt_chars + self.cursor;
         push_wrapped_chars(&mut out, &active_chars, cols, LineKind::Normal, prompt_chars);
 
-        // If the cursor sits right at an exact multiple of `cols` at the end of a non-empty
-        // line, allocate a trailing blank row so the block cursor stays visible inside bounds.
         let cursor_row_in_active = cursor_linear / cols;
         let cursor_col = cursor_linear % cols;
         let cursor_abs_row = active_start_row + cursor_row_in_active;
@@ -1072,12 +1555,14 @@ impl TerminalState {
         (out, cursor_abs_row, cursor_col)
     }
 
-    fn max_scroll_offset(&self) -> usize {
-        let (rows, _, _) = self.build_visual_rows();
-        rows.len().saturating_sub(self.rows as usize)
+    /// O(1) maximum scroll offset computed directly from cached `visual_rows.len()`.
+    #[inline]
+    pub fn max_scroll_offset(&self) -> usize {
+        self.cached_visual_rows.len().saturating_sub(self.rows as usize)
     }
 
-    /// Synchronize the currently visible viewport slice into `self.grid: console_grid::Grid`.
+    /// Synchronize the currently visible viewport slice into `self.grid: console_grid::Grid`
+    /// and update `cached_visual_rows` and `self.scrollbar` metrics.
     fn sync_grid(&mut self) {
         let (all_rows, cursor_abs_row, cursor_col) = self.build_visual_rows();
         let vis_rows = (self.rows as usize).max(1);
@@ -1087,11 +1572,11 @@ impl TerminalState {
         }
         let end = all_rows.len().saturating_sub(self.scroll_offset);
         let start = end.saturating_sub(vis_rows);
-        let slice = &all_rows[start..end];
+        self.viewport_start_row = start;
 
         let mut fresh = Grid::new(self.cols, self.rows).unwrap_or_else(|| Grid::new(1, 1).expect("1x1 grid fits"));
         self.visible_meta.clear();
-        for (idx, vrow) in slice.iter().enumerate() {
+        for (idx, vrow) in all_rows[start..end].iter().enumerate() {
             if idx > 0 {
                 fresh.write("\n");
             }
@@ -1099,6 +1584,12 @@ impl TerminalState {
             self.visible_meta.push((vrow.kind, vrow.prefix_chars));
         }
         self.grid = fresh;
+
+        // Sync ScrollbarState (offset 0 = top/oldest, offset max = bottom/live prompt)
+        self.scrollbar.set_metrics(all_rows.len() as u32, vis_rows as u32);
+        self.scrollbar.set_offset(max_off.saturating_sub(self.scroll_offset) as u32);
+
+        self.cached_visual_rows = all_rows;
 
         if self.scroll_offset == 0 && cursor_abs_row >= start && cursor_abs_row < end {
             self.cursor_visual_row = Some(cursor_abs_row - start);
@@ -1125,11 +1616,11 @@ impl TerminalState {
         out
     }
 
-    /// Render the complete Terminal window (single-row frosted-glass header, high-contrast
-    /// ink pane, `NotoSansMono` 13 px / 20 px text, cyan prompt, crisp block cursor, and
-    /// subtle scrollback indicator) into `canvas`, populating `a11y` and returning header hits.
+    /// Render the complete Terminal window (single-row frosted-glass header v2, high-contrast
+    /// ink pane, text selection, crisp block cursor, draggable `ScrollbarState`, clickable
+    /// `"+N lines"` pill, and context menu) into `canvas`, populating `a11y` and returning header hits.
     pub fn render(
-        &self,
+        &mut self,
         canvas: &mut Canvas<'_>,
         atlas: &mut GlyphAtlas,
         theme_kind: ThemeKind,
@@ -1139,47 +1630,101 @@ impl TerminalState {
         let th = theme(theme_kind);
         let bounds = canvas.bounds();
         a11y.clear();
+        self.pill_rect = Rect::EMPTY;
+        self.scrollbar_track_rect = Rect::EMPTY;
         if bounds.is_empty() {
             return WindowHeaderHits::default();
         }
 
-        // Clear to transparent so the 12 px outer rounded corners composite cleanly.
+        let corner_r = if self.maximized_or_tiled { 0.0 } else { 12.0 };
+        let corner_r_u32 = if self.maximized_or_tiled { 0u32 } else { 12u32 };
+
+        // Clear to transparent so outer rounded corners composite cleanly.
         canvas.pixels.fill(0);
 
         let header_h = HEADER_HEIGHT.min(bounds.h);
         let header_rect = Rect::new(0, 0, bounds.w, header_h);
         let pane_rect = Rect::new(0, header_h as i32, bounds.w, bounds.h.saturating_sub(header_h));
+        self.pane_rect = pane_rect;
 
-        // 1. Pre-tint the top header backing with `canvas_bg_mid` inside the 12 px top corners
-        //    so `draw_window_header`'s optical glass fill blends to WCAG-verified contrast
-        //    in both Daylight Quartz and Dark Prism.
+        // 1. Pre-tint the top header backing with `canvas_bg_mid` inside the top corners
+        //    so `draw_window_header_v2`'s optical glass fill blends to WCAG-verified contrast.
         {
             let mut hdr_clip = canvas.with_clip(header_rect);
-            let extended_top = Rect::new(0, 0, bounds.w, header_h.saturating_add(12));
-            fill_rounded_rect(&mut hdr_clip, extended_top, 12.0, th.canvas_bg_mid);
+            let extended_top = Rect::new(0, 0, bounds.w, header_h.saturating_add(corner_r_u32));
+            if corner_r > 0.0 {
+                fill_rounded_rect(&mut hdr_clip, extended_top, corner_r, th.canvas_bg_mid);
+            } else {
+                hdr_clip.fill_rect(header_rect, th.canvas_bg_mid);
+            }
         }
 
-        // 2. Render single-row frosted-glass window header (`36 px`, "Terminal", `[local]` badge,
-        //    bare hairline `[split][expand][x]` controls) into a temporary A11y tree so we can
-        //    parent it cleanly under our root `Role::Window` node with zero sibling overlap.
+        // 2. Render single-row frosted-glass window header v2 (`36 px`, Minimize/Split/Expand-or-Restore/Close).
+        let opts = WindowHeaderOpts {
+            title: "Terminal",
+            badge: Some(("local", false)),
+            tabs: &[],
+            active_tab: 0,
+            hovered_tab: None,
+            focused,
+            maximized_or_tiled: self.maximized_or_tiled,
+            hovered_btn: self.hovered_header_btn,
+            pressed_btn: self.pressed_header_btn,
+        };
         let mut hdr_a11y = A11yTree::new();
-        let hits = draw_window_header(canvas, atlas, th, header_rect, "Terminal", Some(("local", false)), &[], 0, focused, &mut hdr_a11y);
+        let hits = draw_window_header_v2(canvas, atlas, th, header_rect, &opts, &mut hdr_a11y);
+        self.header_hits = hits.clone();
 
-        // 3. Render Tier-2 high-contrast ink terminal pane (`theme.surface_terminal` in BOTH themes)
-        //    with flush top meeting the header and 12 px sculpted bottom corners.
+        // 3. Render Tier-2 high-contrast ink terminal pane (`theme.surface_terminal` in BOTH themes).
         if !pane_rect.is_empty() {
             let mut pane_clip = canvas.with_clip(pane_rect);
-            let extended_bot = Rect::new(0, pane_rect.y - 12, bounds.w, pane_rect.h.saturating_add(12));
-            fill_rounded_rect(&mut pane_clip, extended_bot, 12.0, th.surface_terminal);
+            let extended_bot = Rect::new(0, pane_rect.y - (corner_r_u32 as i32), bounds.w, pane_rect.h.saturating_add(corner_r_u32));
+            if corner_r > 0.0 {
+                fill_rounded_rect(&mut pane_clip, extended_bot, corner_r, th.surface_terminal);
+            } else {
+                pane_clip.fill_rect(pane_rect, th.surface_terminal);
+            }
+
+            // Compute scrollbar & pill rects upfront so text reserves bottom margin cleanly when scrolled up!
+            let max_off = self.max_scroll_offset();
+            let sb_track = if max_off > 0 && pane_rect.h > 32 && pane_rect.w > 48 {
+                Rect::new(pane_rect.right() - 12, pane_rect.y + 10, 8, pane_rect.h.saturating_sub(20))
+            } else {
+                Rect::EMPTY
+            };
+            self.scrollbar_track_rect = sb_track;
+
+            let mut pill_label = String::new();
+            let mut pill_r = Rect::EMPTY;
+            if self.scroll_offset > 0 && pane_rect.h > 48 && pane_rect.w > 80 {
+                pill_label = format!("+{} lines", self.scroll_offset);
+                let (lw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &pill_label);
+                let bw = lw + 18;
+                let bh = 22u32;
+                let right_edge = if !sb_track.is_empty() { sb_track.x - 8 } else { pane_rect.right() - 12 };
+                let bx = (right_edge - (bw as i32)).max(pane_rect.x + 8);
+                let by = (pane_rect.bottom() - 8 - (bh as i32)).max(pane_rect.y + 8);
+                pill_r = Rect::new(bx, by, bw, bh);
+                self.pill_rect = pill_r;
+            }
+
+            // Reserve clean bottom margin above pill so scrolled text NEVER overlaps the "+N lines" pill.
+            let text_bottom_limit = if !pill_r.is_empty() { pill_r.y - 4 } else { pane_rect.bottom() - 4 };
 
             let cols = self.grid.size().0 as usize;
             let cells = self.grid.cells();
             let text_x = PANE_PAD_X;
             let base_y = pane_rect.y + PANE_PAD_Y;
 
+            // Ordered selection bounds in absolute visual row coordinates
+            let sel_ordered = match (self.sel_anchor, self.sel_cursor) {
+                (Some(a), Some(b)) if a != b => Some(if a <= b { (a, b) } else { (b, a) }),
+                _ => None,
+            };
+
             for (row_idx, &(kind, prefix_chars)) in self.visible_meta.iter().enumerate() {
                 let row_y = base_y + (row_idx as i32) * (LINE_HEIGHT_PX as i32);
-                if row_y + (LINE_HEIGHT_PX as i32) > pane_rect.bottom() - 4 {
+                if row_y + (LINE_HEIGHT_PX as i32) > text_bottom_limit {
                     break;
                 }
                 let cell_start = row_idx * cols;
@@ -1188,6 +1733,32 @@ impl TerminalState {
                 }
                 let row_slice = &cells[cell_start..cell_start + cols];
                 let trimmed_len = row_slice.iter().rposition(|&c| c != ' ').map_or(0, |p| p + 1);
+
+                // Selection highlight for this visual row (behind text)
+                let abs_row = self.viewport_start_row + row_idx;
+                if let Some(((r0, c0), (r1, c1))) = sel_ordered
+                    && abs_row >= r0
+                    && abs_row <= r1
+                {
+                    let row_str: String = row_slice[..trimmed_len].iter().collect();
+                    let sc = if abs_row == r0 { c0.min(trimmed_len) } else { 0 };
+                    let ec = if abs_row == r1 { c1.min(trimmed_len) } else { trimmed_len };
+                    if sc < ec {
+                        let b0 = row_str.char_indices().nth(sc).map_or(row_str.len(), |(b, _)| b);
+                        let b1 = row_str.char_indices().nth(ec).map_or(row_str.len(), |(b, _)| b);
+                        let sx0 = text_x + x_for_char_index(FontFamily::Mono, FONT_SIZE_PX, Weight::Regular, &row_str, b0);
+                        let sx1 = text_x + x_for_char_index(FontFamily::Mono, FONT_SIZE_PX, Weight::Regular, &row_str, b1);
+                        if sx1 > sx0 {
+                            fill_rounded_rect(
+                                &mut pane_clip,
+                                Rect::new(sx0, row_y, (sx1 - sx0) as u32, LINE_HEIGHT_PX.saturating_sub(2)),
+                                2.0,
+                                DARK_PRISM.selection_bg,
+                            );
+                        }
+                    }
+                }
+
                 if trimmed_len == 0 {
                     continue;
                 }
@@ -1236,11 +1807,10 @@ impl TerminalState {
                 }
             }
 
-            // 4. Clean block cursor (solid accent when focused, hairline outline when unfocused;
-            //    zero blinking timer so idle wakeups stay strictly 0).
+            // 4. Clean block cursor (guaranteed inside right scrollbar gutter — zero right-edge clipping!).
             if let Some(cur_row) = self.cursor_visual_row {
                 let cy = base_y + (cur_row as i32) * (LINE_HEIGHT_PX as i32);
-                if cy + (LINE_HEIGHT_PX as i32) <= pane_rect.bottom() - 4 {
+                if cy + (LINE_HEIGHT_PX as i32) <= text_bottom_limit {
                     let cell_start = cur_row * cols;
                     let prefix_to_cursor: String = if cell_start + self.cursor_visual_col <= cells.len() {
                         cells[cell_start..cell_start + self.cursor_visual_col].iter().collect()
@@ -1248,83 +1818,80 @@ impl TerminalState {
                         String::new()
                     };
                     let (pre_w, _) = measure_text(FontFamily::Mono, FONT_SIZE_PX, Weight::Regular, &prefix_to_cursor);
-                    let cx = text_x + (pre_w as i32);
                     let cur_w = self.cell_w.max(8);
                     let cur_h = (FONT_SIZE_PX as u32) + 3;
+                    let right_limit = pane_rect.right() - (SCROLLBAR_GUTTER_W as i32) - 2;
+                    let cx = (text_x + (pre_w as i32)).min((right_limit - (cur_w as i32)).max(text_x));
                     let cur_rect = Rect::new(cx, cy + 1, cur_w, cur_h);
-                    if cur_rect.right() <= pane_rect.right() - 8 {
-                        if focused {
-                            fill_rounded_rect(&mut pane_clip, cur_rect, 2.0, DARK_PRISM.accent_primary);
-                            // Re-draw character under the block cursor in dark ink for crisp legibility.
-                            if cell_start + self.cursor_visual_col < cells.len() {
-                                let under = cells[cell_start + self.cursor_visual_col];
-                                if under != ' ' {
-                                    let mut ch_buf = [0u8; 4];
-                                    let s = under.encode_utf8(&mut ch_buf);
-                                    draw_text(
-                                        &mut pane_clip,
-                                        atlas,
-                                        cx,
-                                        cy,
-                                        FontFamily::Mono,
-                                        FONT_SIZE_PX,
-                                        Weight::Regular,
-                                        th.surface_terminal,
-                                        s,
-                                    );
-                                }
+                    if focused {
+                        fill_rounded_rect(&mut pane_clip, cur_rect, 2.0, DARK_PRISM.accent_primary);
+                        if cell_start + self.cursor_visual_col < cells.len() {
+                            let under = cells[cell_start + self.cursor_visual_col];
+                            if under != ' ' {
+                                let mut ch_buf = [0u8; 4];
+                                let s = under.encode_utf8(&mut ch_buf);
+                                draw_text(
+                                    &mut pane_clip,
+                                    atlas,
+                                    cx,
+                                    cy,
+                                    FontFamily::Mono,
+                                    FONT_SIZE_PX,
+                                    Weight::Regular,
+                                    th.surface_terminal,
+                                    s,
+                                );
                             }
-                        } else {
-                            stroke_rounded_rect(&mut pane_clip, cur_rect, 2.0, 1.0, DARK_PRISM.accent_primary);
                         }
+                    } else {
+                        stroke_rounded_rect(&mut pane_clip, cur_rect, 2.0, 1.0, DARK_PRISM.accent_primary);
                     }
                 }
             }
 
-            // 5. Subtle vertical scrollbar thumb & badge whenever scrolled back into history.
-            let max_off = self.max_scroll_offset();
-            if max_off > 0 && pane_rect.h > 32 && pane_rect.w > 48 {
-                let track_h = pane_rect.h.saturating_sub(24);
-                let total_rows = max_off + (self.rows as usize);
-                let thumb_h = (((self.rows as usize) * (track_h as usize)) / total_rows.max(1)).clamp(20, track_h as usize) as u32;
-                let travel = track_h.saturating_sub(thumb_h);
-                // `scroll_offset == 0` -> thumb at bottom; `scroll_offset == max_off` -> thumb at top.
-                let from_top = ((max_off - self.scroll_offset) * (travel as usize)) / max_off.max(1);
-                let thumb_rect = Rect::new(pane_rect.right() - 8, pane_rect.y + 12 + (from_top as i32), 4, thumb_h);
-                let thumb_col =
-                    if self.scroll_offset > 0 { DARK_PRISM.accent_primary.with_alpha(200) } else { DARK_PRISM.text_muted.with_alpha(110) };
-                fill_rounded_rect(&mut pane_clip, thumb_rect, 2.0, thumb_col);
-
-                if self.scroll_offset > 0 {
-                    let label = format!("+{} lines", self.scroll_offset);
-                    let (lw, lh) = measure_text(FontFamily::Sans, 11, Weight::Medium, &label);
-                    let bw = lw + 16;
-                    let bh = 20u32;
-                    let badge_r = Rect::new(pane_rect.right() - 16 - (bw as i32), pane_rect.bottom() - 12 - (bh as i32), bw, bh);
-                    if badge_r.x >= pane_rect.x + 8 && badge_r.y >= pane_rect.y + 8 {
-                        fill_rounded_rect(&mut pane_clip, badge_r, 4.0, DARK_PRISM.surface_elevated);
-                        stroke_rounded_rect(&mut pane_clip, badge_r, 4.0, 1.0, DARK_PRISM.accent_primary);
-                        draw_text(
-                            &mut pane_clip,
-                            atlas,
-                            badge_r.x + 8,
-                            badge_r.y + ((bh as i32 - lh as i32) / 2),
-                            FontFamily::Sans,
-                            11,
-                            Weight::Medium,
-                            DARK_PRISM.accent_primary,
-                            &label,
-                        );
-                    }
-                }
+            // 5. Real draggable `ScrollbarState` & clickable `"+N lines"` scrollback pill.
+            if !sb_track.is_empty() {
+                draw_scrollbar(&mut pane_clip, sb_track, &self.scrollbar, &DARK_PRISM);
             }
-
-            // Crisp 1 px outer perimeter border around the terminal pane (accent when focused).
-            let border_col = if focused { th.accent_primary } else { th.glass_border };
-            stroke_rounded_rect(&mut pane_clip, extended_bot, 12.0, if focused { 1.5 } else { 1.0 }, border_col);
+            if !pill_r.is_empty() {
+                let is_pressed = self.pill_btn.pressed && self.pill_btn.hovered;
+                let is_hovered = self.pill_btn.hovered && !is_pressed;
+                let (bg, fg, border) = if is_pressed {
+                    (DARK_PRISM.accent_primary, DARK_PRISM.text_on_accent, DARK_PRISM.accent_primary)
+                } else if is_hovered {
+                    (DARK_PRISM.accent_tint, DARK_PRISM.accent_primary, DARK_PRISM.accent_hover)
+                } else {
+                    (DARK_PRISM.surface_elevated, DARK_PRISM.accent_primary, DARK_PRISM.accent_primary)
+                };
+                fill_rounded_rect(&mut pane_clip, pill_r, 6.0, bg);
+                stroke_rounded_rect(&mut pane_clip, pill_r, 6.0, 1.0, border);
+                let (_, lh) = measure_text(FontFamily::Sans, 11, Weight::Medium, &pill_label);
+                draw_text(
+                    &mut pane_clip,
+                    atlas,
+                    pill_r.x + 9,
+                    pill_r.y + ((pill_r.h as i32 - lh as i32) / 2),
+                    FontFamily::Sans,
+                    11,
+                    Weight::Medium,
+                    fg,
+                    &pill_label,
+                );
+            }
         }
 
-        // 6. Populate complete `A11yTree` (Window -> Header controls + Terminal pane)
+        // 6. Right-click context menu overlay (on top of everything when open).
+        if self.context_menu.open {
+            let items = self.build_context_menu_items();
+            self.context_menu_layout = self.context_menu.layout(&items, bounds);
+            draw_context_menu(canvas, atlas, &self.context_menu_layout, &items, &self.context_menu, th);
+        }
+
+        // Single crisp outer perimeter border around the entire window (12 px floating, 0 px tiled/maximized).
+        let border_col = if focused { th.accent_primary.with_alpha(150) } else { th.glass_border };
+        stroke_rounded_rect(canvas, bounds, corner_r, 1.0, border_col);
+
+        // 7. Populate complete `A11yTree` (Window -> Header controls + Terminal pane)
         //    with zero sibling overlap and strict viewport containment.
         let win_id = a11y.push(
             A11yNode::new(0, Role::Window, "Terminal", if focused { "Focused" } else { "Inactive" }, bounds)
@@ -1355,7 +1922,9 @@ impl TerminalState {
 }
 
 fn compute_grid_dims(width: u32, height: u32, cell_w: u32) -> (u32, u32) {
-    let inner_w = width.saturating_sub((PANE_PAD_X as u32) * 2 + 12);
+    // Reserve PANE_PAD_X on the left plus SCROLLBAR_GUTTER_W + right breathing margin so
+    // the rightmost column and block cursor never clip against the scrollbar.
+    let inner_w = width.saturating_sub((PANE_PAD_X as u32) + SCROLLBAR_GUTTER_W + 10);
     let inner_h = height.saturating_sub(HEADER_HEIGHT + (PANE_PAD_Y as u32) * 2);
     let cols = (inner_w / cell_w.max(1)).clamp(8, 240);
     let rows = (inner_h / LINE_HEIGHT_PX).clamp(2, 120);
@@ -1472,7 +2041,7 @@ mod tests {
         assert!(text.contains("status [--capabilities]"));
 
         assert_eq!(term.execute_line("uname", &mut prov), TerminalAction::Redraw);
-        assert!(all_scrollback_text(&term).contains("Silica OS"));
+        assert!(all_scrollback_text(&term).contains("Silica OS (x86_64, capability-microkernel)"));
 
         assert_eq!(term.execute_line("uptime", &mut prov), TerminalAction::Redraw);
         assert!(all_scrollback_text(&term).contains("up 1d 01h 01m 01s"));
@@ -1496,6 +2065,100 @@ mod tests {
         assert!(term.scrollback().is_empty());
 
         assert_eq!(term.execute_line("exit", &mut prov), TerminalAction::RequestClose);
+    }
+
+    #[test]
+    fn scrollbar_drag_pill_click_and_ctrl_shift_c_copy_without_cancel() {
+        let mut prov = MockTelemetry::healthy();
+        let mut term = TerminalState::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        for i in 0..48 {
+            term.push_line(&format!("scrollback-row-{i:02} payload"), LineKind::Normal);
+        }
+        term.sync_grid();
+
+        let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        let mut atlas = GlyphAtlas::new();
+        let mut a11y = A11yTree::new();
+        let hits = {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            term.render(&mut c, &mut atlas, ThemeKind::DarkPrism, true, &mut a11y)
+        };
+
+        assert!(term.scrollbar().is_visible());
+        let track = term.scrollbar_track_rect();
+        assert!(!track.is_empty());
+        let thumb = term.scrollbar().thumb_rect(track);
+        assert!(!thumb.is_empty());
+
+        // Grab thumb near bottom and drag upward -> scroll_offset increases!
+        assert_eq!(
+            term.handle_ui_event(
+                UiEvent::PointerButton { button: 1, pressed: true, x: thumb.x + 3, y: thumb.y + 4, mods: 0 },
+                &hits,
+                &mut prov
+            ),
+            TerminalAction::Redraw
+        );
+        assert_eq!(term.desired_cursor(), Cursor::Grabbing);
+        assert_eq!(
+            term.handle_ui_event(UiEvent::PointerMove { x: thumb.x + 3, y: track.y + 8, mods: 0 }, &hits, &mut prov),
+            TerminalAction::Redraw
+        );
+        assert!(term.scroll_offset() > 0, "dragging scrollbar thumb up must increase scroll_offset");
+        let _ = term.handle_ui_event(
+            UiEvent::PointerButton { button: 1, pressed: false, x: thumb.x + 3, y: track.y + 8, mods: 0 },
+            &hits,
+            &mut prov,
+        );
+
+        // Render so "+N lines" pill rect is populated, then click it -> jumps to bottom (scroll_offset == 0)!
+        let hits = {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            term.render(&mut c, &mut atlas, ThemeKind::DarkPrism, true, &mut a11y)
+        };
+        let pill = term.pill_rect();
+        assert!(!pill.is_empty());
+        let _ = term.handle_ui_event(
+            UiEvent::PointerButton { button: 1, pressed: true, x: pill.x + 6, y: pill.y + 6, mods: 0 },
+            &hits,
+            &mut prov,
+        );
+        let _ = term.handle_ui_event(
+            UiEvent::PointerButton { button: 1, pressed: false, x: pill.x + 6, y: pill.y + 6, mods: 0 },
+            &hits,
+            &mut prov,
+        );
+        assert_eq!(term.scroll_offset(), 0, "clicking '+N lines' pill must jump back to bottom");
+
+        // Type an active command, select text on row 0 via click+drag, and press Ctrl+Shift+C:
+        // MUST emit Copy(...) WITHOUT cancelling the active command line!
+        type_str(&mut term, "keep-me", &mut prov);
+        let hits = {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            term.render(&mut c, &mut atlas, ThemeKind::DarkPrism, true, &mut a11y)
+        };
+        let row0_y = term.pane_rect().y + PANE_PAD_Y + 6;
+        let _ =
+            term.handle_ui_event(UiEvent::PointerButton { button: 1, pressed: true, x: PANE_PAD_X, y: row0_y, mods: 0 }, &hits, &mut prov);
+        let _ = term.handle_ui_event(UiEvent::PointerMove { x: PANE_PAD_X + 120, y: row0_y, mods: 0 }, &hits, &mut prov);
+        let _ = term.handle_ui_event(
+            UiEvent::PointerButton { button: 1, pressed: false, x: PANE_PAD_X + 120, y: row0_y, mods: 0 },
+            &hits,
+            &mut prov,
+        );
+        assert!(term.has_selection());
+
+        let act = term.handle_key(hid::KEY_C, MOD_CTRL | MOD_SHIFT, 0, &mut prov);
+        match act {
+            TerminalAction::Copy(s) => assert!(s.contains("scrollback"), "copied text was: {s}"),
+            other => panic!("expected TerminalAction::Copy, got {other:?}"),
+        }
+        assert_eq!(term.input_text(), "keep-me", "Ctrl+Shift+C must NEVER cancel the command line");
+
+        // Ctrl+Shift+V requests paste, and paste_text inserts cleanly
+        assert_eq!(term.handle_key(hid::KEY_V, MOD_CTRL | MOD_SHIFT, 0, &mut prov), TerminalAction::RequestPaste);
+        assert!(term.paste_text(" --flag"));
+        assert_eq!(term.input_text(), "keep-me --flag");
     }
 
     #[test]
@@ -1539,9 +2202,23 @@ mod tests {
         assert_eq!(term.cursor_index(), 7);
         assert_eq!(term.handle_key(hid::KEY_ENTER, 0, 0, &mut prov), TerminalAction::Redraw);
 
-        // Second command
+        // Ctrl+W deletes word, Ctrl+K kills to end, Ctrl+D deletes forward or exits on empty
+        type_str(&mut term, "alpha beta gamma", &mut prov);
+        assert_eq!(term.handle_key(hid::KEY_W, MOD_CTRL, 0, &mut prov), TerminalAction::Redraw);
+        assert_eq!(term.input_text(), "alpha beta ");
+        assert_eq!(term.handle_key(hid::KEY_HOME, 0, 0, &mut prov), TerminalAction::Redraw);
+        for _ in 0..5 {
+            let _ = term.handle_key(hid::KEY_RIGHT, 0, 0, &mut prov);
+        }
+        assert_eq!(term.handle_key(hid::KEY_K, MOD_CTRL, 0, &mut prov), TerminalAction::Redraw);
+        assert_eq!(term.input_text(), "alpha");
+        assert_eq!(term.handle_key(hid::KEY_U, MOD_CTRL, 0, &mut prov), TerminalAction::Redraw);
+        assert_eq!(term.input_text(), "");
+        assert_eq!(term.handle_key(hid::KEY_D, MOD_CTRL, 0, &mut prov), TerminalAction::RequestClose);
+
+        // Second command & keypad digit support
         type_str(&mut term, "uname", &mut prov);
-        assert_eq!(term.handle_key(hid::KEY_ENTER, 0, 0, &mut prov), TerminalAction::Redraw);
+        assert_eq!(term.handle_key(hid::KEY_KP_ENTER, 0, 0, &mut prov), TerminalAction::Redraw);
 
         // Draft preservation + Up/Down history browsing
         type_str(&mut term, "draft", &mut prov);
@@ -1559,11 +2236,15 @@ mod tests {
         assert_eq!(term.input_text(), "");
         assert!(all_scrollback_text(&term).contains("draft^C"));
 
-        // Fill scrollback past viewport height & test Shift+PgUp/PgDn + mouse wheel
+        // Fill scrollback past viewport height & test Shift+Home/End/PgUp/PgDn + mouse wheel
         for i in 0..40 {
             term.push_line(&format!("line-{i:02}"), LineKind::Normal);
         }
         term.sync_grid();
+        assert_eq!(term.scroll_offset(), 0);
+        assert_eq!(term.handle_key(hid::KEY_HOME, MOD_SHIFT, 0, &mut prov), TerminalAction::Redraw);
+        assert_eq!(term.scroll_offset(), term.max_scroll_offset());
+        assert_eq!(term.handle_key(hid::KEY_END, MOD_SHIFT, 0, &mut prov), TerminalAction::Redraw);
         assert_eq!(term.scroll_offset(), 0);
         assert_eq!(term.handle_key(hid::KEY_PAGE_UP, MOD_SHIFT, 0, &mut prov), TerminalAction::Redraw);
         assert!(term.scroll_offset() > 0);
@@ -1602,7 +2283,6 @@ mod tests {
         assert!(text.contains("?[31mred?[0m"));
         assert!(text.contains("real?forged"));
 
-        // Verify hostile service/grant strings are also sanitized cleanly.
         prov.services = Ok(vec![ServiceRow {
             name: String::from("evil\x1b[2Jsvc"),
             state: "running",
@@ -1619,7 +2299,6 @@ mod tests {
 
     #[test]
     fn render_both_themes_a11y_invariants_wcag_and_determinism() {
-        // Verify all terminal ink colors meet WCAG AA >= 4.5:1 on both theme terminal surfaces.
         for th in [&DAYLIGHT_QUARTZ, &DARK_PRISM] {
             for kind in [LineKind::Normal, LineKind::Accent, LineKind::Ok, LineKind::Warn, LineKind::Danger, LineKind::Muted] {
                 let ratio = Color::contrast_ratio(kind.color(), th.surface_terminal);
@@ -1645,7 +2324,6 @@ mod tests {
                 term.render(&mut canvas, &mut atlas, *kind, true, &mut a11y_a)
             };
 
-            // Deterministic second render into fresh buffer
             let mut buf_b = vec![0u32; px_count];
             let mut a11y_b = A11yTree::new();
             {
@@ -1659,14 +2337,20 @@ mod tests {
             assert_ne!(h_a, 0);
             hashes[idx] = h_a;
 
-            // Header hit targets valid & responsive
-            assert!(!hits.split.is_empty() && !hits.expand.is_empty() && !hits.close.is_empty());
-            assert_eq!(term.handle_pointer_button(1, true, hits.close.x + 2, hits.close.y + 2, &hits), TerminalAction::RequestClose);
-            assert_eq!(term.handle_pointer_button(1, true, hits.expand.x + 2, hits.expand.y + 2, &hits), TerminalAction::RequestExpand);
-            assert_eq!(term.handle_pointer_button(1, true, hits.split.x + 2, hits.split.y + 2, &hits), TerminalAction::RequestSplit);
+            // Header hit targets valid & press-release-inside responsive
+            assert!(!hits.minimize.is_empty() && !hits.split.is_empty() && !hits.expand.is_empty() && !hits.close.is_empty());
+            assert_eq!(term.handle_pointer_button(1, true, hits.minimize.x + 2, hits.minimize.y + 2, &hits), TerminalAction::Redraw);
+            assert_eq!(
+                term.handle_pointer_button(1, false, hits.minimize.x + 2, hits.minimize.y + 2, &hits),
+                TerminalAction::RequestMinimize
+            );
+            assert_eq!(term.handle_pointer_button(1, true, hits.close.x + 2, hits.close.y + 2, &hits), TerminalAction::Redraw);
+            assert_eq!(term.handle_pointer_button(1, false, hits.close.x + 2, hits.close.y + 2, &hits), TerminalAction::RequestClose);
+            assert_eq!(term.handle_pointer_button(1, true, hits.expand.x + 2, hits.expand.y + 2, &hits), TerminalAction::Redraw);
+            assert_eq!(term.handle_pointer_button(1, false, hits.expand.x + 2, hits.expand.y + 2, &hits), TerminalAction::RequestExpand);
+            assert_eq!(term.handle_pointer_button(1, true, hits.split.x + 2, hits.split.y + 2, &hits), TerminalAction::Redraw);
+            assert_eq!(term.handle_pointer_button(1, false, hits.split.x + 2, hits.split.y + 2, &hits), TerminalAction::RequestSplit);
 
-            // A11y invariants: non-empty, contains Window + header buttons + Terminal node,
-            // strictly inside viewport, zero sibling overlap under every parent.
             assert!(!a11y_a.nodes().is_empty());
             assert!(a11y_a.nodes().iter().any(|n| n.role == Role::Window));
             let term_node = a11y_a.nodes().iter().find(|n| n.role == Role::Terminal).expect("Role::Terminal node present");
@@ -1700,7 +2384,6 @@ mod tests {
         assert!(grid_text.contains("beta-two"));
         assert!(grid_text.contains("partial-cmd"));
 
-        // Resize smaller (tiled) and larger (maximized): scrollback, history, and input stay intact.
         term.resize_pixels(360, 220);
         assert_eq!(term.scrollback(), before_scrollback.as_slice());
         assert_eq!(term.history(), before_history.as_slice());

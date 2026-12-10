@@ -10,8 +10,6 @@ publish.workspace = true
 libsys = { workspace = true }
 silica-formats = { workspace = true }
 silica-rt = { workspace = true }
-silica-idl-rt = { workspace = true }
-silica-protocols = { workspace = true }
 
 [lints]
 workspace = true

@@ -1,11 +1,12 @@
-//! Production TrueType outline rasterizer (`ttf-parser`), bounded LRU glyph atlas,
-//! horizontal kerning, and gamma-correct (`2.2`) text rendering over bundled OFL fonts.
+//! Production TrueType outline rasterizer (`ttf-parser`), bounded hash-indexed LRU glyph atlas,
+//! cached font metrics, horizontal kerning, and gamma-correct (`2.2`) text rendering over bundled OFL fonts.
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicI16, AtomicU8, AtomicU16, Ordering};
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
 
-use crate::gamma::{Canvas, blend_pixel_linear};
+use crate::gamma::{Canvas, Rect, blend_pixel_linear};
 use crate::math::{ceil_f32, floor_f32, round_f32, sqrt_f32};
 use crate::tokens::Color;
 
@@ -17,6 +18,9 @@ static NOTO_MONO_TTF: &[u8] = include_bytes!("../fonts/NotoSansMono-Regular.ttf"
 
 /// Maximum cached glyphs retained in a [`GlyphAtlas`] (strictly bounded memory).
 pub const MAX_CACHED_GLYPHS: usize = 512;
+
+const EMPTY_SLOT: u16 = u16::MAX;
+const TOMBSTONE_SLOT: u16 = u16::MAX - 1;
 
 /// Font family selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,12 +38,114 @@ pub enum Weight {
     SemiBold,
 }
 
+/// Lock-free `#![no_std]` cached font metrics for printable ASCII (`0x20..=0x7E`),
+/// eliminating repeated `Face::parse` calls in `measure_text`, `char_index_at_x`, and `x_for_char_index`.
+struct AsciiMetricsCache {
+    /// 0 = uninitialized, 1 = initializing, 2 = ready.
+    state: AtomicU8,
+    units_per_em: AtomicU16,
+    ascender: AtomicI16,
+    descender: AtomicI16,
+    has_kern: AtomicBool,
+    /// Horizontal advance in font units for ASCII `0x20..=0x7E` (95 entries).
+    ascii_adv: [AtomicU16; 95],
+}
+
+impl AsciiMetricsCache {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(0),
+            units_per_em: AtomicU16::new(1000),
+            ascender: AtomicI16::new(800),
+            descender: AtomicI16::new(-200),
+            has_kern: AtomicBool::new(false),
+            ascii_adv: [const { AtomicU16::new(500) }; 95],
+        }
+    }
+
+    /// Ensure this cache is populated; returns `true` when ready for lock-free reads.
+    fn ensure_loaded(&self, family: FontFamily) -> bool {
+        if self.state.load(Ordering::Acquire) == 2 {
+            return true;
+        }
+        if self.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if let Some(face) = bundled_face(family) {
+                let upem = face.units_per_em().max(1);
+                let default_adv = upem / 2;
+                let qmark_gid = face.glyph_index('?');
+                self.units_per_em.store(upem, Ordering::Relaxed);
+                self.ascender.store(face.ascender(), Ordering::Relaxed);
+                self.descender.store(face.descender(), Ordering::Relaxed);
+                let has_kern =
+                    face.tables().kern.is_some_and(|k| k.subtables.into_iter().any(|s| s.horizontal && !s.has_cross_stream && !s.variable));
+                self.has_kern.store(has_kern, Ordering::Relaxed);
+                for (i, slot) in self.ascii_adv.iter().enumerate() {
+                    let ch = (0x20u8 + i as u8) as char;
+                    let gid = face.glyph_index(ch).or(qmark_gid).unwrap_or(GlyphId(0));
+                    let adv = face.glyph_hor_advance(gid).unwrap_or(default_adv);
+                    slot.store(adv, Ordering::Relaxed);
+                }
+                self.state.store(2, Ordering::Release);
+                return true;
+            }
+            self.state.store(0, Ordering::Release);
+            return false;
+        }
+        self.state.load(Ordering::Acquire) == 2
+    }
+
+    #[inline]
+    fn line_height(&self, size_px: u16) -> u32 {
+        let upem = (self.units_per_em.load(Ordering::Relaxed) as f32).max(1.0);
+        let scale = (size_px as f32) / upem;
+        let asc = ceil_f32((self.ascender.load(Ordering::Relaxed) as f32) * scale).max(1.0) as i32;
+        let desc = ceil_f32((-(self.descender.load(Ordering::Relaxed) as f32)) * scale).max(0.0) as i32;
+        ((asc + desc) as u32).max(size_px as u32)
+    }
+
+    #[inline]
+    fn can_fast_ascii(&self, text: &str) -> bool {
+        !self.has_kern.load(Ordering::Relaxed) && text.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    }
+}
+
+static SANS_METRICS: AsciiMetricsCache = AsciiMetricsCache::new();
+static MONO_METRICS: AsciiMetricsCache = AsciiMetricsCache::new();
+
+#[inline]
+fn metrics_cache(family: FontFamily) -> &'static AsciiMetricsCache {
+    match family {
+        FontFamily::Sans => &SANS_METRICS,
+        FontFamily::Mono => &MONO_METRICS,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GlyphKey {
     family: FontFamily,
     size_px: u16,
     weight: Weight,
     glyph_id: u16,
+}
+
+impl GlyphKey {
+    #[inline]
+    fn hash_u32(self) -> u32 {
+        let fam = match self.family {
+            FontFamily::Sans => 0u32,
+            FontFamily::Mono => 1u32,
+        };
+        let w = match self.weight {
+            Weight::Light => 0u32,
+            Weight::Regular => 1u32,
+            Weight::Medium => 2u32,
+            Weight::SemiBold => 3u32,
+        };
+        let mut h = (self.glyph_id as u32) | ((self.size_px as u32) << 16);
+        h ^= (fam << 29) ^ (w << 26);
+        h = h.wrapping_mul(0x9E37_79B9);
+        h ^ (h >> 16)
+    }
 }
 
 /// Rasterized alpha-mask glyph stored in [`GlyphAtlas`].
@@ -51,8 +157,10 @@ pub struct CachedGlyph {
     pub offset_x: i16,
     /// Vertical offset from baseline to bitmap top edge (pixels, typically negative).
     pub offset_y: i16,
-    /// Horizontal advance in pixels.
+    /// Horizontal advance in pixels (rounded).
     pub advance: i16,
+    /// Exact subpixel horizontal advance (including optical weight dilation).
+    pub(crate) advance_exact: f32,
     /// Row-major `width * height` coverage alpha (`0..=255`).
     pub alpha: Vec<u8>,
 }
@@ -63,11 +171,131 @@ struct AtlasEntry {
     last_used: u64,
 }
 
-/// Bounded LRU cache of rasterized TrueType glyphs.
-pub struct GlyphAtlas {
+/// Open-addressed hash-indexed LRU glyph storage (split from cached [`Face`]s for disjoint borrows).
+struct GlyphStore {
     entries: Vec<AtlasEntry>,
+    index_table: Vec<u16>,
+    tombstones: usize,
     tick: u64,
     capacity: usize,
+}
+
+impl GlyphStore {
+    fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.clamp(1, MAX_CACHED_GLYPHS);
+        let table_len = (cap * 2).next_power_of_two().max(16);
+        Self { entries: Vec::with_capacity(cap.min(64)), index_table: vec![EMPTY_SLOT; table_len], tombstones: 0, tick: 0, capacity: cap }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index_table.fill(EMPTY_SLOT);
+        self.tombstones = 0;
+        self.tick = 0;
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index_table.fill(EMPTY_SLOT);
+        self.tombstones = 0;
+        let mask = self.index_table.len() - 1;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut slot = (entry.key.hash_u32() as usize) & mask;
+            while self.index_table[slot] != EMPTY_SLOT {
+                slot = (slot + 1) & mask;
+            }
+            self.index_table[slot] = idx as u16;
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, key: GlyphKey) -> Option<usize> {
+        let mask = self.index_table.len() - 1;
+        let mut slot = (key.hash_u32() as usize) & mask;
+        loop {
+            let val = self.index_table[slot];
+            if val == EMPTY_SLOT {
+                return None;
+            }
+            if val != TOMBSTONE_SLOT {
+                let idx = val as usize;
+                if self.entries[idx].key == key {
+                    return Some(idx);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn remove_from_index(&mut self, key: GlyphKey) {
+        let mask = self.index_table.len() - 1;
+        let mut slot = (key.hash_u32() as usize) & mask;
+        loop {
+            let val = self.index_table[slot];
+            if val == EMPTY_SLOT {
+                return;
+            }
+            if val != TOMBSTONE_SLOT && self.entries[val as usize].key == key {
+                self.index_table[slot] = TOMBSTONE_SLOT;
+                self.tombstones += 1;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn insert_into_index(&mut self, key: GlyphKey, entry_idx: usize) {
+        if self.tombstones > self.index_table.len() / 4 {
+            self.rebuild_index();
+            return;
+        }
+        let mask = self.index_table.len() - 1;
+        let mut slot = (key.hash_u32() as usize) & mask;
+        loop {
+            let val = self.index_table[slot];
+            if val == EMPTY_SLOT || val == TOMBSTONE_SLOT {
+                if val == TOMBSTONE_SLOT {
+                    self.tombstones -= 1;
+                }
+                self.index_table[slot] = entry_idx as u16;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn get_or_rasterize(&mut self, face: &Face<'_>, family: FontFamily, size_px: u16, weight: Weight, glyph_id: GlyphId) -> &CachedGlyph {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        let key = GlyphKey { family, size_px, weight, glyph_id: glyph_id.0 };
+
+        if let Some(idx) = self.lookup(key) {
+            self.entries[idx].last_used = now;
+            return &self.entries[idx].glyph;
+        }
+
+        let glyph = rasterize_glyph(face, glyph_id, size_px, weight);
+        if self.entries.len() >= self.capacity
+            && let Some((evict_idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used)
+        {
+            let old_key = self.entries[evict_idx].key;
+            self.remove_from_index(old_key);
+            self.entries[evict_idx] = AtlasEntry { key, glyph, last_used: now };
+            self.insert_into_index(key, evict_idx);
+            return &self.entries[evict_idx].glyph;
+        }
+        let idx = self.entries.len();
+        self.entries.push(AtlasEntry { key, glyph, last_used: now });
+        self.insert_into_index(key, idx);
+        &self.entries[idx].glyph
+    }
+}
+
+/// Bounded hash-indexed LRU cache of rasterized TrueType glyphs with pre-parsed bundled font faces.
+pub struct GlyphAtlas {
+    store: GlyphStore,
+    sans_face: Option<Face<'static>>,
+    mono_face: Option<Face<'static>>,
 }
 
 impl Default for GlyphAtlas {
@@ -84,26 +312,28 @@ impl GlyphAtlas {
 
     /// Create a glyph atlas bounded to at most `capacity` cached glyphs (clamped to `1..=MAX_CACHED_GLYPHS`).
     pub fn with_capacity(capacity: usize) -> Self {
-        let cap = capacity.clamp(1, MAX_CACHED_GLYPHS);
-        Self { entries: Vec::with_capacity(cap.min(64)), tick: 0, capacity: cap }
+        Self {
+            store: GlyphStore::with_capacity(capacity),
+            sans_face: bundled_face(FontFamily::Sans),
+            mono_face: bundled_face(FontFamily::Mono),
+        }
     }
 
     /// Number of currently cached glyphs.
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.store.entries.len()
     }
 
     /// Whether the cache is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.store.entries.is_empty()
     }
 
-    /// Clear all cached glyphs.
+    /// Clear all cached glyphs (keeps pre-parsed font faces alive).
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.tick = 0;
+        self.store.clear();
     }
 
     /// Fetch or rasterize `glyph_id` for `(family, size_px, weight)`.
@@ -115,25 +345,7 @@ impl GlyphAtlas {
         weight: Weight,
         glyph_id: GlyphId,
     ) -> &CachedGlyph {
-        self.tick = self.tick.wrapping_add(1);
-        let now = self.tick;
-        let key = GlyphKey { family, size_px, weight, glyph_id: glyph_id.0 };
-
-        if let Some(idx) = self.entries.iter().position(|e| e.key == key) {
-            self.entries[idx].last_used = now;
-            return &self.entries[idx].glyph;
-        }
-
-        let glyph = rasterize_glyph(face, glyph_id, size_px, weight);
-        if self.entries.len() >= self.capacity
-            && let Some((evict_idx, _)) = self.entries.iter().enumerate().min_by_key(|(_, e)| e.last_used)
-        {
-            self.entries[evict_idx] = AtlasEntry { key, glyph, last_used: now };
-            return &self.entries[evict_idx].glyph;
-        }
-        self.entries.push(AtlasEntry { key, glyph, last_used: now });
-        let idx = self.entries.len() - 1;
-        &self.entries[idx].glyph
+        self.store.get_or_rasterize(face, family, size_px, weight, glyph_id)
     }
 }
 
@@ -195,44 +407,168 @@ fn weight_extra_advance(weight: Weight, size_px: u16) -> f32 {
     }
 }
 
-/// Measure rendered `(width_px, height_px)` of single-line `text` in `(family, size_px, weight)`.
-pub fn measure_text(family: FontFamily, size_px: u16, weight: Weight, text: &str) -> (u32, u32) {
-    if size_px == 0 {
-        return (0, 0);
+/// Measure width in exact floating-point pixels using an already-parsed `face`.
+fn measure_text_face_f32(face: &Face<'_>, size_px: u16, weight: Weight, text: &str) -> f32 {
+    if text.is_empty() || size_px == 0 {
+        return 0.0;
     }
-    let Some(face) = bundled_face(family) else {
-        return ((text.chars().count() as u32) * (size_px as u32 / 2), size_px as u32);
-    };
     let upem = (face.units_per_em() as f32).max(1.0);
     let scale = (size_px as f32) / upem;
-    let (_, _, line_h) = font_metrics_px(&face, size_px);
-    if text.is_empty() {
-        return (0, line_h);
-    }
+    let default_adv = face.units_per_em() / 2;
     let extra = weight_extra_advance(weight, size_px);
     let mut pen_x = 0.0f32;
     let mut prev: Option<GlyphId> = None;
     for ch in text.chars() {
         let gid = face.glyph_index(ch).or_else(|| face.glyph_index('?')).unwrap_or(GlyphId(0));
         if let Some(p) = prev {
+            let k = kerning_units(face, p, gid);
+            if k != 0 {
+                pen_x += (k as f32) * scale;
+            }
+        }
+        let adv = face.glyph_hor_advance(gid).unwrap_or(default_adv);
+        pen_x += (adv as f32) * scale + extra;
+        prev = Some(gid);
+    }
+    pen_x.max(0.0)
+}
+
+/// Measure rendered `(width_px, height_px)` of single-line `text` in `(family, size_px, weight)`.
+pub fn measure_text(family: FontFamily, size_px: u16, weight: Weight, text: &str) -> (u32, u32) {
+    if size_px == 0 {
+        return (0, 0);
+    }
+    let cache = metrics_cache(family);
+    if cache.ensure_loaded(family) {
+        let line_h = cache.line_height(size_px);
+        if text.is_empty() {
+            return (0, line_h);
+        }
+        if cache.can_fast_ascii(text) {
+            let upem = (cache.units_per_em.load(Ordering::Relaxed) as f32).max(1.0);
+            let scale = (size_px as f32) / upem;
+            let extra = weight_extra_advance(weight, size_px);
+            let mut pen_x = 0.0f32;
+            for b in text.bytes() {
+                let adv = cache.ascii_adv[(b - 0x20) as usize].load(Ordering::Relaxed);
+                pen_x += (adv as f32) * scale + extra;
+            }
+            return (ceil_f32(pen_x.max(0.0)) as u32, line_h);
+        }
+    }
+    let Some(face) = bundled_face(family) else {
+        return ((text.chars().count() as u32) * (size_px as u32 / 2), size_px as u32);
+    };
+    let (_, _, line_h) = font_metrics_px(&face, size_px);
+    if text.is_empty() {
+        return (0, line_h);
+    }
+    let w = measure_text_face_f32(&face, size_px, weight, text);
+    (ceil_f32(w) as u32, line_h)
+}
+
+/// Return the valid UTF-8 byte index in `text` whose caret position is nearest to `rel_x`
+/// (horizontal offset in pixels from the start of `text`).
+pub fn char_index_at_x(family: FontFamily, px: u16, weight: Weight, text: &str, rel_x: i32) -> usize {
+    if rel_x <= 0 || text.is_empty() || px == 0 {
+        return 0;
+    }
+    let target = rel_x as f32;
+    let cache = metrics_cache(family);
+    if cache.ensure_loaded(family) && cache.can_fast_ascii(text) {
+        let upem = (cache.units_per_em.load(Ordering::Relaxed) as f32).max(1.0);
+        let scale = (px as f32) / upem;
+        let extra = weight_extra_advance(weight, px);
+        let mut pen_x = 0.0f32;
+        for (byte_idx, b) in text.bytes().enumerate() {
+            let adv = cache.ascii_adv[(b - 0x20) as usize].load(Ordering::Relaxed);
+            let step = (adv as f32) * scale + extra;
+            let mid = pen_x + step * 0.5;
+            if target < mid {
+                return byte_idx;
+            }
+            pen_x += step;
+        }
+        return text.len();
+    }
+    let Some(face) = bundled_face(family) else {
+        let char_w = (px as f32 * 0.5).max(1.0);
+        let mut pen_x = 0.0f32;
+        for (byte_idx, _) in text.char_indices() {
+            if target < pen_x + char_w * 0.5 {
+                return byte_idx;
+            }
+            pen_x += char_w;
+        }
+        return text.len();
+    };
+    let upem = (face.units_per_em() as f32).max(1.0);
+    let scale = (px as f32) / upem;
+    let default_adv = face.units_per_em() / 2;
+    let extra = weight_extra_advance(weight, px);
+    let mut pen_x = 0.0f32;
+    let mut prev: Option<GlyphId> = None;
+    for (byte_idx, ch) in text.char_indices() {
+        let gid = face.glyph_index(ch).or_else(|| face.glyph_index('?')).unwrap_or(GlyphId(0));
+        let start_x = pen_x;
+        if let Some(p) = prev {
             let k = kerning_units(&face, p, gid);
             if k != 0 {
                 pen_x += (k as f32) * scale;
             }
         }
-        let adv = face.glyph_hor_advance(gid).unwrap_or(face.units_per_em() / 2);
-        pen_x += (adv as f32) * scale + extra;
+        let adv = face.glyph_hor_advance(gid).unwrap_or(default_adv);
+        let end_x = pen_x + (adv as f32) * scale + extra;
+        let mid = 0.5 * (start_x + end_x);
+        if target < mid {
+            return byte_idx;
+        }
+        pen_x = end_x;
         prev = Some(gid);
     }
-    (ceil_f32(pen_x.max(0.0)) as u32, line_h)
+    text.len()
 }
 
-/// Draw single-line `text` with top-left at `(x, y)` using gamma-2.2 linear glyph compositing.
-/// Returns the final pen `x` coordinate.
+/// Return the horizontal pixel offset from the start of `text` to `byte_idx`.
+///
+/// UTF-8 safe: clamps `byte_idx` to `text.len()` and aligns down to a valid character boundary.
+pub fn x_for_char_index(family: FontFamily, px: u16, weight: Weight, text: &str, byte_idx: usize) -> i32 {
+    if px == 0 || text.is_empty() || byte_idx == 0 {
+        return 0;
+    }
+    let mut clamped = byte_idx.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    if clamped == 0 {
+        return 0;
+    }
+    let prefix = &text[..clamped];
+    let cache = metrics_cache(family);
+    if cache.ensure_loaded(family) && cache.can_fast_ascii(prefix) {
+        let upem = (cache.units_per_em.load(Ordering::Relaxed) as f32).max(1.0);
+        let scale = (px as f32) / upem;
+        let extra = weight_extra_advance(weight, px);
+        let mut pen_x = 0.0f32;
+        for b in prefix.bytes() {
+            let adv = cache.ascii_adv[(b - 0x20) as usize].load(Ordering::Relaxed);
+            pen_x += (adv as f32) * scale + extra;
+        }
+        return round_f32(pen_x.max(0.0)) as i32;
+    }
+    let Some(face) = bundled_face(family) else {
+        return ((prefix.chars().count() as i32) * (px as i32 / 2)).max(0);
+    };
+    round_f32(measure_text_face_f32(&face, px, weight, prefix)) as i32
+}
+
+/// Internal single-pass text renderer operating on an already-parsed `face` and `store`,
+/// reusing cached glyph advances on every cache hit.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_text(
+fn draw_text_with_face(
     canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
+    store: &mut GlyphStore,
+    face: &Face<'_>,
     x: i32,
     y: i32,
     family: FontFamily,
@@ -244,34 +580,34 @@ pub fn draw_text(
     if text.is_empty() || size_px == 0 || color.a == 0 {
         return x;
     }
-    let Some(face) = bundled_face(family) else {
-        return x;
-    };
     let upem = (face.units_per_em() as f32).max(1.0);
     let scale = (size_px as f32) / upem;
-    let (ascent, _, _) = font_metrics_px(&face, size_px);
+    let (ascent, _, _) = font_metrics_px(face, size_px);
     let baseline_y = y + ascent;
-    let extra = weight_extra_advance(weight, size_px);
 
     let mut pen_x = x as f32;
     let mut prev: Option<GlyphId> = None;
     let stride = canvas.stride as usize;
-    let clip = canvas.clip;
+    let clip = canvas.clip.intersect(canvas.bounds());
+    if clip.is_empty() {
+        return x;
+    }
 
     for ch in text.chars() {
         let gid = face.glyph_index(ch).or_else(|| face.glyph_index('?')).unwrap_or(GlyphId(0));
         if let Some(p) = prev {
-            let k = kerning_units(&face, p, gid);
+            let k = kerning_units(face, p, gid);
             if k != 0 {
                 pen_x += (k as f32) * scale;
             }
         }
 
-        let glyph = atlas.get_or_rasterize(&face, family, size_px, weight, gid);
+        let glyph = store.get_or_rasterize(face, family, size_px, weight, gid);
         let gx0 = round_f32(pen_x) as i32 + (glyph.offset_x as i32);
         let gy0 = baseline_y + (glyph.offset_y as i32);
         let gw = glyph.width as i32;
         let gh = glyph.height as i32;
+        let adv_exact = glyph.advance_exact;
 
         if gw > 0 && gh > 0 {
             let sx0 = (clip.x - gx0).max(0);
@@ -296,14 +632,43 @@ pub fn draw_text(
             }
         }
 
-        let adv = face.glyph_hor_advance(gid).unwrap_or(face.units_per_em() / 2);
-        pen_x += (adv as f32) * scale + extra;
+        pen_x += adv_exact;
         prev = Some(gid);
     }
     round_f32(pen_x) as i32
 }
 
-/// Draw single-line text clipped cleanly with an ellipsis (`...`) if wider than `max_width`.
+/// Draw single-line `text` with top-left at `(x, y)` using gamma-2.2 linear glyph compositing.
+/// Returns the final pen `x` coordinate.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    x: i32,
+    y: i32,
+    family: FontFamily,
+    size_px: u16,
+    weight: Weight,
+    color: Color,
+    text: &str,
+) -> i32 {
+    if text.is_empty() || size_px == 0 || color.a == 0 {
+        return x;
+    }
+    let face_opt = match family {
+        FontFamily::Sans => atlas.sans_face.as_ref(),
+        FontFamily::Mono => atlas.mono_face.as_ref(),
+    };
+    let Some(face) = face_opt else {
+        return x;
+    };
+    draw_text_with_face(canvas, &mut atlas.store, face, x, y, family, size_px, weight, color, text)
+}
+
+/// Draw single-line text clipped cleanly with an ellipsis (`…`, or `...` fallback) if wider than `max_width`.
+///
+/// Runs in O(N) single-pass advance calculation with zero per-call `Face::parse`, trims trailing
+/// whitespace before the ellipsis, and strictly clips rendering to `Rect::new(x, y, max_width, line_h + 4)`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_truncated(
     canvas: &mut Canvas<'_>,
@@ -317,26 +682,68 @@ pub fn draw_text_truncated(
     color: Color,
     text: &str,
 ) -> i32 {
-    let (tw, _) = measure_text(family, size_px, weight, text);
-    if tw <= max_width {
-        return draw_text(canvas, atlas, x, y, family, size_px, weight, color, text);
-    }
-    let (ell_w, _) = measure_text(family, size_px, weight, "...");
-    if ell_w >= max_width {
+    if text.is_empty() || size_px == 0 || color.a == 0 || max_width == 0 {
         return x;
     }
-    let budget = max_width - ell_w;
-    let mut end_byte = 0;
+    let face_opt = match family {
+        FontFamily::Sans => atlas.sans_face.as_ref(),
+        FontFamily::Mono => atlas.mono_face.as_ref(),
+    };
+    let Some(face) = face_opt else {
+        return x;
+    };
+
+    let (_, _, line_h) = font_metrics_px(face, size_px);
+    let ellipsis = if face.glyph_index('…').is_some() { "…" } else { "..." };
+    let ell_w = ceil_f32(measure_text_face_f32(face, size_px, weight, ellipsis)) as u32;
+    let budget = (max_width.saturating_sub(ell_w)) as f32;
+    let max_w_f = max_width as f32;
+
+    let upem = (face.units_per_em() as f32).max(1.0);
+    let scale = (size_px as f32) / upem;
+    let default_adv = face.units_per_em() / 2;
+    let extra = weight_extra_advance(weight, size_px);
+
+    let mut pen_x = 0.0f32;
+    let mut prev: Option<GlyphId> = None;
+    let mut fit_end = 0usize;
+    let mut overflowed = false;
+
     for (idx, ch) in text.char_indices() {
+        let gid = face.glyph_index(ch).or_else(|| face.glyph_index('?')).unwrap_or(GlyphId(0));
+        if let Some(p) = prev {
+            let k = kerning_units(face, p, gid);
+            if k != 0 {
+                pen_x += (k as f32) * scale;
+            }
+        }
+        let adv = face.glyph_hor_advance(gid).unwrap_or(default_adv);
+        pen_x += (adv as f32) * scale + extra;
         let next_end = idx + ch.len_utf8();
-        let (w, _) = measure_text(family, size_px, weight, &text[..next_end]);
-        if w > budget {
+        if ceil_f32(pen_x) <= budget {
+            fit_end = next_end;
+        }
+        if ceil_f32(pen_x) > max_w_f {
+            overflowed = true;
             break;
         }
-        end_byte = next_end;
+        prev = Some(gid);
     }
-    let nx = draw_text(canvas, atlas, x, y, family, size_px, weight, color, &text[..end_byte]);
-    draw_text(canvas, atlas, nx, y, family, size_px, weight, color, "...")
+
+    let mut clipped = canvas.with_clip(Rect::new(x, y, max_width, line_h.saturating_add(4)));
+    if !overflowed {
+        return draw_text_with_face(&mut clipped, &mut atlas.store, face, x, y, family, size_px, weight, color, text);
+    }
+    if ell_w > max_width {
+        return x;
+    }
+    let prefix = text[..fit_end].trim_end();
+    let nx = if prefix.is_empty() {
+        x
+    } else {
+        draw_text_with_face(&mut clipped, &mut atlas.store, face, x, y, family, size_px, weight, color, prefix)
+    };
+    draw_text_with_face(&mut clipped, &mut atlas.store, face, nx, y, family, size_px, weight, color, ellipsis)
 }
 
 /// Flattens TrueType contours (quadratic & cubic Béziers) into directed line segments
@@ -558,11 +965,13 @@ fn accumulate_segment(buf: &mut [f32], w: usize, h: usize, x0: f32, y0: f32, x1:
 fn rasterize_glyph(face: &Face<'_>, glyph_id: GlyphId, size_px: u16, weight: Weight) -> CachedGlyph {
     let upem = (face.units_per_em() as f32).max(1.0);
     let scale = (size_px as f32) / upem;
-    let adv_px = round_f32((face.glyph_hor_advance(glyph_id).unwrap_or(face.units_per_em() / 2) as f32) * scale) as i16;
+    let raw_adv = (face.glyph_hor_advance(glyph_id).unwrap_or(face.units_per_em() / 2) as f32) * scale;
+    let adv_exact = raw_adv + weight_extra_advance(weight, size_px);
+    let adv_px = round_f32(adv_exact) as i16;
 
     let mut collector = OutlineCollector::new(scale);
     if face.outline_glyph(glyph_id, &mut collector).is_none() || collector.segments.is_empty() {
-        return CachedGlyph { width: 0, height: 0, offset_x: 0, offset_y: 0, advance: adv_px, alpha: Vec::new() };
+        return CachedGlyph { width: 0, height: 0, offset_x: 0, offset_y: 0, advance: adv_px, advance_exact: adv_exact, alpha: Vec::new() };
     }
 
     let extra_w = match weight {
@@ -578,7 +987,7 @@ fn rasterize_glyph(face: &Face<'_>, glyph_id: GlyphId, size_px: u16, weight: Wei
     let w = (max_x - min_x).clamp(0, 256) as usize;
     let h = (max_y - min_y).clamp(0, 256) as usize;
     if w == 0 || h == 0 {
-        return CachedGlyph { width: 0, height: 0, offset_x: 0, offset_y: 0, advance: adv_px, alpha: Vec::new() };
+        return CachedGlyph { width: 0, height: 0, offset_x: 0, offset_y: 0, advance: adv_px, advance_exact: adv_exact, alpha: Vec::new() };
     }
 
     let mut buf = vec![0.0f32; (w + 1) * h];
@@ -635,5 +1044,13 @@ fn rasterize_glyph(face: &Face<'_>, glyph_id: GlyphId, size_px: u16, weight: Wei
         }
     }
 
-    CachedGlyph { width: w as u16, height: h as u16, offset_x: min_x as i16, offset_y: min_y as i16, advance: adv_px, alpha }
+    CachedGlyph {
+        width: w as u16,
+        height: h as u16,
+        offset_x: min_x as i16,
+        offset_y: min_y as i16,
+        advance: adv_px,
+        advance_exact: adv_exact,
+        alpha,
+    }
 }

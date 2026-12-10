@@ -30,8 +30,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sessiond::{
-    AppId, LaunchTarget, MAX_PASSPHRASE_BYTES, MAX_WORKSPACE_STATE_BYTES, SessionCore, TelemetrySnapshot, decode_state, hid_usage_to_ascii,
-    wipe_string,
+    AppId, LaunchTarget, MAX_PASSPHRASE_BYTES, MAX_WORKSPACE_STATE_BYTES, SessionCore, TelemetrySnapshot, apply_audio_action, decode_state,
+    hid_usage_to_ascii, parse_launch_spec, settings_tab_arg, wipe_string,
 };
 use silica_idl_rt::{Array, Caller, CapList, Header, Status, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;
@@ -52,7 +52,6 @@ use silica_protocols::session::manager::{
     self as session_mgr, AppInfo, Error, GrantRecord, LaunchReply, ListGrantsReply, ListGrantsRequest, LockReply, LoginReply,
     RevokeGrantReply, SessionStatus, SetThemeReply, State, StatusReply, StatusRequest,
 };
-use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, CapGrantInfo, SurfaceRole, Telemetry, Theme as WireTheme};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, RECORD_SIZE, UiEvent};
@@ -64,7 +63,7 @@ use silica_rt::ring;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
 use silica_ui::a11y::A11yTree;
-use silica_ui::chrome::{LoginHits, LoginInteraction, draw_login_card_interactive, render_wallpaper};
+use silica_ui::chrome::{LoginFocus, LoginHits, LoginInteraction, draw_login_card_v2, render_wallpaper};
 use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{ThemeKind, theme};
@@ -208,6 +207,9 @@ struct LoginSurface {
     a11y: A11yTree,
     hits: LoginHits,
     ui: LoginInteraction,
+    focus: LoginFocus,
+    armed_submit: bool,
+    armed_theme: bool,
 }
 
 impl Drop for LoginSurface {
@@ -235,7 +237,6 @@ struct SessionService {
     mixer: mixer::Client<Channel, Handle>,
     net: tcp::Client<Channel, Handle>,
     devices: dev_mgr::Client<Channel, Handle>,
-    system: sys_mgr::Client<Channel, Handle>,
     volumes: volumes::Client<Channel, Handle>,
     pkgstore: pkg_store::Client<Channel, Handle>,
     keep: Option<Mmio>,
@@ -273,7 +274,6 @@ impl SessionService {
             mixer: mixer::Client::from(Channel::within(MIXER, SERVICE_CALL_LIMIT)),
             net: tcp::Client::from(Channel::within(NET_TCP, SERVICE_CALL_LIMIT)),
             devices: dev_mgr::Client::from(Channel::within(DEVICES, SERVICE_CALL_LIMIT)),
-            system: sys_mgr::Client::from(Channel::within(SYSTEM, SERVICE_CALL_LIMIT)),
             volumes: volumes::Client::from(Channel::within(VOLUMES, SERVICE_CALL_LIMIT)),
             pkgstore: pkg_store::Client::from(Channel::within(PKG_STORE, SERVICE_CALL_LIMIT)),
             keep,
@@ -409,10 +409,25 @@ impl SessionService {
         }
     }
 
-    /// Arm zero-poll shell actions with `compositor.poll_shell_action(Some(note))` and
-    /// dispatch any queued action immediately.
+    /// Arm zero-poll shell actions with `compositor.poll_shell_action(Some(note))`,
+    /// poll pending Audio popover changes via `compositor.poll_audio_action()`, and
+    /// dispatch all queued FIFO actions immediately.
     fn drain_shell_actions(&mut self) {
-        for _ in 0..8 {
+        // 1. Poll live Audio popover volume/mute updates immediately (zero 60-second lag!).
+        if let Ok(audio_rep) = self.compositor.poll_audio_action() {
+            let (cur_vol, cur_muted) =
+                self.last_telemetry.as_ref().map(|t| (t.audio_pct, t.audio_muted)).unwrap_or_else(|| match self.mixer.list_outputs() {
+                    Ok(rep) => (rep.master_volume_pct.min(100), rep.muted),
+                    Err(_) => (65, false),
+                });
+            if let Some((next_vol, next_muted)) = apply_audio_action(cur_vol, cur_muted, audio_rep.volume_pct, audio_rep.mute_action) {
+                let _ = self.mixer.set_master_volume(next_vol, next_muted);
+                self.push_telemetry(true);
+            }
+        }
+
+        // 2. Drain all FIFO shell actions (re-arming wakeup notification on the final call).
+        for _ in 0..32 {
             let note = derive_handle(slots::EVENTS, Rights::WRITE, SIG_SHELL_ACTION);
             let Ok(rep) = self.compositor.poll_shell_action(note) else { break };
             let launch_app = String::from(rep.launch_app);
@@ -469,6 +484,10 @@ impl SessionService {
 
     /// Push live telemetry and active grants to the compositor only when state changed (or forced).
     fn push_telemetry(&mut self, force: bool) {
+        self.push_telemetry_inner(force, true);
+    }
+
+    fn push_telemetry_inner(&mut self, force: bool, allow_login_redraw: bool) {
         let snap = self.sample_telemetry();
         let grants_sig: Vec<(u64, bool)> = self.core.active_grants().map(|g| (g.grant_id, g.revocable)).collect();
         let changed = force || self.last_telemetry.as_ref() != Some(&snap) || self.last_grants_sig != grants_sig;
@@ -501,7 +520,7 @@ impl SessionService {
             .collect();
         let _ = self.compositor.set_telemetry(wire_tel, Array::new(&wire_grants));
 
-        if clock_changed && self.core.state() == State::Locked {
+        if allow_login_redraw && clock_changed && self.core.state() == State::Locked {
             self.render_login_surface();
         }
     }
@@ -591,11 +610,15 @@ impl SessionService {
             a11y: A11yTree::new(),
             hits: LoginHits::default(),
             ui: LoginInteraction::default(),
+            focus: LoginFocus::Passphrase,
+            armed_submit: false,
+            armed_theme: false,
         });
         self.render_login_surface();
     }
 
-    /// Render the 8 px Prism Login card into the Login surface and commit damage.
+    /// Render the 12 px Prism Login card into the Login surface (`draw_login_card_v2` with
+    /// persistent [`LoginFocus`], constant card height, danger error ring, and >20-char scrolling).
     fn render_login_surface(&mut self) {
         let snap = self.last_telemetry.clone().unwrap_or_else(|| self.sample_telemetry());
         let dark = self.core.dark_theme();
@@ -619,7 +642,7 @@ impl SessionService {
 
         let th = theme(if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
         let mut canvas = Canvas::new(&mut ls.render_buf, ls.width, ls.height, ls.width);
-        ls.hits = draw_login_card_interactive(
+        ls.hits = draw_login_card_v2(
             &mut canvas,
             &mut ls.atlas,
             th,
@@ -633,6 +656,7 @@ impl SessionService {
             err,
             dark,
             ls.ui,
+            ls.focus,
             &mut ls.a11y,
         );
         let full = Rect::new(0, 0, ls.width, ls.height);
@@ -674,23 +698,43 @@ impl SessionService {
                     UiEvent::Key { usage, pressed: true, mods, ch } => {
                         let non_text_mod = (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0;
                         if usage == 0x28 || usage == 0x58 || ch == b'\r' as u32 || ch == b'\n' as u32 {
-                            action = LoginAction::Submit;
+                            action = match ls.focus {
+                                LoginFocus::ThemeToggle => LoginAction::ToggleTheme,
+                                LoginFocus::Passphrase | LoginFocus::Submit => LoginAction::Submit,
+                            };
+                            break;
+                        } else if usage == 0x2C && ls.focus != LoginFocus::Passphrase {
+                            action = match ls.focus {
+                                LoginFocus::ThemeToggle => LoginAction::ToggleTheme,
+                                LoginFocus::Submit => LoginAction::Submit,
+                                LoginFocus::Passphrase => LoginAction::None,
+                            };
                             break;
                         } else if usage == 0x2A || ch == 0x08 || ch == 0x7F {
+                            ls.focus = LoginFocus::Passphrase;
                             if self.pass_buf.pop().is_some() {
                                 self.login_error = None;
                                 action = LoginAction::Redraw;
                             }
                         } else if usage == 0x29 {
+                            ls.focus = LoginFocus::Passphrase;
                             wipe_string(&mut self.pass_buf);
                             self.login_error = None;
                             action = LoginAction::Redraw;
                         } else if usage == 0x2B {
-                            if (mods & MOD_SHIFT) != 0 {
-                                ls.a11y.focus_prev();
+                            ls.focus = if (mods & MOD_SHIFT) != 0 {
+                                match ls.focus {
+                                    LoginFocus::Passphrase => LoginFocus::ThemeToggle,
+                                    LoginFocus::Submit => LoginFocus::Passphrase,
+                                    LoginFocus::ThemeToggle => LoginFocus::Submit,
+                                }
                             } else {
-                                ls.a11y.focus_next();
-                            }
+                                match ls.focus {
+                                    LoginFocus::Passphrase => LoginFocus::Submit,
+                                    LoginFocus::Submit => LoginFocus::ThemeToggle,
+                                    LoginFocus::ThemeToggle => LoginFocus::Passphrase,
+                                }
+                            };
                             action = LoginAction::Redraw;
                         } else if !non_text_mod {
                             let scalar = if ch >= 0x20 && ch != 0x7F {
@@ -701,6 +745,7 @@ impl SessionService {
                             if let Some(c) = scalar
                                 && self.pass_buf.len() + c.len_utf8() <= MAX_PASSPHRASE_BYTES
                             {
+                                ls.focus = LoginFocus::Passphrase;
                                 self.pass_buf.push(c);
                                 self.login_error = None;
                                 action = LoginAction::Redraw;
@@ -708,10 +753,12 @@ impl SessionService {
                         }
                     }
                     UiEvent::PointerMove { x, y, .. } => {
+                        let hov_sub = ls.hits.submit_btn.contains(x, y);
+                        let hov_thm = ls.hits.theme_toggle.contains(x, y);
                         let next = LoginInteraction {
-                            hovered_submit: ls.hits.submit_btn.contains(x, y),
-                            pressed_submit: ls.ui.pressed_submit && ls.hits.submit_btn.contains(x, y),
-                            hovered_theme: ls.hits.theme_toggle.contains(x, y),
+                            hovered_submit: hov_sub,
+                            pressed_submit: ls.armed_submit && hov_sub,
+                            hovered_theme: hov_thm,
                             hovered_input: ls.hits.pass_input.contains(x, y),
                         };
                         if next != ls.ui {
@@ -721,24 +768,59 @@ impl SessionService {
                             }
                         }
                     }
-                    UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => {
-                        if ls.hits.submit_btn.contains(x, y) {
-                            ls.ui.pressed_submit = true;
-                            action = LoginAction::Submit;
-                            break;
-                        } else if ls.hits.theme_toggle.contains(x, y) {
-                            action = LoginAction::ToggleTheme;
-                            break;
-                        } else if ls.hits.pass_input.contains(x, y) {
-                            action = LoginAction::Redraw;
-                        }
-                    }
-                    UiEvent::PointerButton { button: 1, pressed: false, .. } => {
-                        if ls.ui.pressed_submit {
-                            ls.ui.pressed_submit = false;
+                    UiEvent::PointerLeave => {
+                        let next =
+                            LoginInteraction { hovered_submit: false, pressed_submit: false, hovered_theme: false, hovered_input: false };
+                        if next != ls.ui {
+                            ls.ui = next;
                             if action == LoginAction::None {
                                 action = LoginAction::Redraw;
                             }
+                        }
+                    }
+                    UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => {
+                        if ls.hits.submit_btn.contains(x, y) {
+                            ls.armed_submit = true;
+                            ls.armed_theme = false;
+                            ls.ui.hovered_submit = true;
+                            ls.ui.pressed_submit = true;
+                            ls.focus = LoginFocus::Submit;
+                            if action == LoginAction::None {
+                                action = LoginAction::Redraw;
+                            }
+                        } else if ls.hits.theme_toggle.contains(x, y) {
+                            ls.armed_theme = true;
+                            ls.armed_submit = false;
+                            ls.ui.hovered_theme = true;
+                            ls.focus = LoginFocus::ThemeToggle;
+                            if action == LoginAction::None {
+                                action = LoginAction::Redraw;
+                            }
+                        } else if ls.hits.pass_input.contains(x, y) {
+                            ls.armed_submit = false;
+                            ls.armed_theme = false;
+                            ls.focus = LoginFocus::Passphrase;
+                            if action == LoginAction::None {
+                                action = LoginAction::Redraw;
+                            }
+                        }
+                    }
+                    UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => {
+                        let was_sub = core::mem::take(&mut ls.armed_submit);
+                        let was_thm = core::mem::take(&mut ls.armed_theme);
+                        let hov_sub = ls.hits.submit_btn.contains(x, y);
+                        let hov_thm = ls.hits.theme_toggle.contains(x, y);
+                        ls.ui.pressed_submit = false;
+                        ls.ui.hovered_submit = hov_sub;
+                        ls.ui.hovered_theme = hov_thm;
+                        if was_sub && hov_sub {
+                            action = LoginAction::Submit;
+                            break;
+                        } else if was_thm && hov_thm {
+                            action = LoginAction::ToggleTheme;
+                            break;
+                        } else if (was_sub || was_thm) && action == LoginAction::None {
+                            action = LoginAction::Redraw;
                         }
                     }
                     UiEvent::Theme { dark } => {
@@ -752,15 +834,21 @@ impl SessionService {
             }
         }
 
+        let mut theme_applied = false;
         if let Some(dark) = theme_override
             && dark != self.core.dark_theme()
         {
             self.apply_theme(dark);
+            theme_applied = true;
         }
 
         match action {
             LoginAction::None => {}
-            LoginAction::Redraw => self.render_login_surface(),
+            LoginAction::Redraw => {
+                if !theme_applied {
+                    self.render_login_surface();
+                }
+            }
             LoginAction::ToggleTheme => {
                 let next = !self.core.dark_theme();
                 self.apply_theme(next);
@@ -777,19 +865,26 @@ impl SessionService {
         wipe_string(&mut pass);
         if res.is_err() {
             self.login_error = Some("Incorrect passphrase");
+            if let Some(ls) = self.login_surface.as_mut() {
+                ls.focus = LoginFocus::Passphrase;
+            }
             self.render_login_surface();
         }
     }
 
-    /// Enter `Locked` state: wipe sensitive input buffer, notify compositor, present Login card.
+    /// Enter `Locked` state: wipe sensitive input buffer, notify compositor, present Login card
+    /// with strictly one full render (zero redundant double/triple redraws).
     fn enter_locked_state(&mut self) {
         wipe_string(&mut self.pass_buf);
         self.login_error = None;
         let _ = self.core.lock();
         let _ = self.compositor.set_locked(true);
-        self.ensure_login_surface();
-        self.render_login_surface();
-        self.push_telemetry(true);
+        self.push_telemetry_inner(true, false);
+        if self.login_surface.is_none() {
+            self.ensure_login_surface();
+        } else {
+            self.render_login_surface();
+        }
     }
 
     /// Authenticate and unlock the desktop session, reclaiming Login surface memory before
@@ -808,32 +903,23 @@ impl SessionService {
         let _ = self.compositor.set_theme(wire);
 
         for app_id in to_restore {
-            let _ = self.spawn_app(app_id);
+            let _ = self.spawn_app(app_id, 0);
         }
         self.push_telemetry(true);
         println!("sessiond: unlocked desktop session for {}", self.core.user());
         Ok(())
     }
 
-    /// Launch or focus a built-in (`"terminal"`, `"files"`, `"settings"`), installed
-    /// `pkgstore` application, or on-demand `"browser"` service (`servodesktop`).
+    /// Launch or focus a built-in (`"terminal"`, `"files"`, `"settings"`, `"settings:audio"`,
+    /// `"settings:network"`) or installed `pkgstore` application.
     fn launch_inner(&mut self, app_name: &str) -> Result<(), Error> {
+        let (_base_name, sub_arg) = parse_launch_spec(app_name);
         let resolved = match self.core.launch_target(app_name) {
             Ok(res) => res,
             Err(Error::UnknownApp) => {
                 // Re-scan pkgstore in case a new bundle was imported since startup.
                 self.discover_pkg_apps();
-                match self.core.launch_target(app_name) {
-                    Ok(res) => res,
-                    Err(Error::UnknownApp) if app_name.eq_ignore_ascii_case("browser") => {
-                        if self.system.start("servodesktop").is_ok() {
-                            println!("sessiond: started on-demand browser service 'servodesktop'");
-                            return Ok(());
-                        }
-                        return Err(Error::UnknownApp);
-                    }
-                    Err(e) => return Err(e),
-                }
+                self.core.launch_target(app_name)?
             }
             Err(e) => return Err(e),
         };
@@ -843,7 +929,8 @@ impl SessionService {
         }
         match target {
             LaunchTarget::Builtin(app_id) => {
-                self.spawn_app(app_id)?;
+                let initial_tab = if app_id == AppId::Settings { settings_tab_arg(sub_arg) } else { 0 };
+                self.spawn_app(app_id, initial_tab)?;
                 self.save_workspace_state();
             }
             LaunchTarget::Package(pkg_id) => {
@@ -856,7 +943,7 @@ impl SessionService {
 
     /// Spawn `app_id` from its boot-archive file frame with dedicated intermediate revocable
     /// CSpace slots for every declared capability grant.
-    fn spawn_app(&mut self, app_id: AppId) -> Result<(), Error> {
+    fn spawn_app(&mut self, app_id: AppId, initial_tab: u64) -> Result<(), Error> {
         if self.running.iter().any(|r| r.target == LaunchTarget::Builtin(app_id)) {
             return Ok(());
         }
@@ -943,6 +1030,7 @@ impl SessionService {
 
         let mut args = [0u64; 8];
         args[0] = u64::from(self.core.dark_theme());
+        args[1] = initial_tab;
 
         let mut prog =
             Program { mem_bits: APP_MEM_BITS, grants: &child_grants, events: Some(events.cap()), args, ..Program::new(&image, child_id) };
@@ -1158,7 +1246,10 @@ impl SessionService {
         if locked {
             self.login_surface = None;
             let _ = mem::trim();
+            self.push_telemetry_inner(true, false);
             self.ensure_login_surface();
+        } else {
+            self.push_telemetry(true);
         }
 
         // Notify every running desktop app (built-in and pkgstore) on bit 0 of `slots::EVENTS`.
@@ -1169,7 +1260,6 @@ impl SessionService {
         }
 
         self.drain_shell_actions();
-        self.push_telemetry(true);
     }
 
     /// Handle a child exit message or kernel fault report arriving on `ENDPOINT`.
@@ -1213,7 +1303,7 @@ impl SessionService {
                     let now = silica_rt::clock().now();
                     let due = self.restarts[app_id.index()].failed(now);
                     if due <= now {
-                        let _ = self.spawn_app(app_id);
+                        let _ = self.spawn_app(app_id, 0);
                     }
                 } else {
                     self.restarts[app_id.index()].cancel();
@@ -1246,7 +1336,7 @@ impl SessionService {
             let idx = app_id.index();
             let due = self.restarts[idx].due;
             if due != 0 && due <= now && self.core.app(app_id).should_run && !self.core.app(app_id).running {
-                if self.spawn_app(app_id).is_err() {
+                if self.spawn_app(app_id, 0).is_err() {
                     let _ = self.restarts[idx].failed(now);
                 }
                 self.push_telemetry(true);
@@ -1415,6 +1505,14 @@ impl SessionService {
                             match req.action {
                                 A11yAction::Focus => {
                                     ls.a11y.set_focus(Some(req.node_id));
+                                    if name == "Theme Toggle" {
+                                        ls.focus = LoginFocus::ThemeToggle;
+                                    } else if name == "Unlock Session" {
+                                        ls.focus = LoginFocus::Submit;
+                                    } else if name == "Passphrase" {
+                                        ls.focus = LoginFocus::Passphrase;
+                                    }
+                                    action = LoginAction::Redraw;
                                     Ok(a11y::PerformReply {})
                                 }
                                 A11yAction::Activate => {
@@ -1439,12 +1537,13 @@ impl SessionService {
                     Err(err) => silica_idl_rt::encode_error_reply(reply, reply_caps, 2, a11y::VERSION, &err),
                 };
                 match action {
+                    LoginAction::Redraw => self.render_login_surface(),
                     LoginAction::Submit => self.submit_login_from_ui(),
                     LoginAction::ToggleTheme => {
                         let next = !self.core.dark_theme();
                         self.apply_theme(next);
                     }
-                    _ => {}
+                    LoginAction::None => {}
                 }
                 n.unwrap_or_else(|_| status_reply(reply, reply_caps, 2, a11y::VERSION, Status::ReplyTooLarge))
             }
@@ -1463,10 +1562,10 @@ impl SessionService {
         if bits & SIG_DEVMGR_RESTART != 0 {
             self.watch_tpm();
             self.refresh_hardware_facts();
+            self.push_telemetry_inner(false, false);
             if self.core.state() == State::Locked {
                 self.render_login_surface();
             }
-            self.push_telemetry(false);
         }
         if bits & SIG_TPM_CHANGED != 0 {
             self.refresh_hardware_facts();
