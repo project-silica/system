@@ -12,8 +12,8 @@
 #![forbid(unsafe_code)]
 
 use ::compositor::{
-    CompositorCore, EVENT_RING_CAPACITY, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedTelemetry, cursor_hotspot,
-    render_hw_cursor_shape_rgba, theme_to_wire, wire_to_theme,
+    CompositorCore, EVENT_RING_CAPACITY, MAX_INSTALLED_APPS, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedInstalledApp,
+    OwnedTelemetry, cursor_hotspot, render_hw_cursor_shape_rgba, theme_to_wire, wire_to_theme,
 };
 use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, refusal, status_reply};
 use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
@@ -25,8 +25,8 @@ use silica_protocols::scope;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError, PerformReply, SnapshotReply, SnapshotRequest};
 use silica_protocols::ui::compositor::{
     self as comp_proto, CapGrantInfo, CaptureFrameReply, CreateSurfaceReply, DisplayInfo, DisplaysReply, Error as CompError,
-    InjectInputReply, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetLockedReply, SetTelemetryReply, SetThemeReply,
-    Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry, Theme as WireTheme,
+    InjectInputReply, InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply, SetLockedReply,
+    SetTelemetryReply, SetThemeReply, Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry, Theme as WireTheme,
 };
 use silica_protocols::ui::events::{RECORD_SIZE as UI_EVENT_RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{
@@ -1159,6 +1159,16 @@ impl comp_proto::Server<Handle> for CompositorService {
     fn poll_audio_action(&mut self) -> PollAudioActionReply {
         let (volume_pct, mute_action) = self.core.take_audio_action();
         PollAudioActionReply { volume_pct, mute_action }
+    }
+
+    fn set_installed_apps<'a>(&'a mut self, apps: Array<'a, InstalledAppInfo<'a>>) -> Result<SetInstalledAppsReply, CompError> {
+        let mut owned = Vec::new();
+        for a in apps.iter().take(MAX_INSTALLED_APPS) {
+            owned.push(OwnedInstalledApp { app_id: String::from(a.app_id), name: String::from(a.name), version: String::from(a.version) });
+        }
+        self.core.set_installed_apps(owned);
+        self.flush_outputs();
+        Ok(SetInstalledAppsReply {})
     }
 }
 

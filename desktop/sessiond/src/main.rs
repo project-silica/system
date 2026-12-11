@@ -30,18 +30,20 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sessiond::{
-    AppId, LaunchTarget, MAX_PASSPHRASE_BYTES, MAX_WORKSPACE_STATE_BYTES, SessionCore, TelemetrySnapshot, apply_audio_action, decode_state,
-    hid_usage_to_ascii, parse_launch_spec, settings_tab_arg, wipe_string,
+    AppId, CREDENTIAL_SALT_LEN, LaunchTarget, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES, MAX_WORKSPACE_STATE_BYTES, SessionCore,
+    TelemetrySnapshot, apply_audio_action, decode_state, hid_usage_to_ascii, parse_launch_spec, settings_tab_arg, wipe_bytes, wipe_string,
 };
+use silica_formats::blake2s::Blake2s;
 use silica_idl_rt::{Array, Caller, CapList, Header, Status, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
-    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_AUDIO, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR,
-    SLOT_SESSION,
+    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS,
+    SLOT_FIRST_DIR, SLOT_SESSION, SLOT_TCP,
 };
 use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Program, Restarts, spawn};
 use silica_protocols::audio::mixer;
 use silica_protocols::device::manager as dev_mgr;
+use silica_protocols::entropy::source as entropy_src;
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::file;
 use silica_protocols::fs::volumes::{self, Format as VolFormat, State as VolState};
@@ -49,11 +51,11 @@ use silica_protocols::net::tcp;
 use silica_protocols::pkg::store as pkg_store;
 use silica_protocols::scope;
 use silica_protocols::session::manager::{
-    self as session_mgr, AppInfo, Error, GrantRecord, LaunchReply, ListGrantsReply, ListGrantsRequest, LockReply, LoginReply,
-    RevokeGrantReply, SessionStatus, SetThemeReply, State, StatusReply, StatusRequest,
+    self as session_mgr, AppInfo, CredentialStatusReply, Error, GrantRecord, LaunchReply, ListGrantsReply, ListGrantsRequest, LockReply,
+    LoginReply, RevokeGrantReply, SessionStatus, SetCredentialsReply, SetThemeReply, State, StatusReply, StatusRequest,
 };
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
-use silica_protocols::ui::compositor::{self, CapGrantInfo, SurfaceRole, Telemetry, Theme as WireTheme};
+use silica_protocols::ui::compositor::{self, CapGrantInfo, InstalledAppInfo, SurfaceRole, Telemetry, Theme as WireTheme};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{self, Rect as WireRect};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
@@ -63,15 +65,15 @@ use silica_rt::ring;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
 use silica_ui::a11y::A11yTree;
-use silica_ui::chrome::{LoginFocus, LoginHits, LoginInteraction, draw_login_card_v2, render_wallpaper};
+use silica_ui::chrome::{LoginFocus, LoginHits, LoginInteraction, draw_login_card_v3, render_wallpaper};
 use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{ThemeKind, theme};
 
 silica_rt::main!(main);
 
-/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=8 `needs` in order
-/// (matching `sessiond/Cargo.toml`), 9..=11 `files` (`terminal`, `files`, `settings`).
+/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=13 `needs` in order
+/// (matching `sessiond/Cargo.toml`), 14..=16 `files` (`terminal`, `files`, `settings`).
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -81,9 +83,14 @@ const SYSTEM: Cap = Cap(slots::FIRST_GRANT + 5);
 const VOLUMES: Cap = Cap(slots::FIRST_GRANT + 6);
 const SLOTS: Cap = Cap(slots::FIRST_GRANT + 7);
 const PKG_STORE: Cap = Cap(slots::FIRST_GRANT + 8);
-const FILE_TERMINAL: u64 = slots::FIRST_GRANT + 9;
-const FILE_FILES: u64 = slots::FIRST_GRANT + 10;
-const FILE_SETTINGS: u64 = slots::FIRST_GRANT + 11;
+const FS_ROOT: Cap = Cap(slots::FIRST_GRANT + 9);
+const ENTROPY: Cap = Cap(slots::FIRST_GRANT + 10);
+const COMPOSITOR_SURFACE: Cap = Cap(slots::FIRST_GRANT + 11);
+const MIXER_PLAY: Cap = Cap(slots::FIRST_GRANT + 12);
+const NET_TCP_CONNECT: Cap = Cap(slots::FIRST_GRANT + 13);
+const FILE_TERMINAL: u64 = slots::FIRST_GRANT + 14;
+const FILE_FILES: u64 = slots::FIRST_GRANT + 15;
+const FILE_SETTINGS: u64 = slots::FIRST_GRANT + 16;
 
 /// Directory and file scope bitmasks for `silica.fs.Directory` and `silica.fs.File`.
 const DIR_RO_RIGHTS: u32 = 1 << 0;
@@ -92,15 +99,26 @@ const FILE_RO_RIGHTS: u32 = 1 << 0;
 /// Inline `File::read` chunk size (`<= 4096` protocol limit).
 const FILE_READ_CHUNK: usize = 3584;
 
-/// Notification bits on `slots::EVENTS` (needs 0..=7 from `init`, plus local wakeups).
+/// Notification bits on `slots::EVENTS` (needs 0..=12 from `init`, plus local wakeups).
 const SIG_COMPOSITOR_RESTART: u64 = 1 << 0;
 const SIG_MIXER_RESTART: u64 = 1 << 1;
 const SIG_NET_RESTART: u64 = 1 << 2;
 const SIG_DEVMGR_RESTART: u64 = 1 << 3;
 const SIG_PKGSTORE_RESTART: u64 = 1 << 7;
+const SIG_FSD_RESTART: u64 = 1 << 8;
 const SIG_SHELL_ACTION: u64 = 1 << 16;
 const SIG_LOGIN_EVENTS: u64 = 1 << 17;
 const SIG_TPM_CHANGED: u64 = 1 << 18;
+const SIG_FS_CHANGED: u64 = 1 << 19;
+
+/// Byte offset and magic header in `slots::KEEP` for restart-surviving credential cache
+/// (authoritative persistent copy lives in `/system/session.cred` on `fsd`).
+const KEEP_CRED_OFFSET: usize = 528;
+const KEEP_CRED_MAGIC: [u8; 4] = *b"KCR1";
+/// Directory and file names for sealed operator credentials on `fsd`.
+const CRED_DIR: &str = "system";
+const CRED_FILE: &str = "session.cred";
+const CRED_TMP_FILE: &str = ".session.cred.tmp";
 
 /// Badge partitioning on `ENDPOINT`:
 /// - `1..BADGE_LOGIN_A11Y`: child app exit reports
@@ -239,7 +257,10 @@ struct SessionService {
     devices: dev_mgr::Client<Channel, Handle>,
     volumes: volumes::Client<Channel, Handle>,
     pkgstore: pkg_store::Client<Channel, Handle>,
+    fs_root: dir::Client<Channel, Handle>,
+    entropy: entropy_src::Client<Channel, Handle>,
     keep: Option<Mmio>,
+    salt_counter: u64,
     running: Vec<RunningApp>,
     restarts: [Restarts; 3],
     pkg_restarts: Vec<(String, Restarts)>,
@@ -261,6 +282,7 @@ impl SessionService {
         let mut core = SessionCore::new();
         if let Some(ref k) = keep {
             load_workspace_state(k, &mut core);
+            load_kept_credential(k, &mut core);
         }
         let status_apps = [
             AppInfo { app_id: "terminal", name: "Terminal", running: false, restarts: 0 },
@@ -276,7 +298,10 @@ impl SessionService {
             devices: dev_mgr::Client::from(Channel::within(DEVICES, SERVICE_CALL_LIMIT)),
             volumes: volumes::Client::from(Channel::within(VOLUMES, SERVICE_CALL_LIMIT)),
             pkgstore: pkg_store::Client::from(Channel::within(PKG_STORE, SERVICE_CALL_LIMIT)),
+            fs_root: dir::Client::from(Channel::within(FS_ROOT, SERVICE_CALL_LIMIT)),
+            entropy: entropy_src::Client::from(Channel::within(ENTROPY, SERVICE_CALL_LIMIT)),
             keep,
+            salt_counter: 1,
             running: Vec::new(),
             restarts: [Restarts::default(); 3],
             pkg_restarts: Vec::new(),
@@ -339,6 +364,143 @@ impl SessionService {
             }
         }
         self.core.sync_pkg_apps(discovered);
+        self.push_installed_apps();
+    }
+
+    /// Push all currently discovered `pkgstore` desktop applications to the compositor so
+    /// the Dock and Command Prism stay in sync without hardcoding any third-party app.
+    fn push_installed_apps(&mut self) {
+        let wire_apps: Vec<InstalledAppInfo<'_>> = self
+            .core
+            .pkg_apps()
+            .iter()
+            .map(|p| InstalledAppInfo {
+                app_id: p.manifest.id.as_str(),
+                name: p.manifest.name.as_str(),
+                version: p.manifest.version.as_str(),
+            })
+            .collect();
+        let _ = self.compositor.set_installed_apps(Array::new(&wire_apps));
+    }
+
+    /// Watch `fsd`'s root directory so late volume mounts wake `sessiond` cleanly (zero polling).
+    fn watch_fs(&mut self) {
+        if !matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
+            return;
+        }
+        if let Some(note) = derive_handle(slots::EVENTS, Rights::WRITE, SIG_FS_CHANGED) {
+            let _ = self.fs_root.watch(note);
+        }
+    }
+
+    /// Load `/system/session.cred` from the sealed `fsd` volume if present.
+    ///
+    /// Returns `true` if a valid `CRD1` record was loaded and mirrored to `slots::KEEP`.
+    fn try_load_credential(&mut self) -> bool {
+        if !matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
+            return false;
+        }
+        let Ok(sys_rep) = self.fs_root.open_dir(CRED_DIR, DIR_RO_RIGHTS) else {
+            return false;
+        };
+        let mut sys_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(sys_rep.dir, SERVICE_CALL_LIMIT));
+        let Ok(file_rep) = sys_dir.open_file(CRED_FILE, FILE_RO_RIGHTS) else {
+            return false;
+        };
+        let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(file_rep.file, SERVICE_CALL_LIMIT));
+        let Some(raw) = read_file_bounded(&mut f, MAX_CREDENTIAL_RECORD_BYTES) else {
+            return false;
+        };
+        if self.core.load_credential(&raw) {
+            self.save_kept_credential(&raw);
+            return true;
+        }
+        false
+    }
+
+    /// Persist `CRD1` bytes atomically to `/system/session.cred` on `fsd` (and mirror to `slots::KEEP`).
+    fn save_credential(&mut self, bytes: &[u8]) {
+        self.save_kept_credential(bytes);
+        if !matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
+            return;
+        }
+        let sys_handle = match self.fs_root.open_dir(CRED_DIR, DIR_RW_RIGHTS) {
+            Ok(r) => r.dir,
+            Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => match self.fs_root.create_dir(CRED_DIR) {
+                Ok(r) => r.dir,
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        let mut sys_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(sys_handle, SERVICE_CALL_LIMIT));
+        // Clean up any stale temp file before creating a fresh one.
+        let _ = sys_dir.unlink(CRED_TMP_FILE);
+        let Ok(created) = sys_dir.create_file(CRED_TMP_FILE) else {
+            println!("sessiond: warning: could not create /system/{} on sealed volume", CRED_TMP_FILE);
+            return;
+        };
+        let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(created.file, SERVICE_CALL_LIMIT));
+        if f.write(0, bytes).is_err() || f.sync().is_err() {
+            println!("sessiond: warning: failed writing /system/{}", CRED_TMP_FILE);
+            let _ = sys_dir.unlink(CRED_TMP_FILE);
+            return;
+        }
+        drop(f);
+        if sys_dir.rename(CRED_TMP_FILE, CRED_FILE).is_err() || sys_dir.sync().is_err() {
+            println!("sessiond: warning: failed atomically sealing /system/{}", CRED_FILE);
+        }
+    }
+
+    /// Mirror encoded `CRD1` credential bytes into `slots::KEEP` so `sessiond` restarts
+    /// preserve credentials even on diskless boots.
+    fn save_kept_credential(&self, bytes: &[u8]) {
+        let Some(ref k) = self.keep else { return };
+        let len = bytes.len().min(MAX_CREDENTIAL_RECORD_BYTES);
+        k.write_bytes(KEEP_CRED_OFFSET, &KEEP_CRED_MAGIC);
+        k.write_bytes(KEEP_CRED_OFFSET + 4, &(len as u16).to_le_bytes());
+        k.write_bytes(KEEP_CRED_OFFSET + 6, &bytes[..len]);
+    }
+
+    /// Obtain 16 random salt bytes from `silica.entropy.Source` (falling back to keyed
+    /// BLAKE2s of monotonic/wall clocks + counter only if entropy is not yet seeded).
+    fn generate_salt(&mut self) -> [u8; CREDENTIAL_SALT_LEN] {
+        let mut salt = [0u8; CREDENTIAL_SALT_LEN];
+        if matches!(sys::inspect_slot(slots::SPACE, ENTROPY.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint)
+            && let Ok(rep) = self.entropy.fill(CREDENTIAL_SALT_LEN as u32)
+            && rep.data.len() == CREDENTIAL_SALT_LEN
+        {
+            salt.copy_from_slice(rep.data);
+            return salt;
+        }
+        let now = silica_rt::clock().now();
+        let wall = silica_rt::time::now().map_or(0, |w| w.ns);
+        let ctr = self.salt_counter;
+        self.salt_counter = self.salt_counter.wrapping_add(1);
+        let mut hasher = Blake2s::keyed(b"silica.sessiond.salt.fallback");
+        hasher.update(&now.to_le_bytes());
+        hasher.update(&wall.to_le_bytes());
+        hasher.update(&ctr.to_le_bytes());
+        let mut digest = hasher.finish();
+        salt.copy_from_slice(&digest[..CREDENTIAL_SALT_LEN]);
+        wipe_bytes(&mut digest);
+        salt
+    }
+
+    /// Provision or rotate the sealed local operator credential.
+    fn set_credentials_inner(&mut self, user: &str, current_passphrase: &str, new_passphrase: &str) -> Result<(), Error> {
+        if !self.core.is_configured() {
+            let _ = self.try_load_credential();
+        }
+        let salt = self.generate_salt();
+        let rec = self.core.set_credentials(user, current_passphrase, new_passphrase, salt)?;
+        let encoded = rec.encode();
+        self.save_credential(&encoded);
+        if self.core.state() == State::Locked {
+            self.login_error = None;
+            self.render_login_surface();
+        }
+        println!("sessiond: sealed local credentials for '{}'", self.core.credential_user());
+        Ok(())
     }
 
     /// Open (creating if missing) `/apps/<app_id>/<dir_name>` on the primary writable
@@ -617,11 +779,11 @@ impl SessionService {
         self.render_login_surface();
     }
 
-    /// Render the 12 px Prism Login card into the Login surface (`draw_login_card_v2` with
-    /// persistent [`LoginFocus`], constant card height, danger error ring, and >20-char scrolling).
+    /// Render the 12 px Prism Login / first-boot setup card into the Login surface.
     fn render_login_surface(&mut self) {
         let snap = self.last_telemetry.clone().unwrap_or_else(|| self.sample_telemetry());
         let dark = self.core.dark_theme();
+        let setup_mode = !self.core.is_configured();
         let user = String::from(self.core.user());
         let pass_len = self.pass_buf.chars().count();
         let tpm_verified = self.core.tpm_verified();
@@ -642,7 +804,7 @@ impl SessionService {
 
         let th = theme(if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
         let mut canvas = Canvas::new(&mut ls.render_buf, ls.width, ls.height, ls.width);
-        ls.hits = draw_login_card_v2(
+        ls.hits = draw_login_card_v3(
             &mut canvas,
             &mut ls.atlas,
             th,
@@ -657,6 +819,7 @@ impl SessionService {
             dark,
             ls.ui,
             ls.focus,
+            setup_mode,
             &mut ls.a11y,
         );
         let full = Rect::new(0, 0, ls.width, ls.height);
@@ -857,14 +1020,19 @@ impl SessionService {
         }
     }
 
-    /// Submit the typed passphrase from the Login card UI, always wiping `pass_buf`.
+    /// Submit the typed passphrase from the Login / first-boot setup card UI, always wiping `pass_buf`.
     fn submit_login_from_ui(&mut self) {
         let user = String::from(self.core.user());
         let mut pass = core::mem::take(&mut self.pass_buf);
-        let res = self.login_inner(&user, &pass);
+        let setup_mode = !self.core.is_configured();
+        let res = if setup_mode {
+            self.set_credentials_inner(&user, "", &pass).and_then(|()| self.login_inner(&user, &pass))
+        } else {
+            self.login_inner(&user, &pass)
+        };
         wipe_string(&mut pass);
         if res.is_err() {
-            self.login_error = Some("Incorrect passphrase");
+            self.login_error = Some(if setup_mode { "Enter a valid passphrase" } else { "Incorrect passphrase" });
             if let Some(ls) = self.login_surface.as_mut() {
                 ls.focus = LoginFocus::Passphrase;
             }
@@ -890,6 +1058,9 @@ impl SessionService {
     /// Authenticate and unlock the desktop session, reclaiming Login surface memory before
     /// restoring any persisted workspace apps.
     fn login_inner(&mut self, user: &str, passphrase: &str) -> Result<(), Error> {
+        if !self.core.is_configured() {
+            let _ = self.try_load_credential();
+        }
         let to_restore = self.core.login(user, passphrase)?;
         wipe_string(&mut self.pass_buf);
         self.login_error = None;
@@ -970,7 +1141,7 @@ impl SessionService {
         match app_id {
             AppId::Terminal => {
                 // Templates: ["Surface", "A11y", "Terminal"]
-                let g_surface = derive_handle(COMPOSITOR, rights, 0).ok_or(Error::SpawnFailed)?;
+                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_term = derive_handle(SYSTEM, rights, 0).ok_or(Error::SpawnFailed)?;
                 child_grants.push(Grant::lend(g_surface.cap(), rights));
@@ -984,7 +1155,7 @@ impl SessionService {
                 // Templates: ["Surface", "A11y", "Home Vault (RW)", "Volumes"]
                 // Chain `VOLUMES -> g_volumes -> g_home_vault -> child` so revoking EITHER
                 // "Home Vault (RW)" or "Volumes" revokes the child's volume access in O(1).
-                let g_surface = derive_handle(COMPOSITOR, rights, 0).ok_or(Error::SpawnFailed)?;
+                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_volumes = derive_handle(VOLUMES, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_home_vault = derive_handle(g_volumes.cap(), rights, 0).ok_or(Error::SpawnFailed)?;
@@ -998,7 +1169,7 @@ impl SessionService {
             }
             AppId::Settings => {
                 // Templates: ["Surface", "A11y", "Device Observe", "Audio Control", "Network Observe", "System Observe"]
-                let g_surface = derive_handle(COMPOSITOR, rights, 0).ok_or(Error::SpawnFailed)?;
+                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_dev = derive_handle(DEVICES, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_audio = derive_handle(MIXER, rights, 0).ok_or(Error::SpawnFailed)?;
@@ -1106,7 +1277,8 @@ impl SessionService {
         let observe_badge = CLIENTS | (scope::SESSION_OBSERVE << scope::SHIFT);
 
         // Mint dedicated intermediate revocable CSpace slots in canonical SDK slot order:
-        // 0=Compositor, 1=Session, 2=Audio, 3=Dns, 4..=per-app sandboxed Directories.
+        // 0=Compositor:surface, 1=Session:observe, 2=Audio:play, 3=Dns, 4=Tcp:connect, 5=Bundle(RO),
+        // 6..=per-app sandboxed Directories.
         let dir_count = manifest.dir_caps().count();
         let mut child_grants = vec![Grant::none(); (SLOT_FIRST_DIR as usize) + dir_count];
         let mut scope_labels: Vec<String> = Vec::new();
@@ -1117,7 +1289,7 @@ impl SessionService {
         for cap in &manifest.caps {
             match cap {
                 AppCap::Ui => {
-                    let g = derive_handle(COMPOSITOR, rights, 0).ok_or(Error::SpawnFailed)?;
+                    let g = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
                     child_grants[SLOT_COMPOSITOR as usize] = Grant::lend(g.cap(), rights);
                     scope_labels.push(cap.scope_label());
                     template_gates.push(vec![g]);
@@ -1129,7 +1301,7 @@ impl SessionService {
                     template_gates.push(vec![g]);
                 }
                 AppCap::AudioPlay => {
-                    let g = derive_handle(MIXER, rights, 0).ok_or(Error::SpawnFailed)?;
+                    let g = derive_handle(MIXER_PLAY, rights, 0).ok_or(Error::SpawnFailed)?;
                     child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
                     scope_labels.push(cap.scope_label());
                     template_gates.push(vec![g]);
@@ -1141,6 +1313,22 @@ impl SessionService {
                         child_grants[SLOT_DNS as usize] = Grant::lend(g.cap(), rights);
                         scope_labels.push(cap.scope_label());
                         template_gates.push(vec![g, rep.resolver]);
+                    }
+                }
+                AppCap::NetTcp => {
+                    if let Some(g) = derive_handle(NET_TCP_CONNECT, rights, 0) {
+                        child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g]);
+                    }
+                }
+                AppCap::BundleRo => {
+                    if let Ok(bundle_rep) = self.pkgstore.open(&bundle_id)
+                        && let Some(g) = derive_handle(bundle_rep.root.cap(), rights, 0)
+                    {
+                        child_grants[SLOT_BUNDLE as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g, bundle_rep.root]);
                     }
                 }
                 AppCap::Dir { name, write } => {
@@ -1242,6 +1430,7 @@ impl SessionService {
         let wire = if self.core.dark_theme() { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
         let _ = self.compositor.set_theme(wire);
         let _ = self.compositor.set_locked(locked);
+        self.push_installed_apps();
 
         if locked {
             self.login_surface = None;
@@ -1507,7 +1696,7 @@ impl SessionService {
                                     ls.a11y.set_focus(Some(req.node_id));
                                     if name == "Theme Toggle" {
                                         ls.focus = LoginFocus::ThemeToggle;
-                                    } else if name == "Unlock Session" {
+                                    } else if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
                                         ls.focus = LoginFocus::Submit;
                                     } else if name == "Passphrase" {
                                         ls.focus = LoginFocus::Passphrase;
@@ -1516,7 +1705,7 @@ impl SessionService {
                                     Ok(a11y::PerformReply {})
                                 }
                                 A11yAction::Activate => {
-                                    if name == "Unlock Session" {
+                                    if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
                                         action = LoginAction::Submit;
                                         Ok(a11y::PerformReply {})
                                     } else if name == "Theme Toggle" {
@@ -1578,6 +1767,15 @@ impl SessionService {
         }
         if bits & SIG_PKGSTORE_RESTART != 0 {
             self.discover_pkg_apps();
+        }
+        if bits & SIG_FSD_RESTART != 0 {
+            self.watch_fs();
+            if !self.core.is_configured() && self.try_load_credential() && self.core.state() == State::Locked {
+                self.render_login_surface();
+            }
+        }
+        if bits & SIG_FS_CHANGED != 0 && !self.core.is_configured() && self.try_load_credential() && self.core.state() == State::Locked {
+            self.render_login_surface();
         }
         if bits & SIG_SHELL_ACTION != 0 {
             self.drain_shell_actions();
@@ -1646,6 +1844,23 @@ impl session_mgr::Server<Handle> for SessionService {
         self.apply_theme(dark_theme);
         Ok(SetThemeReply {})
     }
+
+    fn credential_status<'a>(&'a mut self) -> CredentialStatusReply<'a> {
+        if !self.core.is_configured() {
+            let _ = self.try_load_credential();
+        }
+        CredentialStatusReply { configured: self.core.is_configured(), user: self.core.credential_user() }
+    }
+
+    fn set_credentials<'a>(
+        &'a mut self,
+        user: &'a str,
+        current_passphrase: &'a str,
+        new_passphrase: &'a str,
+    ) -> Result<SetCredentialsReply, Error> {
+        self.set_credentials_inner(user, current_passphrase, new_passphrase)?;
+        Ok(SetCredentialsReply {})
+    }
 }
 
 /// Read up to `max_bytes` from an open `silica.fs.File`, rejecting empty or oversized files.
@@ -1685,6 +1900,22 @@ fn load_workspace_state(keep: &Mmio, core: &mut SessionCore) {
     }
 }
 
+/// Load restart-cached `CRD1` credential from `slots::KEEP` if present.
+fn load_kept_credential(keep: &Mmio, core: &mut SessionCore) {
+    let mut header = [0u8; 6];
+    keep.read_bytes(KEEP_CRED_OFFSET, &mut header);
+    if header[0..4] != KEEP_CRED_MAGIC {
+        return;
+    }
+    let len = u16::from_le_bytes([header[4], header[5]]) as usize;
+    if len == 0 || len > MAX_CREDENTIAL_RECORD_BYTES {
+        return;
+    }
+    let mut buf = vec![0u8; len];
+    keep.read_bytes(KEEP_CRED_OFFSET + 6, &mut buf);
+    let _ = core.load_credential(&buf);
+}
+
 fn main(info: &'static ProcessInfo) -> i64 {
     let Some(scratch) = mem::reserve(1 << 20, 1 << 21) else {
         println!("ERROR: sessiond: no address space for child spawning");
@@ -1693,7 +1924,10 @@ fn main(info: &'static ProcessInfo) -> i64 {
     let parent = Parent { fault: ENDPOINT, ..Parent::of(info, ENDPOINT, scratch) };
     let mut service = SessionService::new(parent);
 
-    // Truthfully probe hardware attestation & network link class, and discover pkgstore apps.
+    // Load sealed credentials (watching fsd for late volume mounts), probe hardware facts,
+    // and discover + publish installed pkgstore apps to the compositor.
+    service.watch_fs();
+    let _ = service.try_load_credential();
     service.watch_tpm();
     service.refresh_hardware_facts();
     service.discover_pkg_apps();
@@ -1707,7 +1941,8 @@ fn main(info: &'static ProcessInfo) -> i64 {
     service.ensure_login_surface();
 
     println!(
-        "sessiond: ready (tpm_verified={}, theme={})",
+        "sessiond: ready (configured={}, tpm_verified={}, theme={})",
+        service.core.is_configured(),
         service.core.tpm_verified(),
         if service.core.dark_theme() { "dark" } else { "light" }
     );

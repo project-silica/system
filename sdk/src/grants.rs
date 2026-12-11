@@ -13,16 +13,18 @@
 //! | `1` ([`SLOT_SESSION`]) | `session:observe` | `silica.session.Manager:observe` |
 //! | `2` ([`SLOT_AUDIO`]) | `audio:play` | `silica.audio.Mixer:play` |
 //! | `3` ([`SLOT_DNS`]) | `net:dns` | `silica.net.Dns:lookup` |
-//! | `4 + i` ([`SLOT_FIRST_DIR`]) | `dir:<name>:r\|rw` | `silica.fs.Directory` (in declaration order) |
+//! | `4` ([`SLOT_TCP`]) | `net:tcp` | `silica.net.Tcp:connect` |
+//! | `5` ([`SLOT_BUNDLE`]) | `bundle:ro` | `silica.fs.Directory` (immutable bundle root, RO) |
+//! | `6 + i` ([`SLOT_FIRST_DIR`]) | `dir:<name>:r\|rw` | `silica.fs.Directory` (in declaration order) |
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_idl_rt::{CallError, TransportError};
 use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS};
-pub use silica_pkg::app::{SLOT_AUDIO, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION};
+pub use silica_pkg::app::{SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION, SLOT_TCP};
 use silica_protocols::audio::mixer;
 use silica_protocols::fs::directory;
-use silica_protocols::net::dns;
+use silica_protocols::net::{dns, tcp};
 use silica_protocols::session::manager as session_mgr;
 use silica_protocols::ui::compositor;
 use silica_rt::ipc::{Channel, Handle};
@@ -46,6 +48,8 @@ pub struct Grants {
     session: Option<Cap>,
     audio: Option<Cap>,
     dns: Option<Cap>,
+    tcp: Option<Cap>,
+    bundle: Option<Cap>,
     dirs: Vec<(String, Option<Cap>)>,
     call_limit_ns: u64,
 }
@@ -74,11 +78,13 @@ impl Grants {
         let session = manifest.has_cap(&AppCap::SessionObserve).then_some(slot_cap(SLOT_SESSION));
         let audio = manifest.has_cap(&AppCap::AudioPlay).then_some(slot_cap(SLOT_AUDIO));
         let dns = manifest.has_cap(&AppCap::NetDns).then_some(slot_cap(SLOT_DNS));
+        let tcp = manifest.has_cap(&AppCap::NetTcp).then_some(slot_cap(SLOT_TCP));
+        let bundle = manifest.has_cap(&AppCap::BundleRo).then_some(slot_cap(SLOT_BUNDLE));
         let mut dirs = Vec::new();
         for (i, (name, _write)) in manifest.dir_caps().enumerate() {
             dirs.push((String::from(name), Some(slot_cap(SLOT_FIRST_DIR + i as u64))));
         }
-        Self { compositor, session, audio, dns, dirs, call_limit_ns: DEFAULT_CALL_LIMIT_NS }
+        Self { compositor, session, audio, dns, tcp, bundle, dirs, call_limit_ns: DEFAULT_CALL_LIMIT_NS }
     }
 
     fn discover(max_dirs: usize, dir_names_opt: Option<&str>) -> Self {
@@ -90,6 +96,8 @@ impl Grants {
         let session = probe(SLOT_SESSION);
         let audio = probe(SLOT_AUDIO);
         let dns = probe(SLOT_DNS);
+        let tcp = probe(SLOT_TCP);
+        let bundle = probe(SLOT_BUNDLE);
 
         let mut dirs = Vec::new();
         if let Some(names) = dir_names_opt
@@ -108,7 +116,7 @@ impl Grants {
             }
         }
 
-        Self { compositor, session, audio, dns, dirs, call_limit_ns: DEFAULT_CALL_LIMIT_NS }
+        Self { compositor, session, audio, dns, tcp, bundle, dirs, call_limit_ns: DEFAULT_CALL_LIMIT_NS }
     }
 
     /// Override the IPC call timeout (in nanoseconds) used when constructing
@@ -141,6 +149,16 @@ impl Grants {
     /// Capability slot for `silica.net.Dns:lookup` (`net:dns`), if granted.
     pub const fn dns(&self) -> Option<Cap> {
         self.dns
+    }
+
+    /// Capability slot for `silica.net.Tcp:connect` (`net:tcp`), if granted.
+    pub const fn tcp(&self) -> Option<Cap> {
+        self.tcp
+    }
+
+    /// Capability slot for `bundle:ro` (immutable `pkgstore` bundle root `Directory`), if granted.
+    pub const fn bundle(&self) -> Option<Cap> {
+        self.bundle
     }
 
     /// Capability slot for the `index`-th sandboxed `dir:<name>:r|rw`
@@ -184,6 +202,16 @@ impl Grants {
         self.dns.map(|cap| dns::Client::from(Channel::within(cap, self.call_limit_ns)))
     }
 
+    /// Wrap the `net:tcp` capability in a typed `silica.net.Tcp` client.
+    pub fn tcp_client(&self) -> Option<tcp::Client<Channel, Handle>> {
+        self.tcp.map(|cap| tcp::Client::from(Channel::within(cap, self.call_limit_ns)))
+    }
+
+    /// Wrap the `bundle:ro` capability in a typed read-only `silica.fs.Directory` client.
+    pub fn bundle_client(&self) -> Option<directory::Client<Channel, Handle>> {
+        self.bundle.map(|cap| directory::Client::from(Channel::within(cap, self.call_limit_ns)))
+    }
+
     /// Wrap the `index`-th `dir:<name>` capability in a typed `silica.fs.Directory` client.
     pub fn dir_client(&self, index: usize) -> Option<directory::Client<Channel, Handle>> {
         self.dir(index).map(|cap| directory::Client::from(Channel::within(cap, self.call_limit_ns)))
@@ -219,7 +247,7 @@ id = "calc"
 name = "Calculator"
 version = "0.1.0"
 bin = "bin/calc"
-caps = ["ui", "audio:play", "dir:history:rw", "dir:presets:r"]
+caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "dir:history:rw", "dir:presets:r"]
 "#;
         let manifest = AppManifest::parse(toml).expect("valid manifest");
         let grants = Grants::from_manifest(&manifest);
@@ -228,6 +256,8 @@ caps = ["ui", "audio:play", "dir:history:rw", "dir:presets:r"]
         assert_eq!(grants.session(), None);
         assert_eq!(grants.audio(), Some(Cap(slots::FIRST_GRANT + SLOT_AUDIO)));
         assert_eq!(grants.dns(), None);
+        assert_eq!(grants.tcp(), Some(Cap(slots::FIRST_GRANT + SLOT_TCP)));
+        assert_eq!(grants.bundle(), Some(Cap(slots::FIRST_GRANT + SLOT_BUNDLE)));
         assert_eq!(grants.dir_count(), 2);
         assert_eq!(grants.dir(0), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR)));
         assert_eq!(grants.dir(1), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR + 1)));

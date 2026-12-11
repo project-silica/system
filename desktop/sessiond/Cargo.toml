@@ -11,12 +11,17 @@ provides = "silica.session.Manager"
 needs = [
     "silica.ui.Compositor:surface+shell",
     "silica.audio.Mixer:control",
-    "silica.net.Tcp:observe",
+    "silica.net.Tcp:observe+dns",
     "silica.device.Manager:list",
     "silica.system.Manager:observe+control+power",
     "silica.fs.Volumes:list+read+write",
     "silica.system.Slots:read",
     "silica.pkg.Store:read",
+    "silica.fs.Directory:read+write+create+delete",
+    "silica.entropy.Source",
+    "silica.ui.Compositor:surface",
+    "silica.audio.Mixer:play",
+    "silica.net.Tcp:connect",
 ]
 controls = ["*"]
 files = ["terminal", "files", "settings"]
