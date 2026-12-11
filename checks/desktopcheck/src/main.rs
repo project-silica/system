@@ -21,12 +21,12 @@
 #![forbid(unsafe_code)]
 
 use silica_audio::{OFF_CAPACITY, OFF_READ_POS, OFF_WAKE_FLAGS, OFF_WRITE_POS, frame_spans, free_frames};
-use silica_idl_rt::CallError;
+use silica_idl_rt::{Array, CallError};
 use silica_protocols::audio::mixer;
-use silica_protocols::session::manager::{self as session_mgr, State as SessionState};
+use silica_protocols::session::manager::{self as session_mgr, Error as SessionError, State as SessionState};
 use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::ui::a11y::{self, Role};
-use silica_protocols::ui::compositor::{self, Theme};
+use silica_protocols::ui::compositor::{self, InstalledAppInfo, Theme};
 use silica_rt::alloc::format;
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -356,12 +356,41 @@ fn check_login(session: &mut SessionClient, comp: &mut CompositorClient, timer: 
         sleep_ns(timer, 100 * MILLI);
     };
 
-    session.login("silica", "silica").map_err(|e| format!("session.login: {e:?}"))?;
+    // Verify fresh unconfigured boot fails closed against hardcoded "silica"/"silica".
+    let cred_before = session.credential_status().map_err(|e| format!("session.credential_status: {e:?}"))?;
+    if !cred_before.configured {
+        match session.login("silica", "silica") {
+            Err(CallError::Error(SessionError::BadCredentials)) => {}
+            other => return Err(format!("unconfigured session must refuse hardcoded silica/silica, got {other:?}")),
+        }
+        // Provision real sealed operator credential (first-boot setup).
+        session
+            .set_credentials("silica", "", "silica-desktop-verify-pass")
+            .map_err(|e| format!("session.set_credentials (first boot): {e:?}"))?;
+        let cred_after = session.credential_status().map_err(|e| format!("session.credential_status after setup: {e:?}"))?;
+        if !cred_after.configured || cred_after.user != "silica" {
+            return Err(format!(
+                "expected configured credential for 'silica', got configured={} user={:?}",
+                cred_after.configured, cred_after.user
+            ));
+        }
+        // Attack: attempting to hijack credentials with empty or wrong current_passphrase must fail closed.
+        match session.set_credentials("mallory", "", "hijacked") {
+            Err(CallError::Error(SessionError::BadCredentials)) => {}
+            other => return Err(format!("overwrite with empty current_passphrase must fail, got {other:?}")),
+        }
+        match session.set_credentials("silica", "wrong-pass", "hijacked") {
+            Err(CallError::Error(SessionError::BadCredentials)) => {}
+            other => return Err(format!("overwrite with wrong current_passphrase must fail, got {other:?}")),
+        }
+    }
+
+    session.login("silica", "silica-desktop-verify-pass").map_err(|e| format!("session.login: {e:?}"))?;
     let after = session.status().map_err(|e| format!("session.status after login: {e:?}"))?.status.state;
     if after != SessionState::Active {
         return Err(format!("expected SessionState::Active after login, got {after:?}"));
     }
-    println!("desktopcheck: logged in (displays={})", displays.len());
+    println!("desktopcheck: sealed credentials verified and logged in (displays={})", displays.len());
     Ok(displays)
 }
 
@@ -472,6 +501,16 @@ fn check_a11y(comp: &mut CompositorClient, bounds: Rect, timer: &OwnedObject) ->
     }
     if !has_window {
         return Err(String::from("A11y tree missing application Window nodes"));
+    }
+
+    // Verify dynamic `set_installed_apps` updates Dock + A11y without any hardcoded app slots.
+    let demo = [InstalledAppInfo { app_id: "demo-app", name: "Demo App", version: "0.1.0" }];
+    comp.set_installed_apps(Array::new(&demo)).map_err(|e| format!("comp.set_installed_apps: {e:?}"))?;
+    let (dyn_nodes, _) = collect_a11y_tree(comp)?;
+    let has_demo = dyn_nodes.iter().any(|n| n.role == Role::Button && n.name == "Demo App");
+    comp.set_installed_apps(Array::new(&[])).map_err(|e| format!("comp.set_installed_apps(clear): {e:?}"))?;
+    if !has_demo {
+        return Err(String::from("A11y tree missing dynamic installed app 'Demo App' after set_installed_apps"));
     }
 
     let min_x = bounds.x;

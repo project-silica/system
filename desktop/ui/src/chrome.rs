@@ -89,10 +89,22 @@ pub fn render_wallpaper(buf: &mut [u32], width: u32, height: u32, kind: ThemeKin
     }
 }
 
+/// Maximum number of dynamic `pkgstore` / third-party app slots shown in the bottom Telemetry Rail.
+pub const MAX_DOCK_EXTRA_APPS: usize = 6;
+
+/// View model for one dynamic application slot in the bottom Telemetry Rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DockAppView<'a> {
+    pub name: &'a str,
+    pub running: bool,
+    pub focused: bool,
+}
+
 /// Interactive item currently hovered or pressed in the bottom Telemetry Rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockHover {
     App(usize),
+    ExtraApp(usize),
     Clock,
     Network,
     Audio,
@@ -128,6 +140,8 @@ pub struct DockState<'a> {
     pub active_grants: u32,
     /// Whether the Capability Shield popover is currently open.
     pub shield_open: bool,
+    /// Dynamic installed or running `pkgstore` applications (up to [`MAX_DOCK_EXTRA_APPS`]).
+    pub extra_apps: &'a [DockAppView<'a>],
 }
 
 impl Default for DockState<'static> {
@@ -146,6 +160,7 @@ impl Default for DockState<'static> {
             audio_muted: false,
             active_grants: 3,
             shield_open: false,
+            extra_apps: &[],
         }
     }
 }
@@ -156,6 +171,10 @@ pub struct DockLayout {
     pub dock: Rect,
     /// App slots: `[Prism, Terminal, Files, Settings]`.
     pub apps: [Rect; 4],
+    /// Dynamic installed/running `pkgstore` app slots (`0..extra_count`).
+    pub extra_apps: [Rect; MAX_DOCK_EXTRA_APPS],
+    /// Number of active slots in `extra_apps`.
+    pub extra_count: usize,
     pub separator: Rect,
     pub clock: Rect,
     pub network: Rect,
@@ -190,7 +209,8 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
     let mut audio_w: u32 = 36;
     let mut shield_w: u32 = 36;
 
-    let app_count = 4u32;
+    let extra_count = state.extra_apps.len().min(MAX_DOCK_EXTRA_APPS);
+    let app_count = 4u32 + (extra_count as u32);
     let max_dock_w = screen_w.saturating_sub(16).max(1);
 
     let calc_needed = |pad_x: u32,
@@ -286,6 +306,11 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
         *slot = clamp_slot(cur_x, app_y, app_size, app_size);
         cur_x += (app_size + app_gap) as i32;
     }
+    let mut extra_apps = [Rect::EMPTY; MAX_DOCK_EXTRA_APPS];
+    for slot in extra_apps.iter_mut().take(extra_count) {
+        *slot = clamp_slot(cur_x, app_y, app_size, app_size);
+        cur_x += (app_size + app_gap) as i32;
+    }
     // Remove trailing app_gap and add sep_pad
     cur_x = cur_x - (app_gap as i32) + (sep_pad as i32);
     let separator = clamp_slot(cur_x, dock.y + 12, 1, 24);
@@ -303,7 +328,7 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
 
     let shield = clamp_slot(cur_x, tile_y, shield_w, TILE_H);
 
-    DockLayout { dock, apps, separator, clock, network, audio, shield }
+    DockLayout { dock, apps, extra_apps, extra_count, separator, clock, network, audio, shield }
 }
 
 /// Render the floating bottom Telemetry Rail dock and append its nodes to `a11y`.
@@ -368,6 +393,63 @@ pub fn draw_dock(
         a11y.push(
             A11yNode::new(dock_id, Role::Button, APP_NAMES[i], val, r).with_state(flags).with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
         );
+    }
+
+    for i in 0..layout.extra_count.min(state.extra_apps.len()) {
+        let r = layout.extra_apps[i];
+        if r.is_empty() {
+            continue;
+        }
+        let app = state.extra_apps[i];
+        let is_focused = app.focused;
+        let is_running = app.running;
+        let is_hovered = state.hovered == Some(DockHover::ExtraApp(i));
+        let is_pressed = state.pressed == Some(DockHover::ExtraApp(i));
+        if is_pressed {
+            fill_rounded_rect(canvas, r, 8.0, press_fill);
+            stroke_rounded_rect(canvas, r, 8.0, 1.0, th.accent_primary);
+        } else if is_focused {
+            fill_rounded_rect(canvas, r, 8.0, th.accent_tint);
+            if is_hovered {
+                stroke_rounded_rect(canvas, r, 8.0, 1.0, th.accent_primary.with_alpha(180));
+            }
+        } else if is_hovered {
+            fill_rounded_rect(canvas, r, 8.0, hover_fill);
+            stroke_rounded_rect(canvas, r, 8.0, 1.0, th.divider_hairline);
+        }
+        let lift_y = if is_hovered && !is_pressed { -1 } else { 0 };
+        let badge_size = r.w.min(r.h).saturating_sub(12).max(14);
+        let badge = Rect::new(
+            r.x + ((r.w as i32 - badge_size as i32) / 2),
+            r.y + ((r.h as i32 - badge_size as i32) / 2) + lift_y,
+            badge_size,
+            badge_size,
+        );
+        let badge_fill = if is_focused || is_pressed { th.accent_primary } else { th.surface_elevated };
+        let badge_border = if is_focused || is_hovered || is_pressed { th.accent_primary } else { th.divider_hairline };
+        fill_rounded_rect_bordered(canvas, badge, 6.0, badge_fill, badge_border, 1.0);
+        let initial_byte = app.name.bytes().find(|b| b.is_ascii_alphanumeric()).map(|b| b.to_ascii_uppercase()).unwrap_or(b'A');
+        let initial_buf = [initial_byte];
+        let initial_str = core::str::from_utf8(&initial_buf).unwrap_or("A");
+        let (tw, th_px) = measure_text(FontFamily::Sans, 12, Weight::SemiBold, initial_str);
+        let tx = badge.x + ((badge.w as i32 - tw as i32) / 2);
+        let ty = badge.y + ((badge.h as i32 - th_px as i32) / 2);
+        let glyph_col = if is_focused || is_pressed { th.text_on_accent } else { th.text_primary };
+        draw_text(canvas, atlas, tx, ty, FontFamily::Sans, 12, Weight::SemiBold, glyph_col, initial_str);
+        if is_running || is_focused {
+            let ind = Rect::new(r.x + ((r.w as i32 - 18) / 2), layout.dock.bottom() - 5, 18, 2);
+            let ind_col = if is_focused { th.accent_primary } else { th.text_secondary };
+            fill_rounded_rect(canvas, ind, 1.0, ind_col);
+        }
+        let flags = if is_focused { STATE_SELECTED } else { 0 };
+        let val = if is_focused {
+            "Focused"
+        } else if is_running {
+            "Running"
+        } else {
+            "Installed"
+        };
+        a11y.push(A11yNode::new(dock_id, Role::Button, app.name, val, r).with_state(flags).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
     }
 
     // 1x24 px hairline separator
@@ -544,6 +626,9 @@ pub fn draw_dock(
     if let Some(hov) = state.hovered {
         let (anchor, tip): (Rect, String) = match hov {
             DockHover::App(i) if i < 4 => (layout.apps[i], String::from(APP_NAMES[i])),
+            DockHover::ExtraApp(i) if i < layout.extra_count && i < state.extra_apps.len() => {
+                (layout.extra_apps[i], String::from(state.extra_apps[i].name))
+            }
             DockHover::Clock => (layout.clock, format!("{} {} {}", state.clock_hm, state.date_month, state.date_day)),
             DockHover::Network => {
                 (layout.network, if state.net_up { format!("Network · {}", state.net_label) } else { String::from("Network · Offline") })
@@ -1620,6 +1705,54 @@ pub fn draw_login_card_v2(
     focused: LoginFocus,
     a11y: &mut A11yTree,
 ) -> LoginHits {
+    draw_login_card_v3(
+        canvas,
+        atlas,
+        th,
+        screen_w,
+        screen_h,
+        clock_hm,
+        date_str,
+        user,
+        pass_len,
+        tpm_verified,
+        error_msg,
+        dark,
+        ui,
+        focused,
+        false,
+        a11y,
+    )
+}
+
+/// Full-featured Login / first-boot account setup card renderer.
+///
+/// When `setup_mode` is `true`, no credential has been sealed on disk yet: the card prompts
+/// the operator to choose an initial passphrase rather than unlocking an existing account.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_login_card_v3(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    screen_w: u32,
+    screen_h: u32,
+    clock_hm: &str,
+    date_str: &str,
+    user: &str,
+    pass_len: usize,
+    tpm_verified: bool,
+    error_msg: Option<&str>,
+    dark: bool,
+    ui: LoginInteraction,
+    focused: LoginFocus,
+    setup_mode: bool,
+    a11y: &mut A11yTree,
+) -> LoginHits {
+    let heading = if setup_mode { "Create Local Passphrase" } else { user };
+    let placeholder = if setup_mode { "Choose a passphrase" } else { "Enter passphrase" };
+    let submit_label = if setup_mode { "Set Passphrase & Unlock" } else { "Unlock Session" };
+    let dialog_title = if setup_mode { "First-Boot Setup" } else { "Session Login" };
+
     // Top-right live theme toggle button
     let theme_toggle = Rect::new((screen_w as i32) - 56, 20, 36, 36);
     draw_glass_panel(canvas, theme_toggle, 10, th, false);
@@ -1665,14 +1798,14 @@ pub fn draw_login_card_v2(
     let card = Rect::new(card_x, card_y, card_w, card_h);
     draw_glass_panel(canvas, card, 12, th, true);
 
-    let dlg_id = a11y.push(A11yNode::new(0, Role::Dialog, "Session Login", user, card));
+    let dlg_id = a11y.push(A11yNode::new(0, Role::Dialog, dialog_title, user, card));
 
-    // Prism emblem + User header
+    // Prism emblem + User / Setup header
     let emblem_rect = Rect::new(card.x + ((card.w as i32 - 36) / 2), card.y + 20, 36, 36);
     fill_rounded_rect(canvas, emblem_rect, 10.0, th.accent_tint);
     draw_icon(canvas, Icon::Prism, emblem_rect.inset(7), th.accent_primary);
 
-    let (uw, _) = measure_text(FontFamily::Sans, 16, Weight::SemiBold, user);
+    let (uw, _) = measure_text(FontFamily::Sans, 16, Weight::SemiBold, heading);
     draw_text_truncated(
         canvas,
         atlas,
@@ -1683,7 +1816,7 @@ pub fn draw_login_card_v2(
         16,
         Weight::SemiBold,
         th.text_primary,
-        user,
+        heading,
     );
 
     // Passphrase input (8 px inner radius + danger border on error + focus ring + >20 dot scrolling)
@@ -1711,7 +1844,7 @@ pub fn draw_login_card_v2(
     {
         let mut pc = canvas.with_clip(dots_clip);
         if pass_len == 0 {
-            let (_, ph) = measure_text(FontFamily::Sans, 13, Weight::Regular, "Enter passphrase");
+            let (_, ph) = measure_text(FontFamily::Sans, 13, Weight::Regular, placeholder);
             draw_text_truncated(
                 &mut pc,
                 atlas,
@@ -1722,7 +1855,7 @@ pub fn draw_login_card_v2(
                 13,
                 Weight::Regular,
                 th.text_muted,
-                "Enter passphrase",
+                placeholder,
             );
             if pass_focused {
                 fill_rounded_rect(&mut pc, Rect::new(pass_input.x + 33, pass_input.y + 10, 2, 18), 1.0, th.accent_primary);
@@ -1766,7 +1899,7 @@ pub fn draw_login_card_v2(
         draw_text_truncated(canvas, atlas, ex, err_y, max_err_w, FontFamily::Sans, 12, Weight::Medium, th.status_danger, err);
     }
 
-    // Unlock button at a fixed Y position (8 px radius + WCAG AA tokens + focus ring)
+    // Unlock / Setup button at a fixed Y position (8 px radius + WCAG AA tokens + focus ring)
     let submit_btn = Rect::new(card.x + 24, pass_input.bottom() + 12 + (ERR_SLOT_H as i32), card.w.saturating_sub(48), 36);
     let btn_fill = if ui.pressed_submit {
         th.accent_pressed
@@ -1781,7 +1914,7 @@ pub fn draw_login_card_v2(
     } else if ui.hovered_submit && !ui.pressed_submit {
         stroke_rounded_rect(canvas, submit_btn, 8.0, 1.0, th.glass_rim_top);
     }
-    let (sw, sh) = measure_text(FontFamily::Sans, 13, Weight::SemiBold, "Unlock Session");
+    let (sw, sh) = measure_text(FontFamily::Sans, 13, Weight::SemiBold, submit_label);
     draw_text(
         canvas,
         atlas,
@@ -1791,10 +1924,10 @@ pub fn draw_login_card_v2(
         13,
         Weight::SemiBold,
         th.text_on_accent,
-        "Unlock Session",
+        submit_label,
     );
     a11y.push(
-        A11yNode::new(dlg_id, Role::Button, "Unlock Session", "", submit_btn)
+        A11yNode::new(dlg_id, Role::Button, submit_label, "", submit_btn)
             .with_state(if focused == LoginFocus::Submit { STATE_FOCUSED } else { 0 })
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );

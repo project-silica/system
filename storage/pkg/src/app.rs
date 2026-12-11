@@ -28,8 +28,8 @@ pub const MAX_MANIFEST_BYTES: usize = 4096;
 pub const MAX_CAPS: usize = 16;
 /// Minimum allowed `memory_bits` (`2^20` = 1 MiB).
 pub const MIN_MEMORY_BITS: u8 = 20;
-/// Maximum allowed `memory_bits` (`2^25` = 32 MiB).
-pub const MAX_MEMORY_BITS: u8 = 25;
+/// Maximum allowed `memory_bits` (`2^30` = 1 GiB; enforced against available host RAM by `sessiond`).
+pub const MAX_MEMORY_BITS: u8 = 30;
 /// Default `memory_bits` when omitted (`2^24` = 16 MiB).
 pub const DEFAULT_MEMORY_BITS: u8 = 24;
 /// Maximum length of `id` in bytes.
@@ -58,9 +58,15 @@ pub const SLOT_AUDIO: u64 = 2;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `net:dns`
 /// (`silica.net.Dns:lookup`).
 pub const SLOT_DNS: u64 = 3;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `net:tcp`
+/// (`silica.net.Tcp:connect`, outbound client connections only).
+pub const SLOT_TCP: u64 = 4;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `bundle:ro`
+/// (read-only `silica.fs.Directory` rooted at this app's immutable `pkgstore` bundle).
+pub const SLOT_BUNDLE: u64 = 5;
 /// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
 /// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
-pub const SLOT_FIRST_DIR: u64 = 4;
+pub const SLOT_FIRST_DIR: u64 = 6;
 
 /// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +135,10 @@ pub enum AppCap {
     },
     /// `net:dns` -> `silica.net.Dns:lookup` (granted only when `sessiond` holds DNS).
     NetDns,
+    /// `net:tcp` -> `silica.net.Tcp:connect` (outbound TCP client connections only; never `listen`).
+    NetTcp,
+    /// `bundle:ro` -> read-only `silica.fs.Directory` rooted at this app's own immutable `pkgstore` bundle.
+    BundleRo,
 }
 
 impl AppCap {
@@ -143,6 +153,8 @@ impl AppCap {
             "session:observe" => Ok(Self::SessionObserve),
             "audio:play" => Ok(Self::AudioPlay),
             "net:dns" => Ok(Self::NetDns),
+            "net:tcp" => Ok(Self::NetTcp),
+            "bundle:ro" => Ok(Self::BundleRo),
             other => {
                 if let Some(rest) = other.strip_prefix("dir:")
                     && let Some((name, mode)) = rest.split_once(':')
@@ -175,6 +187,8 @@ impl AppCap {
                 }
             }
             Self::NetDns => String::from("net:dns"),
+            Self::NetTcp => String::from("net:tcp"),
+            Self::BundleRo => String::from("bundle:ro"),
         }
     }
 
@@ -187,6 +201,8 @@ impl AppCap {
             Self::Dir { name, write: true } => format!("Dir {name} (RW)"),
             Self::Dir { name, write: false } => format!("Dir {name} (RO)"),
             Self::NetDns => String::from("DNS Lookup"),
+            Self::NetTcp => String::from("TCP Connect"),
+            Self::BundleRo => String::from("Bundle (RO)"),
         }
     }
 
@@ -403,6 +419,8 @@ impl AppManifest {
             AppCap::SessionObserve => self.has_cap(&AppCap::SessionObserve).then_some(SLOT_SESSION),
             AppCap::AudioPlay => self.has_cap(&AppCap::AudioPlay).then_some(SLOT_AUDIO),
             AppCap::NetDns => self.has_cap(&AppCap::NetDns).then_some(SLOT_DNS),
+            AppCap::NetTcp => self.has_cap(&AppCap::NetTcp).then_some(SLOT_TCP),
+            AppCap::BundleRo => self.has_cap(&AppCap::BundleRo).then_some(SLOT_BUNDLE),
             AppCap::Dir { name, write } => {
                 let mut dir_idx = 0u64;
                 for c in &self.caps {
@@ -647,6 +665,8 @@ caps = [
   "dir:notes:rw",
   "dir:templates:r",
   "net:dns",
+  "net:tcp",
+  "bundle:ro",
 ]
 "#;
 
@@ -667,12 +687,16 @@ caps = [
                 AppCap::Dir { name: String::from("notes"), write: true },
                 AppCap::Dir { name: String::from("templates"), write: false },
                 AppCap::NetDns,
+                AppCap::NetTcp,
+                AppCap::BundleRo,
             ]
         );
         assert_eq!(m.grant_slot(&AppCap::Ui), Some(SLOT_COMPOSITOR));
         assert_eq!(m.grant_slot(&AppCap::SessionObserve), Some(SLOT_SESSION));
         assert_eq!(m.grant_slot(&AppCap::AudioPlay), Some(SLOT_AUDIO));
         assert_eq!(m.grant_slot(&AppCap::NetDns), Some(SLOT_DNS));
+        assert_eq!(m.grant_slot(&AppCap::NetTcp), Some(SLOT_TCP));
+        assert_eq!(m.grant_slot(&AppCap::BundleRo), Some(SLOT_BUNDLE));
         assert_eq!(m.grant_slot(&AppCap::Dir { name: String::from("notes"), write: true }), Some(SLOT_FIRST_DIR));
         assert_eq!(m.grant_slot(&AppCap::Dir { name: String::from("templates"), write: false }), Some(SLOT_FIRST_DIR + 1));
 
@@ -705,7 +729,9 @@ caps = [
             "session:control",
             "volumes",
             "pkg:import",
-            "net:tcp",
+            "net:listen",
+            "net:tcp:listen",
+            "bundle:rw",
             "dir:../escape:rw",
             "dir:a/b:r",
             "dir:..:rw",
@@ -723,11 +749,11 @@ caps = [
 
     #[test]
     fn unbounded_memory_requests_are_refused() {
-        for bad in ["0", "12", "19", "26", "30", "64", "999", "-1", "0x18"] {
+        for bad in ["0", "12", "19", "31", "32", "64", "999", "-1", "0x18"] {
             let text = format!("id = \"hog\"\nname = \"Hog\"\nversion = \"1\"\nbin = \"bin/hog\"\nmemory_bits = {bad}\n");
             assert_eq!(AppManifest::parse(&text), Err(AppManifestError::MemoryOutOfRange), "memory_bits={bad}");
         }
-        for ok in [20u8, 21, 22, 23, 24, 25] {
+        for ok in [20u8, 21, 22, 23, 24, 25, 28, 30] {
             let text = format!("id = \"ok\"\nname = \"Ok\"\nversion = \"1\"\nbin = \"bin/ok\"\nmemory_bits = {ok}\n");
             assert_eq!(AppManifest::parse(&text).unwrap().memory_bits, ok);
         }
@@ -781,6 +807,8 @@ caps = [
         assert_eq!(AppCap::SessionObserve.scope_label(), "Session Observe");
         assert_eq!(AppCap::AudioPlay.scope_label(), "Audio Play");
         assert_eq!(AppCap::NetDns.scope_label(), "DNS Lookup");
+        assert_eq!(AppCap::NetTcp.scope_label(), "TCP Connect");
+        assert_eq!(AppCap::BundleRo.scope_label(), "Bundle (RO)");
         assert_eq!(AppCap::Dir { name: String::from("notes"), write: true }.scope_label(), "Dir notes (RW)");
         assert_eq!(AppCap::Dir { name: String::from("assets"), write: false }.scope_label(), "Dir assets (RO)");
     }

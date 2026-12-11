@@ -20,17 +20,31 @@ use silica_pkg::app::{AppManifest, RESERVED_IDS};
 use silica_protocols::session::manager::{Error, State};
 use silica_rt::time::Civil;
 
-/// Default desktop operator account for initial M6 bring-up.
+/// Suggested default username shown on first-boot setup (no hardcoded passphrase exists).
 pub const DEFAULT_USER: &str = "silica";
+/// Maximum accepted username length in UTF-8 bytes.
+pub const MAX_USER_BYTES: usize = 32;
 /// Maximum accepted passphrase length in UTF-8 bytes.
 pub const MAX_PASSPHRASE_BYTES: usize = 64;
 /// Maximum serialized workspace state bytes persisted in `slots::KEEP`.
 pub const MAX_WORKSPACE_STATE_BYTES: usize = 512;
 /// Maximum number of third-party `pkgstore` desktop applications tracked at once.
 pub const MAX_PKG_APPS: usize = 32;
+/// Size of the per-credential cryptographic salt in bytes.
+pub const CREDENTIAL_SALT_LEN: usize = 16;
+/// Default iterated BLAKE2s-256 KDF rounds for local operator credentials.
+pub const DEFAULT_KDF_ROUNDS: u32 = 4096;
+/// Minimum accepted KDF rounds when decoding a persisted credential record.
+pub const MIN_KDF_ROUNDS: u32 = 1024;
+/// Maximum accepted KDF rounds when decoding a persisted credential record (DoS bound).
+pub const MAX_KDF_ROUNDS: u32 = 262_144;
+/// Maximum serialized size of a `CRD1` credential record on disk.
+pub const MAX_CREDENTIAL_RECORD_BYTES: usize = 4 + 4 + CREDENTIAL_SALT_LEN + 32 + 1 + MAX_USER_BYTES;
 
-/// Domain-separation key for constant-time credential hashing.
-const AUTH_DOMAIN: &[u8] = b"silica.sessiond.auth.v1";
+/// Domain-separation key for constant-time salted credential derivation.
+const AUTH_DOMAIN: &[u8] = b"silica.sessiond.auth.v2";
+/// On-disk magic header for serialized [`CredentialRecord`] files (`/system/session.cred`).
+const CRED_MAGIC: [u8; 4] = *b"CRD1";
 
 /// Desktop applications supervised by `sessiond`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,29 +131,117 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-/// Compute the domain-separated BLAKE2s-256 credential digest for `(user, pass)`.
-fn credential_digest(user: &str, pass: &str) -> [u8; 32] {
-    let mut hasher = Blake2s::keyed(AUTH_DOMAIN);
-    hasher.update(&(user.len() as u64).to_le_bytes());
-    hasher.update(user.as_bytes());
-    hasher.update(&(pass.len() as u64).to_le_bytes());
-    hasher.update(pass.as_bytes());
-    hasher.finish()
+/// Validate a local desktop username: non-empty, `<= MAX_USER_BYTES`, printable ASCII without
+/// whitespace or control characters.
+pub fn is_valid_username(user: &str) -> bool {
+    !user.is_empty() && user.len() <= MAX_USER_BYTES && user.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Verify `(user, pass)` in constant time against the session operator credential.
+/// Derive a 32-byte domain-separated, salted, iterated BLAKE2s-256 credential digest.
 ///
-/// Rejects empty usernames or passphrases, compares fixed-size BLAKE2s-256 digests
-/// without data-dependent branches, wipes all temporary digest buffers, and never
-/// logs or prints passphrase contents.
-pub fn verify_passphrase(user: &str, pass: &str) -> bool {
-    let non_empty = !user.is_empty() && !pass.is_empty() && pass.len() <= MAX_PASSPHRASE_BYTES;
-    let mut candidate = credential_digest(user, pass);
-    let mut expected = credential_digest(DEFAULT_USER, DEFAULT_USER);
-    let matches = ct_eq_32(&candidate, &expected);
-    wipe_bytes(&mut candidate);
-    wipe_bytes(&mut expected);
-    non_empty && matches
+/// Always performs `rounds` keyed BLAKE2s-256 iterations and wipes intermediate state.
+pub fn derive_credential_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN], rounds: u32) -> [u8; 32] {
+    let mut h0 = {
+        let mut hasher = Blake2s::keyed(AUTH_DOMAIN);
+        hasher.update(salt);
+        hasher.update(&rounds.to_le_bytes());
+        hasher.update(&(user.len() as u64).to_le_bytes());
+        hasher.update(user.as_bytes());
+        hasher.update(&(pass.len() as u64).to_le_bytes());
+        hasher.update(pass.as_bytes());
+        hasher.finish()
+    };
+    let mut acc = h0;
+    let iters = rounds.max(1);
+    for i in 1..iters {
+        let mut hasher = Blake2s::keyed(&acc);
+        hasher.update(salt);
+        hasher.update(&i.to_le_bytes());
+        hasher.update(&h0);
+        let next = hasher.finish();
+        wipe_bytes(&mut acc);
+        acc = next;
+    }
+    wipe_bytes(&mut h0);
+    acc
+}
+
+/// Persisted salted credential record (`CRD1` format) stored on the sealed `fsd` volume
+/// (`/system/session.cred`).
+///
+/// Format (little-endian):
+/// `[magic: "CRD1" (4)][rounds: u32 (4)][salt: 16][digest: 32][user_len: u8 (1)][user: user_len]`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialRecord {
+    pub user: String,
+    pub salt: [u8; CREDENTIAL_SALT_LEN],
+    pub rounds: u32,
+    pub digest: [u8; 32],
+}
+
+impl CredentialRecord {
+    /// Create a new credential record for `(user, pass)` using caller-supplied cryptographic `salt`.
+    pub fn create(user: &str, pass: &str, salt: [u8; CREDENTIAL_SALT_LEN], rounds: u32) -> Result<Self, Error> {
+        if !is_valid_username(user)
+            || pass.is_empty()
+            || pass.len() > MAX_PASSPHRASE_BYTES
+            || !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&rounds)
+        {
+            return Err(Error::BadCredentials);
+        }
+        let digest = derive_credential_digest(user, pass, &salt, rounds);
+        Ok(Self { user: String::from(user), salt, rounds, digest })
+    }
+
+    /// Verify `(user, pass)` in constant time against this record, wiping temporary digests.
+    pub fn verify(&self, user: &str, pass: &str) -> bool {
+        let valid_shape = is_valid_username(user) && !pass.is_empty() && pass.len() <= MAX_PASSPHRASE_BYTES;
+        let mut candidate = derive_credential_digest(user, pass, &self.salt, self.rounds);
+        let matches = ct_eq_32(&candidate, &self.digest);
+        wipe_bytes(&mut candidate);
+        valid_shape && matches
+    }
+
+    /// Serialize to canonical `CRD1` binary bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let user_bytes = self.user.as_bytes();
+        let mut out = Vec::with_capacity(4 + 4 + CREDENTIAL_SALT_LEN + 32 + 1 + user_bytes.len());
+        out.extend_from_slice(&CRED_MAGIC);
+        out.extend_from_slice(&self.rounds.to_le_bytes());
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.digest);
+        out.push(user_bytes.len() as u8);
+        out.extend_from_slice(user_bytes);
+        out
+    }
+
+    /// Decode a `CRD1` binary record, failing closed on any bad magic, round bound, or truncation.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        const HEADER_LEN: usize = 4 + 4 + CREDENTIAL_SALT_LEN + 32 + 1;
+        if bytes.len() < HEADER_LEN || bytes.len() > MAX_CREDENTIAL_RECORD_BYTES {
+            return None;
+        }
+        if bytes[0..4] != CRED_MAGIC {
+            return None;
+        }
+        let rounds = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&rounds) {
+            return None;
+        }
+        let mut salt = [0u8; CREDENTIAL_SALT_LEN];
+        salt.copy_from_slice(&bytes[8..24]);
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&bytes[24..56]);
+        let user_len = bytes[56] as usize;
+        if user_len == 0 || user_len > MAX_USER_BYTES || bytes.len() != HEADER_LEN + user_len {
+            return None;
+        }
+        let user = core::str::from_utf8(&bytes[57..57 + user_len]).ok()?;
+        if !is_valid_username(user) {
+            return None;
+        }
+        Some(Self { user: String::from(user), salt, rounds, digest })
+    }
 }
 
 /// Identifies either a built-in desktop application or a dynamically discovered
@@ -247,6 +349,7 @@ pub struct WorkspaceState {
 pub struct SessionCore {
     state: State,
     user: String,
+    credential: Option<CredentialRecord>,
     dark_theme: bool,
     tpm_verified: bool,
     compositor_restarts: u32,
@@ -263,11 +366,13 @@ impl Default for SessionCore {
 }
 
 impl SessionCore {
-    /// Create a fresh locked session with truthful initial telemetry (`tpm_verified = false`).
+    /// Create a fresh locked, unconfigured session with truthful initial telemetry
+    /// (`tpm_verified = false`, no hardcoded passphrase).
     pub fn new() -> Self {
         Self {
             state: State::Locked,
             user: String::from(DEFAULT_USER),
+            credential: None,
             dark_theme: false,
             tpm_verified: false,
             compositor_restarts: 0,
@@ -284,6 +389,49 @@ impl SessionCore {
 
     pub fn user(&self) -> &str {
         &self.user
+    }
+
+    /// Whether a sealed local operator credential has been loaded or provisioned.
+    pub fn is_configured(&self) -> bool {
+        self.credential.is_some()
+    }
+
+    /// Configured operator username, or `""` when no credential has been provisioned yet.
+    pub fn credential_user(&self) -> &str {
+        self.credential.as_ref().map_or("", |c| c.user.as_str())
+    }
+
+    /// Load a previously sealed `CRD1` credential record from persistent storage.
+    pub fn load_credential(&mut self, bytes: &[u8]) -> bool {
+        let Some(rec) = CredentialRecord::decode(bytes) else {
+            return false;
+        };
+        self.user = rec.user.clone();
+        self.credential = Some(rec);
+        true
+    }
+
+    /// Provision initial local operator credentials (when unconfigured) or rotate them
+    /// (requiring valid `current_passphrase` when already configured).
+    ///
+    /// Returns the new [`CredentialRecord`] so the service binary can persist it atomically
+    /// to sealed storage.
+    pub fn set_credentials(
+        &mut self,
+        user: &str,
+        current_passphrase: &str,
+        new_passphrase: &str,
+        salt: [u8; CREDENTIAL_SALT_LEN],
+    ) -> Result<CredentialRecord, Error> {
+        if let Some(ref existing) = self.credential
+            && !existing.verify(&existing.user, current_passphrase)
+        {
+            return Err(Error::BadCredentials);
+        }
+        let rec = CredentialRecord::create(user, new_passphrase, salt, DEFAULT_KDF_ROUNDS)?;
+        self.user = rec.user.clone();
+        self.credential = Some(rec.clone());
+        Ok(rec)
     }
 
     pub fn dark_theme(&self) -> bool {
@@ -395,15 +543,20 @@ impl SessionCore {
         self.grants.iter().filter(|g| g.active).count() as u32
     }
 
-    /// Authenticate `(user, passphrase)` in constant time and transition `Locked -> Active`.
+    /// Authenticate `(user, passphrase)` in constant time against the sealed credential
+    /// and transition `Locked -> Active`.
     ///
+    /// Fails closed with `Error::BadCredentials` when no credential has been configured yet.
     /// Returns the list of workspace applications marked `should_run` that are not yet running
     /// so the supervisor can restore them immediately upon unlock.
     pub fn login(&mut self, user: &str, passphrase: &str) -> Result<Vec<AppId>, Error> {
         if self.state == State::Active {
             return Err(Error::AlreadyActive);
         }
-        if !verify_passphrase(user, passphrase) {
+        let Some(ref cred) = self.credential else {
+            return Err(Error::BadCredentials);
+        };
+        if !cred.verify(user, passphrase) {
             return Err(Error::BadCredentials);
         }
         self.user.clear();
@@ -894,41 +1047,76 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    const TEST_USER: &str = "operator";
+    const TEST_PASS: &str = "correct-horse-battery";
+    const TEST_SALT: [u8; CREDENTIAL_SALT_LEN] = [0x42; CREDENTIAL_SALT_LEN];
+
+    fn configured_core() -> SessionCore {
+        let mut core = SessionCore::new();
+        core.set_credentials(TEST_USER, "", TEST_PASS, TEST_SALT).expect("provision initial credential");
+        core
+    }
+
     #[test]
-    fn constant_time_passphrase_verification() {
-        assert!(verify_passphrase("silica", "silica"));
-        assert!(!verify_passphrase("silica", "wrong"));
-        assert!(!verify_passphrase("silica", "silica "));
-        assert!(!verify_passphrase("SILICA", "silica"));
-        assert!(!verify_passphrase("root", "silica"));
-        assert!(!verify_passphrase("", "silica"));
-        assert!(!verify_passphrase("silica", ""));
-        assert!(!verify_passphrase("", ""));
+    fn salted_credential_record_verification_and_binary_roundtrip() {
+        let rec = CredentialRecord::create(TEST_USER, TEST_PASS, TEST_SALT, DEFAULT_KDF_ROUNDS).expect("create");
+        assert!(rec.verify(TEST_USER, TEST_PASS));
+        assert!(!rec.verify(TEST_USER, "wrong"));
+        assert!(!rec.verify(TEST_USER, "correct-horse-battery "));
+        assert!(!rec.verify("OPERATOR", TEST_PASS));
+        assert!(!rec.verify("root", TEST_PASS));
+        assert!(!rec.verify("", TEST_PASS));
+        assert!(!rec.verify(TEST_USER, ""));
+        assert!(!rec.verify("", ""));
         // Overlong passphrase rejected cleanly
         let long = "a".repeat(MAX_PASSPHRASE_BYTES + 1);
-        assert!(!verify_passphrase("silica", &long));
+        assert!(!rec.verify(TEST_USER, &long));
+
+        // Different salt produces distinct digest for identical credentials
+        let rec2 = CredentialRecord::create(TEST_USER, TEST_PASS, [0x99; CREDENTIAL_SALT_LEN], DEFAULT_KDF_ROUNDS).expect("create2");
+        assert_ne!(rec.digest, rec2.digest);
+
+        // CRD1 encode/decode round-trip
+        let raw = rec.encode();
+        assert_eq!(CredentialRecord::decode(&raw), Some(rec.clone()));
+
+        // Hostile / corrupted / out-of-range CRD1 bytes fail closed
+        assert_eq!(CredentialRecord::decode(&[]), None);
+        assert_eq!(CredentialRecord::decode(&raw[..raw.len() - 1]), None);
+        let mut bad_magic = raw.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(CredentialRecord::decode(&bad_magic), None);
+        let mut bad_rounds = raw.clone();
+        bad_rounds[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(CredentialRecord::decode(&bad_rounds), None);
+        let mut huge_rounds = raw.clone();
+        huge_rounds[4..8].copy_from_slice(&(MAX_KDF_ROUNDS + 1).to_le_bytes());
+        assert_eq!(CredentialRecord::decode(&huge_rounds), None);
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert_eq!(CredentialRecord::decode(&trailing), None);
     }
 
     #[test]
     fn locked_session_refuses_launch_and_login_unlocks() {
-        let mut core = SessionCore::new();
+        let mut core = configured_core();
         assert_eq!(core.state(), State::Locked);
         assert_eq!(core.launch(AppId::Terminal), Err(Error::Locked));
         assert_eq!(core.launch_by_name("terminal"), Err(Error::Locked));
         assert_eq!(core.launch_by_name("bogus"), Err(Error::Locked));
 
         // Bad credentials stay locked
-        assert_eq!(core.login("silica", "badpass"), Err(Error::BadCredentials));
+        assert_eq!(core.login(TEST_USER, "badpass"), Err(Error::BadCredentials));
         assert_eq!(core.state(), State::Locked);
 
         // Valid login unlocks
-        let restore = core.login("silica", "silica").expect("valid login");
+        let restore = core.login(TEST_USER, TEST_PASS).expect("valid login");
         assert!(restore.is_empty());
         assert_eq!(core.state(), State::Active);
-        assert_eq!(core.user(), "silica");
+        assert_eq!(core.user(), TEST_USER);
 
         // Second login returns AlreadyActive
-        assert_eq!(core.login("silica", "silica"), Err(Error::AlreadyActive));
+        assert_eq!(core.login(TEST_USER, TEST_PASS), Err(Error::AlreadyActive));
 
         // Active session allows known apps and rejects unknown ones
         assert_eq!(core.launch_by_name("unknown"), Err(Error::UnknownApp));
@@ -944,8 +1132,8 @@ mod tests {
 
     #[test]
     fn grant_creation_listing_and_o1_revocation() {
-        let mut core = SessionCore::new();
-        core.login("silica", "silica").unwrap();
+        let mut core = configured_core();
+        core.login(TEST_USER, TEST_PASS).unwrap();
 
         let term_grants = core.on_app_spawned(AppId::Terminal);
         assert_eq!(term_grants.len(), 3);
@@ -995,8 +1183,8 @@ mod tests {
 
     #[test]
     fn compositor_restart_recovery_tracks_count_and_running_apps() {
-        let mut core = SessionCore::new();
-        core.login("silica", "silica").unwrap();
+        let mut core = configured_core();
+        core.login(TEST_USER, TEST_PASS).unwrap();
         core.on_app_spawned(AppId::Terminal);
         core.on_app_spawned(AppId::Files);
 
@@ -1045,9 +1233,9 @@ mod tests {
 
     #[test]
     fn workspace_state_roundtrip_and_hostile_input_resilience() {
-        let mut core = SessionCore::new();
+        let mut core = configured_core();
         core.set_dark_theme(true);
-        core.login("silica", "silica").unwrap();
+        core.login(TEST_USER, TEST_PASS).unwrap();
         core.launch(AppId::Terminal).unwrap();
         core.launch(AppId::Files).unwrap();
 
@@ -1059,10 +1247,10 @@ mod tests {
         assert_eq!(decoded.apps, vec![AppId::Terminal, AppId::Files]);
 
         // Applying restored workspace state restores apps upon login
-        let mut restored = SessionCore::new();
+        let mut restored = configured_core();
         restored.apply_workspace_state(&decoded);
         assert!(restored.dark_theme());
-        let to_launch = restored.login("silica", "silica").unwrap();
+        let to_launch = restored.login(TEST_USER, TEST_PASS).unwrap();
         assert_eq!(to_launch, vec![AppId::Terminal, AppId::Files]);
 
         // Hostile, truncated, duplicate, garbage inputs never panic and stay clean
@@ -1092,7 +1280,7 @@ mod tests {
     fn pkgstore_app_registration_launch_and_o1_revocation() {
         use silica_pkg::app::{AppManifest, AppManifestError};
 
-        let mut core = SessionCore::new();
+        let mut core = configured_core();
 
         // Forbidden capability manifest is rejected at parse time (fail closed).
         let evil = r#"
@@ -1128,7 +1316,7 @@ caps = ["ui", "session:observe", "dir:notes:rw"]
         // Locked session refuses third-party launch.
         assert_eq!(core.launch_target("notepad"), Err(Error::Locked));
 
-        core.login("silica", "silica").unwrap();
+        core.login(TEST_USER, TEST_PASS).unwrap();
         assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), true)));
         assert_eq!(core.launch_target("unknown-pkg"), Err(Error::UnknownApp));
 
@@ -1175,8 +1363,8 @@ caps = ["ui", "session:observe", "dir:notes:rw"]
         assert_eq!(settings_tab_arg(Some("network")), 3);
         assert_eq!(settings_tab_arg(None), 0);
 
-        let mut core = SessionCore::new();
-        core.login("silica", "silica").unwrap();
+        let mut core = configured_core();
+        core.login(TEST_USER, TEST_PASS).unwrap();
         assert_eq!(core.launch_target("settings:audio"), Ok((LaunchTarget::Builtin(AppId::Settings), true)));
         core.on_app_spawned(AppId::Settings);
         assert_eq!(core.launch_target("settings:network"), Ok((LaunchTarget::Builtin(AppId::Settings), false)));
@@ -1185,5 +1373,155 @@ caps = ["ui", "session:observe", "dir:notes:rw"]
         assert_eq!(apply_audio_action(65, false, 88, 0), Some((88, false)));
         assert_eq!(apply_audio_action(65, false, 0xFFFF_FFFF, 2), Some((65, true)));
         assert_eq!(apply_audio_action(65, true, 120, 1), Some((100, false)));
+    }
+
+    #[test]
+    fn attack_unconfigured_session_refuses_hardcoded_silica_login() {
+        let mut core = SessionCore::new();
+        assert!(!core.is_configured());
+        assert_eq!(core.credential_user(), "");
+        assert_eq!(
+            core.login("silica", "silica"),
+            Err(Error::BadCredentials),
+            "fresh unconfigured session must never accept hardcoded silica/silica credentials"
+        );
+        assert_eq!(core.state(), State::Locked);
+    }
+
+    #[test]
+    fn credential_provisioning_rotation_persistence_and_hijack_rejection() {
+        let mut core = SessionCore::new();
+        assert!(!core.is_configured());
+
+        // First-boot provisioning succeeds with empty current_passphrase.
+        let rec1 = core.set_credentials("alice", "", "alpha-pass-1", [0x11; CREDENTIAL_SALT_LEN]).expect("first boot setup");
+        assert!(core.is_configured());
+        assert_eq!(core.credential_user(), "alice");
+
+        // Attack: attempting to overwrite credentials with empty or wrong current_passphrase fails closed.
+        assert_eq!(core.set_credentials("mallory", "", "pwned", [0x22; CREDENTIAL_SALT_LEN]), Err(Error::BadCredentials));
+        assert_eq!(core.set_credentials("alice", "wrong-pass", "pwned", [0x22; CREDENTIAL_SALT_LEN]), Err(Error::BadCredentials));
+        assert_eq!(core.credential_user(), "alice");
+
+        // Persisting and reloading into a fresh SessionCore preserves authentication.
+        let encoded = rec1.encode();
+        let mut rebooted = SessionCore::new();
+        assert!(rebooted.load_credential(&encoded));
+        assert!(rebooted.is_configured());
+        assert_eq!(rebooted.credential_user(), "alice");
+        assert_eq!(rebooted.login("alice", "wrong"), Err(Error::BadCredentials));
+        rebooted.login("alice", "alpha-pass-1").expect("login after reload");
+        rebooted.lock().unwrap();
+
+        // Authorized rotation invalidates old passphrase and accepts new passphrase.
+        let rec2 =
+            rebooted.set_credentials("alice", "alpha-pass-1", "beta-pass-2", [0x33; CREDENTIAL_SALT_LEN]).expect("authorized rotation");
+        assert_ne!(rec1.digest, rec2.digest);
+        assert_eq!(rebooted.login("alice", "alpha-pass-1"), Err(Error::BadCredentials));
+        rebooted.login("alice", "beta-pass-2").expect("login with rotated passphrase");
+    }
+
+    #[test]
+    fn attack_observe_scope_refused_set_credentials_at_dispatch_scoped() {
+        use silica_idl_rt::{Array, Caller, CapList, Header, NoCap, Status, encode_request};
+        use silica_protocols::session::manager::{
+            self as session_mgr, CredentialStatusReply, CredentialStatusRequest, LaunchReply, ListGrantsReply, LockReply, LoginReply,
+            RevokeGrantReply, SessionStatus, SetCredentialsReply, SetCredentialsRequest, SetThemeReply, StatusReply,
+        };
+
+        struct DummySession {
+            set_calls: usize,
+            status_calls: usize,
+        }
+
+        impl session_mgr::Server<NoCap> for DummySession {
+            fn status<'a>(&'a mut self) -> StatusReply<'a> {
+                StatusReply {
+                    status: SessionStatus {
+                        state: State::Locked,
+                        user: "",
+                        dark_theme: false,
+                        tpm_verified: false,
+                        compositor_restarts: 0,
+                        apps: Array::new(&[]),
+                    },
+                }
+            }
+            fn login<'a>(&'a mut self, _u: &'a str, _p: &'a str) -> Result<LoginReply, Error> {
+                Err(Error::BadCredentials)
+            }
+            fn lock(&mut self) -> Result<LockReply, Error> {
+                Ok(LockReply {})
+            }
+            fn launch<'a>(&'a mut self, _a: &'a str) -> Result<LaunchReply, Error> {
+                Err(Error::Locked)
+            }
+            fn list_grants<'a>(&'a mut self) -> ListGrantsReply<'a> {
+                ListGrantsReply { grants: Array::new(&[]) }
+            }
+            fn revoke_grant(&mut self, _id: u64) -> Result<RevokeGrantReply, Error> {
+                Err(Error::UnknownGrant)
+            }
+            fn set_theme(&mut self, _d: bool) -> Result<SetThemeReply, Error> {
+                Ok(SetThemeReply {})
+            }
+            fn credential_status<'a>(&'a mut self) -> CredentialStatusReply<'a> {
+                self.status_calls += 1;
+                CredentialStatusReply { configured: false, user: "" }
+            }
+            fn set_credentials<'a>(&'a mut self, _u: &'a str, _c: &'a str, _n: &'a str) -> Result<SetCredentialsReply, Error> {
+                self.set_calls += 1;
+                Ok(SetCredentialsReply {})
+            }
+        }
+
+        let mut srv = DummySession { set_calls: 0, status_calls: 0 };
+        let mut req_buf = [0u8; 512];
+        let mut reply_buf = [0u8; 256];
+
+        // Attack: observe-only caller tries set_credentials -> Status::PermissionDenied
+        let mut req_caps = CapList::<NoCap>::new();
+        let req = SetCredentialsRequest { user: "evil", current_passphrase: "", new_passphrase: "pwned" };
+        let req_len = encode_request(&mut req_buf, &mut req_caps, SetCredentialsRequest::ORDINAL, session_mgr::VERSION, req).unwrap();
+        let mut reply_caps = CapList::<NoCap>::new();
+        let n = session_mgr::dispatch_scoped(
+            &mut srv,
+            Caller::new(session_mgr::scope::OBSERVE),
+            &req_buf[..req_len],
+            CapList::new(),
+            &mut reply_buf[..],
+            &mut reply_caps,
+        );
+        assert_eq!(Header::decode(&reply_buf[..n]).unwrap().status, Status::PermissionDenied);
+        assert_eq!(srv.set_calls, 0);
+
+        // Authorized: control caller succeeds
+        let mut reply_caps = CapList::<NoCap>::new();
+        let n = session_mgr::dispatch_scoped(
+            &mut srv,
+            Caller::new(session_mgr::scope::CONTROL),
+            &req_buf[..req_len],
+            CapList::new(),
+            &mut reply_buf[..],
+            &mut reply_caps,
+        );
+        assert_eq!(Header::decode(&reply_buf[..n]).unwrap().status, Status::Ok);
+        assert_eq!(srv.set_calls, 1);
+
+        // Observe caller is permitted to query credential_status
+        let mut req_caps = CapList::<NoCap>::new();
+        let sreq = CredentialStatusRequest {};
+        let sreq_len = encode_request(&mut req_buf, &mut req_caps, CredentialStatusRequest::ORDINAL, session_mgr::VERSION, sreq).unwrap();
+        let mut reply_caps = CapList::<NoCap>::new();
+        let n = session_mgr::dispatch_scoped(
+            &mut srv,
+            Caller::new(session_mgr::scope::OBSERVE),
+            &req_buf[..sreq_len],
+            CapList::new(),
+            &mut reply_buf[..],
+            &mut reply_caps,
+        );
+        assert_eq!(Header::decode(&reply_buf[..n]).unwrap().status, Status::Ok);
+        assert_eq!(srv.status_calls, 1);
     }
 }

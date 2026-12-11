@@ -69,7 +69,9 @@ pub use silica_protocols as protocols;
 pub use silica_rt as rt;
 pub use silica_ui as ui;
 
-pub use grants::{DEFAULT_CALL_LIMIT_NS, Grants, SLOT_AUDIO, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION};
+pub use grants::{
+    DEFAULT_CALL_LIMIT_NS, Grants, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION, SLOT_TCP,
+};
 pub use silica_protocols::ui::a11y::Action as A11yAction;
 pub use silica_protocols::ui::events::UiEvent;
 pub use silica_protocols::ui::surface::Tile;

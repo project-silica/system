@@ -26,9 +26,10 @@ use silica_ui::a11y::{
 };
 use silica_ui::blur::BlurScratch;
 use silica_ui::chrome::{
-    AudioPopoverHits, CapGrantView, ClockPopoverHits, DockHover, DockLayout, DockState, NetworkPopoverHits, PopoverHits, PrismHits,
-    PrismItem, WINDOW_HEADER_H as CHROME_WINDOW_HEADER_H, draw_audio_popover, draw_cap_popover_scrollable, draw_clock_popover,
-    draw_command_prism_hits, draw_dock, draw_network_popover, layout_dock, render_wallpaper,
+    AudioPopoverHits, CapGrantView, ClockPopoverHits, DockAppView, DockHover, DockLayout, DockState, MAX_DOCK_EXTRA_APPS,
+    NetworkPopoverHits, PopoverHits, PrismHits, PrismItem, WINDOW_HEADER_H as CHROME_WINDOW_HEADER_H, draw_audio_popover,
+    draw_cap_popover_scrollable, draw_clock_popover, draw_command_prism_hits, draw_dock, draw_network_popover, layout_dock,
+    render_wallpaper,
 };
 use silica_ui::draw::{Icon, draw_icon, draw_shadow, fill_rounded_rect, sd_rounded_box, stroke_rounded_rect};
 use silica_ui::font::GlyphAtlas;
@@ -46,6 +47,16 @@ pub const MAX_DAMAGE_RECTS: usize = 32;
 const DAMAGE_COLLAPSE_THRESHOLD: usize = 8;
 /// Maximum glass backdrop regions accepted per surface.
 pub const MAX_GLASS_REGIONS: usize = 16;
+/// Maximum dynamic `pkgstore` applications displayed in Command Prism and the Dock.
+pub const MAX_INSTALLED_APPS: usize = 32;
+
+/// Owned descriptor for one installed `pkgstore` GUI application sent by `sessiond`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedInstalledApp {
+    pub app_id: String,
+    pub name: String,
+    pub version: String,
+}
 /// Number of 16-byte `UiEvent` records per 4 KiB client event ring (`64 + 128 * 16 = 2112 <= 4096`).
 pub const EVENT_RING_CAPACITY: u32 = 128;
 /// Vertical pixels reserved at the bottom of the primary output for the Telemetry Rail.
@@ -503,6 +514,24 @@ pub struct CompositorStats {
     pub damage_pixels: u64,
 }
 
+/// Resolved Command Prism action (built-in catalog or dynamic installed `pkgstore` app).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ResolvedPrismAction {
+    Launch(String),
+    OpenShield,
+    ToggleTheme,
+    LockSession,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedPrismEntry {
+    category: &'static str,
+    title: String,
+    subtitle: String,
+    icon: Icon,
+    action: ResolvedPrismAction,
+}
+
 /// Internal Command Prism catalog action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PrismAction {
@@ -761,6 +790,7 @@ struct AnimationState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum A11yTarget {
     DockApp(usize),
+    DockExtraApp(usize),
     DockClock,
     DockNetwork,
     DockAudio,
@@ -834,9 +864,10 @@ pub struct CompositorCore {
     dismiss_swallow_buttons: u8,
     hovered_surface: Option<u32>,
     active_cursor: Cursor,
-    // Telemetry & grants
+    // Telemetry, grants, & dynamically discovered pkgstore apps
     telemetry: OwnedTelemetry,
     grants: Vec<OwnedGrant>,
+    installed_apps: Vec<OwnedInstalledApp>,
     // Pointer, drag, resize, keyboard, focus-gated clipboard
     cursor_x: i32,
     cursor_y: i32,
@@ -922,6 +953,7 @@ impl CompositorCore {
             active_cursor: Cursor::Default,
             telemetry: OwnedTelemetry::default(),
             grants: Vec::new(),
+            installed_apps: Vec::new(),
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: false,
@@ -1119,6 +1151,58 @@ impl CompositorCore {
             self.apply_focus(top_id);
         }
         self.mark_all_outputs_dirty();
+    }
+
+    /// Replace the dynamic list of installed `pkgstore` GUI applications shown
+    /// in Command Prism and the bottom Telemetry Rail Dock (bounded to
+    /// [`MAX_INSTALLED_APPS`], ignoring empty, reserved, or duplicate IDs).
+    pub fn set_installed_apps(&mut self, apps: Vec<OwnedInstalledApp>) {
+        let mut clean: Vec<OwnedInstalledApp> = Vec::new();
+        for app in apps {
+            if clean.len() >= MAX_INSTALLED_APPS {
+                break;
+            }
+            let id = app.app_id.trim();
+            let name = app.name.trim();
+            if id.is_empty()
+                || id.len() > 32
+                || name.is_empty()
+                || dock_slot_for_app(id).is_some()
+                || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                continue;
+            }
+            if clean.iter().any(|existing| existing.app_id.eq_ignore_ascii_case(id)) {
+                continue;
+            }
+            let clean_name: String = name.chars().filter(|&c| (0x20..=0x7E).contains(&(c as u32))).take(48).collect();
+            if clean_name.is_empty() {
+                continue;
+            }
+            let clean_ver: String = app.version.trim().chars().filter(|c| c.is_ascii_graphic()).take(16).collect();
+            clean.push(OwnedInstalledApp { app_id: String::from(id), name: clean_name, version: clean_ver });
+        }
+        if self.installed_apps == clean {
+            return;
+        }
+        let old_dock = self.dock_damage_rect();
+        self.installed_apps = clean;
+        self.a11y_dirty = true;
+        if let Some(r) = old_dock {
+            self.mark_desktop_damage(r);
+        }
+        if let Some(r) = self.dock_damage_rect() {
+            self.mark_desktop_damage(r);
+        }
+        if self.prism_open {
+            let dmg = self.prism_damage_rect();
+            self.mark_desktop_damage(dmg);
+        }
+    }
+
+    /// Currently registered dynamic `pkgstore` GUI applications.
+    pub fn installed_apps(&self) -> &[OwnedInstalledApp] {
+        &self.installed_apps
     }
 
     /// Update bottom Telemetry Rail values and Capability Shield grant entries.
@@ -1612,6 +1696,11 @@ impl CompositorCore {
         for (i, r) in dl.apps.iter().enumerate() {
             if r.contains(px, py) {
                 return Some(DockHover::App(i));
+            }
+        }
+        for (i, rect) in dl.extra_apps.iter().enumerate().take(dl.extra_count) {
+            if !rect.is_empty() && rect.contains(px, py) {
+                return Some(DockHover::ExtraApp(i));
             }
         }
         if dl.clock.contains(px, py) {
@@ -2150,19 +2239,50 @@ impl CompositorCore {
         act
     }
 
-    /// Return filtered Command Prism catalog entries matching `self.prism_query`,
-    /// ranking title matches ahead of subtitle/category matches.
-    fn filtered_prism_entries(&self) -> Vec<PrismEntry> {
+    /// Return filtered Command Prism entries (built-in catalog + installed `pkgstore` apps)
+    /// matching `self.prism_query`, ranking title matches ahead of subtitle/category matches.
+    fn filtered_prism_entries(&self) -> Vec<ResolvedPrismEntry> {
+        let mut all = Vec::with_capacity(PRISM_CATALOG.len() + self.installed_apps.len());
+        for &e in &PRISM_CATALOG {
+            let action = match e.action {
+                PrismAction::Launch(id) => ResolvedPrismAction::Launch(String::from(id)),
+                PrismAction::OpenShield => ResolvedPrismAction::OpenShield,
+                PrismAction::ToggleTheme => ResolvedPrismAction::ToggleTheme,
+                PrismAction::LockSession => ResolvedPrismAction::LockSession,
+            };
+            all.push(ResolvedPrismEntry {
+                category: e.category,
+                title: String::from(e.title),
+                subtitle: String::from(e.subtitle),
+                icon: e.icon,
+                action,
+            });
+        }
+        for app in &self.installed_apps {
+            let subtitle = if app.version.is_empty() {
+                String::from("Installed package application")
+            } else {
+                format!("Installed app · v{}", app.version)
+            };
+            all.push(ResolvedPrismEntry {
+                category: "Applications",
+                title: app.name.clone(),
+                subtitle,
+                icon: Icon::Prism,
+                action: ResolvedPrismAction::Launch(app.app_id.clone()),
+            });
+        }
+
         let q = self.prism_query.trim();
         if q.is_empty() {
-            return PRISM_CATALOG.to_vec();
+            return all;
         }
         let mut title_hits = Vec::new();
         let mut other_hits = Vec::new();
-        for &e in &PRISM_CATALOG {
-            if contains_ascii_ci(e.title, q) {
+        for e in all {
+            if contains_ascii_ci(&e.title, q) || matches!(&e.action, ResolvedPrismAction::Launch(id) if contains_ascii_ci(id, q)) {
                 title_hits.push(e);
-            } else if contains_ascii_ci(e.subtitle, q) || contains_ascii_ci(e.category, q) {
+            } else if contains_ascii_ci(&e.subtitle, q) || contains_ascii_ci(e.category, q) {
                 other_hits.push(e);
             }
         }
@@ -2241,24 +2361,24 @@ impl CompositorCore {
     /// Execute the selected Command Prism entry and close the overlay.
     fn execute_prism_selection(&mut self, _now_ns: u64) -> ShellAction {
         let matches = self.filtered_prism_entries();
-        let entry = matches.get(self.prism_selected).or_else(|| matches.first()).copied();
+        let entry = matches.get(self.prism_selected).or_else(|| matches.first()).cloned();
         self.close_prism();
         let Some(entry) = entry else {
             return ShellAction::default();
         };
         match entry.action {
-            PrismAction::Launch(app) => self.focus_or_launch_app(app),
-            PrismAction::OpenShield => {
+            ResolvedPrismAction::Launch(app) => self.focus_or_launch_app(&app),
+            ResolvedPrismAction::OpenShield => {
                 self.toggle_popover(ActivePopover::CapShield);
                 ShellAction::default()
             }
-            PrismAction::ToggleTheme => {
+            ResolvedPrismAction::ToggleTheme => {
                 self.toggle_theme();
                 let act = ShellAction { toggle_theme: true, ..Default::default() };
                 self.queue_shell_action(act.clone());
                 act
             }
-            PrismAction::LockSession => {
+            ResolvedPrismAction::LockSession => {
                 let act = ShellAction { lock_requested: true, ..Default::default() };
                 self.queue_shell_action(act.clone());
                 act
@@ -2970,6 +3090,12 @@ impl CompositorCore {
                         DockHover::App(1) => return self.dock_toggle_or_launch_app("terminal", now_ns),
                         DockHover::App(2) => return self.dock_toggle_or_launch_app("files", now_ns),
                         DockHover::App(3) => return self.dock_toggle_or_launch_app("settings", now_ns),
+                        DockHover::ExtraApp(idx) => {
+                            let extra = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
+                            if let Some((app_id, _, _, _)) = extra.get(idx) {
+                                return self.dock_toggle_or_launch_app(app_id, now_ns);
+                            }
+                        }
                         DockHover::Clock => self.toggle_popover(ActivePopover::Clock),
                         DockHover::Network => self.toggle_popover(ActivePopover::Network),
                         DockHover::Audio => self.toggle_popover(ActivePopover::Audio),
@@ -3330,6 +3456,14 @@ impl CompositorCore {
             (A11yTarget::DockApp(1), A11yAction::Activate) => Ok(self.dock_toggle_or_launch_app("terminal", now_ns)),
             (A11yTarget::DockApp(2), A11yAction::Activate) => Ok(self.dock_toggle_or_launch_app("files", now_ns)),
             (A11yTarget::DockApp(3), A11yAction::Activate) => Ok(self.dock_toggle_or_launch_app("settings", now_ns)),
+            (A11yTarget::DockExtraApp(idx), A11yAction::Activate) => {
+                let extra = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
+                if let Some((app_id, _, _, _)) = extra.get(idx) {
+                    Ok(self.dock_toggle_or_launch_app(app_id, now_ns))
+                } else {
+                    Ok(ShellAction::default())
+                }
+            }
             (A11yTarget::DockClock, A11yAction::Activate) => {
                 self.toggle_popover(ActivePopover::Clock);
                 Ok(ShellAction::default())
@@ -3686,6 +3820,11 @@ impl CompositorCore {
             if out.primary && !self.locked {
                 let (date_month, date_day) = self.telemetry.date_parts();
                 let vis_pressed_dock = self.pressed_dock.filter(|p| self.hovered_dock == Some(*p));
+                let extra_owned = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
+                let extra_views: Vec<DockAppView<'_>> = extra_owned
+                    .iter()
+                    .map(|(_, name, running, focused)| DockAppView { name: name.as_str(), running: *running, focused: *focused })
+                    .collect();
                 let dock_state = build_dock_state_from(
                     &self.windows,
                     &self.telemetry,
@@ -3696,6 +3835,7 @@ impl CompositorCore {
                     vis_pressed_dock,
                     date_month,
                     date_day,
+                    &extra_views,
                 );
                 let dock_layout = layout_dock(out.width, out.height, &dock_state);
 
@@ -3794,7 +3934,7 @@ impl CompositorCore {
                     let entries = self.filtered_prism_entries();
                     let items: Vec<PrismItem<'_>> = entries
                         .iter()
-                        .map(|e| PrismItem { category: e.category, title: e.title, subtitle: e.subtitle, icon: e.icon })
+                        .map(|e| PrismItem { category: e.category, title: e.title.as_str(), subtitle: e.subtitle.as_str(), icon: e.icon })
                         .collect();
                     let sel = if items.is_empty() { 0 } else { self.prism_selected.min(items.len() - 1) };
                     self.a11y_scratch.clear();
@@ -3895,6 +4035,11 @@ impl CompositorCore {
 
         // 2. Bottom Telemetry Rail Dock.
         let (date_month, date_day) = self.telemetry.date_parts();
+        let extra_owned = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
+        let extra_views: Vec<DockAppView<'_>> = extra_owned
+            .iter()
+            .map(|(_, name, running, focused)| DockAppView { name: name.as_str(), running: *running, focused: *focused })
+            .collect();
         let dock_state = build_dock_state_from(
             &self.windows,
             &self.telemetry,
@@ -3905,6 +4050,7 @@ impl CompositorCore {
             None,
             date_month,
             date_day,
+            &extra_views,
         );
         let dl = layout_dock(out.width, out.height, &dock_state);
         if !dl.dock.is_empty() {
@@ -3930,6 +4076,26 @@ impl CompositorCore {
                         .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
                 );
                 self.a11y_targets.push((nid, A11yTarget::DockApp(i)));
+            }
+            for i in 0..dl.extra_count.min(extra_views.len()) {
+                let r = dl.extra_apps[i];
+                if r.is_empty() {
+                    continue;
+                }
+                let app = extra_views[i];
+                let val = if app.focused {
+                    "Focused"
+                } else if app.running {
+                    "Running"
+                } else {
+                    "Installed"
+                };
+                let nid = self.a11y.push(
+                    A11yNode::new(dock_id, Role::Button, app.name, val, r)
+                        .with_state(if app.focused { STATE_SELECTED } else { 0 })
+                        .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+                );
+                self.a11y_targets.push((nid, A11yTarget::DockExtraApp(i)));
             }
             if !dl.clock.is_empty() {
                 let nid = self.a11y.push(
@@ -4107,7 +4273,7 @@ impl CompositorCore {
                         break;
                     };
                     let nid = self.a11y.push(
-                        A11yNode::new(dlg_id, Role::ListItem, e.title, e.subtitle, lr)
+                        A11yNode::new(dlg_id, Role::ListItem, e.title.as_str(), e.subtitle.as_str(), lr)
                             .with_state(if idx == sel { STATE_SELECTED } else { 0 })
                             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
                     );
@@ -4145,6 +4311,11 @@ impl CompositorCore {
     fn primary_dock_layout(&self) -> Option<DockLayout> {
         let p = self.primary_output()?;
         let (mo, day) = self.telemetry.date_parts();
+        let extra_owned = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
+        let extra_views: Vec<DockAppView<'_>> = extra_owned
+            .iter()
+            .map(|(_, name, running, focused)| DockAppView { name: name.as_str(), running: *running, focused: *focused })
+            .collect();
         let state = build_dock_state_from(
             &self.windows,
             &self.telemetry,
@@ -4155,12 +4326,17 @@ impl CompositorCore {
             self.pressed_dock.filter(|pr| self.hovered_dock == Some(*pr)),
             mo,
             day,
+            &extra_views,
         );
         let mut dl = layout_dock(p.width, p.height, &state);
         if p.x != 0 || p.y != 0 {
             dl.dock.x += p.x;
             dl.dock.y += p.y;
             for r in &mut dl.apps {
+                r.x += p.x;
+                r.y += p.y;
+            }
+            for r in dl.extra_apps.iter_mut().take(dl.extra_count) {
                 r.x += p.x;
                 r.y += p.y;
             }
@@ -4268,6 +4444,50 @@ fn format_uptime_label(uptime_secs: u64) -> String {
     }
 }
 
+/// Collect up to [`MAX_DOCK_EXTRA_APPS`] dynamic installed or running non-builtin
+/// applications as `(app_id, display_name, running, focused)`.
+fn collect_dock_extra_apps(
+    windows: &[WindowState],
+    installed: &[OwnedInstalledApp],
+    prism_open: bool,
+) -> Vec<(String, String, bool, bool)> {
+    let mut out: Vec<(String, String, bool, bool)> = Vec::new();
+    for app in installed {
+        if out.len() >= MAX_DOCK_EXTRA_APPS {
+            break;
+        }
+        let mut running = false;
+        let mut focused = false;
+        for w in windows {
+            if !w.visible || w.role == SurfaceRole::Login {
+                continue;
+            }
+            if w.app_id.eq_ignore_ascii_case(&app.app_id) {
+                running = true;
+                if w.focused && w.tile != Tile::Minimized && !prism_open {
+                    focused = true;
+                }
+            }
+        }
+        out.push((app.app_id.clone(), app.name.clone(), running, focused));
+    }
+    for w in windows {
+        if out.len() >= MAX_DOCK_EXTRA_APPS {
+            break;
+        }
+        if !w.visible || w.role == SurfaceRole::Login || w.app_id.is_empty() || dock_slot_for_app(&w.app_id).is_some() {
+            continue;
+        }
+        if out.iter().any(|(id, _, _, _)| id.eq_ignore_ascii_case(&w.app_id)) {
+            continue;
+        }
+        let focused = w.focused && w.tile != Tile::Minimized && !prism_open;
+        let name = if w.title.is_empty() { w.app_id.clone() } else { w.title.clone() };
+        out.push((w.app_id.clone(), name, true, focused));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_dock_state_from<'a>(
     windows: &[WindowState],
@@ -4279,6 +4499,7 @@ fn build_dock_state_from<'a>(
     pressed: Option<DockHover>,
     date_month: &'a str,
     date_day: &'a str,
+    extra_apps: &'a [DockAppView<'a>],
 ) -> DockState<'a> {
     let mut running = [prism_open, false, false, false];
     let mut focused_app = if prism_open { Some(0) } else { None };
@@ -4308,6 +4529,7 @@ fn build_dock_state_from<'a>(
         audio_muted: telemetry.audio_muted,
         active_grants: telemetry.active_grants.max(grants_len as u32),
         shield_open: cap_popover_open,
+        extra_apps,
     }
 }
 
@@ -5163,5 +5385,184 @@ mod tests {
         let hash_b = render_once();
         assert_ne!(hash_a, 0);
         assert_eq!(hash_a, hash_b, "compositor render must be bit-deterministic");
+    }
+
+    #[test]
+    fn dynamic_pkgstore_apps_appear_in_prism_dock_and_a11y_and_bound_untrusted_input() {
+        let mut c = test_core();
+
+        // Untrusted input validation: reserved IDs, invalid IDs, duplicates, and >MAX_INSTALLED_APPS
+        // entries are cleanly filtered/bounded without panic.
+        let mut batch = vec![
+            OwnedInstalledApp { app_id: String::from("terminal"), name: String::from("Fake Term"), version: String::from("9") },
+            OwnedInstalledApp { app_id: String::from("../evil"), name: String::from("Evil"), version: String::from("1") },
+            OwnedInstalledApp { app_id: String::from("notepad"), name: String::from("Silica Notepad"), version: String::from("0.2.0") },
+            OwnedInstalledApp { app_id: String::from("notepad"), name: String::from("Duplicate"), version: String::from("0.3.0") },
+            OwnedInstalledApp { app_id: String::from("servo"), name: String::from("Servo"), version: String::from("0.9.0") },
+        ];
+        for i in 0..40 {
+            batch.push(OwnedInstalledApp { app_id: format!("app-{i}"), name: format!("App {i}"), version: String::from("1.0") });
+        }
+        c.set_installed_apps(batch);
+        assert_eq!(c.installed_apps().len(), MAX_INSTALLED_APPS);
+        assert_eq!(c.installed_apps()[0].app_id, "notepad");
+        assert_eq!(c.installed_apps()[1].app_id, "servo");
+        assert!(!c.installed_apps().iter().any(|a| a.app_id == "terminal" || a.app_id == "../evil"));
+
+        // Trim to 2 installed apps and test Command Prism search + launch.
+        c.set_installed_apps(vec![
+            OwnedInstalledApp { app_id: String::from("notepad"), name: String::from("Silica Notepad"), version: String::from("0.2.0") },
+            OwnedInstalledApp { app_id: String::from("servo"), name: String::from("Servo"), version: String::from("0.9.0") },
+        ]);
+        c.handle_key(hid::KEY_LALT, true, 1_000);
+        c.handle_key(hid::KEY_SPACE, true, 1_000);
+        c.handle_key(hid::KEY_LALT, false, 1_100);
+        assert!(c.is_prism_open());
+        c.handle_key(hid::KEY_A + 13, true, 1_200); // 'n'
+        c.handle_key(hid::KEY_A + 14, true, 1_300); // 'o'
+        c.handle_key(hid::KEY_A + 19, true, 1_400); // 't'
+        assert_eq!(c.prism_query(), "not");
+        let act = c.handle_key(hid::KEY_ENTER, true, 1_500);
+        assert_eq!(act.launch_app.as_deref(), Some("notepad"));
+
+        // Dock & A11y expose dynamic installed apps without any hardcoded browser slot.
+        let mut fb = vec![0u32; 1280 * 800];
+        let _ = c.compose_output(0, &mut fb, 1280, false, |_, _, _, _| false);
+        let nodes = c.a11y_tree().nodes();
+        let servo_node = nodes
+            .iter()
+            .find(|n| n.role == Role::Button && n.name == "Servo" && n.value == "Installed")
+            .expect("Servo dynamic dock button must be present in A11y tree");
+        let servo_id = servo_node.id;
+        let a11y_act = c.perform_a11y_action(servo_id, A11yAction::Activate, 2_000).unwrap();
+        assert_eq!(a11y_act.launch_app.as_deref(), Some("servo"));
+
+        // Once running, clicking the Dock tile minimizes and restores the dynamic app window.
+        let ws = c.create_surface("Servo", "servo", SurfaceRole::Normal, 800, 560).unwrap();
+        c.attach_surface(ws, 800, 560, 800);
+        c.commit_surface(ws, &[]);
+        assert_eq!(c.focused_window_id(), Some(ws));
+        let dl = c.primary_dock_layout().unwrap();
+        assert_eq!(dl.extra_count, 2);
+        let r = dl.extra_apps[1];
+        let _ = click_left(&mut c, r.x + (r.w as i32) / 2, r.y + (r.h as i32) / 2, 3_000);
+        assert_eq!(c.window(ws).unwrap().tile, Tile::Minimized);
+        let _ = click_left(&mut c, r.x + (r.w as i32) / 2, r.y + (r.h as i32) / 2, 4_000);
+        assert_eq!(c.window(ws).unwrap().tile, Tile::Floating);
+        assert_eq!(c.focused_window_id(), Some(ws));
+    }
+
+    #[test]
+    fn set_installed_apps_rejects_surface_only_caller_at_dispatch_scoped() {
+        use silica_idl_rt::{Array, Caller, CapList, Header, NoCap, Status, encode_request};
+        use silica_protocols::ui::compositor::{
+            self as comp_proto, CapGrantInfo, CaptureFrameReply, CreateSurfaceReply, DisplaysReply, Error as CompError, InjectInputReply,
+            InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply, SetInstalledAppsRequest,
+            SetLockedReply, SetTelemetryReply, SetThemeReply, Stats as WireStats, StatsReply, Telemetry as WireTelemetry,
+            Theme as WireTheme,
+        };
+
+        struct DummyServer {
+            called: usize,
+        }
+
+        impl comp_proto::Server<NoCap> for DummyServer {
+            fn create_surface(
+                &mut self,
+                _title: &str,
+                _app_id: &str,
+                _role: SurfaceRole,
+                _width: u32,
+                _height: u32,
+            ) -> Result<CreateSurfaceReply<NoCap>, CompError> {
+                Err(CompError::TooManySurfaces)
+            }
+            fn displays<'a>(&'a mut self) -> DisplaysReply<'a> {
+                DisplaysReply { displays: Array::new(&[]), theme: WireTheme::DaylightQuartz }
+            }
+            fn set_theme(&mut self, _theme: WireTheme) -> Result<SetThemeReply, CompError> {
+                Ok(SetThemeReply {})
+            }
+            fn set_telemetry<'a>(
+                &'a mut self,
+                _telemetry: WireTelemetry<'a>,
+                _grants: Array<'a, CapGrantInfo<'a>>,
+            ) -> Result<SetTelemetryReply, CompError> {
+                Ok(SetTelemetryReply {})
+            }
+            fn set_locked(&mut self, _locked: bool) -> Result<SetLockedReply, CompError> {
+                Ok(SetLockedReply {})
+            }
+            fn stats(&mut self) -> StatsReply {
+                StatsReply {
+                    stats: WireStats {
+                        frames_rendered: 0,
+                        idle_wakeups: 0,
+                        last_frame_us: 0,
+                        damage_pixels: 0,
+                        open_surfaces: 0,
+                        theme: WireTheme::DaylightQuartz,
+                        locked: false,
+                    },
+                }
+            }
+            fn capture_frame(&mut self, _output: u32, _pixels: NoCap) -> Result<CaptureFrameReply, CompError> {
+                Err(CompError::NoDisplay)
+            }
+            fn open_a11y(&mut self) -> Result<OpenA11yReply<NoCap>, CompError> {
+                Err(CompError::Unsupported)
+            }
+            fn poll_shell_action<'a>(&'a mut self, _events: Option<NoCap>) -> PollShellActionReply<'a> {
+                PollShellActionReply { launch_app: "", revoke_grant_id: 0, lock_requested: false, toggle_theme: false }
+            }
+            fn inject_input(&mut self, _kind: u32, _code: u32, _a: i32, _b: i32) -> Result<InjectInputReply, CompError> {
+                Ok(InjectInputReply {})
+            }
+            fn poll_audio_action(&mut self) -> PollAudioActionReply {
+                PollAudioActionReply { volume_pct: u32::MAX, mute_action: 0 }
+            }
+            fn set_installed_apps<'a>(&'a mut self, _apps: Array<'a, InstalledAppInfo<'a>>) -> Result<SetInstalledAppsReply, CompError> {
+                self.called += 1;
+                Ok(SetInstalledAppsReply {})
+            }
+        }
+
+        // Encode a valid `SetInstalledAppsRequest` wire message.
+        let entry = InstalledAppInfo { app_id: "notepad", name: "Notepad", version: "0.2.0" };
+        let req = SetInstalledAppsRequest { apps: Array::new(core::slice::from_ref(&entry)) };
+        let mut req_buf = [0u8; 512];
+        let mut req_caps = CapList::<NoCap>::new();
+        let req_len = encode_request(&mut req_buf, &mut req_caps, SetInstalledAppsRequest::ORDINAL, comp_proto::VERSION, req).unwrap();
+
+        let mut srv = DummyServer { called: 0 };
+        let mut reply_buf = [0u8; 256];
+
+        // Attack: a `surface`-only client attempts `set_installed_apps` -> must fail closed.
+        let mut reply_caps = CapList::<NoCap>::new();
+        let n = comp_proto::dispatch_scoped(
+            &mut srv,
+            Caller::new(comp_proto::scope::SURFACE),
+            &req_buf[..req_len],
+            CapList::new(),
+            &mut reply_buf[..],
+            &mut reply_caps,
+        );
+        let hdr = Header::decode(&reply_buf[..n]).expect("reply header");
+        assert_eq!(hdr.status, Status::PermissionDenied);
+        assert_eq!(srv.called, 0, "surface-only caller must never reach set_installed_apps");
+
+        // Authorized: a `shell`-scoped caller (sessiond) succeeds.
+        let mut reply_caps = CapList::<NoCap>::new();
+        let n = comp_proto::dispatch_scoped(
+            &mut srv,
+            Caller::new(comp_proto::scope::SHELL),
+            &req_buf[..req_len],
+            CapList::new(),
+            &mut reply_buf[..],
+            &mut reply_caps,
+        );
+        let hdr = Header::decode(&reply_buf[..n]).expect("reply header");
+        assert_eq!(hdr.status, Status::Ok);
+        assert_eq!(srv.called, 1);
     }
 }
