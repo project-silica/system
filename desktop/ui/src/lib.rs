@@ -34,9 +34,8 @@ mod tests {
     use crate::blur::{BackdropCache, BlurScratch, blur_region_2x, draw_glass_panel};
     use crate::chrome::{
         CapGrantView, DockState, LoginFocus, LoginInteraction, PrismItem, WINDOW_HEADER_H, WindowHeaderButton, WindowHeaderOpts,
-        draw_audio_popover, draw_cap_popover, draw_cap_popover_scrollable, draw_clock_popover, draw_command_prism, draw_command_prism_hits,
-        draw_dock, draw_login_card, draw_login_card_v2, draw_network_popover, draw_window_header, draw_window_header_v2, layout_dock,
-        render_wallpaper,
+        draw_audio_popover, draw_cap_popover_scrollable, draw_clock_popover, draw_command_prism_hits, draw_dock, draw_login_card_v3,
+        draw_network_popover, draw_window_header_v2, layout_dock, render_wallpaper,
     };
     use crate::draw::{Icon, draw_icon, draw_pill, draw_shadow, fill_rounded_rect, fill_rounded_rect_bordered, stroke_rounded_rect};
     use crate::font::{
@@ -124,20 +123,6 @@ mod tests {
     }
 
     #[test]
-    fn canvas_copy_to_mmio_writes_exact_dirty_rect() {
-        let mut pixels = vec![Color::rgb(0x10, 0x20, 0x30).to_bgra_u32(); 16 * 16];
-        let mut canvas = Canvas::new(&mut pixels, 16, 16, 16);
-        let mark = Color::rgb(0xAA, 0xBB, 0xCC);
-        canvas.fill_rect(Rect::new(4, 3, 5, 4), mark);
-
-        let mmio = silica_shm::mmio::Mmio::test_region(16 * 16 * 4);
-        canvas.copy_to_mmio(&mmio, 16, Rect::new(4, 3, 5, 4));
-        assert_eq!(mmio.read32((3 * 16 + 4) * 4), mark.to_bgra_u32());
-        assert_eq!(mmio.read32((6 * 16 + 8) * 4), mark.to_bgra_u32());
-        assert_eq!(mmio.read32(0), 0); // Outside dirty rect untouched
-    }
-
-    #[test]
     fn truetype_rasterizer_ascii_numerals_kerning_and_lru() {
         for family in [FontFamily::Sans, FontFamily::Mono] {
             let face = bundled_face(family).expect("bundled font must parse");
@@ -218,23 +203,32 @@ mod tests {
                 draw_dock(&mut canvas, &mut atlas, th, &dock_layout, &dock_state, &mut a11y);
 
                 let win1 = Rect::new(48, 48, 520, 68);
-                let hits1 = draw_window_header(
+                let hits1 = draw_window_header_v2(
                     &mut canvas,
                     &mut atlas,
                     th,
                     win1,
-                    "Files",
-                    Some(("Encrypted · Synced", true)),
-                    &["Home", "Documents", "Snapshots"],
-                    0,
-                    true,
+                    &WindowHeaderOpts {
+                        title: "Files",
+                        badge: Some(("Encrypted · Synced", true)),
+                        tabs: &["Home", "Documents", "Snapshots"],
+                        active_tab: 0,
+                        focused: true,
+                        ..Default::default()
+                    },
                     &mut a11y,
                 );
                 assert_eq!(hits1.tabs.len(), 3);
 
                 let win2 = Rect::new(600, 48, 480, 36);
-                let _hits2 =
-                    draw_window_header(&mut canvas, &mut atlas, th, win2, "Terminal", Some(("local", false)), &[], 0, false, &mut a11y);
+                let _hits2 = draw_window_header_v2(
+                    &mut canvas,
+                    &mut atlas,
+                    th,
+                    win2,
+                    &WindowHeaderOpts { title: "Terminal", badge: Some(("local", false)), ..Default::default() },
+                    &mut a11y,
+                );
 
                 verify_within_bounds(&a11y, viewport).expect("desktop chrome within viewport");
                 for parent in [0u32, 1, 10, 14, 15] {
@@ -254,7 +248,7 @@ mod tests {
             {
                 let mut canvas = Canvas::new(&mut buf, w, h, w);
                 let mut a11y = A11yTree::new();
-                draw_command_prism(&mut canvas, &mut atlas, th, w, h, "term", &items, 0, &mut a11y);
+                draw_command_prism_hits(&mut canvas, &mut atlas, th, w, h, "term", &items, 0, &mut a11y);
                 verify_within_bounds(&a11y, viewport).expect("command prism within viewport");
                 verify_no_sibling_overlap(&a11y, 0).expect("prism root");
                 verify_no_sibling_overlap(&a11y, 1).expect("prism dialog children");
@@ -265,9 +259,19 @@ mod tests {
             {
                 let mut canvas = Canvas::new(&mut buf, w, h, w);
                 let mut a11y = A11yTree::new();
+                let mut sb = ScrollbarState::new(0, 0);
                 let dock_layout = layout_dock(w, h, &DockState::default());
-                let pop =
-                    draw_cap_popover(&mut canvas, &mut atlas, th, dock_layout.shield.x, dock_layout.dock.y, &grants, Some(0), &mut a11y);
+                let pop = draw_cap_popover_scrollable(
+                    &mut canvas,
+                    &mut atlas,
+                    th,
+                    dock_layout.shield.x,
+                    dock_layout.dock.y,
+                    &grants,
+                    Some(0),
+                    &mut sb,
+                    &mut a11y,
+                );
                 assert_eq!(pop.revoke_buttons.len(), 2);
                 verify_within_bounds(&a11y, viewport).expect("popover within viewport");
                 verify_no_sibling_overlap(&a11y, 1).expect("popover children");
@@ -277,7 +281,7 @@ mod tests {
             {
                 let mut canvas = Canvas::new(&mut buf, w, h, w);
                 let mut a11y = A11yTree::new();
-                let hits = draw_login_card(
+                let hits = draw_login_card_v3(
                     &mut canvas,
                     &mut atlas,
                     theme(ThemeKind::DarkPrism),
@@ -290,6 +294,9 @@ mod tests {
                     true,
                     None,
                     true,
+                    LoginInteraction::default(),
+                    LoginFocus::Passphrase,
+                    false,
                     &mut a11y,
                 );
                 assert!(hits.card.contains(hits.pass_input.x + 4, hits.pass_input.y + 4));
@@ -314,16 +321,19 @@ mod tests {
         let files_win = Rect::new(64, 56, 560, 480);
         fill_rounded_rect(&mut canvas, files_win, 8.0, th.surface_primary);
         let files_hdr = Rect::new(files_win.x, files_win.y, files_win.w, 68);
-        draw_window_header(
+        draw_window_header_v2(
             &mut canvas,
             &mut atlas,
             th,
             files_hdr,
-            "Files",
-            Some(("Encrypted · Synced", true)),
-            &["Home", "Documents", "Snapshots"],
-            0,
-            true,
+            &WindowHeaderOpts {
+                title: "Files",
+                badge: Some(("Encrypted · Synced", true)),
+                tabs: &["Home", "Documents", "Snapshots"],
+                active_tab: 0,
+                focused: true,
+                ..Default::default()
+            },
             &mut a11y,
         );
         let file_rows = [
@@ -347,7 +357,14 @@ mod tests {
         let term_win = Rect::new(664, 96, 552, 420);
         fill_rounded_rect(&mut canvas, term_win, 8.0, th.surface_terminal);
         let term_hdr = Rect::new(term_win.x, term_win.y, term_win.w, 36);
-        draw_window_header(&mut canvas, &mut atlas, th, term_hdr, "Terminal", Some(("local", false)), &[], 0, false, &mut a11y);
+        draw_window_header_v2(
+            &mut canvas,
+            &mut atlas,
+            th,
+            term_hdr,
+            &WindowHeaderOpts { title: "Terminal", badge: Some(("local", false)), ..Default::default() },
+            &mut a11y,
+        );
         let lines = [
             "silica@workstation:~$ status --capabilities",
             "  compositor   60 fps | 0 idle wakeups/60s | AVX2 WC",
@@ -392,7 +409,7 @@ mod tests {
                     icon: Icon::Settings,
                 },
             ];
-            draw_command_prism(&mut canvas, &mut atlas, th, w, h, "term", &items, 0, &mut a11y);
+            draw_command_prism_hits(&mut canvas, &mut atlas, th, w, h, "term", &items, 0, &mut a11y);
         }
 
         if with_popover {
@@ -401,7 +418,18 @@ mod tests {
                 CapGrantView { grant_id: 2, app_name: "Terminal", scope_label: "console.Terminal:local", revocable: true },
                 CapGrantView { grant_id: 3, app_name: "Audio Mixer", scope_label: "audio.Mixer:play", revocable: false },
             ];
-            draw_cap_popover(&mut canvas, &mut atlas, th, dock_layout.shield.x, dock_layout.dock.y, &grants, Some(0), &mut a11y);
+            let mut sb = ScrollbarState::new(0, 0);
+            draw_cap_popover_scrollable(
+                &mut canvas,
+                &mut atlas,
+                th,
+                dock_layout.shield.x,
+                dock_layout.dock.y,
+                &grants,
+                Some(0),
+                &mut sb,
+                &mut a11y,
+            );
         }
 
         buf
@@ -428,7 +456,7 @@ mod tests {
             let mut canvas = Canvas::new(&mut login, w, h, w);
             let mut atlas = GlyphAtlas::new();
             let mut a11y = A11yTree::new();
-            draw_login_card(
+            draw_login_card_v3(
                 &mut canvas,
                 &mut atlas,
                 &DARK_PRISM,
@@ -441,6 +469,9 @@ mod tests {
                 true,
                 None,
                 true,
+                LoginInteraction::default(),
+                LoginFocus::Passphrase,
+                false,
                 &mut a11y,
             );
         }
@@ -741,7 +772,7 @@ mod tests {
         {
             let mut c = Canvas::new(&mut buf, 800, 600, 800);
             let mut a11y_ok = A11yTree::new();
-            let h_ok = draw_login_card_v2(
+            let h_ok = draw_login_card_v3(
                 &mut c,
                 &mut atlas,
                 &DARK_PRISM,
@@ -756,10 +787,11 @@ mod tests {
                 true,
                 LoginInteraction::default(),
                 LoginFocus::Passphrase,
+                false,
                 &mut a11y_ok,
             );
             let mut a11y_err = A11yTree::new();
-            let h_err = draw_login_card_v2(
+            let h_err = draw_login_card_v3(
                 &mut c,
                 &mut atlas,
                 &DARK_PRISM,
@@ -774,6 +806,7 @@ mod tests {
                 true,
                 LoginInteraction::default(),
                 LoginFocus::Submit,
+                false,
                 &mut a11y_err,
             );
             assert_eq!(h_ok.card, h_err.card, "login card must not resize when error appears");
@@ -811,5 +844,83 @@ mod tests {
                 Some((&mut atlas, "VeryLongPillLabel", th.text_primary)),
             );
         }
+    }
+
+    #[test]
+    fn renderer_hot_path_correctness_and_throughput() {
+        let (w, h) = (1280u32, 800u32);
+        let px_count = (w * h) as usize;
+        let mut dst = vec![Color::rgb(0x40, 0x70, 0xA0).to_bgra_u32(); px_count];
+        let mut src_opaque = vec![Color::rgb(0xC0, 0x80, 0x30).to_bgra_u32(); px_count];
+        let mut src_mixed = vec![Color::rgba(0xC0, 0x80, 0x30, 128).to_bgra_u32(); px_count];
+        for i in (0..px_count).step_by(3) {
+            src_opaque[i] = Color::rgb((i & 0xFF) as u8, ((i >> 4) & 0xFF) as u8, 0x90).to_bgra_u32();
+            src_mixed[i] = Color::rgba((i & 0xFF) as u8, 0x40, 0x90, 255).to_bgra_u32();
+        }
+        let full = Rect::new(0, 0, w, h);
+        let fill_col = Color::rgb(0x22, 0x33, 0x44);
+        let blend_col = Color::rgba(0xF0, 0xE8, 0xE0, 180);
+
+        // Verify bit-exactness of blend_rect against blend_pixel_linear for all 256 gray levels + translucent dst.
+        let mut ref_buf: Vec<u32> = (0u32..512)
+            .map(|i| {
+                if i < 256 {
+                    0xFF00_0000 | (i << 16) | (((i * 3) & 0xFF) << 8) | ((255 - i) & 0xFF)
+                } else {
+                    ((i - 256) << 24) | 0x0044_88CC
+                }
+            })
+            .collect();
+        let mut fast_buf = ref_buf.clone();
+        for p in &mut ref_buf {
+            *p = blend_pixel_linear(*p, blend_col, 255);
+        }
+        {
+            let mut c = Canvas::new(&mut fast_buf, 64, 8, 64);
+            c.blend_rect(Rect::new(0, 0, 64, 8), blend_col);
+        }
+        assert_eq!(fast_buf, ref_buf, "blend_rect must be bit-exact with blend_pixel_linear");
+
+        // Measure 30 frames of each hot path in release mode.
+        let iters = 30u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut c = Canvas::new(&mut dst, w, h, w);
+            c.fill_rect(full, fill_col);
+        }
+        let fill_us = t0.elapsed().as_micros() / u128::from(iters);
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut c = Canvas::new(&mut dst, w, h, w);
+            c.blend_rect(full, blend_col);
+        }
+        let blend_us = t1.elapsed().as_micros() / u128::from(iters);
+
+        let t2 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut c = Canvas::new(&mut dst, w, h, w);
+            c.blit_bgra(&src_opaque, w, h, w, 0, 0);
+        }
+        let blit_opaque_us = t2.elapsed().as_micros() / u128::from(iters);
+
+        let t3 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut c = Canvas::new(&mut dst, w, h, w);
+            c.blit_bgra(&src_mixed, w, h, w, 0, 0);
+        }
+        let blit_mixed_us = t3.elapsed().as_micros() / u128::from(iters);
+
+        let t4 = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut c = Canvas::new(&mut dst, w, h, w);
+            fill_rounded_rect(&mut c, Rect::new(40, 40, 1200, 720), 12.0, blend_col);
+        }
+        let rrect_us = t4.elapsed().as_micros() / u128::from(iters);
+
+        std::eprintln!(
+            "silica-ui 1280x800 per-frame: fill={fill_us}us blend={blend_us}us blit_opaque={blit_opaque_us}us blit_mixed={blit_mixed_us}us rounded_rect={rrect_us}us (sink={:#x})",
+            dst[0]
+        );
     }
 }

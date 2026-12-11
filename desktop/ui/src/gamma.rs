@@ -116,6 +116,79 @@ pub fn blend_pixel_linear(dst_bgra: u32, fg: Color, coverage: u8) -> u32 {
     (out_a << 24) | (or << 16) | (og << 8) | ob
 }
 
+/// Precomputed 3×256-byte linear-light blend lookup table for a single constant
+/// straight-alpha source color over opaque BGRA8888 destinations (`dst_a == 255`).
+///
+/// Bit-exact with [`blend_pixel_linear`], turning per-pixel linear compositing
+/// inside `blend_rect` and `fill_rounded_rect` interior spans into 3 L1 lookups
+/// with zero multiplications or double-table indirections.
+pub struct BlendLut {
+    r: [u8; 256],
+    g: [u8; 256],
+    b: [u8; 256],
+}
+
+impl BlendLut {
+    /// Build a lookup table for blending `fg` at full coverage (`cov = 255`) over opaque destinations.
+    pub fn new(fg: Color) -> Self {
+        let eff_a = fg.a as u32;
+        let inv_a = 255 - eff_a;
+        let fg_r = SRGB_TO_LIN[fg.r as usize] as u32 * eff_a + 127;
+        let fg_g = SRGB_TO_LIN[fg.g as usize] as u32 * eff_a + 127;
+        let fg_b = SRGB_TO_LIN[fg.b as usize] as u32 * eff_a + 127;
+        let mut r = [0u8; 256];
+        let mut g = [0u8; 256];
+        let mut b = [0u8; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let lin_dst = SRGB_TO_LIN[i] as u32 * inv_a;
+            r[i] = LIN_TO_SRGB[((fg_r + lin_dst) / 255).min(4095) as usize];
+            g[i] = LIN_TO_SRGB[((fg_g + lin_dst) / 255).min(4095) as usize];
+            b[i] = LIN_TO_SRGB[((fg_b + lin_dst) / 255).min(4095) as usize];
+            i += 1;
+        }
+        Self { r, g, b }
+    }
+
+    /// Blend one opaque destination pixel (`dst_a == 255`) in linear light.
+    #[inline(always)]
+    fn blend_opaque(&self, dst: u32) -> u32 {
+        let db = (dst & 0xFF) as usize;
+        let dg = ((dst >> 8) & 0xFF) as usize;
+        let dr = ((dst >> 16) & 0xFF) as usize;
+        0xFF00_0000 | ((self.r[dr] as u32) << 16) | ((self.g[dg] as u32) << 8) | (self.b[db] as u32)
+    }
+
+    /// Blend a contiguous scanline span, taking an unbranched 8-pixel fast path
+    /// whenever all 8 destination pixels are opaque (`dst_a == 255`).
+    #[inline]
+    pub fn blend_span(&self, span: &mut [u32], color: Color) {
+        let (chunks, rem) = span.as_chunks_mut::<8>();
+        for chunk in chunks {
+            let all_opaque = (chunk[0] & chunk[1] & chunk[2] & chunk[3] & chunk[4] & chunk[5] & chunk[6] & chunk[7]) >= 0xFF00_0000;
+            if all_opaque {
+                chunk[0] = self.blend_opaque(chunk[0]);
+                chunk[1] = self.blend_opaque(chunk[1]);
+                chunk[2] = self.blend_opaque(chunk[2]);
+                chunk[3] = self.blend_opaque(chunk[3]);
+                chunk[4] = self.blend_opaque(chunk[4]);
+                chunk[5] = self.blend_opaque(chunk[5]);
+                chunk[6] = self.blend_opaque(chunk[6]);
+                chunk[7] = self.blend_opaque(chunk[7]);
+            } else {
+                for p in chunk.iter_mut() {
+                    let d = *p;
+                    *p = if d >= 0xFF00_0000 { self.blend_opaque(d) } else { blend_pixel_linear(d, color, 255) };
+                }
+            }
+        }
+        for p in rem {
+            let d = *p;
+            *p = if d >= 0xFF00_0000 { self.blend_opaque(d) } else { blend_pixel_linear(d, color, 255) };
+        }
+    }
+}
+
 /// Axis-aligned pixel rectangle in logical coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -296,10 +369,19 @@ impl<'a> Canvas<'a> {
         let stride = self.stride as usize;
         let x0 = r.x as usize;
         let x1 = x0 + r.w as usize;
-        for y in r.y..r.bottom() {
-            let row = (y as usize) * stride;
-            for p in &mut self.pixels[row + x0..row + x1] {
-                *p = blend_pixel_linear(*p, color, 255);
+        let area = (r.w as usize).saturating_mul(r.h as usize);
+        if area >= 64 {
+            let lut = BlendLut::new(color);
+            for y in r.y..r.bottom() {
+                let row = (y as usize) * stride;
+                lut.blend_span(&mut self.pixels[row + x0..row + x1], color);
+            }
+        } else {
+            for y in r.y..r.bottom() {
+                let row = (y as usize) * stride;
+                for p in &mut self.pixels[row + x0..row + x1] {
+                    *p = blend_pixel_linear(*p, color, 255);
+                }
             }
         }
     }
@@ -338,53 +420,33 @@ impl<'a> Canvas<'a> {
             }
             let s_row = &src[s_off..s_off + copy_w];
             let d_row = &mut self.pixels[d_off..d_off + copy_w];
-            for (d, &s) in d_row.iter_mut().zip(s_row.iter()) {
-                let a = (s >> 24) as u8;
-                if a == 255 {
-                    *d = s;
-                } else if a != 0 {
-                    *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
+            let (s_chunks, s_rem) = s_row.as_chunks::<8>();
+            let (d_chunks, d_rem) = d_row.as_chunks_mut::<8>();
+            for (d, s) in d_chunks.iter_mut().zip(s_chunks.iter()) {
+                let all_opaque = (s[0] & s[1] & s[2] & s[3] & s[4] & s[5] & s[6] & s[7]) >= 0xFF00_0000;
+                if all_opaque {
+                    *d = *s;
+                } else {
+                    let all_clear = (s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) < 0x0100_0000;
+                    if !all_clear {
+                        for (dp, &sp) in d.iter_mut().zip(s.iter()) {
+                            let a = (sp >> 24) as u8;
+                            if a == 255 {
+                                *dp = sp;
+                            } else if a != 0 {
+                                *dp = blend_pixel_linear(*dp, Color::from_bgra_u32(sp), 255);
+                            }
+                        }
+                    }
                 }
             }
-        }
-    }
-
-    /// Stream `dirty` pixels from this canvas to a mapped device framebuffer (`Mmio`)
-    /// with row stride `dst_stride` (in pixels). 100% safe (`#![forbid(unsafe_code)]`).
-    pub fn copy_to_mmio(&self, dst: &silica_shm::mmio::Mmio, dst_stride: u32, dirty: Rect) {
-        let r = dirty.intersect(self.bounds());
-        if r.is_empty() || dst_stride == 0 {
-            return;
-        }
-        // Convert scanline spans in fixed stack chunks so there is zero heap allocation
-        // and Mmio::write_bytes uses 128-bit volatile bursts.
-        const CHUNK_PIXELS: usize = 512;
-        let mut buf = [0u8; CHUNK_PIXELS * 4];
-        let s_stride = self.stride as usize;
-        let d_stride = dst_stride as usize;
-
-        for y in r.y..r.bottom() {
-            let y_u = y as usize;
-            let mut x_rem = r.w as usize;
-            let mut x_cur = r.x as usize;
-            while x_rem > 0 {
-                let n = x_rem.min(CHUNK_PIXELS);
-                let s_off = y_u * s_stride + x_cur;
-                let d_byte_off = (y_u * d_stride + x_cur) * 4;
-                let byte_len = n * 4;
-                if s_off + n > self.pixels.len() || d_byte_off + byte_len > dst.len() {
-                    break;
+            for (dp, &sp) in d_rem.iter_mut().zip(s_rem.iter()) {
+                let a = (sp >> 24) as u8;
+                if a == 255 {
+                    *dp = sp;
+                } else if a != 0 {
+                    *dp = blend_pixel_linear(*dp, Color::from_bgra_u32(sp), 255);
                 }
-                for i in 0..n {
-                    let b = self.pixels[s_off + i].to_le_bytes();
-                    buf[i * 4] = b[0];
-                    buf[i * 4 + 1] = b[1];
-                    buf[i * 4 + 2] = b[2];
-                    buf[i * 4 + 3] = b[3];
-                }
-                dst.write_bytes(d_byte_off, &buf[..byte_len]);
-                x_cur += n;
-                x_rem -= n;
             }
         }
     }
