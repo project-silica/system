@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 libsys = { workspace = true }
 silica-idl-rt = { workspace = true }
+silica-shm = { workspace = true }
 
 [lints]
 workspace = true

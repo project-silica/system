@@ -553,6 +553,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-native"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-rt",
+ "silica-shm",
+]
+
+[[package]]
 name = "silica-net"
 version = "0.0.0"
 dependencies = [
@@ -611,6 +620,7 @@ version = "0.0.0"
 dependencies = [
  "libsys",
  "silica-idl-rt",
+ "silica-shm",
 ]
 
 [[package]]
@@ -618,11 +628,17 @@ name = "silica-sdk"
 version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
+ "silica-native",
  "silica-pkg",
  "silica-protocols",
  "silica-rt",
+ "silica-shm",
  "silica-ui",
 ]
+
+[[package]]
+name = "silica-shm"
+version = "0.0.0"
 
 [[package]]
 name = "silica-tls"
@@ -638,7 +654,7 @@ version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
  "silica-protocols",
- "silica-rt",
+ "silica-shm",
  "ttf-parser",
 ]
 

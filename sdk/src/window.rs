@@ -22,8 +22,9 @@ use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{Theme, ThemeKind, theme};
 
+use crate::Surface;
 use crate::grants::Grants;
-use crate::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, Surface, SurfaceSpec, answer_a11y};
+use crate::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
 pub use crate::surface::{MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, surface_frame_bits, tile_from_configure_flags};
 use silica_idl_rt::CapList;
 use silica_rt::ipc::Handle;

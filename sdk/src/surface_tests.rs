@@ -1,0 +1,397 @@
+//! [`Surface`] against a compositor built to fail: a fake runtime
+//! ([`Mock`]) whose channels reach an in-process compositor that can exit
+//! (`peer_gone`), revoke the surface, refuse sizes, and write a ring that
+//! announces more records than it holds. Every case checks that the
+//! surface neither hangs nor draws into the buffer on screen, and reports
+//! what the kernel would have told it.
+
+extern crate std;
+
+use super::*;
+use alloc::vec;
+use core::cell::RefCell;
+use silica_idl_rt::{Capability, Inline, MAX_MESSAGE, Transport, TransportError};
+use silica_protocols::ui::compositor::{CapGrantInfo, DisplayInfo, Telemetry, Theme};
+use silica_protocols::ui::events::UiEvent;
+use silica_protocols::ui::surface::{Configure, Tile};
+use silica_shm::mmio::Mmio;
+use silica_shm::ring;
+
+use crate::platform::{Grant, Platform};
+
+/// A capability the fake runtime hands out: plain, a lent ring, or lent pixels (their address).
+#[derive(Debug)]
+enum MockCap {
+    /// An endpoint or notification (its kernel object type).
+    Plain(&'static str),
+    Ring(Mmio),
+    Pixels(usize),
+}
+
+impl Capability for MockCap {
+    fn object_type(&self) -> Option<&str> {
+        Some(match self {
+            MockCap::Plain(ty) => ty,
+            MockCap::Ring(_) | MockCap::Pixels(_) => "Frame",
+        })
+    }
+}
+
+#[derive(Default)]
+struct World {
+    /// What every call fails with (the compositor exited, or revoked us).
+    fail: Option<TransportError>,
+    /// Size of the first configure.
+    configure: (u32, u32),
+    /// Sizes `attach` refuses above.
+    max: Option<(u32, u32)>,
+    /// The event ring the client lent.
+    ring: Option<Mmio>,
+    /// Sizes attached, in order.
+    attached: Vec<(u32, u32)>,
+    front: Option<usize>,
+    back: Option<usize>,
+    /// Address of the buffer on screen.
+    shown: Option<usize>,
+    commits: Vec<u32>,
+    acked: Vec<u64>,
+}
+
+std::thread_local! {
+    static WORLD: RefCell<World> = RefCell::new(World { configure: (800, 600), ..World::default() });
+}
+
+fn world<R>(f: impl FnOnce(&mut World) -> R) -> R {
+    WORLD.with(|w| f(&mut w.borrow_mut()))
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Compositor,
+    Surface,
+}
+
+struct MockChan(Target);
+
+impl Transport<MockCap> for MockChan {
+    type Message = Inline;
+
+    fn message() -> Inline {
+        Inline([0; MAX_MESSAGE])
+    }
+
+    fn call(
+        &mut self,
+        message: &mut [u8],
+        len: usize,
+        caps: CapList<MockCap>,
+        reply_caps: &mut CapList<MockCap>,
+    ) -> Result<usize, TransportError> {
+        let req = message[..len].to_vec();
+        WORLD.with(|w| {
+            let mut w = w.borrow_mut();
+            if let Some(e) = w.fail {
+                return Err(e);
+            }
+            Ok(match self.0 {
+                Target::Compositor => compositor::dispatch(&mut *w, &req, caps, message, reply_caps),
+                Target::Surface => surface::dispatch(&mut *w, &req, caps, message, reply_caps),
+            })
+        })
+    }
+}
+
+struct Pixels(Vec<u32>);
+
+enum Mock {}
+
+impl Platform for Mock {
+    type Handle = MockCap;
+    type Cap = u64;
+    type Chan = MockChan;
+    type Shared = Mmio;
+    type Pixels = Pixels;
+
+    fn channel(_: u64) -> MockChan {
+        MockChan(Target::Compositor)
+    }
+    fn channel_owned(_: MockCap) -> MockChan {
+        MockChan(Target::Surface)
+    }
+    fn cap(_: &MockCap) -> u64 {
+        1
+    }
+    fn derive(_: u64, grant: Grant, _: u64) -> Option<MockCap> {
+        Some(MockCap::Plain(match grant {
+            Grant::Call => "Endpoint",
+            Grant::Signal => "Notification",
+        }))
+    }
+    fn revoke(_: &MockCap) {}
+    fn events() -> u64 {
+        10
+    }
+    fn shared(bits: u8) -> Option<Mmio> {
+        Some(Mmio::test_region(1 << bits))
+    }
+    fn region(mem: &Mmio) -> Mmio {
+        *mem
+    }
+    fn lend_shared(mem: &Mmio) -> Option<MockCap> {
+        Some(MockCap::Ring(*mem))
+    }
+    fn pixels(bits: u8) -> Option<Pixels> {
+        Some(Pixels(vec![0; (1usize << bits) / 4]))
+    }
+    fn lend_pixels(mem: &Pixels) -> Option<MockCap> {
+        Some(MockCap::Pixels(mem.0.as_ptr() as usize))
+    }
+    fn pixel_words(mem: &mut Pixels) -> &mut [u32] {
+        &mut mem.0
+    }
+}
+
+fn mem_of(cap: &MockCap) -> usize {
+    match cap {
+        MockCap::Pixels(addr) => *addr,
+        _ => 0,
+    }
+}
+
+impl surface::Server<MockCap> for World {
+    fn attach(&mut self, pixels: MockCap, width: u32, height: u32, _stride: u32) -> Result<surface::AttachReply, surface::Error> {
+        if self.max.is_some_and(|(mw, mh)| width > mw || height > mh) {
+            return Err(surface::Error::InvalidSize);
+        }
+        self.attached.push((width, height));
+        self.front = Some(mem_of(&pixels));
+        self.back = None;
+        self.shown = None;
+        Ok(surface::AttachReply {})
+    }
+    fn attach_back(&mut self, pixels: MockCap) -> Result<surface::AttachBackReply, surface::Error> {
+        self.back = Some(mem_of(&pixels));
+        Ok(surface::AttachBackReply {})
+    }
+    fn commit<'a>(&'a mut self, _: Array<'a, WireRect>, _: Option<MockCap>, buffer: u32) -> Result<surface::CommitReply, surface::Error> {
+        self.shown = if buffer == 0 { self.front } else { self.back };
+        self.commits.push(buffer);
+        Ok(surface::CommitReply {})
+    }
+    fn set_title<'a>(&'a mut self, _: &'a str, _: &'a str) -> Result<surface::SetTitleReply, surface::Error> {
+        Ok(surface::SetTitleReply {})
+    }
+    fn set_glass_regions<'a>(&'a mut self, _: Array<'a, WireRect>) -> Result<surface::SetGlassRegionsReply, surface::Error> {
+        Ok(surface::SetGlassRegionsReply {})
+    }
+    fn attach_events(&mut self, ring: MockCap, _: MockCap) -> Result<surface::AttachEventsReply, surface::Error> {
+        let MockCap::Ring(region) = ring else { return Err(surface::Error::BadMemory) };
+        self.ring = Some(region);
+        let (width, height) = self.configure;
+        let configure =
+            Configure { serial: 7, width, height, scale_pct: 100, focused: true, dark_theme: false, tile: Tile::Floating, closed: false };
+        Ok(surface::AttachEventsReply { configure })
+    }
+    fn ack_configure(&mut self, serial: u64) -> Result<surface::AckConfigureReply, surface::Error> {
+        self.acked.push(serial);
+        Ok(surface::AckConfigureReply {})
+    }
+    fn request_action(&mut self, _: Tile, _: bool) -> Result<surface::RequestActionReply, surface::Error> {
+        Ok(surface::RequestActionReply {})
+    }
+    fn set_a11y(&mut self, _: MockCap) -> Result<surface::SetA11yReply, surface::Error> {
+        Ok(surface::SetA11yReply {})
+    }
+    fn set_cursor(&mut self, _: Cursor) -> Result<surface::SetCursorReply, surface::Error> {
+        Ok(surface::SetCursorReply {})
+    }
+    fn clipboard_set<'a>(&'a mut self, _: &'a str) -> Result<surface::ClipboardSetReply, surface::Error> {
+        Ok(surface::ClipboardSetReply {})
+    }
+    fn clipboard_get<'a>(&'a mut self) -> Result<surface::ClipboardGetReply<'a>, surface::Error> {
+        Err(surface::Error::Denied)
+    }
+}
+
+impl compositor::Server<MockCap> for World {
+    fn create_surface<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: &'a str,
+        _: SurfaceRole,
+        _: u32,
+        _: u32,
+    ) -> Result<compositor::CreateSurfaceReply<MockCap>, compositor::Error> {
+        Ok(compositor::CreateSurfaceReply { surface: MockCap::Plain("Endpoint"), surface_id: 1 })
+    }
+    fn displays<'a>(&'a mut self) -> compositor::DisplaysReply<'a> {
+        const NONE: [DisplayInfo; 0] = [];
+        compositor::DisplaysReply { displays: Array::new(&NONE), theme: Theme::DaylightQuartz }
+    }
+    fn set_theme(&mut self, _: Theme) -> Result<compositor::SetThemeReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn set_telemetry<'a>(
+        &'a mut self,
+        _: Telemetry<'a>,
+        _: Array<'a, CapGrantInfo<'a>>,
+    ) -> Result<compositor::SetTelemetryReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn set_locked(&mut self, _: bool) -> Result<compositor::SetLockedReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn stats(&mut self) -> compositor::StatsReply {
+        let stats = compositor::Stats {
+            frames_rendered: 0,
+            idle_wakeups: 0,
+            last_frame_us: 0,
+            damage_pixels: 0,
+            open_surfaces: 0,
+            theme: Theme::DaylightQuartz,
+            locked: false,
+        };
+        compositor::StatsReply { stats }
+    }
+    fn capture_frame(&mut self, _: u32, _: MockCap) -> Result<compositor::CaptureFrameReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn open_a11y(&mut self) -> Result<compositor::OpenA11yReply<MockCap>, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn poll_shell_action<'a>(&'a mut self, _: Option<MockCap>) -> compositor::PollShellActionReply<'a> {
+        compositor::PollShellActionReply { launch_app: "", revoke_grant_id: 0, lock_requested: false, toggle_theme: false }
+    }
+    fn inject_input(&mut self, _: u32, _: u32, _: i32, _: i32) -> Result<compositor::InjectInputReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn set_installed_apps<'a>(
+        &'a mut self,
+        _: Array<'a, compositor::InstalledAppInfo<'a>>,
+    ) -> Result<compositor::SetInstalledAppsReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn poll_audio_action(&mut self) -> compositor::PollAudioActionReply {
+        compositor::PollAudioActionReply { volume_pct: 0, mute_action: 0 }
+    }
+}
+
+fn spec() -> SurfaceSpec {
+    SurfaceSpec {
+        title: String::from("t"),
+        app_id: String::from("t"),
+        role: SurfaceRole::Normal,
+        min_width: 100,
+        min_height: 80,
+        glass_height: 0,
+    }
+}
+
+fn connected() -> Surface<Mock> {
+    let mut s = Surface::<Mock>::on(0, spec(), 640, 480);
+    assert!(s.connect(None));
+    s
+}
+
+/// Queue `ev` on the ring the client lent, as the compositor does.
+fn send(ev: UiEvent) {
+    let ring = world(|w| w.ring).expect("ring lent");
+    let mut p = ring::Producer::<RECORD_SIZE>::new(ring, UI_EVENT_RING_CAP).expect("ring");
+    p.push(&ev.encode()).expect("room");
+}
+
+fn drawing_addr(s: &mut Surface<Mock>) -> usize {
+    s.frame().map(|(words, _, _)| words.as_ptr() as usize).expect("connected")
+}
+
+#[test]
+fn the_first_configure_sizes_the_buffers_which_are_lent_once() {
+    let s = connected();
+    assert_eq!((s.width(), s.height()), (800, 600));
+    assert_eq!(world(|w| w.attached.clone()), [(800, 600)], "no buffers at the requested 640x480 first");
+    assert_eq!(world(|w| w.acked.clone()), [7]);
+}
+
+#[test]
+fn frames_are_drawn_into_the_buffer_not_on_screen() {
+    let mut s = connected();
+    for _ in 0..4 {
+        let drawing = drawing_addr(&mut s);
+        assert_ne!(Some(drawing), world(|w| w.shown), "drawing into the buffer the compositor shows");
+        assert!(s.commit(&[]));
+        assert_eq!(world(|w| w.shown), Some(drawing), "the committed buffer is the one drawn");
+    }
+    assert_eq!(world(|w| w.commits.clone()), [1, 0, 1, 0]);
+}
+
+#[test]
+fn a_compositor_that_exits_mid_resize_is_reported_not_waited_for() {
+    let mut s = connected();
+    send(UiEvent::Configure { width: 1024, height: 768, flags: 1 });
+    world(|w| w.fail = Some(TransportError::PeerGone));
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    assert!(!s.is_connected());
+    assert_eq!(s.lost(), Some(Lost::PeerGone));
+    assert!(s.frame().is_none(), "no buffer to draw into without a compositor");
+    assert!(!s.commit(&[]));
+
+    // A new compositor comes up (`SIG_COMPOSITOR_RESTART`): connect again.
+    world(|w| w.fail = None);
+    assert!(s.connect(None));
+    assert_eq!(s.lost(), None);
+}
+
+#[test]
+fn a_revoked_surface_is_reported_as_revoked() {
+    let mut s = connected();
+    world(|w| w.fail = Some(TransportError::Revoked));
+    assert!(!s.commit(&[]));
+    assert_eq!(s.lost(), Some(Lost::Revoked));
+    assert!(!s.connect(None));
+    assert_eq!(s.lost(), Some(Lost::Revoked));
+}
+
+#[test]
+fn a_refused_size_keeps_the_old_one() {
+    let mut s = connected();
+    world(|w| w.max = Some((900, 700)));
+    assert!(!s.resize(1600, 1200));
+    assert!(s.is_connected());
+    assert_eq!((s.width(), s.height()), (800, 600));
+    assert_eq!(world(|w| w.attached.last().copied()), Some((800, 600)), "the old size lent again");
+    assert!(drawing_addr(&mut s) != 0);
+}
+
+#[test]
+fn a_ring_announcing_more_than_it_holds_is_skipped_not_trusted() {
+    let mut s = connected();
+    send(UiEvent::Focus { focused: false });
+    // The compositor claims a thousand records in a ring of 128.
+    let ring = world(|w| w.ring).expect("ring");
+    let tail = ring.read32(0);
+    ring.write32(0, tail.wrapping_add(1000));
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    assert!(out.is_empty(), "records read from a broken ring: {out:?}");
+    assert!(s.is_connected());
+
+    // Once the producer writes sense again, events flow.
+    send(UiEvent::Theme { dark: true });
+    s.poll_events(&mut out);
+    assert_eq!(out, [UiEvent::Theme { dark: true }]);
+    assert!(s.dark_theme());
+}
+
+#[test]
+fn configure_events_carry_the_size_actually_attached() {
+    let mut s = connected();
+    send(UiEvent::Configure { width: 20, height: 20, flags: 0b10 });
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    // Below the minimum: raised to it, and the application is told so.
+    assert_eq!(out, [UiEvent::Configure { width: 100, height: 80, flags: 0b10 }]);
+    assert_eq!((s.width(), s.height()), (100, 80));
+    assert!(!s.focused());
+    assert!(s.dark_theme());
+}

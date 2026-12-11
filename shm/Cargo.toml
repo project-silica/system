@@ -1,0 +1,12 @@
+[package]
+name = "silica-shm"
+description = "Memory two programs share, or a program shares with a device: checked volatile access (`Mmio`) and single-producer rings, for every Silica runtime."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
