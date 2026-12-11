@@ -21,7 +21,9 @@ use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DECREMENT, ACTION_FOCUS, ACTION_INCREMENT, Action as A11yAction, Role,
     STATE_CHECKED, STATE_DISABLED, STATE_FOCUSED, STATE_SELECTED,
 };
-use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
+use silica_ui::chrome::{
+    WINDOW_HEADER_TABBED_H, WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2,
+};
 use silica_ui::draw::{Icon, draw_icon, draw_pill, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
 use silica_ui::gamma::{Canvas, Rect};
@@ -1508,7 +1510,7 @@ impl SettingsApp {
         };
         let mut hdr_a11y = A11yTree::new();
         let hdr_hits = draw_window_header_v2(&mut canvas, &mut self.atlas, th, header_rect, &opts, &mut hdr_a11y);
-        self.reparent_header_a11y(win_id, &hdr_a11y);
+        self.reparent_header_a11y(win_id, &hdr_a11y, hdr_hits.a11y);
 
         for (idx, &tr) in hdr_hits.tabs.iter().enumerate() {
             if let Some(tab) = SettingsTab::from_index(idx) {
@@ -1631,7 +1633,8 @@ impl SettingsApp {
     }
 
     /// Re-parent nodes emitted by `draw_window_header_v2` under `win_id` and register A11y targets.
-    fn reparent_header_a11y(&mut self, win_id: u32, hdr_tree: &A11yTree) {
+    /// Window controls are recognised by the IDs the header drew them with, never by name.
+    fn reparent_header_a11y(&mut self, win_id: u32, hdr_tree: &A11yTree, controls: WindowHeaderA11yIds) {
         let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(hdr_tree.nodes().len());
         let mut tab_idx = 0usize;
         for src in hdr_tree.nodes() {
@@ -1640,12 +1643,12 @@ impl SettingsApp {
             } else {
                 id_map.iter().find(|&&(old, _)| old == src.parent).map_or(win_id, |&(_, new_id)| new_id)
             };
-            let target = match src.role {
-                Role::Button if src.name == "Minimize Window" => Some(ControlTarget::WindowMinimize),
-                Role::Button if src.name == "Tile Window" => Some(ControlTarget::WindowSplit),
-                Role::Button if src.name == "Expand Window" || src.name == "Restore Window" => Some(ControlTarget::WindowExpand),
-                Role::Button if src.name == "Close Window" => Some(ControlTarget::WindowClose),
-                Role::Tab => {
+            let target = match (controls.control(src.id), src.role) {
+                (Some(WindowHeaderButton::Minimize), _) => Some(ControlTarget::WindowMinimize),
+                (Some(WindowHeaderButton::Split), _) => Some(ControlTarget::WindowSplit),
+                (Some(WindowHeaderButton::Expand), _) => Some(ControlTarget::WindowExpand),
+                (Some(WindowHeaderButton::Close), _) => Some(ControlTarget::WindowClose),
+                (None, Role::Tab) => {
                     let t = SettingsTab::from_index(tab_idx).map(ControlTarget::Tab);
                     tab_idx += 1;
                     t

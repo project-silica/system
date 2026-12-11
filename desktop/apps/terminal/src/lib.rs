@@ -22,11 +22,14 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use console_grid::Grid;
+use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_protocols::ui::surface::Cursor;
 use silica_rt::text::printable;
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_FOCUS, ACTION_SCROLL_DOWN, ACTION_SCROLL_UP, Role, STATE_FOCUSED};
-use silica_ui::chrome::{WINDOW_HEADER_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
+use silica_ui::chrome::{
+    WINDOW_HEADER_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2, graft_header_a11y,
+};
 use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text, measure_text, x_for_char_index};
 use silica_ui::gamma::{Canvas, Rect};
@@ -713,6 +716,25 @@ impl TerminalState {
         self.scroll_offset = 0;
         self.clear_selection();
         self.sync_grid();
+    }
+
+    /// What `silica.ui.A11y::perform` of `action` on `node` asks for. Window
+    /// controls are the nodes whose IDs the header recorded in `hits.a11y`;
+    /// node names are never consulted.
+    pub fn perform_a11y(&mut self, node: u32, action: A11yAction, hits: &WindowHeaderHits) -> Result<TerminalAction, A11yError> {
+        match action {
+            A11yAction::Focus => Ok(TerminalAction::Redraw),
+            A11yAction::ScrollUp => Ok(if self.scroll_up(3) { TerminalAction::Redraw } else { TerminalAction::None }),
+            A11yAction::ScrollDown => Ok(if self.scroll_down(3) { TerminalAction::Redraw } else { TerminalAction::None }),
+            A11yAction::Activate => match hits.a11y.control(node) {
+                Some(WindowHeaderButton::Minimize) => Ok(TerminalAction::RequestMinimize),
+                Some(WindowHeaderButton::Split) => Ok(TerminalAction::RequestSplit),
+                Some(WindowHeaderButton::Expand) => Ok(TerminalAction::RequestExpand),
+                Some(WindowHeaderButton::Close) => Ok(TerminalAction::RequestClose),
+                None => Err(A11yError::UnsupportedAction),
+            },
+            _ => Err(A11yError::UnsupportedAction),
+        }
     }
 
     /// Scroll upward into history by `lines` visual rows. Returns `true` if offset changed.
@@ -1673,7 +1695,7 @@ impl TerminalState {
             pressed_btn: self.pressed_header_btn,
         };
         let mut hdr_a11y = A11yTree::new();
-        let hits = draw_window_header_v2(canvas, atlas, th, header_rect, &opts, &mut hdr_a11y);
+        let mut hits = draw_window_header_v2(canvas, atlas, th, header_rect, &opts, &mut hdr_a11y);
         self.header_hits = hits.clone();
 
         // 3. Render Tier-2 high-contrast ink terminal pane (`theme.surface_terminal` in BOTH themes).
@@ -1899,17 +1921,7 @@ impl TerminalState {
                 .with_state(if focused { STATE_FOCUSED } else { 0 })
                 .with_actions(ACTION_FOCUS),
         );
-        let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(hdr_a11y.nodes().len());
-        for node in hdr_a11y.nodes() {
-            let mapped_parent =
-                if node.parent == 0 { win_id } else { id_map.iter().find(|&&(old, _)| old == node.parent).map_or(win_id, |&(_, new)| new) };
-            let new_id = a11y.push(
-                A11yNode::new(mapped_parent, node.role, node.name.clone(), node.value.clone(), node.bounds)
-                    .with_state(node.state_flags)
-                    .with_actions(node.actions),
-            );
-            id_map.push((node.id, new_id));
-        }
+        graft_header_a11y(a11y, win_id, &hdr_a11y, &mut hits);
         if !pane_rect.is_empty() {
             a11y.push(
                 A11yNode::new(win_id, Role::Terminal, "Terminal Output", self.a11y_terminal_summary(), pane_rect)
@@ -2066,6 +2078,34 @@ mod tests {
         assert!(term.scrollback().is_empty());
 
         assert_eq!(term.execute_line("exit", &mut prov), TerminalAction::RequestClose);
+    }
+
+    #[test]
+    fn window_controls_are_found_by_id_in_the_rendered_tree() {
+        let mut term = TerminalState::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        // Output a program controls, named like a window control.
+        term.push_line("Close Window", LineKind::Normal);
+        term.sync_grid();
+        let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        let mut atlas = GlyphAtlas::new();
+        let mut a11y = A11yTree::new();
+        let hits = {
+            let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            term.render(&mut c, &mut atlas, ThemeKind::DarkPrism, true, &mut a11y)
+        };
+
+        // Every control ID names the button it stands for in the tree the compositor reads.
+        for (id, name) in [(hits.a11y.minimize, "Minimize Window"), (hits.a11y.split, "Tile Window"), (hits.a11y.close, "Close Window")] {
+            assert_eq!(a11y.find(id).map(|n| n.name.as_str()), Some(name));
+        }
+        assert_eq!(term.perform_a11y(hits.a11y.close, A11yAction::Activate, &hits), Ok(TerminalAction::RequestClose));
+        assert_eq!(term.perform_a11y(hits.a11y.minimize, A11yAction::Activate, &hits), Ok(TerminalAction::RequestMinimize));
+
+        // No other node in the tree is a window control.
+        let controls = [hits.a11y.minimize, hits.a11y.split, hits.a11y.expand, hits.a11y.close];
+        for node in a11y.nodes().iter().filter(|n| !controls.contains(&n.id)) {
+            assert_eq!(term.perform_a11y(node.id, A11yAction::Activate, &hits), Err(A11yError::UnsupportedAction), "{}", node.name);
+        }
     }
 
     #[test]

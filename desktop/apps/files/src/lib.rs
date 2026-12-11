@@ -21,7 +21,9 @@ use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action, Role, STATE_DISABLED, STATE_FOCUSED,
     STATE_SELECTED,
 };
-use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
+use silica_ui::chrome::{
+    WINDOW_HEADER_TABBED_H, WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2,
+};
 use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text, draw_text_truncated, measure_text, x_for_char_index};
 use silica_ui::gamma::{Canvas, Rect};
@@ -2102,8 +2104,9 @@ impl FilesState {
         };
         let mut hdr_a11y = A11yTree::new();
         let hdr_hits = draw_window_header_v2(canvas, atlas, th, hdr_rect, &opts, &mut hdr_a11y);
+        let controls = hdr_hits.a11y;
         self.hits.header = hdr_hits;
-        self.merge_header_a11y(a11y, win_id, &hdr_a11y);
+        self.merge_header_a11y(a11y, win_id, &hdr_a11y, controls);
 
         // 2. Crisp Tier-2 workspace body below the header.
         if h <= hdr_h + 8 {
@@ -2157,7 +2160,8 @@ impl FilesState {
         stroke_rounded_rect(canvas, full, corner_r, 1.0, border_col);
     }
 
-    fn merge_header_a11y(&mut self, dst: &mut A11yTree, win_id: u32, hdr_tree: &A11yTree) {
+    /// Window controls are recognised by the IDs the header drew them with, never by name.
+    fn merge_header_a11y(&mut self, dst: &mut A11yTree, win_id: u32, hdr_tree: &A11yTree, controls: WindowHeaderA11yIds) {
         let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(hdr_tree.nodes().len());
         let mut tab_idx = 0usize;
         for src in hdr_tree.nodes() {
@@ -2172,14 +2176,12 @@ impl FilesState {
             let new_id = dst.push(new_node);
             id_map.push((src.id, new_id));
 
-            match src.role {
-                Role::Button if src.name == "Minimize Window" => self.a11y_targets.push((new_id, A11yTarget::WindowMinimize)),
-                Role::Button if src.name == "Tile Window" => self.a11y_targets.push((new_id, A11yTarget::WindowTile)),
-                Role::Button if src.name == "Expand Window" || src.name == "Restore Window" => {
-                    self.a11y_targets.push((new_id, A11yTarget::WindowExpand))
-                }
-                Role::Button if src.name == "Close Window" => self.a11y_targets.push((new_id, A11yTarget::WindowClose)),
-                Role::Tab => {
+            match (controls.control(src.id), src.role) {
+                (Some(WindowHeaderButton::Minimize), _) => self.a11y_targets.push((new_id, A11yTarget::WindowMinimize)),
+                (Some(WindowHeaderButton::Split), _) => self.a11y_targets.push((new_id, A11yTarget::WindowTile)),
+                (Some(WindowHeaderButton::Expand), _) => self.a11y_targets.push((new_id, A11yTarget::WindowExpand)),
+                (Some(WindowHeaderButton::Close), _) => self.a11y_targets.push((new_id, A11yTarget::WindowClose)),
+                (None, Role::Tab) => {
                     self.a11y_targets.push((new_id, A11yTarget::Tab(tab_idx)));
                     tab_idx += 1;
                 }

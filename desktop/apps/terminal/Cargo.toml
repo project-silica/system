@@ -21,6 +21,7 @@ console-grid = { path = "../../../console/grid" }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
 silica-rt = { workspace = true }
+silica-sdk = { workspace = true }
 silica-ui = { workspace = true }
 
 [lints]

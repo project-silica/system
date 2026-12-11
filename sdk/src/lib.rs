@@ -6,6 +6,10 @@
 //! - [`entry!`]: declares the native program entry point (wraps `silica_rt::main!`).
 //! - [`Grants`]: typed accessors over `slots::FIRST_GRANT + n` matching the exact
 //!   canonical capability layout `sessiond` mints from `silica-app.toml`.
+//! - [`Surface`]: the `silica.ui.Surface` client contract with no event loop
+//!   or chrome policy (create, lend two buffers, follow configure, commit,
+//!   learn compositor loss from the kernel), for programs that run their own
+//!   loop; [`surface::answer_a11y`] serves their `silica.ui.A11y` tree.
 //! - [`App`] & [`AppWindow`] & [`run_app`]: managed `silica.ui.Surface` creation,
 //!   12 px translucent rounded Silica window chrome with hover/press window
 //!   controls, release-before-grow framebuffer resizing (up to `3840x2160`),
@@ -61,6 +65,7 @@
 extern crate alloc;
 
 pub mod grants;
+pub mod surface;
 pub mod window;
 
 pub use silica_idl_rt as idl;
@@ -76,6 +81,7 @@ pub use silica_protocols::ui::surface::Tile;
 pub use silica_ui::a11y::A11yTree;
 pub use silica_ui::gamma::{Canvas, Rect};
 pub use silica_ui::tokens::{Theme, ThemeKind};
+pub use surface::{Lost, Surface, SurfaceSpec};
 pub use window::{
     App, AppWindow, DEFAULT_HEADER_HEIGHT, EventCtx, HeaderAction, HeaderControl, HeaderState, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH,
     MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH, RenderCtx, TABBED_HEADER_HEIGHT, WINDOW_CORNER_RADIUS, WindowConfig, WindowError,
