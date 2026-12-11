@@ -18,7 +18,7 @@ use silica_idl_rt::{Array, CallError, CapList, Capability, Header, Status, Trans
 use silica_protocols::paging::PART_BYTES;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, SurfaceRole};
-use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
+use silica_protocols::ui::events::{EVENT_RING_VERSION, EVENT_RING_VERSION_V1, RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
 use silica_shm::ring;
 
@@ -229,6 +229,8 @@ pub struct Surface<P: Platform> {
     lost: Option<Lost>,
     width: u32,
     height: u32,
+    scale_pct: u32,
+    ring_version: u32,
     focused: bool,
     dark_theme: bool,
     tile: Tile,
@@ -262,6 +264,8 @@ impl<P: Platform> Surface<P> {
             lost: None,
             width: 0,
             height: 0,
+            scale_pct: 100,
+            ring_version: EVENT_RING_VERSION_V1,
             focused: true,
             dark_theme: false,
             tile: Tile::Floating,
@@ -316,6 +320,21 @@ impl<P: Platform> Surface<P> {
     /// Current height in pixels.
     pub const fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Current HiDPI scale percentage from the compositor (`100` = 1.0x, `200` = 2.0x).
+    pub const fn scale_pct(&self) -> u32 {
+        self.scale_pct
+    }
+
+    /// Current HiDPI scale factor (`scale_pct / 100.0`).
+    pub fn scale_factor(&self) -> f32 {
+        (self.scale_pct.clamp(100, 400) as f32) / 100.0
+    }
+
+    /// Negotiated `UiEvent` ring record format version (`1` or `2`).
+    pub const fn ring_version(&self) -> u32 {
+        self.ring_version
     }
 
     /// Whether the window holds keyboard focus.
@@ -394,8 +413,20 @@ impl<P: Platform> Surface<P> {
         let Some(event_ring_mem) = P::shared(12) else { return false };
         let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
         let Some(ev_note) = P::derive(P::events(), Grant::Signal, self.event_signal) else { return false };
-        let Ok(att) = surf.attach_events(ring_cap, ev_note) else { return false };
+        let att = match surf.attach_events(ring_cap, ev_note, EVENT_RING_VERSION) {
+            Ok(a) => a,
+            Err(CallError::Transport(TransportError::UnknownField)) => {
+                // Older v3 compositor does not know trailing `ring_version`: retry with 0 (omitted on wire).
+                let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
+                let Some(ev_note) = P::derive(P::events(), Grant::Signal, self.event_signal) else { return false };
+                let Ok(a) = surf.attach_events(ring_cap, ev_note, 0) else { return false };
+                a
+            }
+            Err(_) => return false,
+        };
         let cfg = att.configure;
+        self.ring_version = if att.ring_version == 0 { EVENT_RING_VERSION_V1 } else { att.ring_version };
+        self.scale_pct = if cfg.scale_pct == 0 { 100 } else { cfg.scale_pct.clamp(100, 400) };
         self.focused = cfg.focused;
         self.dark_theme = cfg.dark_theme;
         self.tile = cfg.tile;
@@ -521,14 +552,23 @@ impl<P: Platform> Surface<P> {
         }
         for ev in &mut out[start..] {
             match *ev {
-                UiEvent::Configure { width, height, flags } => {
+                UiEvent::Configure { width, height, flags, serial, scale_pct } => {
                     self.focused = flags & 1 != 0;
                     self.dark_theme = flags & 2 != 0;
                     self.tile = tile_from_configure_flags(flags);
+                    if scale_pct != 0 {
+                        self.scale_pct = u32::from(scale_pct).clamp(100, 400);
+                    }
                     if width > 0 && height > 0 {
                         self.resize(width, height);
                     }
-                    *ev = UiEvent::Configure { width: self.width, height: self.height, flags };
+                    if serial != 0
+                        && let Some(conn) = self.conn.as_mut()
+                    {
+                        let r = conn.surface.ack_configure(u64::from(serial));
+                        self.note(r);
+                    }
+                    *ev = UiEvent::Configure { width: self.width, height: self.height, flags, serial, scale_pct: self.scale_pct as u16 };
                 }
                 UiEvent::Focus { focused } => self.focused = focused,
                 UiEvent::Theme { dark } => self.dark_theme = dark,

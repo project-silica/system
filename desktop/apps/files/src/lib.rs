@@ -1287,7 +1287,20 @@ impl FilesState {
     /// Handle one decoded [`UiEvent`] at monotonic timestamp `now_ns` (enables accurate 400 ms double-click).
     pub fn handle_event_at(&mut self, ev: UiEvent, now_ns: u64) -> (bool, FilesCommand) {
         match ev {
-            UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch),
+            UiEvent::Key { usage, pressed: true, mods, ch, .. } => self.handle_key(usage, mods, ch),
+            UiEvent::Text { .. } => {
+                if let Some(s) = ev.text_str() {
+                    let mut dirty = false;
+                    for c in s.chars() {
+                        if !c.is_control() {
+                            let (d, _) = self.handle_key(0, 0, c as u32);
+                            dirty |= d;
+                        }
+                    }
+                    return (dirty, FilesCommand::None);
+                }
+                (false, FilesCommand::None)
+            }
             UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y),
             UiEvent::PointerButton { button: 1, pressed: true, x, y, mods } => self.handle_left_down(x, y, now_ns, mods),
             UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => self.handle_left_up(x, y),
@@ -2980,18 +2993,19 @@ mod tests {
         assert_eq!(state.status_pill(), ("No Volume", false));
 
         // Ctrl+Tab cycles forward through all three horizontal tabs.
-        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::SwitchTab(1));
         assert_eq!(state.active_tab_name(), "Documents");
 
-        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::SwitchTab(2));
         assert_eq!(state.active_tab_name(), "USB Drive");
 
         // Ctrl+Shift+Tab cycles backward.
-        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, mods: MOD_CTRL | MOD_SHIFT, ch: 0 });
+        let (dirty, cmd) =
+            state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, repeat: false, mods: MOD_CTRL | MOD_SHIFT, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::SwitchTab(1));
 
@@ -3034,7 +3048,7 @@ mod tests {
         assert!(state.table_scrollbar().is_visible());
         assert_eq!(state.scroll_row(), 0);
 
-        let (dirty, _) = state.handle_event(UiEvent::PointerWheel { dx: 0, dy: -2, mods: 0 });
+        let (dirty, _) = state.handle_event(UiEvent::PointerWheel { dx: 0, dy: -2, dx_120: 0, dy_120: -240, mods: 0 });
         assert!(dirty);
         let scrolled = state.scroll_row();
         assert!(scrolled > 0, "wheel down must scroll table");
@@ -3060,7 +3074,7 @@ mod tests {
         let at_bottom = state.editor().scroll_lines;
         assert!(at_bottom > 0);
 
-        let (dirty, _) = state.handle_event(UiEvent::PointerWheel { dx: 0, dy: 4, mods: 0 });
+        let (dirty, _) = state.handle_event(UiEvent::PointerWheel { dx: 0, dy: 4, dx_120: 0, dy_120: 480, mods: 0 });
         assert!(dirty);
         let scrolled_up = state.editor().scroll_lines;
         assert!(scrolled_up < at_bottom, "wheel up must scroll editor upward");
@@ -3135,35 +3149,35 @@ mod tests {
         assert_eq!(state.editor().selected_text(), "Silica");
 
         // Ctrl+C copies selection via ClipboardSet
-        let (_, copy_cmd) = state.handle_event(UiEvent::Key { usage: KEY_C, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (_, copy_cmd) = state.handle_event(UiEvent::Key { usage: KEY_C, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert_eq!(copy_cmd, FilesCommand::ClipboardSet(String::from("Silica")));
 
         // Ctrl+X cuts selection & marks dirty
-        let (dirty, cut_cmd) = state.handle_event(UiEvent::Key { usage: KEY_X, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (dirty, cut_cmd) = state.handle_event(UiEvent::Key { usage: KEY_X, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cut_cmd, FilesCommand::ClipboardSet(String::from("Silica")));
         assert_eq!(state.editor().content, "Hello \nSecond line");
         assert!(state.editor().dirty);
 
         // Ctrl+V emits ClipboardGet and paste_text inserts cleanly
-        let (_, paste_cmd) = state.handle_event(UiEvent::Key { usage: KEY_V, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (_, paste_cmd) = state.handle_event(UiEvent::Key { usage: KEY_V, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert_eq!(paste_cmd, FilesCommand::ClipboardGet);
         assert!(state.paste_text("OS"));
         assert_eq!(state.editor().content, "Hello OS\nSecond line");
 
         // First Esc shows non-destructive unsaved-changes banner instead of discarding edits!
-        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, mods: 0, ch: 0 });
+        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert!(dirty);
         assert_eq!(state.mode(), ViewMode::Editor);
         assert!(state.has_pending_discard());
 
         // Second Esc confirms discard cleanly
-        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, mods: 0, ch: 0 });
+        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert!(dirty);
         assert_eq!(state.mode(), ViewMode::Table);
 
         // Ctrl+N picks free name "notes-2.txt" because "notes.txt" already exists!
-        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_N, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_N, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(state.editor().filename, "notes-2.txt");
 
@@ -3171,9 +3185,9 @@ mod tests {
         state.open_editor_read_only("big.bin", "preview", "Read-only: binary file contains NUL bytes");
         assert!(!state.editor().is_writable());
         assert_eq!(state.status_pill(), ("Read-only", false));
-        let (edited, _) = state.handle_event(UiEvent::Key { usage: 0, pressed: true, mods: 0, ch: 'A' as u32 });
+        let (edited, _) = state.handle_event(UiEvent::Key { usage: 0, pressed: true, repeat: false, mods: 0, ch: 'A' as u32 });
         assert!(!edited);
-        let (_, save_cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (_, save_cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert_eq!(save_cmd, FilesCommand::None);
     }
 
@@ -3186,15 +3200,15 @@ mod tests {
         assert!(state.entries()[0].is_dir);
 
         // Press Enter on directory -> emits OpenDir.
-        let (_, cmd) = state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, mods: 0, ch: 0 });
+        let (_, cmd) = state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(cmd, FilesCommand::OpenDir(String::from("architecture")));
 
         // Navigate down to "notes.txt"
-        state.handle_event(UiEvent::Key { usage: KEY_DOWN, pressed: true, mods: 0, ch: 0 });
-        state.handle_event(UiEvent::Key { usage: KEY_DOWN, pressed: true, mods: 0, ch: 0 });
+        state.handle_event(UiEvent::Key { usage: KEY_DOWN, pressed: true, repeat: false, mods: 0, ch: 0 });
+        state.handle_event(UiEvent::Key { usage: KEY_DOWN, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(state.entries()[state.selected_row()].name, "notes.txt");
 
-        let (_, cmd) = state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, mods: 0, ch: 0 });
+        let (_, cmd) = state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(cmd, FilesCommand::LoadFile(String::from("notes.txt")));
 
         state.open_editor("notes.txt", "Hello");
@@ -3203,20 +3217,20 @@ mod tests {
         assert_eq!(state.status_pill(), ("Encrypted · Synced", true));
 
         for c in " Silica!".chars() {
-            let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: 0, pressed: true, mods: 0, ch: c as u32 });
+            let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: 0, pressed: true, repeat: false, mods: 0, ch: c as u32 });
             assert!(dirty);
             assert_eq!(cmd, FilesCommand::None);
         }
-        state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, mods: 0, ch: 0 });
-        state.handle_event(UiEvent::Key { usage: 0x12, pressed: true, mods: 0, ch: 0 }); // 'o'
-        state.handle_event(UiEvent::Key { usage: 0x0E, pressed: true, mods: 0, ch: 0 }); // 'k'
-        state.handle_event(UiEvent::Key { usage: KEY_BACKSPACE, pressed: true, mods: 0, ch: 0 });
+        state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, repeat: false, mods: 0, ch: 0 });
+        state.handle_event(UiEvent::Key { usage: 0x12, pressed: true, repeat: false, mods: 0, ch: 0 }); // 'o'
+        state.handle_event(UiEvent::Key { usage: 0x0E, pressed: true, repeat: false, mods: 0, ch: 0 }); // 'k'
+        state.handle_event(UiEvent::Key { usage: KEY_BACKSPACE, pressed: true, repeat: false, mods: 0, ch: 0 });
 
         assert_eq!(state.editor().content, "Hello Silica!\no");
         assert!(state.editor().dirty);
         assert_eq!(state.status_pill(), ("Modified · Ctrl+S", false));
 
-        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::SaveDocument { name: String::from("notes.txt"), content: String::from("Hello Silica!\no") });
 
@@ -3225,7 +3239,7 @@ mod tests {
         assert_eq!(state.status_pill(), ("Encrypted · Synced", true));
 
         // Esc returns cleanly to Table view when clean.
-        state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, mods: 0, ch: 0 });
+        state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(state.mode(), ViewMode::Table);
     }
 
@@ -3234,14 +3248,14 @@ mod tests {
         let mut state = FilesState::new();
         state.set_entries(sample_entries(), true, false, "Silica CoW");
         state.open_new_document(DEFAULT_NEW_DOC_NAME);
-        state.handle_event(UiEvent::Key { usage: 0, pressed: true, mods: 0, ch: 'X' as u32 });
+        state.handle_event(UiEvent::Key { usage: 0, pressed: true, repeat: false, mods: 0, ch: 'X' as u32 });
         assert_eq!(state.status_pill(), ("Modified · Ctrl+S", false));
 
         state.set_revoked(true);
         assert!(state.is_revoked());
         assert_eq!(state.status_pill(), ("Access Revoked", false));
 
-        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_S, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::None);
 

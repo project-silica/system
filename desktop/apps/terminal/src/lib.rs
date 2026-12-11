@@ -1045,7 +1045,22 @@ impl TerminalState {
     pub fn handle_ui_event(&mut self, ev: UiEvent, hits: &WindowHeaderHits, provider: &mut impl TelemetryProvider) -> TerminalAction {
         let eff_hits = if hits.header.is_empty() { self.header_hits.clone() } else { hits.clone() };
         match ev {
-            UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch, provider),
+            UiEvent::Key { usage, pressed: true, mods, ch, .. } => self.handle_key(usage, mods, ch, provider),
+            UiEvent::Text { .. } => {
+                if let Some(s) = ev.text_str() {
+                    let mut action = TerminalAction::None;
+                    for c in s.chars() {
+                        if !c.is_control() {
+                            let next = self.handle_key(0, 0, c as u32, provider);
+                            if action == TerminalAction::None {
+                                action = next;
+                            }
+                        }
+                    }
+                    return action;
+                }
+                TerminalAction::None
+            }
             UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
             UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y, &eff_hits),
             UiEvent::PointerButton { button, pressed, x, y, .. } => self.handle_pointer_button(button, pressed, x, y, &eff_hits),

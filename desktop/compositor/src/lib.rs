@@ -297,6 +297,20 @@ pub struct OutputGeometry {
     pub height: u32,
     pub refresh_mhz: u32,
     pub primary: bool,
+    /// Output HiDPI scale factor in percent (`100` = 1.0x, `150` = 1.5x, `200` = 2.0x; `0` auto-derives from resolution).
+    pub scale_pct: u32,
+}
+
+/// Default HiDPI scale percentage from display mode resolution (`100`, `150`, or `200`).
+#[inline]
+pub const fn default_output_scale_pct(width: u32, height: u32) -> u32 {
+    if width >= 3200 || height >= 1800 {
+        200
+    } else if width >= 2560 || height >= 1440 {
+        150
+    } else {
+        100
+    }
 }
 
 impl OutputGeometry {
@@ -304,6 +318,19 @@ impl OutputGeometry {
     #[inline]
     pub const fn desktop_rect(self) -> Rect {
         Rect::new(self.x, self.y, self.width, self.height)
+    }
+
+    /// Effective clamped HiDPI scale percentage (`100..=400`).
+    #[inline]
+    pub const fn effective_scale_pct(self) -> u32 {
+        let s = if self.scale_pct == 0 { default_output_scale_pct(self.width, self.height) } else { self.scale_pct };
+        if s < 100 {
+            100
+        } else if s > 400 {
+            400
+        } else {
+            s
+        }
     }
 }
 
@@ -406,6 +433,9 @@ pub struct WindowState {
     pub focused: bool,
     pub visible: bool,
     pub configure_serial: u64,
+    pub acked_configure_serial: u64,
+    pub acked_size: (u32, u32),
+    pub scale_pct: u32,
     pub pending_close: bool,
 }
 
@@ -448,11 +478,22 @@ impl WindowState {
             serial: self.configure_serial,
             width: self.rect.w,
             height: self.rect.h,
-            scale_pct: 100,
+            scale_pct: self.scale_pct,
             focused: self.focused,
             dark_theme,
             tile: self.tile,
             closed: self.pending_close,
+        }
+    }
+
+    /// Build a [`UiEvent::Configure`] record matching this window's latest configure serial and scale.
+    fn configure_event(&self, dark_theme: bool) -> UiEvent {
+        UiEvent::Configure {
+            width: self.rect.w,
+            height: self.rect.h,
+            flags: encode_configure_flags(self.focused, dark_theme, self.tile),
+            serial: self.configure_serial as u32,
+            scale_pct: self.scale_pct.clamp(100, 400) as u16,
         }
     }
 }
@@ -610,6 +651,75 @@ pub struct KeyboardState {
     right_super: bool,
     caps_lock: bool,
     super_tap_candidate: bool,
+    /// Pending dead-key accent waiting for its base character (`'`, `` ` ``, `^`, `~`, `"`).
+    pending_dead: Option<u8>,
+}
+
+/// Initial hold delay before compositor key repeat starts (400 ms).
+pub const KEY_REPEAT_DELAY_NS: u64 = 400_000_000;
+/// Interval between repeated key events once repeating (40 ms = 25 Hz).
+pub const KEY_REPEAT_INTERVAL_NS: u64 = 40_000_000;
+
+/// Active held non-modifier key awaiting compositor repeat (`None` when idle -> 0 idle wakeups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldKey {
+    usage: u16,
+    window_id: u32,
+    next_repeat_ns: u64,
+}
+
+const fn is_modifier_usage(usage: u16) -> bool {
+    matches!(
+        usage,
+        hid::KEY_LCTRL
+            | hid::KEY_RCTRL
+            | hid::KEY_LSHIFT
+            | hid::KEY_RSHIFT
+            | hid::KEY_LALT
+            | hid::KEY_RALT
+            | hid::KEY_LSUPER
+            | hid::KEY_RSUPER
+            | hid::KEY_CAPS_LOCK
+    )
+}
+
+/// Combine a pending dead accent with a base ASCII character into a composed Unicode scalar.
+const fn compose_dead_char(dead: u8, base: char) -> Option<char> {
+    match (dead, base) {
+        (b'\'', 'a') => Some('á'),
+        (b'\'', 'e') => Some('é'),
+        (b'\'', 'i') => Some('í'),
+        (b'\'', 'o') => Some('ó'),
+        (b'\'', 'u') => Some('ú'),
+        (b'\'', 'c') => Some('ç'),
+        (b'\'', 'A') => Some('Á'),
+        (b'\'', 'E') => Some('É'),
+        (b'\'', 'I') => Some('Í'),
+        (b'\'', 'O') => Some('Ó'),
+        (b'\'', 'U') => Some('Ú'),
+        (b'\'', 'C') => Some('Ç'),
+        (b'`', 'a') => Some('à'),
+        (b'`', 'e') => Some('è'),
+        (b'`', 'i') => Some('ì'),
+        (b'`', 'o') => Some('ò'),
+        (b'`', 'u') => Some('ù'),
+        (b'^', 'a') => Some('â'),
+        (b'^', 'e') => Some('ê'),
+        (b'^', 'i') => Some('î'),
+        (b'^', 'o') => Some('ô'),
+        (b'^', 'u') => Some('û'),
+        (b'~', 'a') => Some('ã'),
+        (b'~', 'n') => Some('ñ'),
+        (b'~', 'o') => Some('õ'),
+        (b'~', 'N') => Some('Ñ'),
+        (b'"', 'a') => Some('ä'),
+        (b'"', 'e') => Some('ë'),
+        (b'"', 'i') => Some('ï'),
+        (b'"', 'o') => Some('ö'),
+        (b'"', 'u') => Some('ü'),
+        (b'"', 'U') => Some('Ü'),
+        _ => None,
+    }
 }
 
 impl KeyboardState {
@@ -878,6 +988,7 @@ pub struct CompositorCore {
     resizing: Option<ResizeState>,
     tab_cycle: Option<TabCycleState>,
     keyboard: KeyboardState,
+    held_key: Option<HeldKey>,
     clipboard: String,
     // Optional explicit animation state (0 idle wakeups when settled)
     animation: Option<AnimationState>,
@@ -963,6 +1074,7 @@ impl CompositorCore {
             resizing: None,
             tab_cycle: None,
             keyboard: KeyboardState::default(),
+            held_key: None,
             clipboard: String::new(),
             animation: None,
             stats: CompositorStats::default(),
@@ -987,6 +1099,9 @@ impl CompositorCore {
         if !outputs.is_empty() && !outputs.iter().any(|o| o.primary) {
             outputs[0].primary = true;
         }
+        for o in &mut outputs {
+            o.scale_pct = o.effective_scale_pct();
+        }
         self.damage.clear();
         for o in &outputs {
             let mut dt = DamageTracker::new(o.width, o.height);
@@ -1004,6 +1119,54 @@ impl CompositorCore {
                 self.cursor_x = dx;
                 self.cursor_y = dy;
             }
+        }
+        self.sync_window_scales();
+    }
+
+    /// Update the HiDPI scale percentage (`100..=400`) for output `output_id` and
+    /// configure every window currently on that output with the new scale and serial.
+    pub fn set_output_scale(&mut self, output_id: u32, scale_pct: u32) -> bool {
+        let clamped = scale_pct.clamp(100, 400);
+        let Some(out) = self.outputs.iter_mut().find(|o| o.id == output_id) else {
+            return false;
+        };
+        if out.scale_pct == clamped {
+            return true;
+        }
+        out.scale_pct = clamped;
+        self.sync_window_scales();
+        for dt in &mut self.damage {
+            dt.mark_full();
+        }
+        true
+    }
+
+    /// Effective HiDPI scale percentage for the output containing `rect`'s center.
+    fn scale_for_rect(&self, rect: Rect) -> u32 {
+        let cx = rect.x + (rect.w as i32) / 2;
+        let cy = rect.y + (rect.h as i32) / 2;
+        self.outputs
+            .iter()
+            .find(|o| o.desktop_rect().contains(cx, cy))
+            .or_else(|| self.outputs.iter().find(|o| o.primary))
+            .or_else(|| self.outputs.first())
+            .map_or(100, |o| o.effective_scale_pct())
+    }
+
+    /// Re-evaluate every window's output scale and push `UiEvent::Configure` when changed.
+    fn sync_window_scales(&mut self) {
+        let dark = self.theme.is_dark();
+        let mut updates = Vec::new();
+        for i in 0..self.windows.len() {
+            let scale = self.scale_for_rect(self.windows[i].rect);
+            if self.windows[i].scale_pct != scale {
+                self.windows[i].scale_pct = scale;
+                self.windows[i].configure_serial = self.windows[i].configure_serial.saturating_add(1);
+                updates.push((self.windows[i].id, self.windows[i].configure_event(dark)));
+            }
+        }
+        for (wid, ev) in updates {
+            self.push_surface_event(wid, ev);
         }
     }
 
@@ -1120,6 +1283,8 @@ impl CompositorCore {
             return;
         }
         self.locked = locked;
+        self.held_key = None;
+        self.keyboard.pending_dead = None;
         self.dragging = None;
         self.resizing = None;
         self.tab_cycle = None;
@@ -1417,6 +1582,45 @@ impl CompositorCore {
         self.animation.map(|a| a.next_frame_ns)
     }
 
+    /// Earliest active compositor timer deadline across animations and held-key repeat.
+    /// Strictly `None` when idle -> `0` idle wakeups.
+    #[inline]
+    pub fn next_deadline(&self) -> Option<u64> {
+        match (self.animation.map(|a| a.next_frame_ns), self.held_key.map(|k| k.next_repeat_ns)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Emit repeated key events if a held key's repeat deadline has arrived at `now_ns`.
+    pub fn tick_key_repeat(&mut self, now_ns: u64) -> bool {
+        let Some(mut held) = self.held_key else {
+            return false;
+        };
+        if now_ns < held.next_repeat_ns {
+            return false;
+        }
+        let valid_target = self.windows.iter().any(|w| {
+            w.id == held.window_id && w.focused && w.visible && w.tile != Tile::Minimized && (!self.locked || w.role == SurfaceRole::Login)
+        });
+        if !valid_target {
+            self.held_key = None;
+            return false;
+        }
+        let mods = self.keyboard.mods();
+        let ch = if (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 {
+            self.keyboard.translate_char(held.usage).map_or(0, |c| c as u32)
+        } else {
+            0
+        };
+        self.push_surface_event(held.window_id, UiEvent::Key { usage: held.usage, pressed: true, repeat: true, mods, ch });
+        held.next_repeat_ns = now_ns.saturating_add(KEY_REPEAT_INTERVAL_NS);
+        self.held_key = Some(held);
+        true
+    }
+
     /// Current eased animation progress in `[0.0, 1.0]` (`1.0` when settled).
     pub fn animation_progress(&self) -> f32 {
         match self.animation {
@@ -1591,6 +1795,7 @@ impl CompositorCore {
             }
         };
 
+        let scale_pct = self.scale_for_rect(rect);
         let win = WindowState {
             id,
             title: String::from(title),
@@ -1608,6 +1813,9 @@ impl CompositorCore {
             focused: false,
             visible: false,
             configure_serial: 1,
+            acked_configure_serial: 0,
+            acked_size: (0, 0),
+            scale_pct,
             pending_close: false,
         };
         self.insert_window_in_layer(win);
@@ -1870,6 +2078,9 @@ impl CompositorCore {
         if self.hovered_surface == Some(id) {
             self.hovered_surface = None;
         }
+        if self.held_key.is_some_and(|k| k.window_id == id) {
+            self.held_key = None;
+        }
         if self.hovered_win_ctrl.is_some_and(|(wid, _)| wid == id) {
             self.hovered_win_ctrl = None;
         }
@@ -1996,8 +2207,21 @@ impl CompositorCore {
     }
 
     /// Acknowledge receipt of a configure serial.
-    pub fn ack_configure(&mut self, id: u32, _serial: u64) -> bool {
-        self.windows.iter().any(|w| w.id == id)
+    ///
+    /// Trust-boundary contract: `serial` must be a non-zero configure serial already
+    /// sent for surface `id` and never regress below a previously acknowledged serial.
+    /// Returns `Ok(())` on acceptance, `Err(SurfaceError::Closed)` for unknown surfaces,
+    /// and `Err(SurfaceError::Outside)` for out-of-range or regressing serials.
+    pub fn ack_configure(&mut self, id: u32, serial: u64) -> Result<(), SurfaceError> {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return Err(SurfaceError::Closed);
+        };
+        if serial == 0 || serial > win.configure_serial || serial < win.acked_configure_serial {
+            return Err(SurfaceError::Outside);
+        }
+        win.acked_configure_serial = serial;
+        win.acked_size = (win.rect.w, win.rect.h);
+        Ok(())
     }
 
     /// Apply a client-initiated tile transition or close request.
@@ -2050,6 +2274,10 @@ impl CompositorCore {
             }
         }
         for (wid, focused) in to_emit {
+            if !focused && self.held_key.is_some_and(|k| k.window_id == wid) {
+                self.held_key = None;
+                self.keyboard.pending_dead = None;
+            }
             self.push_surface_event(wid, UiEvent::Focus { focused });
             self.a11y_dirty = true;
         }
@@ -2077,10 +2305,12 @@ impl CompositorCore {
             self.windows[idx].tile = Tile::Minimized;
             self.windows[idx].configure_serial = self.windows[idx].configure_serial.saturating_add(1);
             let was_focused = self.windows[idx].focused;
-            let flags = encode_configure_flags(false, self.theme.is_dark(), Tile::Minimized);
             let wid = self.windows[idx].id;
-            let w_rect = self.windows[idx].rect;
-            self.push_surface_event(wid, UiEvent::Configure { width: w_rect.w, height: w_rect.h, flags });
+            let mut ev = self.windows[idx].configure_event(self.theme.is_dark());
+            if let UiEvent::Configure { ref mut flags, .. } = ev {
+                *flags = encode_configure_flags(false, self.theme.is_dark(), Tile::Minimized);
+            }
+            self.push_surface_event(wid, ev);
 
             if self.captured_surface == Some(wid) {
                 self.captured_surface = None;
@@ -2136,15 +2366,18 @@ impl CompositorCore {
             }
         };
 
+        let new_scale = self.scale_for_rect(new_rect);
+        let dark = self.theme.is_dark();
         let win = &mut self.windows[idx];
         win.tile = tile;
         win.restore_tile = tile;
         win.rect = new_rect;
+        win.scale_pct = new_scale;
         win.configure_serial = win.configure_serial.saturating_add(1);
-        let flags = encode_configure_flags(win.focused, self.theme.is_dark(), tile);
         let wid = win.id;
+        let ev = win.configure_event(dark);
         let new_dmg = Self::window_damage_rect(win);
-        self.push_surface_event(wid, UiEvent::Configure { width: new_rect.w, height: new_rect.h, flags });
+        self.push_surface_event(wid, ev);
         self.a11y_dirty = true;
         if old_tile != Tile::Minimized {
             self.mark_desktop_damage(old_dmg);
@@ -2562,15 +2795,85 @@ impl CompositorCore {
             .find(|w| w.focused && w.visible && w.tile != Tile::Minimized && (!self.locked || w.role == SurfaceRole::Login))
             .or_else(|| if self.locked { self.windows.iter().rev().find(|w| w.visible && w.role == SurfaceRole::Login) } else { None })
             .map(|w| w.id);
+        if !down {
+            if self.held_key.is_some_and(|k| k.usage == usage) {
+                self.held_key = None;
+            }
+        } else if is_modifier_usage(usage) {
+            self.held_key = None;
+        }
+
         if let Some(wid) = target_id {
+            // Right-Alt (AltGr) + accent key arms a dead-key compose sequence; the next
+            // base character emits a UTF-8 `UiEvent::Text` commit (e.g. `é`, `ñ`, `ü`).
+            if down && self.keyboard.right_alt && (mods & (MOD_CTRL | MOD_SUPER)) == 0 {
+                let dead = match self.keyboard.translate_char(usage) {
+                    Some('\'') => Some(b'\''),
+                    Some('`') => Some(b'`'),
+                    Some('^') => Some(b'^'),
+                    Some('~') => Some(b'~'),
+                    Some('"') => Some(b'"'),
+                    _ => None,
+                };
+                if let Some(accent) = dead {
+                    self.keyboard.pending_dead = Some(accent);
+                    self.held_key = None;
+                    return ShellAction::default();
+                }
+            }
+            if down
+                && let Some(accent) = self.keyboard.pending_dead.take()
+                && !is_modifier_usage(usage)
+                && (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0
+                && let Some(base) = self.keyboard.translate_char(usage)
+                && let Some(composed) = compose_dead_char(accent, base)
+            {
+                let mut buf = [0u8; 4];
+                let s = composed.encode_utf8(&mut buf);
+                if let Some(ev) = UiEvent::text(s) {
+                    self.push_surface_event(wid, ev);
+                    return ShellAction::default();
+                }
+            }
+
             let ch = if (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 {
                 self.keyboard.translate_char(usage).map_or(0, |c| c as u32)
             } else {
                 0
             };
-            self.push_surface_event(wid, UiEvent::Key { usage, pressed: down, mods, ch });
+            self.push_surface_event(wid, UiEvent::Key { usage, pressed: down, repeat: false, mods, ch });
+            if down && !is_modifier_usage(usage) {
+                self.held_key = Some(HeldKey { usage, window_id: wid, next_repeat_ns: now_ns.saturating_add(KEY_REPEAT_DELAY_NS) });
+            }
         }
         ShellAction::default()
+    }
+
+    /// Commit UTF-8 text (IME / compose / automation) as one or more `UiEvent::Text` records
+    /// to the focused visible surface.
+    pub fn commit_text(&mut self, text: &str) {
+        let target_id = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.focused && w.visible && w.tile != Tile::Minimized && (!self.locked || w.role == SurfaceRole::Login))
+            .or_else(|| if self.locked { self.windows.iter().rev().find(|w| w.visible && w.role == SurfaceRole::Login) } else { None })
+            .map(|w| w.id);
+        let Some(wid) = target_id else { return };
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut cut = rest.len().min(silica_protocols::ui::events::MAX_TEXT_CHUNK);
+            while cut > 0 && !rest.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut == 0 {
+                break;
+            }
+            if let Some(ev) = UiEvent::text(&rest[..cut]) {
+                self.push_surface_event(wid, ev);
+            }
+            rest = &rest[cut..];
+        }
     }
 
     /// Move pointer to absolute logical desktop coordinate `(x, y)`.
@@ -2625,14 +2928,17 @@ impl CompositorCore {
                 let new_h = (bottom - top).max(1) as u32;
                 let new_rect = Rect::new(left, top, new_w, new_h);
                 if new_rect != old_rect {
+                    let new_scale = self.scale_for_rect(new_rect);
+                    let dark = self.theme.is_dark();
                     let win = &mut self.windows[idx];
                     win.rect = new_rect;
                     win.restore_rect = new_rect;
+                    win.scale_pct = new_scale;
                     win.configure_serial = win.configure_serial.saturating_add(1);
-                    let flags = encode_configure_flags(win.focused, self.theme.is_dark(), win.tile);
                     let wid = win.id;
+                    let ev = win.configure_event(dark);
                     let new_dmg = Self::window_damage_rect(win);
-                    self.push_surface_event(wid, UiEvent::Configure { width: new_rect.w, height: new_rect.h, flags });
+                    self.push_surface_event(wid, ev);
                     self.a11y_dirty = true;
                     self.mark_desktop_damage(old_dmg);
                     self.mark_desktop_damage(new_dmg);
@@ -2674,15 +2980,16 @@ impl CompositorCore {
                     drag.offset_y = drag.offset_y.clamp(4, WINDOW_HEADER_H - 4);
                     drag.started_tiled = false;
 
+                    let dark = self.theme.is_dark();
                     let win = &mut self.windows[idx];
                     win.tile = Tile::Floating;
                     win.restore_tile = Tile::Floating;
                     win.rect.w = r.w;
                     win.rect.h = r.h;
                     win.configure_serial = win.configure_serial.saturating_add(1);
-                    let flags = encode_configure_flags(win.focused, self.theme.is_dark(), Tile::Floating);
                     let wid = win.id;
-                    self.push_surface_event(wid, UiEvent::Configure { width: r.w, height: r.h, flags });
+                    let ev = win.configure_event(dark);
+                    self.push_surface_event(wid, ev);
                 }
 
                 let win_w = self.windows[idx].rect.w as i32;
@@ -2734,6 +3041,14 @@ impl CompositorCore {
                     self.windows[idx].rect.y = new_y;
                     if self.windows[idx].tile == Tile::Floating {
                         self.windows[idx].restore_rect = self.windows[idx].rect;
+                    }
+                    let new_scale = self.scale_for_rect(self.windows[idx].rect);
+                    if self.windows[idx].scale_pct != new_scale {
+                        self.windows[idx].scale_pct = new_scale;
+                        self.windows[idx].configure_serial = self.windows[idx].configure_serial.saturating_add(1);
+                        let wid = self.windows[idx].id;
+                        let ev = self.windows[idx].configure_event(self.theme.is_dark());
+                        self.push_surface_event(wid, ev);
                     }
                     let new_dmg = Self::window_damage_rect(&self.windows[idx]);
                     self.a11y_dirty = true;
@@ -3397,9 +3712,28 @@ impl CompositorCore {
         ShellAction::default()
     }
 
-    /// Handle pointer scroll wheel deltas `(dx, dy)`.
+    /// Handle pointer scroll wheel deltas `(dx, dy)` in discrete detents (`1` detent = `120`).
     pub fn handle_pointer_wheel(&mut self, dx: i32, dy: i32) {
-        if dx == 0 && dy == 0 {
+        self.handle_pointer_wheel_inner(
+            dx,
+            dy,
+            dx.saturating_mul(120).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            dy.saturating_mul(120).clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
+    }
+
+    /// Handle high-resolution pointer wheel deltas in `1/120` detent units.
+    pub fn handle_pointer_wheel_120(&mut self, dx_120: i32, dy_120: i32) {
+        self.handle_pointer_wheel_inner(
+            dx_120 / 120,
+            dy_120 / 120,
+            dx_120.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+            dy_120.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        );
+    }
+
+    fn handle_pointer_wheel_inner(&mut self, dx: i32, dy: i32, dx_120: i16, dy_120: i16) {
+        if dx == 0 && dy == 0 && dx_120 == 0 && dy_120 == 0 {
             return;
         }
         // Strict overlay & dock isolation: never leak scroll wheel through Prism, popovers, or Dock!
@@ -3438,7 +3772,7 @@ impl CompositorCore {
 
         let mods = self.keyboard.mods();
         if let Some(wid) = self.window_at(self.cursor_x, self.cursor_y).map(|w| w.id) {
-            self.push_surface_event(wid, UiEvent::PointerWheel { dx, dy, mods });
+            self.push_surface_event(wid, UiEvent::PointerWheel { dx, dy, dx_120, dy_120, mods });
         }
     }
 
@@ -4844,7 +5178,16 @@ mod tests {
 
     fn test_core() -> CompositorCore {
         let mut c = CompositorCore::new();
-        c.set_outputs(vec![OutputGeometry { id: 0, x: 0, y: 0, width: 1280, height: 800, refresh_mhz: 60_000, primary: true }]);
+        c.set_outputs(vec![OutputGeometry {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            refresh_mhz: 60_000,
+            primary: true,
+            scale_pct: 100,
+        }]);
         c.set_telemetry(
             OwnedTelemetry {
                 clock_hm: String::from("3:45"),
@@ -5568,5 +5911,104 @@ mod tests {
         let hdr = Header::decode(&reply_buf[..n]).expect("reply header");
         assert_eq!(hdr.status, Status::Ok);
         assert_eq!(srv.called, 1);
+    }
+
+    #[test]
+    fn ack_configure_rejects_unknown_future_and_regressing_serials() {
+        let mut c = test_core();
+        let w = c.create_surface("App", "app", SurfaceRole::Normal, 480, 320).unwrap();
+        c.attach_surface(w, 480, 320, 480);
+
+        // Trust boundary: zero and future serials are refused with Error::Outside.
+        assert_eq!(c.ack_configure(w, 0), Err(SurfaceError::Outside));
+        assert_eq!(c.ack_configure(w, 2), Err(SurfaceError::Outside));
+        assert_eq!(c.ack_configure(w, 1), Ok(()));
+        assert_eq!(c.window(w).unwrap().acked_configure_serial, 1);
+
+        // Tile change bumps serial to 2; acking 2 works, regressing back to 1 is refused.
+        assert!(c.tile_window(w, Tile::Maximized, 1_000));
+        let evs = c.drain_surface_events();
+        let cfg_serial = evs
+            .iter()
+            .find_map(|&(id, e)| match (id == w, e) {
+                (true, UiEvent::Configure { serial, scale_pct, .. }) => Some((serial, scale_pct)),
+                _ => None,
+            })
+            .expect("configure event emitted");
+        assert_eq!(cfg_serial, (2, 100));
+        assert_eq!(c.ack_configure(w, 2), Ok(()));
+        assert_eq!(c.ack_configure(w, 1), Err(SurfaceError::Outside));
+        assert_eq!(c.ack_configure(999, 1), Err(SurfaceError::Closed));
+    }
+
+    #[test]
+    fn hidpi_output_scale_propagates_to_surfaces_with_new_serial() {
+        let mut c = CompositorCore::new();
+        c.set_outputs(vec![OutputGeometry {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+            refresh_mhz: 60_000,
+            primary: true,
+            scale_pct: 0, // auto-derive 200% for 4K
+        }]);
+        let w = c.create_surface("HiDPI", "hidpi", SurfaceRole::Normal, 800, 600).unwrap();
+        let init = c.configure_for(w).unwrap();
+        assert_eq!(init.scale_pct, 200);
+        assert_eq!(init.serial, 1);
+
+        // Dynamic scale change pushes Configure with updated scale_pct and serial 2.
+        assert!(c.set_output_scale(0, 150));
+        let evs = c.drain_surface_events();
+        assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::Configure { serial: 2, scale_pct: 150, .. })));
+        assert_eq!(c.configure_for(w).unwrap().scale_pct, 150);
+    }
+
+    #[test]
+    fn key_repeat_compose_text_hires_wheel_and_side_buttons() {
+        let mut c = test_core();
+        let w = c.create_surface("Browser", "servo", SurfaceRole::Normal, 640, 480).unwrap();
+        c.attach_surface(w, 640, 480, 640);
+        c.commit_surface(w, &[]);
+        let _ = c.drain_surface_events();
+
+        // Idle: no deadline (0 idle wakeups).
+        assert_eq!(c.next_deadline(), None);
+
+        // Holding 'a' schedules repeat at t + 400 ms, then every 40 ms with repeat=true.
+        c.handle_key(hid::KEY_A, true, 1_000_000);
+        let evs = c.drain_surface_events();
+        assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::Key { usage: hid::KEY_A, pressed: true, repeat: false, .. })));
+        let d1 = c.next_deadline().expect("repeat deadline armed");
+        assert_eq!(d1, 1_000_000 + KEY_REPEAT_DELAY_NS);
+        assert!(c.tick_key_repeat(d1));
+        let rep = c.drain_surface_events();
+        assert!(rep.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::Key { usage: hid::KEY_A, pressed: true, repeat: true, .. })));
+
+        // Releasing clears repeat -> back to None (0 idle wakeups).
+        c.handle_key(hid::KEY_A, false, d1 + 10_000);
+        assert_eq!(c.next_deadline(), None);
+        let _ = c.drain_surface_events();
+
+        // AltGr + ' then e emits composed UTF-8 UiEvent::Text("é").
+        c.handle_key(hid::KEY_RALT, true, 2_000_000);
+        c.handle_key(0x34, true, 2_001_000); // '\''
+        c.handle_key(0x34, false, 2_002_000);
+        c.handle_key(hid::KEY_RALT, false, 2_003_000);
+        c.handle_key(0x08, true, 2_004_000); // 'e'
+        let composed = c.drain_surface_events();
+        assert!(composed.iter().any(|&(id, e)| id == w && e.text_str() == Some("é")));
+
+        // High-res wheel (quarter detent = 30/120) and Back/Forward buttons reach the window.
+        let r = c.window(w).unwrap().rect;
+        c.handle_pointer_move(r.x + 120, r.y + 120, false);
+        c.handle_pointer_wheel_120(0, -30);
+        c.handle_pointer_button(silica_protocols::ui::events::BTN_BACK, true, 3_000_000);
+        c.handle_pointer_button(silica_protocols::ui::events::BTN_BACK, false, 3_001_000);
+        let evs = c.drain_surface_events();
+        assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::PointerWheel { dx: 0, dy: 0, dx_120: 0, dy_120: -30, .. })));
+        assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::PointerButton { button: 4, pressed: true, .. })));
     }
 }

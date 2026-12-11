@@ -207,13 +207,14 @@ impl surface::Server<MockCap> for World {
         self.glass.push(regions.iter().collect());
         Ok(surface::SetGlassRegionsReply {})
     }
-    fn attach_events(&mut self, ring: MockCap, _: MockCap) -> Result<surface::AttachEventsReply, surface::Error> {
+    fn attach_events(&mut self, ring: MockCap, _: MockCap, ring_version: u32) -> Result<surface::AttachEventsReply, surface::Error> {
         let MockCap::Ring(region) = ring else { return Err(surface::Error::BadMemory) };
         self.ring = Some(region);
         let (width, height) = self.configure;
         let configure =
             Configure { serial: 7, width, height, scale_pct: 100, focused: true, dark_theme: false, tile: Tile::Floating, closed: false };
-        Ok(surface::AttachEventsReply { configure })
+        let negotiated = if ring_version == 0 { 1 } else { ring_version.min(EVENT_RING_VERSION) };
+        Ok(surface::AttachEventsReply { configure, ring_version: negotiated })
     }
     fn ack_configure(&mut self, serial: u64) -> Result<surface::AckConfigureReply, surface::Error> {
         self.acked.push(serial);
@@ -355,7 +356,7 @@ fn frames_are_drawn_into_the_buffer_not_on_screen() {
 #[test]
 fn a_compositor_that_exits_mid_resize_is_reported_not_waited_for() {
     let mut s = connected();
-    send(UiEvent::Configure { width: 1024, height: 768, flags: 1 });
+    send(UiEvent::Configure { width: 1024, height: 768, flags: 1, serial: 8, scale_pct: 100 });
     world(|w| w.fail = Some(TransportError::PeerGone));
     let mut out = Vec::new();
     s.poll_events(&mut out);
@@ -414,12 +415,13 @@ fn a_ring_announcing_more_than_it_holds_is_skipped_not_trusted() {
 #[test]
 fn configure_events_carry_the_size_actually_attached() {
     let mut s = connected();
-    send(UiEvent::Configure { width: 20, height: 20, flags: 0b10 });
+    send(UiEvent::Configure { width: 20, height: 20, flags: 0b10, serial: 9, scale_pct: 200 });
     let mut out = Vec::new();
     s.poll_events(&mut out);
     // Below the minimum: raised to it, and the application is told so.
-    assert_eq!(out, [UiEvent::Configure { width: 100, height: 80, flags: 0b10 }]);
-    assert_eq!((s.width(), s.height()), (100, 80));
+    assert_eq!(out, [UiEvent::Configure { width: 100, height: 80, flags: 0b10, serial: 9, scale_pct: 200 }]);
+    assert_eq!((s.width(), s.height(), s.scale_pct()), (100, 80, 200));
+    assert_eq!(world(|w| w.acked.clone()), [7, 9]);
     assert!(!s.focused());
     assert!(s.dark_theme());
 }

@@ -88,7 +88,7 @@ pub use grants::{Grants, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS, SLO
 pub use silica_protocols::ui::a11y::Action as A11yAction;
 pub use silica_protocols::ui::events::UiEvent;
 pub use silica_protocols::ui::surface::Tile;
-pub use silica_ui::a11y::A11yTree;
+pub use silica_ui::a11y::{A11yNode, A11yTree};
 pub use silica_ui::gamma::{Canvas, Rect};
 pub use silica_ui::tokens::{Theme, ThemeKind};
 pub use surface::{

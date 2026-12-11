@@ -819,7 +819,7 @@ impl SessionService {
         if let Some(ls) = self.login_surface.as_mut() {
             for ev in pending {
                 match ev {
-                    UiEvent::Key { usage, pressed: true, mods, ch } => {
+                    UiEvent::Key { usage, pressed: true, mods, ch, .. } => {
                         let non_text_mod = (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0;
                         if usage == 0x28 || usage == 0x58 || ch == b'\r' as u32 || ch == b'\n' as u32 {
                             action = match ls.focus {
@@ -945,6 +945,18 @@ impl SessionService {
                             break;
                         } else if (was_sub || was_thm) && action == LoginAction::None {
                             action = LoginAction::Redraw;
+                        }
+                    }
+                    UiEvent::Text { .. } => {
+                        if let Some(s) = ev.text_str() {
+                            for c in s.chars() {
+                                if !c.is_control() && self.pass_buf.len() + c.len_utf8() <= MAX_PASSPHRASE_BYTES {
+                                    ls.focus = LoginFocus::Passphrase;
+                                    self.pass_buf.push(c);
+                                    self.login_error = None;
+                                    action = LoginAction::Redraw;
+                                }
+                            }
                         }
                     }
                     UiEvent::Theme { dark } => {

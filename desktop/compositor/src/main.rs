@@ -184,6 +184,7 @@ struct SurfaceEvents {
     _mapped: mem::Lent,
     producer: Producer<UI_EVENT_RECORD_SIZE>,
     wake: Handle,
+    ring_version: u32,
 }
 
 impl SurfaceEvents {
@@ -307,6 +308,7 @@ impl CompositorService {
                         height: o.height,
                         refresh_mhz: o.refresh_mhz,
                         primary: idx == 0,
+                        scale_pct: 0,
                     })
                     .collect();
                 let count = geoms.len();
@@ -682,7 +684,9 @@ impl CompositorService {
             let mut pushed_any = false;
             while !sr.pending_events.is_empty() && ev_state.producer.room() > 0 {
                 let ev = sr.pending_events.remove(0);
-                let encoded = ev.encode();
+                let Some(encoded) = ev.encode_for(ev_state.ring_version) else {
+                    continue;
+                };
                 if ev_state.producer.push(&encoded).is_ok() {
                     pushed_any = true;
                 } else {
@@ -711,13 +715,17 @@ impl CompositorService {
                 if !sr.pending_events.is_empty() || ev_state.producer.room() < RESERVED_SLOTS {
                     continue;
                 }
-                let encoded = ev.encode();
-                if ev_state.producer.push(&encoded).is_ok() && ev_state.producer.wake_needed() {
+                if let Some(encoded) = ev.encode_for(ev_state.ring_version)
+                    && ev_state.producer.push(&encoded).is_ok()
+                    && ev_state.producer.wake_needed()
+                {
                     let _ = sys::signal(ev_state.wake.cap());
                 }
             } else if sr.pending_events.is_empty() && ev_state.producer.room() > 0 {
-                let encoded = ev.encode();
-                if ev_state.producer.push(&encoded).is_ok() && ev_state.producer.wake_needed() {
+                if let Some(encoded) = ev.encode_for(ev_state.ring_version)
+                    && ev_state.producer.push(&encoded).is_ok()
+                    && ev_state.producer.wake_needed()
+                {
                     let _ = sys::signal(ev_state.wake.cap());
                 }
             } else {
@@ -1160,6 +1168,15 @@ impl comp_proto::Server<Handle> for CompositorService {
             4 => {
                 self.core.handle_pointer_wheel(value_a, value_b);
             }
+            5 => {
+                self.core.handle_pointer_wheel_120(value_a, value_b);
+            }
+            6 => {
+                if let Some(c) = char::from_u32(code) {
+                    let mut buf = [0u8; 4];
+                    self.core.commit_text(c.encode_utf8(&mut buf));
+                }
+            }
             _ => return Err(CompError::Unsupported),
         }
         self.flush_surface_events();
@@ -1284,7 +1301,7 @@ impl surface::Server<Handle> for CompositorService {
         Ok(SetGlassRegionsReply {})
     }
 
-    fn attach_events(&mut self, ring: Handle, events: Handle) -> Result<AttachEventsReply, SurfError> {
+    fn attach_events(&mut self, ring: Handle, events: Handle, ring_version: u32) -> Result<AttachEventsReply, SurfError> {
         let sid = self.active_surface_id;
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
         let bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
@@ -1300,15 +1317,18 @@ impl surface::Server<Handle> for CompositorService {
         };
         let mapped = mem::Lent::map(ring.cap(), bits, rw).map_err(|_| SurfError::BadMemory)?;
         let producer = Producer::<UI_EVENT_RECORD_SIZE>::new(mapped.region(), EVENT_RING_CAPACITY).ok_or(SurfError::BadMemory)?;
-        sr.events = Some(SurfaceEvents { ring_cap: ring, _mapped: mapped, producer, wake: events });
+        let negotiated = if ring_version == 0 {
+            silica_protocols::ui::events::EVENT_RING_VERSION_V1
+        } else {
+            ring_version.min(silica_protocols::ui::events::EVENT_RING_VERSION)
+        };
+        sr.events = Some(SurfaceEvents { ring_cap: ring, _mapped: mapped, producer, wake: events, ring_version: negotiated });
         let configure = self.core.configure_for(sid).ok_or(SurfError::Closed)?;
-        Ok(AttachEventsReply { configure })
+        Ok(AttachEventsReply { configure, ring_version: negotiated })
     }
 
     fn ack_configure(&mut self, serial: u64) -> Result<AckConfigureReply, SurfError> {
-        if !self.core.ack_configure(self.active_surface_id, serial) {
-            return Err(SurfError::Closed);
-        }
+        self.core.ack_configure(self.active_surface_id, serial)?;
         Ok(AckConfigureReply {})
     }
 
@@ -1462,15 +1482,21 @@ impl Events for CompositorService {
     }
 
     fn deadline(&self) -> Option<u64> {
-        // Strictly `None` whenever no animation is active -> 0 idle wakeups over 60 s.
-        self.core.animation_deadline()
+        // Strictly `None` whenever no animation or held-key repeat is active -> 0 idle wakeups over 60 s.
+        self.core.next_deadline()
     }
 
     fn timer(&mut self) {
         let now_ns = silica_rt::clock().now();
-        if self.core.tick_animation(now_ns) {
+        let anim = self.core.tick_animation(now_ns);
+        let rep = self.core.tick_key_repeat(now_ns);
+        if rep {
+            self.flush_surface_events();
+        }
+        if anim {
             self.flush_outputs();
-        } else {
+        }
+        if !anim && !rep {
             self.core.record_idle_wakeup();
         }
     }
