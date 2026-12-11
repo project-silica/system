@@ -565,19 +565,13 @@ fn count_px(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory, p
     let rep =
         comp.capture_frame(output_id, lend(frame.frame(), RW, 0)?).map_err(|e| format!("compositor.capture_frame({output_id}): {e:?}"))?;
     let mem = frame.shared();
-    let mut row = vec_bytes(rep.width as usize * 4);
+    let mut row: Vec<u8> = core::iter::repeat_n(0u8, rep.width as usize * 4).collect();
     let mut n = 0;
     for y in 0..rep.height as usize {
         mem.read_bytes(y * rep.stride as usize * 4, &mut row);
         n += row.as_chunks::<4>().0.iter().filter(|b| u32::from_le_bytes(**b) == px).count();
     }
     Ok(n)
-}
-
-fn vec_bytes(len: usize) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.resize(len, 0);
-    v
 }
 
 /// `silica.ui.Surface` v3 double buffering, end to end: once a commit names a
