@@ -487,7 +487,7 @@ impl TerminalApp {
         canvas.copy_to_mmio(&conn.pixels_mem.shared(), w, Rect::new(0, 0, w, h));
 
         let damage = [WireRect { x: 0, y: 0, width: w, height: h }];
-        match conn.surface.commit(Array::new(&damage), None) {
+        match conn.surface.commit(Array::new(&damage), None, 0) {
             Ok(_) => {}
             Err(CallError::Transport(TransportError::PeerGone)) => {
                 self.reconnect_surface();

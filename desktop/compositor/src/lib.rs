@@ -94,6 +94,8 @@ const MAX_PENDING_SHELL_ACTIONS: usize = 32;
 /// Scroll wheel step (in pixels) inside the Capability Shield popover list.
 const CAP_SCROLL_STEP_PX: u32 = 46;
 
+pub mod buffers;
+
 /// USB HID keyboard usage codes (Page 7) used by compositor shortcuts and text input.
 pub mod hid {
     pub const KEY_A: u16 = 0x04;

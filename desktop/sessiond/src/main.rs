@@ -842,7 +842,7 @@ impl SessionService {
         canvas.copy_to_mmio(&ls.pixels_mem.shared(), ls.width, full);
 
         let damage = [WireRect { x: 0, y: 0, width: ls.width, height: ls.height }];
-        let _ = ls.surface.commit(Array::new(&damage), None);
+        let _ = ls.surface.commit(Array::new(&damage), None, 0);
     }
 
     /// Drain all pending input/configure events from the Login surface ring and act on them.

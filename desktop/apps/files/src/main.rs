@@ -423,7 +423,7 @@ impl FilesApp {
 
             let damage = [WireRect { x: 0, y: 0, width: active.width, height: active.height }];
             if let Err(CallError::Transport(TransportError::PeerGone | TransportError::Revoked)) =
-                active.surface.commit(Array::new(&damage), None)
+                active.surface.commit(Array::new(&damage), None, 0)
             {
                 peer_gone = true;
             }

@@ -11,6 +11,7 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
+use ::compositor::buffers::SurfaceBuffers;
 use ::compositor::{
     CompositorCore, EVENT_RING_CAPACITY, MAX_INSTALLED_APPS, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedInstalledApp,
     OwnedTelemetry, cursor_hotspot, render_hw_cursor_shape_rgba, theme_to_wire, wire_to_theme,
@@ -30,8 +31,8 @@ use silica_protocols::ui::compositor::{
 };
 use silica_protocols::ui::events::{RECORD_SIZE as UI_EVENT_RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachEventsReply, AttachReply, ClipboardGetReply, ClipboardSetReply, CommitReply, Cursor, Error as SurfError,
-    Rect as SurfRect, RequestActionReply, SetA11yReply, SetCursorReply, SetGlassRegionsReply, SetTitleReply, Tile,
+    self, AckConfigureReply, AttachBackReply, AttachEventsReply, AttachReply, ClipboardGetReply, ClipboardSetReply, CommitReply, Cursor,
+    Error as SurfError, Rect as SurfRect, RequestActionReply, SetA11yReply, SetCursorReply, SetGlassRegionsReply, SetTitleReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -128,6 +129,22 @@ struct SurfacePixels {
     stride: u32,
 }
 
+/// Size bits of a client-lent pixel frame, checked to be a readable `Frame`
+/// holding at least `stride * height` BGRA8888 pixels.
+fn lent_frame_bits(pixels: &Handle, stride: u32, height: u32) -> Result<u8, SurfError> {
+    let need_bytes = u64::from(stride).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(4)).ok_or(SurfError::InvalidSize)?;
+    match sys::inspect_slot(slots::SPACE, pixels.cap().0) {
+        Ok(Some(s))
+            if s.ty == ObjectType::Frame
+                && s.rights.has(Rights::READ)
+                && 1u64.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= need_bytes) =>
+        {
+            Ok(s.bits)
+        }
+        _ => Err(SurfError::BadMemory),
+    }
+}
+
 impl SurfacePixels {
     fn is_alive(&self) -> bool {
         matches!(sys::inspect_slot(slots::SPACE, self.frame.cap().0), Ok(Some(s)) if s.ty == ObjectType::Frame)
@@ -180,7 +197,7 @@ impl SurfaceEvents {
 /// Per-surface kernel capability/memory bindings paired with `CompositorCore` state.
 struct SurfaceRuntime {
     id: u32,
-    pixels: Option<SurfacePixels>,
+    pixels: SurfaceBuffers<SurfacePixels>,
     events: Option<SurfaceEvents>,
     pending_events: Vec<UiEvent>,
     pending_frame_done: Option<Handle>,
@@ -189,7 +206,7 @@ struct SurfaceRuntime {
 
 impl SurfaceRuntime {
     fn has_revoked_memory(&self) -> bool {
-        let px_dead = self.pixels.as_ref().is_some_and(|p| !p.is_alive());
+        let px_dead = self.pixels.any_dead(SurfacePixels::is_alive);
         let ev_dead = self.events.as_ref().is_some_and(|e| !e.is_alive());
         px_dead || ev_dead
     }
@@ -750,7 +767,7 @@ impl CompositorService {
                 let width = out.width;
                 let hw_cursor = out.hw_cursor;
                 let dirty_rects = self.core.compose_output_rects(idx, &mut out.fb, width, hw_cursor, |sid, sy, sx0, dst| {
-                    surfaces.iter().find(|s| s.id == sid).and_then(|s| s.pixels.as_ref()).is_some_and(|p| p.read_row(sy, sx0, dst))
+                    surfaces.iter().find(|s| s.id == sid).and_then(|s| s.pixels.shown()).is_some_and(|p| p.read_row(sy, sx0, dst))
                 });
                 if dirty_rects.is_empty() {
                     continue;
@@ -954,7 +971,7 @@ impl comp_proto::Server<Handle> for CompositorService {
         self.reap_revoked_surfaces();
         if self.surfaces.len() >= MAX_SURFACES {
             // Reap oldest stale unattached surface (never attached pixels or events) before failing.
-            if let Some(stale_pos) = self.surfaces.iter().position(|s| s.pixels.is_none() && s.events.is_none()) {
+            if let Some(stale_pos) = self.surfaces.iter().position(|s| !s.pixels.is_attached() && s.events.is_none()) {
                 let stale = self.surfaces.remove(stale_pos);
                 self.core.remove_surface(stale.id);
             }
@@ -967,7 +984,7 @@ impl comp_proto::Server<Handle> for CompositorService {
         let surface_id = self.core.create_surface(title, app_id, role, w, h).ok_or(CompError::TooManySurfaces)?;
         self.surfaces.push(SurfaceRuntime {
             id: surface_id,
-            pixels: None,
+            pixels: SurfaceBuffers::new(),
             events: None,
             pending_events: Vec::new(),
             pending_frame_done: None,
@@ -1178,43 +1195,49 @@ impl surface::Server<Handle> for CompositorService {
         if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM || stride < width || stride > MAX_SURFACE_DIM {
             return Err(SurfError::InvalidSize);
         }
-        let need_bytes = u64::from(stride).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(4)).ok_or(SurfError::InvalidSize)?;
-        let bits = match sys::inspect_slot(slots::SPACE, pixels.cap().0) {
-            Ok(Some(s))
-                if s.ty == ObjectType::Frame
-                    && s.rights.has(Rights::READ)
-                    && 1u64.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= need_bytes) =>
-            {
-                s.bits
-            }
-            _ => return Err(SurfError::BadMemory),
-        };
+        let bits = lent_frame_bits(&pixels, stride, height)?;
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
-        // Release the old lent mapping first so its virtual address range is
-        // immediately reused for the resized frame.
-        sr.pixels = None;
+        // Release the old lent mappings (front and back) first so their virtual
+        // address ranges are immediately reused for the resized frame.
+        sr.pixels = SurfaceBuffers::new();
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
-        sr.pixels = Some(SurfacePixels { frame: pixels, mapped, width, height, stride });
+        sr.pixels.attach(SurfacePixels { frame: pixels, mapped, width, height, stride });
         if !self.core.attach_surface(sid, width, height, stride) {
             return Err(SurfError::Closed);
         }
         Ok(AttachReply {})
     }
 
-    fn commit<'a>(&'a mut self, damage: Array<'a, SurfRect>, frame_done: Option<Handle>) -> Result<CommitReply, SurfError> {
+    fn attach_back(&mut self, pixels: Handle) -> Result<AttachBackReply, SurfError> {
         let sid = self.active_surface_id;
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
-        let Some(px) = &sr.pixels else {
+        let Some(front) = sr.pixels.front() else {
             return Err(SurfError::NotAttached);
         };
-        if !px.is_alive() {
-            sr.pixels = None;
-            return Err(SurfError::NotAttached);
+        let (width, height, stride) = (front.width, front.height, front.stride);
+        let bits = lent_frame_bits(&pixels, stride, height)?;
+        let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let shown_back = sr.pixels.shown_index() == 1;
+        drop(sr.pixels.attach_back(SurfacePixels { frame: pixels, mapped, width, height, stride })?);
+        if shown_back {
+            // The frame on screen changed: recomposite the whole surface.
+            self.core.commit_surface(sid, &[]);
+            self.flush_outputs();
         }
+        Ok(AttachBackReply {})
+    }
+
+    fn commit<'a>(&'a mut self, damage: Array<'a, SurfRect>, frame_done: Option<Handle>, buffer: u32) -> Result<CommitReply, SurfError> {
+        let sid = self.active_surface_id;
+        let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
+            return Err(SurfError::Closed);
+        };
+        sr.pixels.drop_dead(SurfacePixels::is_alive);
+        sr.pixels.check_commit(buffer)?;
         if let Some(note) = frame_done {
             match sys::inspect_slot(slots::SPACE, note.cap().0) {
                 Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {
@@ -1223,6 +1246,8 @@ impl surface::Server<Handle> for CompositorService {
                 _ => return Err(SurfError::BadMemory),
             }
         }
+        // From here on only `buffer` is read: the other is the client's to draw into.
+        sr.pixels.commit(buffer)?;
         let mut rects = Vec::new();
         for r in damage.iter().take(32) {
             if r.width > 0 && r.height > 0 {

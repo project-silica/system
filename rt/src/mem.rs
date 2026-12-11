@@ -542,6 +542,66 @@ impl SharedMemory {
     }
 }
 
+/// Memory of the program's own that only it ever writes: other programs
+/// are given read-only capabilities to it ([`ReadLentMemory::lend`]) and
+/// nothing else, so the program holds it as an ordinary mutable slice and
+/// draws into it at memory speed. Pixel buffers lent to a compositor.
+///
+/// Others reading while the program writes may see a mix of old and new
+/// words; a protocol that cares says when the program may write (a
+/// compositor's buffer swap). Given back when dropped: a reader's mapping
+/// then reads zeros.
+#[derive(Debug)]
+pub struct ReadLentMemory(Memory);
+
+impl ReadLentMemory {
+    /// New memory of `2^bits` bytes (at least a page), zeroed.
+    pub fn new(bits: u8) -> Result<ReadLentMemory, Error> {
+        Memory::new(bits).map(ReadLentMemory)
+    }
+
+    /// Its size in bytes.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether it is empty (never: the smallest is a page).
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Its size in bits.
+    pub fn bits(&self) -> u8 {
+        self.0.bits()
+    }
+
+    /// A read-only capability to it, in a fresh slot, to lend to another
+    /// program. The only capability to it the type ever hands out.
+    pub fn lend(&self) -> Result<crate::ipc::Handle, Error> {
+        let slot = free_slot().ok_or(Error::NoMemory)?;
+        if let Err(e) = sys::cap_derive(slots::SPACE, slot, self.0.frame(), sys::Rights::READ, 0) {
+            crate::ipc::release_slot(slot);
+            return Err(e);
+        }
+        Ok(crate::ipc::Handle::new(Cap(slot)))
+    }
+
+    /// The memory as 32-bit words, to write.
+    pub fn words_mut(&mut self) -> &mut [u32] {
+        // SAFETY: the program's own read-write mapping, aligned to its size
+        // (at least a page), alive as long as `self`, which the borrow ties
+        // the slice to. No other writer exists: the frame capability never
+        // leaves this type except as read-only derivations (`lend`), and
+        // rights only shrink when derived, so no program, this one
+        // included, can map it writable elsewhere. Readers in other address
+        // spaces do not alias this slice in this program's memory model.
+        #[allow(unsafe_code)]
+        unsafe {
+            core::slice::from_raw_parts_mut(self.0.addr() as *mut u32, self.0.len() / 4)
+        }
+    }
+}
+
 /// A kernel object that is never mapped (a notification, an endpoint, a
 /// scheduling context), destroyed with every capability to it when it is
 /// dropped. Safe where [`Object::destroy`] is not: nothing in the program

@@ -27,6 +27,7 @@ use silica_protocols::session::manager::{self as session_mgr, Error as SessionEr
 use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::ui::a11y::{self, Role};
 use silica_protocols::ui::compositor::{self, InstalledAppInfo, Theme};
+use silica_protocols::ui::surface::{self, Error as SurfError, Rect as SurfRect, Tile};
 use silica_rt::alloc::format;
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -58,6 +59,7 @@ type CompositorClient = compositor::Client<Channel, Handle>;
 type MixerClient = mixer::Client<Channel, Handle>;
 type SystemClient = sys_mgr::Client<Channel, Handle>;
 type A11yClient = a11y::Client<Channel, Handle>;
+type SurfaceClient = surface::Client<Channel, Handle>;
 
 fn main(_info: &'static ProcessInfo) -> i64 {
     match run() {
@@ -315,6 +317,12 @@ fn run() -> Result<(), String> {
     println!("TEST desktop.a11y PASS");
 
     // -----------------------------------------------------------------------
+    // Sub-suite 4b: desktop.double_buffer
+    // -----------------------------------------------------------------------
+    check_double_buffer(&mut comp, primary)?;
+    println!("TEST desktop.double_buffer PASS");
+
+    // -----------------------------------------------------------------------
     // Sub-suite 5: desktop.audio
     // -----------------------------------------------------------------------
     check_audio(&mut mixer, &timer)?;
@@ -536,6 +544,101 @@ fn check_a11y(comp: &mut CompositorClient, bounds: Rect, timer: &OwnedObject) ->
     Ok(())
 }
 
+/// Opaque BGRA8888 test colours (`0xAARRGGBB` little-endian words).
+const RED: u32 = 0xFFFF_0000;
+const BLUE: u32 = 0xFF00_00FF;
+const GREEN: u32 = 0xFF00_FF00;
+/// Side of the square test surface.
+const DBUF_SIDE: u32 = 256;
+
+/// Fill a lent pixel frame with one colour.
+fn fill_frame(mem: &SharedMemory, px: u32) {
+    let shared = mem.shared();
+    let row: Vec<u8> = core::iter::repeat_n(px.to_le_bytes(), DBUF_SIDE as usize).flatten().collect();
+    for y in 0..DBUF_SIDE as usize {
+        shared.write_bytes(y * row.len(), &row);
+    }
+}
+
+/// How many pixels of the captured primary output are exactly `px`.
+fn count_px(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory, px: u32) -> Result<usize, String> {
+    let rep =
+        comp.capture_frame(output_id, lend(frame.frame(), RW, 0)?).map_err(|e| format!("compositor.capture_frame({output_id}): {e:?}"))?;
+    let mem = frame.shared();
+    let mut row: Vec<u8> = core::iter::repeat_n(0u8, rep.width as usize * 4).collect();
+    let mut n = 0;
+    for y in 0..rep.height as usize {
+        mem.read_bytes(y * rep.stride as usize * 4, &mut row);
+        n += row.as_chunks::<4>().0.iter().filter(|b| u32::from_le_bytes(**b) == px).count();
+    }
+    Ok(n)
+}
+
+/// `silica.ui.Surface` v3 double buffering, end to end: once a commit names a
+/// buffer, the compositor shows only that buffer, so what the client draws
+/// into the other one never reaches the screen, even when the compositor
+/// recomposites the window meanwhile. Hostile buffer indices are refused.
+/// `commit` composites before it returns and `capture_frame` flushes pending
+/// damage first, so call order alone orders what is captured: no sleeps.
+fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
+    let created = comp
+        .create_surface("Double buffer check", "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE)
+        .map_err(|e| format!("create_surface: {e:?}"))?;
+    let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
+    let bits = scanout_bits(DBUF_SIDE, DBUF_SIDE)?;
+    let front = SharedMemory::new(bits).map_err(|e| format!("front alloc: {e:?}"))?;
+    let back = SharedMemory::new(bits).map_err(|e| format!("back alloc: {e:?}"))?;
+    let tiny = SharedMemory::new(12).map_err(|e| format!("tiny alloc: {e:?}"))?;
+    let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
+
+    // Hostile orders and indices.
+    if !matches!(surf.attach_back(lend(back.frame(), Rights::READ, 0)?), Err(CallError::Error(SurfError::NotAttached))) {
+        return Err(String::from("attach_back before attach was not refused with not_attached"));
+    }
+    fill_frame(&front, RED);
+    surf.attach(lend(front.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
+    if !matches!(surf.commit(Array::new(&all), None, 1), Err(CallError::Error(SurfError::NotAttached))) {
+        return Err(String::from("commit(buffer=1) without a back buffer was not refused with not_attached"));
+    }
+    if !matches!(surf.commit(Array::new(&all), None, 2), Err(CallError::Error(SurfError::Outside))) {
+        return Err(String::from("commit(buffer=2) was not refused with outside"));
+    }
+    if !matches!(surf.attach_back(lend(tiny.frame(), Rights::READ, 0)?), Err(CallError::Error(SurfError::BadMemory))) {
+        return Err(String::from("attach_back with a frame too small was not refused with bad_memory"));
+    }
+    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0): {e:?}"))?;
+
+    // Buffer 1 shown.
+    fill_frame(&back, BLUE);
+    surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
+    surf.commit(Array::new(&all), None, 1).map_err(|e| format!("commit(1): {e:?}"))?;
+    let cap_bits = scanout_bits(primary.width, primary.height)?;
+    let capture = SharedMemory::new(cap_bits).map_err(|e| format!("capture alloc: {e:?}"))?;
+    let blue = count_px(comp, primary.id, &capture, BLUE)?;
+    let red = count_px(comp, primary.id, &capture, RED)?;
+    if blue < (DBUF_SIDE * DBUF_SIDE / 2) as usize || red != 0 {
+        return Err(format!("after commit(1): blue={blue} red={red}; the back buffer is not the one shown"));
+    }
+
+    // Draw into the front buffer (not shown) and make the compositor
+    // recomposite the window: nothing of it may appear.
+    fill_frame(&front, GREEN);
+    surf.set_glass_regions(Array::new(&[])).map_err(|e| format!("set_glass_regions: {e:?}"))?;
+    let green = count_px(comp, primary.id, &capture, GREEN)?;
+    if green != 0 {
+        return Err(format!("{green} pixels of the buffer being drawn reached the screen"));
+    }
+
+    // Committing the front buffer shows it.
+    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0) after drawing: {e:?}"))?;
+    let green = count_px(comp, primary.id, &capture, GREEN)?;
+    if green < (DBUF_SIDE * DBUF_SIDE / 2) as usize {
+        return Err(format!("after commit(0): green={green}; the front buffer is not shown again"));
+    }
+    let _ = surf.request_action(Tile::Floating, true);
+    println!("desktopcheck: double buffering blue={blue} green={green}");
+    Ok(())
+}
 fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), String> {
     let out_count = mixer.list_outputs().map_err(|e| format!("mixer.list_outputs: {e:?}"))?.outputs.len();
     mixer.set_master_volume(75, false).map_err(|e| format!("mixer.set_master_volume: {e:?}"))?;
