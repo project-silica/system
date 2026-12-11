@@ -742,7 +742,7 @@ impl SettingsApp {
     /// Handle one decoded [`UiEvent`] from the compositor event ring.
     pub fn handle_event(&mut self, ev: UiEvent) -> EventOutcome {
         match ev {
-            UiEvent::Key { usage, pressed: true, mods, ch } => self.handle_key(usage, mods, ch),
+            UiEvent::Key { usage, pressed: true, mods, ch, .. } => self.handle_key(usage, mods, ch),
             UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y),
             UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => self.handle_pointer_down(x, y),
             UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => self.handle_pointer_up(x, y),
@@ -756,7 +756,7 @@ impl SettingsApp {
                 EventOutcome { needs_redraw: dirty, action: None }
             }
             UiEvent::Theme { dark } => EventOutcome { needs_redraw: self.set_dark_theme(dark), action: None },
-            UiEvent::Configure { width, height, flags } => {
+            UiEvent::Configure { width, height, flags, .. } => {
                 let mut dirty = false;
                 if width > 0 && height > 0 {
                     dirty |= self.resize(width, height);
@@ -3320,7 +3320,7 @@ mod tests {
         assert!(!app.dark_theme());
 
         // 2. Switch to Audio tab via Ctrl+Tab
-        let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, mods: MOD_CTRL, ch: 0 });
+        let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(out.needs_redraw);
         assert_eq!(app.active_tab(), SettingsTab::Audio);
         app.render(&mut buf);
@@ -3332,25 +3332,25 @@ mod tests {
 
         // Clamp upper bound at 100
         for _ in 0..10 {
-            let _ = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, mods: 0, ch: 0 });
+            let _ = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, repeat: false, mods: 0, ch: 0 });
         }
-        let upper = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, mods: 0, ch: 0 });
+        let upper = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(upper.action, Some(SettingsAction::SetVolume(100, false)));
 
         // Clamp lower bound at 0
         for _ in 0..25 {
-            let _ = app.handle_event(UiEvent::Key { usage: 0x50, pressed: true, mods: 0, ch: 0 });
+            let _ = app.handle_event(UiEvent::Key { usage: 0x50, pressed: true, repeat: false, mods: 0, ch: 0 });
         }
-        let lower = app.handle_event(UiEvent::Key { usage: 0x50, pressed: true, mods: 0, ch: 0 });
+        let lower = app.handle_event(UiEvent::Key { usage: 0x50, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(lower.action, Some(SettingsAction::SetVolume(0, false)));
 
         // Home/End on focused slider
         assert_eq!(
-            app.handle_event(UiEvent::Key { usage: wkey::END, pressed: true, mods: 0, ch: 0 }).action,
+            app.handle_event(UiEvent::Key { usage: wkey::END, pressed: true, repeat: false, mods: 0, ch: 0 }).action,
             Some(SettingsAction::SetVolume(100, false))
         );
         assert_eq!(
-            app.handle_event(UiEvent::Key { usage: wkey::HOME, pressed: true, mods: 0, ch: 0 }).action,
+            app.handle_event(UiEvent::Key { usage: wkey::HOME, pressed: true, repeat: false, mods: 0, ch: 0 }).action,
             Some(SettingsAction::SetVolume(0, false))
         );
 
@@ -3359,7 +3359,7 @@ mod tests {
         let mute_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Mute Audio").unwrap().id;
         assert_eq!(app.perform_a11y(mute_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SetVolume(0, true)));
         assert!(app.snapshot().audio.muted);
-        let hijack_check = app.handle_event(UiEvent::Key { usage: wkey::RIGHT, pressed: true, mods: 0, ch: 0 });
+        let hijack_check = app.handle_event(UiEvent::Key { usage: wkey::RIGHT, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(hijack_check.action, None, "Right arrow while Mute is focused must not hijack volume");
         assert_eq!(app.perform_a11y(mute_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SetVolume(0, false)));
         assert!(!app.snapshot().audio.muted);
@@ -3464,7 +3464,7 @@ mod tests {
 
             // Scroll down via wheel and verify zero overlap & clipped A11y at bottom too
             for _ in 0..10 {
-                let _ = app.handle_event(UiEvent::PointerWheel { dx: 0, dy: -2, mods: 0 });
+                let _ = app.handle_event(UiEvent::PointerWheel { dx: 0, dy: -2, dx_120: 0, dy_120: -240, mods: 0 });
             }
             assert!(app.active_scrollbar().offset > 0, "{tab:?} must scroll down on wheel");
             app.render(&mut buf);
@@ -3502,7 +3502,7 @@ mod tests {
 
         let slider_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Slider).unwrap().id;
         assert_eq!(app.perform_a11y(slider_id, A11yAction::Increment), Err(A11yError::Disabled));
-        let out = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, mods: 0, ch: 0 });
+        let out = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(out.action, None);
 
         // System tab Live image mode also renders cleanly without overlap.
@@ -3589,13 +3589,13 @@ mod tests {
             app.update_snapshot(rich_snapshot());
 
             for expected in [SettingsTab::Audio, SettingsTab::Input, SettingsTab::Network, SettingsTab::System, SettingsTab::Displays] {
-                let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, mods: MOD_CTRL, ch: 0 });
+                let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
                 assert!(out.needs_redraw);
                 assert_eq!(app.active_tab(), expected);
                 app.render(&mut buf);
                 verify_full_a11y_tree(&app);
             }
-            let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, mods: MOD_CTRL | MOD_SHIFT, ch: 0 });
+            let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, repeat: false, mods: MOD_CTRL | MOD_SHIFT, ch: 0 });
             assert!(out.needs_redraw);
             assert_eq!(app.active_tab(), SettingsTab::System);
         }

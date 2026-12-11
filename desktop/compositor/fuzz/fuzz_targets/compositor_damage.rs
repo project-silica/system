@@ -222,9 +222,9 @@ fuzz_target!(|data: &[u8]| {
     let primary_h: u32 = if cfg & 2 == 0 { 200 } else { 240 };
     let dual = cfg & 4 != 0;
 
-    let mut outputs = vec![OutputGeometry { id: 0, x: 0, y: 0, width: primary_w, height: primary_h, refresh_mhz: 60_000, primary: true }];
+    let mut outputs = vec![OutputGeometry { id: 0, x: 0, y: 0, width: primary_w, height: primary_h, refresh_mhz: 60_000, primary: true, scale_pct: 100 }];
     if dual {
-        outputs.push(OutputGeometry { id: 1, x: primary_w as i32, y: 0, width: 120, height: 96, refresh_mhz: 60_000, primary: false });
+        outputs.push(OutputGeometry { id: 1, x: primary_w as i32, y: 0, width: 120, height: 96, refresh_mhz: 60_000, primary: false, scale_pct: 100 });
     }
     core.set_outputs(outputs);
     assert!(core.outputs().len() <= MAX_OUTPUTS);
