@@ -14,17 +14,15 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use silica_idl_rt::{Array, CallError, CapList, Header, Status, TransportError, encode_error_reply, refusal, status_reply};
+use silica_idl_rt::{Array, CallError, CapList, Capability, Header, Status, TransportError, encode_error_reply, refusal, status_reply};
 use silica_protocols::paging::PART_BYTES;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, SurfaceRole};
 use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
-use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
-use silica_rt::mem::{self, ReadLentMemory, SharedMemory};
-use silica_rt::ring;
-use silica_rt::slots;
-use silica_rt::sys::{self, Cap, Rights};
+use silica_shm::ring;
+
+use crate::platform::{Grant, Platform};
 use silica_ui::a11y::A11yTree;
 use silica_ui::gamma::Canvas;
 
@@ -91,8 +89,8 @@ pub enum Lost {
 /// compositor there are two and the client always draws into the one not
 /// shown, so a half-drawn frame never reaches the screen; against an older
 /// one, a single buffer drawn in place.
-struct PixelBuffers {
-    bufs: [Option<ReadLentMemory>; 2],
+struct PixelBuffers<P: Platform> {
+    bufs: [Option<P::Pixels>; 2],
     bits: u8,
     width: u32,
     height: u32,
@@ -101,7 +99,7 @@ struct PixelBuffers {
     double: bool,
 }
 
-impl PixelBuffers {
+impl<P: Platform> PixelBuffers<P> {
     const fn new() -> Self {
         Self { bufs: [None, None], bits: 0, width: 0, height: 0, drawing: 0, double: false }
     }
@@ -109,27 +107,27 @@ impl PixelBuffers {
     /// Lend buffers for a `width x height` surface. Larger buffers are
     /// allocated only after the old ones are given back (release before
     /// grow), so a resize fits the app's memory budget.
-    fn attach(&mut self, surf: &mut surface::Client<Channel, Handle>, width: u32, height: u32) -> Result<(), CallError<surface::Error>> {
+    fn attach(&mut self, surf: &mut surface::Client<P::Chan, P::Handle>, width: u32, height: u32) -> Result<(), CallError<surface::Error>> {
         let need = surface_frame_bits(width, height).ok_or(CallError::Error(surface::Error::InvalidSize))?;
         if need > self.bits || self.bufs[0].is_none() {
             self.bufs = [None, None];
-            let _ = mem::trim();
+            P::trim();
             self.bits = need;
-            self.bufs[0] = Some(ReadLentMemory::new(need).map_err(|_| CallError::Error(surface::Error::BadMemory))?);
+            self.bufs[0] = Some(P::pixels(need).ok_or(CallError::Error(surface::Error::BadMemory))?);
         }
         let Some(front) = self.bufs[0].as_ref() else {
             return Err(CallError::Error(surface::Error::BadMemory));
         };
-        surf.attach(front.lend().map_err(|_| CallError::Error(surface::Error::BadMemory))?, width, height, width)?;
+        surf.attach(P::lend_pixels(front).ok_or(CallError::Error(surface::Error::BadMemory))?, width, height, width)?;
         self.width = width;
         self.height = height;
         self.drawing = 0;
         self.double = false;
 
         if self.bufs[1].is_none() {
-            self.bufs[1] = ReadLentMemory::new(self.bits).ok();
+            self.bufs[1] = P::pixels(self.bits);
         }
-        let lent_back = self.bufs[1].as_ref().and_then(|b| b.lend().ok());
+        let lent_back = self.bufs[1].as_ref().and_then(|b| P::lend_pixels(b));
         match lent_back.map(|cap| surf.attach_back(cap)) {
             Some(Ok(_)) => {
                 self.double = true;
@@ -145,7 +143,7 @@ impl PixelBuffers {
     /// The buffer to draw the next frame into, as `width * height` words.
     fn drawing_words(&mut self) -> Option<&mut [u32]> {
         let px = (self.width as usize).checked_mul(self.height as usize)?;
-        self.bufs[self.drawing].as_mut().and_then(|b| b.words_mut().get_mut(..px))
+        self.bufs[self.drawing].as_mut().and_then(|b| P::pixel_words(b).get_mut(..px))
     }
 
     /// After a successful `commit(drawing)`: that buffer is shown, draw into the other.
@@ -157,30 +155,30 @@ impl PixelBuffers {
 }
 
 /// Live connection: the surface channel and the frames lent to it.
-struct Conn {
-    surface: surface::Client<Channel, Handle>,
-    pixels: PixelBuffers,
+struct Conn<P: Platform> {
+    surface: surface::Client<P::Chan, P::Handle>,
+    pixels: PixelBuffers<P>,
     /// Kept alive for the lifetime of `events`.
-    _event_ring_mem: SharedMemory,
+    _event_ring_mem: P::Shared,
     events: ring::Consumer<RECORD_SIZE>,
     /// Revocable gate in front of the application's `silica.ui.A11y` endpoint.
-    a11y_gate: Option<Handle>,
+    a11y_gate: Option<P::Handle>,
 }
 
-impl Drop for Conn {
+impl<P: Platform> Drop for Conn<P> {
     fn drop(&mut self) {
         if let Some(gate) = self.a11y_gate.take() {
-            let _ = gate.revoke();
+            P::revoke(&gate);
         }
     }
 }
 
 /// One `silica.ui.Surface`, its lent frames, and the state the compositor
 /// last configured.
-pub struct Surface {
-    compositor: compositor::Client<Channel, Handle>,
+pub struct Surface<P: Platform> {
+    compositor: compositor::Client<P::Chan, P::Handle>,
     spec: SurfaceSpec,
-    conn: Option<Conn>,
+    conn: Option<Conn<P>>,
     lost: Option<Lost>,
     width: u32,
     height: u32,
@@ -190,9 +188,9 @@ pub struct Surface {
     cursor: Cursor,
 }
 
-impl Surface {
+impl<P: Platform> Surface<P> {
     /// A disconnected surface that will ask `compositor` for a `width x height` window.
-    pub fn new(compositor: compositor::Client<Channel, Handle>, spec: SurfaceSpec, width: u32, height: u32) -> Self {
+    pub fn new(compositor: compositor::Client<P::Chan, P::Handle>, spec: SurfaceSpec, width: u32, height: u32) -> Self {
         let mut s = Self {
             compositor,
             spec,
@@ -210,8 +208,8 @@ impl Surface {
     }
 
     /// A surface on the compositor capability `cap` (no call time limit).
-    pub fn on(cap: Cap, spec: SurfaceSpec, width: u32, height: u32) -> Self {
-        Self::new(compositor::Client::from(Channel::new(cap)), spec, width, height)
+    pub fn on(cap: P::Cap, spec: SurfaceSpec, width: u32, height: u32) -> Self {
+        Self::new(compositor::Client::from(P::channel(cap)), spec, width, height)
     }
 
     fn clamp(&self, width: u32, height: u32) -> (u32, u32) {
@@ -221,12 +219,12 @@ impl Surface {
     }
 
     /// The `silica.ui.Compositor` client this surface was created through.
-    pub const fn compositor(&mut self) -> &mut compositor::Client<Channel, Handle> {
+    pub const fn compositor(&mut self) -> &mut compositor::Client<P::Chan, P::Handle> {
         &mut self.compositor
     }
 
     /// The live `silica.ui.Surface` client, if connected.
-    pub fn client(&mut self) -> Option<&mut surface::Client<Channel, Handle>> {
+    pub fn client(&mut self) -> Option<&mut surface::Client<P::Chan, P::Handle>> {
         self.conn.as_mut().map(|c| &mut c.surface)
     }
 
@@ -279,7 +277,7 @@ impl Surface {
         self.conn = None;
         self.lost = Some(why);
         self.cursor = Cursor::Default;
-        let _ = mem::trim();
+        P::trim();
     }
 
     /// Note a failed call; `peer_gone` / `revoked` end the connection.
@@ -303,9 +301,9 @@ impl Surface {
     /// register `a11y` (an endpoint the caller serves) behind a gate that is
     /// revoked when this connection ends. Returns `false` if the compositor
     /// refused or is gone.
-    pub fn connect(&mut self, a11y: Option<Cap>) -> bool {
+    pub fn connect(&mut self, a11y: Option<P::Cap>) -> bool {
         self.conn = None;
-        let _ = mem::trim();
+        P::trim();
         let (w, h) = (self.width, self.height);
         let created = match self.compositor.create_surface(&self.spec.title, &self.spec.app_id, self.spec.role, w, h) {
             Ok(c) => c,
@@ -314,13 +312,12 @@ impl Surface {
                 return false;
             }
         };
-        let mut surf = surface::Client::<Channel, Handle>::from(Channel::owned(created.surface));
+        let mut surf = surface::Client::<P::Chan, P::Handle>::from(P::channel_owned(created.surface));
 
         // Events first: the first configure sizes the pixel buffers, so they are allocated once.
-        let Ok(event_ring_mem) = SharedMemory::new(12) else { return false };
-        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-        let Some(ring_cap) = derive_handle(event_ring_mem.frame(), rw, 0) else { return false };
-        let Some(ev_note) = derive_handle(slots::EVENTS, Rights::WRITE, SIG_SURFACE_EVENTS) else { return false };
+        let Some(event_ring_mem) = P::shared(12) else { return false };
+        let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
+        let Some(ev_note) = P::derive(P::events(), Grant::Signal, SIG_SURFACE_EVENTS) else { return false };
         let Ok(att) = surf.attach_events(ring_cap, ev_note) else { return false };
         let cfg = att.configure;
         self.focused = cfg.focused;
@@ -329,17 +326,17 @@ impl Surface {
         let (w, h) = if cfg.width > 0 && cfg.height > 0 { self.clamp(cfg.width, cfg.height) } else { (w, h) };
         let _ = surf.ack_configure(cfg.serial);
 
-        let Some(mut events) = ring::Consumer::<RECORD_SIZE>::new(event_ring_mem.shared(), UI_EVENT_RING_CAP) else { return false };
+        let Some(mut events) = ring::Consumer::<RECORD_SIZE>::new(P::region(&event_ring_mem), UI_EVENT_RING_CAP) else { return false };
         let _ = events.sleep();
 
-        let mut pixels = PixelBuffers::new();
+        let mut pixels = PixelBuffers::<P>::new();
         if pixels.attach(&mut surf, w, h).is_err() {
             return false;
         }
 
-        let a11y_gate = a11y.and_then(|ep| derive_handle(ep, call_rights(), 0));
+        let a11y_gate = a11y.and_then(|ep| P::derive(ep, Grant::Call, 0));
         if let Some(gate) = a11y_gate.as_ref()
-            && let Some(a11y_cap) = derive_handle(gate.cap(), call_rights(), 0)
+            && let Some(a11y_cap) = P::derive(P::cap(gate), Grant::Call, 0)
         {
             let _ = surf.set_a11y(a11y_cap);
         }
@@ -448,6 +445,15 @@ impl Surface {
         conn.pixels.drawing_words().map(|words| Canvas::new(words, w, h, w))
     }
 
+    /// The buffer the next frame is drawn into, as `width * height` BGRA
+    /// words (row stride `width`), with its width and height: for programs
+    /// that rasterize themselves rather than through [`Surface::canvas`].
+    pub fn frame(&mut self) -> Option<(&mut [u32], u32, u32)> {
+        let conn = self.conn.as_mut()?;
+        let (w, h) = (conn.pixels.width, conn.pixels.height);
+        conn.pixels.drawing_words().map(|words| (words, w, h))
+    }
+
     /// Show the frame drawn since the last commit; `damage` empty means the whole surface.
     pub fn commit(&mut self, damage: &[WireRect]) -> bool {
         let Some(conn) = self.conn.as_mut() else { return false };
@@ -524,11 +530,11 @@ pub trait A11yServer {
 /// Answer one `silica.ui.A11y` request: `snapshot` pages through the
 /// server's tree, `perform` on a node in that tree goes to the server and on
 /// any other node is refused with `unknown_node`. Returns the reply length.
-pub fn answer_a11y<S: A11yServer + ?Sized>(
+pub fn answer_a11y<H: Capability, S: A11yServer + ?Sized>(
     request: &[u8],
-    caps: CapList<Handle>,
+    caps: CapList<H>,
     reply: &mut [u8],
-    reply_caps: &mut CapList<Handle>,
+    reply_caps: &mut CapList<H>,
     server: &mut S,
 ) -> usize {
     let ordinal = match Header::decode(request) {
@@ -567,16 +573,6 @@ pub fn answer_a11y<S: A11yServer + ?Sized>(
     }
 }
 
-/// Rights a client needs to call an endpoint and pass capabilities through it.
-pub(crate) const fn call_rights() -> Rights {
-    Rights(Rights::WRITE.0 | Rights::GRANT.0)
-}
-
-pub(crate) fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
-    let slot = free_slot()?;
-    if sys::cap_derive(slots::SPACE, slot, src, rights, badge).is_err() {
-        release_slot(slot);
-        return None;
-    }
-    Some(Handle::new(Cap(slot)))
-}
+#[cfg(test)]
+#[path = "surface_tests.rs"]
+mod tests;

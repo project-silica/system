@@ -351,7 +351,7 @@ impl<'a> Canvas<'a> {
 
     /// Stream `dirty` pixels from this canvas to a mapped device framebuffer (`Mmio`)
     /// with row stride `dst_stride` (in pixels). 100% safe (`#![forbid(unsafe_code)]`).
-    pub fn copy_to_mmio(&self, dst: &silica_rt::mmio::Mmio, dst_stride: u32, dirty: Rect) {
+    pub fn copy_to_mmio(&self, dst: &silica_shm::mmio::Mmio, dst_stride: u32, dirty: Rect) {
         let r = dirty.intersect(self.bounds());
         if r.is_empty() || dst_stride == 0 {
             return;

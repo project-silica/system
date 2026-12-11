@@ -9,12 +9,22 @@ publish.workspace = true
 [lib]
 bench = false
 
+[features]
+default = ["rt"]
+# Programs on the native runtime: `AppWindow`, `Grants`, `entry!`, `Surface<Rt>`.
+rt = ["dep:silica-rt"]
+# Rust `std` programs on Silica's libc: `Surface<Native>`.
+native = ["dep:silica-native", "silica-ui/std"]
+
 [dependencies]
-silica-rt = { workspace = true }
+silica-rt = { workspace = true, optional = true }
+silica-native = { workspace = true, optional = true }
+silica-shm = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
 silica-ui = { workspace = true }
 silica-pkg = { workspace = true }
+
 
 [lints]
 workspace = true

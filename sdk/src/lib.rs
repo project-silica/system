@@ -6,10 +6,13 @@
 //! - [`entry!`]: declares the native program entry point (wraps `silica_rt::main!`).
 //! - [`Grants`]: typed accessors over `slots::FIRST_GRANT + n` matching the exact
 //!   canonical capability layout `sessiond` mints from `silica-app.toml`.
-//! - [`Surface`]: the `silica.ui.Surface` client contract with no event loop
+//! - [`surface::Surface`]: the `silica.ui.Surface` client contract with no event loop
 //!   or chrome policy (create, lend two buffers, follow configure, commit,
 //!   learn compositor loss from the kernel), for programs that run their own
-//!   loop; [`surface::answer_a11y`] serves their `silica.ui.A11y` tree.
+//!   loop; [`surface::answer_a11y`] serves their `silica.ui.A11y` tree. It is
+//!   written once over [`platform::Platform`]: `Surface` (feature `rt`, the
+//!   default) for programs on `silica_rt`, `NativeSurface` (feature `native`)
+//!   for Rust `std` programs on Silica's libc (Servo).
 //! - [`App`] & [`AppWindow`] & [`run_app`]: managed `silica.ui.Surface` creation,
 //!   12 px translucent rounded Silica window chrome with hover/press window
 //!   controls, release-before-grow framebuffer resizing (up to `3840x2160`),
@@ -64,16 +67,23 @@
 
 extern crate alloc;
 
+#[cfg(feature = "rt")]
 pub mod grants;
+pub mod platform;
 pub mod surface;
+#[cfg(feature = "rt")]
 pub mod window;
 
 pub use silica_idl_rt as idl;
+#[cfg(feature = "native")]
+pub use silica_native as native;
 pub use silica_pkg as pkg;
 pub use silica_protocols as protocols;
+#[cfg(feature = "rt")]
 pub use silica_rt as rt;
 pub use silica_ui as ui;
 
+#[cfg(feature = "rt")]
 pub use grants::{Grants, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION, SLOT_TCP};
 pub use silica_protocols::ui::a11y::Action as A11yAction;
 pub use silica_protocols::ui::events::UiEvent;
@@ -81,16 +91,26 @@ pub use silica_protocols::ui::surface::Tile;
 pub use silica_ui::a11y::A11yTree;
 pub use silica_ui::gamma::{Canvas, Rect};
 pub use silica_ui::tokens::{Theme, ThemeKind};
-pub use surface::{Lost, Surface, SurfaceSpec};
+pub use surface::{Lost, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, SurfaceSpec, surface_frame_bits, tile_from_configure_flags};
+
+/// A surface of a program on the native runtime.
+#[cfg(feature = "rt")]
+pub type Surface = surface::Surface<platform::rt::Rt>;
+/// A surface of a Rust `std` program on Silica's libc.
+#[cfg(feature = "native")]
+pub type NativeSurface = surface::Surface<platform::native::Native>;
+
+#[cfg(feature = "rt")]
 pub use window::{
-    App, AppWindow, DEFAULT_HEADER_HEIGHT, EventCtx, HeaderAction, HeaderControl, HeaderState, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH,
-    MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH, RenderCtx, TABBED_HEADER_HEIGHT, WINDOW_CORNER_RADIUS, WindowConfig, WindowError,
-    clamp_surface_size, next_expand_tile, next_split_tile, run_app, run_app_with_config, surface_frame_bits, tile_from_configure_flags,
+    App, AppWindow, DEFAULT_HEADER_HEIGHT, EventCtx, HeaderAction, HeaderControl, HeaderState, MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH,
+    RenderCtx, TABBED_HEADER_HEIGHT, WINDOW_CORNER_RADIUS, WindowConfig, WindowError, clamp_surface_size, next_expand_tile,
+    next_split_tile, run_app, run_app_with_config,
 };
 
 /// Declare the entry point of a Silica native application.
 ///
 /// Wraps [`silica_rt::main!`] for a `fn(&'static ProcessInfo) -> i64`.
+#[cfg(feature = "rt")]
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {

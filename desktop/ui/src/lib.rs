@@ -130,7 +130,7 @@ mod tests {
         let mark = Color::rgb(0xAA, 0xBB, 0xCC);
         canvas.fill_rect(Rect::new(4, 3, 5, 4), mark);
 
-        let mmio = silica_rt::mmio::Mmio::test_region(16 * 16 * 4);
+        let mmio = silica_shm::mmio::Mmio::test_region(16 * 16 * 4);
         canvas.copy_to_mmio(&mmio, 16, Rect::new(4, 3, 5, 4));
         assert_eq!(mmio.read32((3 * 16 + 4) * 4), mark.to_bgra_u32());
         assert_eq!(mmio.read32((6 * 16 + 8) * 4), mark.to_bgra_u32());

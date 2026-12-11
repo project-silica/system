@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "rt",
+    "shm",
+    "native",
     "proc",
     "init",
     "init/manifest",
@@ -93,7 +95,7 @@ members = [
     "desktop/apps/settings",
 ]
 # The libraries also build on the host, for clippy; the programs need the Silica target.
-default-members = ["rt", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/settings"]
+default-members = ["rt", "shm", "native", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/settings"]
 
 [workspace.package]
 version = "0.0.0"
@@ -116,6 +118,8 @@ silica-formats = { path = "../kernel/formats" }
 silica-idl-rt = { path = "../idl/rt" }
 silica-idlc = { path = "../idl/idlc" }
 silica-rt = { path = "rt" }
+silica-shm = { path = "shm" }
+silica-native = { path = "native" }
 silica-proc = { path = "proc" }
 silica-driver = { path = "drivers/framework" }
 silica-queue = { path = "queue" }

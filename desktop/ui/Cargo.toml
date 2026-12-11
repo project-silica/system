@@ -12,8 +12,13 @@ bench = false
 [lints]
 workspace = true
 
+[features]
+# Programs built on Rust `std` (through `silica-sdk`'s `native`): the font
+# parser uses std's float functions instead of its no_std replacements.
+std = ["ttf-parser/std"]
+
 [dependencies]
 ttf-parser = { workspace = true }
-silica-rt = { workspace = true }
+silica-shm = { workspace = true }
 silica-protocols = { workspace = true }
 silica-idl-rt = { workspace = true }
