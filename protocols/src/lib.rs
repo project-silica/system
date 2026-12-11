@@ -104,6 +104,11 @@ pub mod fs {
     include!(concat!(env!("OUT_DIR"), "/silica_fs_seal.rs"));
 }
 
+/// `silica.media.Session`.
+pub mod media {
+    include!(concat!(env!("OUT_DIR"), "/silica_media_session.rs"));
+}
+
 /// `silica.pkg.Store`.
 pub mod pkg {
     include!(concat!(env!("OUT_DIR"), "/silica_pkg_store.rs"));

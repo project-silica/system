@@ -504,19 +504,35 @@ impl SessionService {
     }
 
     /// Open (creating if missing) `/apps/<app_id>/<dir_name>` on the primary writable
-    /// data volume and return a capability-scoped `silica.fs.Directory` handle
-    /// restricted to read-only (`!write`) or read-write (`write`). Never grants root!
+    /// data volume (`FS_ROOT`, falling back to `silica.fs.Volumes`) and return a
+    /// capability-scoped `silica.fs.Directory` handle restricted to read-only (`!write`)
+    /// or read-write (`write`). Never grants root!
     fn open_app_sandbox_dir(&mut self, app_id: &str, dir_name: &str, write: bool) -> Option<Handle> {
-        let rep = self.volumes.list().ok()?;
-        let chosen = rep
-            .volumes
-            .iter()
-            .filter(|v| matches!(v.state, VolState::Mounted | VolState::Mounting))
-            .find(|v| !matches!(v.format, VolFormat::Ext | VolFormat::Iso9660))
-            .map(|v| (v.device, v.whole))?;
-        let root_handle = self.volumes.open(chosen.0, chosen.1, DIR_RW_RIGHTS).ok()?.root;
-        let mut cur = dir::Client::<Channel, Handle>::from(Channel::owned_within(root_handle, SERVICE_CALL_LIMIT));
-        for segment in ["apps", app_id, dir_name] {
+        let mut cur = if matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
+            let apps_handle = match self.fs_root.open_dir("apps", DIR_RW_RIGHTS) {
+                Ok(r) => r.dir,
+                Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => self.fs_root.create_dir("apps").ok()?.dir,
+                Err(_) => return None,
+            };
+            dir::Client::<Channel, Handle>::from(Channel::owned_within(apps_handle, SERVICE_CALL_LIMIT))
+        } else {
+            let rep = self.volumes.list().ok()?;
+            let chosen = rep
+                .volumes
+                .iter()
+                .filter(|v| matches!(v.state, VolState::Mounted | VolState::Mounting))
+                .find(|v| !matches!(v.format, VolFormat::Ext | VolFormat::Iso9660))
+                .map(|v| (v.device, v.whole))?;
+            let root_handle = self.volumes.open(chosen.0, chosen.1, DIR_RW_RIGHTS).ok()?.root;
+            let mut root = dir::Client::<Channel, Handle>::from(Channel::owned_within(root_handle, SERVICE_CALL_LIMIT));
+            let apps_handle = match root.open_dir("apps", DIR_RW_RIGHTS) {
+                Ok(r) => r.dir,
+                Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => root.create_dir("apps").ok()?.dir,
+                Err(_) => return None,
+            };
+            dir::Client::<Channel, Handle>::from(Channel::owned_within(apps_handle, SERVICE_CALL_LIMIT))
+        };
+        for segment in [app_id, dir_name] {
             let next_handle = match cur.open_dir(segment, DIR_RW_RIGHTS) {
                 Ok(r) => r.dir,
                 Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => cur.create_dir(segment).ok()?.dir,
@@ -1365,8 +1381,26 @@ impl SessionService {
             }
         }
 
+        let aspace_bits = if manifest.memory_bits >= 30 {
+            22
+        } else if manifest.memory_bits >= 29 {
+            21
+        } else if manifest.memory_bits >= 28 {
+            20
+        } else if manifest.memory_bits >= 26 {
+            19
+        } else if manifest.memory_bits >= 24 {
+            18
+        } else {
+            16
+        };
+        let space_bits = if manifest.memory_bits >= 26 { 12 } else { 10 };
+        let stack_bits = if manifest.memory_bits >= 26 { 20 } else { 18 };
         let mut prog = Program {
             mem_bits: manifest.memory_bits,
+            aspace_bits,
+            space_bits,
+            stack_bits,
             grants: &child_grants,
             events: Some(events.cap()),
             args,
