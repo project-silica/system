@@ -968,7 +968,7 @@ impl AppWindow {
         app.build_a11y(&mut self.a11y, window_a11y_id);
 
         let damage = [WireRect { x: 0, y: 0, width: w, height: h }];
-        match conn.surface.commit(Array::new(&damage), None) {
+        match conn.surface.commit(Array::new(&damage), None, 0) {
             Ok(_) => {}
             Err(CallError::Transport(TransportError::PeerGone)) => {
                 self.reconnect_surface(app);

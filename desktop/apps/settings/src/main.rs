@@ -493,7 +493,8 @@ impl SettingsRuntime {
         canvas.copy_to_mmio(&st.pixels_mem.shared(), st.width, full);
 
         let damage = [WireRect { x: 0, y: 0, width: st.width, height: st.height }];
-        if let Err(CallError::Transport(TransportError::PeerGone | TransportError::Revoked)) = st.surface.commit(Array::new(&damage), None)
+        if let Err(CallError::Transport(TransportError::PeerGone | TransportError::Revoked)) =
+            st.surface.commit(Array::new(&damage), None, 0)
         {
             self.surface = None;
         }
