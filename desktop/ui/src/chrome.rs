@@ -697,6 +697,49 @@ pub struct WindowHeaderA11yIds {
     pub close: u32,
 }
 
+impl WindowHeaderA11yIds {
+    /// Which window control `node` is, if any. `0` never names a control.
+    pub fn control(&self, node: u32) -> Option<WindowHeaderButton> {
+        let is = |id: u32| id != 0 && id == node;
+        if is(self.minimize) {
+            Some(WindowHeaderButton::Minimize)
+        } else if is(self.split) {
+            Some(WindowHeaderButton::Split)
+        } else if is(self.expand) {
+            Some(WindowHeaderButton::Expand)
+        } else if is(self.close) {
+            Some(WindowHeaderButton::Close)
+        } else {
+            None
+        }
+    }
+}
+
+/// Copy the nodes [`draw_window_header_v2`] put in its own `header` tree into
+/// `dst` under `parent`, and rewrite `hits.a11y` to the control IDs in `dst`.
+/// Returns `(header id, dst id)` for every node, in header order.
+pub fn graft_header_a11y(dst: &mut A11yTree, parent: u32, header: &A11yTree, hits: &mut WindowHeaderHits) -> Vec<(u32, u32)> {
+    let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(header.nodes().len());
+    for node in header.nodes() {
+        let mapped_parent =
+            if node.parent == 0 { parent } else { id_map.iter().find(|&&(old, _)| old == node.parent).map_or(parent, |&(_, new)| new) };
+        let new_id = dst.push(
+            A11yNode::new(mapped_parent, node.role, node.name.clone(), node.value.clone(), node.bounds)
+                .with_state(node.state_flags)
+                .with_actions(node.actions),
+        );
+        id_map.push((node.id, new_id));
+    }
+    let remap = |old: u32| id_map.iter().find(|&&(o, _)| o == old).map_or(0, |&(_, new)| new);
+    hits.a11y = WindowHeaderA11yIds {
+        minimize: remap(hits.a11y.minimize),
+        split: remap(hits.a11y.split),
+        expand: remap(hits.a11y.expand),
+        close: remap(hits.a11y.close),
+    };
+    id_map
+}
+
 /// Configuration and interactive state for [`draw_window_header_v2`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowHeaderOpts<'a> {

@@ -276,9 +276,12 @@ caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "dir:history:rw", "dir:prese
     #[test]
     fn sdk_clients_carry_no_call_time_limit() {
         let needles = [concat!("Channel::", "within("), concat!("Channel::", "owned_within(")];
-        for (file, src) in
-            [("grants.rs", include_str!("grants.rs")), ("window.rs", include_str!("window.rs")), ("lib.rs", include_str!("lib.rs"))]
-        {
+        for (file, src) in [
+            ("grants.rs", include_str!("grants.rs")),
+            ("surface.rs", include_str!("surface.rs")),
+            ("window.rs", include_str!("window.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+        ] {
             for needle in needles {
                 assert!(!src.contains(needle), "{file} builds a time-limited channel ({needle})");
             }

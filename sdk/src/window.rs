@@ -1,51 +1,43 @@
 //! Ergonomic capability-scoped GUI windowing, 12 px translucent Silica chrome,
 //! zero-idle-wakeup event loop, release-before-grow resizing, and `silica.ui.A11y`
-//! serving.
+//! serving, built on [`Surface`].
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use silica_idl_rt::{Array, CallError, CapList, Header, Status, TransportError, encode_error_reply, refusal, status_reply};
-use silica_protocols::paging::PART_BYTES;
-use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
-use silica_protocols::ui::compositor::{self, SurfaceRole};
-use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
-use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
-use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
-use silica_rt::mem::{self, OwnedObject, ReadLentMemory, SharedMemory};
-use silica_rt::ring;
-use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
+use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
+use silica_protocols::ui::compositor::SurfaceRole;
+use silica_protocols::ui::events::UiEvent;
+use silica_protocols::ui::surface::{Cursor, Tile};
+use silica_rt::ipc::Listener;
+use silica_rt::mem::OwnedObject;
+use silica_rt::sys::{ObjectType, Wait};
 use silica_rt::{ProcessInfo, slots};
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_DISMISS, ACTION_FOCUS, Role, STATE_FOCUSED};
-use silica_ui::chrome::{WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
+use silica_ui::chrome::{
+    WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2, graft_header_a11y,
+};
 use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{Theme, ThemeKind, theme};
 
 use crate::grants::Grants;
+use crate::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, Surface, SurfaceSpec, answer_a11y};
+pub use crate::surface::{MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, surface_frame_bits, tile_from_configure_flags};
+use silica_idl_rt::CapList;
+use silica_rt::ipc::Handle;
 
 /// Minimum supported surface width in logical pixels.
 pub const MIN_SURFACE_WIDTH: u32 = 240;
 /// Minimum supported surface height in logical pixels.
 pub const MIN_SURFACE_HEIGHT: u32 = 160;
-/// Maximum supported surface width in logical pixels (fits within bounded Untyped RAM).
-pub const MAX_SURFACE_WIDTH: u32 = 3840;
-/// Maximum supported surface height in logical pixels.
-pub const MAX_SURFACE_HEIGHT: u32 = 2160;
 /// Default single-row frosted-glass window header height in pixels.
 pub const DEFAULT_HEADER_HEIGHT: u32 = 36;
 /// Standard two-row tabbed frosted-glass window header height in pixels.
 pub const TABBED_HEADER_HEIGHT: u32 = 68;
 /// Outer corner radius of Silica desktop windows in pixels.
 pub const WINDOW_CORNER_RADIUS: f32 = 12.0;
-
-/// Power-of-two capacity of the 4 KiB shared `UiEvent` ring (`64 + 128 * 16 = 2112 <= 4096`).
-const UI_EVENT_RING_CAP: u32 = 128;
-/// Notification bit on `slots::EVENTS` signalled by `sessiond` on compositor restart.
-const SIG_COMPOSITOR_RESTART: u64 = 1 << 0;
-/// Local notification bit on `slots::EVENTS` signalled by compositor when `UiEvent`s arrive.
-const SIG_SURFACE_EVENTS: u64 = 1 << 16;
 
 /// Clamp requested surface dimensions to the SDK's safe bounds (`240..=3840` by `160..=2160`).
 pub const fn clamp_surface_size(width: u32, height: u32) -> (u32, u32) {
@@ -64,26 +56,6 @@ pub const fn clamp_surface_size(width: u32, height: u32) -> (u32, u32) {
         height
     };
     (w, h)
-}
-
-/// Compute the smallest power-of-two `SharedMemory` exponent (`>= 12`) large enough
-/// to hold a `width * height` `BGRA8888` framebuffer, or `None` on overflow.
-pub fn surface_frame_bits(width: u32, height: u32) -> Option<u8> {
-    let pixels = (width as usize).checked_mul(height as usize)?;
-    let bytes = pixels.checked_mul(4)?;
-    let pow2 = bytes.max(4096).checked_next_power_of_two()?;
-    Some(pow2.trailing_zeros().max(12) as u8)
-}
-
-/// Decode a wire [`Tile`] value from `UiEvent::Configure::flags` bits `2..5`.
-pub const fn tile_from_configure_flags(flags: u32) -> Tile {
-    match (flags >> 2) & 0x7 {
-        2 => Tile::Left,
-        3 => Tile::Right,
-        4 => Tile::Maximized,
-        5 => Tile::Minimized,
-        _ => Tile::Floating,
-    }
 }
 
 /// Next tile state when clicking the header Split button (`Floating -> Left -> Right -> Floating`).
@@ -404,30 +376,8 @@ impl<'a> RenderCtx<'a> {
         };
         let mut hits = draw_window_header_v2(&mut self.canvas, self.atlas, self.theme, hdr_rect, &opts, &mut hdr_a11y);
 
-        // Merge header A11y nodes under the window root node (or as roots if none yet).
-        let parent_root = self.window_a11y_id;
-        let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(hdr_a11y.nodes().len());
-        for node in hdr_a11y.nodes() {
-            let mapped_parent = if node.parent == 0 {
-                parent_root
-            } else {
-                id_map.iter().find(|&&(old, _)| old == node.parent).map_or(parent_root, |&(_, new)| new)
-            };
-            let new_id = self.a11y.push(
-                A11yNode::new(mapped_parent, node.role, node.name.clone(), node.value.clone(), node.bounds)
-                    .with_state(node.state_flags)
-                    .with_actions(node.actions),
-            );
-            id_map.push((node.id, new_id));
-        }
-        // Control IDs now name nodes in the window's tree, not the header's scratch tree.
-        let remap = |old: u32| id_map.iter().find(|&&(o, _)| o == old).map_or(0, |&(_, new)| new);
-        hits.a11y = WindowHeaderA11yIds {
-            minimize: remap(hits.a11y.minimize),
-            split: remap(hits.a11y.split),
-            expand: remap(hits.a11y.expand),
-            close: remap(hits.a11y.close),
-        };
+        // Header nodes go under the window root; control IDs then name nodes in the window's tree.
+        graft_header_a11y(self.a11y, self.window_a11y_id, &hdr_a11y, &mut hits);
 
         *self.header_hits = hits.clone();
         hits
@@ -447,15 +397,9 @@ impl<'a> RenderCtx<'a> {
 
 /// Event context passed to [`App::on_event`] and [`App::on_a11y_action`].
 pub struct EventCtx<'a> {
-    width: u32,
-    height: u32,
-    theme_kind: ThemeKind,
-    focused: bool,
-    tile: Tile,
     grants: &'a Grants,
     header_hits: &'a WindowHeaderHits,
-    surface_client: Option<&'a mut surface::Client<Channel, Handle>>,
-    last_cursor: &'a mut Cursor,
+    surface: &'a mut Surface,
     redraw: bool,
     close_requested: bool,
     tile_request: Option<Tile>,
@@ -466,32 +410,32 @@ pub struct EventCtx<'a> {
 impl<'a> EventCtx<'a> {
     /// Current surface width in logical pixels.
     pub const fn width(&self) -> u32 {
-        self.width
+        self.surface.width()
     }
 
     /// Current surface height in logical pixels.
     pub const fn height(&self) -> u32 {
-        self.height
+        self.surface.height()
     }
 
     /// Active desktop theme kind (`DaylightQuartz` or `DarkPrism`).
     pub const fn theme_kind(&self) -> ThemeKind {
-        self.theme_kind
+        theme_kind(self.surface.dark_theme())
     }
 
     /// Active semantic theme palette.
     pub fn theme(&self) -> &'static Theme {
-        theme(self.theme_kind)
+        theme(self.theme_kind())
     }
 
     /// Whether the window currently has keyboard focus.
     pub const fn focused(&self) -> bool {
-        self.focused
+        self.surface.focused()
     }
 
     /// Current compositor tile state.
     pub const fn tile(&self) -> Tile {
-        self.tile
+        self.surface.tile()
     }
 
     /// Application's startup capability grants.
@@ -541,23 +485,17 @@ impl<'a> EventCtx<'a> {
     /// Set the pointer cursor shape shown while the pointer is over or captured
     /// by this window (deduplicated against the last requested cursor).
     pub fn set_cursor(&mut self, cursor: Cursor) {
-        if *self.last_cursor == cursor {
-            return;
-        }
-        *self.last_cursor = cursor;
-        if let Some(surf) = self.surface_client.as_mut() {
-            let _ = surf.set_cursor(cursor);
-        }
+        self.surface.set_cursor(cursor);
     }
 
     /// Write UTF-8 text to the focus-gated desktop clipboard.
     pub fn clipboard_set(&mut self, text: &str) -> bool {
-        self.surface_client.as_mut().is_some_and(|s| s.clipboard_set(text).is_ok())
+        self.surface.clipboard_set(text)
     }
 
     /// Read UTF-8 text from the focus-gated desktop clipboard.
     pub fn clipboard_get(&mut self) -> Option<String> {
-        self.surface_client.as_mut().and_then(|s| s.clipboard_get().ok().map(|r| String::from(r.text)))
+        self.surface.clipboard_get()
     }
 }
 
@@ -601,99 +539,11 @@ pub trait App {
     }
 }
 
-/// A surface's client-lent pixel buffers. Against a `silica.ui.Surface` v3
-/// compositor there are two and the SDK always draws into the one not shown,
-/// so a half-drawn frame never reaches the screen; against an older one,
-/// a single buffer drawn in place.
-struct PixelBuffers {
-    bufs: [Option<ReadLentMemory>; 2],
-    bits: u8,
-    width: u32,
-    height: u32,
-    /// Index of the buffer the next frame is drawn into.
-    drawing: usize,
-    double: bool,
-}
-
-impl PixelBuffers {
-    const fn new() -> Self {
-        Self { bufs: [None, None], bits: 0, width: 0, height: 0, drawing: 0, double: false }
-    }
-
-    /// Lend buffers for a `width x height` surface. Larger buffers are
-    /// allocated only after the old ones are given back (release before
-    /// grow), so a resize fits the app's memory budget.
-    fn attach(&mut self, surf: &mut surface::Client<Channel, Handle>, width: u32, height: u32) -> Result<(), CallError<surface::Error>> {
-        let need = surface_frame_bits(width, height).ok_or(CallError::Error(surface::Error::InvalidSize))?;
-        if need > self.bits || self.bufs[0].is_none() {
-            self.bufs = [None, None];
-            let _ = mem::trim();
-            self.bits = need;
-            self.bufs[0] = Some(ReadLentMemory::new(need).map_err(|_| CallError::Error(surface::Error::BadMemory))?);
-        }
-        let Some(front) = self.bufs[0].as_ref() else {
-            return Err(CallError::Error(surface::Error::BadMemory));
-        };
-        surf.attach(front.lend().map_err(|_| CallError::Error(surface::Error::BadMemory))?, width, height, width)?;
-        self.width = width;
-        self.height = height;
-        self.drawing = 0;
-        self.double = false;
-
-        if self.bufs[1].is_none() {
-            self.bufs[1] = ReadLentMemory::new(self.bits).ok();
-        }
-        let lent_back = self.bufs[1].as_ref().and_then(|b| b.lend().ok());
-        match lent_back.map(|cap| surf.attach_back(cap)) {
-            Some(Ok(_)) => {
-                self.double = true;
-                self.drawing = 1;
-            }
-            Some(Err(CallError::Transport(TransportError::PeerGone))) => return Err(CallError::Transport(TransportError::PeerGone)),
-            // An older compositor, or no memory for a second buffer: draw in place.
-            _ => self.bufs[1] = None,
-        }
-        Ok(())
-    }
-
-    /// The buffer to draw the next frame into, as `width * height` words.
-    fn drawing_words(&mut self) -> Option<&mut [u32]> {
-        let px = (self.width as usize).checked_mul(self.height as usize)?;
-        self.bufs[self.drawing].as_mut().and_then(|b| b.words_mut().get_mut(..px))
-    }
-
-    /// After a successful `commit(drawing)`: that buffer is shown, draw into the other.
-    fn committed(&mut self) {
-        if self.double {
-            self.drawing ^= 1;
-        }
-    }
-}
-
-/// Active compositor surface and its client-owned pixel + event frames.
-struct SurfaceConn {
-    surface: surface::Client<Channel, Handle>,
-    pixels: PixelBuffers,
-    /// Kept alive for the lifetime of `events_consumer`.
-    _event_ring_mem: SharedMemory,
-    events_consumer: ring::Consumer<RECORD_SIZE>,
-    /// Intermediate revocable gate for the compositor's `silica.ui.A11y` endpoint handle.
-    a11y_gate: Option<Handle>,
-}
-
-impl Drop for SurfaceConn {
-    fn drop(&mut self) {
-        if let Some(gate) = self.a11y_gate.take() {
-            let _ = gate.revoke();
-        }
-    }
-}
-
 /// Managed Silica desktop application window.
 ///
 /// Handles:
 /// - `silica.ui.Surface` creation & compositor restart reconnection (`slots::EVENTS` bit 0)
-/// - Client-owned `SharedMemory` framebuffer with release-before-grow resize (up to `3840x2160`)
+/// - Two client-lent buffers drawn in place, with release-before-grow resize (up to `3840x2160`)
 /// - 12 px translucent Silica frosted-glass window chrome and hover/press controls
 /// - Zero-idle-wakeup `UiEvent` ring consumption via `Listener::recv_listening(..., Wait::Forever)`
 /// - Full `silica.ui.A11y` tree pagination & action dispatch on the same single-threaded loop
@@ -701,22 +551,19 @@ impl Drop for SurfaceConn {
 pub struct AppWindow {
     config: WindowConfig,
     grants: Grants,
-    compositor: compositor::Client<Channel, Handle>,
+    surface: Surface,
     a11y_endpoint: OwnedObject,
-    surface: Option<SurfaceConn>,
     atlas: GlyphAtlas,
     a11y: A11yTree,
     header_hits: WindowHeaderHits,
     header_state: HeaderState,
-    width: u32,
-    height: u32,
-    focused: bool,
-    dark_theme: bool,
-    tile: Tile,
-    last_cursor: Cursor,
     should_exit: bool,
     /// Root `Role::Window` node of the last rendered accessibility tree.
     window_a11y_id: u32,
+}
+
+const fn theme_kind(dark: bool) -> ThemeKind {
+    if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz }
 }
 
 impl AppWindow {
@@ -737,23 +584,25 @@ impl AppWindow {
     fn open_inner(config: WindowConfig, grants: Grants, initial_dark: bool) -> Result<Self, WindowError> {
         let compositor = grants.compositor_client().ok_or(WindowError::NoCompositorGrant)?;
         let a11y_endpoint = OwnedObject::new(ObjectType::Endpoint, 0).map_err(|_| WindowError::EndpointAllocFailed)?;
-        let (w, h) = clamp_surface_size(config.width, config.height);
+        let spec = SurfaceSpec {
+            title: config.title.clone(),
+            app_id: config.app_id.clone(),
+            role: config.role,
+            min_width: MIN_SURFACE_WIDTH,
+            min_height: MIN_SURFACE_HEIGHT,
+            glass_height: config.header_height,
+        };
+        let mut surface = Surface::new(compositor, spec, config.width, config.height);
+        surface.set_initial_dark_theme(initial_dark);
         Ok(Self {
             config,
             grants,
-            compositor,
+            surface,
             a11y_endpoint,
-            surface: None,
             atlas: GlyphAtlas::with_capacity(256),
             a11y: A11yTree::new(),
             header_hits: WindowHeaderHits::default(),
             header_state: HeaderState::default(),
-            width: w,
-            height: h,
-            focused: true,
-            dark_theme: initial_dark,
-            tile: Tile::Floating,
-            last_cursor: Cursor::Default,
             should_exit: false,
             window_a11y_id: 0,
         })
@@ -766,23 +615,23 @@ impl AppWindow {
 
     /// Current surface width in logical pixels.
     pub const fn width(&self) -> u32 {
-        self.width
+        self.surface.width()
     }
 
     /// Current surface height in logical pixels.
     pub const fn height(&self) -> u32 {
-        self.height
+        self.surface.height()
     }
 
     /// Current active theme kind.
     pub const fn theme_kind(&self) -> ThemeKind {
-        if self.dark_theme { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz }
+        theme_kind(self.surface.dark_theme())
     }
 
     /// Run the zero-idle-wakeup event loop until the window is closed or `slots::EVENTS`
     /// receives `silica_rt::END`. Returns the process exit code (`0` on clean exit).
     pub fn run<A: App>(mut self, app: &mut A) -> i64 {
-        let _ = self.ensure_surface(app);
+        self.connect(app);
         let a11y_cap = self.a11y_endpoint.cap();
         let mut listener = Box::new(Listener::new(a11y_cap));
 
@@ -806,168 +655,46 @@ impl AppWindow {
                 Err(_) => return 1,
             }
         }
-
-        // Release compositor surface cleanly before returning.
-        self.surface = None;
         0
     }
 
-    fn ensure_surface<A: App>(&mut self, app: &mut A) -> bool {
-        if self.surface.is_some() {
-            return true;
-        }
-        let Some(comp_cap) = self.grants.compositor() else {
-            return false;
-        };
-        if !Grants::is_alive(comp_cap) {
-            return false;
-        }
-
-        let (w, h) = clamp_surface_size(self.width, self.height);
-        let Ok(created) = self.compositor.create_surface(&self.config.title, &self.config.app_id, self.config.role, w, h) else {
-            return false;
-        };
-        let mut surf = surface::Client::<Channel, Handle>::from(Channel::owned(created.surface));
-
-        let Ok(event_ring_mem) = SharedMemory::new(12) else {
-            return false;
-        };
-        let mut pixels = PixelBuffers::new();
-        if pixels.attach(&mut surf, w, h).is_err() {
-            return false;
-        }
-
-        let hh = self.config.header_height.min(h);
-        if hh > 0 {
-            let glass = [WireRect { x: 0, y: 0, width: w, height: hh }];
-            let _ = surf.set_glass_regions(Array::new(&glass));
-        }
-
-        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-        let Some(ring_cap) = derive_handle(event_ring_mem.frame(), rw, 0) else {
-            return false;
-        };
-        let Some(ev_note) = derive_handle(slots::EVENTS, Rights::WRITE, SIG_SURFACE_EVENTS) else {
-            return false;
-        };
-        let Ok(att) = surf.attach_events(ring_cap, ev_note) else {
-            return false;
-        };
-        let _ = surf.ack_configure(att.configure.serial);
-
-        let Some(mut events_consumer) = ring::Consumer::<RECORD_SIZE>::new(event_ring_mem.shared(), UI_EVENT_RING_CAP) else {
-            return false;
-        };
-        let _ = events_consumer.sleep();
-
-        // Register revocable `silica.ui.A11y` endpoint with the compositor.
-        let a11y_gate = derive_handle(self.a11y_endpoint.cap(), call_rights(), 0);
-        if let Some(ref gate) = a11y_gate
-            && let Some(a11y_cap) = derive_handle(gate.cap(), call_rights(), 0)
-        {
-            let _ = surf.set_a11y(a11y_cap);
-        }
-
-        let cfg = att.configure;
-        self.focused = cfg.focused;
-        self.dark_theme = cfg.dark_theme;
-        self.tile = cfg.tile;
-
-        self.surface = Some(SurfaceConn { surface: surf, pixels, _event_ring_mem: event_ring_mem, events_consumer, a11y_gate });
-
-        let (target_w, target_h) = if cfg.width >= MIN_SURFACE_WIDTH && cfg.height >= MIN_SURFACE_HEIGHT {
-            clamp_surface_size(cfg.width, cfg.height)
-        } else {
-            (w, h)
-        };
-        if target_w != w || target_h != h {
-            self.resize_surface(target_w, target_h, app);
-        } else {
-            self.width = w;
-            self.height = h;
-        }
-
-        self.render_and_commit(app);
-        true
-    }
-
-    fn reconnect_surface<A: App>(&mut self, app: &mut A) {
-        self.surface = None;
-        let _ = mem::trim();
-        let _ = self.ensure_surface(app);
-    }
-
-    /// Release-before-grow surface resize (up to `3840x2160`) so large window
-    /// resizes fit cleanly inside the app's bounded Untyped memory budget.
-    fn resize_surface<A: App>(&mut self, req_w: u32, req_h: u32, app: &mut A) {
-        let (w, h) = clamp_surface_size(req_w, req_h);
-        let mut peer_gone = false;
-        let mut resized = false;
-        if let Some(conn) = self.surface.as_mut() {
-            match conn.pixels.attach(&mut conn.surface, w, h) {
-                Ok(()) => {
-                    let hh = self.config.header_height.min(h);
-                    if hh > 0 {
-                        let glass = [WireRect { x: 0, y: 0, width: w, height: hh }];
-                        if matches!(conn.surface.set_glass_regions(Array::new(&glass)), Err(CallError::Transport(TransportError::PeerGone)))
-                        {
-                            peer_gone = true;
-                        } else {
-                            resized = true;
-                        }
-                    } else {
-                        resized = true;
-                    }
-                }
-                Err(CallError::Transport(TransportError::PeerGone)) => peer_gone = true,
-                Err(_) => {}
-            }
-        }
-
-        if peer_gone {
-            self.reconnect_surface(app);
-            return;
-        }
-        if resized {
-            self.width = w;
-            self.height = h;
+    /// Create the surface (if the compositor grant is live) and paint the first frame.
+    fn connect<A: App>(&mut self, app: &mut A) {
+        if self.grants.compositor().is_some_and(Grants::is_alive) && self.surface.connect(Some(self.a11y_endpoint.cap())) {
+            self.render_and_commit(app);
         }
     }
 
     fn render_and_commit<A: App>(&mut self, app: &mut A) {
         let kind = self.theme_kind();
-        let Some(conn) = self.surface.as_mut() else {
-            return;
-        };
-        let w = conn.pixels.width;
-        let h = conn.pixels.height;
-        let drawing = conn.pixels.drawing;
-        let Some(words) = conn.pixels.drawing_words() else {
+        let focused = self.surface.focused();
+        let tile = self.surface.tile();
+        let (w, h) = (self.surface.width(), self.surface.height());
+        let Some(canvas) = self.surface.canvas() else {
             return;
         };
 
         self.a11y.clear();
-        let th = theme(kind);
         let full = Rect::new(0, 0, w, h);
         let window_a11y_id = self.a11y.push(
-            A11yNode::new(0, Role::Window, self.config.title.clone(), if self.focused { "Focused" } else { "Inactive" }, full)
-                .with_state(if self.focused { STATE_FOCUSED } else { 0 })
+            A11yNode::new(0, Role::Window, self.config.title.clone(), if focused { "Focused" } else { "Inactive" }, full)
+                .with_state(if focused { STATE_FOCUSED } else { 0 })
                 .with_actions(ACTION_FOCUS | ACTION_DISMISS),
         );
         self.window_a11y_id = window_a11y_id;
 
         let mut ctx = RenderCtx {
             // Drawn in place: the compositor is showing the other buffer.
-            canvas: Canvas::new(words, w, h, w),
+            canvas,
             atlas: &mut self.atlas,
             a11y: &mut self.a11y,
             theme_kind: kind,
-            theme: th,
+            theme: theme(kind),
             width: w,
             height: h,
             header_height: self.config.header_height,
-            focused: self.focused,
-            tile: self.tile,
+            focused,
+            tile,
             window_a11y_id,
             header_state: self.header_state,
             header_hits: &mut self.header_hits,
@@ -987,17 +714,8 @@ impl AppWindow {
 
         app.build_a11y(&mut self.a11y, window_a11y_id);
 
-        let damage = [WireRect { x: 0, y: 0, width: w, height: h }];
-        match conn.surface.commit(Array::new(&damage), None, drawing as u32) {
-            Ok(_) => conn.pixels.committed(),
-            Err(CallError::Transport(TransportError::PeerGone)) => {
-                self.reconnect_surface(app);
-            }
-            Err(CallError::Transport(TransportError::Revoked)) => {
-                self.surface = None;
-            }
-            Err(_) => {}
-        }
+        // A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
+        self.surface.commit(&[]);
     }
 
     fn apply_header_action(&mut self, action: HeaderAction) -> bool {
@@ -1005,108 +723,40 @@ impl AppWindow {
             HeaderAction::None => false,
             HeaderAction::Redraw => true,
             HeaderAction::Minimize => {
-                self.send_window_action(Tile::Minimized, false);
+                self.surface.request_action(Tile::Minimized, false);
                 false
             }
             HeaderAction::Split => {
-                let next = next_split_tile(self.tile);
-                self.send_window_action(next, false);
+                let next = next_split_tile(self.surface.tile());
+                self.surface.request_action(next, false);
                 false
             }
             HeaderAction::Expand => {
-                let next = next_expand_tile(self.tile);
-                self.send_window_action(next, false);
+                let next = next_expand_tile(self.surface.tile());
+                self.surface.request_action(next, false);
                 false
             }
             HeaderAction::Close => {
-                self.send_window_action(Tile::Floating, true);
+                self.surface.request_action(Tile::Floating, true);
                 self.should_exit = true;
                 false
             }
         }
     }
 
-    fn apply_title_update(&mut self, title: String) {
-        if self.config.title != title {
-            self.config.title = title;
-            if let Some(conn) = self.surface.as_mut() {
-                let _ = conn.surface.set_title(&self.config.title, &self.config.app_id);
-            }
-        }
-    }
-
-    fn send_window_action(&mut self, tile: Tile, close: bool) {
-        if let Some(conn) = self.surface.as_mut()
-            && conn.surface.request_action(tile, close).is_ok()
-            && !close
-        {
-            self.tile = tile;
-        }
-    }
-
     fn drain_surface_events<A: App>(&mut self, app: &mut A) {
+        let before = (self.surface.width(), self.surface.height(), self.surface.focused(), self.surface.dark_theme());
         let mut pending = Vec::new();
-        if let Some(conn) = self.surface.as_mut() {
-            loop {
-                match conn.events_consumer.pop() {
-                    Ok(Some(raw)) => {
-                        if let Some(ev) = UiEvent::decode(&raw) {
-                            pending.push(ev);
-                        }
-                    }
-                    Ok(None) => {
-                        if conn.events_consumer.sleep() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        conn.events_consumer.skip();
-                    }
-                }
-            }
-        }
+        self.surface.poll_events(&mut pending);
+        let mut dirty = before != (self.surface.width(), self.surface.height(), self.surface.focused(), self.surface.dark_theme());
 
-        let mut dirty = false;
         for ev in pending {
             if self.should_exit {
                 break;
             }
-            match ev {
-                UiEvent::Configure { width, height, flags } => {
-                    let focused = (flags & 1) != 0;
-                    let dark = (flags & 2) != 0;
-                    let tile = tile_from_configure_flags(flags);
-                    if focused != self.focused {
-                        self.focused = focused;
-                        dirty = true;
-                    }
-                    if dark != self.dark_theme {
-                        self.dark_theme = dark;
-                        dirty = true;
-                    }
-                    self.tile = tile;
-                    if width >= MIN_SURFACE_WIDTH && height >= MIN_SURFACE_HEIGHT && (width != self.width || height != self.height) {
-                        self.resize_surface(width, height, app);
-                        dirty = true;
-                    }
-                }
-                UiEvent::Focus { focused } => {
-                    if self.focused != focused {
-                        self.focused = focused;
-                        dirty = true;
-                    }
-                }
-                UiEvent::Theme { dark } => {
-                    if self.dark_theme != dark {
-                        self.dark_theme = dark;
-                        dirty = true;
-                    }
-                }
-                UiEvent::Close => {
-                    self.apply_header_action(HeaderAction::Close);
-                    break;
-                }
-                _ => {}
+            if ev == UiEvent::Close {
+                self.apply_header_action(HeaderAction::Close);
+                break;
             }
 
             // First check built-in header controls (`minimize` / `split` / `expand` / `close`).
@@ -1138,67 +788,9 @@ impl AppWindow {
         reply_caps: &mut CapList<Handle>,
         app: &mut A,
     ) -> (usize, HeaderAction) {
-        let ordinal = match Header::decode(request) {
-            Ok(h) if !h.reply => h.ordinal,
-            _ => return (status_reply(reply, reply_caps, 0, a11y::VERSION, Status::MalformedRequest), HeaderAction::None),
-        };
-        match ordinal {
-            1 => {
-                let req = match a11y::SnapshotRequest::decode_message(request, caps) {
-                    Ok(r) => r,
-                    Err(e) => return (status_reply(reply, reply_caps, 1, a11y::VERSION, refusal(e)), HeaderAction::None),
-                };
-                let (page, total, generation) = self.a11y.snapshot_page(req.start_index, PART_BYTES);
-                let wire_nodes: Vec<a11y::Node<'_>> = page.iter().map(|n| n.to_wire()).collect();
-                let rep = a11y::SnapshotReply { nodes: Array::new(&wire_nodes), total, generation };
-                let len = match rep.encode_message(reply, reply_caps) {
-                    Ok(n) => n,
-                    Err(_) => status_reply(reply, reply_caps, 1, a11y::VERSION, Status::ReplyTooLarge),
-                };
-                (len, HeaderAction::None)
-            }
-            2 => {
-                let req = match a11y::PerformRequest::decode_message(request, caps) {
-                    Ok(r) => r,
-                    Err(e) => return (status_reply(reply, reply_caps, 2, a11y::VERSION, refusal(e)), HeaderAction::None),
-                };
-                let node_id = req.node_id;
-                let mut follow_up = HeaderAction::None;
-                let res: Result<a11y::PerformReply, A11yError> = if self.a11y.find(node_id).is_none() {
-                    Err(A11yError::UnknownNode)
-                } else {
-                    match classify_a11y_action(node_id, req.action, &self.header_hits.a11y, self.window_a11y_id) {
-                        A11yDispatch::Header(act) => {
-                            follow_up = act;
-                            Ok(a11y::PerformReply {})
-                        }
-                        A11yDispatch::Focus => {
-                            self.a11y.set_focus(Some(node_id));
-                            let (_, requests) = self.with_event_ctx(|ctx| app.on_a11y_action(node_id, A11yAction::Focus, ctx));
-                            follow_up = if self.apply_requests(requests) { HeaderAction::None } else { HeaderAction::Redraw };
-                            Ok(a11y::PerformReply {})
-                        }
-                        A11yDispatch::App => {
-                            let action = req.action;
-                            let (handled, requests) = self.with_event_ctx(|ctx| app.on_a11y_action(node_id, action, ctx));
-                            if handled {
-                                follow_up = if self.apply_requests(requests) { HeaderAction::None } else { HeaderAction::Redraw };
-                                Ok(a11y::PerformReply {})
-                            } else {
-                                Err(A11yError::UnsupportedAction)
-                            }
-                        }
-                    }
-                };
-                let len = match res {
-                    Ok(rep) => rep.encode_message(reply, reply_caps),
-                    Err(err) => encode_error_reply(reply, reply_caps, 2, a11y::VERSION, &err),
-                }
-                .unwrap_or_else(|_| status_reply(reply, reply_caps, 2, a11y::VERSION, Status::ReplyTooLarge));
-                (len, follow_up)
-            }
-            _ => (status_reply(reply, reply_caps, ordinal, a11y::VERSION, Status::UnknownMethod), HeaderAction::None),
-        }
+        let mut server = WindowA11y { win: self, app, follow_up: HeaderAction::None };
+        let len = answer_a11y(request, caps, reply, reply_caps, &mut server);
+        (len, server.follow_up)
     }
 
     fn handle_signals<A: App>(&mut self, bits: u64, app: &mut A) {
@@ -1207,7 +799,7 @@ impl AppWindow {
             return;
         }
         if bits & SIG_COMPOSITOR_RESTART != 0 {
-            self.reconnect_surface(app);
+            self.connect(app);
         }
         if bits & SIG_SURFACE_EVENTS != 0 {
             self.drain_surface_events(app);
@@ -1226,15 +818,9 @@ impl AppWindow {
     /// its result together with the requests the application made.
     fn with_event_ctx<R>(&mut self, f: impl FnOnce(&mut EventCtx<'_>) -> R) -> (R, CtxRequests) {
         let mut ctx = EventCtx {
-            width: self.width,
-            height: self.height,
-            theme_kind: self.theme_kind(),
-            focused: self.focused,
-            tile: self.tile,
             grants: &self.grants,
             header_hits: &self.header_hits,
-            surface_client: self.surface.as_mut().map(|c| &mut c.surface),
-            last_cursor: &mut self.last_cursor,
+            surface: &mut self.surface,
             redraw: false,
             close_requested: false,
             tile_request: None,
@@ -1259,15 +845,52 @@ impl AppWindow {
             self.config.header_badge = badge;
         }
         if let Some(title) = requests.title {
-            self.apply_title_update(title);
+            self.surface.set_title(&title);
+            self.config.title = title;
         }
         if let Some(tile) = requests.tile {
-            self.send_window_action(tile, false);
+            self.surface.request_action(tile, false);
         }
         if requests.close {
             self.apply_header_action(HeaderAction::Close);
         }
         requests.close
+    }
+}
+
+/// [`AppWindow`]'s `silica.ui.A11y` side: window controls are the SDK's,
+/// everything else is the application's.
+struct WindowA11y<'a, A: App> {
+    win: &'a mut AppWindow,
+    app: &'a mut A,
+    follow_up: HeaderAction,
+}
+
+impl<A: App> A11yServer for WindowA11y<'_, A> {
+    fn tree(&self) -> &A11yTree {
+        &self.win.a11y
+    }
+
+    fn perform(&mut self, node_id: u32, action: A11yAction) -> Result<(), A11yError> {
+        let win = &mut *self.win;
+        let app = &mut *self.app;
+        let (handled, requests) = match classify_a11y_action(node_id, action, &win.header_hits.a11y, win.window_a11y_id) {
+            A11yDispatch::Header(act) => {
+                self.follow_up = act;
+                return Ok(());
+            }
+            A11yDispatch::Focus => {
+                win.a11y.set_focus(Some(node_id));
+                let (_, requests) = win.with_event_ctx(|ctx| app.on_a11y_action(node_id, A11yAction::Focus, ctx));
+                (true, requests)
+            }
+            A11yDispatch::App => win.with_event_ctx(|ctx| app.on_a11y_action(node_id, action, ctx)),
+        };
+        if !handled {
+            return Err(A11yError::UnsupportedAction);
+        }
+        self.follow_up = if win.apply_requests(requests) { HeaderAction::None } else { HeaderAction::Redraw };
+        Ok(())
     }
 }
 
@@ -1351,19 +974,6 @@ fn slugify(title: &str) -> String {
         out.pop();
     }
     if out.is_empty() { String::from("app") } else { out }
-}
-
-const fn call_rights() -> Rights {
-    Rights(Rights::WRITE.0 | Rights::GRANT.0)
-}
-
-fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
-    let slot = free_slot()?;
-    if sys::cap_derive(slots::SPACE, slot, src, rights, badge).is_err() {
-        release_slot(slot);
-        return None;
-    }
-    Some(Handle::new(Cap(slot)))
 }
 
 #[cfg(test)]
