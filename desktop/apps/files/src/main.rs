@@ -38,9 +38,9 @@ use silica_rt::ipc::{Channel, Handle, Listener};
 use silica_rt::mem::OwnedObject;
 use silica_rt::sys::{Cap, ObjectType, Wait};
 use silica_rt::{ProcessInfo, println, slots};
+use silica_sdk::HeaderControl;
 use silica_sdk::Surface;
 use silica_sdk::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
-use silica_sdk::{next_expand_tile, next_split_tile};
 use silica_ui::a11y::A11yTree;
 use silica_ui::font::GlyphAtlas;
 use silica_ui::tokens::ThemeKind;
@@ -68,26 +68,12 @@ const FILE_RW_RIGHTS: u32 = (1 << 0) | (1 << 1);
 /// Chunk size for inline `File::read` / `File::write` calls (`<= 4096` protocol limit).
 const FILE_CHUNK_BYTES: usize = 3584;
 
-/// Maximum UTF-8 bytes accepted by `silica.ui.Surface::clipboard_set`.
-const MAX_CLIPBOARD_BYTES: usize = 4096;
-
 type VolumesClient = volumes::Client<Channel, Handle>;
 type DirClient = dir::Client<Channel, Handle>;
 type FileClient = file::Client<Channel, Handle>;
 
 const fn is_maximized_or_tiled(tile: Tile) -> bool {
     matches!(tile, Tile::Left | Tile::Right | Tile::Maximized)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    &s[..cut]
 }
 
 fn format_label(fmt: Format, read_only: bool) -> &'static str {
@@ -599,7 +585,8 @@ impl FilesApp {
                 self.delete_entry(&name);
             }
             FilesCommand::ClipboardSet(text) => {
-                self.surface.clipboard_set(truncate_utf8(&text, MAX_CLIPBOARD_BYTES));
+                // Over the clipboard limit nothing is copied (never a cut copy).
+                self.surface.clipboard_set(&text);
             }
             FilesCommand::ClipboardGet => {
                 if let Some(text) = self.surface.clipboard_get() {
@@ -614,20 +601,20 @@ impl FilesApp {
                 }
             }
             FilesCommand::WindowMinimize => {
-                self.surface.request_action(Tile::Minimized, false);
+                self.surface.activate(HeaderControl::Minimize);
             }
             FilesCommand::WindowTile => {
-                let next = next_split_tile(self.surface.tile());
-                self.state.set_maximized_or_tiled(is_maximized_or_tiled(next));
-                self.surface.request_action(next, false);
+                if let Some(next) = self.surface.activate(HeaderControl::Split) {
+                    self.state.set_maximized_or_tiled(is_maximized_or_tiled(next));
+                }
             }
             FilesCommand::WindowExpand => {
-                let next = next_expand_tile(self.surface.tile());
-                self.state.set_maximized_or_tiled(is_maximized_or_tiled(next));
-                self.surface.request_action(next, false);
+                if let Some(next) = self.surface.activate(HeaderControl::Expand) {
+                    self.state.set_maximized_or_tiled(is_maximized_or_tiled(next));
+                }
             }
             FilesCommand::WindowClose => {
-                self.surface.request_action(Tile::Floating, true);
+                self.surface.activate(HeaderControl::Close);
                 self.shutdown();
             }
         }

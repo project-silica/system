@@ -55,6 +55,19 @@ struct World {
     shown: Option<usize>,
     commits: Vec<u32>,
     acked: Vec<u64>,
+    /// Window actions asked for, in order; refused while `refuse_actions`.
+    actions: Vec<(Tile, bool)>,
+    refuse_actions: bool,
+    /// Clipboard texts that reached the compositor.
+    clipboard: Vec<String>,
+    /// Last glass regions sent to the compositor.
+    glass: Vec<Vec<WireRect>>,
+    /// Number of commits that carried a `frame_done` notification cap.
+    paced_commits: usize,
+    /// Badges passed to `derive` when connecting.
+    derived_badges: Vec<u64>,
+    /// Whether the custom surface-channel factory was invoked.
+    custom_factory_used: bool,
 }
 
 std::thread_local! {
@@ -121,7 +134,8 @@ impl Platform for Mock {
     fn cap(_: &MockCap) -> u64 {
         1
     }
-    fn derive(_: u64, grant: Grant, _: u64) -> Option<MockCap> {
+    fn derive(_: u64, grant: Grant, badge: u64) -> Option<MockCap> {
+        world(|w| w.derived_badges.push(badge));
         Some(MockCap::Plain(match grant {
             Grant::Call => "Endpoint",
             Grant::Signal => "Notification",
@@ -173,15 +187,24 @@ impl surface::Server<MockCap> for World {
         self.back = Some(mem_of(&pixels));
         Ok(surface::AttachBackReply {})
     }
-    fn commit<'a>(&'a mut self, _: Array<'a, WireRect>, _: Option<MockCap>, buffer: u32) -> Result<surface::CommitReply, surface::Error> {
+    fn commit<'a>(
+        &'a mut self,
+        _: Array<'a, WireRect>,
+        frame_done: Option<MockCap>,
+        buffer: u32,
+    ) -> Result<surface::CommitReply, surface::Error> {
         self.shown = if buffer == 0 { self.front } else { self.back };
         self.commits.push(buffer);
+        if frame_done.is_some() {
+            self.paced_commits += 1;
+        }
         Ok(surface::CommitReply {})
     }
     fn set_title<'a>(&'a mut self, _: &'a str, _: &'a str) -> Result<surface::SetTitleReply, surface::Error> {
         Ok(surface::SetTitleReply {})
     }
-    fn set_glass_regions<'a>(&'a mut self, _: Array<'a, WireRect>) -> Result<surface::SetGlassRegionsReply, surface::Error> {
+    fn set_glass_regions<'a>(&'a mut self, regions: Array<'a, WireRect>) -> Result<surface::SetGlassRegionsReply, surface::Error> {
+        self.glass.push(regions.iter().collect());
         Ok(surface::SetGlassRegionsReply {})
     }
     fn attach_events(&mut self, ring: MockCap, _: MockCap) -> Result<surface::AttachEventsReply, surface::Error> {
@@ -196,7 +219,11 @@ impl surface::Server<MockCap> for World {
         self.acked.push(serial);
         Ok(surface::AckConfigureReply {})
     }
-    fn request_action(&mut self, _: Tile, _: bool) -> Result<surface::RequestActionReply, surface::Error> {
+    fn request_action(&mut self, tile: Tile, close: bool) -> Result<surface::RequestActionReply, surface::Error> {
+        if self.refuse_actions {
+            return Err(surface::Error::Denied);
+        }
+        self.actions.push((tile, close));
         Ok(surface::RequestActionReply {})
     }
     fn set_a11y(&mut self, _: MockCap) -> Result<surface::SetA11yReply, surface::Error> {
@@ -205,7 +232,8 @@ impl surface::Server<MockCap> for World {
     fn set_cursor(&mut self, _: Cursor) -> Result<surface::SetCursorReply, surface::Error> {
         Ok(surface::SetCursorReply {})
     }
-    fn clipboard_set<'a>(&'a mut self, _: &'a str) -> Result<surface::ClipboardSetReply, surface::Error> {
+    fn clipboard_set<'a>(&'a mut self, text: &'a str) -> Result<surface::ClipboardSetReply, surface::Error> {
+        self.clipboard.push(String::from(text));
         Ok(surface::ClipboardSetReply {})
     }
     fn clipboard_get<'a>(&'a mut self) -> Result<surface::ClipboardGetReply<'a>, surface::Error> {
@@ -394,4 +422,76 @@ fn configure_events_carry_the_size_actually_attached() {
     assert_eq!((s.width(), s.height()), (100, 80));
     assert!(!s.focused());
     assert!(s.dark_theme());
+}
+
+#[test]
+fn window_controls_ask_for_the_tile_they_lead_to() {
+    let mut s = connected();
+    assert_eq!(s.activate(HeaderControl::Split), Some(Tile::Left));
+    assert_eq!(s.activate(HeaderControl::Split), Some(Tile::Right));
+    assert_eq!(s.activate(HeaderControl::Expand), Some(Tile::Maximized));
+    assert_eq!(s.activate(HeaderControl::Expand), Some(Tile::Floating));
+    assert_eq!(s.activate(HeaderControl::Minimize), Some(Tile::Minimized));
+    assert_eq!(s.activate(HeaderControl::Close), Some(Tile::Minimized));
+    assert_eq!(
+        world(|w| w.actions.clone()),
+        [
+            (Tile::Left, false),
+            (Tile::Right, false),
+            (Tile::Maximized, false),
+            (Tile::Floating, false),
+            (Tile::Minimized, false),
+            (Tile::Minimized, true),
+        ]
+    );
+}
+
+#[test]
+fn a_refused_window_control_keeps_the_tile() {
+    let mut s = connected();
+    world(|w| w.refuse_actions = true);
+    assert_eq!(s.activate(HeaderControl::Expand), None);
+    assert_eq!(s.tile(), Tile::Floating);
+    world(|w| w.refuse_actions = false);
+    assert_eq!(s.activate(HeaderControl::Expand), Some(Tile::Maximized), "from the tile actually held");
+}
+
+#[test]
+fn clipboard_text_over_the_limit_is_refused_not_cut() {
+    let mut s = connected();
+    let over = "é".repeat(MAX_CLIPBOARD_BYTES / 2 + 1);
+    assert!(!s.clipboard_set(&over));
+    let exact = "a".repeat(MAX_CLIPBOARD_BYTES);
+    assert!(s.clipboard_set(&exact));
+    assert_eq!(world(|w| w.clipboard.clone()), [exact], "only whole texts reach the compositor");
+}
+
+#[test]
+fn custom_channel_factory_event_signal_and_badged_a11y_are_used() {
+    fn custom_chan(handle: MockCap) -> MockChan {
+        world(|w| w.custom_factory_used = true);
+        Mock::channel_owned(handle)
+    }
+    world(|w| *w = World { configure: (800, 600), ..World::default() });
+    let mut s = Surface::<Mock>::with_channel_factory(compositor::Client::from(Mock::channel(0)), custom_chan, spec(), 800, 600);
+    let custom_sig = 1u64 << 19;
+    let custom_badge = 1u64 << 31;
+    s.set_event_signal(custom_sig);
+    assert!(s.connect_badged(Some((42, custom_badge))));
+    assert!(world(|w| w.custom_factory_used));
+    let badges = world(|w| w.derived_badges.clone());
+    assert!(badges.contains(&custom_sig), "event notification must carry custom signal bit");
+    assert!(badges.contains(&custom_badge), "a11y capability must carry custom badge");
+}
+
+#[test]
+fn commit_paced_and_glass_regions_reach_compositor() {
+    let mut s = connected();
+    let rect = WireRect { x: 0, y: 0, width: 800, height: 36 };
+    s.set_glass_regions(core::slice::from_ref(&rect));
+    s.set_glass_regions(&[]);
+    assert_eq!(world(|w| w.glass.clone()), vec![vec![rect.clone()], vec![]]);
+    assert!(s.commit_paced(core::slice::from_ref(&rect), SIG_FRAME_DONE));
+    assert_eq!(world(|w| w.paced_commits), 1);
+    assert!(world(|w| w.derived_badges.contains(&SIG_FRAME_DONE)));
 }

@@ -91,7 +91,10 @@ pub use silica_protocols::ui::surface::Tile;
 pub use silica_ui::a11y::A11yTree;
 pub use silica_ui::gamma::{Canvas, Rect};
 pub use silica_ui::tokens::{Theme, ThemeKind};
-pub use surface::{Lost, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, SurfaceSpec, surface_frame_bits, tile_from_configure_flags};
+pub use surface::{
+    APP_SIGNAL_SHIFT, HeaderControl, Lost, MAX_CLIPBOARD_BYTES, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, SIG_FRAME_DONE, SurfaceSpec,
+    app_signal_bit, next_expand_tile, next_split_tile, surface_frame_bits, tile_from_configure_flags,
+};
 
 /// A surface of a program on the native runtime.
 #[cfg(feature = "rt")]
@@ -102,9 +105,8 @@ pub type NativeSurface = surface::Surface<platform::native::Native>;
 
 #[cfg(feature = "rt")]
 pub use window::{
-    App, AppWindow, DEFAULT_HEADER_HEIGHT, EventCtx, HeaderAction, HeaderControl, HeaderState, MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH,
-    RenderCtx, TABBED_HEADER_HEIGHT, WINDOW_CORNER_RADIUS, WindowConfig, WindowError, clamp_surface_size, next_expand_tile,
-    next_split_tile, run_app, run_app_with_config,
+    App, AppWindow, DEFAULT_HEADER_HEIGHT, EventCtx, HeaderAction, HeaderState, MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH, RenderCtx,
+    TABBED_HEADER_HEIGHT, WINDOW_CORNER_RADIUS, WindowConfig, WindowError, clamp_surface_size, run_app, run_app_with_config,
 };
 
 /// Declare the entry point of a Silica native application.

@@ -38,8 +38,8 @@ use silica_rt::ipc::{Channel, Handle, Listener};
 use silica_rt::mem::OwnedObject;
 use silica_rt::sys::{Cap, ObjectType, Wait};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_sdk::Surface;
 use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
+use silica_sdk::{HeaderControl, Surface};
 
 silica_rt::main!(main);
 
@@ -315,22 +315,20 @@ impl SettingsRuntime {
                 self.refresh_snapshot();
             }
             SettingsAction::Minimize => {
-                self.surface.request_action(Tile::Minimized, false);
+                self.surface.activate(HeaderControl::Minimize);
             }
             SettingsAction::TileToggle => {
-                let next = silica_sdk::next_split_tile(self.surface.tile());
-                if self.surface.request_action(next, false) {
+                if let Some(next) = self.surface.activate(HeaderControl::Split) {
                     self.ui.set_maximized_or_tiled(is_maximized_or_tiled(next));
                 }
             }
             SettingsAction::ExpandToggle => {
-                let next = silica_sdk::next_expand_tile(self.surface.tile());
-                if self.surface.request_action(next, false) {
+                if let Some(next) = self.surface.activate(HeaderControl::Expand) {
                     self.ui.set_maximized_or_tiled(is_maximized_or_tiled(next));
                 }
             }
             SettingsAction::Close => {
-                self.surface.request_action(Tile::Floating, true);
+                self.surface.activate(HeaderControl::Close);
                 self.should_exit = true;
             }
         }

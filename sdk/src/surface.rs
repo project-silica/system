@@ -35,9 +35,21 @@ pub const MAX_SURFACE_HEIGHT: u32 = 2160;
 pub const SIG_COMPOSITOR_RESTART: u64 = 1 << 0;
 /// Notification bit on `slots::EVENTS` the compositor raises when `UiEvent`s are queued.
 pub const SIG_SURFACE_EVENTS: u64 = 1 << 16;
+/// Notification bit on `slots::EVENTS` the compositor raises when a paced frame is composited.
+pub const SIG_FRAME_DONE: u64 = 1 << 17;
+/// First notification bit on `slots::EVENTS` reserved for application-defined signals (`32..64`).
+pub const APP_SIGNAL_SHIFT: u32 = 32;
+
+/// Convert an application signal index (`0..32`) into its non-colliding `slots::EVENTS` bitmask.
+pub const fn app_signal_bit(app_bit: u8) -> Option<u64> {
+    if app_bit < 32 { Some(1u64 << (APP_SIGNAL_SHIFT + app_bit as u32)) } else { None }
+}
 
 /// Power-of-two capacity of the 4 KiB shared `UiEvent` ring (`64 + 128 * 16 = 2112 <= 4096`).
 const UI_EVENT_RING_CAP: u32 = 128;
+
+/// Longest text `silica.ui.Surface::clipboard_set` accepts, in bytes.
+pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 
 /// Compute the smallest power-of-two `SharedMemory` exponent (`>= 12`) large enough
 /// to hold a `width * height` `BGRA8888` framebuffer, or `None` on overflow.
@@ -57,6 +69,38 @@ pub const fn tile_from_configure_flags(flags: u32) -> Tile {
         5 => Tile::Minimized,
         _ => Tile::Floating,
     }
+}
+
+/// Next tile state when clicking the header Split button (`Floating -> Left -> Right -> Floating`).
+pub const fn next_split_tile(current: Tile) -> Tile {
+    match current {
+        Tile::Left => Tile::Right,
+        Tile::Right => Tile::Floating,
+        _ => Tile::Left,
+    }
+}
+
+/// Next tile state when clicking the header Expand button (`Maximized <-> Floating`).
+pub const fn next_expand_tile(current: Tile) -> Tile {
+    match current {
+        Tile::Maximized => Tile::Floating,
+        _ => Tile::Maximized,
+    }
+}
+
+/// One of the four window controls every Silica window header carries,
+/// whoever draws them (the SDK's chrome, an app's own header, a port's
+/// toolkit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderControl {
+    /// Minimize the window to the Dock.
+    Minimize,
+    /// Cycle floating / left-half / right-half tiling.
+    Split,
+    /// Toggle maximized / floating state.
+    Expand,
+    /// Close the window and exit the application cleanly.
+    Close,
 }
 
 /// What a [`Surface`] asks the compositor for.
@@ -177,7 +221,10 @@ impl<P: Platform> Drop for Conn<P> {
 /// last configured.
 pub struct Surface<P: Platform> {
     compositor: compositor::Client<P::Chan, P::Handle>,
+    make_surface_channel: fn(P::Handle) -> P::Chan,
+    event_signal: u64,
     spec: SurfaceSpec,
+    glass_regions: Option<Vec<WireRect>>,
     conn: Option<Conn<P>>,
     lost: Option<Lost>,
     width: u32,
@@ -189,11 +236,28 @@ pub struct Surface<P: Platform> {
 }
 
 impl<P: Platform> Surface<P> {
-    /// A disconnected surface that will ask `compositor` for a `width x height` window.
+    /// A disconnected surface that will ask `compositor` for a `width x height` window,
+    /// using `P::channel_owned` (no call time limit) for the created surface channel.
     pub fn new(compositor: compositor::Client<P::Chan, P::Handle>, spec: SurfaceSpec, width: u32, height: u32) -> Self {
+        Self::with_channel_factory(compositor, P::channel_owned, spec, width, height)
+    }
+
+    /// A disconnected surface using a caller-supplied channel policy for the created
+    /// surface handle (for services more trusted than the compositor they supervise,
+    /// such as `sessiond`, which bound calls to the compositor).
+    pub fn with_channel_factory(
+        compositor: compositor::Client<P::Chan, P::Handle>,
+        make_surface_channel: fn(P::Handle) -> P::Chan,
+        spec: SurfaceSpec,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let mut s = Self {
             compositor,
+            make_surface_channel,
+            event_signal: SIG_SURFACE_EVENTS,
             spec,
+            glass_regions: None,
             conn: None,
             lost: None,
             width: 0,
@@ -205,6 +269,12 @@ impl<P: Platform> Surface<P> {
         };
         (s.width, s.height) = s.clamp(width, height);
         s
+    }
+
+    /// Override the `slots::EVENTS` notification bit used for surface event wakeups
+    /// (default [`SIG_SURFACE_EVENTS`]). Must be set before [`Surface::connect`].
+    pub const fn set_event_signal(&mut self, bit: u64) {
+        self.event_signal = bit;
     }
 
     /// A surface on the compositor capability `cap` (no call time limit).
@@ -302,6 +372,12 @@ impl<P: Platform> Surface<P> {
     /// revoked when this connection ends. Returns `false` if the compositor
     /// refused or is gone.
     pub fn connect(&mut self, a11y: Option<P::Cap>) -> bool {
+        self.connect_badged(a11y.map(|ep| (ep, 0)))
+    }
+
+    /// Like [`Surface::connect`], but badges the derived `silica.ui.A11y` capability
+    /// with `badge` (for services multiplexing multiple protocols on one endpoint).
+    pub fn connect_badged(&mut self, a11y: Option<(P::Cap, u64)>) -> bool {
         self.conn = None;
         P::trim();
         let (w, h) = (self.width, self.height);
@@ -312,12 +388,12 @@ impl<P: Platform> Surface<P> {
                 return false;
             }
         };
-        let mut surf = surface::Client::<P::Chan, P::Handle>::from(P::channel_owned(created.surface));
+        let mut surf = surface::Client::<P::Chan, P::Handle>::from((self.make_surface_channel)(created.surface));
 
         // Events first: the first configure sizes the pixel buffers, so they are allocated once.
         let Some(event_ring_mem) = P::shared(12) else { return false };
         let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
-        let Some(ev_note) = P::derive(P::events(), Grant::Signal, SIG_SURFACE_EVENTS) else { return false };
+        let Some(ev_note) = P::derive(P::events(), Grant::Signal, self.event_signal) else { return false };
         let Ok(att) = surf.attach_events(ring_cap, ev_note) else { return false };
         let cfg = att.configure;
         self.focused = cfg.focused;
@@ -334,9 +410,9 @@ impl<P: Platform> Surface<P> {
             return false;
         }
 
-        let a11y_gate = a11y.and_then(|ep| P::derive(ep, Grant::Call, 0));
-        if let Some(gate) = a11y_gate.as_ref()
-            && let Some(a11y_cap) = P::derive(P::cap(gate), Grant::Call, 0)
+        let a11y_gate = a11y.and_then(|(ep, _)| P::derive(ep, Grant::Call, 0));
+        if let (Some((_, badge)), Some(gate)) = (a11y, a11y_gate.as_ref())
+            && let Some(a11y_cap) = P::derive(P::cap(gate), Grant::Call, badge)
         {
             let _ = surf.set_a11y(a11y_cap);
         }
@@ -351,6 +427,13 @@ impl<P: Platform> Surface<P> {
     }
 
     fn apply_glass(&mut self) {
+        if let Some(regions) = self.glass_regions.as_ref() {
+            let regions = regions.clone();
+            let Some(conn) = self.conn.as_mut() else { return };
+            let r = conn.surface.set_glass_regions(Array::new(&regions));
+            self.note(r);
+            return;
+        }
         let hh = self.spec.glass_height.min(self.height);
         if hh == 0 {
             return;
@@ -361,12 +444,29 @@ impl<P: Platform> Surface<P> {
         self.note(r);
     }
 
-    /// Change the frosted-glass strip height.
+    /// Change the frosted-glass strip height (clears custom regions set via [`Self::set_glass_regions`]).
     pub fn set_glass_height(&mut self, height: u32) {
-        if self.spec.glass_height != height {
+        if self.spec.glass_height != height || self.glass_regions.is_some() {
+            self.glass_regions = None;
             self.spec.glass_height = height;
-            self.apply_glass();
+            if height == 0 {
+                if let Some(conn) = self.conn.as_mut() {
+                    let r = conn.surface.set_glass_regions(Array::new(&[]));
+                    self.note(r);
+                }
+            } else {
+                self.apply_glass();
+            }
         }
+    }
+
+    /// Declare explicit surface-local frosted-glass backdrop rectangles (empty disables glass).
+    pub fn set_glass_regions(&mut self, regions: &[WireRect]) {
+        if self.glass_regions.as_deref() == Some(regions) {
+            return;
+        }
+        self.glass_regions = Some(regions.to_vec());
+        self.apply_glass();
     }
 
     /// Re-lend pixel buffers for `width x height` (clamped). The old size is
@@ -456,10 +556,21 @@ impl<P: Platform> Surface<P> {
 
     /// Show the frame drawn since the last commit; `damage` empty means the whole surface.
     pub fn commit(&mut self, damage: &[WireRect]) -> bool {
+        self.commit_inner(damage, None)
+    }
+
+    /// Show the frame drawn since the last commit and ask the compositor to raise
+    /// `frame_done_bit` on `slots::EVENTS` once this frame is composited (vsync pacing).
+    pub fn commit_paced(&mut self, damage: &[WireRect], frame_done_bit: u64) -> bool {
+        let note = P::derive(P::events(), Grant::Signal, frame_done_bit);
+        self.commit_inner(damage, note)
+    }
+
+    fn commit_inner(&mut self, damage: &[WireRect], frame_done: Option<P::Handle>) -> bool {
         let Some(conn) = self.conn.as_mut() else { return false };
         let full = [WireRect { x: 0, y: 0, width: conn.pixels.width, height: conn.pixels.height }];
         let damage = if damage.is_empty() { &full[..] } else { damage };
-        let r = conn.surface.commit(Array::new(damage), None, conn.pixels.drawing as u32);
+        let r = conn.surface.commit(Array::new(damage), frame_done, conn.pixels.drawing as u32);
         if self.note(r).is_none() {
             return false;
         }
@@ -478,6 +589,20 @@ impl<P: Platform> Surface<P> {
             self.tile = tile;
         }
         ok
+    }
+
+    /// Carry out a window control: ask the compositor for the tile the
+    /// control leads to from the current one, or to close the window.
+    /// Returns the tile asked for when the compositor accepted it (for
+    /// `Close`, the current tile; the caller exits either way).
+    pub fn activate(&mut self, control: HeaderControl) -> Option<Tile> {
+        let (tile, close) = match control {
+            HeaderControl::Minimize => (Tile::Minimized, false),
+            HeaderControl::Split => (next_split_tile(self.tile), false),
+            HeaderControl::Expand => (next_expand_tile(self.tile), false),
+            HeaderControl::Close => (self.tile, true),
+        };
+        self.request_action(tile, close).then_some(tile)
     }
 
     /// Set the pointer shape over this window (sent only when it changes).
@@ -503,8 +628,12 @@ impl<P: Platform> Surface<P> {
         self.note(r);
     }
 
-    /// Write UTF-8 text to the focus-gated desktop clipboard.
+    /// Store text in the focus-gated desktop clipboard. Text over
+    /// [`MAX_CLIPBOARD_BYTES`] is refused (`false`), never cut short.
     pub fn clipboard_set(&mut self, text: &str) -> bool {
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return false;
+        }
         let Some(conn) = self.conn.as_mut() else { return false };
         let r = conn.surface.clipboard_set(text);
         self.note(r).is_some()

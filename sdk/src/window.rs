@@ -25,6 +25,7 @@ use silica_ui::tokens::{Theme, ThemeKind, theme};
 use crate::Surface;
 use crate::grants::Grants;
 use crate::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
+pub use crate::surface::{HeaderControl, next_expand_tile, next_split_tile};
 pub use crate::surface::{MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, surface_frame_bits, tile_from_configure_flags};
 use silica_idl_rt::CapList;
 use silica_rt::ipc::Handle;
@@ -57,36 +58,6 @@ pub const fn clamp_surface_size(width: u32, height: u32) -> (u32, u32) {
         height
     };
     (w, h)
-}
-
-/// Next tile state when clicking the header Split button (`Floating -> Left -> Right -> Floating`).
-pub const fn next_split_tile(current: Tile) -> Tile {
-    match current {
-        Tile::Left => Tile::Right,
-        Tile::Right => Tile::Floating,
-        _ => Tile::Left,
-    }
-}
-
-/// Next tile state when clicking the header Expand button (`Maximized <-> Floating`).
-pub const fn next_expand_tile(current: Tile) -> Tile {
-    match current {
-        Tile::Maximized => Tile::Floating,
-        _ => Tile::Maximized,
-    }
-}
-
-/// One of the four top-right Silica window header buttons.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HeaderControl {
-    /// Minimize the window to the Dock.
-    Minimize,
-    /// Cycle floating / left-half / right-half tiling.
-    Split,
-    /// Toggle maximized / floating state.
-    Expand,
-    /// Close the window and exit the application cleanly.
-    Close,
 }
 
 /// High-level action produced by interacting with the window header chrome.
@@ -720,29 +691,19 @@ impl AppWindow {
     }
 
     fn apply_header_action(&mut self, action: HeaderAction) -> bool {
-        match action {
-            HeaderAction::None => false,
-            HeaderAction::Redraw => true,
-            HeaderAction::Minimize => {
-                self.surface.request_action(Tile::Minimized, false);
-                false
-            }
-            HeaderAction::Split => {
-                let next = next_split_tile(self.surface.tile());
-                self.surface.request_action(next, false);
-                false
-            }
-            HeaderAction::Expand => {
-                let next = next_expand_tile(self.surface.tile());
-                self.surface.request_action(next, false);
-                false
-            }
-            HeaderAction::Close => {
-                self.surface.request_action(Tile::Floating, true);
-                self.should_exit = true;
-                false
-            }
+        let control = match action {
+            HeaderAction::None => return false,
+            HeaderAction::Redraw => return true,
+            HeaderAction::Minimize => HeaderControl::Minimize,
+            HeaderAction::Split => HeaderControl::Split,
+            HeaderAction::Expand => HeaderControl::Expand,
+            HeaderAction::Close => HeaderControl::Close,
+        };
+        self.surface.activate(control);
+        if control == HeaderControl::Close {
+            self.should_exit = true;
         }
+        false
     }
 
     fn drain_surface_events<A: App>(&mut self, app: &mut A) {

@@ -54,20 +54,19 @@ use silica_protocols::session::manager::{
     self as session_mgr, AppInfo, CredentialStatusReply, Error, GrantRecord, LaunchReply, ListGrantsReply, ListGrantsRequest, LockReply,
     LoginReply, RevokeGrantReply, SessionStatus, SetCredentialsReply, SetThemeReply, State, StatusReply, StatusRequest,
 };
-use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
+use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, CapGrantInfo, InstalledAppInfo, SurfaceRole, Telemetry, Theme as WireTheme};
-use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, RECORD_SIZE, UiEvent};
-use silica_protocols::ui::surface::{self, Rect as WireRect};
+use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
-use silica_rt::mem::{self, Lent, OwnedObject, SharedMemory};
+use silica_rt::mem::{self, Lent, OwnedObject};
 use silica_rt::mmio::Mmio;
-use silica_rt::ring;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
+use silica_sdk::Surface;
+use silica_sdk::surface::{A11yServer, SurfaceSpec, answer_a11y};
 use silica_ui::a11y::A11yTree;
 use silica_ui::chrome::{LoginFocus, LoginHits, LoginInteraction, draw_login_card_v3, render_wallpaper};
 use silica_ui::font::GlyphAtlas;
-use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{ThemeKind, theme};
 
 silica_rt::main!(main);
@@ -127,9 +126,6 @@ const CRED_TMP_FILE: &str = ".session.cred.tmp";
 /// - `>= CLIENTS`: `silica.session.Manager` RPCs from `init`-badged callers
 const BADGE_LOGIN_A11Y: u64 = 1 << 31;
 const CLIENTS: u64 = 1 << 32;
-
-/// Power-of-two capacity of the 4 KiB UI event ring (`64 + 128 * 16 = 2112 <= 4096`).
-const UI_EVENT_RING_CAP: u32 = 128;
 
 /// Preferred memory budget for each desktop application (`2^23 = 8 MiB`), with 4 MiB fallback.
 const APP_MEM_BITS: u8 = 24;
@@ -207,19 +203,12 @@ impl RunningApp {
     }
 }
 
-/// Active Login surface (`SurfaceRole::Login`), owned pixel/event buffers, and A11y tree.
+/// Active Login surface (`SurfaceRole::Login`) backed by `silica_sdk::Surface`.
 struct LoginSurface {
-    surface: surface::Client<Channel, Handle>,
-    width: u32,
-    height: u32,
-    pixels_mem: SharedMemory,
-    /// Kept alive for the lifetime of `events_consumer`.
-    _event_ring_mem: SharedMemory,
-    events_consumer: ring::Consumer<RECORD_SIZE>,
-    /// Intermediate revocable gate for the compositor's `silica.ui.A11y` endpoint handle.
-    a11y_gate: Option<Handle>,
-    render_buf: Vec<u32>,
+    surface: Surface,
     wallpaper_buf: Vec<u32>,
+    wallpaper_w: u32,
+    wallpaper_h: u32,
     wallpaper_dark: bool,
     atlas: GlyphAtlas,
     a11y: A11yTree,
@@ -228,14 +217,6 @@ struct LoginSurface {
     focus: LoginFocus,
     armed_submit: bool,
     armed_theme: bool,
-}
-
-impl Drop for LoginSurface {
-    fn drop(&mut self) {
-        if let Some(gate) = self.a11y_gate.take() {
-            let _ = gate.revoke();
-        }
-    }
 }
 
 /// Pending action returned from `LoginSurface` input or A11y dispatch.
@@ -732,57 +713,42 @@ impl SessionService {
             return;
         }
         let (w, h) = self.pick_login_dimensions();
-        let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-        let pix_bits = byte_len.next_power_of_two().trailing_zeros().max(12) as u8;
-
-        let Ok(created) = self.compositor.create_surface("Session Login", "sessiond", SurfaceRole::Login, w, h) else {
-            return;
+        let spec = SurfaceSpec {
+            title: String::from("Session Login"),
+            app_id: String::from("sessiond"),
+            role: SurfaceRole::Login,
+            min_width: 480,
+            min_height: 460,
+            glass_height: 0,
         };
-        let mut surface = surface::Client::<Channel, Handle>::from(Channel::owned_within(created.surface, SERVICE_CALL_LIMIT));
-
-        let Ok(pixels_mem) = SharedMemory::new(pix_bits) else { return };
-        let Ok(event_ring_mem) = SharedMemory::new(12) else { return };
-
-        let Some(ro_pixels) = derive_handle(pixels_mem.frame(), Rights::READ, 0) else { return };
-        if surface.attach(ro_pixels, w, h, w).is_err() {
+        // sessiond is more trusted than the compositor it supervises, so both the
+        // compositor channel and the created surface channel keep a call time limit.
+        fn login_surface_channel(handle: Handle) -> Channel {
+            Channel::owned_within(handle, SERVICE_CALL_LIMIT)
+        }
+        let mut surface = Surface::with_channel_factory(
+            compositor::Client::from(Channel::within(COMPOSITOR, SERVICE_CALL_LIMIT)),
+            login_surface_channel,
+            spec,
+            w,
+            h,
+        );
+        surface.set_event_signal(SIG_LOGIN_EVENTS);
+        if !surface.connect_badged(Some((ENDPOINT, BADGE_LOGIN_A11Y))) {
             return;
         }
 
-        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-        let Some(ring_cap) = derive_handle(event_ring_mem.frame(), rw, 0) else { return };
-        let Some(ev_note) = derive_handle(slots::EVENTS, Rights::WRITE, SIG_LOGIN_EVENTS) else { return };
-        if let Ok(att) = surface.attach_events(ring_cap, ev_note) {
-            let _ = surface.ack_configure(att.configure.serial);
-        }
-
-        let Some(mut events_consumer) = ring::Consumer::<RECORD_SIZE>::new(event_ring_mem.shared(), UI_EVENT_RING_CAP) else {
-            return;
-        };
-        let _ = events_consumer.sleep();
-
-        // Register revocable Login A11y endpoint on `ENDPOINT` badged `BADGE_LOGIN_A11Y`.
-        let a11y_gate = derive_handle(ENDPOINT, call_rights(), 0);
-        if let Some(ref gate) = a11y_gate
-            && let Some(a11y_cap) = derive_handle(gate.cap(), call_rights(), BADGE_LOGIN_A11Y)
-        {
-            let _ = surface.set_a11y(a11y_cap);
-        }
-
+        let (sw, sh) = (surface.width(), surface.height());
         let dark = self.core.dark_theme();
-        let px_count = (w as usize) * (h as usize);
+        let px_count = (sw as usize) * (sh as usize);
         let mut wallpaper_buf = vec![0u32; px_count];
-        render_wallpaper(&mut wallpaper_buf, w, h, if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
+        render_wallpaper(&mut wallpaper_buf, sw, sh, if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
 
         self.login_surface = Some(LoginSurface {
             surface,
-            width: w,
-            height: h,
-            pixels_mem,
-            _event_ring_mem: event_ring_mem,
-            events_consumer,
-            a11y_gate,
-            render_buf: vec![0u32; px_count],
             wallpaper_buf,
+            wallpaper_w: sw,
+            wallpaper_h: sh,
             wallpaper_dark: dark,
             atlas: GlyphAtlas::new(),
             a11y: A11yTree::new(),
@@ -795,7 +761,7 @@ impl SessionService {
         self.render_login_surface();
     }
 
-    /// Render the 12 px Prism Login / first-boot setup card into the Login surface.
+    /// Render the 12 px Prism Login / first-boot setup card straight into the lent Login surface.
     fn render_login_surface(&mut self) {
         let snap = self.last_telemetry.clone().unwrap_or_else(|| self.sample_telemetry());
         let dark = self.core.dark_theme();
@@ -806,26 +772,25 @@ impl SessionService {
         let err = self.login_error;
 
         let Some(ls) = self.login_surface.as_mut() else { return };
-        if ls.wallpaper_dark != dark {
-            render_wallpaper(
-                &mut ls.wallpaper_buf,
-                ls.width,
-                ls.height,
-                if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz },
-            );
+        let (w, h) = (ls.surface.width(), ls.surface.height());
+        if ls.wallpaper_dark != dark || ls.wallpaper_w != w || ls.wallpaper_h != h {
+            ls.wallpaper_buf.resize((w as usize) * (h as usize), 0);
+            render_wallpaper(&mut ls.wallpaper_buf, w, h, if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
+            ls.wallpaper_w = w;
+            ls.wallpaper_h = h;
             ls.wallpaper_dark = dark;
         }
-        ls.render_buf.copy_from_slice(&ls.wallpaper_buf);
         ls.a11y.clear();
 
         let th = theme(if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
-        let mut canvas = Canvas::new(&mut ls.render_buf, ls.width, ls.height, ls.width);
+        let Some(mut canvas) = ls.surface.canvas() else { return };
+        canvas.pixels.copy_from_slice(&ls.wallpaper_buf);
         ls.hits = draw_login_card_v3(
             &mut canvas,
             &mut ls.atlas,
             th,
-            ls.width,
-            ls.height,
+            w,
+            h,
             &snap.clock_hm,
             &snap.date_long,
             &user,
@@ -838,34 +803,14 @@ impl SessionService {
             setup_mode,
             &mut ls.a11y,
         );
-        let full = Rect::new(0, 0, ls.width, ls.height);
-        canvas.copy_to_mmio(&ls.pixels_mem.shared(), ls.width, full);
-
-        let damage = [WireRect { x: 0, y: 0, width: ls.width, height: ls.height }];
-        let _ = ls.surface.commit(Array::new(&damage), None, 0);
+        ls.surface.commit(&[]);
     }
 
     /// Drain all pending input/configure events from the Login surface ring and act on them.
     fn handle_login_events(&mut self) {
         let mut pending = Vec::new();
         if let Some(ls) = self.login_surface.as_mut() {
-            loop {
-                match ls.events_consumer.pop() {
-                    Ok(Some(raw)) => {
-                        if let Some(ev) = UiEvent::decode(&raw) {
-                            pending.push(ev);
-                        }
-                    }
-                    Ok(None) => {
-                        if ls.events_consumer.sleep() {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        ls.events_consumer.skip();
-                    }
-                }
-            }
+            ls.surface.poll_events(&mut pending);
         }
 
         let mut action = LoginAction::None;
@@ -1007,6 +952,9 @@ impl SessionService {
                     }
                     UiEvent::Configure { flags, .. } => {
                         theme_override = Some((flags & 2) != 0);
+                        if action == LoginAction::None {
+                            action = LoginAction::Redraw;
+                        }
                     }
                     _ => {}
                 }
@@ -1691,87 +1639,61 @@ impl SessionService {
 
     /// Answer `silica.ui.A11y` requests for the Login surface (`BADGE_LOGIN_A11Y`).
     fn answer_login_a11y(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
-        let ordinal = match Header::decode(request) {
-            Ok(h) if !h.reply => h.ordinal,
-            _ => return status_reply(reply, reply_caps, 0, a11y::VERSION, Status::MalformedRequest),
-        };
-        match ordinal {
-            1 => {
-                let req = match a11y::SnapshotRequest::decode_message(request, caps) {
-                    Ok(r) => r,
-                    Err(e) => return status_reply(reply, reply_caps, 1, a11y::VERSION, refusal(e)),
-                };
-                if let Some(ref ls) = self.login_surface {
-                    let (page, total, generation) = ls.a11y.snapshot_page(req.start_index, 3200);
-                    let wire_nodes: Vec<a11y::Node<'_>> = page.iter().map(|n| n.to_wire()).collect();
-                    let rep = a11y::SnapshotReply { nodes: Array::new(&wire_nodes), total, generation };
-                    match rep.encode_message(reply, reply_caps) {
-                        Ok(n) => n,
-                        Err(_) => status_reply(reply, reply_caps, 1, a11y::VERSION, Status::ReplyTooLarge),
-                    }
-                } else {
-                    let rep = a11y::SnapshotReply { nodes: Array::new(&[]), total: 0, generation: 0 };
-                    rep.encode_message(reply, reply_caps).unwrap_or(0)
-                }
-            }
-            2 => {
-                let req = match a11y::PerformRequest::decode_message(request, caps) {
-                    Ok(r) => r,
-                    Err(e) => return status_reply(reply, reply_caps, 2, a11y::VERSION, refusal(e)),
-                };
-                let mut action = LoginAction::None;
-                let res: Result<a11y::PerformReply, A11yError> = match self.login_surface.as_mut() {
-                    Some(ls) => match ls.a11y.find(req.node_id) {
-                        None => Err(A11yError::UnknownNode),
-                        Some(node) => {
-                            let name = node.name.clone();
-                            match req.action {
-                                A11yAction::Focus => {
-                                    ls.a11y.set_focus(Some(req.node_id));
-                                    if name == "Theme Toggle" {
-                                        ls.focus = LoginFocus::ThemeToggle;
-                                    } else if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
-                                        ls.focus = LoginFocus::Submit;
-                                    } else if name == "Passphrase" {
-                                        ls.focus = LoginFocus::Passphrase;
-                                    }
-                                    action = LoginAction::Redraw;
-                                    Ok(a11y::PerformReply {})
-                                }
-                                A11yAction::Activate => {
-                                    if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
-                                        action = LoginAction::Submit;
-                                        Ok(a11y::PerformReply {})
-                                    } else if name == "Theme Toggle" {
-                                        action = LoginAction::ToggleTheme;
-                                        Ok(a11y::PerformReply {})
-                                    } else {
-                                        Err(A11yError::UnsupportedAction)
-                                    }
-                                }
-                                _ => Err(A11yError::UnsupportedAction),
-                            }
-                        }
-                    },
-                    None => Err(A11yError::UnknownNode),
-                };
-                let n = match res {
-                    Ok(rep) => rep.encode_message(reply, reply_caps),
-                    Err(err) => silica_idl_rt::encode_error_reply(reply, reply_caps, 2, a11y::VERSION, &err),
-                };
-                match action {
-                    LoginAction::Redraw => self.render_login_surface(),
-                    LoginAction::Submit => self.submit_login_from_ui(),
-                    LoginAction::ToggleTheme => {
-                        let next = !self.core.dark_theme();
-                        self.apply_theme(next);
-                    }
-                    LoginAction::None => {}
-                }
-                n.unwrap_or_else(|_| status_reply(reply, reply_caps, 2, a11y::VERSION, Status::ReplyTooLarge))
-            }
-            _ => status_reply(reply, reply_caps, ordinal, a11y::VERSION, Status::UnknownMethod),
+        struct LoginA11y<'a> {
+            ls: Option<&'a mut LoginSurface>,
+            empty: A11yTree,
+            action: LoginAction,
         }
+        impl A11yServer for LoginA11y<'_> {
+            fn tree(&self) -> &A11yTree {
+                self.ls.as_ref().map_or(&self.empty, |ls| &ls.a11y)
+            }
+            fn perform(&mut self, node_id: u32, action: A11yAction) -> Result<(), A11yError> {
+                let Some(ls) = self.ls.as_deref_mut() else {
+                    return Err(A11yError::UnknownNode);
+                };
+                let name = ls.a11y.find(node_id).ok_or(A11yError::UnknownNode)?.name.clone();
+                match action {
+                    A11yAction::Focus => {
+                        ls.a11y.set_focus(Some(node_id));
+                        if name == "Theme Toggle" {
+                            ls.focus = LoginFocus::ThemeToggle;
+                        } else if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
+                            ls.focus = LoginFocus::Submit;
+                        } else if name == "Passphrase" {
+                            ls.focus = LoginFocus::Passphrase;
+                        }
+                        self.action = LoginAction::Redraw;
+                        Ok(())
+                    }
+                    A11yAction::Activate => {
+                        if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
+                            self.action = LoginAction::Submit;
+                            Ok(())
+                        } else if name == "Theme Toggle" {
+                            self.action = LoginAction::ToggleTheme;
+                            Ok(())
+                        } else {
+                            Err(A11yError::UnsupportedAction)
+                        }
+                    }
+                    _ => Err(A11yError::UnsupportedAction),
+                }
+            }
+        }
+        let mut srv = LoginA11y { ls: self.login_surface.as_mut(), empty: A11yTree::new(), action: LoginAction::None };
+        let n = answer_a11y(request, caps, reply, reply_caps, &mut srv);
+        let action = srv.action;
+        match action {
+            LoginAction::Redraw => self.render_login_surface(),
+            LoginAction::Submit => self.submit_login_from_ui(),
+            LoginAction::ToggleTheme => {
+                let next = !self.core.dark_theme();
+                self.apply_theme(next);
+            }
+            LoginAction::None => {}
+        }
+        n
     }
 
     /// Handle signals arriving on `slots::EVENTS`.

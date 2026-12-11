@@ -1350,17 +1350,17 @@ impl CompositorCore {
     }
 
     /// Focus-gated clipboard write (`Surface::clipboard_set @10`): ONLY succeeds while
-    /// `surface_id` holds input focus (`Error::Denied` otherwise).
+    /// `surface_id` holds input focus (`Error::Denied` otherwise). Text over
+    /// [`MAX_CLIPBOARD_BYTES`] is refused whole (`Error::InvalidSize`), never cut.
     pub fn clipboard_set(&mut self, surface_id: u32, text: &str) -> Result<(), SurfaceError> {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
         }
-        self.clipboard.clear();
-        let mut end = text.len().min(MAX_CLIPBOARD_BYTES);
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return Err(SurfaceError::InvalidSize);
         }
-        self.clipboard.push_str(&text[..end]);
+        self.clipboard.clear();
+        self.clipboard.push_str(text);
         Ok(())
     }
 
@@ -4940,12 +4940,14 @@ mod tests {
         assert_eq!(c.clipboard_set(attacker, "pwned"), Err(SurfaceError::Denied));
         assert_eq!(c.clipboard_get(victim), Ok("silica-secret-token"));
 
-        // Oversized write from focused surface is safely truncated on UTF-8 boundary to 4096 bytes.
+        // Oversized write from the focused surface is refused whole (a cut copy
+        // would paste text the user never selected); the clipboard keeps the old text.
         let huge = "é".repeat(3000); // 6000 bytes
-        assert_eq!(c.clipboard_set(victim, &huge), Ok(()));
-        let stored = c.clipboard_get(victim).unwrap();
-        assert!(stored.len() <= MAX_CLIPBOARD_BYTES);
-        assert!(stored.len() >= MAX_CLIPBOARD_BYTES - 3);
+        assert_eq!(c.clipboard_set(victim, &huge), Err(SurfaceError::InvalidSize));
+        assert_eq!(c.clipboard_get(victim), Ok("silica-secret-token"));
+        let exact = "a".repeat(MAX_CLIPBOARD_BYTES);
+        assert_eq!(c.clipboard_set(victim, &exact), Ok(()));
+        assert_eq!(c.clipboard_get(victim).map(str::len), Ok(MAX_CLIPBOARD_BYTES));
     }
 
     #[test]
