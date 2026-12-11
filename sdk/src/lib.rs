@@ -8,7 +8,7 @@
 //!   canonical capability layout `sessiond` mints from `silica-app.toml`.
 //! - [`App`] & [`AppWindow`] & [`run_app`]: managed `silica.ui.Surface` creation,
 //!   12 px translucent rounded Silica window chrome with hover/press window
-//!   controls, release-before-grow framebuffer resizing (up to `1920x1200`),
+//!   controls, release-before-grow framebuffer resizing (up to `3840x2160`),
 //!   live theme sync (`DaylightQuartz` / `DarkPrism`), `silica.ui.A11y` tree
 //!   serving, compositor restart reconnection, and a single-threaded event loop
 //!   with **strictly zero idle wakeups** (`Wait::Forever`).
@@ -69,9 +69,7 @@ pub use silica_protocols as protocols;
 pub use silica_rt as rt;
 pub use silica_ui as ui;
 
-pub use grants::{
-    DEFAULT_CALL_LIMIT_NS, Grants, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION, SLOT_TCP,
-};
+pub use grants::{Grants, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION, SLOT_TCP};
 pub use silica_protocols::ui::a11y::Action as A11yAction;
 pub use silica_protocols::ui::events::UiEvent;
 pub use silica_protocols::ui::surface::Tile;
