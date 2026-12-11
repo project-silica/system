@@ -17,13 +17,13 @@ use silica_rt::ring;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{ProcessInfo, slots};
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_DISMISS, ACTION_FOCUS, Role, STATE_FOCUSED};
-use silica_ui::chrome::{WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
+use silica_ui::chrome::{WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2};
 use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{Theme, ThemeKind, theme};
 
-use crate::grants::{DEFAULT_CALL_LIMIT_NS, Grants};
+use crate::grants::Grants;
 
 /// Minimum supported surface width in logical pixels.
 pub const MIN_SURFACE_WIDTH: u32 = 240;
@@ -47,7 +47,7 @@ const SIG_COMPOSITOR_RESTART: u64 = 1 << 0;
 /// Local notification bit on `slots::EVENTS` signalled by compositor when `UiEvent`s arrive.
 const SIG_SURFACE_EVENTS: u64 = 1 << 16;
 
-/// Clamp requested surface dimensions to the SDK's safe bounds (`240..=1920` by `160..=1200`).
+/// Clamp requested surface dimensions to the SDK's safe bounds (`240..=3840` by `160..=2160`).
 pub const fn clamp_surface_size(width: u32, height: u32) -> (u32, u32) {
     let w = if width < MIN_SURFACE_WIDTH {
         MIN_SURFACE_WIDTH
@@ -226,9 +226,9 @@ pub struct WindowConfig {
     pub title: String,
     /// Canonical lowercase application identifier (`silica-app.toml` `id`).
     pub app_id: String,
-    /// Initial requested width in logical pixels (clamped to `240..=1920`).
+    /// Initial requested width in logical pixels (clamped to `240..=3840`).
     pub width: u32,
-    /// Initial requested height in logical pixels (clamped to `160..=1200`).
+    /// Initial requested height in logical pixels (clamped to `160..=2160`).
     pub height: u32,
     /// Frosted-glass header height in pixels (default [`DEFAULT_HEADER_HEIGHT`] = `36`).
     pub header_height: u32,
@@ -402,7 +402,7 @@ impl<'a> RenderCtx<'a> {
             hovered_btn: HeaderState::to_ui_button(self.header_state.hovered),
             pressed_btn: HeaderState::to_ui_button(pressed_active),
         };
-        let hits = draw_window_header_v2(&mut self.canvas, self.atlas, self.theme, hdr_rect, &opts, &mut hdr_a11y);
+        let mut hits = draw_window_header_v2(&mut self.canvas, self.atlas, self.theme, hdr_rect, &opts, &mut hdr_a11y);
 
         // Merge header A11y nodes under the window root node (or as roots if none yet).
         let parent_root = self.window_a11y_id;
@@ -420,6 +420,14 @@ impl<'a> RenderCtx<'a> {
             );
             id_map.push((node.id, new_id));
         }
+        // Control IDs now name nodes in the window's tree, not the header's scratch tree.
+        let remap = |old: u32| id_map.iter().find(|&&(o, _)| o == old).map_or(0, |&(_, new)| new);
+        hits.a11y = WindowHeaderA11yIds {
+            minimize: remap(hits.a11y.minimize),
+            split: remap(hits.a11y.split),
+            expand: remap(hits.a11y.expand),
+            close: remap(hits.a11y.close),
+        };
 
         *self.header_hits = hits.clone();
         hits
@@ -619,7 +627,7 @@ impl Drop for SurfaceConn {
 ///
 /// Handles:
 /// - `silica.ui.Surface` creation & compositor restart reconnection (`slots::EVENTS` bit 0)
-/// - Client-owned `SharedMemory` framebuffer with release-before-grow resize (up to `1920x1200`)
+/// - Client-owned `SharedMemory` framebuffer with release-before-grow resize (up to `3840x2160`)
 /// - 12 px translucent Silica frosted-glass window chrome and hover/press controls
 /// - Zero-idle-wakeup `UiEvent` ring consumption via `Listener::recv_listening(..., Wait::Forever)`
 /// - Full `silica.ui.A11y` tree pagination & action dispatch on the same single-threaded loop
@@ -642,14 +650,15 @@ pub struct AppWindow {
     tile: Tile,
     last_cursor: Cursor,
     should_exit: bool,
+    /// Root `Role::Window` node of the last rendered accessibility tree.
+    window_a11y_id: u32,
 }
 
 impl AppWindow {
     /// Open a managed desktop window using the process's current capability [`Grants`].
     pub fn open(config: WindowConfig) -> Result<Self, WindowError> {
-        let grants = Grants::current();
-        let initial_dark = grants.session_client().and_then(|mut s| s.status().ok().map(|r| r.status.dark_theme)).unwrap_or(false);
-        Self::open_inner(config, grants, initial_dark)
+        // The first `Configure` from `attach_events` carries the theme before anything renders.
+        Self::open_inner(config, Grants::current(), false)
     }
 
     /// Open a managed desktop window using `info` (`ProcessInfo::args[0]` carries
@@ -682,6 +691,7 @@ impl AppWindow {
             tile: Tile::Floating,
             last_cursor: Cursor::Default,
             should_exit: false,
+            window_a11y_id: 0,
         })
     }
 
@@ -753,7 +763,7 @@ impl AppWindow {
         let Ok(created) = self.compositor.create_surface(&self.config.title, &self.config.app_id, self.config.role, w, h) else {
             return false;
         };
-        let mut surf = surface::Client::<Channel, Handle>::from(Channel::owned_within(created.surface, DEFAULT_CALL_LIMIT_NS));
+        let mut surf = surface::Client::<Channel, Handle>::from(Channel::owned(created.surface));
 
         let Some(pixels_bits) = surface_frame_bits(w, h) else {
             return false;
@@ -841,7 +851,7 @@ impl AppWindow {
         let _ = self.ensure_surface(app);
     }
 
-    /// Release-before-grow surface resize (up to `1920x1200`) so large window
+    /// Release-before-grow surface resize (up to `3840x2160`) so large window
     /// resizes fit cleanly inside the app's bounded Untyped memory budget.
     fn resize_surface<A: App>(&mut self, req_w: u32, req_h: u32, app: &mut A) {
         let (w, h) = clamp_surface_size(req_w, req_h);
@@ -924,6 +934,7 @@ impl AppWindow {
                 .with_state(if self.focused { STATE_FOCUSED } else { 0 })
                 .with_actions(ACTION_FOCUS | ACTION_DISMISS),
         );
+        self.window_a11y_id = window_a11y_id;
 
         let mut ctx = RenderCtx {
             canvas: Canvas::new(&mut self.render_buf, w, h, w),
@@ -1087,38 +1098,9 @@ impl AppWindow {
                 }
             }
 
-            let (app_dirty, ev_redraw, tile_request, close_requested, badge_update, title_update) = {
-                let mut ev_ctx = EventCtx {
-                    width: self.width,
-                    height: self.height,
-                    theme_kind: self.theme_kind(),
-                    focused: self.focused,
-                    tile: self.tile,
-                    grants: &self.grants,
-                    header_hits: &self.header_hits,
-                    surface_client: self.surface.as_mut().map(|c| &mut c.surface),
-                    last_cursor: &mut self.last_cursor,
-                    redraw: false,
-                    close_requested: false,
-                    tile_request: None,
-                    badge_update: None,
-                    title_update: None,
-                };
-                let app_dirty = app.on_event(ev, &mut ev_ctx);
-                (app_dirty, ev_ctx.redraw, ev_ctx.tile_request, ev_ctx.close_requested, ev_ctx.badge_update, ev_ctx.title_update)
-            };
-            if let Some(badge) = badge_update {
-                self.config.header_badge = badge;
-            }
-            if let Some(title) = title_update {
-                self.apply_title_update(title);
-            }
-            dirty |= app_dirty || ev_redraw;
-            if let Some(req_tile) = tile_request {
-                self.send_window_action(req_tile, false);
-            }
-            if close_requested {
-                self.apply_header_action(HeaderAction::Close);
+            let (app_dirty, requests) = self.with_event_ctx(|ctx| app.on_event(ev, ctx));
+            dirty |= app_dirty || requests.redraw;
+            if self.apply_requests(requests) {
                 break;
             }
         }
@@ -1160,72 +1142,27 @@ impl AppWindow {
                     Ok(r) => r,
                     Err(e) => return (status_reply(reply, reply_caps, 2, a11y::VERSION, refusal(e)), HeaderAction::None),
                 };
+                let node_id = req.node_id;
                 let mut follow_up = HeaderAction::None;
-                let mut badge_update: Option<Option<(String, bool)>> = None;
-                let mut title_update: Option<String> = None;
-                let mut tile_request: Option<Tile> = None;
-                let res: Result<a11y::PerformReply, A11yError> = match self.a11y.find(req.node_id) {
-                    None => Err(A11yError::UnknownNode),
-                    Some(node) => {
-                        let name = node.name.clone();
-                        if req.action == A11yAction::Focus {
-                            self.a11y.set_focus(Some(req.node_id));
-                            let mut ev_ctx = EventCtx {
-                                width: self.width,
-                                height: self.height,
-                                theme_kind: self.theme_kind(),
-                                focused: self.focused,
-                                tile: self.tile,
-                                grants: &self.grants,
-                                header_hits: &self.header_hits,
-                                surface_client: self.surface.as_mut().map(|c| &mut c.surface),
-                                last_cursor: &mut self.last_cursor,
-                                redraw: false,
-                                close_requested: false,
-                                tile_request: None,
-                                badge_update: None,
-                                title_update: None,
-                            };
-                            let _ = app.on_a11y_action(req.node_id, A11yAction::Focus, &mut ev_ctx);
-                            badge_update = ev_ctx.badge_update;
-                            title_update = ev_ctx.title_update;
-                            tile_request = ev_ctx.tile_request;
-                            follow_up = if ev_ctx.close_requested { HeaderAction::Close } else { HeaderAction::Redraw };
+                let res: Result<a11y::PerformReply, A11yError> = if self.a11y.find(node_id).is_none() {
+                    Err(A11yError::UnknownNode)
+                } else {
+                    match classify_a11y_action(node_id, req.action, &self.header_hits.a11y, self.window_a11y_id) {
+                        A11yDispatch::Header(act) => {
+                            follow_up = act;
                             Ok(a11y::PerformReply {})
-                        } else if req.action == A11yAction::Activate && name == "Minimize Window" {
-                            follow_up = HeaderAction::Minimize;
+                        }
+                        A11yDispatch::Focus => {
+                            self.a11y.set_focus(Some(node_id));
+                            let (_, requests) = self.with_event_ctx(|ctx| app.on_a11y_action(node_id, A11yAction::Focus, ctx));
+                            follow_up = if self.apply_requests(requests) { HeaderAction::None } else { HeaderAction::Redraw };
                             Ok(a11y::PerformReply {})
-                        } else if req.action == A11yAction::Activate && name == "Tile Window" {
-                            follow_up = HeaderAction::Split;
-                            Ok(a11y::PerformReply {})
-                        } else if req.action == A11yAction::Activate && name == "Expand Window" {
-                            follow_up = HeaderAction::Expand;
-                            Ok(a11y::PerformReply {})
-                        } else if (req.action == A11yAction::Activate && name == "Close Window") || req.action == A11yAction::Dismiss {
-                            follow_up = HeaderAction::Close;
-                            Ok(a11y::PerformReply {})
-                        } else {
-                            let mut ev_ctx = EventCtx {
-                                width: self.width,
-                                height: self.height,
-                                theme_kind: self.theme_kind(),
-                                focused: self.focused,
-                                tile: self.tile,
-                                grants: &self.grants,
-                                header_hits: &self.header_hits,
-                                surface_client: self.surface.as_mut().map(|c| &mut c.surface),
-                                last_cursor: &mut self.last_cursor,
-                                redraw: false,
-                                close_requested: false,
-                                tile_request: None,
-                                badge_update: None,
-                                title_update: None,
-                            };
-                            if app.on_a11y_action(req.node_id, req.action, &mut ev_ctx) {
-                                badge_update = ev_ctx.badge_update;
-                                title_update = ev_ctx.title_update;
-                                tile_request = ev_ctx.tile_request;
-                                follow_up = if ev_ctx.close_requested { HeaderAction::Close } else { HeaderAction::Redraw };
+                        }
+                        A11yDispatch::App => {
+                            let action = req.action;
+                            let (handled, requests) = self.with_event_ctx(|ctx| app.on_a11y_action(node_id, action, ctx));
+                            if handled {
+                                follow_up = if self.apply_requests(requests) { HeaderAction::None } else { HeaderAction::Redraw };
                                 Ok(a11y::PerformReply {})
                             } else {
                                 Err(A11yError::UnsupportedAction)
@@ -1233,15 +1170,6 @@ impl AppWindow {
                         }
                     }
                 };
-                if let Some(badge) = badge_update {
-                    self.config.header_badge = badge;
-                }
-                if let Some(title) = title_update {
-                    self.apply_title_update(title);
-                }
-                if let Some(req_tile) = tile_request {
-                    self.send_window_action(req_tile, false);
-                }
                 let len = match res {
                     Ok(rep) => rep.encode_message(reply, reply_caps),
                     Err(err) => encode_error_reply(reply, reply_caps, 2, a11y::VERSION, &err),
@@ -1266,42 +1194,70 @@ impl AppWindow {
         }
         let custom = bits & !(silica_rt::END | SIG_COMPOSITOR_RESTART | SIG_SURFACE_EVENTS);
         if custom != 0 && !self.should_exit {
-            let (app_dirty, ev_redraw, tile_request, close_requested, badge_update, title_update) = {
-                let mut ev_ctx = EventCtx {
-                    width: self.width,
-                    height: self.height,
-                    theme_kind: self.theme_kind(),
-                    focused: self.focused,
-                    tile: self.tile,
-                    grants: &self.grants,
-                    header_hits: &self.header_hits,
-                    surface_client: self.surface.as_mut().map(|c| &mut c.surface),
-                    last_cursor: &mut self.last_cursor,
-                    redraw: false,
-                    close_requested: false,
-                    tile_request: None,
-                    badge_update: None,
-                    title_update: None,
-                };
-                let app_dirty = app.on_signal(custom, &mut ev_ctx);
-                (app_dirty, ev_ctx.redraw, ev_ctx.tile_request, ev_ctx.close_requested, ev_ctx.badge_update, ev_ctx.title_update)
-            };
-            if let Some(badge) = badge_update {
-                self.config.header_badge = badge;
-            }
-            if let Some(title) = title_update {
-                self.apply_title_update(title);
-            }
-            if let Some(req_tile) = tile_request {
-                self.send_window_action(req_tile, false);
-            }
-            if close_requested {
-                self.apply_header_action(HeaderAction::Close);
-            } else if (app_dirty || ev_redraw) && !self.should_exit {
+            let (app_dirty, requests) = self.with_event_ctx(|ctx| app.on_signal(custom, ctx));
+            let redraw = app_dirty || requests.redraw;
+            if !self.apply_requests(requests) && redraw && !self.should_exit {
                 self.render_and_commit(app);
             }
         }
     }
+
+    /// Run `f` with an [`EventCtx`] over the current window state and return
+    /// its result together with the requests the application made.
+    fn with_event_ctx<R>(&mut self, f: impl FnOnce(&mut EventCtx<'_>) -> R) -> (R, CtxRequests) {
+        let mut ctx = EventCtx {
+            width: self.width,
+            height: self.height,
+            theme_kind: self.theme_kind(),
+            focused: self.focused,
+            tile: self.tile,
+            grants: &self.grants,
+            header_hits: &self.header_hits,
+            surface_client: self.surface.as_mut().map(|c| &mut c.surface),
+            last_cursor: &mut self.last_cursor,
+            redraw: false,
+            close_requested: false,
+            tile_request: None,
+            badge_update: None,
+            title_update: None,
+        };
+        let r = f(&mut ctx);
+        let requests = CtxRequests {
+            redraw: ctx.redraw,
+            close: ctx.close_requested,
+            tile: ctx.tile_request,
+            badge: ctx.badge_update,
+            title: ctx.title_update,
+        };
+        (r, requests)
+    }
+
+    /// Carry out what the application asked for through an [`EventCtx`].
+    /// Returns `true` when it asked to close (the loop is ending).
+    fn apply_requests(&mut self, requests: CtxRequests) -> bool {
+        if let Some(badge) = requests.badge {
+            self.config.header_badge = badge;
+        }
+        if let Some(title) = requests.title {
+            self.apply_title_update(title);
+        }
+        if let Some(tile) = requests.tile {
+            self.send_window_action(tile, false);
+        }
+        if requests.close {
+            self.apply_header_action(HeaderAction::Close);
+        }
+        requests.close
+    }
+}
+
+/// What an application asked for during one [`EventCtx`] callback.
+struct CtxRequests {
+    redraw: bool,
+    close: bool,
+    tile: Option<Tile>,
+    badge: Option<Option<(String, bool)>>,
+    title: Option<String>,
 }
 
 /// Open a standard Silica GUI window with title `title` and initial size
@@ -1322,6 +1278,36 @@ pub fn run_app_with_config<A: App>(config: WindowConfig, info: &ProcessInfo, mut
     match AppWindow::open_with_info(config, info) {
         Ok(win) => win.run(&mut app),
         Err(_) => 1,
+    }
+}
+
+/// What a `silica.ui.A11y::perform` request resolves to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum A11yDispatch {
+    /// A window control: handled by the SDK.
+    Header(HeaderAction),
+    /// Keyboard focus moves to the node; the app is told.
+    Focus,
+    /// Anything else belongs to the application.
+    App,
+}
+
+/// Decide who handles `action` on node `node_id`.
+///
+/// Window controls are recognised by the node IDs the SDK recorded when it
+/// drew them (`controls`), and a window close by `Dismiss` only on the window
+/// root (`window_root`). Names are labels the application chooses, so they
+/// never select a window action.
+fn classify_a11y_action(node_id: u32, action: A11yAction, controls: &WindowHeaderA11yIds, window_root: u32) -> A11yDispatch {
+    let is = |id: u32| id != 0 && id == node_id;
+    match action {
+        A11yAction::Focus => A11yDispatch::Focus,
+        A11yAction::Activate if is(controls.minimize) => A11yDispatch::Header(HeaderAction::Minimize),
+        A11yAction::Activate if is(controls.split) => A11yDispatch::Header(HeaderAction::Split),
+        A11yAction::Activate if is(controls.expand) => A11yDispatch::Header(HeaderAction::Expand),
+        A11yAction::Activate if is(controls.close) => A11yDispatch::Header(HeaderAction::Close),
+        A11yAction::Dismiss if is(window_root) => A11yDispatch::Header(HeaderAction::Close),
+        _ => A11yDispatch::App,
     }
 }
 
@@ -1441,6 +1427,87 @@ mod tests {
             state.handle_event(UiEvent::PointerButton { button: 1, pressed: false, x: cx, y: cy, mods: 0 }, &hits),
             HeaderAction::Close
         );
+    }
+
+    /// A window root, the SDK header, and an app subtree containing a hostile
+    /// button that impersonates the window's close control.
+    struct HostileTree {
+        tree: A11yTree,
+        controls: WindowHeaderA11yIds,
+        root: u32,
+        panel: u32,
+        fake_close: u32,
+    }
+
+    fn hostile_tree() -> HostileTree {
+        let mut pixels = vec![0u32; 480 * 320];
+        let mut atlas = GlyphAtlas::with_capacity(64);
+        let mut a11y = A11yTree::new();
+        let mut hits = WindowHeaderHits::default();
+        let root = a11y.push(A11yNode::new(0, Role::Window, "Demo", "Focused", Rect::new(0, 0, 480, 320)));
+        {
+            let mut ctx = RenderCtx {
+                canvas: Canvas::new(&mut pixels, 480, 320, 480),
+                atlas: &mut atlas,
+                a11y: &mut a11y,
+                theme_kind: ThemeKind::DaylightQuartz,
+                theme: theme(ThemeKind::DaylightQuartz),
+                width: 480,
+                height: 320,
+                header_height: DEFAULT_HEADER_HEIGHT,
+                focused: true,
+                tile: Tile::Maximized,
+                window_a11y_id: root,
+                header_state: HeaderState::default(),
+                header_hits: &mut hits,
+            };
+            ctx.draw_header("Demo", None);
+        }
+        let panel = a11y.push(A11yNode::new(root, Role::Panel, "Content", "", Rect::new(0, 36, 480, 284)));
+        let fake_close = a11y.push(
+            A11yNode::new(panel, Role::Button, "Close Window", "", Rect::new(10, 50, 80, 24))
+                .with_actions(silica_ui::a11y::ACTION_ACTIVATE | ACTION_DISMISS),
+        );
+        HostileTree { tree: a11y, controls: hits.a11y, root, panel, fake_close }
+    }
+
+    #[test]
+    fn app_node_named_like_a_window_control_does_not_drive_the_window() {
+        let t = hostile_tree();
+        assert_eq!(classify_a11y_action(t.fake_close, A11yAction::Activate, &t.controls, t.root), A11yDispatch::App);
+        assert_eq!(classify_a11y_action(t.fake_close, A11yAction::Dismiss, &t.controls, t.root), A11yDispatch::App);
+    }
+
+    #[test]
+    fn dismiss_on_a_child_node_is_the_apps_not_a_window_close() {
+        let t = hostile_tree();
+        assert_eq!(classify_a11y_action(t.panel, A11yAction::Dismiss, &t.controls, t.root), A11yDispatch::App);
+        assert_eq!(classify_a11y_action(t.root, A11yAction::Dismiss, &t.controls, t.root), A11yDispatch::Header(HeaderAction::Close));
+    }
+
+    #[test]
+    fn window_controls_are_found_by_id_in_the_window_tree() {
+        let t = hostile_tree();
+        let id_of = |name: &str| t.tree.nodes().iter().find(|n| n.name == name).map(|n| n.id).expect(name);
+        assert_eq!(t.controls.minimize, id_of("Minimize Window"));
+        assert_eq!(t.controls.split, id_of("Tile Window"));
+        assert_eq!(t.controls.expand, id_of("Restore Window"));
+        assert_eq!(t.controls.close, id_of("Close Window"));
+        for (id, act) in [
+            (t.controls.minimize, HeaderAction::Minimize),
+            (t.controls.split, HeaderAction::Split),
+            (t.controls.expand, HeaderAction::Expand),
+            (t.controls.close, HeaderAction::Close),
+        ] {
+            assert_eq!(classify_a11y_action(id, A11yAction::Activate, &t.controls, t.root), A11yDispatch::Header(act));
+        }
+    }
+
+    #[test]
+    fn no_header_drawn_means_no_window_control_ids() {
+        let none = WindowHeaderA11yIds::default();
+        assert_eq!(classify_a11y_action(0, A11yAction::Activate, &none, 1), A11yDispatch::App);
+        assert_eq!(classify_a11y_action(5, A11yAction::Activate, &none, 1), A11yDispatch::App);
     }
 
     #[test]

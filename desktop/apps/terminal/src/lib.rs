@@ -657,6 +657,7 @@ impl TerminalState {
             expand: Rect::new(expand_x, ctrl_y, ctrl_size, ctrl_size),
             close: Rect::new(close_x, ctrl_y, ctrl_size, ctrl_size),
             tabs: Vec::new(),
+            a11y: Default::default(),
         };
 
         if self.pane_rect.h > 32 && self.pane_rect.w > 48 {

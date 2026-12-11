@@ -682,6 +682,19 @@ pub struct WindowHeaderHits {
     pub expand: Rect,
     pub close: Rect,
     pub tabs: Vec<Rect>,
+    /// Accessibility node IDs of the window controls in the tree the header
+    /// was drawn into (`0` when not drawn).
+    pub a11y: WindowHeaderA11yIds,
+}
+
+/// Accessibility node IDs of the four window controls. Window actions are
+/// dispatched by these IDs, never by node names an application can copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowHeaderA11yIds {
+    pub minimize: u32,
+    pub split: u32,
+    pub expand: u32,
+    pub close: u32,
 }
 
 /// Configuration and interactive state for [`draw_window_header_v2`].
@@ -847,13 +860,16 @@ pub fn draw_window_header_v2(
         }
     }
 
-    a11y.push(A11yNode::new(header_id, Role::Button, "Minimize Window", "", hits.minimize).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
-    a11y.push(A11yNode::new(header_id, Role::Button, "Tile Window", "", hits.split).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
-    a11y.push(
+    hits.a11y.minimize = a11y
+        .push(A11yNode::new(header_id, Role::Button, "Minimize Window", "", hits.minimize).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+    hits.a11y.split =
+        a11y.push(A11yNode::new(header_id, Role::Button, "Tile Window", "", hits.split).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+    hits.a11y.expand = a11y.push(
         A11yNode::new(header_id, Role::Button, if opts.maximized_or_tiled { "Restore Window" } else { "Expand Window" }, "", hits.expand)
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
-    a11y.push(A11yNode::new(header_id, Role::Button, "Close Window", "", hits.close).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
+    hits.a11y.close =
+        a11y.push(A11yNode::new(header_id, Role::Button, "Close Window", "", hits.close).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
 
     // Horizontal tab strip (second row when tabs is non-empty)
     if !opts.tabs.is_empty() && rect.h > title_row_h + 4 {

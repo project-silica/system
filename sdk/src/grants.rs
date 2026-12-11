@@ -31,10 +31,6 @@ use silica_rt::ipc::{Channel, Handle};
 use silica_rt::sys::{self, Cap, ObjectType};
 use silica_rt::{ProcessInfo, slots};
 
-/// Default per-RPC timeout (`1.5 s`) used by typed clients constructed from
-/// [`Grants`] so a stalled peer never hangs an application's UI loop.
-pub const DEFAULT_CALL_LIMIT_NS: u64 = 1_500_000_000;
-
 /// Maximum number of per-app directory grants scanned beyond [`SLOT_FIRST_DIR`].
 pub const MAX_DIR_GRANTS: usize = MAX_CAPS;
 
@@ -42,6 +38,11 @@ pub const MAX_DIR_GRANTS: usize = MAX_CAPS;
 ///
 /// Use [`Grants::current`] or [`Grants::from_process`] inside a Silica
 /// application, or [`Grants::from_manifest`] in host unit tests.
+///
+/// Every service behind these grants is more trusted than the application,
+/// so the typed clients carry no call time limit (invariant 3): a provider
+/// that restarts or is revoked ends the call with `peer_gone` / `revoked`
+/// from the kernel, never with a timeout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grants {
     compositor: Option<Cap>,
@@ -51,7 +52,6 @@ pub struct Grants {
     tcp: Option<Cap>,
     bundle: Option<Cap>,
     dirs: Vec<(String, Option<Cap>)>,
-    call_limit_ns: u64,
 }
 
 impl Grants {
@@ -84,7 +84,7 @@ impl Grants {
         for (i, (name, _write)) in manifest.dir_caps().enumerate() {
             dirs.push((String::from(name), Some(slot_cap(SLOT_FIRST_DIR + i as u64))));
         }
-        Self { compositor, session, audio, dns, tcp, bundle, dirs, call_limit_ns: DEFAULT_CALL_LIMIT_NS }
+        Self { compositor, session, audio, dns, tcp, bundle, dirs }
     }
 
     fn discover(max_dirs: usize, dir_names_opt: Option<&str>) -> Self {
@@ -116,19 +116,7 @@ impl Grants {
             }
         }
 
-        Self { compositor, session, audio, dns, tcp, bundle, dirs, call_limit_ns: DEFAULT_CALL_LIMIT_NS }
-    }
-
-    /// Override the IPC call timeout (in nanoseconds) used when constructing
-    /// typed protocol clients.
-    pub fn with_call_limit_ns(mut self, call_limit_ns: u64) -> Self {
-        self.call_limit_ns = call_limit_ns;
-        self
-    }
-
-    /// Current IPC call timeout in nanoseconds.
-    pub const fn call_limit_ns(&self) -> u64 {
-        self.call_limit_ns
+        Self { compositor, session, audio, dns, tcp, bundle, dirs }
     }
 
     /// Capability slot for `silica.ui.Compositor:surface` (`ui`), if granted.
@@ -184,42 +172,42 @@ impl Grants {
 
     /// Wrap the `ui` capability in a typed `silica.ui.Compositor` client.
     pub fn compositor_client(&self) -> Option<compositor::Client<Channel, Handle>> {
-        self.compositor.map(|cap| compositor::Client::from(Channel::within(cap, self.call_limit_ns)))
+        self.compositor.map(|cap| compositor::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the `session:observe` capability in a typed `silica.session.Manager` client.
     pub fn session_client(&self) -> Option<session_mgr::Client<Channel, Handle>> {
-        self.session.map(|cap| session_mgr::Client::from(Channel::within(cap, self.call_limit_ns)))
+        self.session.map(|cap| session_mgr::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the `audio:play` capability in a typed `silica.audio.Mixer` client.
     pub fn audio_client(&self) -> Option<mixer::Client<Channel, Handle>> {
-        self.audio.map(|cap| mixer::Client::from(Channel::within(cap, self.call_limit_ns)))
+        self.audio.map(|cap| mixer::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the `net:dns` capability in a typed `silica.net.Dns` client.
     pub fn dns_client(&self) -> Option<dns::Client<Channel, Handle>> {
-        self.dns.map(|cap| dns::Client::from(Channel::within(cap, self.call_limit_ns)))
+        self.dns.map(|cap| dns::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the `net:tcp` capability in a typed `silica.net.Tcp` client.
     pub fn tcp_client(&self) -> Option<tcp::Client<Channel, Handle>> {
-        self.tcp.map(|cap| tcp::Client::from(Channel::within(cap, self.call_limit_ns)))
+        self.tcp.map(|cap| tcp::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the `bundle:ro` capability in a typed read-only `silica.fs.Directory` client.
     pub fn bundle_client(&self) -> Option<directory::Client<Channel, Handle>> {
-        self.bundle.map(|cap| directory::Client::from(Channel::within(cap, self.call_limit_ns)))
+        self.bundle.map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the `index`-th `dir:<name>` capability in a typed `silica.fs.Directory` client.
     pub fn dir_client(&self, index: usize) -> Option<directory::Client<Channel, Handle>> {
-        self.dir(index).map(|cap| directory::Client::from(Channel::within(cap, self.call_limit_ns)))
+        self.dir(index).map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the named `dir:<name>` capability in a typed `silica.fs.Directory` client.
     pub fn dir_client_by_name(&self, name: &str) -> Option<directory::Client<Channel, Handle>> {
-        self.dir_by_name(name).map(|cap| directory::Client::from(Channel::within(cap, self.call_limit_ns)))
+        self.dir_by_name(name).map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
     /// Return `true` if `cap` currently holds a live kernel `Endpoint` capability
@@ -282,6 +270,19 @@ caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "dir:history:rw", "dir:prese
         assert_eq!(grants.dns(), None);
         assert_eq!(grants.dir_count(), 0);
         assert_eq!(grants.dir(0), None);
+    }
+
+    /// Invariant 3: no SDK client waits out a clock on an in-machine service.
+    #[test]
+    fn sdk_clients_carry_no_call_time_limit() {
+        let needles = [concat!("Channel::", "within("), concat!("Channel::", "owned_within(")];
+        for (file, src) in
+            [("grants.rs", include_str!("grants.rs")), ("window.rs", include_str!("window.rs")), ("lib.rs", include_str!("lib.rs"))]
+        {
+            for needle in needles {
+                assert!(!src.contains(needle), "{file} builds a time-limited channel ({needle})");
+            }
+        }
     }
 
     #[test]
