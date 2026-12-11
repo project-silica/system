@@ -12,7 +12,7 @@ use silica_protocols::ui::compositor::{self, SurfaceRole};
 use silica_protocols::ui::events::{RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
-use silica_rt::mem::{self, OwnedObject, SharedMemory};
+use silica_rt::mem::{self, OwnedObject, ReadLentMemory, SharedMemory};
 use silica_rt::ring;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{ProcessInfo, slots};
@@ -601,13 +601,79 @@ pub trait App {
     }
 }
 
+/// A surface's client-lent pixel buffers. Against a `silica.ui.Surface` v3
+/// compositor there are two and the SDK always draws into the one not shown,
+/// so a half-drawn frame never reaches the screen; against an older one,
+/// a single buffer drawn in place.
+struct PixelBuffers {
+    bufs: [Option<ReadLentMemory>; 2],
+    bits: u8,
+    width: u32,
+    height: u32,
+    /// Index of the buffer the next frame is drawn into.
+    drawing: usize,
+    double: bool,
+}
+
+impl PixelBuffers {
+    const fn new() -> Self {
+        Self { bufs: [None, None], bits: 0, width: 0, height: 0, drawing: 0, double: false }
+    }
+
+    /// Lend buffers for a `width x height` surface. Larger buffers are
+    /// allocated only after the old ones are given back (release before
+    /// grow), so a resize fits the app's memory budget.
+    fn attach(&mut self, surf: &mut surface::Client<Channel, Handle>, width: u32, height: u32) -> Result<(), CallError<surface::Error>> {
+        let need = surface_frame_bits(width, height).ok_or(CallError::Error(surface::Error::InvalidSize))?;
+        if need > self.bits || self.bufs[0].is_none() {
+            self.bufs = [None, None];
+            let _ = mem::trim();
+            self.bits = need;
+            self.bufs[0] = Some(ReadLentMemory::new(need).map_err(|_| CallError::Error(surface::Error::BadMemory))?);
+        }
+        let Some(front) = self.bufs[0].as_ref() else {
+            return Err(CallError::Error(surface::Error::BadMemory));
+        };
+        surf.attach(front.lend().map_err(|_| CallError::Error(surface::Error::BadMemory))?, width, height, width)?;
+        self.width = width;
+        self.height = height;
+        self.drawing = 0;
+        self.double = false;
+
+        if self.bufs[1].is_none() {
+            self.bufs[1] = ReadLentMemory::new(self.bits).ok();
+        }
+        let lent_back = self.bufs[1].as_ref().and_then(|b| b.lend().ok());
+        match lent_back.map(|cap| surf.attach_back(cap)) {
+            Some(Ok(_)) => {
+                self.double = true;
+                self.drawing = 1;
+            }
+            Some(Err(CallError::Transport(TransportError::PeerGone))) => return Err(CallError::Transport(TransportError::PeerGone)),
+            // An older compositor, or no memory for a second buffer: draw in place.
+            _ => self.bufs[1] = None,
+        }
+        Ok(())
+    }
+
+    /// The buffer to draw the next frame into, as `width * height` words.
+    fn drawing_words(&mut self) -> Option<&mut [u32]> {
+        let px = (self.width as usize).checked_mul(self.height as usize)?;
+        self.bufs[self.drawing].as_mut().and_then(|b| b.words_mut().get_mut(..px))
+    }
+
+    /// After a successful `commit(drawing)`: that buffer is shown, draw into the other.
+    fn committed(&mut self) {
+        if self.double {
+            self.drawing ^= 1;
+        }
+    }
+}
+
 /// Active compositor surface and its client-owned pixel + event frames.
 struct SurfaceConn {
     surface: surface::Client<Channel, Handle>,
-    width: u32,
-    height: u32,
-    pixels_bits: u8,
-    pixels_mem: SharedMemory,
+    pixels: PixelBuffers,
     /// Kept alive for the lifetime of `events_consumer`.
     _event_ring_mem: SharedMemory,
     events_consumer: ring::Consumer<RECORD_SIZE>,
@@ -638,7 +704,6 @@ pub struct AppWindow {
     compositor: compositor::Client<Channel, Handle>,
     a11y_endpoint: OwnedObject,
     surface: Option<SurfaceConn>,
-    render_buf: Vec<u32>,
     atlas: GlyphAtlas,
     a11y: A11yTree,
     header_hits: WindowHeaderHits,
@@ -679,7 +744,6 @@ impl AppWindow {
             compositor,
             a11y_endpoint,
             surface: None,
-            render_buf: Vec::new(),
             atlas: GlyphAtlas::with_capacity(256),
             a11y: A11yTree::new(),
             header_hits: WindowHeaderHits::default(),
@@ -765,20 +829,11 @@ impl AppWindow {
         };
         let mut surf = surface::Client::<Channel, Handle>::from(Channel::owned(created.surface));
 
-        let Some(pixels_bits) = surface_frame_bits(w, h) else {
-            return false;
-        };
-        let Ok(pixels_mem) = SharedMemory::new(pixels_bits) else {
-            return false;
-        };
         let Ok(event_ring_mem) = SharedMemory::new(12) else {
             return false;
         };
-
-        let Some(ro_pixels) = derive_handle(pixels_mem.frame(), Rights::READ, 0) else {
-            return false;
-        };
-        if surf.attach(ro_pixels, w, h, w).is_err() {
+        let mut pixels = PixelBuffers::new();
+        if pixels.attach(&mut surf, w, h).is_err() {
             return false;
         }
 
@@ -818,16 +873,7 @@ impl AppWindow {
         self.dark_theme = cfg.dark_theme;
         self.tile = cfg.tile;
 
-        self.surface = Some(SurfaceConn {
-            surface: surf,
-            width: w,
-            height: h,
-            pixels_bits,
-            pixels_mem,
-            _event_ring_mem: event_ring_mem,
-            events_consumer,
-            a11y_gate,
-        });
+        self.surface = Some(SurfaceConn { surface: surf, pixels, _event_ring_mem: event_ring_mem, events_consumer, a11y_gate });
 
         let (target_w, target_h) = if cfg.width >= MIN_SURFACE_WIDTH && cfg.height >= MIN_SURFACE_HEIGHT {
             clamp_surface_size(cfg.width, cfg.height)
@@ -855,48 +901,26 @@ impl AppWindow {
     /// resizes fit cleanly inside the app's bounded Untyped memory budget.
     fn resize_surface<A: App>(&mut self, req_w: u32, req_h: u32, app: &mut A) {
         let (w, h) = clamp_surface_size(req_w, req_h);
-        let Some(need_bits) = surface_frame_bits(w, h) else {
-            return;
-        };
-
         let mut peer_gone = false;
         let mut resized = false;
         if let Some(conn) = self.surface.as_mut() {
-            if need_bits > conn.pixels_bits {
-                // Release scratch CPU render buffer before allocating a larger shared frame.
-                self.render_buf = Vec::new();
-                let _ = mem::trim();
-                if let Ok(new_shm) = SharedMemory::new(need_bits) {
-                    conn.pixels_mem = new_shm;
-                    conn.pixels_bits = need_bits;
-                    let _ = mem::trim();
-                } else {
-                    return;
-                }
-            }
-            if let Some(ro_pixels) = derive_handle(conn.pixels_mem.frame(), Rights::READ, 0) {
-                match conn.surface.attach(ro_pixels, w, h, w) {
-                    Ok(_) => {
-                        conn.width = w;
-                        conn.height = h;
-                        let hh = self.config.header_height.min(h);
-                        if hh > 0 {
-                            let glass = [WireRect { x: 0, y: 0, width: w, height: hh }];
-                            if matches!(
-                                conn.surface.set_glass_regions(Array::new(&glass)),
-                                Err(CallError::Transport(TransportError::PeerGone))
-                            ) {
-                                peer_gone = true;
-                            } else {
-                                resized = true;
-                            }
+            match conn.pixels.attach(&mut conn.surface, w, h) {
+                Ok(()) => {
+                    let hh = self.config.header_height.min(h);
+                    if hh > 0 {
+                        let glass = [WireRect { x: 0, y: 0, width: w, height: hh }];
+                        if matches!(conn.surface.set_glass_regions(Array::new(&glass)), Err(CallError::Transport(TransportError::PeerGone)))
+                        {
+                            peer_gone = true;
                         } else {
                             resized = true;
                         }
+                    } else {
+                        resized = true;
                     }
-                    Err(CallError::Transport(TransportError::PeerGone)) => peer_gone = true,
-                    Err(_) => {}
                 }
+                Err(CallError::Transport(TransportError::PeerGone)) => peer_gone = true,
+                Err(_) => {}
             }
         }
 
@@ -915,16 +939,12 @@ impl AppWindow {
         let Some(conn) = self.surface.as_mut() else {
             return;
         };
-        let w = conn.width;
-        let h = conn.height;
-        let px_count = (w as usize).saturating_mul(h as usize);
-        if self.render_buf.len() != px_count {
-            self.render_buf.clear();
-            if self.render_buf.try_reserve_exact(px_count).is_err() {
-                return;
-            }
-            self.render_buf.resize(px_count, 0);
-        }
+        let w = conn.pixels.width;
+        let h = conn.pixels.height;
+        let drawing = conn.pixels.drawing;
+        let Some(words) = conn.pixels.drawing_words() else {
+            return;
+        };
 
         self.a11y.clear();
         let th = theme(kind);
@@ -937,7 +957,8 @@ impl AppWindow {
         self.window_a11y_id = window_a11y_id;
 
         let mut ctx = RenderCtx {
-            canvas: Canvas::new(&mut self.render_buf, w, h, w),
+            // Drawn in place: the compositor is showing the other buffer.
+            canvas: Canvas::new(words, w, h, w),
             atlas: &mut self.atlas,
             a11y: &mut self.a11y,
             theme_kind: kind,
@@ -964,12 +985,11 @@ impl AppWindow {
             ctx.draw_window_border();
         }
 
-        ctx.canvas.copy_to_mmio(&conn.pixels_mem.shared(), w, full);
         app.build_a11y(&mut self.a11y, window_a11y_id);
 
         let damage = [WireRect { x: 0, y: 0, width: w, height: h }];
-        match conn.surface.commit(Array::new(&damage), None, 0) {
-            Ok(_) => {}
+        match conn.surface.commit(Array::new(&damage), None, drawing as u32) {
+            Ok(_) => conn.pixels.committed(),
             Err(CallError::Transport(TransportError::PeerGone)) => {
                 self.reconnect_surface(app);
             }
