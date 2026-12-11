@@ -19,6 +19,5 @@ std = ["ttf-parser/std"]
 
 [dependencies]
 ttf-parser = { workspace = true }
-silica-shm = { workspace = true }
 silica-protocols = { workspace = true }
 silica-idl-rt = { workspace = true }

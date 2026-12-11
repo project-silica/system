@@ -673,7 +673,7 @@ pub enum WindowHeaderButton {
     Close,
 }
 
-/// Interactive hit regions returned by [`draw_window_header`] and [`draw_window_header_v2`].
+/// Interactive hit regions returned by [`draw_window_header_v2`].
 #[derive(Clone, Debug, Default)]
 pub struct WindowHeaderHits {
     pub header: Rect,
@@ -752,54 +752,6 @@ pub struct WindowHeaderOpts<'a> {
     pub maximized_or_tiled: bool,
     pub hovered_btn: Option<WindowHeaderButton>,
     pub pressed_btn: Option<WindowHeaderButton>,
-}
-
-/// Draw a frosted-glass window header strip (`WINDOW_HEADER_H = 36 px` single-row or `68 px` tabbed)
-/// with top-right controls `[minimize] [split] [expand/restore] [close]`, optional scope/status badge,
-/// and horizontal tabs with `2 px` active underline.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_window_header(
-    canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
-    th: &Theme,
-    rect: Rect,
-    title: &str,
-    badge_opt: Option<(&str, bool)>,
-    tabs: &[&str],
-    active_tab: usize,
-    focused: bool,
-    a11y: &mut A11yTree,
-) -> WindowHeaderHits {
-    draw_window_header_ex(canvas, atlas, th, rect, title, badge_opt, tabs, active_tab, None, focused, a11y)
-}
-
-/// Interactive variant of [`draw_window_header`] supporting hovered tab feedback.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_window_header_ex(
-    canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
-    th: &Theme,
-    rect: Rect,
-    title: &str,
-    badge_opt: Option<(&str, bool)>,
-    tabs: &[&str],
-    active_tab: usize,
-    hovered_tab: Option<usize>,
-    focused: bool,
-    a11y: &mut A11yTree,
-) -> WindowHeaderHits {
-    let opts = WindowHeaderOpts {
-        title,
-        badge: badge_opt,
-        tabs,
-        active_tab,
-        hovered_tab,
-        focused,
-        maximized_or_tiled: false,
-        hovered_btn: None,
-        pressed_btn: None,
-    };
-    draw_window_header_v2(canvas, atlas, th, rect, &opts, a11y)
 }
 
 /// Full-featured frosted-glass window header supporting floating (`12 px`) vs maximized/tiled (`0 px`)
@@ -976,22 +928,6 @@ pub struct PrismHits {
     pub card: Rect,
     pub esc_rect: Rect,
     pub rows: Vec<Rect>,
-}
-
-/// Render the centered Command Prism (Spotlight) overlay and publish its `A11y` tree.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_command_prism(
-    canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
-    th: &Theme,
-    screen_w: u32,
-    screen_h: u32,
-    query: &str,
-    items: &[PrismItem<'_>],
-    selected: usize,
-    a11y: &mut A11yTree,
-) -> Rect {
-    draw_command_prism_hits(canvas, atlas, th, screen_w, screen_h, query, items, selected, a11y).card
 }
 
 /// Render Command Prism and return exact clickable/hoverable row hit rectangles.
@@ -1208,29 +1144,12 @@ pub struct CapGrantView<'a> {
     pub revocable: bool,
 }
 
-/// Hit targets returned by [`draw_cap_popover`] and [`draw_cap_popover_scrollable`].
+/// Hit targets returned by [`draw_cap_popover_scrollable`].
 #[derive(Clone, Debug, Default)]
 pub struct PopoverHits {
     pub bounds: Rect,
     pub revoke_buttons: Vec<(u64, Rect)>,
     pub scrollbar_rect: Rect,
-}
-
-/// Render the Capability Shield popover anchored `8 px` above `dock_top_y`, showing active
-/// grants with clickable `Revoke` controls, and publish its `A11y` tree.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_cap_popover(
-    canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
-    th: &Theme,
-    anchor_x: i32,
-    dock_top_y: i32,
-    grants: &[CapGrantView<'_>],
-    hovered_revoke: Option<usize>,
-    a11y: &mut A11yTree,
-) -> PopoverHits {
-    let mut scrollbar = ScrollbarState::new(0, 0);
-    draw_cap_popover_scrollable(canvas, atlas, th, anchor_x, dock_top_y, grants, hovered_revoke, &mut scrollbar, a11y)
 }
 
 /// Scrollable Capability Shield popover supporting arbitrarily many active grants (`> 6`)
@@ -1636,7 +1555,7 @@ pub fn draw_network_popover(
     NetworkPopoverHits { panel, settings_rect }
 }
 
-/// Interactive hit targets returned by [`draw_login_card`].
+/// Interactive hit targets returned by [`draw_login_card_v3`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoginHits {
     pub card: Rect,
@@ -1645,7 +1564,7 @@ pub struct LoginHits {
     pub theme_toggle: Rect,
 }
 
-/// Interactive hover/press visual feedback state for [`draw_login_card_interactive`].
+/// Interactive hover/press visual feedback state for [`draw_login_card_v3`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoginInteraction {
     pub hovered_submit: bool,
@@ -1661,127 +1580,6 @@ pub enum LoginFocus {
     Passphrase,
     Submit,
     ThemeToggle,
-}
-
-/// Render the Silica OS Login screen: `56 px` Light clock, centered `12 px` frosted-glass
-/// Prism card, passphrase input, `Measured Boot · TPM2 Verified` pill, and live theme toggle.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_login_card(
-    canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
-    th: &Theme,
-    screen_w: u32,
-    screen_h: u32,
-    clock_hm: &str,
-    date_str: &str,
-    user: &str,
-    pass_len: usize,
-    tpm_verified: bool,
-    error_msg: Option<&str>,
-    dark: bool,
-    a11y: &mut A11yTree,
-) -> LoginHits {
-    draw_login_card_interactive(
-        canvas,
-        atlas,
-        th,
-        screen_w,
-        screen_h,
-        clock_hm,
-        date_str,
-        user,
-        pass_len,
-        tpm_verified,
-        error_msg,
-        dark,
-        LoginInteraction::default(),
-        a11y,
-    )
-}
-
-/// Interactive variant of [`draw_login_card`] with hover and press feedback on controls,
-/// fixed card height (reserving the error slot), danger error ring, and focus ring.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_login_card_interactive(
-    canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
-    th: &Theme,
-    screen_w: u32,
-    screen_h: u32,
-    clock_hm: &str,
-    date_str: &str,
-    user: &str,
-    pass_len: usize,
-    tpm_verified: bool,
-    error_msg: Option<&str>,
-    dark: bool,
-    ui: LoginInteraction,
-    a11y: &mut A11yTree,
-) -> LoginHits {
-    // Infer focus control from `a11y.focused_id()` (1 = ThemeToggle, 4 = Submit, else Passphrase).
-    let focused = match a11y.focused_id() {
-        Some(1) => LoginFocus::ThemeToggle,
-        Some(4) => LoginFocus::Submit,
-        _ => LoginFocus::Passphrase,
-    };
-    draw_login_card_v2(
-        canvas,
-        atlas,
-        th,
-        screen_w,
-        screen_h,
-        clock_hm,
-        date_str,
-        user,
-        pass_len,
-        tpm_verified,
-        error_msg,
-        dark,
-        ui,
-        focused,
-        a11y,
-    )
-}
-
-/// Full-featured Login screen renderer with explicit keyboard focus target [`LoginFocus`],
-/// constant card height (error message never shifts the Submit button), danger error border,
-/// and clean scrolled overflow handling for `> 20` passphrase characters.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_login_card_v2(
-    canvas: &mut Canvas<'_>,
-    atlas: &mut GlyphAtlas,
-    th: &Theme,
-    screen_w: u32,
-    screen_h: u32,
-    clock_hm: &str,
-    date_str: &str,
-    user: &str,
-    pass_len: usize,
-    tpm_verified: bool,
-    error_msg: Option<&str>,
-    dark: bool,
-    ui: LoginInteraction,
-    focused: LoginFocus,
-    a11y: &mut A11yTree,
-) -> LoginHits {
-    draw_login_card_v3(
-        canvas,
-        atlas,
-        th,
-        screen_w,
-        screen_h,
-        clock_hm,
-        date_str,
-        user,
-        pass_len,
-        tpm_verified,
-        error_msg,
-        dark,
-        ui,
-        focused,
-        false,
-        a11y,
-    )
 }
 
 /// Full-featured Login / first-boot account setup card renderer.

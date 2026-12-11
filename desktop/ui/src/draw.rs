@@ -2,7 +2,7 @@
 //! monochrome geometric icons.
 
 use crate::font::{FontFamily, GlyphAtlas, Weight, draw_text_truncated, measure_text};
-use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear};
+use crate::gamma::{BlendLut, Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear};
 use crate::math::{ceil_f32, cos_f32, floor_f32, sin_f32, sqrt_f32};
 use crate::tokens::Color;
 
@@ -66,6 +66,7 @@ pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color
     let inner_y1 = rect.bottom() - ri;
     let stride = canvas.stride as usize;
     let opaque_px = color.with_alpha(255).to_bgra_u32();
+    let blend_lut = (color.a < 255 && (clipped.w as usize).saturating_mul(clipped.h as usize) >= 64).then(|| BlendLut::new(color));
 
     for y in clipped.y..clipped.bottom() {
         let py = (y as f32) + 0.5;
@@ -73,29 +74,51 @@ pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color
         let row = (y as usize) * stride;
         if in_mid_y && inner_x0 < inner_x1 {
             // Fast horizontal span in the strictly-interior middle band.
-            let sx0 = clipped.x.max(rect.x);
-            let sx1 = clipped.right().min(rect.right());
+            let sx0 = clipped.x.max(rect.x) as usize;
+            let sx1 = clipped.right().min(rect.right()) as usize;
             if color.a == 255 {
-                canvas.pixels[row + sx0 as usize..row + sx1 as usize].fill(opaque_px);
+                canvas.pixels[row + sx0..row + sx1].fill(opaque_px);
+            } else if let Some(ref lut) = blend_lut {
+                lut.blend_span(&mut canvas.pixels[row + sx0..row + sx1], color);
             } else {
-                for p in &mut canvas.pixels[row + sx0 as usize..row + sx1 as usize] {
+                for p in &mut canvas.pixels[row + sx0..row + sx1] {
                     *p = blend_pixel_linear(*p, color, 255);
                 }
             }
             continue;
         }
-        for x in clipped.x..clipped.right() {
-            if x >= inner_x0 && x < inner_x1 && y > rect.y && y < rect.bottom() - 1 {
-                let p = &mut canvas.pixels[row + x as usize];
-                *p = if color.a == 255 { opaque_px } else { blend_pixel_linear(*p, color, 255) };
-                continue;
-            }
+        let mid_x0 = clipped.x.max(inner_x0);
+        let mid_x1 = clipped.right().min(inner_x1);
+        let has_mid_span = y > rect.y && y < rect.bottom() - 1 && mid_x0 < mid_x1;
+        let left_end = if has_mid_span { mid_x0 } else { clipped.right() };
+        for x in clipped.x..left_end {
             let px = (x as f32) + 0.5;
             let d = sd_rounded_box(px, py, cx, cy, hx, hy, r);
             let cov = cov_from_sdf(d);
             if cov != 0 {
                 let p = &mut canvas.pixels[row + x as usize];
                 *p = blend_pixel_linear(*p, color, cov);
+            }
+        }
+        if has_mid_span {
+            let span = &mut canvas.pixels[row + mid_x0 as usize..row + mid_x1 as usize];
+            if color.a == 255 {
+                span.fill(opaque_px);
+            } else if let Some(ref lut) = blend_lut {
+                lut.blend_span(span, color);
+            } else {
+                for p in span {
+                    *p = blend_pixel_linear(*p, color, 255);
+                }
+            }
+            for x in mid_x1..clipped.right() {
+                let px = (x as f32) + 0.5;
+                let d = sd_rounded_box(px, py, cx, cy, hx, hy, r);
+                let cov = cov_from_sdf(d);
+                if cov != 0 {
+                    let p = &mut canvas.pixels[row + x as usize];
+                    *p = blend_pixel_linear(*p, color, cov);
+                }
             }
         }
     }
