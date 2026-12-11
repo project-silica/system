@@ -199,6 +199,8 @@ struct Running {
     key: Option<silica_rt::mem::Memory>,
     /// Last recorded fault or non-zero exit for `last_crash`.
     last_crash: Option<CrashInfo>,
+    /// Actual Untyped memory bits granted at the latest start (host-scaled for `sessiond`).
+    actual_memory: u8,
 }
 
 /// The machine's hardware watchdog (`silica.watchdog.Device`), which the
@@ -562,6 +564,33 @@ impl Manager {
         // Nothing a last instance was told is news to this one.
         let events = self.events[i].0.cap();
         let _ = sys::recv(events, Wait::Poll);
+        // Scale desktop session manager's Untyped grant on machines with >= 512 MiB RAM
+        // so large sandboxed GUI apps (e.g. Servo) fit cleanly without changing 256 MiB test VMs.
+        let mut mem_bits = s.memory;
+        if s.provides == Some("silica.session.Manager") {
+            let avail = silica_rt::mem::available();
+            if avail >= (1536u64 << 20) {
+                mem_bits = mem_bits.max(30);
+            } else if avail >= (768u64 << 20) {
+                mem_bits = mem_bits.max(29);
+            } else if avail >= (384u64 << 20) {
+                mem_bits = mem_bits.max(28);
+            }
+        }
+        let space_bits = if s.machine {
+            13
+        } else if mem_bits >= 29 {
+            12
+        } else {
+            10
+        };
+        let aspace_bits = if mem_bits >= 29 {
+            20
+        } else if mem_bits >= 28 {
+            19
+        } else {
+            18
+        };
         let program = Program {
             grants: &grants,
             args,
@@ -571,9 +600,9 @@ impl Manager {
             sched: Some(self.sched[i].cap()),
             time: Some((self.time.frame(), self.services[i].sets_time)),
             options: &self.options[i],
-            mem_bits: s.memory,
-            space_bits: if s.machine { 13 } else { 10 },
-            aspace_bits: 18,
+            mem_bits,
+            space_bits,
+            aspace_bits,
             stack_bits: 18,
             isolated: s.secrets,
             // A program that provides a protocol, or that an update
@@ -588,9 +617,10 @@ impl Manager {
             ..Program::new(image, SERVICE_IDS + i as u64)
         };
         let child = spawn(&self.root.parent, &program).map_err(|e| {
-            println!("init: cannot start {}: {e:?} (2^{} bytes asked, {} bytes free)", s.name, s.memory, silica_rt::mem::available());
+            println!("init: cannot start {}: {e:?} (2^{} bytes asked, {} bytes free)", s.name, mem_bits, silica_rt::mem::available());
             "it could not be started"
         })?;
+        self.running[i].actual_memory = mem_bits;
         self.running[i].starts += 1;
         if let Some((_, given)) = &mut self.left[i] {
             *given = true;
@@ -1450,7 +1480,13 @@ impl manager::Server<Handle> for Manager {
         if self.may(scope::SYSTEM_OBSERVE).is_err() {
             return manager::MemoryReply { free: 0, held: 0 };
         }
-        let held = self.services.iter().zip(&self.running).filter(|(_, r)| r.child.is_some()).map(|(s, _)| 1u64 << s.memory).sum();
+        let held = self
+            .services
+            .iter()
+            .zip(&self.running)
+            .filter(|(_, r)| r.child.is_some())
+            .map(|(s, r)| 1u64 << r.actual_memory.max(s.memory))
+            .sum();
         manager::MemoryReply { free: silica_rt::mem::available(), held }
     }
 
@@ -1815,6 +1851,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             trial: None,
             hash: None,
             last_crash: None,
+            actual_memory: 0,
             files: s.files.iter().map(|f| file_frame(root.archive, s.name, f)).collect(),
             key: if !s.key {
                 None
