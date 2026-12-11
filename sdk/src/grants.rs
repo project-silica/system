@@ -210,6 +210,14 @@ impl Grants {
         self.dir_by_name(name).map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
+    /// Mint a write-only notification handle signalling bit `32 + app_bit` on
+    /// `slots::EVENTS` (`app_bit` in `0..32`), guaranteed not to collide with
+    /// parent restart or SDK surface signal bits (`0..32`).
+    pub fn mint_signal(app_bit: u8) -> Option<Handle> {
+        let badge = crate::surface::app_signal_bit(app_bit)?;
+        crate::platform::rt::derive_handle(slots::EVENTS, sys::Rights::WRITE, badge)
+    }
+
     /// Return `true` if `cap` currently holds a live kernel `Endpoint` capability
     /// (returns `false` immediately after O(1) revocation via Capability Shield).
     pub fn is_alive(cap: Cap) -> bool {
@@ -285,6 +293,19 @@ caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "dir:history:rw", "dir:prese
             for needle in needles {
                 assert!(!src.contains(needle), "{file} builds a time-limited channel ({needle})");
             }
+        }
+    }
+
+    #[test]
+    fn app_signal_bits_stay_above_reserved_range() {
+        use crate::surface::{SIG_COMPOSITOR_RESTART, SIG_FRAME_DONE, SIG_SURFACE_EVENTS, app_signal_bit};
+        let reserved = SIG_COMPOSITOR_RESTART | SIG_SURFACE_EVENTS | SIG_FRAME_DONE;
+        assert_eq!(app_signal_bit(0), Some(1u64 << 32));
+        assert_eq!(app_signal_bit(31), Some(1u64 << 63));
+        assert_eq!(app_signal_bit(32), None);
+        for bit in 0..32 {
+            let mask = app_signal_bit(bit).unwrap();
+            assert_eq!(mask & reserved, 0, "app signal bit {bit} collides with reserved SDK bits");
         }
     }
 

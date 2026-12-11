@@ -33,9 +33,9 @@ use silica_rt::ipc::{Channel, Handle, Listener};
 use silica_rt::mem::OwnedObject;
 use silica_rt::sys::{self, Cap, ObjectType, Wait};
 use silica_rt::{ProcessInfo, println, slots};
+use silica_sdk::HeaderControl;
 use silica_sdk::Surface;
 use silica_sdk::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
-use silica_sdk::{next_expand_tile, next_split_tile};
 use silica_ui::a11y::A11yTree;
 use silica_ui::chrome::WindowHeaderHits;
 use silica_ui::font::GlyphAtlas;
@@ -53,9 +53,6 @@ const SESSION: Cap = Cap(slots::FIRST_GRANT + 2);
 /// Smallest size the terminal grid lays out.
 const MIN_WIDTH: u32 = 200;
 const MIN_HEIGHT: u32 = 120;
-
-/// Maximum UTF-8 bytes accepted by `silica.ui.Surface::clipboard_set`.
-const MAX_CLIPBOARD_BYTES: usize = 4096;
 
 /// Check whether capability slot `cap` still holds an endpoint (not revoked/deleted).
 fn endpoint_alive(cap: Cap) -> bool {
@@ -75,17 +72,6 @@ fn map_telemetry_err<E>(cap: Cap, err: CallError<E>) -> TelemetryError {
 
 const fn is_maximized_or_tiled(tile: Tile) -> bool {
     matches!(tile, Tile::Left | Tile::Right | Tile::Maximized)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut cut = max_bytes;
-    while cut > 0 && !s.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    &s[..cut]
 }
 
 /// Live capability-backed telemetry provider querying `silica.system.Manager` and
@@ -256,13 +242,22 @@ impl TerminalApp {
         self.surface.commit(&[]);
     }
 
+    /// Ask for the tile a header control leads to; repaint when accepted.
+    fn tile_with(&mut self, control: HeaderControl) -> bool {
+        let Some(next) = self.surface.activate(control) else { return false };
+        self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(next));
+        true
+    }
+
     /// Apply a [`TerminalAction`] returned by input or A11y handling.
     fn apply_action(&mut self, action: TerminalAction) -> bool {
         match action {
             TerminalAction::None => false,
             TerminalAction::Redraw => true,
             TerminalAction::Copy(text) => {
-                self.surface.clipboard_set(truncate_utf8(&text, MAX_CLIPBOARD_BYTES));
+                // Over the clipboard limit nothing is copied: a cut copy would
+                // paste text the user never selected.
+                self.surface.clipboard_set(&text);
                 false
             }
             TerminalAction::RequestPaste => match self.surface.clipboard_get() {
@@ -270,23 +265,13 @@ impl TerminalApp {
                 None => false,
             },
             TerminalAction::RequestMinimize => {
-                self.surface.request_action(Tile::Minimized, false);
+                self.surface.activate(HeaderControl::Minimize);
                 false
             }
-            TerminalAction::RequestSplit => {
-                let next = next_split_tile(self.surface.tile());
-                self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(next));
-                self.surface.request_action(next, false);
-                true
-            }
-            TerminalAction::RequestExpand => {
-                let next = next_expand_tile(self.surface.tile());
-                self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(next));
-                self.surface.request_action(next, false);
-                true
-            }
+            TerminalAction::RequestSplit => self.tile_with(HeaderControl::Split),
+            TerminalAction::RequestExpand => self.tile_with(HeaderControl::Expand),
             TerminalAction::RequestClose => {
-                self.surface.request_action(Tile::Floating, true);
+                self.surface.activate(HeaderControl::Close);
                 self.should_exit = true;
                 false
             }

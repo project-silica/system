@@ -424,6 +424,7 @@ dependencies = [
  "silica-proc",
  "silica-protocols",
  "silica-rt",
+ "silica-sdk",
  "silica-ui",
 ]
 
