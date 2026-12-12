@@ -23,7 +23,10 @@
 //! a program here would make, and goes on to the provider unchanged:
 //! channel 1 is the service manager (`silica.system.Manager`), 2 the log
 //! (`silica.log.Reader`), 3 the device manager, 4 the network stack, 5 the
-//! system as it is installed (`silica.system.Slots`). Each
+//! system as it is installed (`silica.system.Slots`), 6 the package store
+//! (`silica.pkg.Store`: a bundle's manifest and pieces are sent as a
+//! program is, and taken in only if one of the machine's keys signed it;
+//! only an owner whose line names `packages` takes one in). Each
 //! goes through a capability the service manager minted for that owner
 //! alone from their line of `remote.owners` (`owners=` in this service's
 //! declaration): what they may do (`observe`, `control`, `update`, `power`,
@@ -60,6 +63,7 @@ use silica_idl_rt::{CapList, Transport as _, TransportError};
 use silica_net::tcp::{Read, Stream, Tcp};
 use silica_protocols::device::manager as devices;
 use silica_protocols::net::tcp as net_tcp;
+use silica_protocols::pkg::store as pkg_store;
 use silica_protocols::remote::session;
 use silica_protocols::scope;
 use silica_protocols::system::manager;
@@ -82,9 +86,10 @@ const OWNERS_FILE: u64 = slots::FIRST_GRANT + 1;
 const KEY: u64 = slots::FIRST_GRANT + 2;
 const OWNER_BLOCK: u64 = slots::FIRST_GRANT + 3;
 
-/// The protocols a session carries, on channels 1..=5: the declaration's
+/// The protocols a session carries, on channels 1..=6: the declaration's
 /// `owners=`, in its order.
-const PROTOCOLS: [&str; 5] = [manager::NAME, silica_protocols::log::reader::NAME, devices::NAME, net_tcp::NAME, system_slots::NAME];
+const PROTOCOLS: [&str; 6] =
+    [manager::NAME, silica_protocols::log::reader::NAME, devices::NAME, net_tcp::NAME, system_slots::NAME, pkg_store::NAME];
 
 /// Owner `o`'s capability to `PROTOCOLS[c]`, if the service manager minted one.
 fn owner_slot(o: usize, c: usize) -> Option<Cap> {
@@ -746,7 +751,7 @@ impl Session {
             // policy, the local operator's freeze). Nothing is checked here
             // that a provider does not check: this service holds no authority
             // of its own to lend an owner, and none to refuse them.
-            c @ 1..=5 => {
+            c @ 1..=6 => {
                 let channel = usize::from(c) - 1;
                 let Some(o) = self.owner else {
                     answer[1] = Status::Revoked as u8;
@@ -819,6 +824,40 @@ impl Session {
                     let (status, n) = write_slot(cap, &sent, request, reply);
                     answer[1] = status as u8;
                     return Some(2 + n);
+                }
+                if channel == 5
+                    && let Some((what, logged)) = package_changes(ordinal)
+                {
+                    if logged {
+                        println!("remote: {} asks the package store to {what}", self.who(m));
+                    }
+                    if m.owners[o].policy == Policy::ApproveMutations {
+                        let ph = silica_remote::plan_hash(c, request);
+                        if self.approved_plan == Some(ph) {
+                            self.approved_plan = None;
+                            println!("AUDIT: remote approve-consume owner={} action=package-{ordinal}", self.who(m));
+                        } else {
+                            println!("AUDIT: remote approval-required owner={} action=package-{ordinal}", self.who(m));
+                            let n = silica_idl_rt::encode_error_reply(
+                                reply,
+                                &mut caps,
+                                ordinal,
+                                pkg_store::VERSION,
+                                &pkg_store::Error::NotReady,
+                            )
+                            .unwrap_or(0);
+                            answer[1] = Status::Reply as u8;
+                            return Some(2 + n);
+                        }
+                    }
+                    // A bundle's manifest or piece: in a frame made from what
+                    // this owner sent, which is let go of whatever the answer.
+                    if ordinal == pkg_store::BeginRequest::<Handle>::ORDINAL || ordinal == pkg_store::PutRequest::<Handle>::ORDINAL {
+                        let sent = core::mem::take(&mut m.sending[o]);
+                        let (status, n) = package_with_frame(cap, &sent, request, reply);
+                        answer[1] = status as u8;
+                        return Some(2 + n);
+                    }
                 }
                 if channel == 2 && ordinal == devices::RestartRequest::ORDINAL {
                     println!("remote: {} asks the device manager to restart a driver", self.who(m));
@@ -898,6 +937,88 @@ fn system_changes(ordinal: u32) -> Option<&'static str> {
         system_slots::InstallRequest::ORDINAL => "install the system on another disk",
         _ => return None,
     })
+}
+
+/// What a `silica.pkg.Store` call that changes the machine's software does,
+/// for the log and for an owner's approval; `logged`: said in the log (a
+/// bundle's pieces are not, one by one: its beginning and its end are).
+fn package_changes(ordinal: u32) -> Option<(&'static str, bool)> {
+    Some(match ordinal {
+        pkg_store::BeginRequest::<Handle>::ORDINAL => ("begin taking in a bundle", true),
+        pkg_store::PutRequest::<Handle>::ORDINAL => ("put a piece of a bundle", false),
+        pkg_store::CommitRequest::ORDINAL => ("take in a bundle", true),
+        pkg_store::RemoveRequest::ORDINAL => ("remove a bundle", true),
+        pkg_store::CollectRequest::ORDINAL => ("free the files no bundle names", true),
+        _ => return None,
+    })
+}
+
+/// A frame made here holding what an owner sent (`sent`), read-only to the
+/// provider the call goes to, and the capability list a request naming it
+/// as its first capability is decoded with. `None`: no memory for it.
+fn sent_frame(sent: &silica_remote::Sending) -> Option<(silica_rt::mem::Memory, CapList<Handle>)> {
+    let bits = (sent.len().max(1) as u64).next_power_of_two().trailing_zeros().max(12) as u8;
+    let memory = silica_rt::mem::Memory::new(bits).ok()?;
+    let slot = silica_rt::ipc::free_slot()?;
+    if sys::cap_derive(slots::SPACE, slot, memory.frame(), Rights::READ, 0).is_err() {
+        silica_rt::ipc::release_slot(slot);
+        return None;
+    }
+    for (off, part) in sent.parts(sent.len())? {
+        memory.shared().write_bytes(off, part);
+    }
+    let mut frame = CapList::new();
+    let _ = frame.push(Handle::new(Cap(slot)));
+    Some((memory, frame))
+}
+
+/// A session's `silica.pkg.Store` `begin` or `put` (`request`): its frame,
+/// which the session could not carry, is one made here holding what the
+/// owner sent (`sent`: for `begin` the manifest and then its signature, for
+/// `put` the piece, `len` bytes of it at most), and the call goes on through
+/// the owner's capability (`owners_store`) with it, which holds them to
+/// their scopes and checks every byte against the bundle's signature. Its
+/// reply into `reply`.
+fn package_with_frame(owners_store: Cap, sent: &silica_remote::Sending, request: &[u8], reply: &mut [u8]) -> (Status, usize) {
+    let ordinal = silica_idl_rt::request_ordinal(request).unwrap_or(0);
+    let mut caps = CapList::new();
+    let refuse = |reply: &mut [u8], caps: &mut CapList<Handle>, e: pkg_store::Error| {
+        (Status::Reply, silica_idl_rt::encode_error_reply(reply, caps, ordinal, pkg_store::VERSION, &e).unwrap_or(0))
+    };
+    let Some((_memory, frame)) = sent_frame(sent) else { return refuse(reply, &mut caps, pkg_store::Error::NoSpace) };
+    let mut to = pkg_store::Client::<Channel, Handle>::from(Channel::new(owners_store));
+    let r = if ordinal == pkg_store::BeginRequest::<Handle>::ORDINAL {
+        let Ok(b) = silica_idl_rt::decode_request::<Handle, pkg_store::BeginRequest<Handle>>(request, frame, ordinal) else {
+            return refuse(reply, &mut caps, pkg_store::Error::Invalid);
+        };
+        to.begin(b.frame, b.manifest).map(|r| {
+            let mut id = [0u8; 32];
+            let n = r.id.len().min(id.len());
+            id[..n].copy_from_slice(&r.id[..n]);
+            (id, n)
+        })
+    } else {
+        let Ok(p) = silica_idl_rt::decode_request::<Handle, pkg_store::PutRequest<Handle>>(request, frame, ordinal) else {
+            return refuse(reply, &mut caps, pkg_store::Error::Invalid);
+        };
+        // More than was sent would be read from zeros the owner never sent.
+        if p.len as usize > sent.len() {
+            return refuse(reply, &mut caps, pkg_store::Error::Invalid);
+        }
+        to.put(p.index, p.frame, p.len, p.last).map(|_| ([0u8; 32], 0))
+    };
+    match r {
+        Ok((id, n)) if ordinal == pkg_store::BeginRequest::<Handle>::ORDINAL => {
+            let r = silica_idl_rt::encode_reply(reply, &mut caps, ordinal, pkg_store::VERSION, pkg_store::BeginReply { id: &id[..n] });
+            (Status::Reply, r.unwrap_or(0))
+        }
+        Ok(_) => {
+            (Status::Reply, silica_idl_rt::encode_reply(reply, &mut caps, ordinal, pkg_store::VERSION, pkg_store::PutReply {}).unwrap_or(0))
+        }
+        Err(silica_idl_rt::CallError::Error(e)) => refuse(reply, &mut caps, e),
+        Err(silica_idl_rt::CallError::Transport(TransportError::Revoked)) => (Status::Revoked, 0),
+        Err(_) => (Status::PeerGone, 0),
+    }
 }
 
 /// A session's `silica.system.Slots` `write` (`request`): its frame, which
@@ -1037,7 +1158,10 @@ impl session::Server<Handle> for SessionServer<'_> {
     }
 
     fn send(&mut self, at: u64, data: &[u8]) -> Result<session::SendReply, session::Error> {
-        if self.may & (scope::SYSTEM_UPDATE | silica_remote::LINE_SYSTEM) == 0 || self.policy == Policy::ReadOnly || self.frozen {
+        if self.may & (scope::SYSTEM_UPDATE | silica_remote::LINE_SYSTEM | silica_remote::LINE_PACKAGES) == 0
+            || self.policy == Policy::ReadOnly
+            || self.frozen
+        {
             return Err(session::Error::NotAllowed);
         }
         if self.policy == Policy::ApproveMutations {

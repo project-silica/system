@@ -430,7 +430,8 @@ pub const OWNERS_FILE: &str = "remote.owners";
 /// bits: the scope names a service declaration uses (`observe+control`), or
 /// a role (`observer`: observe; `operator`: observe and control; `deployer`:
 /// observe, control and update). `power` is never part of a role: it is
-/// named; nor is `system` ([`LINE_SYSTEM`]). The first name that is neither
+/// named; nor are `system` ([`LINE_SYSTEM`]) and `packages`
+/// ([`LINE_PACKAGES`]). The first name that is neither
 /// is the error.
 pub fn line_scopes(spec: &str) -> Result<u64, &str> {
     use silica_protocols::scope::{SYSTEM_CONTROL as C, SYSTEM_OBSERVE as O, SYSTEM_UPDATE as U};
@@ -441,6 +442,7 @@ pub fn line_scopes(spec: &str) -> Result<u64, &str> {
             "operator" => O | C,
             "deployer" => O | C | U,
             "system" => LINE_SYSTEM,
+            "packages" => LINE_PACKAGES,
             _ => silica_protocols::scope::parse("silica.system.Manager", name)?,
         };
     }
@@ -453,6 +455,12 @@ pub fn line_scopes(spec: &str) -> Result<u64, &str> {
 /// update of the system replaces every service, so `update` with a
 /// `controls=` that names some of them is not it, and no role includes it.
 pub const LINE_SYSTEM: u64 = 1 << 16;
+
+/// A line's `packages`: its owner takes signed bundles into the package
+/// store (`silica.pkg.Store` `import`) and removes them (`remove`). No
+/// role includes it: software put on the machine runs as the machine's
+/// users run it, which no service manager scope reaches.
+pub const LINE_PACKAGES: u64 = 1 << 17;
 
 /// The scopes of `protocol` an owner whose line gives `line` (as
 /// [`line_scopes`] reads it) is minted, under `policy` (`frozen`: the local
@@ -469,6 +477,8 @@ pub const LINE_SYSTEM: u64 = 1 << 16;
 /// - `silica.net.Tcp`: `observe` (`inspect`) with `observe`; never a port.
 /// - `silica.system.Slots`: `read` with `observe`, `update` with `system`
 ///   ([`LINE_SYSTEM`]) when not `read-only` and not frozen.
+/// - `silica.pkg.Store`: `read` with `observe`, `import` and `remove` with
+///   `packages` ([`LINE_PACKAGES`]) when not `read-only` and not frozen.
 pub fn owner_scopes(protocol: &str, line: u64, policy: Policy, frozen: bool) -> Option<u64> {
     use silica_protocols::scope as s;
     let line = if policy != Policy::ReadOnly && !frozen { line } else { line & s::SYSTEM_OBSERVE };
@@ -481,6 +491,9 @@ pub fn owner_scopes(protocol: &str, line: u64, policy: Policy, frozen: bool) -> 
         }
         "silica.net.Tcp" if observe => s::TCP_OBSERVE,
         "silica.system.Slots" => (if observe { s::SLOTS_READ } else { 0 }) | if line & LINE_SYSTEM != 0 { s::SLOTS_UPDATE } else { 0 },
+        "silica.pkg.Store" => {
+            (if observe { s::PKG_READ } else { 0 }) | if line & LINE_PACKAGES != 0 { s::PKG_IMPORT | s::PKG_REMOVE } else { 0 }
+        }
         _ => 0,
     };
     (bits != 0).then_some(bits)
@@ -653,6 +666,33 @@ mod tests {
         assert_eq!(owner_scopes(y, system, auto, true), Some(s::SLOTS_READ));
         assert_eq!(owner_scopes(y, LINE_SYSTEM, Policy::ReadOnly, false), None);
         assert_eq!(owner_scopes(m, system, auto, false), Some(s::SYSTEM_OBSERVE));
+    }
+
+    /// Software is put on the machine only by an owner whose line names
+    /// `packages`, which no role gives: a deployer reads the store and
+    /// takes nothing in; a read-only owner, or any owner of a frozen
+    /// machine, only reads; and `packages` reaches no other protocol.
+    #[test]
+    fn security_only_a_packages_line_takes_software_in() {
+        use silica_protocols::scope as s;
+        let p = "silica.pkg.Store";
+        let auto = Policy::Autonomous;
+        let deployer = line_scopes("deployer+power+system").unwrap();
+        assert_eq!(owner_scopes(p, deployer, auto, false), Some(s::PKG_READ), "a role takes nothing in");
+        let packages = line_scopes("observe+packages").unwrap();
+        assert_eq!(packages & LINE_PACKAGES, LINE_PACKAGES);
+        assert_eq!(owner_scopes(p, packages, auto, false), Some(s::PKG_READ | s::PKG_IMPORT | s::PKG_REMOVE));
+        assert_eq!(owner_scopes(p, packages, Policy::ApproveMutations, false), Some(s::PKG_READ | s::PKG_IMPORT | s::PKG_REMOVE));
+        for (policy, frozen) in [(Policy::ReadOnly, false), (auto, true)] {
+            assert_eq!(owner_scopes(p, packages, policy, frozen), Some(s::PKG_READ), "{policy:?} frozen={frozen}");
+        }
+        // Without observe it lists nothing, but still takes software in.
+        assert_eq!(owner_scopes(p, LINE_PACKAGES, auto, false), Some(s::PKG_IMPORT | s::PKG_REMOVE));
+        assert_eq!(owner_scopes(p, LINE_PACKAGES, Policy::ReadOnly, false), None);
+        for other in ["silica.system.Manager", "silica.system.Slots", "silica.device.Manager", "silica.net.Tcp"] {
+            assert_eq!(owner_scopes(other, LINE_PACKAGES, auto, false), None, "{other}");
+        }
+        assert_eq!(line_scopes("deployer+power+system").map(|b| b & LINE_PACKAGES), Ok(0));
     }
 
     /// A step back of the machine's clock (up to 1000 s from one time

@@ -1049,6 +1049,11 @@ impl SessionService {
         let wire = if self.core.dark_theme() { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
         let _ = self.compositor.set_theme(wire);
 
+        // A session shows the software installed now, not when this service
+        // started: a bundle taken in while the machine sat at the lock screen
+        // (a new machine's first boot installs its software then) is in the
+        // Dock as the session opens, and a restored app it names resolves.
+        self.discover_pkg_apps();
         for app_id in to_restore {
             let _ = self.spawn_app(app_id, 0);
         }

@@ -23,6 +23,7 @@ owners = [
     "silica.device.Manager:list+control",
     "silica.net.Tcp:observe",
     "silica.system.Slots:read+update",
+    "silica.pkg.Store:read+import+remove",
 ]
 # What its owners' control and update reach, each within their own line's
 # `controls=`: an update hands on what its target holds, so netd (the stack,

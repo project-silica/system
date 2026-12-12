@@ -338,11 +338,15 @@ fn owners_of(archive: &[u8], services: &[Service]) -> Vec<Owner> {
             println!("ERROR: init: line {} of {} {why}; no owner is given anything", e.line, silica_remote::OWNERS_FILE);
             Vec::new()
         };
-        let passed =
-            scope::SYSTEM_OBSERVE | scope::SYSTEM_CONTROL | scope::SYSTEM_UPDATE | scope::SYSTEM_POWER | silica_remote::LINE_SYSTEM;
+        let passed = scope::SYSTEM_OBSERVE
+            | scope::SYSTEM_CONTROL
+            | scope::SYSTEM_UPDATE
+            | scope::SYSTEM_POWER
+            | silica_remote::LINE_SYSTEM
+            | silica_remote::LINE_PACKAGES;
         let line = match silica_remote::line_scopes(e.scopes) {
             Ok(l) if l & !passed == 0 => l,
-            Ok(_) => return refuse("gives a scope no session passes on (only observe, control, update, power and system)"),
+            Ok(_) => return refuse("gives a scope no session passes on (only observe, control, update, power, system and packages)"),
             Err(_) => return refuse("names a scope the service manager does not have"),
         };
         // Scopes that reach a service reach the services the line names, and
