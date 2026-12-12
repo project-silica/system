@@ -27,6 +27,7 @@ use silica_protocols::session::manager::{self as session_mgr, Error as SessionEr
 use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::ui::a11y::{self, Role};
 use silica_protocols::ui::compositor::{self, InstalledAppInfo, Theme};
+use silica_protocols::ui::events::{self as surface_events, EVENT_RING_VERSION, RECORD_SIZE};
 use silica_protocols::ui::surface::{self, Error as SurfError, Rect as SurfRect, Tile};
 use silica_rt::alloc::format;
 use silica_rt::alloc::string::String;
@@ -320,6 +321,7 @@ fn run() -> Result<(), String> {
     // Sub-suite 4b: desktop.double_buffer
     // -----------------------------------------------------------------------
     check_double_buffer(&mut comp, primary)?;
+    check_buffer_let_go(&mut comp, primary)?;
     println!("TEST desktop.double_buffer PASS");
 
     // -----------------------------------------------------------------------
@@ -648,6 +650,70 @@ fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
     println!("desktopcheck: double buffering blue={blue} green={green}");
     Ok(())
 }
+
+/// Maximize and resize, end to end, as the SDK does them: the client lets go
+/// of the buffer it draws into to lend a larger size. The compositor keeps
+/// the window, still showing the other buffer, and takes the new size once
+/// acknowledged. It removed the whole window (2026-12-11: a window
+/// maximized or resized vanished for good, its client told `closed`).
+fn check_buffer_let_go(comp: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
+    let created = comp
+        .create_surface("Resize check", "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE)
+        .map_err(|e| format!("create_surface: {e:?}"))?;
+    let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
+    let ring_mem = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
+    let note = new_note()?;
+    let att = surf
+        .attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, EVENT_RING_VERSION)
+        .map_err(|e| format!("attach_events: {e:?}"))?;
+    let mut events = silica_rt::ring::Consumer::<RECORD_SIZE>::new(ring_mem.shared(), 128).ok_or("event ring")?;
+    let cfg = att.configure;
+    if (cfg.width, cfg.height) != (DBUF_SIDE, DBUF_SIDE) {
+        return Err(format!("configured {}x{}, not the {DBUF_SIDE}x{DBUF_SIDE} asked for", cfg.width, cfg.height));
+    }
+    surf.ack_configure(cfg.serial).map_err(|e| format!("ack_configure: {e:?}"))?;
+    let bits = scanout_bits(DBUF_SIDE, DBUF_SIDE)?;
+    let front = SharedMemory::new(bits).map_err(|e| format!("front alloc: {e:?}"))?;
+    let back = SharedMemory::new(bits).map_err(|e| format!("back alloc: {e:?}"))?;
+    let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
+    fill_frame(&front, RED);
+    surf.attach(lend(front.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
+    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0): {e:?}"))?;
+    fill_frame(&back, BLUE);
+    surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
+    surf.commit(Array::new(&all), None, 1).map_err(|e| format!("commit(1): {e:?}"))?;
+
+    // Let go of buffer 0, the one being drawn into: the window stays, blue.
+    drop(front);
+    let cap_bits = scanout_bits(primary.width, primary.height)?;
+    let capture = SharedMemory::new(cap_bits).map_err(|e| format!("capture alloc: {e:?}"))?;
+    let blue = count_px(comp, primary.id, &capture, BLUE)?;
+    if blue < (DBUF_SIDE * DBUF_SIDE / 2) as usize {
+        return Err(format!("after its client let go of the buffer it draws into, the window shows blue={blue}"));
+    }
+
+    // Maximized: the new size is acknowledged and attached on the same surface.
+    surf.request_action(Tile::Maximized, false).map_err(|e| format!("request_action(maximize): {e:?}"))?;
+    let mut configured = None;
+    while let Ok(Some(raw)) = events.pop() {
+        if let Some(surface_events::UiEvent::Configure { width, height, serial, .. }) = surface_events::UiEvent::decode(&raw) {
+            configured = Some((width, height, serial));
+        }
+    }
+    let (w, h, serial) = configured.ok_or("no configure after maximize")?;
+    if w <= DBUF_SIDE || h <= DBUF_SIDE {
+        return Err(format!("maximized to {w}x{h}"));
+    }
+    drop(back);
+    let big = SharedMemory::new(scanout_bits(w, h)?).map_err(|e| format!("maximized alloc: {e:?}"))?;
+    surf.ack_configure(u64::from(serial)).map_err(|e| format!("ack_configure(maximized): {e:?} (the window was removed)"))?;
+    surf.attach(lend(big.frame(), Rights::READ, 0)?, w, h, w).map_err(|e| format!("attach(maximized): {e:?}"))?;
+    surf.commit(Array::new(&[SurfRect { x: 0, y: 0, width: w, height: h }]), None, 0).map_err(|e| format!("commit(maximized): {e:?}"))?;
+    let _ = surf.request_action(Tile::Floating, true);
+    println!("desktopcheck: a window whose client let go of a buffer stays (blue={blue}) and is maximized to {w}x{h}");
+    Ok(())
+}
+
 fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), String> {
     let out_count = mixer.list_outputs().map_err(|e| format!("mixer.list_outputs: {e:?}"))?.outputs.len();
     mixer.set_master_volume(75, false).map_err(|e| format!("mixer.set_master_volume: {e:?}"))?;

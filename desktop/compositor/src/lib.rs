@@ -2209,6 +2209,30 @@ impl CompositorCore {
         Ok(())
     }
 
+    /// Surface `id` has no buffer to show any more (the client let it go, as
+    /// it does to lend a larger one): the window stays where it is, with its
+    /// place in the Dock and its acknowledged size, but nothing of it is
+    /// drawn or takes input until its next attach.
+    pub fn detach_surface(&mut self, id: u32) {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else { return };
+        if win.width == 0 && win.height == 0 {
+            return;
+        }
+        let dmg = Self::window_damage_rect(win);
+        (win.width, win.height, win.stride) = (0, 0, 0);
+        if win.visible {
+            self.a11y_dirty = true;
+            self.mark_desktop_damage(dmg);
+        }
+        if self.hovered_surface == Some(id) {
+            self.set_hovered_surface(None);
+        }
+        if self.captured_surface == Some(id) {
+            self.captured_surface = None;
+            self.captured_buttons = 0;
+        }
+    }
+
     /// Commit damaged surface-local rectangles and make the surface visible (focusing on first commit).
     pub fn commit_surface(&mut self, id: u32, damage_rects: &[Rect]) -> bool {
         let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
@@ -5494,6 +5518,39 @@ mod tests {
         c.handle_pointer_button(1, true, 0);
         c.handle_pointer_button(1, false, 0);
         assert_eq!(c.focused_window_id(), Some(victim), "a click on the visible victim went to the window drawn elsewhere");
+    }
+
+    /// A client that lets go of its buffers to lend a larger size (maximize,
+    /// a resize) keeps its window: losing the buffer is not losing the
+    /// window. Until it attaches again nothing of it is drawn or takes input,
+    /// and the size it acknowledged is still the one it may attach.
+    #[test]
+    fn a_window_whose_buffer_is_let_go_stays_until_the_next_attach() {
+        let mut c = test_core();
+        let below = c.create_surface("Files", "files", SurfaceRole::Normal, 900, 600).unwrap();
+        attach_configured(&mut c, below);
+        c.commit_surface(below, &[]);
+        let w = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
+        attach_configured(&mut c, w);
+        c.commit_surface(w, &[]);
+        assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
+        let max = c.configure_for(w).unwrap();
+        c.ack_configure(w, max.serial).unwrap();
+
+        c.detach_surface(w);
+        let r = c.window(w).expect("the window is still there").rect;
+        // Nothing of it takes input: a click on it reaches the window below.
+        let b = c.window(below).unwrap().rect;
+        let (px, py) = (b.x + 20, b.y + 40);
+        assert!(r.contains(px, py));
+        c.handle_pointer_move(px, py, false);
+        c.handle_pointer_button(1, true, 0);
+        c.handle_pointer_button(1, false, 0);
+        assert_eq!(c.focused_window_id(), Some(below));
+        // It is still in the Dock's running windows and attaches its new size.
+        assert!(c.window(w).unwrap().visible);
+        assert_eq!(c.attach_surface(w, max.width, max.height, max.width), Ok(()));
+        assert_eq!(c.window(w).unwrap().width, max.width);
     }
 
     #[test]

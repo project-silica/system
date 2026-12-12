@@ -151,14 +151,20 @@ impl<P: Platform> PixelBuffers<P> {
         Self { bufs: [None, None], bits: 0, width: 0, height: 0, drawing: 0, double: false }
     }
 
-    /// Lend buffers for a `width x height` surface. Larger buffers are
-    /// allocated only after the old ones are given back (release before
-    /// grow), so a resize fits the app's memory budget.
+    /// Lend buffers for a `width x height` surface.
+    ///
+    /// The buffer on screen is let go of only after the new one is attached,
+    /// so a window being maximized or resized never leaves the screen: a
+    /// larger size first takes the place of the buffer being drawn into (not
+    /// shown), and only when there is no memory for it beside the one shown
+    /// is that one given back first (release before grow), so a resize still
+    /// fits the app's memory budget. The back buffer follows the attach.
     ///
     /// `serial` is the configure that carried the size: it is acknowledged
     /// only once memory for that size is in hand, right before `attach`, so
     /// when there is none the size already acknowledged stays the one the
-    /// compositor accepts.
+    /// compositor accepts. A refused attach leaves the buffer on screen lent
+    /// as it was.
     fn attach(
         &mut self,
         surf: &mut surface::Client<P::Chan, P::Handle>,
@@ -167,20 +173,56 @@ impl<P: Platform> PixelBuffers<P> {
         serial: Option<u64>,
     ) -> Result<(), CallError<surface::Error>> {
         let need = surface_frame_bits(width, height).ok_or(CallError::Error(surface::Error::InvalidSize))?;
+        let shown = if self.double { self.drawing ^ 1 } else { 0 };
+        let old_bits = self.bits;
+        // The buffer kept on screen while the new one is lent, if any.
+        let mut kept: Option<P::Pixels> = None;
         if need > self.bits || self.bufs[0].is_none() {
+            // The buffer being drawn into goes first; the one shown stays.
+            let mut on_screen = self.bufs[shown].take();
             self.bufs = [None, None];
             P::trim();
+            let fresh = match P::pixels(need) {
+                Some(b) => b,
+                None => {
+                    // No room beside it: give the shown one back too.
+                    on_screen = None;
+                    self.bits = 0;
+                    P::trim();
+                    P::pixels(need).ok_or(CallError::Error(surface::Error::BadMemory))?
+                }
+            };
+            kept = on_screen;
+            self.bufs[0] = Some(fresh);
             self.bits = need;
-            self.bufs[0] = Some(P::pixels(need).ok_or(CallError::Error(surface::Error::BadMemory))?);
         }
+        let refused = |this: &mut Self, kept: Option<P::Pixels>, e| {
+            // The compositor still shows what it showed: keep drawing there.
+            if let Some(old) = kept {
+                this.bits = old_bits;
+                this.bufs = [Some(old), None];
+            }
+            this.double = false;
+            this.drawing = 0;
+            Err(e)
+        };
         let Some(front) = self.bufs[0].as_ref() else {
             return Err(CallError::Error(surface::Error::BadMemory));
         };
-        let lent = P::lend_pixels(front).ok_or(CallError::Error(surface::Error::BadMemory))?;
-        if let Some(serial) = serial {
-            surf.ack_configure(serial)?;
+        let Some(lent) = P::lend_pixels(front) else {
+            return refused(self, kept, CallError::Error(surface::Error::BadMemory));
+        };
+        if let Some(serial) = serial
+            && let Err(e) = surf.ack_configure(serial)
+        {
+            return refused(self, kept, e);
         }
-        surf.attach(lent, width, height, width)?;
+        if let Err(e) = surf.attach(lent, width, height, width) {
+            return refused(self, kept, e);
+        }
+        // Attached: the compositor let go of the old buffers; so do we.
+        drop(kept);
+        P::trim();
         self.width = width;
         self.height = height;
         self.drawing = 0;
@@ -245,6 +287,8 @@ pub struct Surface<P: Platform> {
     glass_regions: Option<Vec<WireRect>>,
     conn: Option<Conn<P>>,
     lost: Option<Lost>,
+    /// The application's `silica.ui.A11y` endpoint and badge the last `connect` was given.
+    a11y: Option<(P::Cap, u64)>,
     width: u32,
     height: u32,
     scale_pct: u32,
@@ -280,6 +324,7 @@ impl<P: Platform> Surface<P> {
             glass_regions: None,
             conn: None,
             lost: None,
+            a11y: None,
             width: 0,
             height: 0,
             scale_pct: 100,
@@ -429,6 +474,7 @@ impl<P: Platform> Surface<P> {
     /// with `badge` (for services multiplexing multiple protocols on one endpoint).
     pub fn connect_badged(&mut self, a11y: Option<(P::Cap, u64)>) -> bool {
         self.conn = None;
+        self.a11y = a11y;
         P::trim();
         let (w, h) = (self.width, self.height);
         let (min_w, min_h) = (self.spec.min_width.min(MAX_SURFACE_WIDTH), self.spec.min_height.min(MAX_SURFACE_HEIGHT));
@@ -558,13 +604,27 @@ impl<P: Platform> Surface<P> {
         }
         let (old_w, old_h) = (conn.pixels.width, conn.pixels.height);
         let r = conn.pixels.attach(&mut conn.surface, w, h, serial);
+        if let Err(e) = &r {
+            P::log(format_args!("surface: {w}x{h} (configure {serial:?}) not attached: {e:?}"));
+        }
         if self.note(r).is_none() {
             // The old buffers may already be released for the larger ones: lend the
             // old (still acknowledged) size again.
             if let Some(conn) = self.conn.as_mut() {
                 let r = conn.pixels.attach(&mut conn.surface, old_w, old_h, None);
-                if self.note(r).is_none() {
-                    self.drop_conn(Lost::PeerGone);
+                if let Err(e) = &r {
+                    P::log(format_args!("surface: the size before, {old_w}x{old_h}, not attached either: {e:?}"));
+                }
+                if self.note(r).is_none() && self.conn.is_some() {
+                    // The compositor is there and took neither size: this surface is
+                    // beyond repair, not the compositor gone. A new one is made at
+                    // the configured size, so the window comes back.
+                    (self.width, self.height) = (w, h);
+                    let a11y = self.a11y;
+                    if !self.connect_badged(a11y) {
+                        self.drop_conn(Lost::PeerGone);
+                    }
+                    return self.is_connected();
                 }
             }
             return false;
