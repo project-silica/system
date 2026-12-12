@@ -41,7 +41,8 @@ pub const TABBED_HEADER_HEIGHT: u32 = 68;
 /// Outer corner radius of Silica desktop windows in pixels.
 pub const WINDOW_CORNER_RADIUS: f32 = 12.0;
 
-/// Clamp requested surface dimensions to the SDK's safe bounds (`240..=3840` by `160..=2160`).
+/// Clamp a requested initial surface size to `MIN_SURFACE_*..=MAX_SURFACE_*` (the
+/// compositor configures the size actually drawn).
 pub const fn clamp_surface_size(width: u32, height: u32) -> (u32, u32) {
     let w = if width < MIN_SURFACE_WIDTH {
         MIN_SURFACE_WIDTH
@@ -947,7 +948,8 @@ mod tests {
     fn surface_clamping_and_frame_bits_cover_full_hd_bounds() {
         assert_eq!(clamp_surface_size(0, 0), (MIN_SURFACE_WIDTH, MIN_SURFACE_HEIGHT));
         assert_eq!(clamp_surface_size(640, 480), (640, 480));
-        assert_eq!(clamp_surface_size(4096, 2160), (MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT));
+        assert_eq!(clamp_surface_size(4096, 2160), (4096, 2160));
+        assert_eq!(clamp_surface_size(9000, 9000), (MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT));
 
         // 640 * 480 * 4 = 1,228,800 -> next_power_of_two = 2^21 (2 MiB)
         assert_eq!(surface_frame_bits(640, 480), Some(21));

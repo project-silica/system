@@ -847,80 +847,51 @@ mod tests {
     }
 
     #[test]
-    fn renderer_hot_path_correctness_and_throughput() {
-        let (w, h) = (1280u32, 800u32);
-        let px_count = (w * h) as usize;
-        let mut dst = vec![Color::rgb(0x40, 0x70, 0xA0).to_bgra_u32(); px_count];
-        let mut src_opaque = vec![Color::rgb(0xC0, 0x80, 0x30).to_bgra_u32(); px_count];
-        let mut src_mixed = vec![Color::rgba(0xC0, 0x80, 0x30, 128).to_bgra_u32(); px_count];
-        for i in (0..px_count).step_by(3) {
-            src_opaque[i] = Color::rgb((i & 0xFF) as u8, ((i >> 4) & 0xFF) as u8, 0x90).to_bgra_u32();
-            src_mixed[i] = Color::rgba((i & 0xFF) as u8, 0x40, 0x90, 255).to_bgra_u32();
+    fn renderer_fast_paths_are_bit_exact_with_the_scalar_blend() {
+        // `blend_rect` (lookup table over opaque spans, scalar elsewhere): every
+        // alpha, over opaque and translucent destinations, against `blend_pixel_linear`.
+        let dsts: Vec<u32> = (0u32..256)
+            .map(|i| 0xFF00_0000 | (i << 16) | (((i * 7) & 0xFF) << 8) | (255 - i))
+            .chain((0u32..64).map(|i| ((i * 4) << 24) | 0x0044_88CC))
+            .collect();
+        for a in 0u32..=255 {
+            for &(r, g, b) in &[(0u8, 0u8, 0u8), (255, 255, 255), (0xF0, 0x10, 0x80), (1, 128, 254)] {
+                let fg = Color::rgba(r, g, b, a as u8);
+                let want: Vec<u32> = dsts.iter().map(|&d| blend_pixel_linear(d, fg, 255)).collect();
+                let mut got = dsts.clone();
+                Canvas::new(&mut got, 64, 5, 64).blend_rect(Rect::new(0, 0, 64, 5), fg);
+                assert_eq!(got, want, "blend_rect differs from blend_pixel_linear for {fg:?}");
+            }
         }
-        let full = Rect::new(0, 0, w, h);
-        let fill_col = Color::rgb(0x22, 0x33, 0x44);
-        let blend_col = Color::rgba(0xF0, 0xE8, 0xE0, 180);
 
-        // Verify bit-exactness of blend_rect against blend_pixel_linear for all 256 gray levels + translucent dst.
-        let mut ref_buf: Vec<u32> = (0u32..512)
-            .map(|i| {
-                if i < 256 {
-                    0xFF00_0000 | (i << 16) | (((i * 3) & 0xFF) << 8) | ((255 - i) & 0xFF)
-                } else {
-                    ((i - 256) << 24) | 0x0044_88CC
+        // `blit_bgra` (8-pixel opaque / clear runs, scalar elsewhere): runs that are
+        // opaque, clear, and mixed, against the per-pixel definition.
+        let src: Vec<u32> = (0u32..320)
+            .map(|i| match (i / 8) % 4 {
+                0 => 0xFF00_0000 | i,
+                1 => 0x0000_0000,
+                2 => (((i * 13) & 0xFF) << 24) | 0x0030_6090,
+                _ => {
+                    if i % 2 == 0 {
+                        0xFF11_2233
+                    } else {
+                        0x8044_5566
+                    }
                 }
             })
             .collect();
-        let mut fast_buf = ref_buf.clone();
-        for p in &mut ref_buf {
-            *p = blend_pixel_linear(*p, blend_col, 255);
-        }
-        {
-            let mut c = Canvas::new(&mut fast_buf, 64, 8, 64);
-            c.blend_rect(Rect::new(0, 0, 64, 8), blend_col);
-        }
-        assert_eq!(fast_buf, ref_buf, "blend_rect must be bit-exact with blend_pixel_linear");
-
-        // Measure 30 frames of each hot path in release mode.
-        let iters = 30u32;
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            let mut c = Canvas::new(&mut dst, w, h, w);
-            c.fill_rect(full, fill_col);
-        }
-        let fill_us = t0.elapsed().as_micros() / u128::from(iters);
-
-        let t1 = std::time::Instant::now();
-        for _ in 0..iters {
-            let mut c = Canvas::new(&mut dst, w, h, w);
-            c.blend_rect(full, blend_col);
-        }
-        let blend_us = t1.elapsed().as_micros() / u128::from(iters);
-
-        let t2 = std::time::Instant::now();
-        for _ in 0..iters {
-            let mut c = Canvas::new(&mut dst, w, h, w);
-            c.blit_bgra(&src_opaque, w, h, w, 0, 0);
-        }
-        let blit_opaque_us = t2.elapsed().as_micros() / u128::from(iters);
-
-        let t3 = std::time::Instant::now();
-        for _ in 0..iters {
-            let mut c = Canvas::new(&mut dst, w, h, w);
-            c.blit_bgra(&src_mixed, w, h, w, 0, 0);
-        }
-        let blit_mixed_us = t3.elapsed().as_micros() / u128::from(iters);
-
-        let t4 = std::time::Instant::now();
-        for _ in 0..iters {
-            let mut c = Canvas::new(&mut dst, w, h, w);
-            fill_rounded_rect(&mut c, Rect::new(40, 40, 1200, 720), 12.0, blend_col);
-        }
-        let rrect_us = t4.elapsed().as_micros() / u128::from(iters);
-
-        std::eprintln!(
-            "silica-ui 1280x800 per-frame: fill={fill_us}us blend={blend_us}us blit_opaque={blit_opaque_us}us blit_mixed={blit_mixed_us}us rounded_rect={rrect_us}us (sink={:#x})",
-            dst[0]
-        );
+        let base: Vec<u32> = (0u32..320).map(|i| 0xFF00_0000 | (i * 0x0001_0203)).collect();
+        let want: Vec<u32> = base
+            .iter()
+            .zip(&src)
+            .map(|(&d, &s)| match s >> 24 {
+                255 => s,
+                0 => d,
+                _ => blend_pixel_linear(d, Color::from_bgra_u32(s), 255),
+            })
+            .collect();
+        let mut got = base.clone();
+        Canvas::new(&mut got, 64, 5, 64).blit_bgra(&src, 64, 5, 64, 0, 0);
+        assert_eq!(got, want, "blit_bgra differs from the per-pixel blend");
     }
 }

@@ -548,8 +548,8 @@ fn check_a11y(comp: &mut CompositorClient, bounds: Rect, timer: &OwnedObject) ->
 const RED: u32 = 0xFFFF_0000;
 const BLUE: u32 = 0xFF00_00FF;
 const GREEN: u32 = 0xFF00_FF00;
-/// Side of the square test surface.
-const DBUF_SIDE: u32 = 256;
+/// Side of the square test surface (at least the compositor's smallest floating size).
+const DBUF_SIDE: u32 = 320;
 
 /// Fill a lent pixel frame with one colour.
 fn fill_frame(mem: &SharedMemory, px: u32) {
@@ -582,7 +582,7 @@ fn count_px(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory, p
 /// damage first, so call order alone orders what is captured: no sleeps.
 fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
     let created = comp
-        .create_surface("Double buffer check", "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE)
+        .create_surface("Double buffer check", "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE)
         .map_err(|e| format!("create_surface: {e:?}"))?;
     let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
     let bits = scanout_bits(DBUF_SIDE, DBUF_SIDE)?;
@@ -596,6 +596,15 @@ fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
         return Err(String::from("attach_back before attach was not refused with not_attached"));
     }
     fill_frame(&front, RED);
+    // The compositor decides the size: one it never configured is refused, and
+    // a refusal leaves nothing attached (attach_back still has no front).
+    let wrong = DBUF_SIDE - 16;
+    if !matches!(surf.attach(lend(front.frame(), Rights::READ, 0)?, wrong, wrong, wrong), Err(CallError::Error(SurfError::InvalidSize))) {
+        return Err(String::from("attach at a size never configured was not refused with invalid_size"));
+    }
+    if !matches!(surf.attach_back(lend(back.frame(), Rights::READ, 0)?), Err(CallError::Error(SurfError::NotAttached))) {
+        return Err(String::from("a refused attach left a buffer attached"));
+    }
     surf.attach(lend(front.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
     if !matches!(surf.commit(Array::new(&all), None, 1), Err(CallError::Error(SurfError::NotAttached))) {
         return Err(String::from("commit(buffer=1) without a back buffer was not refused with not_attached"));

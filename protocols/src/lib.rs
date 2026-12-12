@@ -37,6 +37,10 @@ pub mod ui {
     include!(concat!(env!("OUT_DIR"), "/silica_ui_surface.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_ui_compositor.rs"));
     pub mod events;
+
+    /// Largest surface width or height the compositor configures or accepts
+    /// in `silica.ui.Surface::attach`, in pixels: one bound shared by both ends.
+    pub const MAX_SURFACE_DIM: u32 = 4096;
 }
 
 /// `silica.session.Manager`.

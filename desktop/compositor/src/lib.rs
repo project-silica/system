@@ -18,6 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use silica_input::BTN_LEFT;
+use silica_protocols::ui::MAX_SURFACE_DIM;
 use silica_protocols::ui::compositor::{SurfaceRole, Theme as WireTheme};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_protocols::ui::surface::{Configure, Cursor, Error as SurfaceError, Tile};
@@ -67,6 +68,9 @@ pub const WINDOW_HEADER_H: i32 = CHROME_WINDOW_HEADER_H as i32;
 pub const MIN_WIN_W: u32 = 280;
 /// Minimum floating window height during interactive resize.
 pub const MIN_WIN_H: u32 = 200;
+/// Configures remembered per window, so an acknowledgement that lags a few
+/// behind still names a size (`ack_configure` refuses older ones).
+pub const CONFIGURE_HISTORY: usize = 8;
 /// Maximum UTF-8 byte length stored in the focus-gated system clipboard.
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 /// Outer corner radius (in pixels) applied to floating windows.
@@ -434,7 +438,14 @@ pub struct WindowState {
     pub visible: bool,
     pub configure_serial: u64,
     pub acked_configure_serial: u64,
-    pub acked_size: (u32, u32),
+    /// Size of each configure sent, by serial (`serial % CONFIGURE_HISTORY`).
+    configured: [(u64, u32, u32); CONFIGURE_HISTORY],
+    /// Size of the configure last acknowledged: the one `attach` must use.
+    pub acked_size: Option<(u32, u32)>,
+    /// Smallest size the client lays out in (`create_surface` min; `0` none).
+    pub min_size: (u32, u32),
+    /// Whether the client reads ring format v1 (no serials in ring configures).
+    pub ring_v1: bool,
     pub scale_pct: u32,
     pub pending_close: bool,
 }
@@ -450,10 +461,54 @@ pub struct WindowChromeRects {
 }
 
 impl WindowState {
+    /// The size the compositor configures this window to: its layout rect,
+    /// bounded by what a surface may lend.
+    pub fn configured_size(&self) -> (u32, u32) {
+        (self.rect.w.clamp(1, MAX_SURFACE_DIM), self.rect.h.clamp(1, MAX_SURFACE_DIM))
+    }
+
+    /// The part of the layout rect the attached buffer draws: what is shown,
+    /// and the only part that takes input. Before a buffer is attached the
+    /// whole rect (nothing is shown or hit until then: `visible` is false).
+    pub fn drawn_rect(&self) -> Rect {
+        let w = if self.width > 0 { self.width.min(self.rect.w) } else { self.rect.w };
+        let h = if self.height > 0 { self.height.min(self.rect.h) } else { self.rect.h };
+        Rect::new(self.rect.x, self.rect.y, w, h)
+    }
+
+    /// Start a new configure for the current layout: the next serial, with
+    /// its size remembered for `ack_configure`.
+    /// Ring records carry 32-bit serials, so the serial stops at `u32::MAX`
+    /// (after which the latest size is the one remembered for it).
+    fn reconfigure(&mut self) {
+        self.configure_serial = self.configure_serial.saturating_add(1).min(u64::from(u32::MAX));
+        self.record_configure();
+    }
+
+    /// Remember the size of the configure with the current serial.
+    fn record_configure(&mut self) {
+        let (w, h) = self.configured_size();
+        self.configured[(self.configure_serial % CONFIGURE_HISTORY as u64) as usize] = (self.configure_serial, w, h);
+    }
+
+    /// The size configure `serial` carried, while it is still remembered.
+    fn configured_size_of(&self, serial: u64) -> Option<(u32, u32)> {
+        let (s, w, h) = self.configured[(serial % CONFIGURE_HISTORY as u64) as usize];
+        (s == serial && serial != 0).then_some((w, h))
+    }
+
+    /// Smallest floating size within `work`: the client's minimum, never
+    /// below the compositor's, never beyond the work area.
+    fn min_size_in(&self, work: Rect) -> (u32, u32) {
+        let w = self.min_size.0.max(MIN_WIN_W).min(work.w.max(1));
+        let h = self.min_size.1.max(MIN_WIN_H).min(work.h.max(1));
+        (w, h)
+    }
+
     /// Compute top-header drag and 4 button rectangles matching `silica_ui::chrome::draw_window_header_v2`.
     pub fn chrome_rects(&self) -> WindowChromeRects {
-        let vis_w = if self.width > 0 { self.width.min(self.rect.w) } else { self.rect.w };
-        let vis_h = if self.height > 0 { self.height.min(self.rect.h) } else { self.rect.h };
+        let drawn = self.drawn_rect();
+        let (vis_w, vis_h) = (drawn.w, drawn.h);
         let header_h = (WINDOW_HEADER_H as u32).min(vis_h);
         let header = Rect::new(self.rect.x, self.rect.y, vis_w, header_h);
         let ctrl_size: u32 = 24;
@@ -474,10 +529,11 @@ impl WindowState {
 
     /// Build a wire [`Configure`] snapshot for this surface.
     pub fn configure(&self, dark_theme: bool) -> Configure {
+        let (width, height) = self.configured_size();
         Configure {
             serial: self.configure_serial,
-            width: self.rect.w,
-            height: self.rect.h,
+            width,
+            height,
             scale_pct: self.scale_pct,
             focused: self.focused,
             dark_theme,
@@ -488,9 +544,10 @@ impl WindowState {
 
     /// Build a [`UiEvent::Configure`] record matching this window's latest configure serial and scale.
     fn configure_event(&self, dark_theme: bool) -> UiEvent {
+        let (width, height) = self.configured_size();
         UiEvent::Configure {
-            width: self.rect.w,
-            height: self.rect.h,
+            width,
+            height,
             flags: encode_configure_flags(self.focused, dark_theme, self.tile),
             serial: self.configure_serial as u32,
             scale_pct: self.scale_pct.clamp(100, 400) as u16,
@@ -1161,7 +1218,7 @@ impl CompositorCore {
             let scale = self.scale_for_rect(self.windows[i].rect);
             if self.windows[i].scale_pct != scale {
                 self.windows[i].scale_pct = scale;
-                self.windows[i].configure_serial = self.windows[i].configure_serial.saturating_add(1);
+                self.windows[i].reconfigure();
                 updates.push((self.windows[i].id, self.windows[i].configure_event(dark)));
             }
         }
@@ -1768,6 +1825,21 @@ impl CompositorCore {
     /// Allocate and register a new window surface; returns its assigned `surface_id`.
     /// Does NOT steal keyboard focus until the surface's first `commit`.
     pub fn create_surface(&mut self, title: &str, app_id: &str, role: SurfaceRole, width: u32, height: u32) -> Option<u32> {
+        self.create_surface_with_min(title, app_id, role, width, height, (0, 0))
+    }
+
+    /// [`Self::create_surface`] for a client that lays out no smaller than `min`
+    /// (`create_surface` `min_width`, `min_height`; `0` for none): a floating
+    /// window starts, and is resized, no smaller (within the work area).
+    pub fn create_surface_with_min(
+        &mut self,
+        title: &str,
+        app_id: &str,
+        role: SurfaceRole,
+        width: u32,
+        height: u32,
+        min: (u32, u32),
+    ) -> Option<u32> {
         if self.windows.len() >= MAX_SURFACES {
             return None;
         }
@@ -1781,8 +1853,8 @@ impl CompositorCore {
                 (full, Tile::Maximized)
             }
             _ => {
-                let min_w = MIN_WIN_W.min(work.w.max(1));
-                let min_h = MIN_WIN_H.min(work.h.max(1));
+                let min_w = min.0.clamp(MIN_WIN_W, MAX_SURFACE_DIM).min(work.w.max(1));
+                let min_h = min.1.clamp(MIN_WIN_H, MAX_SURFACE_DIM).min(work.h.max(1));
                 let w = width.clamp(min_w, work.w.max(min_w));
                 let h = height.clamp(min_h, work.h.max(min_h));
                 let step = (self.next_cascade % 6) * 28;
@@ -1796,7 +1868,7 @@ impl CompositorCore {
         };
 
         let scale_pct = self.scale_for_rect(rect);
-        let win = WindowState {
+        let mut win = WindowState {
             id,
             title: String::from(title),
             app_id: String::from(app_id),
@@ -1814,10 +1886,14 @@ impl CompositorCore {
             visible: false,
             configure_serial: 1,
             acked_configure_serial: 0,
-            acked_size: (0, 0),
+            configured: [(0, 0, 0); CONFIGURE_HISTORY],
+            acked_size: None,
+            min_size: (min.0.min(MAX_SURFACE_DIM), min.1.min(MAX_SURFACE_DIM)),
+            ring_v1: true,
             scale_pct,
             pending_close: false,
         };
+        win.record_configure();
         self.insert_window_in_layer(win);
         self.tab_cycle = None;
         self.a11y_dirty = true;
@@ -1970,7 +2046,8 @@ impl CompositorCore {
             if !win.visible || win.tile == Tile::Minimized || win.width == 0 || win.height == 0 {
                 continue;
             }
-            let r = win.rect;
+            // Only what the buffer draws has edges (or blocks the windows behind).
+            let r = win.drawn_rect();
             if win.role == SurfaceRole::Login || win.tile != Tile::Floating {
                 // An opaque non-floating window in front blocks resize bands behind it.
                 if r.contains(px, py) {
@@ -2113,15 +2190,23 @@ impl CompositorCore {
         true
     }
 
-    /// Record newly attached pixel buffer geometry on surface `id`.
-    pub fn attach_surface(&mut self, id: u32, width: u32, height: u32, stride: u32) -> bool {
-        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
-            return false;
-        };
+    /// Record newly attached pixel buffer geometry on surface `id`, if
+    /// [`Self::check_attach`] accepts the size; the old geometry stays otherwise.
+    pub fn attach_surface(&mut self, id: u32, width: u32, height: u32, stride: u32) -> Result<(), SurfaceError> {
+        self.check_attach(id, width, height)?;
+        let win = self.windows.iter_mut().find(|w| w.id == id).ok_or(SurfaceError::Closed)?;
+        let resized = (win.width, win.height) != (width, height);
         win.width = width;
         win.height = height;
         win.stride = stride;
-        true
+        if resized && win.visible {
+            // What the window draws (shown, hit by input, and described to
+            // assistive technology) changed with its buffer.
+            let dmg = Self::window_damage_rect(win);
+            self.a11y_dirty = true;
+            self.mark_desktop_damage(dmg);
+        }
+        Ok(())
     }
 
     /// Commit damaged surface-local rectangles and make the surface visible (focusing on first commit).
@@ -2206,12 +2291,14 @@ impl CompositorCore {
         self.windows.iter().find(|w| w.id == id).map(|w| w.configure(dark))
     }
 
-    /// Acknowledge receipt of a configure serial.
+    /// Acknowledge a configure serial: its size is the one the next `attach`
+    /// must use.
     ///
     /// Trust-boundary contract: `serial` must be a non-zero configure serial already
-    /// sent for surface `id` and never regress below a previously acknowledged serial.
-    /// Returns `Ok(())` on acceptance, `Err(SurfaceError::Closed)` for unknown surfaces,
-    /// and `Err(SurfaceError::Outside)` for out-of-range or regressing serials.
+    /// sent for surface `id`, still remembered (one of the last
+    /// [`CONFIGURE_HISTORY`]), and never below a previously acknowledged serial.
+    /// Returns `Err(SurfaceError::Closed)` for unknown surfaces and
+    /// `Err(SurfaceError::Outside)` for any other serial.
     pub fn ack_configure(&mut self, id: u32, serial: u64) -> Result<(), SurfaceError> {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return Err(SurfaceError::Closed);
@@ -2219,9 +2306,28 @@ impl CompositorCore {
         if serial == 0 || serial > win.configure_serial || serial < win.acked_configure_serial {
             return Err(SurfaceError::Outside);
         }
+        let size = win.configured_size_of(serial).ok_or(SurfaceError::Outside)?;
         win.acked_configure_serial = serial;
-        win.acked_size = (win.rect.w, win.rect.h);
+        win.acked_size = Some(size);
         Ok(())
+    }
+
+    /// Record the event ring format the client negotiated in `attach_events`
+    /// (v1 records carry no configure serials, so such a client attaches at
+    /// the latest configured size instead of an acknowledged one).
+    pub fn set_ring_version(&mut self, id: u32, ring_version: u32) {
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+            win.ring_v1 = ring_version < silica_protocols::ui::events::EVENT_RING_VERSION;
+        }
+    }
+
+    /// Whether surface `id` may lend a `width x height` buffer: only at the
+    /// size of its last acknowledged configure (or, for a ring v1 client,
+    /// its latest configure). `InvalidSize` otherwise, `Closed` if unknown.
+    pub fn check_attach(&self, id: u32, width: u32, height: u32) -> Result<(), SurfaceError> {
+        let win = self.windows.iter().find(|w| w.id == id).ok_or(SurfaceError::Closed)?;
+        let size = (width, height);
+        if win.acked_size == Some(size) || (win.ring_v1 && win.configured_size() == size) { Ok(()) } else { Err(SurfaceError::InvalidSize) }
     }
 
     /// Apply a client-initiated tile transition or close request.
@@ -2303,7 +2409,7 @@ impl CompositorCore {
             }
             self.windows[idx].restore_tile = old_tile;
             self.windows[idx].tile = Tile::Minimized;
-            self.windows[idx].configure_serial = self.windows[idx].configure_serial.saturating_add(1);
+            self.windows[idx].reconfigure();
             let was_focused = self.windows[idx].focused;
             let wid = self.windows[idx].id;
             let mut ev = self.windows[idx].configure_event(self.theme.is_dark());
@@ -2355,8 +2461,7 @@ impl CompositorCore {
             }
             Tile::Maximized => work,
             _ => {
-                let min_w = MIN_WIN_W.min(work.w.max(1));
-                let min_h = MIN_WIN_H.min(work.h.max(1));
+                let (min_w, min_h) = self.windows[idx].min_size_in(work);
                 let mut r = self.windows[idx].restore_rect;
                 r.w = r.w.clamp(min_w, work.w.max(min_w));
                 r.h = r.h.clamp(min_h, work.h.max(min_h));
@@ -2373,7 +2478,7 @@ impl CompositorCore {
         win.restore_tile = tile;
         win.rect = new_rect;
         win.scale_pct = new_scale;
-        win.configure_serial = win.configure_serial.saturating_add(1);
+        win.reconfigure();
         let wid = win.id;
         let ev = win.configure_event(dark);
         let new_dmg = Self::window_damage_rect(win);
@@ -2893,8 +2998,8 @@ impl CompositorCore {
                 let old_rect = self.windows[idx].rect;
                 let dx = nx - rs.start_px;
                 let dy = ny - rs.start_py;
-                let min_w = MIN_WIN_W.min(work.w.max(1)) as i32;
-                let min_h = MIN_WIN_H.min(work.h.max(1)) as i32;
+                let (min_w, min_h) = self.windows[idx].min_size_in(work);
+                let (min_w, min_h) = (min_w as i32, min_h as i32);
 
                 let mut left = rs.orig_rect.x;
                 let mut top = rs.orig_rect.y;
@@ -2934,7 +3039,7 @@ impl CompositorCore {
                     win.rect = new_rect;
                     win.restore_rect = new_rect;
                     win.scale_pct = new_scale;
-                    win.configure_serial = win.configure_serial.saturating_add(1);
+                    win.reconfigure();
                     let wid = win.id;
                     let ev = win.configure_event(dark);
                     let new_dmg = Self::window_damage_rect(win);
@@ -2969,8 +3074,7 @@ impl CompositorCore {
 
                 // Tearing a maximized/tiled window cleanly restores it to `restore_rect` right when drag starts.
                 if drag.started_tiled {
-                    let min_w = MIN_WIN_W.min(work.w.max(1));
-                    let min_h = MIN_WIN_H.min(work.h.max(1));
+                    let (min_w, min_h) = self.windows[idx].min_size_in(work);
                     let mut r = self.windows[idx].restore_rect;
                     r.w = r.w.clamp(min_w, work.w.max(min_w));
                     r.h = r.h.clamp(min_h, work.h.max(min_h));
@@ -2986,7 +3090,7 @@ impl CompositorCore {
                     win.restore_tile = Tile::Floating;
                     win.rect.w = r.w;
                     win.rect.h = r.h;
-                    win.configure_serial = win.configure_serial.saturating_add(1);
+                    win.reconfigure();
                     let wid = win.id;
                     let ev = win.configure_event(dark);
                     self.push_surface_event(wid, ev);
@@ -3045,7 +3149,7 @@ impl CompositorCore {
                     let new_scale = self.scale_for_rect(self.windows[idx].rect);
                     if self.windows[idx].scale_pct != new_scale {
                         self.windows[idx].scale_pct = new_scale;
-                        self.windows[idx].configure_serial = self.windows[idx].configure_serial.saturating_add(1);
+                        self.windows[idx].reconfigure();
                         let wid = self.windows[idx].id;
                         let ev = self.windows[idx].configure_event(self.theme.is_dark());
                         self.push_surface_event(wid, ev);
@@ -3985,8 +4089,8 @@ impl CompositorCore {
                     continue;
                 }
 
-                let vis_w = if win.width > 0 { win.width.min(win.rect.w) } else { win.rect.w };
-                let vis_h = if win.height > 0 { win.height.min(win.rect.h) } else { win.rect.h };
+                let drawn = win.drawn_rect();
+                let (vis_w, vis_h) = (drawn.w, drawn.h);
                 let surf_local = Rect::new(wx, wy, vis_w, vis_h);
 
                 if is_floating && win.width > 0 && win.height > 0 {
@@ -4352,7 +4456,9 @@ impl CompositorCore {
             if self.locked && win.role != SurfaceRole::Login {
                 continue;
             }
-            let win_local = Rect::new(win.rect.x - out.x, win.rect.y - out.y, win.rect.w, win.rect.h);
+            // What the buffer draws (as for input), not the layout rect.
+            let drawn = win.drawn_rect();
+            let win_local = Rect::new(drawn.x - out.x, drawn.y - out.y, drawn.w, drawn.h);
             let vis_bounds = win_local.intersect(out_bounds);
             if !vis_bounds.is_empty() {
                 let node_id = self.a11y.push(
@@ -4697,7 +4803,7 @@ impl CompositorCore {
                 && w.width > 0
                 && w.height > 0
                 && (!self.locked || w.role == SurfaceRole::Login)
-                && w.rect.contains(px, py)
+                && w.drawn_rect().contains(px, py)
         })
     }
 
@@ -5176,6 +5282,14 @@ mod tests {
     use silica_input::BTN_RIGHT;
     use silica_ui::png::fnv1a_bgra;
 
+    /// What a client does on each configure: acknowledge the latest one and
+    /// lend a buffer at the size it carried.
+    fn attach_configured(c: &mut CompositorCore, id: u32) {
+        let cfg = c.configure_for(id).expect("surface");
+        c.ack_configure(id, cfg.serial).expect("ack the latest configure");
+        c.attach_surface(id, cfg.width, cfg.height, cfg.width).expect("attach at the configured size");
+    }
+
     fn test_core() -> CompositorCore {
         let mut c = CompositorCore::new();
         c.set_outputs(vec![OutputGeometry {
@@ -5257,7 +5371,7 @@ mod tests {
     fn security_clipboard_strictly_gated_to_focused_surface() {
         let mut c = test_core();
         let victim = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
-        c.attach_surface(victim, 500, 340, 500);
+        attach_configured(&mut c, victim);
         c.commit_surface(victim, &[]);
 
         let attacker = c.create_surface("Background", "files", SurfaceRole::Normal, 400, 300).unwrap();
@@ -5271,7 +5385,7 @@ mod tests {
         assert_eq!(c.clipboard_get(victim), Ok("silica-secret-token"));
 
         // Once attacker commits it takes focus, now victim becomes unfocused and is denied.
-        c.attach_surface(attacker, 400, 300, 400);
+        attach_configured(&mut c, attacker);
         c.commit_surface(attacker, &[]);
         assert_eq!(c.focused_window_id(), Some(attacker));
         assert_eq!(c.clipboard_get(victim), Err(SurfaceError::Denied));
@@ -5294,10 +5408,121 @@ mod tests {
     }
 
     #[test]
+    fn security_a_buffer_unlike_the_configured_size_is_refused() {
+        let mut c = test_core();
+        let w = c.create_surface("Overlay", "files", SurfaceRole::Normal, 1000, 700).unwrap();
+        c.set_ring_version(w, silica_protocols::ui::events::EVENT_RING_VERSION);
+        let cfg = c.configure_for(w).unwrap();
+        // A 1x1 buffer for a 1000x700 window: everything but one pixel would show
+        // what lies behind while the window still owned that area.
+        assert_eq!(c.attach_surface(w, 1, 1, 1), Err(SurfaceError::InvalidSize));
+        // Not even the configured size before the configure is acknowledged.
+        assert_eq!(c.attach_surface(w, cfg.width, cfg.height, cfg.width), Err(SurfaceError::InvalidSize));
+        c.ack_configure(w, cfg.serial).unwrap();
+        assert_eq!(c.attach_surface(w, cfg.width + 1, cfg.height, cfg.width + 1), Err(SurfaceError::InvalidSize));
+        assert_eq!(c.attach_surface(w, cfg.width, cfg.height, cfg.width), Ok(()));
+
+        // A newer configure the client has not acknowledged: the old size stays
+        // the one it may lend (for instance when it has no memory for the new one).
+        assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
+        let max = c.configure_for(w).unwrap();
+        assert_ne!((max.width, max.height), (cfg.width, cfg.height));
+        assert_eq!(c.attach_surface(w, max.width, max.height, max.width), Err(SurfaceError::InvalidSize));
+        assert_eq!(c.attach_surface(w, cfg.width, cfg.height, cfg.width), Ok(()));
+        c.ack_configure(w, max.serial).unwrap();
+        assert_eq!(c.attach_surface(w, max.width, max.height, max.width), Ok(()));
+        assert_eq!(c.attach_surface(w, cfg.width, cfg.height, cfg.width), Err(SurfaceError::InvalidSize));
+    }
+
+    #[test]
+    fn a_ring_v1_client_lends_the_latest_configured_size() {
+        let mut c = test_core();
+        let w = c.create_surface("Old", "files", SurfaceRole::Normal, 640, 480).unwrap();
+        c.set_ring_version(w, silica_protocols::ui::events::EVENT_RING_VERSION_V1);
+        let cfg = c.configure_for(w).unwrap();
+        assert_eq!(c.attach_surface(w, cfg.width, cfg.height, cfg.width), Ok(()));
+        assert_eq!(c.attach_surface(w, 1, 1, 1), Err(SurfaceError::InvalidSize));
+    }
+
+    #[test]
+    fn acknowledgements_name_only_remembered_configures() {
+        let mut c = test_core();
+        let w = c.create_surface("T", "terminal", SurfaceRole::Normal, 640, 480).unwrap();
+        for _ in 0..CONFIGURE_HISTORY {
+            assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
+            assert!(c.request_surface_action(w, Tile::Floating, false, 0));
+        }
+        let latest = c.configure_for(w).unwrap().serial;
+        assert_eq!(c.ack_configure(w, 1), Err(SurfaceError::Outside), "forgotten configure");
+        assert_eq!(c.ack_configure(w, latest + 1), Err(SurfaceError::Outside), "never sent");
+        assert_eq!(c.ack_configure(w, latest), Ok(()));
+        assert_eq!(c.ack_configure(w, latest - 1), Err(SurfaceError::Outside), "older than acknowledged");
+    }
+
+    #[test]
+    fn a_floating_window_is_never_configured_below_the_client_minimum() {
+        let mut c = test_core();
+        let w = c.create_surface_with_min("Servo", "servo", SurfaceRole::Normal, 100, 100, (320, 240)).unwrap();
+        let cfg = c.configure_for(w).unwrap();
+        assert_eq!((cfg.width, cfg.height), (320, 240), "the initial size honours the client minimum");
+        let huge = c.create_surface_with_min("Big", "big", SurfaceRole::Normal, 100, 100, (9000, 9000)).unwrap();
+        let r = c.window(huge).unwrap().rect;
+        assert!(r.w <= 1280 && r.h <= 800, "a minimum beyond the screen is bounded by the work area");
+    }
+
+    #[test]
+    fn security_input_goes_to_what_is_drawn_not_to_the_window_rect() {
+        let mut c = test_core();
+        let victim = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
+        attach_configured(&mut c, victim);
+        c.commit_surface(victim, &[]);
+        let v = c.window(victim).unwrap().rect;
+
+        let attacker = c.create_surface("Overlay", "files", SurfaceRole::Normal, 300, 220).unwrap();
+        attach_configured(&mut c, attacker);
+        c.commit_surface(attacker, &[]);
+        let a = c.window(attacker).unwrap().rect;
+        // Maximized, the attacker acknowledges but never lends a buffer at the new
+        // size: its old one covers only the top-left corner, the victim shows beside it.
+        assert!(c.request_surface_action(attacker, Tile::Maximized, false, 0));
+        let serial = c.configure_for(attacker).unwrap().serial;
+        c.ack_configure(attacker, serial).unwrap();
+        let r = c.window(attacker).unwrap().rect;
+        let (px, py) = (r.x + a.w as i32 + 20, v.y + 40);
+        assert!(v.contains(px, py), "the point is on the victim");
+        c.handle_pointer_move(px, py, false);
+        c.handle_pointer_button(1, true, 0);
+        c.handle_pointer_button(1, false, 0);
+        assert_eq!(c.focused_window_id(), Some(victim), "a click on the visible victim went to the window drawn elsewhere");
+    }
+
+    #[test]
+    fn the_window_described_to_assistive_technology_is_what_its_buffer_draws() {
+        let mut c = test_core();
+        let w = c.create_surface("Servo", "servo", SurfaceRole::Normal, 640, 480).unwrap();
+        attach_configured(&mut c, w);
+        c.commit_surface(w, &[]);
+        let mut fb = vec![0u32; 1280 * 800];
+        let window_width = |c: &mut CompositorCore, fb: &mut [u32]| {
+            assert!(c.compose_output(0, fb, 1280, false, |_, _, _, _| false).is_some());
+            c.a11y_tree().nodes().iter().find(|n| n.role == Role::Window && n.name == "Servo").map(|n| n.bounds.w)
+        };
+        assert_eq!(window_width(&mut c, &mut fb), Some(640));
+
+        // Maximized: until the client lends the new size, the old one is what shows.
+        assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
+        let max = c.configure_for(w).unwrap();
+        assert_eq!(window_width(&mut c, &mut fb), Some(640));
+        attach_configured(&mut c, w);
+        c.commit_surface(w, &[]);
+        assert_eq!(window_width(&mut c, &mut fb), Some(max.width), "the node follows the buffer once attached");
+    }
+
+    #[test]
     fn pointer_capture_outside_window_and_pointer_leave_emission() {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 400, 300).unwrap();
-        c.attach_surface(w1, 400, 300, 400);
+        attach_configured(&mut c, w1);
         c.commit_surface(w1, &[]);
         let _ = c.drain_surface_events();
 
@@ -5332,7 +5557,7 @@ mod tests {
     fn overlay_and_dock_strict_isolation_consumes_all_buttons_and_wheel() {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 1200, 700).unwrap();
-        c.attach_surface(w1, 1200, 700, 1200);
+        attach_configured(&mut c, w1);
         c.commit_surface(w1, &[]);
         c.tile_window(w1, Tile::Maximized, 100);
         let mut fb = vec![0u32; 1280 * 800];
@@ -5372,7 +5597,7 @@ mod tests {
     fn eight_edge_resize_and_minimize_restore_from_dock() {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
-        c.attach_surface(w1, 500, 340, 500);
+        attach_configured(&mut c, w1);
         c.commit_surface(w1, &[]);
         let _ = c.drain_surface_events();
 
@@ -5456,7 +5681,7 @@ mod tests {
     fn pointer_header_drag_chrome_buttons_and_surface_event_forwarding() {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
-        c.attach_surface(w1, 500, 340, 500);
+        attach_configured(&mut c, w1);
         c.commit_surface(w1, &[]);
         let _ = c.drain_surface_events();
 
@@ -5516,13 +5741,13 @@ mod tests {
     fn keyboard_shortcuts_tiling_prism_shield_lock_and_mru_focus_cycle() {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 360).unwrap();
-        c.attach_surface(w1, 500, 360, 500);
+        attach_configured(&mut c, w1);
         c.commit_surface(w1, &[]);
         let w2 = c.create_surface("Files", "files", SurfaceRole::Normal, 540, 400).unwrap();
-        c.attach_surface(w2, 540, 400, 540);
+        attach_configured(&mut c, w2);
         c.commit_surface(w2, &[]);
         let w3 = c.create_surface("Settings", "settings", SurfaceRole::Normal, 540, 400).unwrap();
-        c.attach_surface(w3, 540, 400, 540);
+        attach_configured(&mut c, w3);
         c.commit_surface(w3, &[]);
         assert_eq!(c.focused_window_id(), Some(w3));
 
@@ -5620,11 +5845,11 @@ mod tests {
     fn locked_mode_strictly_hides_non_login_windows() {
         let mut c = test_core();
         let user_win = c.create_surface("Secrets", "files", SurfaceRole::Normal, 400, 300).unwrap();
-        c.attach_surface(user_win, 400, 300, 400);
+        attach_configured(&mut c, user_win);
         c.commit_surface(user_win, &[]);
 
         let login_win = c.create_surface("Login", "login", SurfaceRole::Login, 1280, 800).unwrap();
-        c.attach_surface(login_win, 1280, 800, 1280);
+        attach_configured(&mut c, login_win);
         c.commit_surface(login_win, &[]);
 
         let user_pixel = Color::rgb(0xEE, 0x11, 0x22).to_bgra_u32();
@@ -5680,7 +5905,7 @@ mod tests {
         let render_once = || {
             let mut c = test_core();
             let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 480, 320).unwrap();
-            c.attach_surface(w1, 480, 320, 480);
+            attach_configured(&mut c, w1);
             c.set_surface_glass_regions(w1, &[Rect::new(0, 0, 480, 36)]);
             c.commit_surface(w1, &[]);
             c.handle_pointer_move(200, 180, false);
@@ -5786,7 +6011,7 @@ mod tests {
 
         // Once running, clicking the Dock tile minimizes and restores the dynamic app window.
         let ws = c.create_surface("Servo", "servo", SurfaceRole::Normal, 800, 560).unwrap();
-        c.attach_surface(ws, 800, 560, 800);
+        attach_configured(&mut c, ws);
         c.commit_surface(ws, &[]);
         assert_eq!(c.focused_window_id(), Some(ws));
         let dl = c.primary_dock_layout().unwrap();
@@ -5821,6 +6046,8 @@ mod tests {
                 _role: SurfaceRole,
                 _width: u32,
                 _height: u32,
+                _min_width: u32,
+                _min_height: u32,
             ) -> Result<CreateSurfaceReply<NoCap>, CompError> {
                 Err(CompError::TooManySurfaces)
             }
@@ -5917,7 +6144,7 @@ mod tests {
     fn ack_configure_rejects_unknown_future_and_regressing_serials() {
         let mut c = test_core();
         let w = c.create_surface("App", "app", SurfaceRole::Normal, 480, 320).unwrap();
-        c.attach_surface(w, 480, 320, 480);
+        attach_configured(&mut c, w);
 
         // Trust boundary: zero and future serials are refused with Error::Outside.
         assert_eq!(c.ack_configure(w, 0), Err(SurfaceError::Outside));
@@ -5970,7 +6197,7 @@ mod tests {
     fn key_repeat_compose_text_hires_wheel_and_side_buttons() {
         let mut c = test_core();
         let w = c.create_surface("Browser", "servo", SurfaceRole::Normal, 640, 480).unwrap();
-        c.attach_surface(w, 640, 480, 640);
+        attach_configured(&mut c, w);
         c.commit_surface(w, &[]);
         let _ = c.drain_surface_events();
 
