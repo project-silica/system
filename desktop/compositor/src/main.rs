@@ -57,6 +57,9 @@ const SIG_DISPLAY_GONE: u64 = 1 << 17;
 const SIG_INPUT_CHANGED: u64 = 1 << 18;
 const SIG_INPUT_GONE: u64 = 1 << 19;
 const SIG_INPUT_DATA: u64 = 1 << 20;
+/// A client's event ring or wakeup went (`cap_notice`): the client ended, or let
+/// go of its window. Its window goes at once, not at the next frame drawn.
+const SIG_SURFACE_GONE: u64 = 1 << 21;
 
 /// Single-endpoint badge routing bits (bit 63 is always 0 for service-manager grants).
 const BADGE_CHILD_BIT: u64 = 1 << 63;
@@ -84,6 +87,16 @@ fn lend(cap: Cap, rights: Rights, badge: u64) -> Option<Handle> {
         return None;
     }
     Some(Handle::new(Cap(slot)))
+}
+
+/// Be told on `SIG_SURFACE_GONE` when the client capability in `watched` goes
+/// (`cap_notice`): the notice, whose drop ends the watch. Without a slot or
+/// the watch, the window still goes, when the compositor next looks.
+fn watch_gone(watched: Cap) -> Option<Handle> {
+    let slot = free_slot()?;
+    let notice = Handle::new(Cap(slot));
+    sys::cap_notice(watched, slots::EVENTS, notice.cap(), SIG_SURFACE_GONE).ok()?;
+    Some(notice)
 }
 
 /// Active display output scanout buffer and compositing framebuffer.
@@ -180,6 +193,9 @@ impl SurfacePixels {
 
 /// Client-lent 4 KiB `UiEvent` ring + wakeup notification.
 struct SurfaceEvents {
+    /// The kernel's watches on `ring_cap` and `wake` (`SIG_SURFACE_GONE`),
+    /// declared first so they end before what they watch is let go.
+    _notices: [Option<Handle>; 2],
     ring_cap: Handle,
     _mapped: mem::Lent,
     producer: Producer<UI_EVENT_RECORD_SIZE>,
@@ -1346,7 +1362,8 @@ impl surface::Server<Handle> for CompositorService {
         } else {
             ring_version.min(silica_protocols::ui::events::EVENT_RING_VERSION)
         };
-        sr.events = Some(SurfaceEvents { ring_cap: ring, _mapped: mapped, producer, wake: events, ring_version: negotiated });
+        let _notices = [watch_gone(ring.cap()), watch_gone(events.cap())];
+        sr.events = Some(SurfaceEvents { _notices, ring_cap: ring, _mapped: mapped, producer, wake: events, ring_version: negotiated });
         self.core.set_ring_version(sid, negotiated);
         let configure = self.core.configure_for(sid).ok_or(SurfError::Closed)?;
         Ok(AttachEventsReply { configure, ring_version: negotiated })
@@ -1503,6 +1520,10 @@ impl Events for CompositorService {
         }
         if bits & SIG_INPUT_DATA != 0 {
             self.drain_inputs();
+        }
+        if bits & SIG_SURFACE_GONE != 0 {
+            // Reaps it, and draws what was under it.
+            self.flush_outputs();
         }
     }
 

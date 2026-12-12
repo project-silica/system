@@ -519,6 +519,36 @@ impl Tests {
         outcome
     }
 
+    /// A program's memory is its budget less what its objects take: the
+    /// part of the block its tables, stack and image are carved from that
+    /// they leave over is its own too. An 8 MiB program with a 1 MiB stack
+    /// starts with at least 6 MiB to allocate. Before, the objects block
+    /// was rounded up to twice their size and what they left was never
+    /// handed out: this program had 4 MiB, and Servo (512 MiB, a 91 MB
+    /// image) 256 MiB of its 512, and ran out on its first real web page.
+    fn a_program_gets_what_its_objects_leave(&mut self) -> Outcome {
+        const BITS: u8 = 23;
+        let sched = self.time_on(0)?;
+        self.next_id += 1;
+        let id = self.next_id;
+        let place = self.children.iter_mut().find(|c| c.is_none()).ok_or("a test starts too many programs")?;
+        let prog = Program {
+            args: [BLOCKS, 16, 17, 6 << 20, 0, 0, 0, 0],
+            sched: Some(sched),
+            mem_bits: BITS,
+            stack_bits: 20,
+            ..Program::new(self.stress, id)
+        };
+        let child = spawn(&self.root.parent, &prog).map_err(|_| "the program did not start")?;
+        *place = Some(child);
+        match self.next_exit(60 * SECOND)? {
+            (who, 0) if who == id => Ok(()),
+            (who, 4) if who == id => Err("a program did not get the memory its objects leave over"),
+            (who, _) if who == id => Err("a program could not allocate all of its memory"),
+            _ => Err("something other than the block program ended"),
+        }
+    }
+
     fn failed_spawn_returns_grants(&mut self) -> Outcome {
         let endpoint = self.endpoint()?;
         let memory = self.object(ObjectType::Untyped, 12)?;
@@ -677,7 +707,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     };
     let mut failed = false;
     type Test = fn(&mut Tests) -> Outcome;
-    let tests: [(&str, Test); 16] = [
+    let tests: [(&str, Test); 17] = [
         ("lent_memory_taken_back_any_number_of_times", Tests::lent_memory_taken_back_any_number_of_times),
         ("memory_freed_at_one_size_serves_another", Tests::heap_churn),
         ("blocks_given_back_serve_any_size", Tests::blocks_given_back_serve_any_size),
@@ -686,6 +716,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         ("time_reader_survives_its_writer", Tests::abandoned_time_page),
         ("failed_spawn_returns_grants", Tests::failed_spawn_returns_grants),
         ("a_program_starts_from_memory_in_pieces", Tests::a_program_starts_from_memory_in_pieces),
+        ("a_program_gets_what_its_objects_leave", Tests::a_program_gets_what_its_objects_leave),
         ("a_million_round_trips_on_one_processor", |t| t.round_trips(1, 1_000_000, |_| (1, 1))),
         ("a_million_round_trips_across_processors", |t| t.round_trips(1, 1_000_000, |_| (1, 2))),
         ("four_pairs_on_eight_processors", |t| t.round_trips(4, 250_000, |i| (2 * i, 2 * i + 1))),

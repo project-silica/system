@@ -322,6 +322,7 @@ fn run() -> Result<(), String> {
     // -----------------------------------------------------------------------
     check_double_buffer(&mut comp, primary)?;
     check_buffer_let_go(&mut comp, primary)?;
+    check_window_goes_with_client(&mut comp, &timer)?;
     println!("TEST desktop.double_buffer PASS");
 
     // -----------------------------------------------------------------------
@@ -712,6 +713,52 @@ fn check_buffer_let_go(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
     let _ = surf.request_action(Tile::Floating, true);
     println!("desktopcheck: a window whose client let go of a buffer stays (blue={blue}) and is maximized to {w}x{h}");
     Ok(())
+}
+
+/// A window goes when its client does, at once: the compositor is told by
+/// the kernel that the client's event ring went (`cap_notice`), with
+/// nothing else on the desktop to make it look. Before, it looked only when
+/// it next drew a frame or was called, so a crashed app's window stayed on
+/// a still desktop beside the one its restart opened (Servo, 2026-12-11).
+fn check_window_goes_with_client(comp: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
+    const TITLE: &str = "Gone check";
+    let created = comp
+        .create_surface(TITLE, "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE)
+        .map_err(|e| format!("create_surface: {e:?}"))?;
+    let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
+    let ring_mem = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
+    let note = new_note()?;
+    let att = surf
+        .attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, EVENT_RING_VERSION)
+        .map_err(|e| format!("attach_events: {e:?}"))?;
+    surf.ack_configure(att.configure.serial).map_err(|e| format!("ack_configure: {e:?}"))?;
+    let frame = SharedMemory::new(scanout_bits(DBUF_SIDE, DBUF_SIDE)?).map_err(|e| format!("frame alloc: {e:?}"))?;
+    fill_frame(&frame, RED);
+    surf.attach(lend(frame.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
+    let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
+    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit: {e:?}"))?;
+    let shown = |comp: &mut CompositorClient| -> Result<bool, String> {
+        Ok(collect_a11y_tree(comp)?.0.iter().any(|n| n.role == Role::Window && n.name == TITLE))
+    };
+    if !shown(comp)? {
+        return Err(format!("the window '{TITLE}' is not in the a11y tree"));
+    }
+    // The client ends: what it lent goes with it.
+    drop(ring_mem);
+    drop(note);
+    drop(frame);
+    let t0 = silica_rt::clock().now();
+    let deadline = t0.saturating_add(2 * SECOND);
+    loop {
+        if !shown(comp)? {
+            println!("desktopcheck: a window went with its client in {} ms", (silica_rt::clock().now() - t0) / MILLI);
+            return Ok(());
+        }
+        if silica_rt::clock().now() >= deadline {
+            return Err(format!("the window '{TITLE}' stayed 2 s after its client went"));
+        }
+        sleep_ns(timer, 20 * MILLI);
+    }
 }
 
 fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), String> {

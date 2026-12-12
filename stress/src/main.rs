@@ -83,7 +83,7 @@ fn main(info: &'static ProcessInfo) -> i64 {
         }
         BORROWER => borrower(info.args[1], info.args[2] as u8),
         CHURN => churn(info.args[1], info.args[2] as usize),
-        BLOCKS => blocks(info.args[1] as u8, info.args[2] as u8, info.args[3]),
+        BLOCKS => blocks(info, info.args[1] as u8, info.args[2] as u8, info.args[3]),
         CACHE => cache(info.args[1], info.args[2] != 0),
         ONE_CALL => match sys::call(grant, MsgInfo::new(PING, 1), [41, 0, 0, 0]) {
             Ok(_) => 0,
@@ -284,7 +284,7 @@ fn churn(rounds: u64, bytes: usize) -> i64 {
 }
 
 /// See `BLOCKS` in the module's documentation.
-fn blocks(small: u8, large: u8, least: u64) -> i64 {
+fn blocks(info: &ProcessInfo, small: u8, large: u8, least: u64) -> i64 {
     use silica_rt::mem;
     let mut held: [Option<sys::Cap>; 512] = [None; 512];
     let take = |bits: u8, held: &mut [Option<sys::Cap>; 512]| {
@@ -343,8 +343,16 @@ fn blocks(small: u8, large: u8, least: u64) -> i64 {
     let (small_bytes, large_bytes) = ((n as u64) << small, (m as u64) << large);
     println!("stress blocks: {n} of 2^{small} bytes taken and given back, then {m} of 2^{large}");
     // The large blocks hold what the small did, but for what the program's
-    // own heap and the alignment of the large ones take.
-    if n == 0 || m == 0 || large_bytes + (1u64 << large) < small_bytes { 1 } else { 0 }
+    // own heap and the alignment of the large ones take, and the pieces of
+    // its memory smaller than a large block (what its objects left of
+    // theirs), which serve small ones only.
+    let pieces: u64 = (info.untyped_more..info.untyped_more + info.untyped_extra)
+        .filter(|_| info.untyped_more != 0)
+        .filter_map(|slot| sys::inspect_slot(slots::SPACE, slot).ok().flatten())
+        .filter(|s| s.ty == ObjectType::Untyped && s.bits < large)
+        .map(|s| 1u64 << s.bits)
+        .sum();
+    if n == 0 || m == 0 || large_bytes + (1u64 << large) + pieces < small_bytes { 1 } else { 0 }
 }
 
 /// See `CACHE` in the module's documentation.

@@ -685,6 +685,29 @@ fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     Err(Error::NoMemory)
 }
 
+/// Where the next object of `2^bits` bytes ends, carved after `mark` in an
+/// Untyped: the kernel places it at `mark` rounded up to its size.
+fn carve(mark: u64, bits: u8) -> u64 {
+    let size = 1u64 << bits;
+    mark.next_multiple_of(size) + size
+}
+
+/// The Untypeds, largest alignment first from `mark`, that cover what is
+/// left of a block of `2^bits` bytes whose objects end at `mark`: each the
+/// largest that is aligned where it starts and fits, so none is lost to
+/// alignment but what lies below the first page boundary.
+fn leftover(mark: u64, bits: u8) -> Vec<u8> {
+    let end = 1u64 << bits;
+    let mut at = mark.next_multiple_of(1 << 12);
+    let mut rest = Vec::new();
+    while at < end {
+        let k = (at.trailing_zeros() as u8).min(63 - (end - at).leading_zeros() as u8).min(bits - 1);
+        rest.push(k);
+        at += 1 << k;
+    }
+    rest
+}
+
 /// Return a budget [`budget`] gave (revoking what was made from it).
 ///
 /// # Safety
@@ -711,20 +734,37 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         return Err(SpawnError::TooMany);
     }
     let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-    // The quarter more first, where it wastes nothing: at the block's start.
+    // Where the kernel carves next in the objects block (`carved`), so that
+    // what the objects leave of it is the child's too (`leftover`). The
+    // kernel places each object at the mark rounded up to its size, and
+    // memory below the mark is not carved again: so the objects are made
+    // largest first, which leaves no gap between them (made smallest first,
+    // a 1 MiB stack after 130 KiB of tables lost the 870 KiB below it).
+    let mark = core::cell::Cell::new(0u64);
+    let carved = |bits: u8| mark.set(carve(mark.get(), bits));
+    let storage = |ty: ObjectType, bits: u8| ty.storage_bits(bits.into()).map_err(SpawnError::Kernel);
+    // The quarter more first, the largest: at the block's start.
     if prog.more {
         sys::retype(c.objects, ObjectType::Untyped, mem_bits - 2, p.space, tmp.0, 1)?;
+        carved(mem_bits - 2);
     }
-    sys::retype(c.objects, ObjectType::CapSpace, space_bits, p.space, c.space.0, 1)?;
+    // Then its CapSpace, address space and stack, largest first. The stack
+    // waits in a working slot for the address space it is mapped in.
+    let mut first =
+        [(storage(ObjectType::CapSpace, space_bits)?, 0u8), (storage(ObjectType::AddressSpace, aspace_bits)?, 1), (stack_bits, 2)];
+    first.sort_by_key(|&(bits, _)| core::cmp::Reverse(bits));
+    for (bits, which) in first {
+        match which {
+            0 => sys::retype(c.objects, ObjectType::CapSpace, space_bits, p.space, c.space.0, 1)?,
+            1 if isolated => sys::retype_isolated_space(c.objects, aspace_bits, p.space, c.aspace.0)?,
+            1 => sys::retype(c.objects, ObjectType::AddressSpace, aspace_bits, p.space, c.aspace.0, 1)?,
+            _ => sys::retype(c.objects, ObjectType::Frame, stack_bits, p.space, own2.0, 1)?,
+        }
+        carved(bits);
+    }
     if prog.more {
         sys::cap_move(c.space, slots::FIRST_GRANT + grants.len() as u64, tmp)?;
     }
-    if isolated {
-        sys::retype_isolated_space(c.objects, aspace_bits, p.space, c.aspace.0)?;
-    } else {
-        sys::retype(c.objects, ObjectType::AddressSpace, aspace_bits, p.space, c.aspace.0, 1)?;
-    }
-    sys::retype(c.objects, ObjectType::Thread, 0, p.space, c.thread.0, 1)?;
 
     // A frame of `bits`, optionally filled via the parent's scratch mapping,
     // mapped at `vaddr` in the child, its capability left in the child's
@@ -733,6 +773,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     let place =
         |bits: u8, vaddr: usize, rights: Rights, slot: Option<u64>, fill: Option<&mut dyn FnMut(usize)>| -> Result<(), SpawnError> {
             sys::retype(c.objects, ObjectType::Frame, bits, p.space, tmp.0, 1)?;
+            carved(bits);
             if let Some(fill) = fill {
                 sys::map(p.aspace, tmp, p.scratch, rw)?;
                 fill(p.scratch);
@@ -776,7 +817,9 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
                 return Err(e.into());
             }
         }
-        for wc in &prep.writable {
+        let mut writable: Vec<_> = prep.writable.iter().collect();
+        writable.sort_by_key(|w| core::cmp::Reverse(w.bits));
+        for wc in writable {
             if !wc.data.is_empty() {
                 place(
                     wc.bits,
@@ -794,40 +837,54 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         prep.entry
     } else {
         let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
-        for (seg, &(start, end)) in elf.segments().zip(&pages[..page_count]) {
+        // Cover each segment's [start, end) with frames: the largest power
+        // of two that fits what is left, up to 1 MiB each; made largest
+        // first (see `mark`), each where it is mapped whatever the order.
+        let segments: Vec<_> = elf.segments().zip(&pages[..page_count]).collect();
+        let mut frames = Vec::new();
+        for (i, &(_, &(start, end))) in segments.iter().enumerate() {
+            let mut at = start;
+            while at < end {
+                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
+                frames.push((bits, at, i));
+                at += 1u64 << bits;
+            }
+        }
+        frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
+        for (bits, at, i) in frames {
+            let seg = &segments[i].0;
             let rights = Rights(
                 Rights::READ.0
                     | if seg.flags & PF_W != 0 { Rights::WRITE.0 } else { 0 }
                     | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
             );
-            // Cover [start, end) with frames: the largest power of two that
-            // fits what is left, up to 1 MiB each.
-            let mut at = start;
-            while at < end {
-                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
-                let size = 1u64 << bits;
-                let from = at.max(seg.vaddr);
-                let off = (from - seg.vaddr) as usize;
-                if off < seg.data.len() {
-                    let n = (seg.data.len() - off).min((at + size - from) as usize);
-                    place(
-                        bits,
-                        at as usize,
-                        rights,
-                        None,
-                        Some(&mut |mapped| {
-                            copy(&seg.data[off..off + n], mapped + (from - at) as usize);
-                        }),
-                    )?;
-                } else {
-                    place(bits, at as usize, rights, None, None)?;
-                }
-                at += size;
+            let size = 1u64 << bits;
+            let from = at.max(seg.vaddr);
+            let off = (from - seg.vaddr) as usize;
+            if off < seg.data.len() {
+                let n = (seg.data.len() - off).min((at + size - from) as usize);
+                place(
+                    bits,
+                    at as usize,
+                    rights,
+                    None,
+                    Some(&mut |mapped| {
+                        copy(&seg.data[off..off + n], mapped + (from - at) as usize);
+                    }),
+                )?;
+            } else {
+                place(bits, at as usize, rights, None, None)?;
             }
         }
         elf.entry as usize
     };
-    place(stack_bits, STACK_VADDR, rw, None, None)?;
+    // The stack, made first, mapped now that the address space has its image.
+    sys::map(c.aspace, own2, STACK_VADDR, rw)?;
+    let stack_slot = next_slot.replace(next_slot.get() + 1);
+    if stack_slot >= 1 << space_bits {
+        return Err(SpawnError::TooMany);
+    }
+    sys::cap_move(c.space, stack_slot, own2)?;
     // The record itself takes the next slot.
     let first_free = next_slot.get();
     // Its own memory: each block of the rest of its budget as two
@@ -835,7 +892,16 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     // first in `slots::UNTYPED` and the others in the slots after the
     // record, largest first.
     let sources = 2 * c.pieces.len() as u64;
-    if first_free + sources >= 1 << space_bits {
+    // And what the objects leave of their block, after the start-up record,
+    // thread and IPC buffer still to come, in the slots after those: the same
+    // Untypeds the child adds as its own memory, as many as it reads.
+    let thread_bits = storage(ObjectType::Thread, 0)?;
+    let mut rest = leftover(carve(carve(carve(mark.get(), 12), thread_bits), sys::IPC_BUFFER_BITS), c.objects_bits);
+    let more = sources.max(1) - 1;
+    rest.truncate(silica_rt::UNTYPED_EXTRA_MAX.saturating_sub(more) as usize);
+    let extra = rest.len() as u64;
+    let rest_at = first_free + 1 + more;
+    if rest_at + extra >= 1 << space_bits {
         return Err(SpawnError::TooMany);
     }
     let own_bits = c.pieces.first().map_or(0, |&(_, bits)| bits - 1);
@@ -843,15 +909,15 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         magic: PROCESS_MAGIC,
         ipc_buffer: IPC_VADDR as u64,
         capspace_slots: 1 << space_bits,
-        first_free_slot: first_free + sources,
+        first_free_slot: rest_at + extra,
         untyped_bits: own_bits as u64,
         grants: granted,
         cpus: p.cpus,
         clock: p.clock,
         args,
         says_serving: prog.says_serving.is_some() as u64,
-        untyped_more: if sources > 1 { first_free + 1 } else { 0 },
-        untyped_extra: sources.saturating_sub(1),
+        untyped_more: if more + extra > 0 { first_free + 1 } else { 0 },
+        untyped_extra: more + extra,
     };
     // The program's own page, read-write: the runtime takes the seed of its
     // random number generator from it and overwrites it (`silica_rt::random`).
@@ -880,6 +946,8 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         }
     }
 
+    // The thread, the smallest object, last but for its IPC buffer.
+    sys::retype(c.objects, ObjectType::Thread, 0, p.space, c.thread.0, 1)?;
     // The IPC buffer and (optional) badged fault endpoint: configure the
     // thread in one call while both capabilities are in the parent's slots.
     sys::retype(c.objects, ObjectType::Frame, sys::IPC_BUFFER_BITS, p.space, tmp.0, 1)?;
@@ -903,6 +971,17 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         configured?;
     }
     sys::cap_move(c.space, slots::IPC_BUFFER.0, tmp)?;
+    // The objects are all made: the rest of their block is the child's. Each
+    // piece is carved where `leftover` says, aligned to its size; were the
+    // kernel's mark past where `carve` reckons, a piece that no longer fits
+    // is left out, and its slot empty (which the child skips).
+    for (i, &bits) in rest.iter().enumerate() {
+        match sys::retype(c.objects, ObjectType::Untyped, bits, p.space, tmp.0, 1) {
+            Ok(()) => sys::cap_move(c.space, rest_at + i as u64, tmp)?,
+            Err(Error::NoMemory) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 
     // What every program starts with, then what this one was granted.
     sys::cap_duplicate(c.space, slots::THREAD.0, c.thread, Rights::ALL, 0)?;
@@ -1139,6 +1218,39 @@ mod tests {
         assert!(check_image(&image(&many[..MAX_SEGMENTS])).is_ok());
         // Not ELF at all.
         assert_eq!(check_image(b"not a program\n"), Err(SpawnError::Image(ElfError::NotElf)));
+    }
+
+    /// What objects leave of their block is covered whole by aligned
+    /// Untypeds, each placed where the kernel would carve it.
+    #[test]
+    fn the_leftover_of_an_objects_block_is_covered_whole() {
+        for bits in [13u8, 20, 24, 28] {
+            for mark in [1u64, 4096, 4097, 100 << 20, (1 << (bits - 1)) + 12345, (1 << bits) - 4096, 1 << bits] {
+                let mark = mark.min(1 << bits);
+                let mut at = mark.next_multiple_of(4096);
+                let mut covered = 0u64;
+                for k in leftover(mark, bits) {
+                    assert!(k < bits, "a piece as large as its block");
+                    // Placed where the kernel carves it: at the mark, rounded up to its size.
+                    assert_eq!(at.next_multiple_of(1 << k), at, "piece 2^{k} at {at:#x} is not aligned");
+                    at = carve(at, k);
+                    covered += 1 << k;
+                }
+                assert_eq!(at.max(mark.next_multiple_of(4096)), 1 << bits, "block 2^{bits} from {mark:#x}: not covered to its end");
+                assert_eq!(covered, (1u64 << bits).saturating_sub(mark.next_multiple_of(4096)));
+                assert!(leftover(mark, bits).len() <= 2 * (bits as usize - 12), "too many pieces");
+            }
+        }
+        // Servo's case: a 256 MiB block whose objects end past 100 MB.
+        let rest: u64 = leftover(100 << 20, 28).iter().map(|&k| 1u64 << k).sum();
+        assert_eq!(rest, (256 << 20) - (100 << 20));
+    }
+
+    #[test]
+    fn carve_places_an_object_at_the_mark_rounded_to_its_size() {
+        assert_eq!(carve(0, 12), 4096);
+        assert_eq!(carve(4096, 13), 16384);
+        assert_eq!(carve(5000, 12), 12288);
     }
 
     #[test]

@@ -677,6 +677,19 @@ impl SessionCore {
         rec.should_run && self.state == State::Active
     }
 
+    /// Stop restarting built-in `app_id`: it crashed again soon after each
+    /// start ([`keeps_crashing`]). It stays closed until launched again.
+    pub fn give_up_app(&mut self, app_id: AppId) {
+        self.apps[app_id.index()].should_run = false;
+    }
+
+    /// Stop restarting package app `app_id`, as [`SessionCore::give_up_app`].
+    pub fn give_up_pkg_app(&mut self, app_id: &str) {
+        if let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == app_id) {
+            rec.should_run = false;
+        }
+    }
+
     /// Record that third-party package app `app_id` exited (cleanly or crashed).
     pub fn on_pkg_app_exited(&mut self, app_id: &str, crashed: bool) -> bool {
         self.grants.retain(|g| g.app.as_str() != app_id);
@@ -839,6 +852,16 @@ pub fn decode_state(input: &str) -> WorkspaceState {
         }
     }
     out
+}
+
+/// Whether an app that has crashed `streak` times in a row, each soon after
+/// it started (`silica_proc::Restarts::streak`), is left closed rather than
+/// started again: it is restarted once, so a passing failure costs the user
+/// nothing, and not twice, so one that fails the same way each time does not
+/// open and close its window over and over (Servo out of memory on its
+/// first web page, 2026-12-11: started six times in a row, without end).
+pub fn keeps_crashing(streak: u32) -> bool {
+    streak > 1
 }
 
 /// Split a launch specification such as `"settings:audio"` into `(base_app_id, optional_sub_arg)`.
@@ -1352,6 +1375,20 @@ caps = ["ui", "session:observe", "dir:notes:rw"]
         assert!(!core.on_pkg_app_exited("notepad", false));
         assert!(!core.pkg_app("notepad").unwrap().should_run);
         assert_eq!(core.active_grant_count(), 0);
+
+        // An app that crashes again soon after its restart is left closed
+        // until launched again, and a launch starts it.
+        assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), true)));
+        core.on_pkg_app_spawned("notepad", &labels);
+        assert!(core.on_pkg_app_exited("notepad", true));
+        assert!(!keeps_crashing(1), "the first crash in a row is restarted");
+        core.on_pkg_app_spawned("notepad", &labels);
+        assert!(core.on_pkg_app_exited("notepad", true));
+        assert!(keeps_crashing(2), "the second crash in a row is not");
+        core.give_up_pkg_app("notepad");
+        assert!(!core.pkg_app("notepad").unwrap().should_run);
+        assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), true)));
+        assert!(core.pkg_app("notepad").unwrap().should_run);
     }
 
     #[test]
