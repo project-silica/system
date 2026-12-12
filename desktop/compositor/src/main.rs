@@ -66,7 +66,7 @@ const BADGE_SURFACE_ID_MASK: u64 = 0xFFFF_FFFF;
 /// Maximum simultaneous `Class::Input` devices connected at once.
 const MAX_INPUT_DEVICES: usize = 8;
 /// Maximum surface width/height accepted from untrusted clients.
-const MAX_SURFACE_DIM: u32 = 4096;
+use silica_protocols::ui::MAX_SURFACE_DIM;
 /// Maximum A11y child nodes pulled from a single client surface per snapshot.
 const MAX_APP_A11Y_NODES: usize = 128;
 
@@ -975,6 +975,8 @@ impl comp_proto::Server<Handle> for CompositorService {
         role: SurfaceRole,
         width: u32,
         height: u32,
+        min_width: u32,
+        min_height: u32,
     ) -> Result<CreateSurfaceReply<Handle>, CompError> {
         self.reap_revoked_surfaces();
         if self.surfaces.len() >= MAX_SURFACES {
@@ -989,7 +991,8 @@ impl comp_proto::Server<Handle> for CompositorService {
         }
         let w = width.clamp(1, MAX_SURFACE_DIM);
         let h = height.clamp(1, MAX_SURFACE_DIM);
-        let surface_id = self.core.create_surface(title, app_id, role, w, h).ok_or(CompError::TooManySurfaces)?;
+        let min = (min_width.min(MAX_SURFACE_DIM), min_height.min(MAX_SURFACE_DIM));
+        let surface_id = self.core.create_surface_with_min(title, app_id, role, w, h, min).ok_or(CompError::TooManySurfaces)?;
         self.surfaces.push(SurfaceRuntime {
             id: surface_id,
             pixels: SurfaceBuffers::new(),
@@ -1212,6 +1215,9 @@ impl surface::Server<Handle> for CompositorService {
         if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM || stride < width || stride > MAX_SURFACE_DIM {
             return Err(SurfError::InvalidSize);
         }
+        // Only the size the compositor configured (and the client acknowledged):
+        // refused before anything changes, so the buffers on screen stay.
+        self.core.check_attach(sid, width, height)?;
         let bits = lent_frame_bits(&pixels, stride, height)?;
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
@@ -1221,9 +1227,7 @@ impl surface::Server<Handle> for CompositorService {
         sr.pixels = SurfaceBuffers::new();
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
         sr.pixels.attach(SurfacePixels { frame: pixels, mapped, width, height, stride });
-        if !self.core.attach_surface(sid, width, height, stride) {
-            return Err(SurfError::Closed);
-        }
+        self.core.attach_surface(sid, width, height, stride)?;
         Ok(AttachReply {})
     }
 
@@ -1323,6 +1327,7 @@ impl surface::Server<Handle> for CompositorService {
             ring_version.min(silica_protocols::ui::events::EVENT_RING_VERSION)
         };
         sr.events = Some(SurfaceEvents { ring_cap: ring, _mapped: mapped, producer, wake: events, ring_version: negotiated });
+        self.core.set_ring_version(sid, negotiated);
         let configure = self.core.configure_for(sid).ok_or(SurfError::Closed)?;
         Ok(AttachEventsReply { configure, ring_version: negotiated })
     }

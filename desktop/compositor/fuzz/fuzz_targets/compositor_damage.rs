@@ -252,12 +252,30 @@ fuzz_target!(|data: &[u8]| {
                 assert!(core.windows().len() <= MAX_SURFACES);
             }
             1 => {
-                // Attach surface buffer with arbitrary dimensions/stride.
+                // Attach a buffer: as an honest client (acknowledge the latest
+                // configure, lend its size), with a hostile serial, or with an
+                // arbitrary size. Only acknowledged sizes may ever stick.
                 if let Some(&sid) = surface_ids.get((cur.u8().unwrap_or(0) as usize) % surface_ids.len().max(1)) {
-                    let w = u32::from(cur.u16()).min(2048);
-                    let h = u32::from(cur.u16()).min(2048);
-                    let stride = u32::from(cur.u16()).max(w);
-                    let _ = core.attach_surface(sid, w, h, stride);
+                    let mode = cur.u8().unwrap_or(0) % 3;
+                    let (w, h, stride) = match (mode, core.configure_for(sid)) {
+                        (0, Some(cfg)) => {
+                            let _ = core.ack_configure(sid, cfg.serial);
+                            (cfg.width, cfg.height, cfg.width)
+                        }
+                        (1, Some(cfg)) => {
+                            let _ = core.ack_configure(sid, u64::from(cur.u16()));
+                            (cfg.width, cfg.height, cfg.width)
+                        }
+                        _ => {
+                            let w = u32::from(cur.u16()).min(2048);
+                            let h = u32::from(cur.u16()).min(2048);
+                            (w, h, u32::from(cur.u16()).max(w))
+                        }
+                    };
+                    if core.attach_surface(sid, w, h, stride).is_ok() {
+                        let win = core.window(sid).expect("attached surface exists");
+                        assert!(win.acked_size == Some((w, h)) || (win.ring_v1 && win.configured_size() == (w, h)));
+                    }
                 }
             }
             2 => {
@@ -288,7 +306,7 @@ fuzz_target!(|data: &[u8]| {
                     let app = app_id_from_byte(cur.u8().unwrap_or(0));
                     let _ = core.set_surface_title(sid, app, app);
                     if let Some(cfg) = core.configure_for(sid) {
-                        assert!(core.ack_configure(sid, cfg.serial));
+                        assert_eq!(core.ack_configure(sid, cfg.serial), Ok(()), "the latest configure is always acknowledgeable");
                     }
                 }
             }

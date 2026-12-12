@@ -43,8 +43,14 @@ struct World {
     fail: Option<TransportError>,
     /// Size of the first configure.
     configure: (u32, u32),
-    /// Sizes `attach` refuses above.
-    max: Option<(u32, u32)>,
+    /// Configures sent `(serial, width, height)`; `attach` accepts only the
+    /// size of the one last acknowledged, as the compositor does.
+    sent: Vec<(u64, u32, u32)>,
+    acked_size: Option<(u32, u32)>,
+    /// Pixel memory above this size exponent cannot be had (`None`: any).
+    pixel_bits_limit: Option<u8>,
+    /// The minimum `create_surface` carried.
+    created_min: Option<(u32, u32)>,
     /// The event ring the client lent.
     ring: Option<Mmio>,
     /// Sizes attached, in order.
@@ -155,6 +161,9 @@ impl Platform for Mock {
         Some(MockCap::Ring(*mem))
     }
     fn pixels(bits: u8) -> Option<Pixels> {
+        if world(|w| w.pixel_bits_limit.is_some_and(|limit| bits > limit)) {
+            return None;
+        }
         Some(Pixels(vec![0; (1usize << bits) / 4]))
     }
     fn lend_pixels(mem: &Pixels) -> Option<MockCap> {
@@ -174,7 +183,7 @@ fn mem_of(cap: &MockCap) -> usize {
 
 impl surface::Server<MockCap> for World {
     fn attach(&mut self, pixels: MockCap, width: u32, height: u32, _stride: u32) -> Result<surface::AttachReply, surface::Error> {
-        if self.max.is_some_and(|(mw, mh)| width > mw || height > mh) {
+        if self.acked_size != Some((width, height)) {
             return Err(surface::Error::InvalidSize);
         }
         self.attached.push((width, height));
@@ -211,12 +220,15 @@ impl surface::Server<MockCap> for World {
         let MockCap::Ring(region) = ring else { return Err(surface::Error::BadMemory) };
         self.ring = Some(region);
         let (width, height) = self.configure;
+        self.sent.push((7, width, height));
         let configure =
             Configure { serial: 7, width, height, scale_pct: 100, focused: true, dark_theme: false, tile: Tile::Floating, closed: false };
         let negotiated = if ring_version == 0 { 1 } else { ring_version.min(EVENT_RING_VERSION) };
         Ok(surface::AttachEventsReply { configure, ring_version: negotiated })
     }
     fn ack_configure(&mut self, serial: u64) -> Result<surface::AckConfigureReply, surface::Error> {
+        let &(_, w, h) = self.sent.iter().find(|c| c.0 == serial).ok_or(surface::Error::Outside)?;
+        self.acked_size = Some((w, h));
         self.acked.push(serial);
         Ok(surface::AckConfigureReply {})
     }
@@ -250,7 +262,10 @@ impl compositor::Server<MockCap> for World {
         _: SurfaceRole,
         _: u32,
         _: u32,
+        min_width: u32,
+        min_height: u32,
     ) -> Result<compositor::CreateSurfaceReply<MockCap>, compositor::Error> {
+        self.created_min = Some((min_width, min_height));
         Ok(compositor::CreateSurfaceReply { surface: MockCap::Plain("Endpoint"), surface_id: 1 })
     }
     fn displays<'a>(&'a mut self) -> compositor::DisplaysReply<'a> {
@@ -329,6 +344,12 @@ fn send(ev: UiEvent) {
     p.push(&ev.encode()).expect("room");
 }
 
+/// Queue a configure the compositor remembers (so it can be acknowledged).
+fn send_configure(width: u32, height: u32, flags: u32, serial: u32, scale_pct: u16) {
+    world(|w| w.sent.push((u64::from(serial), width, height)));
+    send(UiEvent::Configure { width, height, flags, serial, scale_pct });
+}
+
 fn drawing_addr(s: &mut Surface<Mock>) -> usize {
     s.frame().map(|(words, _, _)| words.as_ptr() as usize).expect("connected")
 }
@@ -356,7 +377,7 @@ fn frames_are_drawn_into_the_buffer_not_on_screen() {
 #[test]
 fn a_compositor_that_exits_mid_resize_is_reported_not_waited_for() {
     let mut s = connected();
-    send(UiEvent::Configure { width: 1024, height: 768, flags: 1, serial: 8, scale_pct: 100 });
+    send_configure(1024, 768, 1, 8, 100);
     world(|w| w.fail = Some(TransportError::PeerGone));
     let mut out = Vec::new();
     s.poll_events(&mut out);
@@ -382,14 +403,52 @@ fn a_revoked_surface_is_reported_as_revoked() {
 }
 
 #[test]
-fn a_refused_size_keeps_the_old_one() {
+fn without_memory_for_a_configured_size_the_acknowledged_one_stays() {
     let mut s = connected();
-    world(|w| w.max = Some((900, 700)));
-    assert!(!s.resize(1600, 1200));
+    // 800x600 fits in 2^21 bytes; 1600x1200 needs 2^23, which cannot be had.
+    world(|w| w.pixel_bits_limit = Some(21));
+    send_configure(1600, 1200, 1, 8, 100);
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
     assert!(s.is_connected());
     assert_eq!((s.width(), s.height()), (800, 600));
-    assert_eq!(world(|w| w.attached.last().copied()), Some((800, 600)), "the old size lent again");
+    assert_eq!(world(|w| w.acked.clone()), [7], "a size it cannot lend is not acknowledged");
+    assert_eq!(world(|w| w.attached.last().copied()), Some((800, 600)), "the acknowledged size lent again");
+    assert_eq!(out, [UiEvent::Configure { width: 800, height: 600, flags: 1, serial: 8, scale_pct: 100 }]);
     assert!(drawing_addr(&mut s) != 0);
+
+    // Memory back: the next configure is followed.
+    world(|w| w.pixel_bits_limit = None);
+    send_configure(1600, 1200, 1, 9, 100);
+    s.poll_events(&mut out);
+    assert_eq!((s.width(), s.height()), (1600, 1200));
+    assert_eq!(world(|w| w.acked.clone()), [7, 9]);
+}
+
+#[test]
+fn the_compositor_is_told_the_minimum_and_its_configure_is_followed() {
+    let mut s = connected();
+    assert_eq!(world(|w| w.created_min), Some((100, 80)), "the minimum goes to the compositor");
+    // Tiled on a small screen: below the minimum, and still the size to draw.
+    send_configure(60, 40, 0b10, 9, 200);
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    assert_eq!(out, [UiEvent::Configure { width: 60, height: 40, flags: 0b10, serial: 9, scale_pct: 200 }]);
+    assert_eq!((s.width(), s.height(), s.scale_pct()), (60, 40, 200));
+    assert_eq!(world(|w| w.attached.last().copied()), Some((60, 40)));
+    assert_eq!(world(|w| w.acked.clone()), [7, 9]);
+    assert!(!s.focused());
+    assert!(s.dark_theme());
+}
+
+#[test]
+fn an_unchanged_size_is_still_acknowledged() {
+    let mut s = connected();
+    send_configure(800, 600, 0b1, 8, 100);
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    assert_eq!(world(|w| w.acked.clone()), [7, 8]);
+    assert_eq!(world(|w| w.attached.clone()), [(800, 600)], "no new buffers for the same size");
 }
 
 #[test]
@@ -409,20 +468,6 @@ fn a_ring_announcing_more_than_it_holds_is_skipped_not_trusted() {
     send(UiEvent::Theme { dark: true });
     s.poll_events(&mut out);
     assert_eq!(out, [UiEvent::Theme { dark: true }]);
-    assert!(s.dark_theme());
-}
-
-#[test]
-fn configure_events_carry_the_size_actually_attached() {
-    let mut s = connected();
-    send(UiEvent::Configure { width: 20, height: 20, flags: 0b10, serial: 9, scale_pct: 200 });
-    let mut out = Vec::new();
-    s.poll_events(&mut out);
-    // Below the minimum: raised to it, and the application is told so.
-    assert_eq!(out, [UiEvent::Configure { width: 100, height: 80, flags: 0b10, serial: 9, scale_pct: 200 }]);
-    assert_eq!((s.width(), s.height(), s.scale_pct()), (100, 80, 200));
-    assert_eq!(world(|w| w.acked.clone()), [7, 9]);
-    assert!(!s.focused());
     assert!(s.dark_theme());
 }
 

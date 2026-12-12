@@ -26,10 +26,10 @@ use crate::platform::{Grant, Platform};
 use silica_ui::a11y::A11yTree;
 use silica_ui::gamma::Canvas;
 
-/// Maximum surface width in pixels (fits within bounded Untyped RAM).
-pub const MAX_SURFACE_WIDTH: u32 = 3840;
-/// Maximum surface height in pixels.
-pub const MAX_SURFACE_HEIGHT: u32 = 2160;
+/// Largest surface width the compositor configures or accepts, in pixels.
+pub const MAX_SURFACE_WIDTH: u32 = silica_protocols::ui::MAX_SURFACE_DIM;
+/// Largest surface height the compositor configures or accepts, in pixels.
+pub const MAX_SURFACE_HEIGHT: u32 = silica_protocols::ui::MAX_SURFACE_DIM;
 
 /// Notification bit on `slots::EVENTS` that `sessiond` raises when a new compositor is up.
 pub const SIG_COMPOSITOR_RESTART: u64 = 1 << 0;
@@ -112,9 +112,12 @@ pub struct SurfaceSpec {
     pub app_id: String,
     /// Compositor surface role.
     pub role: SurfaceRole,
-    /// Smallest size the application lays out; configures below it are raised to it.
+    /// Smallest width the application lays out in, told to the compositor:
+    /// a floating window is never configured narrower. Maximized and tiled
+    /// windows follow the screen and may be smaller on a small one; the
+    /// application then lays out in the size it is configured to.
     pub min_width: u32,
-    /// Smallest height the application lays out.
+    /// Smallest height the application lays out in (see `min_width`).
     pub min_height: u32,
     /// Height of the frosted-glass strip at the top (`0` for none).
     pub glass_height: u32,
@@ -151,7 +154,18 @@ impl<P: Platform> PixelBuffers<P> {
     /// Lend buffers for a `width x height` surface. Larger buffers are
     /// allocated only after the old ones are given back (release before
     /// grow), so a resize fits the app's memory budget.
-    fn attach(&mut self, surf: &mut surface::Client<P::Chan, P::Handle>, width: u32, height: u32) -> Result<(), CallError<surface::Error>> {
+    ///
+    /// `serial` is the configure that carried the size: it is acknowledged
+    /// only once memory for that size is in hand, right before `attach`, so
+    /// when there is none the size already acknowledged stays the one the
+    /// compositor accepts.
+    fn attach(
+        &mut self,
+        surf: &mut surface::Client<P::Chan, P::Handle>,
+        width: u32,
+        height: u32,
+        serial: Option<u64>,
+    ) -> Result<(), CallError<surface::Error>> {
         let need = surface_frame_bits(width, height).ok_or(CallError::Error(surface::Error::InvalidSize))?;
         if need > self.bits || self.bufs[0].is_none() {
             self.bufs = [None, None];
@@ -162,7 +176,11 @@ impl<P: Platform> PixelBuffers<P> {
         let Some(front) = self.bufs[0].as_ref() else {
             return Err(CallError::Error(surface::Error::BadMemory));
         };
-        surf.attach(P::lend_pixels(front).ok_or(CallError::Error(surface::Error::BadMemory))?, width, height, width)?;
+        let lent = P::lend_pixels(front).ok_or(CallError::Error(surface::Error::BadMemory))?;
+        if let Some(serial) = serial {
+            surf.ack_configure(serial)?;
+        }
+        surf.attach(lent, width, height, width)?;
         self.width = width;
         self.height = height;
         self.drawing = 0;
@@ -271,7 +289,7 @@ impl<P: Platform> Surface<P> {
             tile: Tile::Floating,
             cursor: Cursor::Default,
         };
-        (s.width, s.height) = s.clamp(width, height);
+        (s.width, s.height) = Self::clamp(width, height);
         s
     }
 
@@ -286,10 +304,23 @@ impl<P: Platform> Surface<P> {
         Self::new(compositor::Client::from(P::channel(cap)), spec, width, height)
     }
 
-    fn clamp(&self, width: u32, height: u32) -> (u32, u32) {
-        let min_w = self.spec.min_width.clamp(1, MAX_SURFACE_WIDTH);
-        let min_h = self.spec.min_height.clamp(1, MAX_SURFACE_HEIGHT);
-        (width.clamp(min_w, MAX_SURFACE_WIDTH), height.clamp(min_h, MAX_SURFACE_HEIGHT))
+    /// The compositor decides the size; only the protocol bound applies.
+    const fn clamp(width: u32, height: u32) -> (u32, u32) {
+        let w = if width == 0 {
+            1
+        } else if width > MAX_SURFACE_WIDTH {
+            MAX_SURFACE_WIDTH
+        } else {
+            width
+        };
+        let h = if height == 0 {
+            1
+        } else if height > MAX_SURFACE_HEIGHT {
+            MAX_SURFACE_HEIGHT
+        } else {
+            height
+        };
+        (w, h)
     }
 
     /// The `silica.ui.Compositor` client this surface was created through.
@@ -400,7 +431,14 @@ impl<P: Platform> Surface<P> {
         self.conn = None;
         P::trim();
         let (w, h) = (self.width, self.height);
-        let created = match self.compositor.create_surface(&self.spec.title, &self.spec.app_id, self.spec.role, w, h) {
+        let (min_w, min_h) = (self.spec.min_width.min(MAX_SURFACE_WIDTH), self.spec.min_height.min(MAX_SURFACE_HEIGHT));
+        let (title, app_id, role) = (&self.spec.title, &self.spec.app_id, self.spec.role);
+        let created = match self.compositor.create_surface(title, app_id, role, w, h, min_w, min_h) {
+            // A version 3 compositor does not know the trailing minimum: ask without it.
+            Err(CallError::Transport(TransportError::UnknownField)) => self.compositor.create_surface(title, app_id, role, w, h, 0, 0),
+            r => r,
+        };
+        let created = match created {
             Ok(c) => c,
             Err(e) => {
                 self.lost = Some(if matches!(e, CallError::Transport(TransportError::Revoked)) { Lost::Revoked } else { Lost::PeerGone });
@@ -430,14 +468,13 @@ impl<P: Platform> Surface<P> {
         self.focused = cfg.focused;
         self.dark_theme = cfg.dark_theme;
         self.tile = cfg.tile;
-        let (w, h) = if cfg.width > 0 && cfg.height > 0 { self.clamp(cfg.width, cfg.height) } else { (w, h) };
-        let _ = surf.ack_configure(cfg.serial);
+        let (w, h) = if cfg.width > 0 && cfg.height > 0 { Self::clamp(cfg.width, cfg.height) } else { (w, h) };
 
         let Some(mut events) = ring::Consumer::<RECORD_SIZE>::new(P::region(&event_ring_mem), UI_EVENT_RING_CAP) else { return false };
         let _ = events.sleep();
 
         let mut pixels = PixelBuffers::<P>::new();
-        if pixels.attach(&mut surf, w, h).is_err() {
+        if pixels.attach(&mut surf, w, h, (cfg.serial != 0).then_some(cfg.serial)).is_err() {
             return false;
         }
 
@@ -500,23 +537,32 @@ impl<P: Platform> Surface<P> {
         self.apply_glass();
     }
 
-    /// Re-lend pixel buffers for `width x height` (clamped). The old size is
-    /// kept if the compositor refuses or memory runs out.
-    pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        let (w, h) = self.clamp(width, height);
+    /// Follow a configure: acknowledge it and lend buffers at its size. When
+    /// there is no memory for that size the configure is left unacknowledged
+    /// and the size already lent stays (the compositor still accepts it and
+    /// shows only what it draws) until the next configure. `serial` is `0`
+    /// on a ring v1 compositor, which takes its latest size unacknowledged.
+    fn apply_configure(&mut self, width: u32, height: u32, serial: u32) -> bool {
+        let (w, h) = Self::clamp(width, height);
+        let serial = (serial != 0).then_some(u64::from(serial));
         let Some(conn) = self.conn.as_mut() else {
             (self.width, self.height) = (w, h);
             return false;
         };
         if conn.pixels.width == w && conn.pixels.height == h {
-            return true;
+            if let Some(serial) = serial {
+                let r = conn.surface.ack_configure(serial);
+                self.note(r);
+            }
+            return self.is_connected();
         }
         let (old_w, old_h) = (conn.pixels.width, conn.pixels.height);
-        let r = conn.pixels.attach(&mut conn.surface, w, h);
+        let r = conn.pixels.attach(&mut conn.surface, w, h, serial);
         if self.note(r).is_none() {
-            // The old buffers may already be released for the larger ones: lend the old size again.
+            // The old buffers may already be released for the larger ones: lend the
+            // old (still acknowledged) size again.
             if let Some(conn) = self.conn.as_mut() {
-                let r = conn.pixels.attach(&mut conn.surface, old_w, old_h);
+                let r = conn.pixels.attach(&mut conn.surface, old_w, old_h, None);
                 if self.note(r).is_none() {
                     self.drop_conn(Lost::PeerGone);
                 }
@@ -560,9 +606,8 @@ impl<P: Platform> Surface<P> {
                         self.scale_pct = u32::from(scale_pct).clamp(100, 400);
                     }
                     if width > 0 && height > 0 {
-                        self.resize(width, height);
-                    }
-                    if serial != 0
+                        self.apply_configure(width, height, serial);
+                    } else if serial != 0
                         && let Some(conn) = self.conn.as_mut()
                     {
                         let r = conn.surface.ack_configure(u64::from(serial));
