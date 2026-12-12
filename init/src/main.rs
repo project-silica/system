@@ -569,11 +569,15 @@ impl Manager {
         let events = self.events[i].0.cap();
         let _ = sys::recv(events, Wait::Poll);
         // Scale desktop session manager's Untyped grant on machines with >= 512 MiB RAM
-        // so large sandboxed GUI apps (e.g. Servo) fit cleanly without changing 256 MiB test VMs.
+        // so large sandboxed GUI apps (e.g. Servo) fit cleanly without changing 256 MiB test VMs:
+        // with 3 GiB free, 2 GiB, so that an app of the largest budget a package may
+        // declare (1 GiB, `silica_pkg::app::MAX_MEMORY_BITS`) starts beside the others.
         let mut mem_bits = s.memory;
         if s.provides == Some("silica.session.Manager") {
             let avail = silica_rt::mem::available();
-            if avail >= (1536u64 << 20) {
+            if avail >= (3072u64 << 20) {
+                mem_bits = mem_bits.max(31);
+            } else if avail >= (1536u64 << 20) {
                 mem_bits = mem_bits.max(30);
             } else if avail >= (768u64 << 20) {
                 mem_bits = mem_bits.max(29);

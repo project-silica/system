@@ -31,7 +31,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use sessiond::{
     AppId, CREDENTIAL_SALT_LEN, LaunchTarget, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES, MAX_WORKSPACE_STATE_BYTES, SessionCore,
-    TelemetrySnapshot, apply_audio_action, decode_state, hid_usage_to_ascii, parse_launch_spec, settings_tab_arg, wipe_bytes, wipe_string,
+    TelemetrySnapshot, apply_audio_action, decode_state, hid_usage_to_ascii, keeps_crashing, parse_launch_spec, settings_tab_arg,
+    wipe_bytes, wipe_string,
 };
 use silica_formats::blake2s::Blake2s;
 use silica_idl_rt::{Array, Caller, CapList, Header, Status, refusal, status_reply};
@@ -1376,6 +1377,10 @@ impl SessionService {
             Ok(c) => Ok(c),
             Err(silica_proc::SpawnError::Kernel(sys::Error::NoMemory)) if prog.mem_bits > MIN_MEMORY_BITS => {
                 prog.mem_bits = prog.mem_bits.saturating_sub(1).max(MIN_MEMORY_BITS);
+                println!(
+                    "sessiond: no room for pkg app '{}' to have 2^{} bytes; it starts with 2^{}",
+                    manifest.id, manifest.memory_bits, prog.mem_bits
+                );
                 spawn(&self.parent, &prog)
             }
             Err(e) => Err(e),
@@ -1489,8 +1494,18 @@ impl SessionService {
                 let should_restart = self.core.on_app_exited(app_id, crashed);
                 if should_restart {
                     let now = silica_rt::clock().now();
-                    let due = self.restarts[app_id.index()].failed(now);
-                    if due <= now {
+                    let restarts = &mut self.restarts[app_id.index()];
+                    let due = restarts.failed(now);
+                    if keeps_crashing(restarts.streak) {
+                        restarts.cancel();
+                        println!(
+                            "sessiond: app '{}' crashed {} times in a row soon after starting; it stays closed until launched",
+                            app_id.as_str(),
+                            restarts.streak
+                        );
+                        self.core.give_up_app(app_id);
+                        self.save_workspace_state();
+                    } else if due <= now {
                         let _ = self.spawn_app(app_id, 0);
                     }
                 } else {
@@ -1502,8 +1517,16 @@ impl SessionService {
                 let should_restart = self.core.on_pkg_app_exited(&pkg_id, crashed);
                 if should_restart {
                     let now = silica_rt::clock().now();
-                    let due = self.pkg_restart_entry(&pkg_id).failed(now);
-                    if due <= now {
+                    let restarts = self.pkg_restart_entry(&pkg_id);
+                    let due = restarts.failed(now);
+                    let streak = restarts.streak;
+                    if keeps_crashing(streak) {
+                        restarts.cancel();
+                        println!(
+                            "sessiond: app '{pkg_id}' crashed {streak} times in a row soon after starting; it stays closed until launched"
+                        );
+                        self.core.give_up_pkg_app(&pkg_id);
+                    } else if due <= now {
                         let _ = self.spawn_pkg_app(&pkg_id);
                     }
                 } else {
