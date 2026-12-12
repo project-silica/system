@@ -519,6 +519,66 @@ impl<S: Source> Core<S> {
         }
     }
 
+    /// The usable size in bytes of an allocation previously returned by [`Core::alloc`],
+    /// or `0` if `p` is null or outside this heap's data area.
+    pub(crate) fn usable_size(&mut self, p: *const u8) -> usize {
+        if p.is_null() || self.base == 0 {
+            return 0;
+        }
+        let units = 1usize << (self.bits as u32 - UNIT_BITS);
+        let records = (units * RECORD).next_multiple_of(1 << CHUNK_MAX_BITS);
+        let addr = p as usize;
+        if addr < self.base + records || addr >= self.end {
+            return 0;
+        }
+        let i = self.index(addr);
+        let page = i as usize / PER_PAGE;
+        if self.pages[page / 64] & (1 << (page % 64)) == 0 {
+            return 0;
+        }
+        let r = self.rec(i);
+        match r.kind {
+            Kind::Pieces => 1usize << (r.class as u32 + MIN_SHIFT),
+            Kind::Block => UNIT << (r.order as u32),
+            Kind::Large => 1usize << (r.order as u32),
+            Kind::None | Kind::Free | Kind::Range => 0,
+        }
+    }
+
+    /// Free an allocation previously returned by [`Core::alloc`] without needing
+    /// its original [`Layout`] (for C `free(ptr)` / `realloc`).
+    ///
+    /// # Safety
+    /// `p` is null or came from [`Core::alloc`] and nothing uses it any more.
+    pub(crate) unsafe fn dealloc_unsized(&mut self, p: *mut u8) {
+        if p.is_null() || self.base == 0 {
+            return;
+        }
+        let units = 1usize << (self.bits as u32 - UNIT_BITS);
+        let records = (units * RECORD).next_multiple_of(1 << CHUNK_MAX_BITS);
+        let addr = p as usize;
+        if addr < self.base + records || addr >= self.end {
+            return;
+        }
+        let i = self.index(addr);
+        let page = i as usize / PER_PAGE;
+        if self.pages[page / 64] & (1 << (page % 64)) == 0 {
+            return;
+        }
+        let (kind, class, order) = {
+            let r = self.rec(i);
+            (r.kind, r.class, r.order)
+        };
+        match kind {
+            // SAFETY: caller's promise (`p` came from `piece(class)`).
+            Kind::Pieces => unsafe { self.unpiece(p, class as usize) },
+            Kind::Block => self.unblock(i, order as usize),
+            // SAFETY: caller's promise (`p` came from `large(order)`).
+            Kind::Large => unsafe { self.unlarge(p, order) },
+            Kind::None | Kind::Free | Kind::Range => {}
+        }
+    }
+
     /// # Safety
     /// `p` came from `alloc` with `layout` and nothing uses it any more.
     pub(crate) unsafe fn dealloc(&mut self, p: *mut u8, layout: Layout) {
@@ -615,6 +675,22 @@ impl Heap {
     #[cfg_attr(not(target_os = "silica"), allow(dead_code))]
     pub(crate) fn trim(&self) -> u64 {
         self.with(|c| c.trim())
+    }
+
+    /// Usable size in bytes of a pointer allocated from this heap, or `0`.
+    #[cfg_attr(not(target_os = "silica"), allow(dead_code))]
+    pub(crate) fn usable_size(&self, p: *const u8) -> usize {
+        self.with(|c| c.usable_size(p))
+    }
+
+    /// Free a pointer allocated from this heap without needing its [`Layout`].
+    ///
+    /// # Safety
+    /// `p` is null or came from this heap and nothing uses it any more.
+    #[cfg_attr(not(target_os = "silica"), allow(dead_code))]
+    pub(crate) unsafe fn dealloc_unsized(&self, p: *mut u8) {
+        // SAFETY: caller's promise, passed on.
+        self.with(|c| unsafe { c.dealloc_unsized(p) })
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Core<System>) -> R) -> R {

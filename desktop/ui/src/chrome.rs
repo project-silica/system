@@ -770,8 +770,12 @@ pub fn draw_window_header_v2(
         return hits;
     }
 
-    let corner_r: u32 = if opts.maximized_or_tiled { 0 } else { 12 };
-    {
+    // If the caller left the header transparent (`alpha == 0`, intending compositor-backed
+    // optical glass via `set_glass_regions`), skip the local blur pass so the compositor's
+    // live backdrop blur shows through instead of blurring transparent black into opaque gray.
+    let mid_alpha = canvas.get_pixel(rect.x + (rect.w as i32) / 2, rect.y + (rect.h as i32) / 2).map_or(255, |px| px >> 24);
+    if mid_alpha > 0 {
+        let corner_r: u32 = if opts.maximized_or_tiled { 0 } else { 12 };
         // Extend the rounded panel past the bottom while clipping to `rect` so floating
         // headers have sculpted top corners and a flush square bottom edge meeting the body,
         // without drawing a duplicate outer border that conflicts with the window frame.

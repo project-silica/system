@@ -302,3 +302,31 @@ fn free_chunks_go_back_but_one_stays() {
     // SAFETY: as above.
     unsafe { h.dealloc(p, layout(64 << 10)) };
 }
+
+#[test]
+fn unsized_free_and_usable_size_cover_every_tier() {
+    let mut h = heap(32 << 20);
+    assert_eq!(h.usable_size(core::ptr::null()), 0);
+    // SAFETY: null is a no-op.
+    unsafe { h.dealloc_unsized(core::ptr::null_mut()) };
+
+    let sizes = [1usize, 16, 24, 48, 64, 512, 4096, 32 << 10, 64 << 10, 128 << 10, 1 << 20, 2 << 20, 4 << 20];
+    let mut ptrs = Vec::new();
+    for &sz in &sizes {
+        let p = h.alloc(Layout::from_size_align(sz, 16).unwrap());
+        assert!(!p.is_null(), "alloc({sz}) failed");
+        let expected = sz.max(16).next_power_of_two();
+        assert_eq!(h.usable_size(p), expected, "usable_size mismatch for {sz}");
+        assert_eq!((p as usize) % expected, 0, "natural alignment for {sz}");
+        ptrs.push(p);
+    }
+    for p in ptrs {
+        // SAFETY: came from `h.alloc` above.
+        unsafe { h.dealloc_unsized(p) };
+    }
+    h.trim();
+    // Each of the 6 touched small size classes keeps at most one empty 64 KiB unit;
+    // every Block (64 KiB..2 MiB) and Large (4 MiB) frame has been unmapped.
+    assert!(held(&h) <= 6 * UNIT, "unexpected bytes retained after unsized free + trim: {}", held(&h));
+    assert!(h.src.live.values().all(|b| *b <= CHUNK_MAX_BITS), "large frames must all be unmapped");
+}
