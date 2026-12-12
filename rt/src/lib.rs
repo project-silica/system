@@ -217,6 +217,9 @@ pub const END: u64 = 1 << 31;
 /// service ends an update's trial on it). The need bits are below it.
 pub const UP: u64 = 1 << 30;
 
+/// The most Untypeds a program adds from [`ProcessInfo::untyped_more`] on.
+pub const UNTYPED_EXTRA_MAX: u64 = 64;
+
 /// What a program is told when it starts. Read-only, mapped by the parent.
 #[repr(C)]
 pub struct ProcessInfo {
@@ -250,7 +253,8 @@ pub struct ProcessInfo {
     /// in as many blocks as its parent had it in (`silica_proc::spawn`);
     /// the runtime allocates from all of them.
     pub untyped_more: u64,
-    /// How many Untypeds there are from [`ProcessInfo::untyped_more`].
+    /// How many Untypeds there are from [`ProcessInfo::untyped_more`] (the
+    /// runtime reads at most [`UNTYPED_EXTRA_MAX`]).
     pub untyped_extra: u64,
 }
 
@@ -465,7 +469,7 @@ pub fn start(info: &'static ProcessInfo, main: fn(&'static ProcessInfo) -> i64) 
     ipc::init(info.ipc_buffer, info.first_free_slot, info.capspace_slots);
     mem::add_source(slots::UNTYPED, info.untyped_bits as u8);
     if info.untyped_more != 0 {
-        for slot in info.untyped_more..info.untyped_more + info.untyped_extra.min(64) {
+        for slot in info.untyped_more..info.untyped_more + info.untyped_extra.min(UNTYPED_EXTRA_MAX) {
             if let Ok(Some(s)) = sys::inspect_slot(slots::SPACE, slot)
                 && s.ty == sys::ObjectType::Untyped
             {
