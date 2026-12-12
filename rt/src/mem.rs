@@ -139,6 +139,39 @@ pub fn trim() -> u64 {
     n
 }
 
+/// Usable byte capacity of a pointer previously returned by the program's
+/// global heap allocator, or `0` if `p` is null or outside the heap.
+pub fn heap_usable_size(p: *const u8) -> usize {
+    #[cfg(target_os = "silica")]
+    {
+        crate::HEAP.usable_size(p)
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = p;
+        0
+    }
+}
+
+/// Free a pointer previously returned by the program's global heap allocator
+/// without passing its original [`core::alloc::Layout`] (for C `free`/`realloc`).
+///
+/// # Safety
+/// `p` is null or came from the program's global heap allocator and nothing
+/// uses it any more.
+#[allow(unsafe_code)]
+pub unsafe fn heap_free(p: *mut u8) {
+    #[cfg(target_os = "silica")]
+    // SAFETY: caller's promise, passed on to `HEAP`.
+    unsafe {
+        crate::HEAP.dealloc_unsized(p);
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = p;
+    }
+}
+
 /// Give back the block `block` of `2^bits` bytes from [`alloc()`]: everything
 /// made from it is destroyed, in whatever CapSpace its capabilities are,
 /// and its memory serves the next request of any size.

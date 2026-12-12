@@ -41,11 +41,11 @@ const MAX_SOCKETS: usize = 16;
 const MAX_RX_QUEUE: usize = 8;
 pub const MAX_DGRAM: usize = 1472;
 
-const MAX_DNS_QUERIES: usize = 16;
-const MAX_DNS_PER_CALLER: usize = 4;
+const MAX_DNS_QUERIES: usize = 64;
+const MAX_DNS_PER_CALLER: usize = 32;
 const MAX_DNS_WIRE: usize = dns::HEADER + dns::MAX_NAME + 6;
 const DNS_RETRY: u64 = SECOND;
-const DNS_TIMEOUT: u64 = 3 * SECOND;
+const DNS_TIMEOUT: u64 = 5 * SECOND;
 
 const EPHEMERAL_START: u16 = 49152;
 const EPHEMERAL_SPAN: u32 = 16384;
@@ -111,20 +111,22 @@ pub struct UdpDns {
     sockets: [Option<UdpSocket>; MAX_SOCKETS],
     next_gen: u32,
     rx_scratch: Vec<u8>,
-    queries: [Option<DnsQuery>; MAX_DNS_QUERIES],
+    queries: Vec<Option<DnsQuery>>,
     next_query_id: u32,
     dns_addrs: [u32; dns::MAX_ADDRS],
 }
 
 impl UdpDns {
     pub fn new(endpoint: Cap, note: Cap) -> UdpDns {
+        let mut queries = Vec::with_capacity(MAX_DNS_QUERIES);
+        queries.resize_with(MAX_DNS_QUERIES, || None);
         UdpDns {
             note,
             endpoint,
             sockets: [const { None }; MAX_SOCKETS],
             next_gen: 1,
             rx_scratch: Vec::new(),
-            queries: [const { None }; MAX_DNS_QUERIES],
+            queries,
             next_query_id: 1,
             dns_addrs: [0; dns::MAX_ADDRS],
         }
@@ -381,8 +383,8 @@ impl UdpDns {
         d
     }
 
-    pub fn on_time(&mut self, now: u64, lease: Option<&Lease>) -> u16 {
-        let mut resend_mask = 0u16;
+    pub fn on_time(&mut self, now: u64, lease: Option<&Lease>) -> u64 {
+        let mut resend_mask = 0u64;
         for (slot, slot_opt) in self.queries.iter_mut().enumerate() {
             let Some(q) = slot_opt.as_mut() else { continue };
             let DnsState::Pending { server, server_idx, retry_at, timeout_at, .. } = &mut q.state else {
@@ -397,7 +399,7 @@ impl UdpDns {
                     Some((next_idx, next_srv)) => {
                         *server_idx = next_idx;
                         *server = next_srv;
-                        resend_mask |= 1 << slot;
+                        resend_mask |= 1u64 << slot;
                     }
                     None => {
                         q.state = DnsState::Done(Err(dns_proto::Error::NoServer));

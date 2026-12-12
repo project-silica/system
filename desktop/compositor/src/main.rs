@@ -16,7 +16,7 @@ use ::compositor::{
     CompositorCore, EVENT_RING_CAPACITY, MAX_INSTALLED_APPS, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedInstalledApp,
     OwnedTelemetry, cursor_hotspot, render_hw_cursor_shape_rgba, theme_to_wire, wire_to_theme,
 };
-use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, refusal, status_reply};
+use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, TransportError, refusal, status_reply};
 use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
 use silica_protocols::device::manager;
 use silica_protocols::display::device::{self as display_dev, Format, Rect as DisplayRect};
@@ -907,6 +907,10 @@ impl CompositorService {
                         }
                         start = start.saturating_add(page_count);
                     }
+                    Err(CallError::Transport(TransportError::Cancelled)) => {
+                        // Transient timeout while the app is busy: keep the A11y channel alive.
+                        break;
+                    }
                     Err(CallError::Transport(_)) => {
                         disconnected = true;
                         break;
@@ -1456,6 +1460,7 @@ impl a11y::Server<Handle> for CompositorService {
             match client.perform(local_id, action) {
                 Ok(_) => return Ok(PerformReply {}),
                 Err(CallError::Error(e)) => return Err(e),
+                Err(CallError::Transport(TransportError::Cancelled)) => return Err(A11yError::UnknownNode),
                 Err(CallError::Transport(_)) => {
                     sr.a11y = None;
                     return Err(A11yError::UnknownNode);
