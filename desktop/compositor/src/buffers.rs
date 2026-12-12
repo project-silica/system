@@ -84,22 +84,29 @@ impl<B> SurfaceBuffers<B> {
         self.front.is_some()
     }
 
-    /// Drop every buffer `alive` rejects (its frame was revoked). A dead back
-    /// buffer that was shown leaves nothing shown until the next commit of
-    /// the front buffer; a dead front buffer drops both.
+    /// Drop every buffer `alive` rejects (its frame was revoked: the client
+    /// let it go, or ended). What is shown is kept whenever it is alive: a
+    /// client that lets go of the buffer it draws into (to make room for a
+    /// larger size) keeps its window on screen until it attaches the new one.
+    /// A dead buffer that was shown leaves nothing shown (the other one may
+    /// be half-drawn) until the next attach or commit.
     pub fn drop_dead(&mut self, alive: impl Fn(&B) -> bool) -> bool {
-        let mut dropped = false;
-        if self.back.as_ref().is_some_and(|b| !alive(b)) {
+        let front_dead = self.front.as_ref().is_some_and(|b| !alive(b));
+        let back_dead = self.back.as_ref().is_some_and(|b| !alive(b));
+        if back_dead {
             self.back = None;
-            dropped = true;
         }
-        if self.front.as_ref().is_some_and(|b| !alive(b)) {
+        if front_dead {
             self.front = None;
-            self.back = None;
+            if self.shown == 1 && self.back.is_some() {
+                // The shown back buffer becomes buffer 0, still shown.
+                self.front = self.back.take();
+            } else {
+                self.back = None;
+            }
             self.shown = 0;
-            dropped = true;
         }
-        dropped
+        front_dead || back_dead
     }
 
     /// Whether any lent buffer is dead.
@@ -135,6 +142,34 @@ mod tests {
         assert_eq!(b.shown_index(), 0);
         assert_eq!(b.shown(), Some(&20));
         assert_eq!(b.commit(1), Err(SurfaceError::NotAttached));
+    }
+
+    #[test]
+    fn letting_go_of_the_drawing_buffer_keeps_the_shown_one() {
+        // Shown: the back buffer; the client lets go of buffer 0, which it
+        // was drawing into, to grow.
+        let mut b = SurfaceBuffers::<u32>::new();
+        b.attach(10);
+        b.attach_back(11).unwrap();
+        b.commit(1).unwrap();
+        assert!(b.drop_dead(|&x| x != 10));
+        assert_eq!(b.shown(), Some(&11), "the frame on screen stays");
+        assert_eq!(b.front(), Some(&11));
+        b.check_commit(1).unwrap_err();
+        // Shown: buffer 0; the client lets go of the back buffer.
+        let mut b = SurfaceBuffers::<u32>::new();
+        b.attach(10);
+        b.attach_back(11).unwrap();
+        b.commit(0).unwrap();
+        assert!(b.drop_dead(|&x| x != 11));
+        assert_eq!(b.shown(), Some(&10));
+        // The shown buffer itself dies: nothing is shown, not the half-drawn other.
+        let mut b = SurfaceBuffers::<u32>::new();
+        b.attach(10);
+        b.attach_back(11).unwrap();
+        b.commit(0).unwrap();
+        assert!(b.drop_dead(|&x| x != 10));
+        assert_eq!(b.shown(), None);
     }
 
     #[test]

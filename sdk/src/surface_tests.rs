@@ -59,6 +59,12 @@ struct World {
     back: Option<usize>,
     /// Address of the buffer on screen.
     shown: Option<usize>,
+    /// Times the buffer on screen was let go of (its window left the screen).
+    shown_lost: u32,
+    /// Surfaces made, and attaches still to be refused (a compositor that took
+    /// neither the new size nor the old).
+    creates: u32,
+    refuse_attaches: u32,
     commits: Vec<u32>,
     acked: Vec<u64>,
     /// Window actions asked for, in order; refused while `refuse_actions`.
@@ -122,6 +128,27 @@ impl Transport<MockCap> for MockChan {
 
 struct Pixels(Vec<u32>);
 
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        let addr = self.0.as_ptr() as usize;
+        // A buffer let go of is revoked: the compositor can no longer show it.
+        let _ = WORLD.try_with(|w| {
+            if let Ok(mut w) = w.try_borrow_mut() {
+                if w.shown == Some(addr) {
+                    w.shown_lost += 1;
+                    w.shown = None;
+                }
+                if w.front == Some(addr) {
+                    w.front = None;
+                }
+                if w.back == Some(addr) {
+                    w.back = None;
+                }
+            }
+        });
+    }
+}
+
 enum Mock {}
 
 impl Platform for Mock {
@@ -183,13 +210,18 @@ fn mem_of(cap: &MockCap) -> usize {
 
 impl surface::Server<MockCap> for World {
     fn attach(&mut self, pixels: MockCap, width: u32, height: u32, _stride: u32) -> Result<surface::AttachReply, surface::Error> {
+        if self.refuse_attaches > 0 {
+            self.refuse_attaches -= 1;
+            return Err(surface::Error::InvalidSize);
+        }
         if self.acked_size != Some((width, height)) {
             return Err(surface::Error::InvalidSize);
         }
         self.attached.push((width, height));
         self.front = Some(mem_of(&pixels));
         self.back = None;
-        self.shown = None;
+        // The compositor shows the new buffer at once (its last frame until a commit).
+        self.shown = self.front;
         Ok(surface::AttachReply {})
     }
     fn attach_back(&mut self, pixels: MockCap) -> Result<surface::AttachBackReply, surface::Error> {
@@ -266,6 +298,7 @@ impl compositor::Server<MockCap> for World {
         min_height: u32,
     ) -> Result<compositor::CreateSurfaceReply<MockCap>, compositor::Error> {
         self.created_min = Some((min_width, min_height));
+        self.creates += 1;
         Ok(compositor::CreateSurfaceReply { surface: MockCap::Plain("Endpoint"), surface_id: 1 })
     }
     fn displays<'a>(&'a mut self) -> compositor::DisplaysReply<'a> {
@@ -541,4 +574,44 @@ fn commit_paced_and_glass_regions_reach_compositor() {
     assert!(s.commit_paced(core::slice::from_ref(&rect), SIG_FRAME_DONE));
     assert_eq!(world(|w| w.paced_commits), 1);
     assert!(world(|w| w.derived_badges.contains(&SIG_FRAME_DONE)));
+}
+
+/// Maximize or resize never takes a window off the screen: the buffer
+/// shown is let go of only after the buffer of the new size is attached,
+/// whichever of the two was shown, growing and shrinking. (It was let go of
+/// first, and the compositor took the revoked buffer for the client gone.)
+#[test]
+fn a_resize_keeps_the_window_on_screen_until_the_new_size_is_attached() {
+    for commits in 1..=2 {
+        let mut s = connected();
+        world(|w| w.shown_lost = 0);
+        for _ in 0..commits {
+            assert!(s.commit(&[]));
+        }
+        for (serial, (w, h)) in (8..).zip([(1600, 1200), (640, 480), (1920, 1080)]) {
+            send_configure(w, h, 0b1, serial, 100);
+            let mut out = Vec::new();
+            s.poll_events(&mut out);
+            assert_eq!(world(|w| w.attached.last().copied()), Some((w, h)));
+            assert_eq!(world(|w| w.shown_lost), 0, "{w}x{h} after {commits} commits: the window left the screen");
+            assert!(s.commit(&[]));
+        }
+    }
+}
+
+/// A compositor that is there but takes neither the new size nor the old
+/// one is not a compositor gone: the window is made again, at the size
+/// configured, rather than waiting for a restart that never comes.
+#[test]
+fn a_surface_refused_both_sizes_is_made_again_not_given_up() {
+    let mut s = connected();
+    let made = world(|w| w.creates);
+    world(|w| w.refuse_attaches = 2);
+    send_configure(1024, 768, 0b1, 8, 100);
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    assert_eq!(s.lost(), None, "a live compositor was reported gone");
+    assert!(s.is_connected());
+    assert_eq!(world(|w| w.creates), made + 1, "the surface was made again");
+    assert!(s.commit(&[]));
 }

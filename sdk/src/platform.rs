@@ -63,6 +63,8 @@ pub trait Platform {
     /// Give memory freed since the last call back to the program's Untyped,
     /// so a larger allocation can follow (release before grow).
     fn trim() {}
+    /// Say something in the program's log (a surface lost, and why).
+    fn log(_what: core::fmt::Arguments<'_>) {}
 }
 
 /// The native runtime (`silica_rt`).
@@ -143,12 +145,16 @@ pub mod rt {
         fn trim() {
             let _ = mem::trim();
         }
+        fn log(what: core::fmt::Arguments<'_>) {
+            silica_rt::println!("{what}");
+        }
     }
 }
 
 /// The `std` bridge (`silica_native`), for Rust `std` programs.
 #[cfg(feature = "native")]
 pub mod native {
+    extern crate std;
     use super::{Grant, Platform};
     use silica_native::{CapHandle, NativeChannel, OwnedMem, ReadLentMem, rights, slots};
     use silica_shm::mmio::Mmio;
@@ -208,6 +214,9 @@ pub mod native {
         }
         fn pixel_words(mem: &mut ReadLentMem) -> &mut [u32] {
             mem.words_mut()
+        }
+        fn log(what: core::fmt::Arguments<'_>) {
+            std::println!("{what}");
         }
     }
 }

@@ -206,10 +206,13 @@ struct SurfaceRuntime {
 }
 
 impl SurfaceRuntime {
-    fn has_revoked_memory(&self) -> bool {
-        let px_dead = self.pixels.any_dead(SurfacePixels::is_alive);
-        let ev_dead = self.events.as_ref().is_some_and(|e| !e.is_alive());
-        px_dead || ev_dead
+    /// Whether the client ended: its event ring was revoked, or (a client
+    /// that never lent one, which nothing can tell anything) a pixel buffer was.
+    fn has_ended(&self) -> bool {
+        match &self.events {
+            Some(e) => !e.is_alive(),
+            None => self.pixels.any_dead(SurfacePixels::is_alive),
+        }
     }
 }
 
@@ -257,16 +260,30 @@ impl CompositorService {
         }
     }
 
-    /// Reap any surface whose client revoked its pixel frame or event ring.
+    /// Reap any surface whose client ended (its event ring was revoked), and
+    /// let go of the pixel buffers a client let go of. A revoked buffer is a
+    /// buffer gone, not a client gone: a client lets go of the one it draws
+    /// into to lend a larger size (maximize, resize), and its window stays,
+    /// drawn from whatever buffer is still shown, until it attaches again.
     fn reap_revoked_surfaces(&mut self) {
         let mut i = 0;
         while i < self.surfaces.len() {
-            if self.surfaces[i].has_revoked_memory() {
+            if self.surfaces[i].has_ended() {
                 let removed = self.surfaces.remove(i);
                 self.core.remove_surface(removed.id);
-            } else {
-                i += 1;
+                continue;
             }
+            let sr = &mut self.surfaces[i];
+            if sr.pixels.drop_dead(SurfacePixels::is_alive) {
+                let id = sr.id;
+                if sr.pixels.front().is_none() {
+                    self.core.detach_surface(id);
+                } else {
+                    // What is shown changed: draw the window again.
+                    self.core.commit_surface(id, &[]);
+                }
+            }
+            i += 1;
         }
     }
 
@@ -1257,7 +1274,10 @@ impl surface::Server<Handle> for CompositorService {
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
-        sr.pixels.drop_dead(SurfacePixels::is_alive);
+        if sr.pixels.drop_dead(SurfacePixels::is_alive) && sr.pixels.front().is_none() {
+            self.core.detach_surface(sid);
+            return Err(SurfError::NotAttached);
+        }
         sr.pixels.check_commit(buffer)?;
         if let Some(note) = frame_done {
             match sys::inspect_slot(slots::SPACE, note.cap().0) {
