@@ -23,7 +23,7 @@ use core::fmt::Write as _;
 
 use console_grid::Grid;
 use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
-use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
+use silica_protocols::ui::events::{CONFIGURE_FOCUSED, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_protocols::ui::surface::Cursor;
 use silica_rt::text::printable;
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_FOCUS, ACTION_SCROLL_DOWN, ACTION_SCROLL_UP, Role, STATE_FOCUSED};
@@ -1065,7 +1065,7 @@ impl TerminalState {
             UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y, &eff_hits),
             UiEvent::PointerButton { button, pressed, x, y, .. } => self.handle_pointer_button(button, pressed, x, y, &eff_hits),
             UiEvent::PointerLeave => self.handle_pointer_leave(),
-            UiEvent::Focus { focused: false } => {
+            UiEvent::Configure { flags, .. } if flags & CONFIGURE_FOCUSED == 0 => {
                 self.context_menu.close();
                 self.selecting = false;
                 self.handle_pointer_leave()

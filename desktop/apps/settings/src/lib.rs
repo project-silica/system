@@ -15,7 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use silica_protocols::ui::events::{MOD_CTRL, MOD_SHIFT, UiEvent};
+use silica_protocols::ui::events::{CONFIGURE_DARK, CONFIGURE_FOCUSED, MOD_CTRL, MOD_SHIFT, UiEvent, configure_tile};
 use silica_protocols::ui::surface::Cursor;
 use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DECREMENT, ACTION_FOCUS, ACTION_INCREMENT, Action as A11yAction, Role,
@@ -748,23 +748,18 @@ impl SettingsApp {
             UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => self.handle_pointer_up(x, y),
             UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
             UiEvent::PointerLeave => self.handle_pointer_leave(),
-            UiEvent::Focus { focused } => {
-                let mut dirty = self.set_focused(focused);
-                if !focused {
-                    dirty |= self.clear_hover_states();
-                }
-                EventOutcome { needs_redraw: dirty, action: None }
-            }
-            UiEvent::Theme { dark } => EventOutcome { needs_redraw: self.set_dark_theme(dark), action: None },
             UiEvent::Configure { width, height, flags, .. } => {
                 let mut dirty = false;
                 if width > 0 && height > 0 {
                     dirty |= self.resize(width, height);
                 }
-                dirty |= self.set_focused((flags & 1) != 0);
-                dirty |= self.set_dark_theme((flags & 2) != 0);
-                let tile_bits = (flags >> 2) & 0x7;
-                dirty |= self.set_maximized_or_tiled(matches!(tile_bits, 2..=4));
+                let focused = flags & CONFIGURE_FOCUSED != 0;
+                dirty |= self.set_focused(focused);
+                if !focused {
+                    dirty |= self.clear_hover_states();
+                }
+                dirty |= self.set_dark_theme(flags & CONFIGURE_DARK != 0);
+                dirty |= self.set_maximized_or_tiled(matches!(configure_tile(flags), 2..=4));
                 EventOutcome { needs_redraw: dirty, action: None }
             }
             UiEvent::Close => EventOutcome { needs_redraw: false, action: Some(SettingsAction::Close) },

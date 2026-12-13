@@ -7,7 +7,7 @@
 //! - [`Grants`]: typed accessors over `slots::FIRST_GRANT + n` matching the exact
 //!   canonical capability layout `sessiond` mints from `silica-app.toml`.
 //! - [`surface::Surface`]: the `silica.ui.Surface` client contract with no event loop
-//!   or chrome policy (create, lend two buffers, follow configure, commit,
+//!   or chrome policy (create, lend two buffers, follow configure, present,
 //!   learn compositor loss from the kernel), for programs that run their own
 //!   loop; [`surface::answer_a11y`] serves their `silica.ui.A11y` tree. It is
 //!   written once over [`platform::Platform`]: `Surface` (feature `rt`, the

@@ -65,7 +65,9 @@ struct World {
     /// neither the new size nor the old).
     creates: u32,
     refuse_attaches: u32,
-    commits: Vec<u32>,
+    presents: Vec<u32>,
+    /// The configure serial each present named.
+    drawn_for: Vec<u64>,
     acked: Vec<u64>,
     /// Window actions asked for, in order; refused while `refuse_actions`.
     actions: Vec<(Tile, bool)>,
@@ -74,8 +76,8 @@ struct World {
     clipboard: Vec<String>,
     /// Last glass regions sent to the compositor.
     glass: Vec<Vec<WireRect>>,
-    /// Number of commits that carried a `frame_done` notification cap.
-    paced_commits: usize,
+    /// Number of presents that carried a `frame_done` notification cap.
+    paced_presents: usize,
     /// Badges passed to `derive` when connecting.
     derived_badges: Vec<u64>,
     /// Whether the custom surface-channel factory was invoked.
@@ -220,7 +222,7 @@ impl surface::Server<MockCap> for World {
         self.attached.push((width, height));
         self.front = Some(mem_of(&pixels));
         self.back = None;
-        // The compositor shows the new buffer at once (its last frame until a commit).
+        // The compositor shows the new buffer at once (its last frame until a present).
         self.shown = self.front;
         Ok(surface::AttachReply {})
     }
@@ -228,18 +230,23 @@ impl surface::Server<MockCap> for World {
         self.back = Some(mem_of(&pixels));
         Ok(surface::AttachBackReply {})
     }
-    fn commit<'a>(
+    fn present<'a>(
         &'a mut self,
         _: Array<'a, WireRect>,
         frame_done: Option<MockCap>,
         buffer: u32,
-    ) -> Result<surface::CommitReply, surface::Error> {
-        self.shown = if buffer == 0 { self.front } else { self.back };
-        self.commits.push(buffer);
-        if frame_done.is_some() {
-            self.paced_commits += 1;
+        drawn_for: u64,
+    ) -> Result<surface::PresentReply, surface::Error> {
+        if !self.sent.iter().any(|c| c.0 == drawn_for) {
+            return Err(surface::Error::Outside);
         }
-        Ok(surface::CommitReply {})
+        self.shown = if buffer == 0 { self.front } else { self.back };
+        self.presents.push(buffer);
+        self.drawn_for.push(drawn_for);
+        if frame_done.is_some() {
+            self.paced_presents += 1;
+        }
+        Ok(surface::PresentReply {})
     }
     fn set_title<'a>(&'a mut self, _: &'a str, _: &'a str) -> Result<surface::SetTitleReply, surface::Error> {
         Ok(surface::SetTitleReply {})
@@ -249,14 +256,16 @@ impl surface::Server<MockCap> for World {
         Ok(surface::SetGlassRegionsReply {})
     }
     fn attach_events(&mut self, ring: MockCap, _: MockCap, ring_version: u32) -> Result<surface::AttachEventsReply, surface::Error> {
+        if ring_version != EVENT_RING_VERSION {
+            return Err(surface::Error::Outside);
+        }
         let MockCap::Ring(region) = ring else { return Err(surface::Error::BadMemory) };
         self.ring = Some(region);
         let (width, height) = self.configure;
         self.sent.push((7, width, height));
         let configure =
             Configure { serial: 7, width, height, scale_pct: 100, focused: true, dark_theme: false, tile: Tile::Floating, closed: false };
-        let negotiated = if ring_version == 0 { 1 } else { ring_version.min(EVENT_RING_VERSION) };
-        Ok(surface::AttachEventsReply { configure, ring_version: negotiated })
+        Ok(surface::AttachEventsReply { configure, ring_version })
     }
     fn ack_configure(&mut self, serial: u64) -> Result<surface::AckConfigureReply, surface::Error> {
         let &(_, w, h) = self.sent.iter().find(|c| c.0 == serial).ok_or(surface::Error::Outside)?;
@@ -348,6 +357,12 @@ impl compositor::Server<MockCap> for World {
     ) -> Result<compositor::SetInstalledAppsReply, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }
+    fn settled(&mut self) -> compositor::SettledReply {
+        compositor::SettledReply { unsettled: 0 }
+    }
+    fn watch_settled(&mut self, _: MockCap) -> Result<compositor::WatchSettledReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
     fn poll_audio_action(&mut self) -> compositor::PollAudioActionReply {
         compositor::PollAudioActionReply { volume_pct: 0, mute_action: 0 }
     }
@@ -401,10 +416,10 @@ fn frames_are_drawn_into_the_buffer_not_on_screen() {
     for _ in 0..4 {
         let drawing = drawing_addr(&mut s);
         assert_ne!(Some(drawing), world(|w| w.shown), "drawing into the buffer the compositor shows");
-        assert!(s.commit(&[]));
-        assert_eq!(world(|w| w.shown), Some(drawing), "the committed buffer is the one drawn");
+        assert!(s.present(&[]));
+        assert_eq!(world(|w| w.shown), Some(drawing), "the presented buffer is the one drawn");
     }
-    assert_eq!(world(|w| w.commits.clone()), [1, 0, 1, 0]);
+    assert_eq!(world(|w| w.presents.clone()), [1, 0, 1, 0]);
 }
 
 #[test]
@@ -417,7 +432,7 @@ fn a_compositor_that_exits_mid_resize_is_reported_not_waited_for() {
     assert!(!s.is_connected());
     assert_eq!(s.lost(), Some(Lost::PeerGone));
     assert!(s.frame().is_none(), "no buffer to draw into without a compositor");
-    assert!(!s.commit(&[]));
+    assert!(!s.present(&[]));
 
     // A new compositor comes up (`SIG_COMPOSITOR_RESTART`): connect again.
     world(|w| w.fail = None);
@@ -429,7 +444,7 @@ fn a_compositor_that_exits_mid_resize_is_reported_not_waited_for() {
 fn a_revoked_surface_is_reported_as_revoked() {
     let mut s = connected();
     world(|w| w.fail = Some(TransportError::Revoked));
-    assert!(!s.commit(&[]));
+    assert!(!s.present(&[]));
     assert_eq!(s.lost(), Some(Lost::Revoked));
     assert!(!s.connect(None));
     assert_eq!(s.lost(), Some(Lost::Revoked));
@@ -487,7 +502,7 @@ fn an_unchanged_size_is_still_acknowledged() {
 #[test]
 fn a_ring_announcing_more_than_it_holds_is_skipped_not_trusted() {
     let mut s = connected();
-    send(UiEvent::Focus { focused: false });
+    send_configure(800, 600, 0, 8, 100);
     // The compositor claims a thousand records in a ring of 128.
     let ring = world(|w| w.ring).expect("ring");
     let tail = ring.read32(0);
@@ -498,10 +513,11 @@ fn a_ring_announcing_more_than_it_holds_is_skipped_not_trusted() {
     assert!(s.is_connected());
 
     // Once the producer writes sense again, events flow.
-    send(UiEvent::Theme { dark: true });
+    send_configure(800, 600, 0b10, 9, 100);
     s.poll_events(&mut out);
-    assert_eq!(out, [UiEvent::Theme { dark: true }]);
+    assert_eq!(out, [UiEvent::Configure { width: 800, height: 600, flags: 0b10, serial: 9, scale_pct: 100 }]);
     assert!(s.dark_theme());
+    assert!(!s.focused());
 }
 
 #[test]
@@ -565,14 +581,14 @@ fn custom_channel_factory_event_signal_and_badged_a11y_are_used() {
 }
 
 #[test]
-fn commit_paced_and_glass_regions_reach_compositor() {
+fn present_paced_and_glass_regions_reach_compositor() {
     let mut s = connected();
     let rect = WireRect { x: 0, y: 0, width: 800, height: 36 };
     s.set_glass_regions(core::slice::from_ref(&rect));
     s.set_glass_regions(&[]);
     assert_eq!(world(|w| w.glass.clone()), vec![vec![rect.clone()], vec![]]);
-    assert!(s.commit_paced(core::slice::from_ref(&rect), SIG_FRAME_DONE));
-    assert_eq!(world(|w| w.paced_commits), 1);
+    assert!(s.present_paced(core::slice::from_ref(&rect), SIG_FRAME_DONE));
+    assert_eq!(world(|w| w.paced_presents), 1);
     assert!(world(|w| w.derived_badges.contains(&SIG_FRAME_DONE)));
 }
 
@@ -582,19 +598,19 @@ fn commit_paced_and_glass_regions_reach_compositor() {
 /// first, and the compositor took the revoked buffer for the client gone.)
 #[test]
 fn a_resize_keeps_the_window_on_screen_until_the_new_size_is_attached() {
-    for commits in 1..=2 {
+    for presents in 1..=2 {
         let mut s = connected();
         world(|w| w.shown_lost = 0);
-        for _ in 0..commits {
-            assert!(s.commit(&[]));
+        for _ in 0..presents {
+            assert!(s.present(&[]));
         }
         for (serial, (w, h)) in (8..).zip([(1600, 1200), (640, 480), (1920, 1080)]) {
             send_configure(w, h, 0b1, serial, 100);
             let mut out = Vec::new();
             s.poll_events(&mut out);
             assert_eq!(world(|w| w.attached.last().copied()), Some((w, h)));
-            assert_eq!(world(|w| w.shown_lost), 0, "{w}x{h} after {commits} commits: the window left the screen");
-            assert!(s.commit(&[]));
+            assert_eq!(world(|w| w.shown_lost), 0, "{w}x{h} after {presents} presents: the window left the screen");
+            assert!(s.present(&[]));
         }
     }
 }
@@ -613,5 +629,32 @@ fn a_surface_refused_both_sizes_is_made_again_not_given_up() {
     assert_eq!(s.lost(), None, "a live compositor was reported gone");
     assert!(s.is_connected());
     assert_eq!(world(|w| w.creates), made + 1, "the surface was made again");
-    assert!(s.commit(&[]));
+    assert!(s.present(&[]));
+}
+
+/// Every frame says which configure it was drawn for: the one applied when
+/// its buffer was handed out, not one that arrived while it was drawn.
+#[test]
+fn a_present_names_the_configure_its_frame_was_drawn_for() {
+    let mut s = connected();
+    assert!(s.present(&[]));
+    assert_eq!(world(|w| w.drawn_for.clone()), [7]);
+    assert!(!s.behind());
+
+    // Focus and theme arrive in a configure: the window is behind until it presents.
+    send_configure(800, 600, 0b10, 8, 100);
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    assert!(s.behind());
+    let _ = s.frame();
+    // A configure applied after the buffer was handed out is not in this frame.
+    send_configure(800, 600, 0b11, 9, 100);
+    s.poll_events(&mut out);
+    assert!(s.present(&[]));
+    assert_eq!(world(|w| w.drawn_for.clone()), [7, 8]);
+    assert!(s.behind(), "configure 9 is not drawn yet");
+    let _ = s.frame();
+    assert!(s.present(&[]));
+    assert_eq!(world(|w| w.drawn_for.clone()), [7, 8, 9]);
+    assert!(!s.behind());
 }

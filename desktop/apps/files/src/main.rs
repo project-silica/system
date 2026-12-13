@@ -149,7 +149,7 @@ impl FilesApp {
             return;
         }
         self.state.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
-        self.render_and_commit();
+        self.render_and_present();
     }
 
     /// Push cursor shape update to compositor only when it changed.
@@ -158,14 +158,14 @@ impl FilesApp {
         self.surface.set_cursor(desired);
     }
 
-    /// Render the UI into the buffer the compositor is not showing and commit it.
+    /// Render the UI into the buffer the compositor is not showing and present it.
     /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
-    fn render_and_commit(&mut self) {
+    fn render_and_present(&mut self) {
         let theme = if self.surface.dark_theme() { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
         let focused = self.surface.focused();
         let Some(mut canvas) = self.surface.canvas() else { return };
         self.state.render(&mut canvas, &mut self.atlas, theme, focused, &mut self.a11y);
-        self.surface.commit(&[]);
+        self.surface.present(&[]);
     }
 
     /// Discover mounted volumes via `silica.fs.Volumes::list()` and open the matching volume
@@ -622,18 +622,19 @@ impl FilesApp {
 
     /// Drain all queued input/configure events from the 4 KiB shared event ring.
     fn handle_surface_events(&mut self) {
-        let before = (self.surface.focused(), self.surface.dark_theme());
         let mut events = Vec::new();
         self.surface.poll_events(&mut events);
-        let mut needs_redraw = before != (self.surface.focused(), self.surface.dark_theme());
+        // Every configure (size, focus, theme, tile, scale) is drawn and presented.
+        let mut needs_redraw = self.surface.behind();
 
         let now_ns = silica_rt::clock().now();
         for ev in events {
             match ev {
-                UiEvent::Theme { .. } => {}
                 UiEvent::Configure { .. } => {
                     // The surface already re-lent its buffers for the configured size.
                     self.state.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
+                    // Losing focus closes menus and clears hover.
+                    let _ = self.state.handle_event_at(ev, now_ns);
                     needs_redraw = true;
                 }
                 UiEvent::Close => {
@@ -653,7 +654,7 @@ impl FilesApp {
         self.sync_cursor();
 
         if needs_redraw {
-            self.render_and_commit();
+            self.render_and_present();
         }
     }
 
@@ -673,9 +674,9 @@ impl A11yServer for FilesApp {
         let (dirty, cmd) = self.state.perform_a11y_action(&mut self.a11y, node, action)?;
         if cmd != FilesCommand::None {
             self.execute_command(cmd);
-            self.render_and_commit();
+            self.render_and_present();
         } else if dirty {
-            self.render_and_commit();
+            self.render_and_present();
         }
         Ok(())
     }

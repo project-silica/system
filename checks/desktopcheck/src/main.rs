@@ -9,11 +9,12 @@
 //! 1. `desktop.login`         — wait for `Locked` session + display, authenticate.
 //! 2. `desktop.apps`          — launch `terminal`, `files`, `settings`; verify surfaces.
 //! 3. `desktop.theme_capture` — capture light and dark frames; with the login screen they are
-//!    golden shots sent to the host on the console port (`show_golden`).
+//!    golden shots, each taken once the compositor reports the desktop settled
+//!    (`watch_settled`), sent to the host on the console port (`show_golden`).
 //! 4. `desktop.a11y`          — paginate root desktop A11y tree; validate Dock, Telemetry, Shield, windows & bounds.
 //! 5. `desktop.audio`         — list outputs, set master volume, stream PCM periods with 0 underruns.
 //! 6. `desktop.revoke`        — O(1) revoke `"files"` `"Home Vault (RW)"` grant; verify `"files"` stays alive.
-//! 7. `desktop.quiet`         — settle animations, sleep 3 s, assert strictly 0 idle wakeups in compositor & audiod.
+//! 7. `desktop.quiet`         — wait until settled, sleep 3 s, assert strictly 0 idle wakeups in compositor & audiod.
 //! 8. `desktop.faults`        — restart `compositor` via `silica.system.Manager`; verify session & apps reconnect.
 //!
 //! Prints `TEST desktop.<case> PASS` per sub-suite and `DESKTOPCHECK OK` on exit 0.
@@ -87,6 +88,27 @@ fn new_note() -> Result<OwnedObject, String> {
 fn sleep_ns(note: &OwnedObject, ns: u64) {
     let deadline = silica_rt::clock().now().saturating_add(ns);
     let _ = sys::recv(note.cap(), Wait::Until(deadline));
+}
+
+/// Wait for the compositor to report the desktop settled (`watch_settled`):
+/// every window shows a frame drawn for its latest state and no animation
+/// runs. The fact from the party that has it, not a guessed pause; the bound
+/// only turns a compositor that never settles into a failure.
+fn wait_settled(comp: &mut CompositorClient, what: &str) -> Result<(), String> {
+    let note = new_note()?;
+    comp.watch_settled(lend(note.cap(), Rights::WRITE, 0)?).map_err(|e| format!("watch_settled ({what}): {e:?}"))?;
+    let deadline = silica_rt::clock().now().saturating_add(5 * SECOND);
+    if sys::recv(note.cap(), Wait::Until(deadline)).is_ok_and(|m| m.badge != 0) {
+        return Ok(());
+    }
+    let unsettled = comp.settled().map(|r| r.unsettled);
+    Err(format!("the desktop did not settle within 5 s of {what} (unsettled={unsettled:?})"))
+}
+
+/// The compositor's theme, which `silica.session.Manager.set_theme` sets before it returns.
+fn expect_theme(comp: &mut CompositorClient, want: Theme) -> Result<(), String> {
+    let got = comp.stats().map_err(|e| format!("compositor.stats: {e:?}"))?.stats.theme;
+    if got == want { Ok(()) } else { Err(format!("theme {got:?} after set_theme({want:?})")) }
 }
 
 fn lend(cap: Cap, rights: Rights, badge: u64) -> Result<Handle, String> {
@@ -315,7 +337,7 @@ fn run() -> Result<(), String> {
     // Sub-suite 3: desktop.theme_capture
     // -----------------------------------------------------------------------
     let primary = primary_display(&displays)?;
-    check_theme_capture(&mut session, &mut comp, &mut port, primary, &timer)?;
+    check_theme_capture(&mut session, &mut comp, &mut port, primary)?;
     println!("TEST desktop.theme_capture PASS");
 
     // -----------------------------------------------------------------------
@@ -384,6 +406,7 @@ fn check_login(
         let primary = primary_display(&displays)?;
         let bits = scanout_bits(primary.width, primary.height)?;
         let frame = SharedMemory::new(bits).map_err(|e| format!("capture frame alloc(bits={bits}): {e:?}"))?;
+        wait_settled(comp, "the login screen")?;
         show_golden(comp, port, primary.id, &frame, "login-first-boot")?;
     }
 
@@ -449,33 +472,16 @@ fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &
     }
 }
 
-fn wait_theme(comp: &mut CompositorClient, want: Theme, timeout_ns: u64, timer: &OwnedObject) -> Result<(), String> {
-    let deadline = silica_rt::clock().now().saturating_add(timeout_ns);
-    loop {
-        if let Ok(rep) = comp.stats()
-            && rep.stats.theme == want
-        {
-            return Ok(());
-        }
-        if silica_rt::clock().now() >= deadline {
-            let got = comp.stats().map(|r| r.stats.theme).ok();
-            return Err(format!("timed out waiting for theme {want:?} (got {got:?})"));
-        }
-        sleep_ns(timer, 50 * MILLI);
-    }
-}
-
 fn check_theme_capture(
     session: &mut SessionClient,
     comp: &mut CompositorClient,
     port: &mut GoldenPort,
     primary: DisplayGeom,
-    timer: &OwnedObject,
 ) -> Result<(), String> {
     // Ensure we start in DaylightQuartz so the light vs dark transition is deterministic.
     session.set_theme(false).map_err(|e| format!("session.set_theme(false): {e:?}"))?;
-    wait_theme(comp, Theme::DaylightQuartz, 3 * SECOND, timer)?;
-    sleep_ns(timer, 150 * MILLI);
+    expect_theme(comp, Theme::DaylightQuartz)?;
+    wait_settled(comp, "the light theme")?;
 
     let bits = scanout_bits(primary.width, primary.height)?;
     let frame = SharedMemory::new(bits).map_err(|e| format!("capture frame alloc(bits={bits}): {e:?}"))?;
@@ -487,8 +493,8 @@ fn check_theme_capture(
     }
 
     session.set_theme(true).map_err(|e| format!("session.set_theme(true): {e:?}"))?;
-    wait_theme(comp, Theme::DarkPrism, 3 * SECOND, timer)?;
-    sleep_ns(timer, 150 * MILLI);
+    expect_theme(comp, Theme::DarkPrism)?;
+    wait_settled(comp, "the dark theme")?;
 
     let (h_dark, distinct_dark) = capture_and_hash(comp, primary.id, &frame)?;
     show_golden(comp, port, primary.id, &frame, "desktop-apps-dark")?;
@@ -600,17 +606,34 @@ fn count_px(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory, p
     Ok(n)
 }
 
-/// `silica.ui.Surface` v3 double buffering, end to end: once a commit names a
+/// `silica.ui.Surface` v3 double buffering, end to end: once a present names a
 /// buffer, the compositor shows only that buffer, so what the client draws
 /// into the other one never reaches the screen, even when the compositor
-/// recomposites the window meanwhile. Hostile buffer indices are refused.
-/// `commit` composites before it returns and `capture_frame` flushes pending
+/// recomposites the window meanwhile. Hostile buffer indices, configure
+/// serials and ring formats are refused.
+/// `present` composites before it returns and `capture_frame` flushes pending
 /// damage first, so call order alone orders what is captured: no sleeps.
 fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
     let created = comp
         .create_surface("Double buffer check", "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE)
         .map_err(|e| format!("create_surface: {e:?}"))?;
     let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
+    // Only ring format 3 is spoken: a client that cannot read configure serials
+    // cannot say what its frames were drawn for.
+    let ring_mem = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
+    let note = new_note()?;
+    for old in [1, 2] {
+        if !matches!(
+            surf.attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, old),
+            Err(CallError::Error(SurfError::Outside))
+        ) {
+            return Err(format!("attach_events with ring format {old} was not refused with outside"));
+        }
+    }
+    let att = surf
+        .attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, EVENT_RING_VERSION)
+        .map_err(|e| format!("attach_events: {e:?}"))?;
+    let serial = att.configure.serial;
     let bits = scanout_bits(DBUF_SIDE, DBUF_SIDE)?;
     let front = SharedMemory::new(bits).map_err(|e| format!("front alloc: {e:?}"))?;
     let back = SharedMemory::new(bits).map_err(|e| format!("back alloc: {e:?}"))?;
@@ -631,28 +654,35 @@ fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
     if !matches!(surf.attach_back(lend(back.frame(), Rights::READ, 0)?), Err(CallError::Error(SurfError::NotAttached))) {
         return Err(String::from("a refused attach left a buffer attached"));
     }
+    surf.ack_configure(serial).map_err(|e| format!("ack_configure: {e:?}"))?;
     surf.attach(lend(front.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
-    if !matches!(surf.commit(Array::new(&all), None, 1), Err(CallError::Error(SurfError::NotAttached))) {
-        return Err(String::from("commit(buffer=1) without a back buffer was not refused with not_attached"));
+    if !matches!(surf.present(Array::new(&all), None, 1, serial), Err(CallError::Error(SurfError::NotAttached))) {
+        return Err(String::from("present(buffer=1) without a back buffer was not refused with not_attached"));
     }
-    if !matches!(surf.commit(Array::new(&all), None, 2), Err(CallError::Error(SurfError::Outside))) {
-        return Err(String::from("commit(buffer=2) was not refused with outside"));
+    if !matches!(surf.present(Array::new(&all), None, 2, serial), Err(CallError::Error(SurfError::Outside))) {
+        return Err(String::from("present(buffer=2) was not refused with outside"));
+    }
+    // A frame must name a configure this surface was sent.
+    for hostile in [0, serial + 1_000] {
+        if !matches!(surf.present(Array::new(&all), None, 0, hostile), Err(CallError::Error(SurfError::Outside))) {
+            return Err(format!("present(drawn_for={hostile}) was not refused with outside"));
+        }
     }
     if !matches!(surf.attach_back(lend(tiny.frame(), Rights::READ, 0)?), Err(CallError::Error(SurfError::BadMemory))) {
         return Err(String::from("attach_back with a frame too small was not refused with bad_memory"));
     }
-    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0): {e:?}"))?;
+    surf.present(Array::new(&all), None, 0, serial).map_err(|e| format!("present(0): {e:?}"))?;
 
     // Buffer 1 shown.
     fill_frame(&back, BLUE);
     surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
-    surf.commit(Array::new(&all), None, 1).map_err(|e| format!("commit(1): {e:?}"))?;
+    surf.present(Array::new(&all), None, 1, serial).map_err(|e| format!("present(1): {e:?}"))?;
     let cap_bits = scanout_bits(primary.width, primary.height)?;
     let capture = SharedMemory::new(cap_bits).map_err(|e| format!("capture alloc: {e:?}"))?;
     let blue = count_px(comp, primary.id, &capture, BLUE)?;
     let red = count_px(comp, primary.id, &capture, RED)?;
     if blue < (DBUF_SIDE * DBUF_SIDE / 2) as usize || red != 0 {
-        return Err(format!("after commit(1): blue={blue} red={red}; the back buffer is not the one shown"));
+        return Err(format!("after present(1): blue={blue} red={red}; the back buffer is not the one shown"));
     }
 
     // Draw into the front buffer (not shown) and make the compositor
@@ -664,11 +694,11 @@ fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
         return Err(format!("{green} pixels of the buffer being drawn reached the screen"));
     }
 
-    // Committing the front buffer shows it.
-    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0) after drawing: {e:?}"))?;
+    // Presenting the front buffer shows it.
+    surf.present(Array::new(&all), None, 0, serial).map_err(|e| format!("present(0) after drawing: {e:?}"))?;
     let green = count_px(comp, primary.id, &capture, GREEN)?;
     if green < (DBUF_SIDE * DBUF_SIDE / 2) as usize {
-        return Err(format!("after commit(0): green={green}; the front buffer is not shown again"));
+        return Err(format!("after present(0): green={green}; the front buffer is not shown again"));
     }
     let _ = surf.request_action(Tile::Floating, true);
     println!("desktopcheck: double buffering blue={blue} green={green}");
@@ -702,10 +732,10 @@ fn check_buffer_let_go(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
     let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
     fill_frame(&front, RED);
     surf.attach(lend(front.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
-    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0): {e:?}"))?;
+    surf.present(Array::new(&all), None, 0, cfg.serial).map_err(|e| format!("present(0): {e:?}"))?;
     fill_frame(&back, BLUE);
     surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
-    surf.commit(Array::new(&all), None, 1).map_err(|e| format!("commit(1): {e:?}"))?;
+    surf.present(Array::new(&all), None, 1, cfg.serial).map_err(|e| format!("present(1): {e:?}"))?;
 
     // Let go of buffer 0, the one being drawn into: the window stays, blue.
     drop(front);
@@ -732,7 +762,8 @@ fn check_buffer_let_go(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
     let big = SharedMemory::new(scanout_bits(w, h)?).map_err(|e| format!("maximized alloc: {e:?}"))?;
     surf.ack_configure(u64::from(serial)).map_err(|e| format!("ack_configure(maximized): {e:?} (the window was removed)"))?;
     surf.attach(lend(big.frame(), Rights::READ, 0)?, w, h, w).map_err(|e| format!("attach(maximized): {e:?}"))?;
-    surf.commit(Array::new(&[SurfRect { x: 0, y: 0, width: w, height: h }]), None, 0).map_err(|e| format!("commit(maximized): {e:?}"))?;
+    surf.present(Array::new(&[SurfRect { x: 0, y: 0, width: w, height: h }]), None, 0, u64::from(serial))
+        .map_err(|e| format!("present(maximized): {e:?}"))?;
     let _ = surf.request_action(Tile::Floating, true);
     println!("desktopcheck: a window whose client let go of a buffer stays (blue={blue}) and is maximized to {w}x{h}");
     Ok(())
@@ -759,7 +790,7 @@ fn check_window_goes_with_client(comp: &mut CompositorClient, timer: &OwnedObjec
     fill_frame(&frame, RED);
     surf.attach(lend(frame.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
     let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
-    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit: {e:?}"))?;
+    surf.present(Array::new(&all), None, 0, att.configure.serial).map_err(|e| format!("present: {e:?}"))?;
     let shown = |comp: &mut CompositorClient| -> Result<bool, String> {
         Ok(collect_a11y_tree(comp)?.0.iter().any(|n| n.role == Role::Window && n.name == TITLE))
     };
@@ -888,9 +919,8 @@ fn check_quiet(
     timer: &OwnedObject,
 ) -> Result<(), String> {
     session.set_theme(false).map_err(|e| format!("session.set_theme(false) before quiet: {e:?}"))?;
-    wait_theme(comp, Theme::DaylightQuartz, 3 * SECOND, timer)?;
-    // Allow any 140 ms chrome/window animations to settle completely.
-    sleep_ns(timer, 400 * MILLI);
+    expect_theme(comp, Theme::DaylightQuartz)?;
+    wait_settled(comp, "the light theme before the quiet window")?;
 
     let c0 = comp.stats().map_err(|e| format!("compositor.stats(c0): {e:?}"))?.stats.idle_wakeups;
     let a0 = mixer.stats().map_err(|e| format!("mixer.stats(a0): {e:?}"))?.stats.idle_wakeups;

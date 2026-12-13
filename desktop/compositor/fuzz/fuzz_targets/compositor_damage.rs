@@ -1,6 +1,6 @@
 //! Any hostile byte stream driving `DamageTracker` and `CompositorCore`:
 //! hostile damage rectangles, extreme window geometry, rapid surface
-//! create/attach/commit/tile/close cycles, keyboard & pointer event storms,
+//! create/attach/present/tile/close cycles, keyboard & pointer event storms,
 //! lock-screen isolation, animations, software/hardware cursor toggling, and
 //! A11y tree aggregation + action dispatch never panic and always uphold
 //! strict geometry, locked-mode, and A11y bounds invariants.
@@ -274,19 +274,45 @@ fuzz_target!(|data: &[u8]| {
                     };
                     if core.attach_surface(sid, w, h, stride).is_ok() {
                         let win = core.window(sid).expect("attached surface exists");
-                        assert!(win.acked_size == Some((w, h)) || (win.ring_v1 && win.configured_size() == (w, h)));
+                        assert_eq!(win.acked_size, Some((w, h)));
                     }
                 }
             }
             2 => {
-                // Commit hostile damage rects.
+                // Present hostile damage rects, drawn for the latest configure,
+                // the serial presented before, or a hostile serial.
                 if let Some(&sid) = surface_ids.get((cur.u8().unwrap_or(0) as usize) % surface_ids.len().max(1)) {
                     let cnt = (cur.u8().unwrap_or(0) & 7) as usize;
                     let mut rects = Vec::with_capacity(cnt);
                     for _ in 0..cnt {
                         rects.push(cur.hostile_rect());
                     }
-                    let _ = core.commit_surface(sid, &rects);
+                    let (latest, before) = core.window(sid).map_or((0, 0), |w| (w.configure_serial, w.drawn_for));
+                    let drawn_for = match cur.u8().unwrap_or(0) % 3 {
+                        0 => latest,
+                        1 => before,
+                        _ => u64::from(cur.u16()),
+                    };
+                    let honest = drawn_for != 0 && drawn_for <= latest && drawn_for >= before;
+                    match core.present_surface(sid, &rects, drawn_for) {
+                        Ok(()) => {
+                            assert!(honest, "a serial never sent, or older than one presented, was accepted");
+                            let win = core.window(sid).expect("presented surface exists");
+                            assert_eq!(win.drawn_for, drawn_for);
+                            assert!(win.is_settled() == (win.tile == Tile::Minimized), "a frame not yet composited settled a window");
+                            if cur.u8().unwrap_or(0) & 1 != 0 {
+                                core.mark_composited();
+                                let win = core.window(sid).expect("presented surface exists");
+                                assert_eq!(win.is_settled(), win.drawn_for == win.configure_serial || win.tile == Tile::Minimized);
+                            }
+                        }
+                        Err(_) => {
+                            assert!(!honest || core.window(sid).is_none(), "an honest present was refused");
+                            if let Some(win) = core.window(sid) {
+                                assert_eq!(win.drawn_for, before, "a refused present changed what the window shows");
+                            }
+                        }
+                    }
                 }
             }
             3 => {
@@ -493,6 +519,16 @@ fuzz_target!(|data: &[u8]| {
                     assert_damage_invariants(&burst);
                 }
             }
+        }
+    }
+
+    // Settled: no window on screen whose state changed since its last
+    // presented frame ever counts as settled.
+    let unsettled = core.windows().iter().filter(|w| !w.is_settled()).count() as u32 + u32::from(core.animation_deadline().is_some());
+    assert_eq!(core.unsettled(), unsettled);
+    for w in core.windows() {
+        if w.tile != Tile::Minimized && w.drawn_for != w.configure_serial {
+            assert!(!w.is_settled(), "a window whose state changed counts as settled");
         }
     }
 

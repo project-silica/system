@@ -1,7 +1,7 @@
 //! The `silica.ui.Surface` client contract with no event loop and no chrome
 //! policy: create, lend pixel and event frames, follow configure, draw into
-//! the buffer the compositor is not showing, commit, and learn loss of the
-//! compositor from the kernel.
+//! the buffer the compositor is not showing, present it naming the configure
+//! it was drawn for, and learn loss of the compositor from the kernel.
 //!
 //! [`AppWindow`](crate::AppWindow) is built on it, and so is any program that
 //! runs its own loop (the desktop's core apps, ports with their own toolkit).
@@ -18,7 +18,7 @@ use silica_idl_rt::{Array, CallError, CapList, Capability, Header, Status, Trans
 use silica_protocols::paging::PART_BYTES;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, SurfaceRole};
-use silica_protocols::ui::events::{EVENT_RING_VERSION, EVENT_RING_VERSION_V1, RECORD_SIZE, UiEvent};
+use silica_protocols::ui::events::{CONFIGURE_DARK, CONFIGURE_FOCUSED, EVENT_RING_VERSION, RECORD_SIZE, UiEvent, configure_tile};
 use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
 use silica_shm::ring;
 
@@ -60,9 +60,9 @@ pub fn surface_frame_bits(width: u32, height: u32) -> Option<u8> {
     Some(pow2.trailing_zeros().max(12) as u8)
 }
 
-/// Decode a wire [`Tile`] value from `UiEvent::Configure::flags` bits `2..5`.
+/// Decode the wire [`Tile`] value carried in `UiEvent::Configure` flags.
 pub const fn tile_from_configure_flags(flags: u32) -> Tile {
-    match (flags >> 2) & 0x7 {
+    match configure_tile(flags) {
         2 => Tile::Left,
         3 => Tile::Right,
         4 => Tile::Maximized,
@@ -250,8 +250,8 @@ impl<P: Platform> PixelBuffers<P> {
         self.bufs[self.drawing].as_mut().and_then(|b| P::pixel_words(b).get_mut(..px))
     }
 
-    /// After a successful `commit(drawing)`: that buffer is shown, draw into the other.
-    fn committed(&mut self) {
+    /// After a successful `present(drawing)`: that buffer is shown, draw into the other.
+    fn presented(&mut self) {
         if self.double {
             self.drawing ^= 1;
         }
@@ -292,7 +292,13 @@ pub struct Surface<P: Platform> {
     width: u32,
     height: u32,
     scale_pct: u32,
-    ring_version: u32,
+    /// Serial of the latest configure applied (`poll_events`).
+    applied: u64,
+    /// Serial of the configure the frame being drawn reflects: the one
+    /// applied when the drawing buffer was last handed out.
+    drawing_for: u64,
+    /// Serial named by the last successful `present`.
+    presented: u64,
     focused: bool,
     dark_theme: bool,
     tile: Tile,
@@ -328,7 +334,9 @@ impl<P: Platform> Surface<P> {
             width: 0,
             height: 0,
             scale_pct: 100,
-            ring_version: EVENT_RING_VERSION_V1,
+            applied: 0,
+            drawing_for: 0,
+            presented: 0,
             focused: true,
             dark_theme: false,
             tile: Tile::Floating,
@@ -408,9 +416,10 @@ impl<P: Platform> Surface<P> {
         (self.scale_pct.clamp(100, 400) as f32) / 100.0
     }
 
-    /// Negotiated `UiEvent` ring record format version (`1` or `2`).
-    pub const fn ring_version(&self) -> u32 {
-        self.ring_version
+    /// Whether a configure arrived that no presented frame reflects yet:
+    /// the window is not settled until the application draws and presents.
+    pub const fn behind(&self) -> bool {
+        self.conn.is_some() && self.presented != self.applied
     }
 
     /// Whether the window holds keyboard focus.
@@ -497,19 +506,9 @@ impl<P: Platform> Surface<P> {
         let Some(event_ring_mem) = P::shared(12) else { return false };
         let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
         let Some(ev_note) = P::derive(P::events(), Grant::Signal, self.event_signal) else { return false };
-        let att = match surf.attach_events(ring_cap, ev_note, EVENT_RING_VERSION) {
-            Ok(a) => a,
-            Err(CallError::Transport(TransportError::UnknownField)) => {
-                // Older v3 compositor does not know trailing `ring_version`: retry with 0 (omitted on wire).
-                let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
-                let Some(ev_note) = P::derive(P::events(), Grant::Signal, self.event_signal) else { return false };
-                let Ok(a) = surf.attach_events(ring_cap, ev_note, 0) else { return false };
-                a
-            }
-            Err(_) => return false,
-        };
+        let Ok(att) = surf.attach_events(ring_cap, ev_note, EVENT_RING_VERSION) else { return false };
         let cfg = att.configure;
-        self.ring_version = if att.ring_version == 0 { EVENT_RING_VERSION_V1 } else { att.ring_version };
+        (self.applied, self.drawing_for, self.presented) = (cfg.serial, cfg.serial, 0);
         self.scale_pct = if cfg.scale_pct == 0 { 100 } else { cfg.scale_pct.clamp(100, 400) };
         self.focused = cfg.focused;
         self.dark_theme = cfg.dark_theme;
@@ -520,7 +519,7 @@ impl<P: Platform> Surface<P> {
         let _ = events.sleep();
 
         let mut pixels = PixelBuffers::<P>::new();
-        if pixels.attach(&mut surf, w, h, (cfg.serial != 0).then_some(cfg.serial)).is_err() {
+        if pixels.attach(&mut surf, w, h, Some(cfg.serial)).is_err() {
             return false;
         }
 
@@ -586,11 +585,10 @@ impl<P: Platform> Surface<P> {
     /// Follow a configure: acknowledge it and lend buffers at its size. When
     /// there is no memory for that size the configure is left unacknowledged
     /// and the size already lent stays (the compositor still accepts it and
-    /// shows only what it draws) until the next configure. `serial` is `0`
-    /// on a ring v1 compositor, which takes its latest size unacknowledged.
+    /// shows only what it draws) until the next configure.
     fn apply_configure(&mut self, width: u32, height: u32, serial: u32) -> bool {
         let (w, h) = Self::clamp(width, height);
-        let serial = (serial != 0).then_some(u64::from(serial));
+        let serial = Some(u64::from(serial));
         let Some(conn) = self.conn.as_mut() else {
             (self.width, self.height) = (w, h);
             return false;
@@ -634,8 +632,8 @@ impl<P: Platform> Surface<P> {
         self.is_connected()
     }
 
-    /// Drain the event ring into `out`, applying configure, focus and theme to
-    /// this surface first. A `Configure` is passed on with the size actually
+    /// Drain the event ring into `out`, applying each configure (size, focus,
+    /// theme, tile, scale) to this surface first. A `Configure` is passed on with the size actually
     /// attached, so the application lays out for the pixels it draws into.
     pub fn poll_events(&mut self, out: &mut Vec<UiEvent>) {
         let start = out.len();
@@ -657,34 +655,28 @@ impl<P: Platform> Surface<P> {
             }
         }
         for ev in &mut out[start..] {
-            match *ev {
-                UiEvent::Configure { width, height, flags, serial, scale_pct } => {
-                    self.focused = flags & 1 != 0;
-                    self.dark_theme = flags & 2 != 0;
-                    self.tile = tile_from_configure_flags(flags);
-                    if scale_pct != 0 {
-                        self.scale_pct = u32::from(scale_pct).clamp(100, 400);
-                    }
-                    if width > 0 && height > 0 {
-                        self.apply_configure(width, height, serial);
-                    } else if serial != 0
-                        && let Some(conn) = self.conn.as_mut()
-                    {
-                        let r = conn.surface.ack_configure(u64::from(serial));
-                        self.note(r);
-                    }
-                    *ev = UiEvent::Configure { width: self.width, height: self.height, flags, serial, scale_pct: self.scale_pct as u16 };
+            if let UiEvent::Configure { width, height, flags, serial, scale_pct } = *ev {
+                self.focused = flags & CONFIGURE_FOCUSED != 0;
+                self.dark_theme = flags & CONFIGURE_DARK != 0;
+                self.tile = tile_from_configure_flags(flags);
+                self.scale_pct = u32::from(scale_pct).clamp(100, 400);
+                self.applied = u64::from(serial);
+                if width > 0 && height > 0 {
+                    self.apply_configure(width, height, serial);
+                } else if let Some(conn) = self.conn.as_mut() {
+                    let r = conn.surface.ack_configure(u64::from(serial));
+                    self.note(r);
                 }
-                UiEvent::Focus { focused } => self.focused = focused,
-                UiEvent::Theme { dark } => self.dark_theme = dark,
-                _ => {}
+                *ev = UiEvent::Configure { width: self.width, height: self.height, flags, serial, scale_pct: self.scale_pct as u16 };
             }
         }
     }
 
     /// The buffer the next frame is drawn into, as a full-surface canvas.
-    /// The compositor is showing the other buffer (or none, before the first commit).
+    /// The compositor is showing the other buffer (or none, before the first
+    /// present). What is drawn reflects the configures applied so far.
     pub fn canvas(&mut self) -> Option<Canvas<'_>> {
+        self.drawing_for = self.applied;
         let conn = self.conn.as_mut()?;
         let (w, h) = (conn.pixels.width, conn.pixels.height);
         conn.pixels.drawing_words().map(|words| Canvas::new(words, w, h, w))
@@ -694,33 +686,37 @@ impl<P: Platform> Surface<P> {
     /// words (row stride `width`), with its width and height: for programs
     /// that rasterize themselves rather than through [`Surface::canvas`].
     pub fn frame(&mut self) -> Option<(&mut [u32], u32, u32)> {
+        self.drawing_for = self.applied;
         let conn = self.conn.as_mut()?;
         let (w, h) = (conn.pixels.width, conn.pixels.height);
         conn.pixels.drawing_words().map(|words| (words, w, h))
     }
 
-    /// Show the frame drawn since the last commit; `damage` empty means the whole surface.
-    pub fn commit(&mut self, damage: &[WireRect]) -> bool {
-        self.commit_inner(damage, None)
+    /// Show the frame drawn since the last present; `damage` empty means the
+    /// whole surface. The compositor learns which configure it was drawn for.
+    pub fn present(&mut self, damage: &[WireRect]) -> bool {
+        self.present_inner(damage, None)
     }
 
-    /// Show the frame drawn since the last commit and ask the compositor to raise
+    /// Show the frame drawn since the last present and ask the compositor to raise
     /// `frame_done_bit` on `slots::EVENTS` once this frame is composited (vsync pacing).
-    pub fn commit_paced(&mut self, damage: &[WireRect], frame_done_bit: u64) -> bool {
+    pub fn present_paced(&mut self, damage: &[WireRect], frame_done_bit: u64) -> bool {
         let note = P::derive(P::events(), Grant::Signal, frame_done_bit);
-        self.commit_inner(damage, note)
+        self.present_inner(damage, note)
     }
 
-    fn commit_inner(&mut self, damage: &[WireRect], frame_done: Option<P::Handle>) -> bool {
+    fn present_inner(&mut self, damage: &[WireRect], frame_done: Option<P::Handle>) -> bool {
         let Some(conn) = self.conn.as_mut() else { return false };
         let full = [WireRect { x: 0, y: 0, width: conn.pixels.width, height: conn.pixels.height }];
         let damage = if damage.is_empty() { &full[..] } else { damage };
-        let r = conn.surface.commit(Array::new(damage), frame_done, conn.pixels.drawing as u32);
+        let drawn_for = self.drawing_for;
+        let r = conn.surface.present(Array::new(damage), frame_done, conn.pixels.drawing as u32, drawn_for);
         if self.note(r).is_none() {
             return false;
         }
+        self.presented = drawn_for;
         if let Some(conn) = self.conn.as_mut() {
-            conn.pixels.committed();
+            conn.pixels.presented();
         }
         true
     }
