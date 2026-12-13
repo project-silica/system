@@ -9,7 +9,7 @@
 //! - [`surface::Surface`]: the `silica.ui.Surface` client contract with no event loop
 //!   or chrome policy (create, lend two buffers, follow configure, present,
 //!   learn compositor loss from the kernel), for programs that run their own
-//!   loop; [`surface::answer_a11y`] serves their `silica.ui.A11y` tree. It is
+//!   loop; [`Surface::push_a11y_tree`] pushes their `silica.ui.A11y` tree. It is
 //!   written once over [`platform::Platform`]: `Surface` (feature `rt`, the
 //!   default) for programs on `silica_rt`, `NativeSurface` (feature `native`)
 //!   for Rust `std` programs on Silica's libc (Servo).

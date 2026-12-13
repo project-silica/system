@@ -13,10 +13,11 @@
 
 use ::compositor::buffers::SurfaceBuffers;
 use ::compositor::{
-    AppIdentities, CompositorCore, EVENT_RING_CAPACITY, GrantError, MAX_INSTALLED_APPS, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry,
-    OwnedGrant, OwnedInstalledApp, OwnedTelemetry, cursor_hotspot, render_hw_cursor_shape_rgba, theme_to_wire, wire_to_theme,
+    AppIdentities, CompositorCore, EVENT_RING_CAPACITY, GrantError, MAX_CLIENT_REGIONS, MAX_INSTALLED_APPS, MAX_OUTPUTS, MAX_SURFACES,
+    MaterialRegionSpec, OutputGeometry, OwnedGrant, OwnedInstalledApp, OwnedTelemetry, cursor_hotspot, render_hw_cursor_shape_rgba,
+    theme_to_wire, wire_to_material_kind, wire_to_theme,
 };
-use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, TransportError, refusal, status_reply};
+use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, refusal, status_reply};
 use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
 use silica_protocols::device::manager;
 use silica_protocols::display::device::{self as display_dev, Format, Rect as DisplayRect};
@@ -26,15 +27,16 @@ use silica_protocols::scope;
 use silica_protocols::ui::MAX_SURFACE_DIM;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError, PerformReply, SnapshotReply, SnapshotRequest};
 use silica_protocols::ui::compositor::{
-    self as comp_proto, AppGrantReply, CapGrantInfo, CaptureFrameReply, CreateWindowReply, DisplayInfo, DisplaysReply, Error as CompError,
-    InjectInputReply, InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply, SetLockedReply,
-    SetTelemetryReply, SetThemeReply, SettledReply, Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry,
-    Theme as WireTheme, WatchSettledReply,
+    self as comp_proto, Anchor, AppGrantReply, CapGrantInfo, CaptureFrameReply, CreatePanelReply, CreatePopupReply, CreateWindowReply,
+    DisplayInfo, DisplaysReply, Error as CompError, InjectInputReply, InstalledAppInfo, OpenA11yReply, PollAudioActionReply,
+    PollShellActionReply, SetAccentReply, SetInstalledAppsReply, SetLockedReply, SetTelemetryReply, SetThemeReply, SettledReply,
+    Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry, Theme as WireTheme, WatchSettledReply,
 };
-use silica_protocols::ui::events::{EVENT_RING_VERSION, RECORD_SIZE as UI_EVENT_RECORD_SIZE, UiEvent};
+use silica_protocols::ui::events::{EVENT_RING_VERSION, RECORD_SIZE as UI_EVENT_RECORD_SIZE, STATE_SLOT_OFFSET, STATE_SLOT_WORDS, UiEvent};
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachBackReply, AttachReply, ClipboardGetReply, ClipboardSetReply, Cursor, Error as SurfError, PresentReply,
-    Rect as SurfRect, RequestActionReply, SetA11yReply, SetCursorReply, SetGlassRegionsReply, SetWindowTitleReply, Tile,
+    self, AckConfigureReply, AttachBackReply, AttachReply, ClipboardGetReply, ClipboardSetReply, Cursor, Error as SurfError,
+    MaterialRegion as SurfMaterialRegion, PresentReply, Rect as SurfRect, RequestActionReply, SetA11yTreeReply, SetCursorReply,
+    SetRegionsReply, SetWindowTitleReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -42,9 +44,10 @@ use silica_rt::ipc::{Channel, DRIVER_CALL_LIMIT, Events, Handle, free_slot, rele
 use silica_rt::mem::{self, SharedMemory};
 use silica_rt::mmio::Mmio;
 use silica_rt::ring::{Consumer, Producer};
+use silica_rt::seqlock::SeqSlotWriter;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_ui::a11y::{A11yNode, A11yTree};
+use silica_ui::a11y::{A11yNode, decode_a11y_frame};
 use silica_ui::gamma::Rect;
 
 silica_rt::main!(main);
@@ -74,9 +77,8 @@ const BADGE_SURFACE_ID_MASK: u64 = 0xFFFF_FFFF;
 
 /// Maximum simultaneous `Class::Input` devices connected at once.
 const MAX_INPUT_DEVICES: usize = 8;
-/// Maximum surface width/height accepted from untrusted clients.
-/// Maximum A11y child nodes pulled from a single client surface per snapshot.
-const MAX_APP_A11Y_NODES: usize = 128;
+/// Maximum serialized byte length accepted in `Surface::set_a11y_tree`.
+const MAX_PUSHED_A11Y_BYTES: usize = 64 * 1024;
 
 const _: () = {
     assert!(comp_proto::scope::SURFACE == scope::COMPOSITOR_SURFACE);
@@ -140,6 +142,9 @@ struct InputConn {
 
 /// Client-lent read-only BGRA8888 pixel frame for one surface.
 struct SurfacePixels {
+    /// Kernel `cap_notice` watch on `frame` (`SIG_SURFACE_GONE`) so revoked pixel buffers
+    /// are detected via kernel facts rather than per-frame polling (Move #2).
+    _notice: Option<Handle>,
     frame: Handle,
     mapped: mem::Lent,
     width: u32,
@@ -196,7 +201,7 @@ impl SurfacePixels {
     }
 }
 
-/// Client-lent 4 KiB `UiEvent` ring + wakeup notification.
+/// Client-lent 4 KiB `UiEvent` ring + level-triggered seqlock `SurfaceState` slot + wakeup notification.
 struct SurfaceEvents {
     /// The kernel's watches on `ring_cap` and `wake` (`SIG_SURFACE_GONE`),
     /// declared first so they end before what they watch is let go.
@@ -204,6 +209,8 @@ struct SurfaceEvents {
     ring_cap: Handle,
     _mapped: mem::Lent,
     producer: Producer<UI_EVENT_RECORD_SIZE>,
+    state_slot: SeqSlotWriter<STATE_SLOT_WORDS>,
+    last_state_serial: u64,
     wake: Handle,
 }
 
@@ -223,9 +230,20 @@ impl SurfaceEvents {
             _ => return None,
         }
         let mapped = mem::Lent::map(ring.cap(), bits, rw).ok()?;
-        let producer = Producer::<UI_EVENT_RECORD_SIZE>::new(mapped.region(), EVENT_RING_CAPACITY)?;
+        let region = mapped.region();
+        let producer = Producer::<UI_EVENT_RECORD_SIZE>::new(region, EVENT_RING_CAPACITY)?;
+        let state_slot = SeqSlotWriter::<STATE_SLOT_WORDS>::new(region, STATE_SLOT_OFFSET)?;
         let _notices = [watch_gone(ring.cap()), watch_gone(wake.cap())];
-        Some(Self { _notices, ring_cap: ring, _mapped: mapped, producer, wake })
+        Some(Self { _notices, ring_cap: ring, _mapped: mapped, producer, state_slot, last_state_serial: 0, wake })
+    }
+
+    /// Publish latest level-triggered `SurfaceState` under the seqlock; signals `wake` if serial changed.
+    fn publish_state(&mut self, state: silica_protocols::ui::events::SurfaceState) {
+        if state.serial != self.last_state_serial {
+            self.state_slot.write(&state.encode_words());
+            self.last_state_serial = state.serial;
+            let _ = sys::signal(self.wake.cap());
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -242,7 +260,6 @@ struct SurfaceRuntime {
     events: SurfaceEvents,
     pending_events: Vec<UiEvent>,
     pending_frame_done: Option<Handle>,
-    a11y: Option<a11y::Client<Channel, Handle>>,
 }
 
 impl SurfaceRuntime {
@@ -737,12 +754,19 @@ impl CompositorService {
         }
     }
 
-    /// Push all queued `UiEvent`s into each surface's client-lent `Producer<16>` ring,
-    /// reserving at least 16 free slots for critical events (`PointerButton`, `Key`, `Configure`,
-    /// `Close`, `PointerLeave`) so rapid `PointerMove` never floods the ring.
+    /// Publish latest level-triggered `SurfaceState` under each surface's seqlock,
+    /// and push edge `UiEvent`s into its client-lent `Producer<16>` ring.
     fn flush_surface_events(&mut self) {
         const RESERVED_SLOTS: u32 = 16;
         const MAX_PENDING_CRITICAL: usize = 32;
+
+        // Always sync the seqlock state slot for every live surface first so level-triggered
+        // configure/focus/theme/accent/tile/closed state is never lost on ring overflow.
+        for sr in &mut self.surfaces {
+            if let Some(state) = self.core.latest_surface_state(sr.id) {
+                sr.events.publish_state(state);
+            }
+        }
 
         let events = self.core.drain_surface_events();
         // First try draining any previously buffered critical events across all surfaces.
@@ -790,8 +814,7 @@ impl CompositorService {
             } else {
                 // Buffer critical events in a bounded pending queue. A `Configure`
                 // carries the window's whole state, so the latest replaces any one
-                // still pending and is never dropped: at most one waits, beside
-                // `MAX_PENDING_CRITICAL` edge events.
+                // still pending and is never dropped.
                 if matches!(ev, UiEvent::Configure { .. }) {
                     match sr.pending_events.iter_mut().find(|p| matches!(p, UiEvent::Configure { .. })) {
                         Some(pending) => *pending = ev,
@@ -814,15 +837,27 @@ impl CompositorService {
         }
     }
 
+    /// Deliver pending `frame_done` notifications for all presented surfaces (including
+    /// occluded and minimized surfaces so frame pacing never stalls).
+    fn deliver_frame_done(&mut self) {
+        let _ = self.core.take_frame_done_windows();
+        for sr in &mut self.surfaces {
+            if let Some(note) = sr.pending_frame_done.take() {
+                let _ = sys::signal(note.cap());
+            }
+        }
+    }
+
     /// Composite all dirty outputs per disjoint dirty rectangle into their scanout `SharedMemory`
     /// and present only the damaged regions.
     fn flush_outputs(&mut self) {
-        self.reap_revoked_surfaces();
         if self.display.is_none() {
+            self.deliver_frame_done();
             return;
         }
         if !self.core.any_dirty() {
-            // Nothing waits to be drawn: what was presented is on screen.
+            // Nothing waits to be drawn: what was presented is on screen (or occluded/minimized).
+            self.deliver_frame_done();
             self.core.mark_composited();
             self.signal_settled();
             return;
@@ -874,12 +909,8 @@ impl CompositorService {
         let elapsed_us = silica_rt::clock().now().saturating_sub(start_ns) / 1000;
         self.core.record_frame_us(elapsed_us);
 
-        // Signal pending `frame_done` notifications on committed surfaces.
-        for sr in &mut self.surfaces {
-            if let Some(note) = sr.pending_frame_done.take() {
-                let _ = sys::signal(note.cap());
-            }
-        }
+        // Signal pending `frame_done` notifications on committed surfaces (including occluded/minimized).
+        self.deliver_frame_done();
 
         if transport_failed {
             self.handle_display_gone();
@@ -900,87 +931,14 @@ impl CompositorService {
         }
     }
 
-    /// Build the aggregated root desktop accessibility tree (compositor chrome + attached app subtrees).
-    fn build_aggregated_a11y(&mut self) -> A11yTree {
-        // Ensure root chrome tree is populated even if no frame has been flushed yet.
-        if self.core.a11y_tree().nodes().is_empty() && self.core.any_dirty() {
-            self.flush_outputs();
-        }
-        let mut tree = self.core.a11y_tree().clone();
-        let win_ids: Vec<(u32, u32)> = self.core.window_a11y_ids().to_vec();
-        let locked = self.core.is_locked();
-
-        for (sid, win_node_id) in win_ids {
-            let Some((wx, wy, role)) = self.core.window(sid).map(|w| (w.rect.x, w.rect.y, w.role)) else {
-                continue;
-            };
-            if locked && role != SurfaceRole::Login {
-                continue;
-            }
-            let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
-                continue;
-            };
-            let Some(client) = &mut sr.a11y else {
-                continue;
-            };
-            let base = (sid & 0xFFFF) << 16;
-            let mut fetched = 0usize;
-            let mut start = 0u32;
-            let mut disconnected = false;
-            while fetched < MAX_APP_A11Y_NODES {
-                match client.snapshot(start) {
-                    Ok(rep) => {
-                        let mut page_count = 0u32;
-                        for n in rep.nodes.iter() {
-                            if fetched >= MAX_APP_A11Y_NODES {
-                                break;
-                            }
-                            let remapped_id = base | (n.id & 0xFFFF);
-                            let remapped_parent = if n.parent == 0 { win_node_id } else { base | (n.parent & 0xFFFF) };
-                            let mut owned = A11yNode::new(
-                                remapped_parent,
-                                n.role,
-                                n.name,
-                                n.value,
-                                Rect::new(n.x.saturating_add(wx), n.y.saturating_add(wy), n.width, n.height),
-                            )
-                            .with_state(n.state_flags)
-                            .with_actions(n.actions);
-                            owned.id = remapped_id;
-                            tree.push(owned);
-                            fetched += 1;
-                            page_count += 1;
-                        }
-                        if page_count == 0 || start.saturating_add(page_count) >= rep.total {
-                            break;
-                        }
-                        start = start.saturating_add(page_count);
-                    }
-                    Err(CallError::Transport(TransportError::Cancelled)) => {
-                        // Transient timeout while the app is busy: keep the A11y channel alive.
-                        break;
-                    }
-                    Err(CallError::Transport(_)) => {
-                        disconnected = true;
-                        break;
-                    }
-                    Err(CallError::Error(_)) => break,
-                }
-            }
-            if disconnected {
-                sr.a11y = None;
-            }
-        }
-        tree
-    }
-
-    /// Answer `silica.ui.A11y::snapshot` directly so wire `Node<'_>` slices borrow locally.
+    /// Answer `silica.ui.A11y::snapshot` directly from the cached root tree + client-pushed
+    /// subtrees (strictly non-blocking: zero outbound IPC calls to client apps).
     fn answer_a11y_snapshot(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
         let req = match SnapshotRequest::decode_message(request, caps) {
             Ok(r) => r,
             Err(e) => return status_reply(reply, reply_caps, SnapshotRequest::ORDINAL, a11y::VERSION, refusal(e)),
         };
-        let tree = self.build_aggregated_a11y();
+        let tree = self.core.ensure_a11y_tree();
         let (page, total, generation) = tree.snapshot_page(req.start_index, PART_BYTES);
         let wire_nodes: Vec<a11y::Node<'_>> = page.iter().map(A11yNode::to_wire).collect();
         let rep = SnapshotReply { nodes: Array::new(&wire_nodes), total, generation };
@@ -1094,13 +1052,97 @@ impl comp_proto::Server<Handle> for CompositorService {
             events,
             pending_events: Vec::new(),
             pending_frame_done: None,
-            a11y: None,
         });
-        // The window's first `Configure` is in its ring before the reply.
+        // The window's first `Configure` is in its seqlock & ring before the reply.
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
         let surface = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
         Ok(CreateWindowReply { surface, surface_id })
+    }
+
+    fn create_panel(
+        &mut self,
+        anchor: Anchor,
+        exclusive_zone: u32,
+        width: u32,
+        height: u32,
+        ring: Handle,
+        events: Handle,
+        ring_version: u32,
+    ) -> Result<CreatePanelReply<Handle>, CompError> {
+        if ring_version != EVENT_RING_VERSION {
+            return Err(CompError::Unsupported);
+        }
+        self.reap_revoked_surfaces();
+        if self.surfaces.len() >= MAX_SURFACES {
+            return Err(CompError::TooManySurfaces);
+        }
+        let events = SurfaceEvents::lend(ring, events).ok_or(CompError::BadMemory)?;
+        let w = width.clamp(1, MAX_SURFACE_DIM);
+        let h = height.clamp(1, MAX_SURFACE_DIM);
+        let surface_id = self.core.create_panel(anchor, exclusive_zone, w, h).ok_or(CompError::TooManySurfaces)?;
+        self.surfaces.push(SurfaceRuntime {
+            id: surface_id,
+            pixels: SurfaceBuffers::new(),
+            events,
+            pending_events: Vec::new(),
+            pending_frame_done: None,
+        });
+        self.flush_surface_events();
+        let badge = BADGE_CHILD_BIT | u64::from(surface_id);
+        let surface = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
+        Ok(CreatePanelReply { surface, surface_id })
+    }
+
+    fn create_popup(
+        &mut self,
+        parent_id: u32,
+        anchor_x: i32,
+        anchor_y: i32,
+        width: u32,
+        height: u32,
+        ring: Handle,
+        events: Handle,
+        ring_version: u32,
+    ) -> Result<CreatePopupReply<Handle>, CompError> {
+        if ring_version != EVENT_RING_VERSION {
+            return Err(CompError::Unsupported);
+        }
+        // Trust boundary: a surface-scoped app may only anchor a popup to a window owned by its own app identity.
+        let is_shell = scope::has(self.active_badge, scope::COMPOSITOR_SHELL);
+        let parent_app = self.core.window(parent_id).map(|w| w.app_id.as_str()).ok_or(CompError::Unsupported)?;
+        if !is_shell {
+            let caller_app = self.active_app.and_then(|i| self.apps.name(i)).ok_or(CompError::NoIdentity)?;
+            if !parent_app.eq_ignore_ascii_case(caller_app) {
+                return Err(CompError::NoIdentity);
+            }
+        }
+        self.reap_revoked_surfaces();
+        if self.surfaces.len() >= MAX_SURFACES {
+            return Err(CompError::TooManySurfaces);
+        }
+        let events = SurfaceEvents::lend(ring, events).ok_or(CompError::BadMemory)?;
+        let w = width.clamp(1, MAX_SURFACE_DIM);
+        let h = height.clamp(1, MAX_SURFACE_DIM);
+        let surface_id = self.core.create_popup(parent_id, anchor_x, anchor_y, w, h).ok_or(CompError::TooManySurfaces)?;
+        self.surfaces.push(SurfaceRuntime {
+            id: surface_id,
+            pixels: SurfaceBuffers::new(),
+            events,
+            pending_events: Vec::new(),
+            pending_frame_done: None,
+        });
+        self.flush_surface_events();
+        let badge = BADGE_CHILD_BIT | u64::from(surface_id);
+        let surface = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
+        Ok(CreatePopupReply { surface, surface_id })
+    }
+
+    fn set_accent(&mut self, accent: u32) -> Result<SetAccentReply, CompError> {
+        self.core.set_accent(accent.min(7) as u8);
+        self.flush_surface_events();
+        self.flush_outputs();
+        Ok(SetAccentReply {})
     }
 
     fn app_grant<'a>(&'a mut self, app_id: &'a str) -> Result<AppGrantReply<Handle>, CompError> {
@@ -1359,7 +1401,8 @@ impl surface::Server<Handle> for CompositorService {
         // address ranges are immediately reused for the resized frame.
         sr.pixels = SurfaceBuffers::new();
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
-        sr.pixels.attach(SurfacePixels { frame: pixels, mapped, width, height, stride });
+        let _notice = watch_gone(pixels.cap());
+        sr.pixels.attach(SurfacePixels { _notice, frame: pixels, mapped, width, height, stride });
         self.core.attach_surface(sid, width, height, stride)?;
         Ok(AttachReply {})
     }
@@ -1375,8 +1418,9 @@ impl surface::Server<Handle> for CompositorService {
         let (width, height, stride) = (front.width, front.height, front.stride);
         let bits = lent_frame_bits(&pixels, stride, height)?;
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let _notice = watch_gone(pixels.cap());
         let shown_back = sr.pixels.shown_index() == 1;
-        drop(sr.pixels.attach_back(SurfacePixels { frame: pixels, mapped, width, height, stride })?);
+        drop(sr.pixels.attach_back(SurfacePixels { _notice, frame: pixels, mapped, width, height, stride })?);
         if shown_back {
             // The frame on screen changed: recomposite the whole surface.
             self.core.show_surface(sid, &[]);
@@ -1431,18 +1475,71 @@ impl surface::Server<Handle> for CompositorService {
         Ok(SetWindowTitleReply {})
     }
 
-    fn set_glass_regions<'a>(&'a mut self, regions: Array<'a, SurfRect>) -> Result<SetGlassRegionsReply, SurfError> {
+    fn set_regions<'a>(
+        &'a mut self,
+        drag: Array<'a, SurfRect>,
+        controls: Array<'a, SurfRect>,
+        material: Array<'a, SurfMaterialRegion>,
+    ) -> Result<SetRegionsReply, SurfError> {
         let sid = self.active_surface_id;
-        let mut rects = Vec::new();
-        for r in regions.iter().take(16) {
-            if r.width > 0 && r.height > 0 {
-                rects.push(Rect::new(r.x, r.y, r.width, r.height));
-            }
-        }
-        if !self.core.set_surface_glass_regions(sid, &rects) {
+        let drag_rects: Vec<Rect> = drag
+            .iter()
+            .take(MAX_CLIENT_REGIONS)
+            .filter(|r| r.width > 0 && r.height > 0)
+            .map(|r| Rect::new(r.x, r.y, r.width, r.height))
+            .collect();
+        let ctrl_rects: Vec<Rect> = controls
+            .iter()
+            .take(MAX_CLIENT_REGIONS)
+            .filter(|r| r.width > 0 && r.height > 0)
+            .map(|r| Rect::new(r.x, r.y, r.width, r.height))
+            .collect();
+        let mat_specs: Vec<MaterialRegionSpec> = material
+            .iter()
+            .take(MAX_CLIENT_REGIONS)
+            .filter(|m| m.width > 0 && m.height > 0)
+            .map(|m| MaterialRegionSpec {
+                rect: Rect::new(m.x, m.y, m.width, m.height),
+                radius: m.radius,
+                kind: wire_to_material_kind(m.kind),
+            })
+            .collect();
+        if !self.core.set_regions(sid, drag_rects, ctrl_rects, mat_specs) {
             return Err(SurfError::Closed);
         }
-        Ok(SetGlassRegionsReply {})
+        Ok(SetRegionsReply {})
+    }
+
+    fn set_a11y_tree(&mut self, tree: Handle, len: u32, generation: u64) -> Result<SetA11yTreeReply, SurfError> {
+        let sid = self.active_surface_id;
+        let byte_len = len as usize;
+        if byte_len > MAX_PUSHED_A11Y_BYTES {
+            return Err(SurfError::InvalidSize);
+        }
+        let bits = match sys::inspect_slot(slots::SPACE, tree.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(Rights::READ)
+                    && 1usize.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= byte_len) =>
+            {
+                s.bits
+            }
+            _ => return Err(SurfError::BadMemory),
+        };
+        let lent = mem::Lent::map(tree.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(byte_len).is_err() {
+            return Err(SurfError::BadMemory);
+        }
+        buf.resize(byte_len, 0);
+        lent.region().read_bytes(0, &mut buf);
+        let Some(nodes) = decode_a11y_frame(&buf) else {
+            return Err(SurfError::InvalidSize);
+        };
+        if !self.core.set_pushed_a11y(sid, nodes, generation) {
+            return Err(SurfError::Closed);
+        }
+        Ok(SetA11yTreeReply {})
     }
 
     fn ack_configure(&mut self, serial: u64) -> Result<AckConfigureReply, SurfError> {
@@ -1470,19 +1567,6 @@ impl surface::Server<Handle> for CompositorService {
         self.flush_surface_events();
         self.flush_outputs();
         Ok(RequestActionReply {})
-    }
-
-    fn set_a11y(&mut self, a11y_ep: Handle) -> Result<SetA11yReply, SurfError> {
-        let sid = self.active_surface_id;
-        match sys::inspect_slot(slots::SPACE, a11y_ep.cap().0) {
-            Ok(Some(s)) if s.ty == ObjectType::Endpoint && s.rights.has(Rights::WRITE) => {}
-            _ => return Err(SurfError::BadMemory),
-        }
-        let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
-            return Err(SurfError::Closed);
-        };
-        sr.a11y = Some(a11y::Client::<Channel, Handle>::from(Channel::owned_within(a11y_ep, DRIVER_CALL_LIMIT)));
-        Ok(SetA11yReply {})
     }
 
     fn set_cursor(&mut self, cursor: Cursor) -> Result<SetCursorReply, SurfError> {
@@ -1520,26 +1604,6 @@ impl a11y::Server<Handle> for CompositorService {
     }
 
     fn perform(&mut self, node_id: u32, action: A11yAction) -> Result<PerformReply, A11yError> {
-        let surface_prefix = node_id >> 16;
-        if surface_prefix != 0 {
-            let local_id = node_id & 0xFFFF;
-            let Some(sr) = self.surfaces.iter_mut().find(|s| (s.id & 0xFFFF) == surface_prefix) else {
-                return Err(A11yError::UnknownNode);
-            };
-            let Some(client) = &mut sr.a11y else {
-                return Err(A11yError::UnknownNode);
-            };
-            match client.perform(local_id, action) {
-                Ok(_) => return Ok(PerformReply {}),
-                Err(CallError::Error(e)) => return Err(e),
-                Err(CallError::Transport(TransportError::Cancelled)) => return Err(A11yError::UnknownNode),
-                Err(CallError::Transport(_)) => {
-                    sr.a11y = None;
-                    return Err(A11yError::UnknownNode);
-                }
-            }
-        }
-
         let now_ns = silica_rt::clock().now();
         let _ = self.core.perform_a11y_action(node_id, action, now_ns)?;
         self.flush_surface_events();
@@ -1607,7 +1671,8 @@ impl Events for CompositorService {
             self.drain_inputs();
         }
         if bits & SIG_SURFACE_GONE != 0 {
-            // Reaps it, and draws what was under it.
+            // Reap revoked surfaces/buffers via kernel `cap_notice` and repaint what was under them.
+            self.reap_revoked_surfaces();
             self.flush_outputs();
         }
     }

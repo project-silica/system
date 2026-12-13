@@ -1454,7 +1454,6 @@ impl SettingsApp {
         }
         let th = theme(self.theme_kind());
         let viewport = Rect::new(0, 0, w, h);
-        let corner_r = if self.maximized_or_tiled { 0.0 } else { 12.0 };
 
         self.focus_order.clear();
         self.a11y_targets.clear();
@@ -1474,13 +1473,8 @@ impl SettingsApp {
 
         let mut canvas = Canvas::new(buf, w, h, w);
 
-        // Clear to transparent and fill Tier-2 crisp reading surface inside sculpted/square corners.
-        canvas.pixels.fill(0);
-        if corner_r > 0.0 {
-            fill_rounded_rect(&mut canvas, viewport, corner_r, th.surface_primary);
-        } else {
-            canvas.fill_rect(viewport, th.surface_primary);
-        }
+        // Fill rectangular reading surface; outer 16 px corners and border rim are owned by the compositor.
+        canvas.fill_rect(viewport, th.surface_primary);
 
         // Root A11y Window node (`parent = 0`, no siblings -> zero overlap).
         let win_id = self.a11y.push(A11yNode::new(0, Role::Window, "Settings", self.tab.label(), viewport).with_state(if self.focused {
@@ -1559,15 +1553,6 @@ impl SettingsApp {
             let footer_rect = Rect::new(0, (h - footer_h) as i32, w, footer_h);
             self.render_footer(&mut canvas, th, footer_rect, win_id);
         }
-
-        // Single crisp outer hairline frame matching compositor rounded/square clip.
-        stroke_rounded_rect(
-            &mut canvas,
-            viewport,
-            corner_r,
-            1.0,
-            if self.focused { th.accent_primary.with_alpha(150) } else { th.glass_border },
-        );
 
         // Sync A11y tree focus state with `self.focused_control`.
         if let Some(fc) = self.focused_control

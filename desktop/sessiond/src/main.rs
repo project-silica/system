@@ -49,7 +49,7 @@ use silica_protocols::session::manager::{
     LoginReply, RevokeGrantReply, SessionStatus, SetCredentialsReply, SetThemeReply, State, StatusReply, StatusRequest,
 };
 use silica_protocols::tpm::device as tpm_dev;
-use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
+use silica_protocols::ui::a11y::Action as A11yAction;
 use silica_protocols::ui::compositor::{self, CapGrantInfo, InstalledAppInfo, SurfaceRole, Telemetry, Theme as WireTheme};
 use silica_protocols::ui::events::{CONFIGURE_DARK, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
@@ -58,7 +58,7 @@ use silica_rt::mmio::Mmio;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
 use silica_sdk::Surface;
-use silica_sdk::surface::{A11yServer, SurfaceSpec, answer_a11y};
+use silica_sdk::surface::SurfaceSpec;
 use silica_ui::a11y::A11yTree;
 use silica_ui::chrome::{LoginFocus, LoginHits, LoginInteraction, draw_login_card_v3, render_wallpaper};
 use silica_ui::font::GlyphAtlas;
@@ -845,7 +845,7 @@ impl SessionService {
             h,
         );
         surface.set_event_signal(SIG_LOGIN_EVENTS);
-        if !surface.connect_badged(Some((ENDPOINT, BADGE_LOGIN_A11Y))) {
+        if !surface.connect() {
             return;
         }
 
@@ -914,6 +914,7 @@ impl SessionService {
             setup_mode,
             &mut ls.a11y,
         );
+        let _ = ls.surface.push_a11y_tree(&ls.a11y);
         ls.surface.present(&[]);
     }
 
@@ -1074,6 +1075,33 @@ impl SessionService {
                         theme_override = Some(flags & CONFIGURE_DARK != 0);
                         if action == LoginAction::None {
                             action = LoginAction::Redraw;
+                        }
+                    }
+                    UiEvent::A11yPerform { node_id, action: raw_act } => {
+                        if let Some(name) = ls.a11y.find(node_id).map(|n| n.name.clone()) {
+                            match A11yAction::from_raw(raw_act) {
+                                A11yAction::Focus => {
+                                    ls.a11y.set_focus(Some(node_id));
+                                    if name == "Theme Toggle" {
+                                        ls.focus = LoginFocus::ThemeToggle;
+                                    } else if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
+                                        ls.focus = LoginFocus::Submit;
+                                    } else if name == "Passphrase" {
+                                        ls.focus = LoginFocus::Passphrase;
+                                    }
+                                    action = LoginAction::Redraw;
+                                }
+                                A11yAction::Activate => {
+                                    if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
+                                        action = LoginAction::Submit;
+                                        break;
+                                    } else if name == "Theme Toggle" {
+                                        action = LoginAction::ToggleTheme;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                     _ => {}
@@ -1692,65 +1720,6 @@ impl SessionService {
         session_mgr::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
     }
 
-    /// Answer `silica.ui.A11y` requests for the Login surface (`BADGE_LOGIN_A11Y`).
-    fn answer_login_a11y(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
-        struct LoginA11y<'a> {
-            ls: Option<&'a mut LoginSurface>,
-            empty: A11yTree,
-            action: LoginAction,
-        }
-        impl A11yServer for LoginA11y<'_> {
-            fn tree(&self) -> &A11yTree {
-                self.ls.as_ref().map_or(&self.empty, |ls| &ls.a11y)
-            }
-            fn perform(&mut self, node_id: u32, action: A11yAction) -> Result<(), A11yError> {
-                let Some(ls) = self.ls.as_deref_mut() else {
-                    return Err(A11yError::UnknownNode);
-                };
-                let name = ls.a11y.find(node_id).ok_or(A11yError::UnknownNode)?.name.clone();
-                match action {
-                    A11yAction::Focus => {
-                        ls.a11y.set_focus(Some(node_id));
-                        if name == "Theme Toggle" {
-                            ls.focus = LoginFocus::ThemeToggle;
-                        } else if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
-                            ls.focus = LoginFocus::Submit;
-                        } else if name == "Passphrase" {
-                            ls.focus = LoginFocus::Passphrase;
-                        }
-                        self.action = LoginAction::Redraw;
-                        Ok(())
-                    }
-                    A11yAction::Activate => {
-                        if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
-                            self.action = LoginAction::Submit;
-                            Ok(())
-                        } else if name == "Theme Toggle" {
-                            self.action = LoginAction::ToggleTheme;
-                            Ok(())
-                        } else {
-                            Err(A11yError::UnsupportedAction)
-                        }
-                    }
-                    _ => Err(A11yError::UnsupportedAction),
-                }
-            }
-        }
-        let mut srv = LoginA11y { ls: self.login_surface.as_mut(), empty: A11yTree::new(), action: LoginAction::None };
-        let n = answer_a11y(request, caps, reply, reply_caps, &mut srv);
-        let action = srv.action;
-        match action {
-            LoginAction::Redraw => self.render_login_surface(),
-            LoginAction::Submit => self.submit_login_from_ui(),
-            LoginAction::ToggleTheme => {
-                let next = !self.core.dark_theme();
-                self.apply_theme(next);
-            }
-            LoginAction::None => {}
-        }
-        n
-    }
-
     /// Handle signals arriving on `slots::EVENTS`.
     fn handle_signals(&mut self, bits: u64) {
         if bits & silica_rt::END != 0 {
@@ -1967,8 +1936,6 @@ fn main(info: &'static ProcessInfo) -> i64 {
                 let badge = msg.badge;
                 if badge & FAULT_BADGE != 0 || badge < BADGE_LOGIN_A11Y {
                     service.handle_child_report(&msg);
-                } else if badge == BADGE_LOGIN_A11Y {
-                    listener.answer(&msg, |req, caps, reply, reply_caps| service.answer_login_a11y(req, caps, reply, reply_caps));
                 } else {
                     let caller = Caller::new(scope::of(badge));
                     listener.answer(&msg, |req, caps, reply, reply_caps| service.answer_session_rpc(caller, req, caps, reply, reply_caps));

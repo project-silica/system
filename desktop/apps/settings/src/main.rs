@@ -34,11 +34,10 @@ use silica_protocols::system::slots as sys_slots;
 use silica_protocols::ui::compositor::{SurfaceRole, Theme as WireTheme};
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::Tile;
-use silica_rt::ipc::{Channel, Handle, Listener};
-use silica_rt::mem::OwnedObject;
-use silica_rt::sys::{Cap, ObjectType, Wait};
+use silica_rt::ipc::{Channel, Handle};
+use silica_rt::sys::{self, Cap, Wait};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
+use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
 use silica_sdk::{HeaderControl, SLOT_AUDIO, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, Surface};
 
 silica_rt::main!(main);
@@ -65,7 +64,6 @@ const fn is_maximized_or_tiled(tile: Tile) -> bool {
 /// Live runtime state of the `settings` application.
 struct SettingsRuntime {
     ui: SettingsApp,
-    a11y_ep: OwnedObject,
     surface: Surface,
     devices: dev_mgr::Client<Channel, Handle>,
     mixer: mixer::Client<Channel, Handle>,
@@ -77,7 +75,7 @@ struct SettingsRuntime {
 }
 
 impl SettingsRuntime {
-    fn new(a11y_ep: OwnedObject, initial_dark: bool, initial_tab: Option<SettingsTab>) -> Self {
+    fn new(initial_dark: bool, initial_tab: Option<SettingsTab>) -> Self {
         let mut ui = SettingsApp::new(initial_dark, DEFAULT_WIDTH, DEFAULT_HEIGHT);
         if let Some(tab) = initial_tab {
             ui.set_tab(tab);
@@ -93,7 +91,6 @@ impl SettingsRuntime {
         surface.set_initial_dark_theme(initial_dark);
         Self {
             ui,
-            a11y_ep,
             surface,
             devices: dev_mgr::Client::from(Channel::new(DEVICES)),
             mixer: mixer::Client::from(Channel::new(MIXER)),
@@ -107,7 +104,7 @@ impl SettingsRuntime {
 
     /// Connect (or reconnect after a compositor restart) and lay out for the configured size.
     fn connect_surface(&mut self) -> bool {
-        if !self.surface.connect(Some(self.a11y_ep.cap())) {
+        if !self.surface.connect() {
             return false;
         }
         self.ui.set_focused(self.surface.focused());
@@ -264,6 +261,7 @@ impl SettingsRuntime {
         self.ui.resize(self.surface.width(), self.surface.height());
         let Some(canvas) = self.surface.canvas() else { return };
         self.ui.render(canvas.pixels);
+        let _ = self.surface.push_a11y_tree(self.ui.a11y_tree());
         self.surface.present(&[]);
     }
 
@@ -347,8 +345,38 @@ impl SettingsRuntime {
                 // The surface already re-lent its buffers; the event carries the attached size.
                 let prev_size = self.ui.size();
                 self.ui.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
+                if let UiEvent::A11yPerform { node_id, action } = ev {
+                    let act = silica_sdk::A11yAction::from_raw(action);
+                    if let Ok(outcome) = self.ui.perform_a11y(node_id, act) {
+                        needs_redraw |= outcome.needs_redraw;
+                        if let Some(a) = outcome.action {
+                            self.execute_action(a);
+                            needs_redraw = true;
+                            if self.should_exit {
+                                return;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 let outcome = self.ui.handle_event(ev);
                 needs_redraw |= outcome.needs_redraw || self.ui.size() != prev_size;
+                continue;
+            }
+
+            if let UiEvent::A11yPerform { node_id, action } = ev {
+                let act = silica_sdk::A11yAction::from_raw(action);
+                if let Ok(outcome) = self.ui.perform_a11y(node_id, act) {
+                    needs_redraw |= outcome.needs_redraw;
+                    if let Some(a) = outcome.action {
+                        self.execute_action(a);
+                        needs_redraw = true;
+                        if self.should_exit {
+                            return;
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -401,25 +429,6 @@ impl SettingsRuntime {
     }
 }
 
-impl silica_sdk::surface::A11yServer for SettingsRuntime {
-    fn tree(&self) -> &silica_ui::a11y::A11yTree {
-        self.ui.a11y_tree()
-    }
-
-    fn perform(&mut self, node_id: u32, action: silica_sdk::A11yAction) -> Result<(), silica_protocols::ui::a11y::Error> {
-        let outcome = self.ui.perform_a11y(node_id, action)?;
-        let mut needs_redraw = outcome.needs_redraw;
-        if let Some(act) = outcome.action {
-            self.execute_action(act);
-            needs_redraw = true;
-        }
-        if needs_redraw && !self.should_exit {
-            self.render_and_present();
-        }
-        Ok(())
-    }
-}
-
 /// Paginate `silica.device.Manager::list` for a single device class.
 fn list_devices_by_class(
     client: &mut dev_mgr::Client<Channel, Handle>,
@@ -456,33 +465,21 @@ fn main(info: &'static ProcessInfo) -> i64 {
         4 => Some(SettingsTab::System),
         _ => None,
     });
-    let Ok(a11y_ep) = OwnedObject::new(ObjectType::Endpoint, 0) else {
-        println!("ERROR: settings: failed to allocate A11y endpoint");
-        return 1;
-    };
-    let a11y_cap = a11y_ep.cap();
-    let mut rt = SettingsRuntime::new(a11y_ep, initial_dark, initial_tab);
+    let mut rt = SettingsRuntime::new(initial_dark, initial_tab);
 
     rt.refresh_snapshot();
     if rt.connect_surface() {
         rt.render_and_present();
     }
 
-    let mut listener = Listener::new(a11y_cap);
     loop {
         if rt.should_exit {
             return 0;
         }
-        match listener.recv_listening(slots::EVENTS, Wait::Forever) {
-            Ok(msg) => {
-                if let Some(bits) = msg.signals() {
-                    rt.handle_signals(bits);
-                } else {
-                    listener.answer(&msg, |req, caps, reply, reply_caps| answer_a11y(req, caps, reply, reply_caps, &mut rt));
-                }
-            }
+        match sys::recv(slots::EVENTS, Wait::Forever) {
+            Ok(msg) => rt.handle_signals(msg.badge),
             Err(_) => {
-                println!("ERROR: settings: A11y listener endpoint lost");
+                println!("ERROR: settings: events notification closed");
                 return 1;
             }
         }

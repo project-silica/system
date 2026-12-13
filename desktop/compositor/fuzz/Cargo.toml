@@ -22,6 +22,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "compositor_sequence"
+path = "fuzz_targets/compositor_sequence.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 
 [profile.release]
