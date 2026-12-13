@@ -23,7 +23,8 @@ use silica_protocols::ui::compositor::{SurfaceRole, Theme as WireTheme};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_protocols::ui::surface::{Configure, Cursor, Error as SurfaceError, Tile};
 use silica_ui::a11y::{
-    A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED, STATE_SELECTED,
+    A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED, STATE_LIVE,
+    STATE_SELECTED,
 };
 use silica_ui::blur::BlurScratch;
 use silica_ui::chrome::{
@@ -152,10 +153,10 @@ pub const fn theme_to_wire(t: ThemeKind) -> WireTheme {
     }
 }
 
-/// Encode `UiEvent::Configure` flags (`bit 0` focused, `bit 1` dark_theme, `bits 2..5` tile).
+/// Encode `UiEvent::Configure` flags from window state.
 #[inline]
 pub const fn encode_configure_flags(focused: bool, dark: bool, tile: Tile) -> u32 {
-    (if focused { 1 } else { 0 }) | (if dark { 2 } else { 0 }) | ((tile.raw() & 0x7) << 2)
+    silica_protocols::ui::events::configure_flags(focused, dark, tile.raw())
 }
 
 #[inline]
@@ -444,8 +445,10 @@ pub struct WindowState {
     pub acked_size: Option<(u32, u32)>,
     /// Smallest size the client lays out in (`create_surface` min; `0` none).
     pub min_size: (u32, u32),
-    /// Whether the client reads ring format v1 (no serials in ring configures).
-    pub ring_v1: bool,
+    /// Serial the frame shown was drawn for (`present`; `0` before the first).
+    pub drawn_for: u64,
+    /// Whether the frame last presented has been composited onto its output.
+    pub composited: bool,
     pub scale_pct: u32,
     pub pending_close: bool,
 }
@@ -540,6 +543,14 @@ impl WindowState {
             tile: self.tile,
             closed: self.pending_close,
         }
+    }
+
+    /// Whether what is shown reflects this window's latest state: its last
+    /// `present` was drawn for the latest configure and has been composited.
+    /// A window not yet presented is not settled (the screen lacks it); a
+    /// minimized one is (it is not on screen).
+    pub fn is_settled(&self) -> bool {
+        self.tile == Tile::Minimized || (self.drawn_for == self.configure_serial && self.composited)
     }
 
     /// Build a [`UiEvent::Configure`] record matching this window's latest configure serial and scale.
@@ -1295,7 +1306,7 @@ impl CompositorCore {
     }
 
     /// Switch the live visual theme, invalidate the cached wallpaper, mark all outputs dirty,
-    /// and notify all open surfaces with `UiEvent::Theme`.
+    /// and send every open surface a new `Configure` carrying it.
     pub fn set_theme(&mut self, kind: ThemeKind) {
         if self.theme == kind {
             return;
@@ -1305,9 +1316,10 @@ impl CompositorCore {
         self.a11y_dirty = true;
         self.mark_all_outputs_dirty();
         let dark = kind.is_dark();
-        let ids: Vec<u32> = self.windows.iter().map(|w| w.id).collect();
-        for wid in ids {
-            self.push_surface_event(wid, UiEvent::Theme { dark });
+        for i in 0..self.windows.len() {
+            self.windows[i].reconfigure();
+            let (wid, ev) = (self.windows[i].id, self.windows[i].configure_event(dark));
+            self.push_surface_event(wid, ev);
         }
     }
 
@@ -1889,7 +1901,8 @@ impl CompositorCore {
             configured: [(0, 0, 0); CONFIGURE_HISTORY],
             acked_size: None,
             min_size: (min.0.min(MAX_SURFACE_DIM), min.1.min(MAX_SURFACE_DIM)),
-            ring_v1: true,
+            drawn_for: 0,
+            composited: false,
             scale_pct,
             pending_close: false,
         };
@@ -2233,8 +2246,41 @@ impl CompositorCore {
         }
     }
 
-    /// Commit damaged surface-local rectangles and make the surface visible (focusing on first commit).
-    pub fn commit_surface(&mut self, id: u32, damage_rects: &[Rect]) -> bool {
+    /// Show what surface `id` presented: drawn for configure `drawn_for`,
+    /// with damaged surface-local rectangles `damage_rects`.
+    ///
+    /// Trust-boundary contract: `drawn_for` must be a configure serial sent to
+    /// this surface (non-zero, at most the latest) and never below the serial
+    /// of a previous `present`; else `Err(SurfaceError::Outside)` and nothing
+    /// changes. `Err(SurfaceError::Closed)` for unknown surfaces.
+    pub fn present_surface(&mut self, id: u32, damage_rects: &[Rect], drawn_for: u64) -> Result<(), SurfaceError> {
+        let win = self.windows.iter_mut().find(|w| w.id == id).ok_or(SurfaceError::Closed)?;
+        if drawn_for == 0 || drawn_for > win.configure_serial || drawn_for < win.drawn_for {
+            return Err(SurfaceError::Outside);
+        }
+        win.drawn_for = drawn_for;
+        win.composited = false;
+        self.show_surface(id, damage_rects);
+        Ok(())
+    }
+
+    /// How much of the desktop is still changing: the windows on screen whose
+    /// shown frame does not yet reflect their latest state
+    /// ([`WindowState::is_settled`]), plus one while an animation runs.
+    pub fn unsettled(&self) -> u32 {
+        self.windows.iter().filter(|w| !w.is_settled()).count() as u32 + u32::from(self.animation.is_some())
+    }
+
+    /// Record that every presented frame has been composited onto its output.
+    pub fn mark_composited(&mut self) {
+        for w in &mut self.windows {
+            w.composited = true;
+        }
+    }
+
+    /// Show damaged surface-local rectangles of what surface `id` lends and
+    /// make the surface visible (focusing on first show).
+    pub fn show_surface(&mut self, id: u32, damage_rects: &[Rect]) -> bool {
         let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
             return false;
         };
@@ -2336,22 +2382,13 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Record the event ring format the client negotiated in `attach_events`
-    /// (v1 records carry no configure serials, so such a client attaches at
-    /// the latest configured size instead of an acknowledged one).
-    pub fn set_ring_version(&mut self, id: u32, ring_version: u32) {
-        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
-            win.ring_v1 = ring_version < silica_protocols::ui::events::EVENT_RING_VERSION;
-        }
-    }
-
     /// Whether surface `id` may lend a `width x height` buffer: only at the
-    /// size of its last acknowledged configure (or, for a ring v1 client,
-    /// its latest configure). `InvalidSize` otherwise, `Closed` if unknown.
+    /// size of its last acknowledged configure. `InvalidSize` otherwise,
+    /// `Closed` if unknown.
     pub fn check_attach(&self, id: u32, width: u32, height: u32) -> Result<(), SurfaceError> {
         let win = self.windows.iter().find(|w| w.id == id).ok_or(SurfaceError::Closed)?;
         let size = (width, height);
-        if win.acked_size == Some(size) || (win.ring_v1 && win.configured_size() == size) { Ok(()) } else { Err(SurfaceError::InvalidSize) }
+        if win.acked_size == Some(size) { Ok(()) } else { Err(SurfaceError::InvalidSize) }
     }
 
     /// Apply a client-initiated tile transition or close request.
@@ -2393,7 +2430,8 @@ impl CompositorCore {
         true
     }
 
-    /// Apply focus flag changes and queue `UiEvent::Focus` transitions.
+    /// Apply focus flag changes and send each window whose focus changed a
+    /// new `Configure` carrying it.
     fn apply_focus(&mut self, target: Option<u32>) {
         let mut to_emit = Vec::new();
         for w in &mut self.windows {
@@ -2408,7 +2446,14 @@ impl CompositorCore {
                 self.held_key = None;
                 self.keyboard.pending_dead = None;
             }
-            self.push_surface_event(wid, UiEvent::Focus { focused });
+            let dark = self.theme.is_dark();
+            let ev = self.windows.iter_mut().find(|w| w.id == wid).map(|w| {
+                w.reconfigure();
+                w.configure_event(dark)
+            });
+            if let Some(ev) = ev {
+                self.push_surface_event(wid, ev);
+            }
             self.a11y_dirty = true;
         }
     }
@@ -4572,7 +4617,8 @@ impl CompositorCore {
                         format!("{} {} {}", dock_state.clock_hm, dock_state.date_month, dock_state.date_day),
                         dl.clock,
                     )
-                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS)
+                    .with_state(STATE_LIVE),
                 );
                 self.a11y_targets.push((nid, A11yTarget::DockClock));
             }
@@ -5396,7 +5442,7 @@ mod tests {
         let mut c = test_core();
         let victim = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
         attach_configured(&mut c, victim);
-        c.commit_surface(victim, &[]);
+        c.show_surface(victim, &[]);
 
         let attacker = c.create_surface("Background", "files", SurfaceRole::Normal, 400, 300).unwrap();
         // Uncommitted surface must NOT steal focus!
@@ -5410,7 +5456,7 @@ mod tests {
 
         // Once attacker commits it takes focus, now victim becomes unfocused and is denied.
         attach_configured(&mut c, attacker);
-        c.commit_surface(attacker, &[]);
+        c.show_surface(attacker, &[]);
         assert_eq!(c.focused_window_id(), Some(attacker));
         assert_eq!(c.clipboard_get(victim), Err(SurfaceError::Denied));
         assert_eq!(c.clipboard_set(victim, "overwrite"), Err(SurfaceError::Denied));
@@ -5435,7 +5481,6 @@ mod tests {
     fn security_a_buffer_unlike_the_configured_size_is_refused() {
         let mut c = test_core();
         let w = c.create_surface("Overlay", "files", SurfaceRole::Normal, 1000, 700).unwrap();
-        c.set_ring_version(w, silica_protocols::ui::events::EVENT_RING_VERSION);
         let cfg = c.configure_for(w).unwrap();
         // A 1x1 buffer for a 1000x700 window: everything but one pixel would show
         // what lies behind while the window still owned that area.
@@ -5459,13 +5504,53 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_v1_client_lends_the_latest_configured_size() {
+    fn a_window_is_settled_only_when_its_latest_state_is_presented_and_composited() {
         let mut c = test_core();
-        let w = c.create_surface("Old", "files", SurfaceRole::Normal, 640, 480).unwrap();
-        c.set_ring_version(w, silica_protocols::ui::events::EVENT_RING_VERSION_V1);
-        let cfg = c.configure_for(w).unwrap();
-        assert_eq!(c.attach_surface(w, cfg.width, cfg.height, cfg.width), Ok(()));
-        assert_eq!(c.attach_surface(w, 1, 1, 1), Err(SurfaceError::InvalidSize));
+        let a = c.create_surface("A", "files", SurfaceRole::Normal, 640, 480).unwrap();
+        let b = c.create_surface("B", "terminal", SurfaceRole::Normal, 640, 480).unwrap();
+        assert_eq!(c.unsettled(), 2, "created, not yet drawn");
+
+        let sa = c.configure_for(a).unwrap().serial;
+        assert_eq!(c.present_surface(a, &[], 0), Err(SurfaceError::Outside), "no serial");
+        assert_eq!(c.present_surface(a, &[], sa + 1), Err(SurfaceError::Outside), "never sent");
+        // Showing `a` focuses it: a new configure it has not drawn yet.
+        assert_eq!(c.present_surface(a, &[], sa), Ok(()));
+        assert_eq!(c.unsettled(), 2, "a is behind, b not drawn");
+        let sa = c.configure_for(a).unwrap().serial;
+        assert!(c.configure_for(a).unwrap().focused);
+        assert_eq!(c.present_surface(a, &[], sa), Ok(()));
+        assert_eq!(c.unsettled(), 2, "a presented but not composited");
+        c.mark_composited();
+        assert_eq!(c.unsettled(), 1, "b not drawn");
+        assert_eq!(c.present_surface(a, &[], sa - 1), Err(SurfaceError::Outside), "older than presented");
+
+        // Focus moving to `b` changes both windows' state.
+        let sb = c.configure_for(b).unwrap().serial;
+        assert_eq!(c.present_surface(b, &[], sb), Ok(()));
+        c.mark_composited();
+        assert_eq!(c.unsettled(), 2, "a lost focus, b gained it");
+        for w in [a, b] {
+            let s = c.configure_for(w).unwrap().serial;
+            assert_eq!(c.present_surface(w, &[], s), Ok(()));
+        }
+        c.mark_composited();
+        assert_eq!(c.unsettled(), 0);
+
+        // A theme change reaches every window as a configure, never as a separate record.
+        c.set_theme(c.theme_kind().toggled());
+        assert_eq!(c.unsettled(), 2);
+        let evs = c.drain_surface_events();
+        assert!(evs.iter().all(|(_, e)| matches!(e, UiEvent::Configure { .. })));
+        // A stale frame never settles a window.
+        assert_eq!(c.present_surface(a, &[], c.window(a).unwrap().drawn_for), Ok(()));
+        c.mark_composited();
+        assert_eq!(c.unsettled(), 2);
+        // A minimized window is not on screen.
+        assert!(c.request_surface_action(b, Tile::Minimized, false, 0));
+        let s = c.configure_for(a).unwrap().serial;
+        assert_eq!(c.present_surface(a, &[], s), Ok(()));
+        c.mark_composited();
+        assert_eq!(c.unsettled(), 0);
     }
 
     #[test]
@@ -5499,12 +5584,12 @@ mod tests {
         let mut c = test_core();
         let victim = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
         attach_configured(&mut c, victim);
-        c.commit_surface(victim, &[]);
+        c.show_surface(victim, &[]);
         let v = c.window(victim).unwrap().rect;
 
         let attacker = c.create_surface("Overlay", "files", SurfaceRole::Normal, 300, 220).unwrap();
         attach_configured(&mut c, attacker);
-        c.commit_surface(attacker, &[]);
+        c.show_surface(attacker, &[]);
         let a = c.window(attacker).unwrap().rect;
         // Maximized, the attacker acknowledges but never lends a buffer at the new
         // size: its old one covers only the top-left corner, the victim shows beside it.
@@ -5529,10 +5614,10 @@ mod tests {
         let mut c = test_core();
         let below = c.create_surface("Files", "files", SurfaceRole::Normal, 900, 600).unwrap();
         attach_configured(&mut c, below);
-        c.commit_surface(below, &[]);
+        c.show_surface(below, &[]);
         let w = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
         attach_configured(&mut c, w);
-        c.commit_surface(w, &[]);
+        c.show_surface(w, &[]);
         assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
         let max = c.configure_for(w).unwrap();
         c.ack_configure(w, max.serial).unwrap();
@@ -5558,7 +5643,7 @@ mod tests {
         let mut c = test_core();
         let w = c.create_surface("Servo", "servo", SurfaceRole::Normal, 640, 480).unwrap();
         attach_configured(&mut c, w);
-        c.commit_surface(w, &[]);
+        c.show_surface(w, &[]);
         let mut fb = vec![0u32; 1280 * 800];
         let window_width = |c: &mut CompositorCore, fb: &mut [u32]| {
             assert!(c.compose_output(0, fb, 1280, false, |_, _, _, _| false).is_some());
@@ -5571,7 +5656,7 @@ mod tests {
         let max = c.configure_for(w).unwrap();
         assert_eq!(window_width(&mut c, &mut fb), Some(640));
         attach_configured(&mut c, w);
-        c.commit_surface(w, &[]);
+        c.show_surface(w, &[]);
         assert_eq!(window_width(&mut c, &mut fb), Some(max.width), "the node follows the buffer once attached");
     }
 
@@ -5580,7 +5665,7 @@ mod tests {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 400, 300).unwrap();
         attach_configured(&mut c, w1);
-        c.commit_surface(w1, &[]);
+        c.show_surface(w1, &[]);
         let _ = c.drain_surface_events();
 
         let rect = c.window(w1).unwrap().rect;
@@ -5615,7 +5700,7 @@ mod tests {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 1200, 700).unwrap();
         attach_configured(&mut c, w1);
-        c.commit_surface(w1, &[]);
+        c.show_surface(w1, &[]);
         c.tile_window(w1, Tile::Maximized, 100);
         let mut fb = vec![0u32; 1280 * 800];
         let _ = c.compose_output(0, &mut fb, 1280, true, |_, _, _, _| false);
@@ -5655,7 +5740,7 @@ mod tests {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
         attach_configured(&mut c, w1);
-        c.commit_surface(w1, &[]);
+        c.show_surface(w1, &[]);
         let _ = c.drain_surface_events();
 
         // Hover SE corner -> ResizeNwse cursor; drag by (+60, +50) -> resizes cleanly.
@@ -5739,7 +5824,7 @@ mod tests {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
         attach_configured(&mut c, w1);
-        c.commit_surface(w1, &[]);
+        c.show_surface(w1, &[]);
         let _ = c.drain_surface_events();
 
         let orig = c.window(w1).unwrap().rect;
@@ -5799,13 +5884,13 @@ mod tests {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 360).unwrap();
         attach_configured(&mut c, w1);
-        c.commit_surface(w1, &[]);
+        c.show_surface(w1, &[]);
         let w2 = c.create_surface("Files", "files", SurfaceRole::Normal, 540, 400).unwrap();
         attach_configured(&mut c, w2);
-        c.commit_surface(w2, &[]);
+        c.show_surface(w2, &[]);
         let w3 = c.create_surface("Settings", "settings", SurfaceRole::Normal, 540, 400).unwrap();
         attach_configured(&mut c, w3);
-        c.commit_surface(w3, &[]);
+        c.show_surface(w3, &[]);
         assert_eq!(c.focused_window_id(), Some(w3));
 
         // Super+Left / Super+Right / Super+Up / Super+Down tile respecting dock reserve (800 - 80 = 720).
@@ -5903,11 +5988,11 @@ mod tests {
         let mut c = test_core();
         let user_win = c.create_surface("Secrets", "files", SurfaceRole::Normal, 400, 300).unwrap();
         attach_configured(&mut c, user_win);
-        c.commit_surface(user_win, &[]);
+        c.show_surface(user_win, &[]);
 
         let login_win = c.create_surface("Login", "login", SurfaceRole::Login, 1280, 800).unwrap();
         attach_configured(&mut c, login_win);
-        c.commit_surface(login_win, &[]);
+        c.show_surface(login_win, &[]);
 
         let user_pixel = Color::rgb(0xEE, 0x11, 0x22).to_bgra_u32();
         let login_pixel = Color::rgb(0x11, 0x22, 0x33).to_bgra_u32();
@@ -5964,7 +6049,7 @@ mod tests {
             let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 480, 320).unwrap();
             attach_configured(&mut c, w1);
             c.set_surface_glass_regions(w1, &[Rect::new(0, 0, 480, 36)]);
-            c.commit_surface(w1, &[]);
+            c.show_surface(w1, &[]);
             c.handle_pointer_move(200, 180, false);
 
             let mut surf = vec![Color::rgb(0x1E, 0x20, 0x22).to_bgra_u32(); 480 * 320];
@@ -5985,7 +6070,7 @@ mod tests {
             assert_eq!(c.wallpaper_builds(), 1);
 
             assert_eq!(c.compose_output(0, &mut fb, 1280, false, |_, _, _, _| true), None);
-            c.commit_surface(w1, &[Rect::new(10, 40, 64, 32)]);
+            c.show_surface(w1, &[Rect::new(10, 40, 64, 32)]);
             assert!(
                 c.compose_output(0, &mut fb, 1280, false, |sid, y, x0, dst| {
                     if sid != w1 {
@@ -6069,7 +6154,7 @@ mod tests {
         // Once running, clicking the Dock tile minimizes and restores the dynamic app window.
         let ws = c.create_surface("Servo", "servo", SurfaceRole::Normal, 800, 560).unwrap();
         attach_configured(&mut c, ws);
-        c.commit_surface(ws, &[]);
+        c.show_surface(ws, &[]);
         assert_eq!(c.focused_window_id(), Some(ws));
         let dl = c.primary_dock_layout().unwrap();
         assert_eq!(dl.extra_count, 2);
@@ -6087,8 +6172,8 @@ mod tests {
         use silica_protocols::ui::compositor::{
             self as comp_proto, CapGrantInfo, CaptureFrameReply, CreateSurfaceReply, DisplaysReply, Error as CompError, InjectInputReply,
             InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply, SetInstalledAppsRequest,
-            SetLockedReply, SetTelemetryReply, SetThemeReply, Stats as WireStats, StatsReply, Telemetry as WireTelemetry,
-            Theme as WireTheme,
+            SetLockedReply, SetTelemetryReply, SetThemeReply, SettledReply, SettledRequest, Stats as WireStats, StatsReply,
+            Telemetry as WireTelemetry, Theme as WireTheme, WatchSettledReply,
         };
 
         struct DummyServer {
@@ -6156,6 +6241,14 @@ mod tests {
                 self.called += 1;
                 Ok(SetInstalledAppsReply {})
             }
+            fn settled(&mut self) -> SettledReply {
+                self.called += 1;
+                SettledReply { unsettled: 0 }
+            }
+            fn watch_settled(&mut self, _note: NoCap) -> Result<WatchSettledReply, CompError> {
+                self.called += 1;
+                Ok(WatchSettledReply {})
+            }
         }
 
         // Encode a valid `SetInstalledAppsRequest` wire message.
@@ -6194,6 +6287,21 @@ mod tests {
         );
         let hdr = Header::decode(&reply_buf[..n]).expect("reply header");
         assert_eq!(hdr.status, Status::Ok);
+        assert_eq!(srv.called, 1);
+
+        // Whether the desktop has settled is the shell's to ask: a `surface`-only
+        // client cannot learn when other apps redraw.
+        let req_len = encode_request(&mut req_buf, &mut req_caps, SettledRequest::ORDINAL, comp_proto::VERSION, SettledRequest {}).unwrap();
+        let mut reply_caps = CapList::<NoCap>::new();
+        let n = comp_proto::dispatch_scoped(
+            &mut srv,
+            Caller::new(comp_proto::scope::SURFACE),
+            &req_buf[..req_len],
+            CapList::new(),
+            &mut reply_buf[..],
+            &mut reply_caps,
+        );
+        assert_eq!(Header::decode(&reply_buf[..n]).expect("reply header").status, Status::PermissionDenied);
         assert_eq!(srv.called, 1);
     }
 
@@ -6255,7 +6363,7 @@ mod tests {
         let mut c = test_core();
         let w = c.create_surface("Browser", "servo", SurfaceRole::Normal, 640, 480).unwrap();
         attach_configured(&mut c, w);
-        c.commit_surface(w, &[]);
+        c.show_surface(w, &[]);
         let _ = c.drain_surface_events();
 
         // Idle: no deadline (0 idle wakeups).

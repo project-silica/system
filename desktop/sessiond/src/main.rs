@@ -57,7 +57,7 @@ use silica_protocols::session::manager::{
 };
 use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, CapGrantInfo, InstalledAppInfo, SurfaceRole, Telemetry, Theme as WireTheme};
-use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
+use silica_protocols::ui::events::{CONFIGURE_DARK, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
 use silica_rt::mem::{self, Lent, OwnedObject};
 use silica_rt::mmio::Mmio;
@@ -804,7 +804,7 @@ impl SessionService {
             setup_mode,
             &mut ls.a11y,
         );
-        ls.surface.commit(&[]);
+        ls.surface.present(&[]);
     }
 
     /// Drain all pending input/configure events from the Login surface ring and act on them.
@@ -960,11 +960,8 @@ impl SessionService {
                             }
                         }
                     }
-                    UiEvent::Theme { dark } => {
-                        theme_override = Some(dark);
-                    }
                     UiEvent::Configure { flags, .. } => {
-                        theme_override = Some((flags & 2) != 0);
+                        theme_override = Some(flags & CONFIGURE_DARK != 0);
                         if action == LoginAction::None {
                             action = LoginAction::Redraw;
                         }

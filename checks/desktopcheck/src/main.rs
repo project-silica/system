@@ -8,11 +8,13 @@
 //!
 //! 1. `desktop.login`         — wait for `Locked` session + display, authenticate.
 //! 2. `desktop.apps`          — launch `terminal`, `files`, `settings`; verify surfaces.
-//! 3. `desktop.theme_capture` — capture `DaylightQuartz` vs `DarkPrism` frames, hash & compare.
+//! 3. `desktop.theme_capture` — capture light and dark frames; with the login screen they are
+//!    golden shots, each taken once the compositor reports the desktop settled
+//!    (`watch_settled`), sent to the host on the console port (`show_golden`).
 //! 4. `desktop.a11y`          — paginate root desktop A11y tree; validate Dock, Telemetry, Shield, windows & bounds.
 //! 5. `desktop.audio`         — list outputs, set master volume, stream PCM periods with 0 underruns.
 //! 6. `desktop.revoke`        — O(1) revoke `"files"` `"Home Vault (RW)"` grant; verify `"files"` stays alive.
-//! 7. `desktop.quiet`         — settle animations, sleep 3 s, assert strictly 0 idle wakeups in compositor & audiod.
+//! 7. `desktop.quiet`         — wait until settled, sleep 3 s, assert strictly 0 idle wakeups in compositor & audiod.
 //! 8. `desktop.faults`        — restart `compositor` via `silica.system.Manager`; verify session & apps reconnect.
 //!
 //! Prints `TEST desktop.<case> PASS` per sub-suite and `DESKTOPCHECK OK` on exit 0.
@@ -23,6 +25,7 @@
 use silica_audio::{OFF_CAPACITY, OFF_READ_POS, OFF_WAKE_FLAGS, OFF_WRITE_POS, frame_spans, free_frames};
 use silica_idl_rt::{Array, CallError};
 use silica_protocols::audio::mixer;
+use silica_protocols::device::manager as device_mgr;
 use silica_protocols::session::manager::{self as session_mgr, Error as SessionError, State as SessionState};
 use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::ui::a11y::{self, Role};
@@ -54,11 +57,14 @@ const SESSION_CAP: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR_CAP: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER_CAP: Cap = Cap(slots::FIRST_GRANT + 2);
 const SYSTEM_CAP: Cap = Cap(slots::FIRST_GRANT + 3);
+const DEVICE_CAP: Cap = Cap(slots::FIRST_GRANT + 4);
 
 type SessionClient = session_mgr::Client<Channel, Handle>;
 type CompositorClient = compositor::Client<Channel, Handle>;
 type MixerClient = mixer::Client<Channel, Handle>;
 type SystemClient = sys_mgr::Client<Channel, Handle>;
+type DeviceClient = device_mgr::Client<Channel, Handle>;
+type PortClient = silica_protocols::console::port::Client<Channel, Handle>;
 type A11yClient = a11y::Client<Channel, Handle>;
 type SurfaceClient = surface::Client<Channel, Handle>;
 
@@ -82,6 +88,27 @@ fn new_note() -> Result<OwnedObject, String> {
 fn sleep_ns(note: &OwnedObject, ns: u64) {
     let deadline = silica_rt::clock().now().saturating_add(ns);
     let _ = sys::recv(note.cap(), Wait::Until(deadline));
+}
+
+/// Wait for the compositor to report the desktop settled (`watch_settled`):
+/// every window shows a frame drawn for its latest state and no animation
+/// runs. The fact from the party that has it, not a guessed pause; the bound
+/// only turns a compositor that never settles into a failure.
+fn wait_settled(comp: &mut CompositorClient, what: &str) -> Result<(), String> {
+    let note = new_note()?;
+    comp.watch_settled(lend(note.cap(), Rights::WRITE, 0)?).map_err(|e| format!("watch_settled ({what}): {e:?}"))?;
+    let deadline = silica_rt::clock().now().saturating_add(5 * SECOND);
+    if sys::recv(note.cap(), Wait::Until(deadline)).is_ok_and(|m| m.badge != 0) {
+        return Ok(());
+    }
+    let unsettled = comp.settled().map(|r| r.unsettled);
+    Err(format!("the desktop did not settle within 5 s of {what} (unsettled={unsettled:?})"))
+}
+
+/// The compositor's theme, which `silica.session.Manager.set_theme` sets before it returns.
+fn expect_theme(comp: &mut CompositorClient, want: Theme) -> Result<(), String> {
+    let got = comp.stats().map_err(|e| format!("compositor.stats: {e:?}"))?.stats.theme;
+    if got == want { Ok(()) } else { Err(format!("theme {got:?} after set_theme({want:?})")) }
 }
 
 fn lend(cap: Cap, rights: Rights, badge: u64) -> Result<Handle, String> {
@@ -195,6 +222,7 @@ struct OwnedA11yNode {
     role: Role,
     name: String,
     value: String,
+    state_flags: u32,
     x: i32,
     y: i32,
     width: u32,
@@ -217,6 +245,7 @@ fn collect_a11y_tree(comp: &mut CompositorClient) -> Result<(Vec<OwnedA11yNode>,
                 role: n.role,
                 name: String::from(n.name),
                 value: String::from(n.value),
+                state_flags: n.state_flags,
                 x: n.x,
                 y: n.y,
                 width: n.width,
@@ -290,11 +319,12 @@ fn run() -> Result<(), String> {
     let mut mixer = MixerClient::from(Channel::within(MIXER_CAP, RPC_LIMIT));
     let mut system = SystemClient::from(Channel::within(SYSTEM_CAP, RPC_LIMIT));
     let timer = new_note()?;
+    let mut port = GoldenPort::open()?;
 
     // -----------------------------------------------------------------------
     // Sub-suite 1: desktop.login
     // -----------------------------------------------------------------------
-    let displays = check_login(&mut session, &mut comp, &timer)?;
+    let displays = check_login(&mut session, &mut comp, &mut port, &timer)?;
     println!("TEST desktop.login PASS");
 
     // -----------------------------------------------------------------------
@@ -307,7 +337,7 @@ fn run() -> Result<(), String> {
     // Sub-suite 3: desktop.theme_capture
     // -----------------------------------------------------------------------
     let primary = primary_display(&displays)?;
-    check_theme_capture(&mut session, &mut comp, primary, &timer)?;
+    check_theme_capture(&mut session, &mut comp, &mut port, primary)?;
     println!("TEST desktop.theme_capture PASS");
 
     // -----------------------------------------------------------------------
@@ -352,7 +382,12 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn check_login(session: &mut SessionClient, comp: &mut CompositorClient, timer: &OwnedObject) -> Result<Vec<DisplayGeom>, String> {
+fn check_login(
+    session: &mut SessionClient,
+    comp: &mut CompositorClient,
+    port: &mut GoldenPort,
+    timer: &OwnedObject,
+) -> Result<Vec<DisplayGeom>, String> {
     let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
     let displays = loop {
         let sess_ready = matches!(session.status(), Ok(r) if r.status.state == SessionState::Locked);
@@ -366,6 +401,14 @@ fn check_login(session: &mut SessionClient, comp: &mut CompositorClient, timer: 
         }
         sleep_ns(timer, 100 * MILLI);
     };
+
+    {
+        let primary = primary_display(&displays)?;
+        let bits = scanout_bits(primary.width, primary.height)?;
+        let frame = SharedMemory::new(bits).map_err(|e| format!("capture frame alloc(bits={bits}): {e:?}"))?;
+        wait_settled(comp, "the login screen")?;
+        show_golden(comp, port, primary.id, &frame, "login-first-boot")?;
+    }
 
     // Verify fresh unconfigured boot fails closed against hardcoded "silica"/"silica".
     let cred_before = session.credential_status().map_err(|e| format!("session.credential_status: {e:?}"))?;
@@ -429,46 +472,32 @@ fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &
     }
 }
 
-fn wait_theme(comp: &mut CompositorClient, want: Theme, timeout_ns: u64, timer: &OwnedObject) -> Result<(), String> {
-    let deadline = silica_rt::clock().now().saturating_add(timeout_ns);
-    loop {
-        if let Ok(rep) = comp.stats()
-            && rep.stats.theme == want
-        {
-            return Ok(());
-        }
-        if silica_rt::clock().now() >= deadline {
-            let got = comp.stats().map(|r| r.stats.theme).ok();
-            return Err(format!("timed out waiting for theme {want:?} (got {got:?})"));
-        }
-        sleep_ns(timer, 50 * MILLI);
-    }
-}
-
 fn check_theme_capture(
     session: &mut SessionClient,
     comp: &mut CompositorClient,
+    port: &mut GoldenPort,
     primary: DisplayGeom,
-    timer: &OwnedObject,
 ) -> Result<(), String> {
     // Ensure we start in DaylightQuartz so the light vs dark transition is deterministic.
     session.set_theme(false).map_err(|e| format!("session.set_theme(false): {e:?}"))?;
-    wait_theme(comp, Theme::DaylightQuartz, 3 * SECOND, timer)?;
-    sleep_ns(timer, 150 * MILLI);
+    expect_theme(comp, Theme::DaylightQuartz)?;
+    wait_settled(comp, "the light theme")?;
 
     let bits = scanout_bits(primary.width, primary.height)?;
     let frame = SharedMemory::new(bits).map_err(|e| format!("capture frame alloc(bits={bits}): {e:?}"))?;
 
     let (h_light, distinct_light) = capture_and_hash(comp, primary.id, &frame)?;
+    show_golden(comp, port, primary.id, &frame, "desktop-apps-light")?;
     if distinct_light < 2 {
         return Err(format!("DaylightQuartz capture was blank (distinct_colors={distinct_light})"));
     }
 
     session.set_theme(true).map_err(|e| format!("session.set_theme(true): {e:?}"))?;
-    wait_theme(comp, Theme::DarkPrism, 3 * SECOND, timer)?;
-    sleep_ns(timer, 150 * MILLI);
+    expect_theme(comp, Theme::DarkPrism)?;
+    wait_settled(comp, "the dark theme")?;
 
     let (h_dark, distinct_dark) = capture_and_hash(comp, primary.id, &frame)?;
+    show_golden(comp, port, primary.id, &frame, "desktop-apps-dark")?;
     if distinct_dark < 2 {
         return Err(format!("DarkPrism capture was blank (distinct_colors={distinct_dark})"));
     }
@@ -577,17 +606,34 @@ fn count_px(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory, p
     Ok(n)
 }
 
-/// `silica.ui.Surface` v3 double buffering, end to end: once a commit names a
+/// `silica.ui.Surface` v3 double buffering, end to end: once a present names a
 /// buffer, the compositor shows only that buffer, so what the client draws
 /// into the other one never reaches the screen, even when the compositor
-/// recomposites the window meanwhile. Hostile buffer indices are refused.
-/// `commit` composites before it returns and `capture_frame` flushes pending
+/// recomposites the window meanwhile. Hostile buffer indices, configure
+/// serials and ring formats are refused.
+/// `present` composites before it returns and `capture_frame` flushes pending
 /// damage first, so call order alone orders what is captured: no sleeps.
 fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
     let created = comp
         .create_surface("Double buffer check", "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE)
         .map_err(|e| format!("create_surface: {e:?}"))?;
     let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
+    // Only ring format 3 is spoken: a client that cannot read configure serials
+    // cannot say what its frames were drawn for.
+    let ring_mem = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
+    let note = new_note()?;
+    for old in [1, 2] {
+        if !matches!(
+            surf.attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, old),
+            Err(CallError::Error(SurfError::Outside))
+        ) {
+            return Err(format!("attach_events with ring format {old} was not refused with outside"));
+        }
+    }
+    let att = surf
+        .attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, EVENT_RING_VERSION)
+        .map_err(|e| format!("attach_events: {e:?}"))?;
+    let serial = att.configure.serial;
     let bits = scanout_bits(DBUF_SIDE, DBUF_SIDE)?;
     let front = SharedMemory::new(bits).map_err(|e| format!("front alloc: {e:?}"))?;
     let back = SharedMemory::new(bits).map_err(|e| format!("back alloc: {e:?}"))?;
@@ -608,28 +654,35 @@ fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
     if !matches!(surf.attach_back(lend(back.frame(), Rights::READ, 0)?), Err(CallError::Error(SurfError::NotAttached))) {
         return Err(String::from("a refused attach left a buffer attached"));
     }
+    surf.ack_configure(serial).map_err(|e| format!("ack_configure: {e:?}"))?;
     surf.attach(lend(front.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
-    if !matches!(surf.commit(Array::new(&all), None, 1), Err(CallError::Error(SurfError::NotAttached))) {
-        return Err(String::from("commit(buffer=1) without a back buffer was not refused with not_attached"));
+    if !matches!(surf.present(Array::new(&all), None, 1, serial), Err(CallError::Error(SurfError::NotAttached))) {
+        return Err(String::from("present(buffer=1) without a back buffer was not refused with not_attached"));
     }
-    if !matches!(surf.commit(Array::new(&all), None, 2), Err(CallError::Error(SurfError::Outside))) {
-        return Err(String::from("commit(buffer=2) was not refused with outside"));
+    if !matches!(surf.present(Array::new(&all), None, 2, serial), Err(CallError::Error(SurfError::Outside))) {
+        return Err(String::from("present(buffer=2) was not refused with outside"));
+    }
+    // A frame must name a configure this surface was sent.
+    for hostile in [0, serial + 1_000] {
+        if !matches!(surf.present(Array::new(&all), None, 0, hostile), Err(CallError::Error(SurfError::Outside))) {
+            return Err(format!("present(drawn_for={hostile}) was not refused with outside"));
+        }
     }
     if !matches!(surf.attach_back(lend(tiny.frame(), Rights::READ, 0)?), Err(CallError::Error(SurfError::BadMemory))) {
         return Err(String::from("attach_back with a frame too small was not refused with bad_memory"));
     }
-    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0): {e:?}"))?;
+    surf.present(Array::new(&all), None, 0, serial).map_err(|e| format!("present(0): {e:?}"))?;
 
     // Buffer 1 shown.
     fill_frame(&back, BLUE);
     surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
-    surf.commit(Array::new(&all), None, 1).map_err(|e| format!("commit(1): {e:?}"))?;
+    surf.present(Array::new(&all), None, 1, serial).map_err(|e| format!("present(1): {e:?}"))?;
     let cap_bits = scanout_bits(primary.width, primary.height)?;
     let capture = SharedMemory::new(cap_bits).map_err(|e| format!("capture alloc: {e:?}"))?;
     let blue = count_px(comp, primary.id, &capture, BLUE)?;
     let red = count_px(comp, primary.id, &capture, RED)?;
     if blue < (DBUF_SIDE * DBUF_SIDE / 2) as usize || red != 0 {
-        return Err(format!("after commit(1): blue={blue} red={red}; the back buffer is not the one shown"));
+        return Err(format!("after present(1): blue={blue} red={red}; the back buffer is not the one shown"));
     }
 
     // Draw into the front buffer (not shown) and make the compositor
@@ -641,11 +694,11 @@ fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
         return Err(format!("{green} pixels of the buffer being drawn reached the screen"));
     }
 
-    // Committing the front buffer shows it.
-    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0) after drawing: {e:?}"))?;
+    // Presenting the front buffer shows it.
+    surf.present(Array::new(&all), None, 0, serial).map_err(|e| format!("present(0) after drawing: {e:?}"))?;
     let green = count_px(comp, primary.id, &capture, GREEN)?;
     if green < (DBUF_SIDE * DBUF_SIDE / 2) as usize {
-        return Err(format!("after commit(0): green={green}; the front buffer is not shown again"));
+        return Err(format!("after present(0): green={green}; the front buffer is not shown again"));
     }
     let _ = surf.request_action(Tile::Floating, true);
     println!("desktopcheck: double buffering blue={blue} green={green}");
@@ -679,10 +732,10 @@ fn check_buffer_let_go(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
     let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
     fill_frame(&front, RED);
     surf.attach(lend(front.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
-    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit(0): {e:?}"))?;
+    surf.present(Array::new(&all), None, 0, cfg.serial).map_err(|e| format!("present(0): {e:?}"))?;
     fill_frame(&back, BLUE);
     surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
-    surf.commit(Array::new(&all), None, 1).map_err(|e| format!("commit(1): {e:?}"))?;
+    surf.present(Array::new(&all), None, 1, cfg.serial).map_err(|e| format!("present(1): {e:?}"))?;
 
     // Let go of buffer 0, the one being drawn into: the window stays, blue.
     drop(front);
@@ -709,7 +762,8 @@ fn check_buffer_let_go(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
     let big = SharedMemory::new(scanout_bits(w, h)?).map_err(|e| format!("maximized alloc: {e:?}"))?;
     surf.ack_configure(u64::from(serial)).map_err(|e| format!("ack_configure(maximized): {e:?} (the window was removed)"))?;
     surf.attach(lend(big.frame(), Rights::READ, 0)?, w, h, w).map_err(|e| format!("attach(maximized): {e:?}"))?;
-    surf.commit(Array::new(&[SurfRect { x: 0, y: 0, width: w, height: h }]), None, 0).map_err(|e| format!("commit(maximized): {e:?}"))?;
+    surf.present(Array::new(&[SurfRect { x: 0, y: 0, width: w, height: h }]), None, 0, u64::from(serial))
+        .map_err(|e| format!("present(maximized): {e:?}"))?;
     let _ = surf.request_action(Tile::Floating, true);
     println!("desktopcheck: a window whose client let go of a buffer stays (blue={blue}) and is maximized to {w}x{h}");
     Ok(())
@@ -736,7 +790,7 @@ fn check_window_goes_with_client(comp: &mut CompositorClient, timer: &OwnedObjec
     fill_frame(&frame, RED);
     surf.attach(lend(frame.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
     let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
-    surf.commit(Array::new(&all), None, 0).map_err(|e| format!("commit: {e:?}"))?;
+    surf.present(Array::new(&all), None, 0, att.configure.serial).map_err(|e| format!("present: {e:?}"))?;
     let shown = |comp: &mut CompositorClient| -> Result<bool, String> {
         Ok(collect_a11y_tree(comp)?.0.iter().any(|n| n.role == Role::Window && n.name == TITLE))
     };
@@ -865,9 +919,8 @@ fn check_quiet(
     timer: &OwnedObject,
 ) -> Result<(), String> {
     session.set_theme(false).map_err(|e| format!("session.set_theme(false) before quiet: {e:?}"))?;
-    wait_theme(comp, Theme::DaylightQuartz, 3 * SECOND, timer)?;
-    // Allow any 140 ms chrome/window animations to settle completely.
-    sleep_ns(timer, 400 * MILLI);
+    expect_theme(comp, Theme::DaylightQuartz)?;
+    wait_settled(comp, "the light theme before the quiet window")?;
 
     let c0 = comp.stats().map_err(|e| format!("compositor.stats(c0): {e:?}"))?.stats.idle_wakeups;
     let a0 = mixer.stats().map_err(|e| format!("mixer.stats(a0): {e:?}"))?.stats.idle_wakeups;
@@ -924,4 +977,89 @@ fn check_faults(
         }
         sleep_ns(timer, 100 * MILLI);
     }
+}
+
+/// The console port golden shots travel through to the host (qemu.sh
+/// --console-port): a port write is answered once the device has taken the
+/// bytes, so nothing is lost on the way, unlike a log, which never waits.
+struct GoldenPort {
+    port: PortClient,
+}
+
+impl GoldenPort {
+    /// The first console port, waiting (on the device manager's notice, not a
+    /// clock) for its driver to start if it has not yet.
+    fn open() -> Result<Self, String> {
+        let mut devices = DeviceClient::from(Channel::within(DEVICE_CAP, RPC_LIMIT));
+        let changed = new_note()?;
+        devices.watch(device_mgr::Class::Port, lend(changed.cap(), Rights::WRITE, 0)?).map_err(|e| format!("device.watch(port): {e:?}"))?;
+        let deadline = silica_rt::clock().now().saturating_add(RPC_LIMIT);
+        let id = loop {
+            let listed = devices.list(device_mgr::Class::Port, 0).map_err(|e| format!("device.list(port): {e:?}"))?;
+            if let Some(d) = listed.devices.iter().next() {
+                break d.id;
+            }
+            if silica_rt::clock().now() >= deadline {
+                return Err(String::from("no console port: golden shots travel to the host through one (qemu.sh --console-port)"));
+            }
+            let _ = sys::recv(changed.cap(), Wait::Until(deadline));
+        };
+        let driver = devices.open(id, None).map_err(|e| format!("device.open(console port {id}): {e:?}"))?.driver;
+        Ok(GoldenPort { port: PortClient::from(Channel::owned_within(driver, RPC_LIMIT)) })
+    }
+
+    fn send(&mut self, data: &[u8]) -> Result<(), String> {
+        for chunk in data.chunks(2048) {
+            self.port.write(chunk).map_err(|e| format!("console port write: {e:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Show output `output_id`'s current frame to the host as golden shot `name`
+/// (checked by os/host-tools `screen golden` against
+/// `checks/desktopcheck/goldens/<name>.png`). On the port: a line
+/// `GOLDEN <name> <width> <height> <live> <bytes> <crc32>` and then the PNG,
+/// where `<live>` lists the rectangles (`x,y,w,h;...`, or `-`) of values that
+/// change on their own (a clock): the accessibility tree marks them, and the
+/// comparison skips them.
+fn show_golden(comp: &mut CompositorClient, port: &mut GoldenPort, output_id: u32, frame: &SharedMemory, name: &str) -> Result<(), String> {
+    let rep = comp
+        .capture_frame(output_id, lend(frame.frame(), RW, 0)?)
+        .map_err(|e| format!("compositor.capture_frame({output_id}) for golden {name}: {e:?}"))?;
+    let (w, h, stride) = (rep.width as usize, rep.height as usize, rep.stride as usize);
+    let mem = frame.shared();
+    if w == 0 || h == 0 || stride < w || stride.saturating_mul(h).saturating_mul(4) > mem.len() {
+        return Err(format!("capture for golden {name}: {w}x{h} stride {stride} does not fit the {} byte frame", mem.len()));
+    }
+    let mut pixels = Vec::with_capacity(w * h);
+    let mut row = silica_rt::alloc::vec![0u8; w * 4];
+    for y in 0..h {
+        mem.read_bytes(y * stride * 4, &mut row);
+        // The scanout's fourth byte is padding: the screen is opaque.
+        pixels.extend(row.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p) | 0xFF00_0000));
+    }
+    let (nodes, _) = collect_a11y_tree(comp)?;
+    let mut live = String::new();
+    for n in nodes.iter().filter(|n| n.state_flags & silica_ui::a11y::STATE_LIVE != 0) {
+        let (x0, y0) = (n.x.clamp(0, w as i32) as u32, n.y.clamp(0, h as i32) as u32);
+        let x1 = (i64::from(n.x) + i64::from(n.width)).clamp(0, w as i64) as u32;
+        let y1 = (i64::from(n.y) + i64::from(n.height)).clamp(0, h as i64) as u32;
+        if x1 > x0 && y1 > y0 {
+            if !live.is_empty() {
+                live.push(';');
+            }
+            live.push_str(&format!("{x0},{y0},{},{}", x1 - x0, y1 - y0));
+        }
+    }
+    if live.is_empty() {
+        live.push('-');
+    }
+    let png = silica_ui::png::encode_bgra_png(w as u32, h as u32, &pixels);
+    drop(pixels);
+    let header = format!("GOLDEN {name} {w} {h} {live} {} {:08x}\n", png.len(), silica_ui::png::crc32(&png));
+    port.send(header.as_bytes())?;
+    port.send(&png)?;
+    println!("desktopcheck: golden shot {name} shown ({} bytes, live regions {live})", png.len());
+    Ok(())
 }

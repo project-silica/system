@@ -27,12 +27,14 @@ use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError,
 use silica_protocols::ui::compositor::{
     self as comp_proto, CapGrantInfo, CaptureFrameReply, CreateSurfaceReply, DisplayInfo, DisplaysReply, Error as CompError,
     InjectInputReply, InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply, SetLockedReply,
-    SetTelemetryReply, SetThemeReply, Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry, Theme as WireTheme,
+    SetTelemetryReply, SetThemeReply, SettledReply, Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry,
+    Theme as WireTheme, WatchSettledReply,
 };
-use silica_protocols::ui::events::{RECORD_SIZE as UI_EVENT_RECORD_SIZE, UiEvent};
+use silica_protocols::ui::events::{EVENT_RING_VERSION, RECORD_SIZE as UI_EVENT_RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachBackReply, AttachEventsReply, AttachReply, ClipboardGetReply, ClipboardSetReply, CommitReply, Cursor,
-    Error as SurfError, Rect as SurfRect, RequestActionReply, SetA11yReply, SetCursorReply, SetGlassRegionsReply, SetTitleReply, Tile,
+    self, AckConfigureReply, AttachBackReply, AttachEventsReply, AttachReply, ClipboardGetReply, ClipboardSetReply, Cursor,
+    Error as SurfError, PresentReply, Rect as SurfRect, RequestActionReply, SetA11yReply, SetCursorReply, SetGlassRegionsReply,
+    SetTitleReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -200,7 +202,6 @@ struct SurfaceEvents {
     _mapped: mem::Lent,
     producer: Producer<UI_EVENT_RECORD_SIZE>,
     wake: Handle,
-    ring_version: u32,
 }
 
 impl SurfaceEvents {
@@ -248,6 +249,11 @@ struct CompositorService {
     idl_launch_app: String,
     /// Whether display recovery is in progress after a driver death notice.
     pending_display_recovery: bool,
+    /// Badge of the `silica.ui.Compositor` call being dispatched.
+    active_badge: u64,
+    /// `watch_settled` waiters: one per caller badge (a new watch replaces
+    /// the caller's previous one), so callers bound their number.
+    settled_waiters: Vec<(u64, Handle)>,
 }
 
 impl CompositorService {
@@ -263,6 +269,8 @@ impl CompositorService {
             idl_displays: Vec::new(),
             idl_launch_app: String::new(),
             pending_display_recovery: false,
+            active_badge: 0,
+            settled_waiters: Vec::new(),
         }
     }
 
@@ -296,7 +304,7 @@ impl CompositorService {
                     self.core.detach_surface(id);
                 } else {
                     // What is shown changed: draw the window again.
-                    self.core.commit_surface(id, &[]);
+                    self.core.show_surface(id, &[]);
                 }
             }
             i += 1;
@@ -700,7 +708,7 @@ impl CompositorService {
 
     /// Push all queued `UiEvent`s into each surface's client-lent `Producer<16>` ring,
     /// reserving at least 16 free slots for critical events (`PointerButton`, `Key`, `Configure`,
-    /// `Focus`, `Theme`, `Close`, `PointerLeave`) so rapid `PointerMove` never floods the ring.
+    /// `Close`, `PointerLeave`) so rapid `PointerMove` never floods the ring.
     fn flush_surface_events(&mut self) {
         const RESERVED_SLOTS: u32 = 16;
         const MAX_PENDING_CRITICAL: usize = 32;
@@ -717,10 +725,7 @@ impl CompositorService {
             let mut pushed_any = false;
             while !sr.pending_events.is_empty() && ev_state.producer.room() > 0 {
                 let ev = sr.pending_events.remove(0);
-                let Some(encoded) = ev.encode_for(ev_state.ring_version) else {
-                    continue;
-                };
-                if ev_state.producer.push(&encoded).is_ok() {
+                if ev_state.producer.push(&ev.encode()).is_ok() {
                     pushed_any = true;
                 } else {
                     sr.pending_events.insert(0, ev);
@@ -748,26 +753,23 @@ impl CompositorService {
                 if !sr.pending_events.is_empty() || ev_state.producer.room() < RESERVED_SLOTS {
                     continue;
                 }
-                if let Some(encoded) = ev.encode_for(ev_state.ring_version)
-                    && ev_state.producer.push(&encoded).is_ok()
-                    && ev_state.producer.wake_needed()
-                {
+                if ev_state.producer.push(&ev.encode()).is_ok() && ev_state.producer.wake_needed() {
                     let _ = sys::signal(ev_state.wake.cap());
                 }
             } else if sr.pending_events.is_empty() && ev_state.producer.room() > 0 {
-                if let Some(encoded) = ev.encode_for(ev_state.ring_version)
-                    && ev_state.producer.push(&encoded).is_ok()
-                    && ev_state.producer.wake_needed()
-                {
+                if ev_state.producer.push(&ev.encode()).is_ok() && ev_state.producer.wake_needed() {
                     let _ = sys::signal(ev_state.wake.cap());
                 }
             } else {
-                // Buffer critical event in bounded pending queue (coalescing consecutive Configure).
-                if matches!(ev, UiEvent::Configure { .. })
-                    && let Some(last) = sr.pending_events.last_mut()
-                    && matches!(last, UiEvent::Configure { .. })
-                {
-                    *last = ev;
+                // Buffer critical events in a bounded pending queue. A `Configure`
+                // carries the window's whole state, so the latest replaces any one
+                // still pending and is never dropped: at most one waits, beside
+                // `MAX_PENDING_CRITICAL` edge events.
+                if matches!(ev, UiEvent::Configure { .. }) {
+                    match sr.pending_events.iter_mut().find(|p| matches!(p, UiEvent::Configure { .. })) {
+                        Some(pending) => *pending = ev,
+                        None => sr.pending_events.push(ev),
+                    }
                 } else if sr.pending_events.len() < MAX_PENDING_CRITICAL {
                     sr.pending_events.push(ev);
                 }
@@ -789,7 +791,13 @@ impl CompositorService {
     /// and present only the damaged regions.
     fn flush_outputs(&mut self) {
         self.reap_revoked_surfaces();
-        if !self.core.any_dirty() || self.display.is_none() {
+        if self.display.is_none() {
+            return;
+        }
+        if !self.core.any_dirty() {
+            // Nothing waits to be drawn: what was presented is on screen.
+            self.core.mark_composited();
+            self.signal_settled();
             return;
         }
 
@@ -848,6 +856,20 @@ impl CompositorService {
 
         if transport_failed {
             self.handle_display_gone();
+        } else {
+            self.core.mark_composited();
+            self.signal_settled();
+        }
+    }
+
+    /// Signal every `watch_settled` waiter once every window on screen shows
+    /// its latest state.
+    fn signal_settled(&mut self) {
+        if self.settled_waiters.is_empty() || self.core.unsettled() != 0 {
+            return;
+        }
+        for (_, note) in self.settled_waiters.drain(..) {
+            let _ = sys::signal(note.cap());
         }
     }
 
@@ -1244,6 +1266,23 @@ impl comp_proto::Server<Handle> for CompositorService {
         self.flush_outputs();
         Ok(SetInstalledAppsReply {})
     }
+
+    fn settled(&mut self) -> SettledReply {
+        SettledReply { unsettled: self.core.unsettled() }
+    }
+
+    fn watch_settled(&mut self, note: Handle) -> Result<WatchSettledReply, CompError> {
+        match sys::inspect_slot(slots::SPACE, note.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {}
+            _ => return Err(CompError::BadMemory),
+        }
+        let badge = self.active_badge;
+        self.settled_waiters.retain(|(b, _)| *b != badge);
+        self.settled_waiters.push((badge, note));
+        // Settled already, or as soon as what is pending is composited.
+        self.flush_outputs();
+        Ok(WatchSettledReply {})
+    }
 }
 
 impl surface::Server<Handle> for CompositorService {
@@ -1283,13 +1322,19 @@ impl surface::Server<Handle> for CompositorService {
         drop(sr.pixels.attach_back(SurfacePixels { frame: pixels, mapped, width, height, stride })?);
         if shown_back {
             // The frame on screen changed: recomposite the whole surface.
-            self.core.commit_surface(sid, &[]);
+            self.core.show_surface(sid, &[]);
             self.flush_outputs();
         }
         Ok(AttachBackReply {})
     }
 
-    fn commit<'a>(&'a mut self, damage: Array<'a, SurfRect>, frame_done: Option<Handle>, buffer: u32) -> Result<CommitReply, SurfError> {
+    fn present<'a>(
+        &'a mut self,
+        damage: Array<'a, SurfRect>,
+        frame_done: Option<Handle>,
+        buffer: u32,
+        drawn_for: u64,
+    ) -> Result<PresentReply, SurfError> {
         let sid = self.active_surface_id;
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
@@ -1315,12 +1360,10 @@ impl surface::Server<Handle> for CompositorService {
                 rects.push(Rect::new(r.x, r.y, r.width, r.height));
             }
         }
-        if !self.core.commit_surface(sid, &rects) {
-            return Err(SurfError::Closed);
-        }
+        self.core.present_surface(sid, &rects, drawn_for)?;
         self.flush_surface_events();
         self.flush_outputs();
-        Ok(CommitReply {})
+        Ok(PresentReply {})
     }
 
     fn set_title<'a>(&'a mut self, title: &'a str, app_id: &'a str) -> Result<SetTitleReply, SurfError> {
@@ -1347,6 +1390,10 @@ impl surface::Server<Handle> for CompositorService {
 
     fn attach_events(&mut self, ring: Handle, events: Handle, ring_version: u32) -> Result<AttachEventsReply, SurfError> {
         let sid = self.active_surface_id;
+        // Format 3 is the only one: its `Configure` carries the serial `present` names.
+        if ring_version != EVENT_RING_VERSION {
+            return Err(SurfError::Outside);
+        }
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
         let bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
             Ok(Some(s)) if s.ty == ObjectType::Frame && s.bits >= 12 && s.rights.has(rw) => s.bits,
@@ -1361,16 +1408,10 @@ impl surface::Server<Handle> for CompositorService {
         };
         let mapped = mem::Lent::map(ring.cap(), bits, rw).map_err(|_| SurfError::BadMemory)?;
         let producer = Producer::<UI_EVENT_RECORD_SIZE>::new(mapped.region(), EVENT_RING_CAPACITY).ok_or(SurfError::BadMemory)?;
-        let negotiated = if ring_version == 0 {
-            silica_protocols::ui::events::EVENT_RING_VERSION_V1
-        } else {
-            ring_version.min(silica_protocols::ui::events::EVENT_RING_VERSION)
-        };
         let _notices = [watch_gone(ring.cap()), watch_gone(events.cap())];
-        sr.events = Some(SurfaceEvents { _notices, ring_cap: ring, _mapped: mapped, producer, wake: events, ring_version: negotiated });
-        self.core.set_ring_version(sid, negotiated);
+        sr.events = Some(SurfaceEvents { _notices, ring_cap: ring, _mapped: mapped, producer, wake: events });
         let configure = self.core.configure_for(sid).ok_or(SurfError::Closed)?;
-        Ok(AttachEventsReply { configure, ring_version: negotiated })
+        Ok(AttachEventsReply { configure, ring_version: EVENT_RING_VERSION })
     }
 
     fn ack_configure(&mut self, serial: u64) -> Result<AckConfigureReply, SurfError> {
@@ -1490,6 +1531,7 @@ impl Events for CompositorService {
     ) -> usize {
         if badge & BADGE_CHILD_BIT == 0 {
             let scopes = scope::of(badge);
+            self.active_badge = badge;
             return comp_proto::dispatch_scoped(self, Caller::new(scopes), request, caps, reply, reply_caps);
         }
         if badge & BADGE_A11Y_BIT != 0 {

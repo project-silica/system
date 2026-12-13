@@ -421,7 +421,7 @@ impl<'a> EventCtx<'a> {
         self.header_hits
     }
 
-    /// Schedule a repaint and damage commit after event processing completes.
+    /// Schedule a repaint and damage present after event processing completes.
     pub fn request_redraw(&mut self) {
         self.redraw = true;
     }
@@ -481,7 +481,7 @@ pub trait App {
     /// Render the application frame into `ctx.canvas`.
     fn render(&mut self, ctx: &mut RenderCtx<'_>);
 
-    /// Handle one [`UiEvent`]. Return `true` to trigger a repaint and damage commit.
+    /// Handle one [`UiEvent`]. Return `true` to trigger a repaint and damage present.
     fn on_event(&mut self, ev: UiEvent, ctx: &mut EventCtx<'_>) -> bool {
         let _ = (ev, ctx);
         false
@@ -496,7 +496,7 @@ pub trait App {
 
     /// Handle an application-defined notification bit on `slots::EVENTS`
     /// (bits outside `silica_rt::END`, compositor restart `1 << 0`, and surface
-    /// events `1 << 16`). Return `true` to trigger a repaint and damage commit.
+    /// events `1 << 16`). Return `true` to trigger a repaint and damage present.
     fn on_signal(&mut self, bits: u64, ctx: &mut EventCtx<'_>) -> bool {
         let _ = (bits, ctx);
         false
@@ -622,7 +622,7 @@ impl AppWindow {
                         len
                     });
                     if self.apply_header_action(follow_up) && !self.should_exit {
-                        self.render_and_commit(app);
+                        self.render_and_present(app);
                     }
                 }
                 Err(_) => return 1,
@@ -634,11 +634,11 @@ impl AppWindow {
     /// Create the surface (if the compositor grant is live) and paint the first frame.
     fn connect<A: App>(&mut self, app: &mut A) {
         if self.grants.compositor().is_some_and(Grants::is_alive) && self.surface.connect(Some(self.a11y_endpoint.cap())) {
-            self.render_and_commit(app);
+            self.render_and_present(app);
         }
     }
 
-    fn render_and_commit<A: App>(&mut self, app: &mut A) {
+    fn render_and_present<A: App>(&mut self, app: &mut A) {
         let kind = self.theme_kind();
         let focused = self.surface.focused();
         let tile = self.surface.tile();
@@ -688,7 +688,7 @@ impl AppWindow {
         app.build_a11y(&mut self.a11y, window_a11y_id);
 
         // A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
-        self.surface.commit(&[]);
+        self.surface.present(&[]);
     }
 
     fn apply_header_action(&mut self, action: HeaderAction) -> bool {
@@ -708,10 +708,10 @@ impl AppWindow {
     }
 
     fn drain_surface_events<A: App>(&mut self, app: &mut A) {
-        let before = (self.surface.width(), self.surface.height(), self.surface.focused(), self.surface.dark_theme());
         let mut pending = Vec::new();
         self.surface.poll_events(&mut pending);
-        let mut dirty = before != (self.surface.width(), self.surface.height(), self.surface.focused(), self.surface.dark_theme());
+        // Every configure is drawn and presented, so the window settles.
+        let mut dirty = self.surface.behind();
 
         for ev in pending {
             if self.should_exit {
@@ -739,7 +739,7 @@ impl AppWindow {
         }
 
         if dirty && !self.should_exit {
-            self.render_and_commit(app);
+            self.render_and_present(app);
         }
     }
 
@@ -772,7 +772,7 @@ impl AppWindow {
             let (app_dirty, requests) = self.with_event_ctx(|ctx| app.on_signal(custom, ctx));
             let redraw = app_dirty || requests.redraw;
             if !self.apply_requests(requests) && redraw && !self.should_exit {
-                self.render_and_commit(app);
+                self.render_and_present(app);
             }
         }
     }

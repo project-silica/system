@@ -1,0 +1,26 @@
+[package]
+name = "silica-png-fuzz"
+description = "Coverage-guided fuzz target for the PNG decoder and its zlib/DEFLATE decoder: untrusted images from bundles never panic, never allocate past the caller's bound, and re-encode to the same pixels (run by tools/fuzz.sh)."
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+silica-png = { path = ".." }
+
+[[bin]]
+name = "png_decode"
+path = "fuzz_targets/png_decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[profile.release]
+debug = 1

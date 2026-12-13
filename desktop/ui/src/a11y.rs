@@ -15,6 +15,9 @@ pub const STATE_SELECTED: u32 = 1 << 1;
 pub const STATE_CHECKED: u32 = 1 << 2;
 pub const STATE_DISABLED: u32 = 1 << 3;
 pub const STATE_EXPANDED: u32 = 1 << 4;
+/// The value changes on its own (a clock): announced politely, skipped by
+/// golden-image comparisons.
+pub const STATE_LIVE: u32 = 1 << 5;
 
 /// Action bitmask bits matching `silica.ui.A11y::Node::actions` (`1 << (action - 1)`).
 pub const ACTION_ACTIVATE: u32 = 1 << 0;

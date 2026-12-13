@@ -15,7 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
+use silica_protocols::ui::events::{CONFIGURE_FOCUSED, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_protocols::ui::surface::Cursor;
 use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action, Role, STATE_DISABLED, STATE_FOCUSED,
@@ -1307,7 +1307,7 @@ impl FilesState {
             UiEvent::PointerButton { button: 2, pressed: true, x, y, .. } => self.handle_right_down(x, y),
             UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
             UiEvent::PointerLeave => (self.clear_hovers(), FilesCommand::None),
-            UiEvent::Focus { focused: false } => {
+            UiEvent::Configure { flags, .. } if flags & CONFIGURE_FOCUSED == 0 => {
                 self.context_menu.close();
                 self.editor_dragging = false;
                 (self.clear_hovers(), FilesCommand::None)

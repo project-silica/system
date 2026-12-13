@@ -259,13 +259,13 @@ impl SettingsRuntime {
         self.ui.update_snapshot(snap);
     }
 
-    /// Render the current UI frame into the buffer the compositor is not showing, and commit it.
+    /// Render the current UI frame into the buffer the compositor is not showing, and present it.
     /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
-    fn render_and_commit(&mut self) {
+    fn render_and_present(&mut self) {
         self.ui.resize(self.surface.width(), self.surface.height());
         let Some(canvas) = self.surface.canvas() else { return };
         self.ui.render(canvas.pixels);
-        self.surface.commit(&[]);
+        self.surface.present(&[]);
     }
 
     /// Execute a semantic [`SettingsAction`] with truthful rollback on IPC error or revocation.
@@ -339,7 +339,8 @@ impl SettingsRuntime {
         let mut events = Vec::new();
         self.surface.poll_events(&mut events);
 
-        let mut needs_redraw = false;
+        // Every configure (size, focus, theme, tile, scale) is drawn and presented.
+        let mut needs_redraw = self.surface.behind();
         let mut pending_volume: Option<(u32, bool)> = None;
 
         for ev in events {
@@ -382,7 +383,7 @@ impl SettingsRuntime {
         self.sync_cursor();
 
         if needs_redraw {
-            self.render_and_commit();
+            self.render_and_present();
         }
     }
 
@@ -393,7 +394,7 @@ impl SettingsRuntime {
         }
         if bits & SIG_COMPOSITOR_RESTART != 0 && self.connect_surface() {
             self.refresh_snapshot();
-            self.render_and_commit();
+            self.render_and_present();
         }
         if bits & SIG_SURFACE_EVENTS != 0 {
             self.drain_surface_events();
@@ -414,7 +415,7 @@ impl silica_sdk::surface::A11yServer for SettingsRuntime {
             needs_redraw = true;
         }
         if needs_redraw && !self.should_exit {
-            self.render_and_commit();
+            self.render_and_present();
         }
         Ok(())
     }
@@ -465,7 +466,7 @@ fn main(info: &'static ProcessInfo) -> i64 {
 
     rt.refresh_snapshot();
     if rt.connect_surface() {
-        rt.render_and_commit();
+        rt.render_and_present();
     }
 
     let mut listener = Listener::new(a11y_cap);

@@ -208,7 +208,7 @@ impl TerminalApp {
         }
         self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
         self.relayout();
-        self.render_and_commit();
+        self.render_and_present();
     }
 
     /// Reflow the grid for the attached size. Returns `true` if it changed.
@@ -230,16 +230,16 @@ impl TerminalApp {
         self.surface.set_cursor(desired);
     }
 
-    /// Render the terminal into the buffer the compositor is not showing and commit it.
+    /// Render the terminal into the buffer the compositor is not showing and present it.
     /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
-    fn render_and_commit(&mut self) {
+    fn render_and_present(&mut self) {
         let kind = if self.surface.dark_theme() { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
         let focused = self.surface.focused();
         let Some(mut canvas) = self.surface.canvas() else {
             return;
         };
         self.hits = self.terminal.render(&mut canvas, &mut self.atlas, kind, focused, &mut self.a11y);
-        self.surface.commit(&[]);
+        self.surface.present(&[]);
     }
 
     /// Ask for the tile a header control leads to; repaint when accepted.
@@ -280,10 +280,10 @@ impl TerminalApp {
 
     /// Drain all pending `UiEvent`s from the surface ring with zero polling.
     fn drain_surface_events(&mut self) {
-        let before = (self.surface.focused(), self.surface.dark_theme());
         let mut pending = Vec::new();
         self.surface.poll_events(&mut pending);
-        let mut dirty = before != (self.surface.focused(), self.surface.dark_theme());
+        // Every configure (size, focus, theme, tile, scale) is drawn and presented.
+        let mut dirty = self.surface.behind();
 
         for ev in pending {
             if self.should_exit {
@@ -293,8 +293,11 @@ impl TerminalApp {
                 UiEvent::Configure { .. } => {
                     dirty |= self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
                     dirty |= self.relayout();
+                    // Losing focus closes menus and ends a selection drag.
+                    let hits = self.hits.clone();
+                    let action = self.terminal.handle_ui_event(ev, &hits, &mut self.telemetry);
+                    dirty |= self.apply_action(action);
                 }
-                UiEvent::Theme { .. } => {}
                 other => {
                     let hits = self.hits.clone();
                     let action = self.terminal.handle_ui_event(other, &hits, &mut self.telemetry);
@@ -306,7 +309,7 @@ impl TerminalApp {
         self.sync_cursor();
 
         if dirty && !self.should_exit {
-            self.render_and_commit();
+            self.render_and_present();
         }
     }
 
@@ -336,7 +339,7 @@ impl A11yServer for TerminalApp {
             self.a11y.set_focus(Some(node));
         }
         if self.apply_action(act) && !self.should_exit {
-            self.render_and_commit();
+            self.render_and_present();
         }
         Ok(())
     }

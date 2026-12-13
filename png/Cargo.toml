@@ -1,0 +1,13 @@
+[package]
+name = "silica-png"
+description = "PNG decoding (every valid PNG, untrusted input, caller-bounded memory) and deterministic compressing PNG encoding, with the zlib/DEFLATE codec under it. no_std, no unsafe code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[lints]
+workspace = true
