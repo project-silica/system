@@ -454,26 +454,29 @@ fn check_login(
 
 fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
     const REQUIRED: [&str; 3] = ["terminal", "files", "settings"];
-    for app_id in REQUIRED {
+    // Launch each app and wait for its window to map before starting the next so
+    // cascade placement and Z-order are deterministic even under slow TCG emulation.
+    for (idx, &app_id) in REQUIRED.iter().enumerate() {
         session.launch(app_id).map_err(|e| format!("session.launch({app_id}): {e:?}"))?;
-    }
-
-    let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
-    loop {
-        let running_count = match session.status() {
-            Ok(rep) => REQUIRED.iter().filter(|&&want| rep.status.apps.iter().any(|a| a.app_id == want && a.running)).count(),
-            Err(_) => 0,
-        };
-        let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
-        if running_count == REQUIRED.len() && open_surfaces >= 3 {
-            println!("desktopcheck: all 3 desktop apps running (open_surfaces={open_surfaces})");
-            return Ok(());
+        let want_surfaces = (idx + 1) as u32;
+        let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
+        loop {
+            let running = session.status().is_ok_and(|rep| rep.status.apps.iter().any(|a| a.app_id == app_id && a.running));
+            let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
+            if running && open_surfaces >= want_surfaces {
+                break;
+            }
+            if silica_rt::clock().now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for '{app_id}' surface (running={running}, open_surfaces={open_surfaces}/{want_surfaces})"
+                ));
+            }
+            sleep_ns(timer, 50 * MILLI);
         }
-        if silica_rt::clock().now() >= deadline {
-            return Err(format!("timed out waiting for apps + surfaces (running={running_count}/3, open_surfaces={open_surfaces})"));
-        }
-        sleep_ns(timer, 100 * MILLI);
     }
+    let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
+    println!("desktopcheck: all 3 desktop apps running (open_surfaces={open_surfaces})");
+    Ok(())
 }
 
 fn check_theme_capture(
