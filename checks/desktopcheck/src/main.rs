@@ -8,7 +8,8 @@
 //!
 //! 1. `desktop.login`         — wait for `Locked` session + display, authenticate.
 //! 2. `desktop.apps`          — launch `terminal`, `files`, `settings`; verify surfaces.
-//! 3. `desktop.theme_capture` — capture `DaylightQuartz` vs `DarkPrism` frames, hash & compare.
+//! 3. `desktop.theme_capture` — capture light and dark frames; with the login screen they are
+//!    golden shots sent to the host on the console port (`show_golden`).
 //! 4. `desktop.a11y`          — paginate root desktop A11y tree; validate Dock, Telemetry, Shield, windows & bounds.
 //! 5. `desktop.audio`         — list outputs, set master volume, stream PCM periods with 0 underruns.
 //! 6. `desktop.revoke`        — O(1) revoke `"files"` `"Home Vault (RW)"` grant; verify `"files"` stays alive.
@@ -23,6 +24,7 @@
 use silica_audio::{OFF_CAPACITY, OFF_READ_POS, OFF_WAKE_FLAGS, OFF_WRITE_POS, frame_spans, free_frames};
 use silica_idl_rt::{Array, CallError};
 use silica_protocols::audio::mixer;
+use silica_protocols::device::manager as device_mgr;
 use silica_protocols::session::manager::{self as session_mgr, Error as SessionError, State as SessionState};
 use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::ui::a11y::{self, Role};
@@ -54,11 +56,14 @@ const SESSION_CAP: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR_CAP: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER_CAP: Cap = Cap(slots::FIRST_GRANT + 2);
 const SYSTEM_CAP: Cap = Cap(slots::FIRST_GRANT + 3);
+const DEVICE_CAP: Cap = Cap(slots::FIRST_GRANT + 4);
 
 type SessionClient = session_mgr::Client<Channel, Handle>;
 type CompositorClient = compositor::Client<Channel, Handle>;
 type MixerClient = mixer::Client<Channel, Handle>;
 type SystemClient = sys_mgr::Client<Channel, Handle>;
+type DeviceClient = device_mgr::Client<Channel, Handle>;
+type PortClient = silica_protocols::console::port::Client<Channel, Handle>;
 type A11yClient = a11y::Client<Channel, Handle>;
 type SurfaceClient = surface::Client<Channel, Handle>;
 
@@ -195,6 +200,7 @@ struct OwnedA11yNode {
     role: Role,
     name: String,
     value: String,
+    state_flags: u32,
     x: i32,
     y: i32,
     width: u32,
@@ -217,6 +223,7 @@ fn collect_a11y_tree(comp: &mut CompositorClient) -> Result<(Vec<OwnedA11yNode>,
                 role: n.role,
                 name: String::from(n.name),
                 value: String::from(n.value),
+                state_flags: n.state_flags,
                 x: n.x,
                 y: n.y,
                 width: n.width,
@@ -290,11 +297,12 @@ fn run() -> Result<(), String> {
     let mut mixer = MixerClient::from(Channel::within(MIXER_CAP, RPC_LIMIT));
     let mut system = SystemClient::from(Channel::within(SYSTEM_CAP, RPC_LIMIT));
     let timer = new_note()?;
+    let mut port = GoldenPort::open()?;
 
     // -----------------------------------------------------------------------
     // Sub-suite 1: desktop.login
     // -----------------------------------------------------------------------
-    let displays = check_login(&mut session, &mut comp, &timer)?;
+    let displays = check_login(&mut session, &mut comp, &mut port, &timer)?;
     println!("TEST desktop.login PASS");
 
     // -----------------------------------------------------------------------
@@ -307,7 +315,7 @@ fn run() -> Result<(), String> {
     // Sub-suite 3: desktop.theme_capture
     // -----------------------------------------------------------------------
     let primary = primary_display(&displays)?;
-    check_theme_capture(&mut session, &mut comp, primary, &timer)?;
+    check_theme_capture(&mut session, &mut comp, &mut port, primary, &timer)?;
     println!("TEST desktop.theme_capture PASS");
 
     // -----------------------------------------------------------------------
@@ -352,7 +360,12 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn check_login(session: &mut SessionClient, comp: &mut CompositorClient, timer: &OwnedObject) -> Result<Vec<DisplayGeom>, String> {
+fn check_login(
+    session: &mut SessionClient,
+    comp: &mut CompositorClient,
+    port: &mut GoldenPort,
+    timer: &OwnedObject,
+) -> Result<Vec<DisplayGeom>, String> {
     let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
     let displays = loop {
         let sess_ready = matches!(session.status(), Ok(r) if r.status.state == SessionState::Locked);
@@ -366,6 +379,13 @@ fn check_login(session: &mut SessionClient, comp: &mut CompositorClient, timer: 
         }
         sleep_ns(timer, 100 * MILLI);
     };
+
+    {
+        let primary = primary_display(&displays)?;
+        let bits = scanout_bits(primary.width, primary.height)?;
+        let frame = SharedMemory::new(bits).map_err(|e| format!("capture frame alloc(bits={bits}): {e:?}"))?;
+        show_golden(comp, port, primary.id, &frame, "login-first-boot")?;
+    }
 
     // Verify fresh unconfigured boot fails closed against hardcoded "silica"/"silica".
     let cred_before = session.credential_status().map_err(|e| format!("session.credential_status: {e:?}"))?;
@@ -448,6 +468,7 @@ fn wait_theme(comp: &mut CompositorClient, want: Theme, timeout_ns: u64, timer: 
 fn check_theme_capture(
     session: &mut SessionClient,
     comp: &mut CompositorClient,
+    port: &mut GoldenPort,
     primary: DisplayGeom,
     timer: &OwnedObject,
 ) -> Result<(), String> {
@@ -460,6 +481,7 @@ fn check_theme_capture(
     let frame = SharedMemory::new(bits).map_err(|e| format!("capture frame alloc(bits={bits}): {e:?}"))?;
 
     let (h_light, distinct_light) = capture_and_hash(comp, primary.id, &frame)?;
+    show_golden(comp, port, primary.id, &frame, "desktop-apps-light")?;
     if distinct_light < 2 {
         return Err(format!("DaylightQuartz capture was blank (distinct_colors={distinct_light})"));
     }
@@ -469,6 +491,7 @@ fn check_theme_capture(
     sleep_ns(timer, 150 * MILLI);
 
     let (h_dark, distinct_dark) = capture_and_hash(comp, primary.id, &frame)?;
+    show_golden(comp, port, primary.id, &frame, "desktop-apps-dark")?;
     if distinct_dark < 2 {
         return Err(format!("DarkPrism capture was blank (distinct_colors={distinct_dark})"));
     }
@@ -924,4 +947,89 @@ fn check_faults(
         }
         sleep_ns(timer, 100 * MILLI);
     }
+}
+
+/// The console port golden shots travel through to the host (qemu.sh
+/// --console-port): a port write is answered once the device has taken the
+/// bytes, so nothing is lost on the way, unlike a log, which never waits.
+struct GoldenPort {
+    port: PortClient,
+}
+
+impl GoldenPort {
+    /// The first console port, waiting (on the device manager's notice, not a
+    /// clock) for its driver to start if it has not yet.
+    fn open() -> Result<Self, String> {
+        let mut devices = DeviceClient::from(Channel::within(DEVICE_CAP, RPC_LIMIT));
+        let changed = new_note()?;
+        devices.watch(device_mgr::Class::Port, lend(changed.cap(), Rights::WRITE, 0)?).map_err(|e| format!("device.watch(port): {e:?}"))?;
+        let deadline = silica_rt::clock().now().saturating_add(RPC_LIMIT);
+        let id = loop {
+            let listed = devices.list(device_mgr::Class::Port, 0).map_err(|e| format!("device.list(port): {e:?}"))?;
+            if let Some(d) = listed.devices.iter().next() {
+                break d.id;
+            }
+            if silica_rt::clock().now() >= deadline {
+                return Err(String::from("no console port: golden shots travel to the host through one (qemu.sh --console-port)"));
+            }
+            let _ = sys::recv(changed.cap(), Wait::Until(deadline));
+        };
+        let driver = devices.open(id, None).map_err(|e| format!("device.open(console port {id}): {e:?}"))?.driver;
+        Ok(GoldenPort { port: PortClient::from(Channel::owned_within(driver, RPC_LIMIT)) })
+    }
+
+    fn send(&mut self, data: &[u8]) -> Result<(), String> {
+        for chunk in data.chunks(2048) {
+            self.port.write(chunk).map_err(|e| format!("console port write: {e:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Show output `output_id`'s current frame to the host as golden shot `name`
+/// (checked by os/host-tools `screen golden` against
+/// `checks/desktopcheck/goldens/<name>.png`). On the port: a line
+/// `GOLDEN <name> <width> <height> <live> <bytes> <crc32>` and then the PNG,
+/// where `<live>` lists the rectangles (`x,y,w,h;...`, or `-`) of values that
+/// change on their own (a clock): the accessibility tree marks them, and the
+/// comparison skips them.
+fn show_golden(comp: &mut CompositorClient, port: &mut GoldenPort, output_id: u32, frame: &SharedMemory, name: &str) -> Result<(), String> {
+    let rep = comp
+        .capture_frame(output_id, lend(frame.frame(), RW, 0)?)
+        .map_err(|e| format!("compositor.capture_frame({output_id}) for golden {name}: {e:?}"))?;
+    let (w, h, stride) = (rep.width as usize, rep.height as usize, rep.stride as usize);
+    let mem = frame.shared();
+    if w == 0 || h == 0 || stride < w || stride.saturating_mul(h).saturating_mul(4) > mem.len() {
+        return Err(format!("capture for golden {name}: {w}x{h} stride {stride} does not fit the {} byte frame", mem.len()));
+    }
+    let mut pixels = Vec::with_capacity(w * h);
+    let mut row = silica_rt::alloc::vec![0u8; w * 4];
+    for y in 0..h {
+        mem.read_bytes(y * stride * 4, &mut row);
+        // The scanout's fourth byte is padding: the screen is opaque.
+        pixels.extend(row.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p) | 0xFF00_0000));
+    }
+    let (nodes, _) = collect_a11y_tree(comp)?;
+    let mut live = String::new();
+    for n in nodes.iter().filter(|n| n.state_flags & silica_ui::a11y::STATE_LIVE != 0) {
+        let (x0, y0) = (n.x.clamp(0, w as i32) as u32, n.y.clamp(0, h as i32) as u32);
+        let x1 = (i64::from(n.x) + i64::from(n.width)).clamp(0, w as i64) as u32;
+        let y1 = (i64::from(n.y) + i64::from(n.height)).clamp(0, h as i64) as u32;
+        if x1 > x0 && y1 > y0 {
+            if !live.is_empty() {
+                live.push(';');
+            }
+            live.push_str(&format!("{x0},{y0},{},{}", x1 - x0, y1 - y0));
+        }
+    }
+    if live.is_empty() {
+        live.push('-');
+    }
+    let png = silica_ui::png::encode_bgra_png(w as u32, h as u32, &pixels);
+    drop(pixels);
+    let header = format!("GOLDEN {name} {w} {h} {live} {} {:08x}\n", png.len(), silica_ui::png::crc32(&png));
+    port.send(header.as_bytes())?;
+    port.send(&png)?;
+    println!("desktopcheck: golden shot {name} shown ({} bytes, live regions {live})", png.len());
+    Ok(())
 }

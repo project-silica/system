@@ -1,0 +1,16 @@
+[package]
+name = "silica-golden"
+description = "Golden-image checks: compares rendered BGRA frames with approved PNGs under a crate's goldens/ directory, writes the actual image and a diff for review, and rewrites goldens under tools/golden.sh --update. Host-only (tests and host tools)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+silica-png = { workspace = true }

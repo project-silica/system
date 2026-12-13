@@ -508,6 +508,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-golden"
+version = "0.0.0"
+dependencies = [
+ "silica-png",
+]
+
+[[package]]
 name = "silica-hosted"
 version = "0.0.0"
 dependencies = [
@@ -582,6 +589,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-png"
+version = "0.0.0"
+
+[[package]]
 name = "silica-proc"
 version = "0.0.0"
 dependencies = [
@@ -638,6 +649,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-sdk-examples"
+version = "0.0.0"
+dependencies = [
+ "silica-sdk",
+]
+
+[[package]]
 name = "silica-shm"
 version = "0.0.0"
 
@@ -653,7 +671,9 @@ dependencies = [
 name = "silica-ui"
 version = "0.0.0"
 dependencies = [
+ "silica-golden",
  "silica-idl-rt",
+ "silica-png",
  "silica-protocols",
  "ttf-parser",
 ]

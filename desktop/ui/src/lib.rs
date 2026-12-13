@@ -18,7 +18,7 @@ pub mod draw;
 pub mod font;
 pub mod gamma;
 mod math;
-pub mod png;
+pub use silica_png as png;
 pub mod tokens;
 pub mod widgets;
 
@@ -28,7 +28,6 @@ mod tests {
 
     use alloc::vec;
     use alloc::vec::Vec;
-    use std::path::PathBuf;
 
     use crate::a11y::{A11yTree, verify_no_sibling_overlap, verify_within_bounds};
     use crate::blur::{BackdropCache, BlurScratch, blur_region_2x, draw_glass_panel};
@@ -43,7 +42,7 @@ mod tests {
         x_for_char_index,
     };
     use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear, dither_bgra};
-    use crate::png::{encode_bgra_png, fnv1a_bgra};
+    use crate::png::fnv1a_bgra;
     use crate::tokens::{Color, DARK_PRISM, DAYLIGHT_QUARTZ, Theme, ThemeKind, theme};
     use crate::widgets::{ButtonState, ScrollbarState, SliderState};
 
@@ -436,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_self_regression_and_optional_png_dump() {
+    fn desktop_scenes_are_deterministic_and_match_goldens() {
         let (w, h) = (1280u32, 800u32);
         let light_a = render_desktop_scene(ThemeKind::DaylightQuartz, false, false);
         let light_b = render_desktop_scene(ThemeKind::DaylightQuartz, false, false);
@@ -476,12 +475,6 @@ mod tests {
             );
         }
 
-        // Verify pure-Rust PNG encoding produces valid PNG header + IHDR + IDAT + IEND.
-        let png_bytes = encode_bgra_png(w, h, &light_a);
-        assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(&png_bytes[12..16], b"IHDR");
-        assert_eq!(&png_bytes[png_bytes.len() - 8..png_bytes.len() - 4], b"IEND");
-
         // Also test BackdropCache reuse produces identical output to uncached blur.
         let mut cache_buf_a = vec![0u32; 200 * 120];
         render_wallpaper(&mut cache_buf_a, 200, 120, ThemeKind::DaylightQuartz);
@@ -501,20 +494,14 @@ mod tests {
             assert_ne!(fnv1a_bgra(&cache_buf_b), 0);
         }
 
-        if let Ok(dir) = std::env::var("SILICA_DUMP_UI_PNG_DIR") {
-            let base = PathBuf::from(dir);
-            std::fs::create_dir_all(&base).expect("create SILICA_DUMP_UI_PNG_DIR");
-            let scenes: [(&str, &[u32]); 5] = [
-                ("daylight_quartz_desktop.png", &light_a),
-                ("dark_prism_desktop.png", &dark_a),
-                ("command_prism.png", &prism),
-                ("capability_popover.png", &popover),
-                ("login_dark.png", &login),
-            ];
-            for (name, pixels) in scenes {
-                let bytes = encode_bgra_png(w, h, pixels);
-                std::fs::write(base.join(name), bytes).expect("write scene png");
-            }
+        for (name, pixels) in [
+            ("desktop-light", &light_a),
+            ("desktop-dark", &dark_a),
+            ("command-prism-dark", &prism),
+            ("privacy-popover-light", &popover),
+            ("login-dark", &login),
+        ] {
+            silica_golden::assert_golden!(name, w, h, pixels);
         }
     }
 

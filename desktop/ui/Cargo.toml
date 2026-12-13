@@ -21,3 +21,7 @@ std = ["ttf-parser/std"]
 ttf-parser = { workspace = true }
 silica-protocols = { workspace = true }
 silica-idl-rt = { workspace = true }
+silica-png = { workspace = true }
+
+[dev-dependencies]
+silica-golden = { workspace = true }

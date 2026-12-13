@@ -13,9 +13,12 @@ needs = [
     "silica.ui.Compositor:surface+shell+a11y",
     "silica.audio.Mixer:play+control",
     "silica.system.Manager:observe+control",
+    "silica.device.Manager:port",
 ]
 controls = ["compositor", "audiod", "sessiond"]
-memory = 24
+# 2^25 bytes (32 MiB): a golden shot of a 1080p output holds the captured
+# frame (8 MiB), its pixels (8 MiB) and the PNG rows being compressed (6 MiB).
+memory = 25
 start = "check:desktop"
 restart = "never"
 

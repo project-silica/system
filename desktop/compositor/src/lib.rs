@@ -23,7 +23,8 @@ use silica_protocols::ui::compositor::{SurfaceRole, Theme as WireTheme};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_protocols::ui::surface::{Configure, Cursor, Error as SurfaceError, Tile};
 use silica_ui::a11y::{
-    A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED, STATE_SELECTED,
+    A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED, STATE_LIVE,
+    STATE_SELECTED,
 };
 use silica_ui::blur::BlurScratch;
 use silica_ui::chrome::{
@@ -4572,7 +4573,8 @@ impl CompositorCore {
                         format!("{} {} {}", dock_state.clock_hm, dock_state.date_month, dock_state.date_day),
                         dl.clock,
                     )
-                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS)
+                    .with_state(STATE_LIVE),
                 );
                 self.a11y_targets.push((nid, A11yTarget::DockClock));
             }

@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::a11y::{A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Role, STATE_FOCUSED, STATE_SELECTED};
+use crate::a11y::{A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Role, STATE_FOCUSED, STATE_LIVE, STATE_SELECTED};
 use crate::blur::draw_glass_panel;
 use crate::draw::{Icon, draw_icon, draw_pill, fill_circle, fill_rounded_rect, fill_rounded_rect_bordered, stroke_rounded_rect};
 use crate::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
@@ -488,7 +488,8 @@ pub fn draw_dock(
     }
     a11y.push(
         A11yNode::new(dock_id, Role::Button, "Clock", format!("{} {} {}", state.clock_hm, state.date_month, state.date_day), cr)
-            .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+            .with_actions(ACTION_ACTIVATE | ACTION_FOCUS)
+            .with_state(STATE_LIVE),
     );
 
     // 2. Network Pill: 6 px status dot + 12 px Medium label
@@ -1425,7 +1426,9 @@ pub fn draw_clock_popover(
     draw_glass_panel(canvas, panel, 12, th, true);
 
     let pop_id = a11y.push(
-        A11yNode::new(0, Role::Popover, "Clock & Appearance", format!("{clock_hm} · {date_short}"), panel).with_actions(ACTION_DISMISS),
+        A11yNode::new(0, Role::Popover, "Clock & Appearance", format!("{clock_hm} · {date_short}"), panel)
+            .with_actions(ACTION_DISMISS)
+            .with_state(STATE_LIVE),
     );
 
     draw_text_truncated(
@@ -1652,6 +1655,17 @@ pub fn draw_login_card_v3(
     let (dw, _) = measure_text(FontFamily::Sans, 14, Weight::Regular, date_str);
     let date_x = ((screen_w as i32) - (dw as i32)) / 2;
     draw_text(canvas, atlas, date_x, top_y + (ch as i32) + 4, FontFamily::Sans, 14, Weight::Regular, th.text_secondary, date_str);
+    let time_w = cw.max(dw);
+    a11y.push(
+        A11yNode::new(
+            0,
+            Role::Label,
+            "Time",
+            format!("{clock_hm}, {date_str}"),
+            Rect::new(((screen_w as i32) - (time_w as i32)) / 2, top_y, time_w, clock_block_h),
+        )
+        .with_state(STATE_LIVE),
+    );
 
     // Centered 12 px frosted-glass Prism card
     let card_x = ((screen_w as i32) - (card_w as i32)) / 2;
