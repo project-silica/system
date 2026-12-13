@@ -1921,7 +1921,11 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     // frame is).
     let kept: Vec<Option<Object>> = services
         .iter()
-        .map(|s| s.keeps.then(|| Object::new(ObjectType::Frame, 12).unwrap_or_else(|_| fail!("no memory for {}'s page", s.name))))
+        .map(|s| {
+            s.keeps.then(|| {
+                Object::new(ObjectType::Frame, silica_rt::slots::KEEP_BITS).unwrap_or_else(|_| fail!("no memory for {}'s page", s.name))
+            })
+        })
         .collect();
     // Where each service runs (its declaration's `cpu=`, or spread across LLC domains).
     let cpus = (root.parent.cpus as usize).min(info.cpu_llc.len());

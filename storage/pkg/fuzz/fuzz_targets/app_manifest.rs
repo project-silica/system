@@ -5,16 +5,18 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS, MAX_MANIFEST_BYTES, MAX_MEMORY_BITS, MIN_MEMORY_BITS, RESERVED_IDS};
+use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS, MAX_MANIFEST_BYTES, MAX_MEMORY_BITS, MIN_MEMORY_BITS};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(s) = core::str::from_utf8(data) {
-        let _ = AppCap::parse(s);
+        if let Ok(cap) = AppCap::parse(s) {
+            assert!(!cap.is_system());
+        }
     }
     let Ok(manifest) = AppManifest::parse_bytes(data) else { return };
     assert!(data.len() <= MAX_MANIFEST_BYTES);
     assert!((1..=32).contains(&manifest.id.len()));
-    assert!(!RESERVED_IDS.contains(&manifest.id.as_str()));
+    assert!(manifest.caps.iter().all(|c| !c.is_system()));
     assert!((1..=48).contains(&manifest.name.len()));
     assert!((1..=16).contains(&manifest.version.len()));
     assert!((MIN_MEMORY_BITS..=MAX_MEMORY_BITS).contains(&manifest.memory_bits));

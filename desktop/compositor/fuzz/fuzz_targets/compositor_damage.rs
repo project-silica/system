@@ -340,7 +340,7 @@ fuzz_target!(|data: &[u8]| {
                 // Title / configure ack.
                 if let Some(&sid) = surface_ids.get((cur.u8().unwrap_or(0) as usize) % surface_ids.len().max(1)) {
                     let app = app_id_from_byte(cur.u8().unwrap_or(0));
-                    let _ = core.set_surface_title(sid, app, app);
+                    let _ = core.set_surface_title(sid, app);
                     if let Some(cfg) = core.configure_for(sid) {
                         assert_eq!(core.ack_configure(sid, cfg.serial), Ok(()), "the latest configure is always acknowledgeable");
                     }

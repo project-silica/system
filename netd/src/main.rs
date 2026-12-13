@@ -223,7 +223,7 @@ fn use_interface(id: u32, settings: Settings, said: &str, left: Option<Cap>, not
     let now = silica_rt::clock().now();
     // The lease an earlier instance held on this boot, if it is this
     // interface's and has not ended: held again at once (`Client::resume`).
-    let keep = mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
+    let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
     let kept = keep.as_ref().and_then(|k| kept_lease(k, mac));
     // An address the owner configured comes before DHCP: held for ever, and
     // no DHCP message is sent.

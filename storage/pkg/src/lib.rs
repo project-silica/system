@@ -315,6 +315,7 @@ pub fn build(name: &str, files: &[(&str, u64, [u8; DIGEST])]) -> Result<Vec<u8>,
 }
 
 pub mod app;
+pub mod pack;
 
 #[cfg(test)]
 mod tests;

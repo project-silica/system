@@ -1,0 +1,7 @@
+[app]
+id = "terminal"
+name = "Terminal"
+version = "0.1.0"
+bin = "bin/terminal"
+memory_bits = 24
+caps = ["ui", "system:observe", "session:observe"]

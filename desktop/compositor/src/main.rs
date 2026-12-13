@@ -13,8 +13,8 @@
 
 use ::compositor::buffers::SurfaceBuffers;
 use ::compositor::{
-    CompositorCore, EVENT_RING_CAPACITY, MAX_INSTALLED_APPS, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedInstalledApp,
-    OwnedTelemetry, cursor_hotspot, render_hw_cursor_shape_rgba, theme_to_wire, wire_to_theme,
+    AppIdentities, CompositorCore, EVENT_RING_CAPACITY, GrantError, MAX_INSTALLED_APPS, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry,
+    OwnedGrant, OwnedInstalledApp, OwnedTelemetry, cursor_hotspot, render_hw_cursor_shape_rgba, theme_to_wire, wire_to_theme,
 };
 use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, TransportError, refusal, status_reply};
 use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
@@ -23,23 +23,24 @@ use silica_protocols::display::device::{self as display_dev, Format, Rect as Dis
 use silica_protocols::input::device as input_dev;
 use silica_protocols::paging::PART_BYTES;
 use silica_protocols::scope;
+use silica_protocols::ui::MAX_SURFACE_DIM;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError, PerformReply, SnapshotReply, SnapshotRequest};
 use silica_protocols::ui::compositor::{
-    self as comp_proto, CapGrantInfo, CaptureFrameReply, CreateSurfaceReply, DisplayInfo, DisplaysReply, Error as CompError,
+    self as comp_proto, AppGrantReply, CapGrantInfo, CaptureFrameReply, CreateWindowReply, DisplayInfo, DisplaysReply, Error as CompError,
     InjectInputReply, InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply, SetLockedReply,
     SetTelemetryReply, SetThemeReply, SettledReply, Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry,
     Theme as WireTheme, WatchSettledReply,
 };
 use silica_protocols::ui::events::{EVENT_RING_VERSION, RECORD_SIZE as UI_EVENT_RECORD_SIZE, UiEvent};
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachBackReply, AttachEventsReply, AttachReply, ClipboardGetReply, ClipboardSetReply, Cursor,
-    Error as SurfError, PresentReply, Rect as SurfRect, RequestActionReply, SetA11yReply, SetCursorReply, SetGlassRegionsReply,
-    SetTitleReply, Tile,
+    self, AckConfigureReply, AttachBackReply, AttachReply, ClipboardGetReply, ClipboardSetReply, Cursor, Error as SurfError, PresentReply,
+    Rect as SurfRect, RequestActionReply, SetA11yReply, SetCursorReply, SetGlassRegionsReply, SetWindowTitleReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{Channel, DRIVER_CALL_LIMIT, Events, Handle, free_slot, release_slot, serve_events};
 use silica_rt::mem::{self, SharedMemory};
+use silica_rt::mmio::Mmio;
 use silica_rt::ring::{Consumer, Producer};
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
@@ -66,12 +67,14 @@ const SIG_SURFACE_GONE: u64 = 1 << 21;
 /// Single-endpoint badge routing bits (bit 63 is always 0 for service-manager grants).
 const BADGE_CHILD_BIT: u64 = 1 << 63;
 const BADGE_A11Y_BIT: u64 = 1 << 62;
+/// A `Compositor` capability minted by `app_grant`: the low 32 bits index
+/// `CompositorService::apps`, the application its windows belong to.
+const BADGE_APP_BIT: u64 = 1 << 61;
 const BADGE_SURFACE_ID_MASK: u64 = 0xFFFF_FFFF;
 
 /// Maximum simultaneous `Class::Input` devices connected at once.
 const MAX_INPUT_DEVICES: usize = 8;
 /// Maximum surface width/height accepted from untrusted clients.
-use silica_protocols::ui::MAX_SURFACE_DIM;
 /// Maximum A11y child nodes pulled from a single client surface per snapshot.
 const MAX_APP_A11Y_NODES: usize = 128;
 
@@ -205,6 +208,26 @@ struct SurfaceEvents {
 }
 
 impl SurfaceEvents {
+    /// Map the client-lent event `ring` (a writable frame of at least 4 KiB)
+    /// and keep its wakeup `wake`, each watched by the kernel so the window
+    /// goes when the client lets go of either. `None` when either is not
+    /// what it must be.
+    fn lend(ring: Handle, wake: Handle) -> Option<Self> {
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Frame && s.bits >= 12 && s.rights.has(rw) => s.bits,
+            _ => return None,
+        };
+        match sys::inspect_slot(slots::SPACE, wake.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {}
+            _ => return None,
+        }
+        let mapped = mem::Lent::map(ring.cap(), bits, rw).ok()?;
+        let producer = Producer::<UI_EVENT_RECORD_SIZE>::new(mapped.region(), EVENT_RING_CAPACITY)?;
+        let _notices = [watch_gone(ring.cap()), watch_gone(wake.cap())];
+        Some(Self { _notices, ring_cap: ring, _mapped: mapped, producer, wake })
+    }
+
     fn is_alive(&self) -> bool {
         let ring_ok = matches!(sys::inspect_slot(slots::SPACE, self.ring_cap.cap().0), Ok(Some(s)) if s.ty == ObjectType::Frame);
         let wake_ok = matches!(sys::inspect_slot(slots::SPACE, self.wake.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification);
@@ -216,20 +239,16 @@ impl SurfaceEvents {
 struct SurfaceRuntime {
     id: u32,
     pixels: SurfaceBuffers<SurfacePixels>,
-    events: Option<SurfaceEvents>,
+    events: SurfaceEvents,
     pending_events: Vec<UiEvent>,
     pending_frame_done: Option<Handle>,
     a11y: Option<a11y::Client<Channel, Handle>>,
 }
 
 impl SurfaceRuntime {
-    /// Whether the client ended: its event ring was revoked, or (a client
-    /// that never lent one, which nothing can tell anything) a pixel buffer was.
+    /// Whether the client ended: it let go of its event ring or wakeup.
     fn has_ended(&self) -> bool {
-        match &self.events {
-            Some(e) => !e.is_alive(),
-            None => self.pixels.any_dead(SurfacePixels::is_alive),
-        }
+        !self.events.is_alive()
     }
 }
 
@@ -251,6 +270,13 @@ struct CompositorService {
     pending_display_recovery: bool,
     /// Badge of the `silica.ui.Compositor` call being dispatched.
     active_badge: u64,
+    /// The application the capability being dispatched was granted for
+    /// (`app_grant`), as an index into `apps`.
+    active_app: Option<usize>,
+    /// Application identities named by `app_grant`, kept in `keep` so that
+    /// capabilities minted before a restart name the same applications after.
+    apps: AppIdentities,
+    keep: Option<Mmio>,
     /// `watch_settled` waiters: one per caller badge (a new watch replaces
     /// the caller's previous one), so callers bound their number.
     settled_waiters: Vec<(u64, Handle)>,
@@ -258,6 +284,8 @@ struct CompositorService {
 
 impl CompositorService {
     fn new(devices: manager::Client<Channel, Handle>) -> Self {
+        let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
+        let apps = keep.as_ref().map_or_else(|| AppIdentities::empty(0), kept_apps);
         Self {
             devices,
             core: CompositorCore::new(),
@@ -270,6 +298,9 @@ impl CompositorService {
             idl_launch_app: String::new(),
             pending_display_recovery: false,
             active_badge: 0,
+            active_app: None,
+            apps,
+            keep,
             settled_waiters: Vec::new(),
         }
     }
@@ -719,9 +750,7 @@ impl CompositorService {
             if sr.pending_events.is_empty() {
                 continue;
             }
-            let Some(ev_state) = &mut sr.events else {
-                continue;
-            };
+            let ev_state = &mut sr.events;
             let mut pushed_any = false;
             while !sr.pending_events.is_empty() && ev_state.producer.room() > 0 {
                 let ev = sr.pending_events.remove(0);
@@ -744,9 +773,7 @@ impl CompositorService {
             let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
                 continue;
             };
-            let Some(ev_state) = &mut sr.events else {
-                continue;
-            };
+            let ev_state = &mut sr.events;
             let is_move = matches!(ev, UiEvent::PointerMove { .. });
             if is_move {
                 // Drop redundant PointerMove whenever ring has < 16 free slots or critical events are backed up.
@@ -1027,43 +1054,73 @@ fn copy_rect_to_shm(fb: &[u32], width: u32, format: Format, shm: &SharedMemory, 
 }
 
 impl comp_proto::Server<Handle> for CompositorService {
-    fn create_surface<'a>(
+    fn create_window<'a>(
         &'a mut self,
         title: &'a str,
-        app_id: &'a str,
         role: SurfaceRole,
         width: u32,
         height: u32,
         min_width: u32,
         min_height: u32,
-    ) -> Result<CreateSurfaceReply<Handle>, CompError> {
-        self.reap_revoked_surfaces();
-        if self.surfaces.len() >= MAX_SURFACES {
-            // Reap oldest stale unattached surface (never attached pixels or events) before failing.
-            if let Some(stale_pos) = self.surfaces.iter().position(|s| !s.pixels.is_attached() && s.events.is_none()) {
-                let stale = self.surfaces.remove(stale_pos);
-                self.core.remove_surface(stale.id);
+        ring: Handle,
+        events: Handle,
+        ring_version: u32,
+    ) -> Result<CreateWindowReply<Handle>, CompError> {
+        // Whose window this is comes from the capability, never the request:
+        // an application's from its `app_grant`; one with no application
+        // only for the shell's own surfaces.
+        let app_id = match self.active_app {
+            Some(i) => self.apps.name(i).map(String::from).ok_or(CompError::NoIdentity)?,
+            None if scope::has(self.active_badge, scope::COMPOSITOR_SHELL) && matches!(role, SurfaceRole::Login | SurfaceRole::Overlay) => {
+                String::new()
             }
+            None => return Err(CompError::NoIdentity),
+        };
+        if ring_version != EVENT_RING_VERSION {
+            return Err(CompError::Unsupported);
         }
+        self.reap_revoked_surfaces();
         if self.surfaces.len() >= MAX_SURFACES {
             return Err(CompError::TooManySurfaces);
         }
+        let events = SurfaceEvents::lend(ring, events).ok_or(CompError::BadMemory)?;
         let w = width.clamp(1, MAX_SURFACE_DIM);
         let h = height.clamp(1, MAX_SURFACE_DIM);
         let min = (min_width.min(MAX_SURFACE_DIM), min_height.min(MAX_SURFACE_DIM));
-        let surface_id = self.core.create_surface_with_min(title, app_id, role, w, h, min).ok_or(CompError::TooManySurfaces)?;
+        let surface_id = self.core.create_surface_with_min(title, &app_id, role, w, h, min).ok_or(CompError::TooManySurfaces)?;
         self.surfaces.push(SurfaceRuntime {
             id: surface_id,
             pixels: SurfaceBuffers::new(),
-            events: None,
+            events,
             pending_events: Vec::new(),
             pending_frame_done: None,
             a11y: None,
         });
+        // The window's first `Configure` is in its ring before the reply.
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
         let surface = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
-        Ok(CreateSurfaceReply { surface, surface_id })
+        Ok(CreateWindowReply { surface, surface_id })
+    }
+
+    fn app_grant<'a>(&'a mut self, app_id: &'a str) -> Result<AppGrantReply<Handle>, CompError> {
+        let (index, added) = self.apps.grant(app_id).map_err(|e| match e {
+            GrantError::BadAppId => CompError::BadAppId,
+            GrantError::Full => CompError::TooManyApps,
+        })?;
+        if added {
+            // Kept before the capability exists, so no capability ever names
+            // an index a restarted compositor does not know.
+            match &self.keep {
+                Some(keep) => keep.write_bytes(0, &self.apps.encode()),
+                // Without its kept page the compositor cannot promise an
+                // index names the same application after a restart.
+                None => return Err(CompError::Unsupported),
+            }
+        }
+        let badge = BADGE_CHILD_BIT | BADGE_APP_BIT | index as u64;
+        let compositor = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
+        Ok(AppGrantReply { compositor })
     }
 
     fn displays<'a>(&'a mut self) -> DisplaysReply<'a> {
@@ -1366,12 +1423,12 @@ impl surface::Server<Handle> for CompositorService {
         Ok(PresentReply {})
     }
 
-    fn set_title<'a>(&'a mut self, title: &'a str, app_id: &'a str) -> Result<SetTitleReply, SurfError> {
+    fn set_window_title<'a>(&'a mut self, title: &'a str) -> Result<SetWindowTitleReply, SurfError> {
         let sid = self.active_surface_id;
-        if !self.core.set_surface_title(sid, title, app_id) {
+        if !self.core.set_surface_title(sid, title) {
             return Err(SurfError::Closed);
         }
-        Ok(SetTitleReply {})
+        Ok(SetWindowTitleReply {})
     }
 
     fn set_glass_regions<'a>(&'a mut self, regions: Array<'a, SurfRect>) -> Result<SetGlassRegionsReply, SurfError> {
@@ -1386,32 +1443,6 @@ impl surface::Server<Handle> for CompositorService {
             return Err(SurfError::Closed);
         }
         Ok(SetGlassRegionsReply {})
-    }
-
-    fn attach_events(&mut self, ring: Handle, events: Handle, ring_version: u32) -> Result<AttachEventsReply, SurfError> {
-        let sid = self.active_surface_id;
-        // Format 3 is the only one: its `Configure` carries the serial `present` names.
-        if ring_version != EVENT_RING_VERSION {
-            return Err(SurfError::Outside);
-        }
-        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-        let bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
-            Ok(Some(s)) if s.ty == ObjectType::Frame && s.bits >= 12 && s.rights.has(rw) => s.bits,
-            _ => return Err(SurfError::BadMemory),
-        };
-        match sys::inspect_slot(slots::SPACE, events.cap().0) {
-            Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {}
-            _ => return Err(SurfError::BadMemory),
-        }
-        let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
-            return Err(SurfError::Closed);
-        };
-        let mapped = mem::Lent::map(ring.cap(), bits, rw).map_err(|_| SurfError::BadMemory)?;
-        let producer = Producer::<UI_EVENT_RECORD_SIZE>::new(mapped.region(), EVENT_RING_CAPACITY).ok_or(SurfError::BadMemory)?;
-        let _notices = [watch_gone(ring.cap()), watch_gone(events.cap())];
-        sr.events = Some(SurfaceEvents { _notices, ring_cap: ring, _mapped: mapped, producer, wake: events });
-        let configure = self.core.configure_for(sid).ok_or(SurfError::Closed)?;
-        Ok(AttachEventsReply { configure, ring_version: EVENT_RING_VERSION })
     }
 
     fn ack_configure(&mut self, serial: u64) -> Result<AckConfigureReply, SurfError> {
@@ -1529,9 +1560,16 @@ impl Events for CompositorService {
         reply: &mut dyn ReplyBuf,
         reply_caps: &mut CapList<Handle>,
     ) -> usize {
-        if badge & BADGE_CHILD_BIT == 0 {
-            let scopes = scope::of(badge);
+        if badge & BADGE_CHILD_BIT == 0 || badge & BADGE_APP_BIT != 0 {
+            // A service manager grant carries its scopes; an `app_grant`
+            // capability carries `surface` and the application it names.
+            let (scopes, app) = if badge & BADGE_CHILD_BIT == 0 {
+                (scope::of(badge), None)
+            } else {
+                (scope::COMPOSITOR_SURFACE, Some((badge & BADGE_SURFACE_ID_MASK) as usize))
+            };
             self.active_badge = badge;
+            self.active_app = app;
             return comp_proto::dispatch_scoped(self, Caller::new(scopes), request, caps, reply, reply_caps);
         }
         if badge & BADGE_A11Y_BIT != 0 {
@@ -1605,4 +1643,11 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         println!("compositor: no display yet; watching device manager");
     }
     serve_events(ENDPOINT, slots::EVENTS, &mut service)
+}
+
+/// The application identities kept in `keep` (empty on a first start).
+fn kept_apps(keep: &Mmio) -> AppIdentities {
+    let mut page = silica_rt::alloc::vec![0u8; 1 << slots::KEEP_BITS];
+    keep.read_bytes(0, &mut page);
+    AppIdentities::decode(&page)
 }

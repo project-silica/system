@@ -163,6 +163,8 @@ pub mod slots {
     /// service's restarts, zeroed at boot): what the next instance needs to
     /// pick up where this one was.
     pub const KEEP: Cap = Cap(11);
+    /// Size of the [`KEEP`] page, as a power of two (4 KiB).
+    pub const KEEP_BITS: u8 = 12;
     /// The time page (`crate::time`): what the wall clock reads, as an
     /// offset from the monotonic clock. Readable by every program the
     /// service manager or a service starts; writable only by a service

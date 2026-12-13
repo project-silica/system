@@ -810,7 +810,7 @@ fn main(info: &'static ProcessInfo) -> i64 {
         more: false,
         open: None,
         cut: None,
-        keep: mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok(),
+        keep: mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok(),
         text: String::new(),
     };
     // Every ring there is, and what was written before this service

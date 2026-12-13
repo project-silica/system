@@ -36,22 +36,22 @@ use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::Tile;
 use silica_rt::ipc::{Channel, Handle, Listener};
 use silica_rt::mem::OwnedObject;
-use silica_rt::sys::{Cap, ObjectType, Wait};
+use silica_rt::sys::{self, Cap, ObjectType, Wait};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_sdk::HeaderControl;
-use silica_sdk::Surface;
 use silica_sdk::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
+use silica_sdk::{HeaderControl, SLOT_COMPOSITOR, SLOT_HOME, SLOT_VOLUMES, Surface};
 use silica_ui::a11y::A11yTree;
 use silica_ui::font::GlyphAtlas;
 use silica_ui::tokens::ThemeKind;
 
 silica_rt::main!(main);
 
-/// Exact capability grant slots provided by `sessiond`. Every provider is
-/// more trusted than Files (the file system judges its devices), so no call
-/// carries a time limit: one that exits or is revoked ends the call from the kernel.
-const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT);
-const VOLUMES: Cap = Cap(slots::FIRST_GRANT + 1);
+/// Canonical SDK capability grant slots provided by `sessiond` (`silica-app.toml`).
+/// `HOME_DIR` is strictly scoped to `/home/<user>` ("Your files"); `VOLUMES` is a
+/// separate capability for removable/external drives ("External drives").
+const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + SLOT_COMPOSITOR);
+const HOME_DIR: Cap = Cap(slots::FIRST_GRANT + SLOT_HOME);
+const VOLUMES: Cap = Cap(slots::FIRST_GRANT + SLOT_VOLUMES);
 
 /// Smallest size the Files layout supports.
 const MIN_WIDTH: u32 = 320;
@@ -112,7 +112,6 @@ impl FilesApp {
     fn new(a11y_ep: OwnedObject, initial_dark: bool) -> Self {
         let spec = SurfaceSpec {
             title: String::from("Files"),
-            app_id: String::from("files"),
             role: SurfaceRole::Normal,
             min_width: MIN_WIDTH,
             min_height: MIN_HEIGHT,
@@ -168,12 +167,77 @@ impl FilesApp {
         self.surface.present(&[]);
     }
 
-    /// Discover mounted volumes via `silica.fs.Volumes::list()` and open the matching volume
-    /// for `tab_idx` (`0` Home Vault, `1` Documents, `2` USB Drive).
+    /// Open the backing directory for `tab_idx`:
+    /// - `0` (Home) and `1` (Documents): strictly through `HOME_DIR` (`/home/<user>`).
+    /// - `2` (External drives): strictly through `VOLUMES` (removable/foreign volumes).
     fn mount_tab_volume(&mut self, tab_idx: usize) {
         self.dir_stack.clear();
         self.state.clear_path();
         if self.state.is_revoked() {
+            return;
+        }
+
+        if tab_idx == 0 || tab_idx == 1 {
+            let home_present = matches!(sys::inspect_slot(slots::SPACE, HOME_DIR.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint);
+            if !home_present {
+                self.dir_read_only = true;
+                self.dir_volume_label = String::from("No user storage mounted");
+                self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
+                return;
+            }
+            let mut home_client = DirClient::from(Channel::new(HOME_DIR));
+            let mut read_only = false;
+            let root_handle = match home_client.restrict(DIR_RW_RIGHTS) {
+                Ok(rep) => rep.dir,
+                Err(CallError::Transport(TransportError::Revoked)) => {
+                    self.on_revoked();
+                    return;
+                }
+                Err(CallError::Transport(TransportError::PermissionDenied)) => {
+                    read_only = true;
+                    match home_client.restrict(DIR_RO_RIGHTS) {
+                        Ok(rep) => rep.dir,
+                        Err(CallError::Transport(TransportError::Revoked)) => {
+                            self.on_revoked();
+                            return;
+                        }
+                        Err(_) => {
+                            self.dir_read_only = true;
+                            self.dir_volume_label = String::from("No user storage mounted");
+                            self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
+                            return;
+                        }
+                    }
+                }
+                Err(_) => {
+                    self.dir_read_only = true;
+                    self.dir_volume_label = String::from("No user storage mounted");
+                    self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
+                    return;
+                }
+            };
+            let mut root_dir = DirClient::from(Channel::owned(root_handle));
+            self.dir_read_only = read_only;
+            self.dir_volume_label = String::from(if read_only { "Your files · RO" } else { "Your files · RW" });
+            if tab_idx == 1 {
+                let sub_rights = if read_only { DIR_RO_RIGHTS } else { DIR_RW_RIGHTS };
+                match root_dir.open_dir("Documents", sub_rights) {
+                    Ok(rep) => {
+                        self.dir_stack.push(root_dir);
+                        self.dir_stack.push(DirClient::from(Channel::owned(rep.dir)));
+                        self.state.push_dir("Documents");
+                        self.refresh_active_dir();
+                    }
+                    Err(CallError::Transport(TransportError::Revoked)) => self.on_revoked(),
+                    Err(_) => {
+                        self.state.set_entries(Vec::new(), true, read_only, self.dir_volume_label.clone());
+                        self.state.set_notice(Some(String::from("No Documents folder found")));
+                    }
+                }
+                return;
+            }
+            self.dir_stack.push(root_dir);
+            self.refresh_active_dir();
             return;
         }
 

@@ -16,7 +16,7 @@ needs = ["silica.fs.Directory:read+write+create+delete"]
 memory = 23
 start = "boot"
 restart = "always"
-files = ["pkg.keys"]
+files = ["pkg.keys", "system.keys", "syspkgs"]
 
 [[bin]]
 name = "pkgstore"

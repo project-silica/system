@@ -350,10 +350,14 @@ fn run() -> Result<(), String> {
     // -----------------------------------------------------------------------
     // Sub-suite 4b: desktop.double_buffer
     // -----------------------------------------------------------------------
-    check_double_buffer(&mut comp, primary)?;
-    check_buffer_let_go(&mut comp, primary)?;
-    check_window_goes_with_client(&mut comp, &timer)?;
+    let mut app = app_compositor(&mut comp)?;
+    check_double_buffer(&mut comp, &mut app, primary)?;
+    check_buffer_let_go(&mut comp, &mut app, primary)?;
+    check_window_goes_with_client(&mut comp, &mut app, &timer)?;
     println!("TEST desktop.double_buffer PASS");
+
+    check_identity(&mut comp, &mut app)?;
+    println!("TEST desktop.identity PASS");
 
     // -----------------------------------------------------------------------
     // Sub-suite 5: desktop.audio
@@ -450,26 +454,29 @@ fn check_login(
 
 fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
     const REQUIRED: [&str; 3] = ["terminal", "files", "settings"];
-    for app_id in REQUIRED {
+    // Launch each app and wait for its window to map before starting the next so
+    // cascade placement and Z-order are deterministic even under slow TCG emulation.
+    for (idx, &app_id) in REQUIRED.iter().enumerate() {
         session.launch(app_id).map_err(|e| format!("session.launch({app_id}): {e:?}"))?;
-    }
-
-    let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
-    loop {
-        let running_count = match session.status() {
-            Ok(rep) => REQUIRED.iter().filter(|&&want| rep.status.apps.iter().any(|a| a.app_id == want && a.running)).count(),
-            Err(_) => 0,
-        };
-        let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
-        if running_count == REQUIRED.len() && open_surfaces >= 3 {
-            println!("desktopcheck: all 3 desktop apps running (open_surfaces={open_surfaces})");
-            return Ok(());
+        let want_surfaces = (idx + 1) as u32;
+        let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
+        loop {
+            let running = session.status().is_ok_and(|rep| rep.status.apps.iter().any(|a| a.app_id == app_id && a.running));
+            let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
+            if running && open_surfaces >= want_surfaces {
+                break;
+            }
+            if silica_rt::clock().now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for '{app_id}' surface (running={running}, open_surfaces={open_surfaces}/{want_surfaces})"
+                ));
+            }
+            sleep_ns(timer, 50 * MILLI);
         }
-        if silica_rt::clock().now() >= deadline {
-            return Err(format!("timed out waiting for apps + surfaces (running={running_count}/3, open_surfaces={open_surfaces})"));
-        }
-        sleep_ns(timer, 100 * MILLI);
     }
+    let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
+    println!("desktopcheck: all 3 desktop apps running (open_surfaces={open_surfaces})");
+    Ok(())
 }
 
 fn check_theme_capture(
@@ -613,27 +620,23 @@ fn count_px(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory, p
 /// serials and ring formats are refused.
 /// `present` composites before it returns and `capture_frame` flushes pending
 /// damage first, so call order alone orders what is captured: no sleeps.
-fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
-    let created = comp
-        .create_surface("Double buffer check", "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE)
-        .map_err(|e| format!("create_surface: {e:?}"))?;
-    let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
+fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
     // Only ring format 3 is spoken: a client that cannot read configure serials
     // cannot say what its frames were drawn for.
     let ring_mem = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
     let note = new_note()?;
     for old in [1, 2] {
+        let (ring_cap, note_cap) = (lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?);
         if !matches!(
-            surf.attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, old),
-            Err(CallError::Error(SurfError::Outside))
+            app.create_window("Old ring", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, 0, 0, ring_cap, note_cap, old),
+            Err(CallError::Error(compositor::Error::Unsupported))
         ) {
-            return Err(format!("attach_events with ring format {old} was not refused with outside"));
+            return Err(format!("create_window with ring format {old} was not refused with unsupported"));
         }
     }
-    let att = surf
-        .attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, EVENT_RING_VERSION)
-        .map_err(|e| format!("attach_events: {e:?}"))?;
-    let serial = att.configure.serial;
+    let mut win = open_window(app, "Double buffer check")?;
+    let serial = win.serial;
+    let surf = &mut win.surf;
     let bits = scanout_bits(DBUF_SIDE, DBUF_SIDE)?;
     let front = SharedMemory::new(bits).map_err(|e| format!("front alloc: {e:?}"))?;
     let back = SharedMemory::new(bits).map_err(|e| format!("back alloc: {e:?}"))?;
@@ -710,32 +713,24 @@ fn check_double_buffer(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
 /// the window, still showing the other buffer, and takes the new size once
 /// acknowledged. It removed the whole window (2026-12-11: a window
 /// maximized or resized vanished for good, its client told `closed`).
-fn check_buffer_let_go(comp: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
-    let created = comp
-        .create_surface("Resize check", "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE)
-        .map_err(|e| format!("create_surface: {e:?}"))?;
-    let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
-    let ring_mem = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
-    let note = new_note()?;
-    let att = surf
-        .attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, EVENT_RING_VERSION)
-        .map_err(|e| format!("attach_events: {e:?}"))?;
-    let mut events = silica_rt::ring::Consumer::<RECORD_SIZE>::new(ring_mem.shared(), 128).ok_or("event ring")?;
-    let cfg = att.configure;
-    if (cfg.width, cfg.height) != (DBUF_SIDE, DBUF_SIDE) {
-        return Err(format!("configured {}x{}, not the {DBUF_SIDE}x{DBUF_SIDE} asked for", cfg.width, cfg.height));
+fn check_buffer_let_go(comp: &mut CompositorClient, app: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
+    let mut win = open_window(app, "Resize check")?;
+    if (win.width, win.height) != (DBUF_SIDE, DBUF_SIDE) {
+        return Err(format!("configured {}x{}, not the {DBUF_SIDE}x{DBUF_SIDE} asked for", win.width, win.height));
     }
-    surf.ack_configure(cfg.serial).map_err(|e| format!("ack_configure: {e:?}"))?;
+    let serial0 = win.serial;
+    let (surf, events) = (&mut win.surf, &mut win.events);
+    surf.ack_configure(serial0).map_err(|e| format!("ack_configure: {e:?}"))?;
     let bits = scanout_bits(DBUF_SIDE, DBUF_SIDE)?;
     let front = SharedMemory::new(bits).map_err(|e| format!("front alloc: {e:?}"))?;
     let back = SharedMemory::new(bits).map_err(|e| format!("back alloc: {e:?}"))?;
     let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
     fill_frame(&front, RED);
     surf.attach(lend(front.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
-    surf.present(Array::new(&all), None, 0, cfg.serial).map_err(|e| format!("present(0): {e:?}"))?;
+    surf.present(Array::new(&all), None, 0, serial0).map_err(|e| format!("present(0): {e:?}"))?;
     fill_frame(&back, BLUE);
     surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
-    surf.present(Array::new(&all), None, 1, cfg.serial).map_err(|e| format!("present(1): {e:?}"))?;
+    surf.present(Array::new(&all), None, 1, serial0).map_err(|e| format!("present(1): {e:?}"))?;
 
     // Let go of buffer 0, the one being drawn into: the window stays, blue.
     drop(front);
@@ -774,23 +769,9 @@ fn check_buffer_let_go(comp: &mut CompositorClient, primary: DisplayGeom) -> Res
 /// nothing else on the desktop to make it look. Before, it looked only when
 /// it next drew a frame or was called, so a crashed app's window stayed on
 /// a still desktop beside the one its restart opened (Servo, 2026-12-11).
-fn check_window_goes_with_client(comp: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
+fn check_window_goes_with_client(comp: &mut CompositorClient, app: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
     const TITLE: &str = "Gone check";
-    let created = comp
-        .create_surface(TITLE, "desktopcheck", compositor::SurfaceRole::Normal, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE)
-        .map_err(|e| format!("create_surface: {e:?}"))?;
-    let mut surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
-    let ring_mem = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
-    let note = new_note()?;
-    let att = surf
-        .attach_events(lend(ring_mem.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?, EVENT_RING_VERSION)
-        .map_err(|e| format!("attach_events: {e:?}"))?;
-    surf.ack_configure(att.configure.serial).map_err(|e| format!("ack_configure: {e:?}"))?;
-    let frame = SharedMemory::new(scanout_bits(DBUF_SIDE, DBUF_SIDE)?).map_err(|e| format!("frame alloc: {e:?}"))?;
-    fill_frame(&frame, RED);
-    surf.attach(lend(frame.frame(), Rights::READ, 0)?, DBUF_SIDE, DBUF_SIDE, DBUF_SIDE).map_err(|e| format!("attach: {e:?}"))?;
-    let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
-    surf.present(Array::new(&all), None, 0, att.configure.serial).map_err(|e| format!("present: {e:?}"))?;
+    let window = show_window(open_window(app, TITLE)?, RED)?;
     let shown = |comp: &mut CompositorClient| -> Result<bool, String> {
         Ok(collect_a11y_tree(comp)?.0.iter().any(|n| n.role == Role::Window && n.name == TITLE))
     };
@@ -798,9 +779,7 @@ fn check_window_goes_with_client(comp: &mut CompositorClient, timer: &OwnedObjec
         return Err(format!("the window '{TITLE}' is not in the a11y tree"));
     }
     // The client ends: what it lent goes with it.
-    drop(ring_mem);
-    drop(note);
-    drop(frame);
+    drop(window);
     let t0 = silica_rt::clock().now();
     let deadline = t0.saturating_add(2 * SECOND);
     loop {
@@ -879,24 +858,37 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
 }
 
 fn check_revoke(session: &mut SessionClient, timer: &OwnedObject) -> Result<(), String> {
-    let grant_id = {
+    let (grant_id, volumes_grant_id) = {
         let rep = session.list_grants().map_err(|e| format!("session.list_grants: {e:?}"))?;
-        rep.grants
+        let home_id = rep
+            .grants
             .iter()
-            .find(|g| g.app_id == "files" && g.scope_label == "Home Vault (RW)" && g.active)
-            .or_else(|| rep.grants.iter().find(|g| g.app_id == "files" && g.scope_label == "Volumes" && g.active))
+            .find(|g| g.app_id == "files" && g.scope_label == "Your files" && g.active)
             .map(|g| g.grant_id)
-            .ok_or_else(|| String::from("no active 'files' volume grant found to revoke"))?
+            .ok_or_else(|| String::from("no active 'files' Your files (/home/<user>) grant found"))?;
+        let vol_id = rep
+            .grants
+            .iter()
+            .find(|g| g.app_id == "files" && g.scope_label == "External drives" && g.active)
+            .map(|g| g.grant_id)
+            .ok_or_else(|| String::from("no active 'files' External drives grant found"))?;
+        (home_id, Some(vol_id))
     };
 
     session.revoke_grant(grant_id).map_err(|e| format!("session.revoke_grant({grant_id}): {e:?}"))?;
 
-    let still_active = {
+    let (still_active, vol_still_active) = {
         let rep = session.list_grants().map_err(|e| format!("session.list_grants after revoke: {e:?}"))?;
-        rep.grants.iter().any(|g| g.grant_id == grant_id && g.active)
+        (
+            rep.grants.iter().any(|g| g.grant_id == grant_id && g.active),
+            volumes_grant_id.is_none_or(|vid| rep.grants.iter().any(|g| g.grant_id == vid && g.active)),
+        )
     };
     if still_active {
         return Err(format!("grant {grant_id} remained active after revoke_grant"));
+    }
+    if !vol_still_active {
+        return Err(String::from("revoking 'Your files' unexpectedly revoked 'External drives' (caps must be separate)"));
     }
 
     sleep_ns(timer, 300 * MILLI);
@@ -1061,5 +1053,113 @@ fn show_golden(comp: &mut CompositorClient, port: &mut GoldenPort, output_id: u3
     port.send(header.as_bytes())?;
     port.send(&png)?;
     println!("desktopcheck: golden shot {name} shown ({} bytes, live regions {live})", png.len());
+    Ok(())
+}
+
+/// The `Compositor` capability desktopcheck's windows are created through:
+/// minted for the application `desktopcheck`, as `sessiond` mints one for
+/// every application it starts.
+fn app_compositor(comp: &mut CompositorClient) -> Result<CompositorClient, String> {
+    let granted = comp.app_grant("desktopcheck").map_err(|e| format!("compositor.app_grant: {e:?}"))?;
+    Ok(CompositorClient::from(Channel::owned_within(granted.compositor, RPC_LIMIT)))
+}
+
+/// A window created through an application's capability, with the event
+/// ring lent at creation and its first `Configure` read from it. Dropping it
+/// is its client letting go: the window goes.
+struct Window {
+    surf: SurfaceClient,
+    events: silica_rt::ring::Consumer<RECORD_SIZE>,
+    serial: u64,
+    width: u32,
+    height: u32,
+    _ring: SharedMemory,
+    _note: OwnedObject,
+}
+
+fn open_window(app: &mut CompositorClient, title: &str) -> Result<Window, String> {
+    let ring = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
+    let note = new_note()?;
+    let (ring_cap, note_cap) = (lend(ring.frame(), RW, 0)?, lend(note.cap(), Rights::WRITE, 0)?);
+    let created = app
+        .create_window(
+            title,
+            compositor::SurfaceRole::Normal,
+            DBUF_SIDE,
+            DBUF_SIDE,
+            DBUF_SIDE,
+            DBUF_SIDE,
+            ring_cap,
+            note_cap,
+            EVENT_RING_VERSION,
+        )
+        .map_err(|e| format!("create_window({title}): {e:?}"))?;
+    let mut events = silica_rt::ring::Consumer::<RECORD_SIZE>::new(ring.shared(), 128).ok_or("event ring")?;
+    let first = events.pop().ok().flatten().and_then(|raw| surface_events::UiEvent::decode(&raw));
+    let Some(surface_events::UiEvent::Configure { width, height, serial, .. }) = first else {
+        return Err(format!("the first record in the ring of '{title}' is not its Configure"));
+    };
+    let surf = SurfaceClient::from(Channel::owned_within(created.surface, RPC_LIMIT));
+    Ok(Window { surf, events, serial: u64::from(serial), width, height, _ring: ring, _note: note })
+}
+
+/// A shown window: the client side a test holds until it lets the window go.
+struct ShownWindow {
+    _window: Window,
+    _frame: SharedMemory,
+}
+
+/// Attach one filled buffer to `w` and present it, so the window is mapped
+/// (shown, in the a11y tree) as an application's would be.
+fn show_window(mut w: Window, px: u32) -> Result<ShownWindow, String> {
+    w.surf.ack_configure(w.serial).map_err(|e| format!("ack_configure: {e:?}"))?;
+    let frame = SharedMemory::new(scanout_bits(w.width, w.height)?).map_err(|e| format!("frame alloc: {e:?}"))?;
+    fill_frame(&frame, px);
+    w.surf.attach(lend(frame.frame(), Rights::READ, 0)?, w.width, w.height, w.width).map_err(|e| format!("attach: {e:?}"))?;
+    let all = [SurfRect { x: 0, y: 0, width: w.width, height: w.height }];
+    w.surf.present(Array::new(&all), None, 0, w.serial).map_err(|e| format!("present: {e:?}"))?;
+    Ok(ShownWindow { _window: w, _frame: frame })
+}
+
+/// A window's application is the one the capability it was created through
+/// was minted for, never one it names: before version 6 a client asking for
+/// a window as "files" was given Files' identity (its Dock slot, its running
+/// indicator, its windows' a11y identity).
+/// - A window created through `app` is `desktopcheck`'s, whatever its title.
+/// - A capability that names no application creates no application window.
+/// - An application's capability mints no identity, its own or another's.
+fn check_identity(comp: &mut CompositorClient, app: &mut CompositorClient) -> Result<(), String> {
+    // Named like the app it is not; the real Files window is titled "Files".
+    const TITLE: &str = "Files (impostor)";
+    let shown = show_window(open_window(app, TITLE)?, BLUE)?;
+    let window = collect_a11y_tree(comp)?.0.into_iter().find(|n| n.role == Role::Window && n.name == TITLE);
+    drop(shown);
+    match window {
+        None => return Err(format!("the window '{TITLE}' is not in the a11y tree")),
+        Some(w) if w.value != "desktopcheck" => {
+            return Err(format!("a window created through desktopcheck's capability is identified as '{}'", w.value));
+        }
+        Some(_) => {}
+    }
+    let ring = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
+    let note = new_note()?;
+    let refused = comp.create_window(
+        TITLE,
+        compositor::SurfaceRole::Normal,
+        DBUF_SIDE,
+        DBUF_SIDE,
+        0,
+        0,
+        lend(ring.frame(), RW, 0)?,
+        lend(note.cap(), Rights::WRITE, 0)?,
+        EVENT_RING_VERSION,
+    );
+    if !matches!(refused, Err(CallError::Error(compositor::Error::NoIdentity))) {
+        return Err(String::from("a capability naming no application created an application window"));
+    }
+    if app.app_grant("files").is_ok() || app.app_grant("desktopcheck").is_ok() {
+        return Err(String::from("an application's capability minted an application identity"));
+    }
+    println!("desktopcheck: windows belong to the application their capability names");
     Ok(())
 }

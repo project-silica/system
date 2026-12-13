@@ -3,22 +3,15 @@
 //!
 //! Responsibilities:
 //! - Serves `silica.session.Manager` with `dispatch_scoped` enforcing `observe` / `control`.
-//! - Presents the 8 px frosted-glass Prism Login card on a `SurfaceRole::Login` surface
-//!   via `silica_ui::chrome::draw_login_card`, including full `silica.ui.A11y` tree support.
-//! - Verifies TPM2 hardware presence truthfully via `silica.device.Manager::list(Class::Tpm)`.
-//! - Spawns desktop applications (`terminal`, `files`, `settings`) from ramdisk `files = [...]`
-//!   using `silica_proc::spawn` with dedicated intermediate revocable CSpace slots so
-//!   `revoke_grant` revokes any app capability in O(1) via `Handle::revoke` (`sys::cap_revoke`).
-//! - Receives Dock, Command Prism, Capability Shield, Super+L, and theme-toggle shell actions
-//!   from `compositor` via `poll_shell_action(Some(note))` with zero polling.
-//! - Recovers transparently from compositor restarts (bit 0 of `slots::EVENTS`) and restarts
-//!   crashed desktop applications with `silica_proc::Restarts` backoff.
-//! - Persists workspace state (`theme`, active apps) across restarts in `slots::KEEP`.
-//!
-//! Spawned app grant slot conventions (`slots::FIRST_GRANT + n`):
-//! - `terminal`: 0 `Compositor`, 1 `SystemManager`, 2 `SessionManager:observe`
-//! - `files`:    0 `Compositor`, 1 `Volumes`,       2 `SessionManager:observe`
-//! - `settings`: 0 `Compositor`, 1 `DeviceManager`, 2 `AudioMixer`, 3 `NetTcp`, 4 `SystemManager`, 5 `Slots`, 6 `SessionManager:observe`
+//! - Presents the Login / first-boot setup card on a `SurfaceRole::Login` surface.
+//! - Seals local credentials with TPM 2.0 dictionary-attack lockout (`CRD3`) when a TPM
+//!   is present, or a memory-hard KDF (`CRD2`) otherwise — zero in-machine timers.
+//! - Creates `/home/<user>/{Documents,Downloads,Pictures,Trash}` on `fsd` and grants
+//!   apps only the capabilities declared in their `silica-app.toml` manifests (with
+//!   system capabilities gated strictly on `pkgstore.trust(bundle_id) == true`).
+//! - Spawns all desktop applications (system and user) through one unified `pkgstore`
+//!   path using canonical `silica_pkg::app::SLOT_*` grant offsets and dedicated
+//!   intermediate revocable CSpace gates for O(1) `revoke_grant`.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -30,16 +23,16 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sessiond::{
-    AppId, CREDENTIAL_SALT_LEN, LaunchTarget, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES, MAX_WORKSPACE_STATE_BYTES, SessionCore,
-    TelemetrySnapshot, apply_audio_action, decode_state, hid_usage_to_ascii, keeps_crashing, parse_launch_spec, settings_tab_arg,
-    wipe_bytes, wipe_string,
+    CREDENTIAL_SALT_LEN, CredentialRecord, HOME_SUBDIRS, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES, MAX_WORKSPACE_STATE_BYTES,
+    SessionCore, TelemetrySnapshot, TpmCheck, apply_audio_action, ct_eq_32, decode_state, derive_tpm_auth, hash_tpm_verify_token,
+    hid_usage_to_ascii, is_valid_username, keeps_crashing, parse_launch_spec, settings_tab_arg, wipe_bytes, wipe_string,
 };
 use silica_formats::blake2s::Blake2s;
 use silica_idl_rt::{Array, Caller, CapList, Header, Status, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
-    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS,
-    SLOT_FIRST_DIR, SLOT_SESSION, SLOT_TCP,
+    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES,
+    SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Program, Restarts, spawn};
 use silica_protocols::audio::mixer;
@@ -55,11 +48,12 @@ use silica_protocols::session::manager::{
     self as session_mgr, AppInfo, CredentialStatusReply, Error, GrantRecord, LaunchReply, ListGrantsReply, ListGrantsRequest, LockReply,
     LoginReply, RevokeGrantReply, SessionStatus, SetCredentialsReply, SetThemeReply, State, StatusReply, StatusRequest,
 };
+use silica_protocols::tpm::device as tpm_dev;
 use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::compositor::{self, CapGrantInfo, InstalledAppInfo, SurfaceRole, Telemetry, Theme as WireTheme};
 use silica_protocols::ui::events::{CONFIGURE_DARK, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
-use silica_rt::mem::{self, Lent, OwnedObject};
+use silica_rt::mem::{self, OwnedObject};
 use silica_rt::mmio::Mmio;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
@@ -72,8 +66,8 @@ use silica_ui::tokens::{ThemeKind, theme};
 
 silica_rt::main!(main);
 
-/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=13 `needs` in order
-/// (matching `sessiond/Cargo.toml`), 14..=16 `files` (`terminal`, `files`, `settings`).
+/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=12 `needs` in order
+/// (matching `sessiond/Cargo.toml`).
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -85,12 +79,8 @@ const SLOTS: Cap = Cap(slots::FIRST_GRANT + 7);
 const PKG_STORE: Cap = Cap(slots::FIRST_GRANT + 8);
 const FS_ROOT: Cap = Cap(slots::FIRST_GRANT + 9);
 const ENTROPY: Cap = Cap(slots::FIRST_GRANT + 10);
-const COMPOSITOR_SURFACE: Cap = Cap(slots::FIRST_GRANT + 11);
-const MIXER_PLAY: Cap = Cap(slots::FIRST_GRANT + 12);
-const NET_TCP_CONNECT: Cap = Cap(slots::FIRST_GRANT + 13);
-const FILE_TERMINAL: u64 = slots::FIRST_GRANT + 14;
-const FILE_FILES: u64 = slots::FIRST_GRANT + 15;
-const FILE_SETTINGS: u64 = slots::FIRST_GRANT + 16;
+const MIXER_PLAY: Cap = Cap(slots::FIRST_GRANT + 11);
+const NET_TCP_CONNECT: Cap = Cap(slots::FIRST_GRANT + 12);
 
 /// Directory and file scope bitmasks for `silica.fs.Directory` and `silica.fs.File`.
 const DIR_RO_RIGHTS: u32 = 1 << 0;
@@ -128,10 +118,6 @@ const CRED_TMP_FILE: &str = ".session.cred.tmp";
 const BADGE_LOGIN_A11Y: u64 = 1 << 31;
 const CLIENTS: u64 = 1 << 32;
 
-/// Preferred memory budget for each desktop application (`2^23 = 8 MiB`), with 4 MiB fallback.
-const APP_MEM_BITS: u8 = 24;
-const APP_MEM_FALLBACK_BITS: u8 = 23;
-
 /// Magic header in `slots::KEEP` for persisted workspace state.
 const KEEP_MAGIC: [u8; 4] = *b"SES1";
 
@@ -158,18 +144,6 @@ fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
-/// Read an ELF file frame granted by `init` (`files = [...]`) into a temporary vector.
-fn read_app_image(slot: u64) -> Option<Vec<u8>> {
-    let info = sys::inspect_slot(slots::SPACE, slot).ok()??;
-    if info.ty != ObjectType::Frame {
-        return None;
-    }
-    let lent = Lent::map(Cap(slot), info.bits, Rights::READ).ok()?;
-    let mut image = vec![0u8; lent.region().len()];
-    lent.region().read_bytes(0, &mut image);
-    Some(image)
-}
-
 /// Intermediate revocable CSpace slots backing one `GrantEntry`.
 struct LiveGrant {
     grant_id: u64,
@@ -188,7 +162,7 @@ impl LiveGrant {
 
 /// One live spawned desktop application and its revocable capability gates.
 struct RunningApp {
-    target: LaunchTarget,
+    app_id: String,
     child_id: u64,
     child: Child,
     /// Notification mapped to the child's `slots::EVENTS` (bit 0 = compositor restarted).
@@ -244,8 +218,7 @@ struct SessionService {
     keep: Option<Mmio>,
     salt_counter: u64,
     running: Vec<RunningApp>,
-    restarts: [Restarts; 3],
-    pkg_restarts: Vec<(String, Restarts)>,
+    app_restarts: Vec<(String, Restarts)>,
     next_child_id: u64,
     login_surface: Option<LoginSurface>,
     pass_buf: String,
@@ -253,24 +226,17 @@ struct SessionService {
     last_telemetry: Option<TelemetrySnapshot>,
     last_grants_sig: Vec<(u64, bool)>,
     net_driver_label: &'static str,
-    /// Scratch storage for built-in fallback `Server` trait methods.
-    status_apps: [AppInfo<'static>; 3],
     listed_grants: Vec<GrantRecord<'static>>,
 }
 
 impl SessionService {
     fn new(parent: Parent) -> Self {
-        let keep = mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
+        let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
         let mut core = SessionCore::new();
         if let Some(ref k) = keep {
             load_workspace_state(k, &mut core);
             load_kept_credential(k, &mut core);
         }
-        let status_apps = [
-            AppInfo { app_id: "terminal", name: "Terminal", running: false, restarts: 0 },
-            AppInfo { app_id: "files", name: "Files", running: false, restarts: 0 },
-            AppInfo { app_id: "settings", name: "Settings", running: false, restarts: 0 },
-        ];
         Self {
             parent,
             core,
@@ -285,8 +251,7 @@ impl SessionService {
             keep,
             salt_counter: 1,
             running: Vec::new(),
-            restarts: [Restarts::default(); 3],
-            pkg_restarts: Vec::new(),
+            app_restarts: Vec::new(),
             next_child_id: 1,
             login_surface: None,
             pass_buf: String::new(),
@@ -294,16 +259,16 @@ impl SessionService {
             last_telemetry: None,
             last_grants_sig: Vec::new(),
             net_driver_label: "1G",
-            status_apps,
             listed_grants: Vec::new(),
         }
     }
 
-    /// Discover installed third-party desktop applications from `silica.pkg.Store`
-    /// by inspecting each bundle's read-only root directory for `silica-app.toml`.
+    /// Discover all installed desktop applications (system and user bundles) from
+    /// `silica.pkg.Store`, querying `pkgstore.trust(bundle_id)` for cryptographic
+    /// system-bundle provenance before parsing `silica-app.toml`.
     ///
     /// Fail-closed: any manifest that fails syntax, memory-bound, path, or
-    /// allowlist validation is logged and skipped cleanly.
+    /// policy validation is logged and skipped cleanly.
     fn discover_pkg_apps(&mut self) {
         if !matches!(sys::inspect_slot(slots::SPACE, PKG_STORE.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
             return;
@@ -323,8 +288,9 @@ impl SessionService {
             from = rep.next;
         }
 
-        let mut discovered: Vec<([u8; PKG_DIGEST], AppManifest)> = Vec::new();
+        let mut discovered: Vec<([u8; PKG_DIGEST], AppManifest, bool)> = Vec::new();
         for (bundle_id, bundle_name) in bundles {
+            let system = self.pkgstore.trust(&bundle_id).is_ok_and(|r| r.system);
             let Ok(opened) = self.pkgstore.open(&bundle_id) else { continue };
             let mut root = dir::Client::<Channel, Handle>::from(Channel::owned_within(opened.root, SERVICE_CALL_LIMIT));
             let Ok(file_rep) = root.open_file(MANIFEST_FILE, FILE_RO_RIGHTS) else {
@@ -336,25 +302,25 @@ impl SessionService {
                 println!("sessiond: skipping bundle '{}': {} unreadable or > {} bytes", bundle_name, MANIFEST_FILE, MAX_MANIFEST_BYTES);
                 continue;
             };
-            match AppManifest::parse_bytes(&raw) {
+            match AppManifest::parse_bytes_with_policy(&raw, system) {
                 Ok(manifest) => {
-                    discovered.push((bundle_id, manifest));
+                    discovered.push((bundle_id, manifest, system));
                 }
                 Err(e) => {
                     println!("sessiond: skipping bundle '{}': invalid {}: {}", bundle_name, MANIFEST_FILE, e);
                 }
             }
         }
-        self.core.sync_pkg_apps(discovered);
+        self.core.sync_apps(discovered);
         self.push_installed_apps();
     }
 
-    /// Push all currently discovered `pkgstore` desktop applications to the compositor so
-    /// the Dock and Command Prism stay in sync without hardcoding any third-party app.
+    /// Push all currently discovered desktop applications to the compositor so
+    /// the Dock and Command Prism stay in sync.
     fn push_installed_apps(&mut self) {
         let wire_apps: Vec<InstalledAppInfo<'_>> = self
             .core
-            .pkg_apps()
+            .apps()
             .iter()
             .map(|p| InstalledAppInfo {
                 app_id: p.manifest.id.as_str(),
@@ -468,15 +434,160 @@ impl SessionService {
         salt
     }
 
+    /// Open the machine's TPM 2.0 device (`silica.tpm.Device`) if present.
+    fn open_tpm(&mut self) -> Option<tpm_dev::Client<Channel, Handle>> {
+        let dev_id = self.devices.list(dev_mgr::Class::Tpm, 0).ok()?.devices.iter().next()?.id;
+        let opened = self.devices.open(dev_id, None).ok()?;
+        Some(tpm_dev::Client::from(Channel::owned_within(opened.driver, 12_000_000_000)))
+    }
+
+    /// Generate 32 random bytes from `silica.entropy.Source` (for TPM verification tokens).
+    fn generate_random_32(&mut self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        if matches!(sys::inspect_slot(slots::SPACE, ENTROPY.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint)
+            && let Ok(rep) = self.entropy.fill(32)
+            && rep.data.len() == 32
+        {
+            out.copy_from_slice(rep.data);
+            return out;
+        }
+        let s1 = self.generate_salt();
+        let s2 = self.generate_salt();
+        out[..16].copy_from_slice(&s1);
+        out[16..].copy_from_slice(&s2);
+        out
+    }
+
+    /// Verify a TPM DA-sealed credential blob via `silica.tpm.Device::unseal_auth`.
+    fn check_tpm_blob_on(devices: &mut dev_mgr::Client<Channel, Handle>, blob: &[u8], auth: &[u8; 32], verify_hash: &[u8; 32]) -> TpmCheck {
+        let Some(dev_id) = devices.list(dev_mgr::Class::Tpm, 0).ok().and_then(|r| r.devices.iter().next().map(|d| d.id)) else {
+            return TpmCheck::HardwareError;
+        };
+        let Ok(opened) = devices.open(dev_id, None) else {
+            return TpmCheck::HardwareError;
+        };
+        let mut tpm = tpm_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, 12_000_000_000));
+        match tpm.unseal_auth(blob, auth) {
+            Ok(rep) => {
+                if let Ok(token) = <[u8; 32]>::try_from(rep.secret) {
+                    let mut got = hash_tpm_verify_token(&token);
+                    let ok = ct_eq_32(&got, verify_hash);
+                    wipe_bytes(&mut got);
+                    if ok { TpmCheck::Ok } else { TpmCheck::WrongPassphrase }
+                } else {
+                    TpmCheck::HardwareError
+                }
+            }
+            Err(silica_idl_rt::CallError::Error(tpm_dev::Error::Lockout)) => TpmCheck::Lockout,
+            Err(silica_idl_rt::CallError::Error(tpm_dev::Error::AuthFailed)) => TpmCheck::WrongPassphrase,
+            Err(_) => TpmCheck::HardwareError,
+        }
+    }
+
+    /// Ensure `/home/<user>` and `{Documents, Downloads, Pictures, Trash}` exist on `fsd`.
+    fn ensure_user_home(&mut self, user: &str) {
+        if !is_valid_username(user) {
+            return;
+        }
+        if !matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
+            return;
+        }
+        let home_root = match self.fs_root.open_dir("home", DIR_RW_RIGHTS) {
+            Ok(r) => r.dir,
+            Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => match self.fs_root.create_dir("home") {
+                Ok(r) => {
+                    let _ = self.fs_root.sync();
+                    r.dir
+                }
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        let mut home_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(home_root, SERVICE_CALL_LIMIT));
+        let user_handle = match home_dir.open_dir(user, DIR_RW_RIGHTS) {
+            Ok(r) => r.dir,
+            Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => match home_dir.create_dir(user) {
+                Ok(r) => {
+                    let _ = home_dir.sync();
+                    r.dir
+                }
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        let mut user_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(user_handle, SERVICE_CALL_LIMIT));
+        let mut created_any = false;
+        for sub in HOME_SUBDIRS {
+            if matches!(user_dir.open_dir(sub, DIR_RO_RIGHTS), Err(silica_idl_rt::CallError::Error(DirError::NotFound)))
+                && user_dir.create_dir(sub).is_ok()
+            {
+                created_any = true;
+            }
+        }
+        if created_any {
+            let _ = user_dir.sync();
+        }
+    }
+
+    /// Open `/home/<user>` on `fsd` restricted to `DIR_RW_RIGHTS` or `DIR_RO_RIGHTS`.
+    /// Never falls back to `/` or `silica.fs.Volumes`.
+    fn open_user_home(&mut self, write: bool) -> Option<Handle> {
+        let user = String::from(self.core.user());
+        if !is_valid_username(&user) {
+            return None;
+        }
+        if !matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
+            return None;
+        }
+        self.ensure_user_home(&user);
+        let home_handle = self.fs_root.open_dir("home", DIR_RW_RIGHTS).ok()?.dir;
+        let mut home_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(home_handle, SERVICE_CALL_LIMIT));
+        let user_handle = home_dir.open_dir(&user, DIR_RW_RIGHTS).ok()?.dir;
+        let mut user_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(user_handle, SERVICE_CALL_LIMIT));
+        let target_rights = if write { DIR_RW_RIGHTS } else { DIR_RO_RIGHTS };
+        Some(user_dir.restrict(target_rights).ok()?.dir)
+    }
+
     /// Provision or rotate the sealed local operator credential.
+    /// Uses TPM 2.0 DA-protected sealing (`CRD3`) when a TPM is present (Move 6),
+    /// or memory-hard KDF (`CRD2`) otherwise (Move 3).
     fn set_credentials_inner(&mut self, user: &str, current_passphrase: &str, new_passphrase: &str) -> Result<(), Error> {
         if !self.core.is_configured() {
             let _ = self.try_load_credential();
         }
+        if !is_valid_username(user) || new_passphrase.is_empty() || new_passphrase.len() > MAX_PASSPHRASE_BYTES {
+            return Err(Error::BadCredentials);
+        }
+        if let Some(existing) = self.core.credential().cloned() {
+            let cur_user = existing.user.clone();
+            let check = existing.verify_with_tpm(&cur_user, current_passphrase, |blob, auth, vh| {
+                Self::check_tpm_blob_on(&mut self.devices, blob, auth, vh)
+            });
+            if check != TpmCheck::Ok {
+                return Err(Error::BadCredentials);
+            }
+        }
         let salt = self.generate_salt();
-        let rec = self.core.set_credentials(user, current_passphrase, new_passphrase, salt)?;
+        let rec = if let Some(mut tpm) = self.open_tpm() {
+            let mut auth = derive_tpm_auth(user, new_passphrase, &salt);
+            let mut token = self.generate_random_32();
+            let vhash = hash_tpm_verify_token(&token);
+            let sealed = tpm.seal_auth(&auth, &token).ok().map(|r| r.blob.to_vec());
+            wipe_bytes(&mut auth);
+            wipe_bytes(&mut token);
+            if let Some(blob) = sealed {
+                let r = CredentialRecord::create_tpm_sealed(user, salt, vhash, blob)?;
+                self.core.install_credential(r.clone());
+                r
+            } else {
+                self.core.set_credentials(user, current_passphrase, new_passphrase, salt)?
+            }
+        } else {
+            self.core.set_credentials(user, current_passphrase, new_passphrase, salt)?
+        };
         let encoded = rec.encode();
         self.save_credential(&encoded);
+        self.ensure_user_home(user);
         if self.core.state() == State::Locked {
             self.login_error = None;
             self.render_login_surface();
@@ -527,12 +638,12 @@ impl SessionService {
         Some(scoped)
     }
 
-    fn pkg_restart_entry(&mut self, app_id: &str) -> &mut Restarts {
-        if let Some(pos) = self.pkg_restarts.iter().position(|(id, _)| id == app_id) {
-            return &mut self.pkg_restarts[pos].1;
+    fn app_restart_entry(&mut self, app_id: &str) -> &mut Restarts {
+        if let Some(pos) = self.app_restarts.iter().position(|(id, _)| id == app_id) {
+            return &mut self.app_restarts[pos].1;
         }
-        self.pkg_restarts.push((String::from(app_id), Restarts::default()));
-        &mut self.pkg_restarts.last_mut().expect("pushed").1
+        self.app_restarts.push((String::from(app_id), Restarts::default()));
+        &mut self.app_restarts.last_mut().expect("pushed").1
     }
 
     /// Persist `theme` and active `apps` into `slots::KEEP`.
@@ -673,7 +784,7 @@ impl SessionService {
             .active_grants()
             .map(|g| CapGrantInfo {
                 grant_id: g.grant_id,
-                app_name: g.app.display_name(),
+                app_name: g.app_name.as_str(),
                 scope_label: g.scope_label.as_str(),
                 revocable: g.revocable,
             })
@@ -716,7 +827,6 @@ impl SessionService {
         let (w, h) = self.pick_login_dimensions();
         let spec = SurfaceSpec {
             title: String::from("Session Login"),
-            app_id: String::from("sessiond"),
             role: SurfaceRole::Login,
             min_width: 480,
             min_height: 460,
@@ -1035,7 +1145,29 @@ impl SessionService {
         if !self.core.is_configured() {
             let _ = self.try_load_credential();
         }
-        let to_restore = self.core.login(user, passphrase)?;
+        let mut tpm_lockout = false;
+        let to_restore = {
+            let mut check_result = TpmCheck::WrongPassphrase;
+            let devices = &mut self.devices;
+            let res = self.core.login_with_tpm(user, passphrase, |blob, auth, vh| {
+                let r = Self::check_tpm_blob_on(devices, blob, auth, vh);
+                check_result = r;
+                r
+            });
+            if check_result == TpmCheck::Lockout {
+                tpm_lockout = true;
+            }
+            res
+        };
+        let to_restore = match to_restore {
+            Ok(list) => list,
+            Err(e) => {
+                if tpm_lockout {
+                    self.login_error = Some("TPM lockout active");
+                }
+                return Err(e);
+            }
+        };
         wipe_string(&mut self.pass_buf);
         self.login_error = None;
 
@@ -1043,190 +1175,79 @@ impl SessionService {
         self.login_surface = None;
         let _ = mem::trim();
 
+        self.ensure_user_home(user);
         let _ = self.compositor.set_locked(false);
         let wire = if self.core.dark_theme() { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
         let _ = self.compositor.set_theme(wire);
 
-        // A session shows the software installed now, not when this service
-        // started: a bundle taken in while the machine sat at the lock screen
-        // (a new machine's first boot installs its software then) is in the
-        // Dock as the session opens, and a restored app it names resolves.
+        // Discover current bundles (system + user) before restoring apps.
         self.discover_pkg_apps();
-        for app_id in to_restore {
-            let _ = self.spawn_app(app_id, 0);
+        let mut restore_list = to_restore;
+        for id in self.core.apps_to_restore() {
+            if !restore_list.contains(&id) {
+                restore_list.push(id);
+            }
+        }
+        for app_id in restore_list {
+            let _ = self.spawn_app(&app_id, 0);
         }
         self.push_telemetry(true);
         println!("sessiond: unlocked desktop session for {}", self.core.user());
         Ok(())
     }
 
-    /// Launch or focus a built-in (`"terminal"`, `"files"`, `"settings"`, `"settings:audio"`,
-    /// `"settings:network"`) or installed `pkgstore` application.
+    /// Launch or focus any installed `pkgstore` application (system or user bundle,
+    /// including optional sub-targets like `"settings:audio"`).
     fn launch_inner(&mut self, app_name: &str) -> Result<(), Error> {
         let (_base_name, sub_arg) = parse_launch_spec(app_name);
         let resolved = match self.core.launch_target(app_name) {
             Ok(res) => res,
             Err(Error::UnknownApp) => {
-                // Re-scan pkgstore in case a new bundle was imported since startup.
                 self.discover_pkg_apps();
                 self.core.launch_target(app_name)?
             }
             Err(e) => return Err(e),
         };
-        let (target, needs_spawn) = resolved;
+        let (app_id, needs_spawn) = resolved;
         if !needs_spawn {
             return Ok(());
         }
-        match target {
-            LaunchTarget::Builtin(app_id) => {
-                let initial_tab = if app_id == AppId::Settings { settings_tab_arg(sub_arg) } else { 0 };
-                self.spawn_app(app_id, initial_tab)?;
-                self.save_workspace_state();
-            }
-            LaunchTarget::Package(pkg_id) => {
-                self.spawn_pkg_app(&pkg_id)?;
-            }
-        }
+        let initial_tab = if app_id == "settings" { settings_tab_arg(sub_arg) } else { 0 };
+        self.spawn_app(&app_id, initial_tab)?;
+        self.save_workspace_state();
         self.push_telemetry(true);
         Ok(())
     }
 
-    /// Spawn `app_id` from its boot-archive file frame with dedicated intermediate revocable
-    /// CSpace slots for every declared capability grant.
-    fn spawn_app(&mut self, app_id: AppId, initial_tab: u64) -> Result<(), Error> {
-        if self.running.iter().any(|r| r.target == LaunchTarget::Builtin(app_id)) {
-            return Ok(());
-        }
-        let file_slot = match app_id {
-            AppId::Terminal => FILE_TERMINAL,
-            AppId::Files => FILE_FILES,
-            AppId::Settings => FILE_SETTINGS,
-        };
-        let Some(image) = read_app_image(file_slot) else {
-            println!("sessiond: app '{}' binary missing from boot archive", app_id.as_str());
-            return Err(Error::SpawnFailed);
-        };
-        let Ok(events) = OwnedObject::new(ObjectType::Notification, 0) else {
-            return Err(Error::SpawnFailed);
-        };
-
-        let rights = call_rights();
-        let observe_badge = CLIENTS | (scope::SESSION_OBSERVE << scope::SHIFT);
-
-        // Mint dedicated intermediate revocable CSpace slots matching `app_id.capability_templates()`.
-        let mut template_gates: Vec<Vec<Handle>> = Vec::new();
-        let mut child_grants: Vec<Grant> = Vec::new();
-
-        match app_id {
-            AppId::Terminal => {
-                // Templates: ["Surface", "A11y", "Terminal"]
-                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_term = derive_handle(SYSTEM, rights, 0).ok_or(Error::SpawnFailed)?;
-                child_grants.push(Grant::lend(g_surface.cap(), rights));
-                child_grants.push(Grant::lend(g_term.cap(), rights));
-                child_grants.push(Grant::badged(g_a11y.cap(), rights, observe_badge));
-                template_gates.push(vec![g_surface]);
-                template_gates.push(vec![g_a11y]);
-                template_gates.push(vec![g_term]);
-            }
-            AppId::Files => {
-                // Templates: ["Surface", "A11y", "Home Vault (RW)", "Volumes"]
-                // Chain `VOLUMES -> g_volumes -> g_home_vault -> child` so revoking EITHER
-                // "Home Vault (RW)" or "Volumes" revokes the child's volume access in O(1).
-                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_volumes = derive_handle(VOLUMES, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_home_vault = derive_handle(g_volumes.cap(), rights, 0).ok_or(Error::SpawnFailed)?;
-                child_grants.push(Grant::lend(g_surface.cap(), rights));
-                child_grants.push(Grant::lend(g_home_vault.cap(), rights));
-                child_grants.push(Grant::badged(g_a11y.cap(), rights, observe_badge));
-                template_gates.push(vec![g_surface]);
-                template_gates.push(vec![g_a11y]);
-                template_gates.push(vec![g_home_vault]);
-                template_gates.push(vec![g_volumes]);
-            }
-            AppId::Settings => {
-                // Templates: ["Surface", "A11y", "Device Observe", "Audio Control", "Network Observe", "System Observe"]
-                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_dev = derive_handle(DEVICES, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_audio = derive_handle(MIXER, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_net = derive_handle(NET_TCP, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_sys = derive_handle(SYSTEM, rights, 0).ok_or(Error::SpawnFailed)?;
-                let g_slots = derive_handle(SLOTS, rights, 0).ok_or(Error::SpawnFailed)?;
-                child_grants.push(Grant::lend(g_surface.cap(), rights));
-                child_grants.push(Grant::lend(g_dev.cap(), rights));
-                child_grants.push(Grant::lend(g_audio.cap(), rights));
-                child_grants.push(Grant::lend(g_net.cap(), rights));
-                child_grants.push(Grant::lend(g_sys.cap(), rights));
-                child_grants.push(Grant::lend(g_slots.cap(), rights));
-                let settings_session_badge = CLIENTS | ((scope::SESSION_OBSERVE | scope::SESSION_CONTROL) << scope::SHIFT);
-                child_grants.push(Grant::badged(g_a11y.cap(), rights, settings_session_badge));
-                template_gates.push(vec![g_surface]);
-                template_gates.push(vec![g_a11y]);
-                template_gates.push(vec![g_dev]);
-                template_gates.push(vec![g_audio]);
-                template_gates.push(vec![g_net]);
-                template_gates.push(vec![g_sys, g_slots]);
-            }
-        }
-
-        let child_id = self.next_child_id;
-        self.next_child_id = self.next_child_id.wrapping_add(1).max(1);
-        if self.next_child_id >= BADGE_LOGIN_A11Y {
-            self.next_child_id = 1;
-        }
-
-        let mut args = [0u64; 8];
-        args[0] = u64::from(self.core.dark_theme());
-        args[1] = initial_tab;
-
-        let mut prog =
-            Program { mem_bits: APP_MEM_BITS, grants: &child_grants, events: Some(events.cap()), args, ..Program::new(&image, child_id) };
-        let spawned = match spawn(&self.parent, &prog) {
-            Ok(c) => Ok(c),
-            Err(silica_proc::SpawnError::Kernel(sys::Error::NoMemory)) => {
-                prog.mem_bits = APP_MEM_FALLBACK_BITS;
-                spawn(&self.parent, &prog)
-            }
-            Err(e) => Err(e),
-        };
-        drop(image);
-        let _ = mem::trim();
-
-        let child = match spawned {
-            Ok(c) => c,
-            Err(e) => {
-                println!("sessiond: failed to spawn '{}': {e:?}", app_id.as_str());
-                return Err(Error::SpawnFailed);
-            }
-        };
-
-        let minted = self.core.on_app_spawned(app_id);
-        let mut live_grants = Vec::with_capacity(minted.len());
-        for (entry, gates) in minted.into_iter().zip(template_gates) {
-            live_grants.push(LiveGrant { grant_id: entry.grant_id, gates });
-        }
-
-        self.restarts[app_id.index()].started(silica_rt::clock().now());
-        self.running.push(RunningApp { target: LaunchTarget::Builtin(app_id), child_id, child, events, grants: live_grants });
-        println!("sessiond: launched '{}' (child {})", app_id.as_str(), child_id);
-        Ok(())
+    /// A `Compositor` capability for `app_id`, minted by the compositor so
+    /// that every window created through it belongs to `app_id` (whatever
+    /// the application calls itself), and the revocable gate the child gets
+    /// derived from it: `(gate, minted)`.
+    fn app_compositor(&mut self, app_id: &str, rights: Rights) -> Result<(Handle, Handle), Error> {
+        let minted = self.compositor.app_grant(app_id).map_err(|_| Error::SpawnFailed)?.compositor;
+        let gate = derive_handle(minted.cap(), rights, 0).ok_or(Error::SpawnFailed)?;
+        Ok((gate, minted))
     }
 
-    /// Spawn a discovered third-party `pkgstore` application from its bundle's read-only
-    /// `Directory`, bounded by `manifest.memory_bits`, with dedicated intermediate revocable
-    /// CSpace handles for every capability declared in `manifest.caps`.
-    fn spawn_pkg_app(&mut self, app_id: &str) -> Result<(), Error> {
-        if self.running.iter().any(|r| r.target.as_str() == app_id) {
+    /// Spawn any discovered `pkgstore` application (system or user bundle) from its
+    /// immutable bundle directory, bounded by `manifest.memory_bits`, with dedicated
+    /// intermediate revocable CSpace gates in canonical SDK slot order.
+    fn spawn_app(&mut self, app_id: &str, initial_tab: u64) -> Result<(), Error> {
+        if self.running.iter().any(|r| r.app_id == app_id) {
             return Ok(());
         }
-        let Some(rec) = self.core.pkg_app(app_id) else {
+        let Some(rec) = self.core.app(app_id) else {
             return Err(Error::UnknownApp);
         };
         let bundle_id = rec.bundle_id;
+        let is_system = rec.system;
         let manifest = rec.manifest.clone();
+
+        // Defense in depth: never grant any system capability unless `pkgstore`
+        // cryptographically verified this bundle under `system.keys`.
+        if !is_system && manifest.caps.iter().any(|c| c.is_system()) {
+            return Err(Error::SpawnFailed);
+        }
 
         // Open the binary file read-only from the immutable `pkgstore` bundle directory.
         let opened = self.pkgstore.open(&bundle_id).map_err(|_| Error::SpawnFailed)?;
@@ -1241,10 +1262,9 @@ impl SessionService {
         }
         let bin_file = cur_dir.open_file(comps[comps.len() - 1], FILE_RO_RIGHTS).map_err(|_| Error::SpawnFailed)?;
         let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(bin_file.file, SERVICE_CALL_LIMIT));
-        // Bound the ELF image size to half of the child's declared Untyped memory budget.
         let max_elf_bytes = (1usize << manifest.memory_bits) / 2;
         let Some(image) = read_file_bounded(&mut f, max_elf_bytes) else {
-            println!("sessiond: pkg app '{}' binary '{}' unreadable or exceeds budget", manifest.id, manifest.bin);
+            println!("sessiond: app '{}' binary '{}' unreadable or exceeds budget", manifest.id, manifest.bin);
             return Err(Error::SpawnFailed);
         };
 
@@ -1254,10 +1274,8 @@ impl SessionService {
 
         let rights = call_rights();
         let observe_badge = CLIENTS | (scope::SESSION_OBSERVE << scope::SHIFT);
+        let control_badge = CLIENTS | ((scope::SESSION_OBSERVE | scope::SESSION_CONTROL) << scope::SHIFT);
 
-        // Mint dedicated intermediate revocable CSpace slots in canonical SDK slot order:
-        // 0=Compositor:surface, 1=Session:observe, 2=Audio:play, 3=Dns, 4=Tcp:connect, 5=Bundle(RO),
-        // 6..=per-app sandboxed Directories.
         let dir_count = manifest.dir_caps().count();
         let mut child_grants = vec![Grant::none(); (SLOT_FIRST_DIR as usize) + dir_count];
         let mut scope_labels: Vec<String> = Vec::new();
@@ -1268,10 +1286,10 @@ impl SessionService {
         for cap in &manifest.caps {
             match cap {
                 AppCap::Ui => {
-                    let g = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
+                    let (g, minted) = self.app_compositor(&manifest.id, rights)?;
                     child_grants[SLOT_COMPOSITOR as usize] = Grant::lend(g.cap(), rights);
                     scope_labels.push(cap.scope_label());
-                    template_gates.push(vec![g]);
+                    template_gates.push(vec![g, minted]);
                 }
                 AppCap::SessionObserve => {
                     let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
@@ -1279,8 +1297,20 @@ impl SessionService {
                     scope_labels.push(cap.scope_label());
                     template_gates.push(vec![g]);
                 }
+                AppCap::SessionControl if is_system => {
+                    let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_SESSION as usize] = Grant::badged(g.cap(), rights, control_badge);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
                 AppCap::AudioPlay => {
                     let g = derive_handle(MIXER_PLAY, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
+                AppCap::AudioControl if is_system => {
+                    let g = derive_handle(MIXER, rights, 0).ok_or(Error::SpawnFailed)?;
                     child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
                     scope_labels.push(cap.scope_label());
                     template_gates.push(vec![g]);
@@ -1301,6 +1331,12 @@ impl SessionService {
                         template_gates.push(vec![g]);
                     }
                 }
+                AppCap::NetObserve if is_system => {
+                    let g = derive_handle(NET_TCP, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
                 AppCap::BundleRo => {
                     if let Ok(bundle_rep) = self.pkgstore.open(&bundle_id)
                         && let Some(g) = derive_handle(bundle_rep.root.cap(), rights, 0)
@@ -1309,6 +1345,39 @@ impl SessionService {
                         scope_labels.push(cap.scope_label());
                         template_gates.push(vec![g, bundle_rep.root]);
                     }
+                }
+                AppCap::Home { write } if is_system => {
+                    if let Some(home_handle) = self.open_user_home(*write)
+                        && let Some(g) = derive_handle(home_handle.cap(), rights, 0)
+                    {
+                        child_grants[SLOT_HOME as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g, home_handle]);
+                    }
+                }
+                AppCap::Volumes if is_system => {
+                    let g = derive_handle(VOLUMES, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_VOLUMES as usize] = Grant::lend(g.cap(), rights);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
+                AppCap::DeviceList if is_system => {
+                    let g = derive_handle(DEVICES, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_DEVICES as usize] = Grant::lend(g.cap(), rights);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
+                AppCap::SystemObserve if is_system => {
+                    let g = derive_handle(SYSTEM, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_SYSTEM as usize] = Grant::lend(g.cap(), rights);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
+                AppCap::SlotsRead if is_system => {
+                    let g = derive_handle(SLOTS, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_SLOTS as usize] = Grant::lend(g.cap(), rights);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
                 }
                 AppCap::Dir { name, write } => {
                     let slot_idx = (SLOT_FIRST_DIR as usize) + next_dir_idx;
@@ -1322,6 +1391,7 @@ impl SessionService {
                         template_gates.push(vec![g, dir_handle]);
                     }
                 }
+                _ => return Err(Error::SpawnFailed),
             }
         }
 
@@ -1333,6 +1403,7 @@ impl SessionService {
 
         let mut args = [0u64; 8];
         args[0] = u64::from(self.core.dark_theme());
+        args[1] = initial_tab;
         let mut options = format!("app_id={}", manifest.id);
         if !dir_names.is_empty() {
             options.push_str(" dirs=");
@@ -1375,7 +1446,7 @@ impl SessionService {
             Err(silica_proc::SpawnError::Kernel(sys::Error::NoMemory)) if prog.mem_bits > MIN_MEMORY_BITS => {
                 prog.mem_bits = prog.mem_bits.saturating_sub(1).max(MIN_MEMORY_BITS);
                 println!(
-                    "sessiond: no room for pkg app '{}' to have 2^{} bytes; it starts with 2^{}",
+                    "sessiond: no room for app '{}' to have 2^{} bytes; it starts with 2^{}",
                     manifest.id, manifest.memory_bits, prog.mem_bits
                 );
                 spawn(&self.parent, &prog)
@@ -1388,21 +1459,21 @@ impl SessionService {
         let child = match spawned {
             Ok(c) => c,
             Err(e) => {
-                println!("sessiond: failed to spawn pkg app '{}': {e:?}", manifest.id);
+                println!("sessiond: failed to spawn app '{}': {e:?}", manifest.id);
                 return Err(Error::SpawnFailed);
             }
         };
 
-        let minted = self.core.on_pkg_app_spawned(&manifest.id, &scope_labels);
+        let minted = self.core.on_app_spawned(&manifest.id, &scope_labels);
         let mut live_grants = Vec::with_capacity(minted.len());
         for (entry, gates) in minted.into_iter().zip(template_gates) {
             live_grants.push(LiveGrant { grant_id: entry.grant_id, gates });
         }
 
         let now = silica_rt::clock().now();
-        self.pkg_restart_entry(&manifest.id).started(now);
-        self.running.push(RunningApp { target: LaunchTarget::Package(manifest.id.clone()), child_id, child, events, grants: live_grants });
-        println!("sessiond: launched pkg app '{}' v{} (child {})", manifest.id, manifest.version, child_id);
+        self.app_restart_entry(&manifest.id).started(now);
+        self.running.push(RunningApp { app_id: manifest.id.clone(), child_id, child, events, grants: live_grants });
+        println!("sessiond: launched '{}' v{} (child {})", manifest.id, manifest.version, child_id);
         Ok(())
     }
 
@@ -1416,7 +1487,7 @@ impl SessionService {
                 break;
             }
         }
-        println!("sessiond: revoked grant {} ({} / {})", entry.grant_id, entry.app.display_name(), entry.scope_label);
+        println!("sessiond: revoked grant {} ({} / {})", entry.grant_id, entry.app_name, entry.scope_label);
         self.push_telemetry(true);
         Ok(())
     }
@@ -1463,73 +1534,41 @@ impl SessionService {
             if self.running[pos].child.answer_peer_fault(msg) {
                 return;
             }
-            println!(
-                "sessiond: app '{}' faulted (ip={:#x}, addr={:#x}); reclaiming",
-                self.running[pos].target.as_str(),
-                msg.words[0],
-                msg.words[1]
-            );
+            println!("sessiond: app '{}' faulted (ip={:#x}, addr={:#x}); reclaiming", self.running[pos].app_id, msg.words[0], msg.words[1]);
             true
         } else if msg.info.label() == EXIT_LABEL {
             let status = msg.words[0] as i64;
-            println!("sessiond: app '{}' exited with status {}", self.running[pos].target.as_str(), status);
+            println!("sessiond: app '{}' exited with status {}", self.running[pos].app_id, status);
             status != 0
         } else {
             return;
         };
 
         let mut app = self.running.swap_remove(pos);
-        let target = app.target.clone();
+        let app_id = app.app_id.clone();
         app.revoke_all_grants();
         if app.child.destroy().is_err() {
-            println!("sessiond: warning: '{}' memory did not reclaim cleanly", target.as_str());
+            println!("sessiond: warning: '{}' memory did not reclaim cleanly", app_id);
         }
         let _ = mem::trim();
 
-        match target {
-            LaunchTarget::Builtin(app_id) => {
-                let should_restart = self.core.on_app_exited(app_id, crashed);
-                if should_restart {
-                    let now = silica_rt::clock().now();
-                    let restarts = &mut self.restarts[app_id.index()];
-                    let due = restarts.failed(now);
-                    if keeps_crashing(restarts.streak) {
-                        restarts.cancel();
-                        println!(
-                            "sessiond: app '{}' crashed {} times in a row soon after starting; it stays closed until launched",
-                            app_id.as_str(),
-                            restarts.streak
-                        );
-                        self.core.give_up_app(app_id);
-                        self.save_workspace_state();
-                    } else if due <= now {
-                        let _ = self.spawn_app(app_id, 0);
-                    }
-                } else {
-                    self.restarts[app_id.index()].cancel();
-                    self.save_workspace_state();
-                }
+        let should_restart = self.core.on_app_exited(&app_id, crashed);
+        if should_restart {
+            let now = silica_rt::clock().now();
+            let restarts = self.app_restart_entry(&app_id);
+            let due = restarts.failed(now);
+            let streak = restarts.streak;
+            if keeps_crashing(streak) {
+                restarts.cancel();
+                println!("sessiond: app '{app_id}' crashed {streak} times in a row soon after starting; it stays closed until launched");
+                self.core.give_up_app(&app_id);
+                self.save_workspace_state();
+            } else if due <= now {
+                let _ = self.spawn_app(&app_id, 0);
             }
-            LaunchTarget::Package(pkg_id) => {
-                let should_restart = self.core.on_pkg_app_exited(&pkg_id, crashed);
-                if should_restart {
-                    let now = silica_rt::clock().now();
-                    let restarts = self.pkg_restart_entry(&pkg_id);
-                    let due = restarts.failed(now);
-                    let streak = restarts.streak;
-                    if keeps_crashing(streak) {
-                        restarts.cancel();
-                        println!(
-                            "sessiond: app '{pkg_id}' crashed {streak} times in a row soon after starting; it stays closed until launched"
-                        );
-                        self.core.give_up_pkg_app(&pkg_id);
-                    } else if due <= now {
-                        let _ = self.spawn_pkg_app(&pkg_id);
-                    }
-                } else {
-                    self.pkg_restart_entry(&pkg_id).cancel();
-                }
-            }
+        } else {
+            self.app_restart_entry(&app_id).cancel();
+            self.save_workspace_state();
         }
         self.push_telemetry(true);
     }
@@ -1540,25 +1579,15 @@ impl SessionService {
             return;
         }
         let now = silica_rt::clock().now();
-        for app_id in AppId::ALL {
-            let idx = app_id.index();
-            let due = self.restarts[idx].due;
-            if due != 0 && due <= now && self.core.app(app_id).should_run && !self.core.app(app_id).running {
-                if self.spawn_app(app_id, 0).is_err() {
-                    let _ = self.restarts[idx].failed(now);
-                }
-                self.push_telemetry(true);
-            }
-        }
-        let due_pkgs: Vec<String> = self
-            .pkg_restarts
+        let due_apps: Vec<String> = self
+            .app_restarts
             .iter()
-            .filter(|(id, r)| r.due != 0 && r.due <= now && self.core.pkg_app(id).is_some_and(|rec| rec.should_run && !rec.running))
+            .filter(|(id, r)| r.due != 0 && r.due <= now && self.core.app(id).is_some_and(|rec| rec.should_run && !rec.running))
             .map(|(id, _)| id.clone())
             .collect();
-        for pkg_id in due_pkgs {
-            if self.spawn_pkg_app(&pkg_id).is_err() {
-                let _ = self.pkg_restart_entry(&pkg_id).failed(now);
+        for app_id in due_apps {
+            if self.spawn_app(&app_id, 0).is_err() {
+                let _ = self.app_restart_entry(&app_id).failed(now);
             }
             self.push_telemetry(true);
         }
@@ -1576,12 +1605,7 @@ impl SessionService {
         let mut deadline = now.saturating_add(to_next_min);
 
         if self.core.state() == State::Active {
-            for r in &self.restarts {
-                if r.due != 0 {
-                    deadline = deadline.min(r.due);
-                }
-            }
-            for (_, r) in &self.pkg_restarts {
+            for (_, r) in &self.app_restarts {
                 if r.due != 0 {
                     deadline = deadline.min(r.due);
                 }
@@ -1614,23 +1638,17 @@ impl SessionService {
                     if let Err(e) = StatusRequest::decode_message(request, caps) {
                         return status_reply(reply, reply_caps, StatusRequest::ORDINAL, session_mgr::VERSION, refusal(e));
                     }
-                    let mut apps: Vec<AppInfo<'_>> = Vec::with_capacity(3 + self.core.pkg_apps().len());
-                    for rec in self.core.apps() {
-                        apps.push(AppInfo {
-                            app_id: rec.app_id.as_str(),
-                            name: rec.app_id.display_name(),
-                            running: rec.running,
-                            restarts: rec.restarts,
-                        });
-                    }
-                    for rec in self.core.pkg_apps() {
-                        apps.push(AppInfo {
+                    let apps: Vec<AppInfo<'_>> = self
+                        .core
+                        .apps()
+                        .iter()
+                        .map(|rec| AppInfo {
                             app_id: rec.manifest.id.as_str(),
                             name: rec.manifest.name.as_str(),
                             running: rec.running,
                             restarts: rec.restarts,
-                        });
-                    }
+                        })
+                        .collect();
                     let rep = StatusReply {
                         status: SessionStatus {
                             state: self.core.state(),
@@ -1657,8 +1675,8 @@ impl SessionService {
                         .active_grants()
                         .map(|g| GrantRecord {
                             grant_id: g.grant_id,
-                            app_id: g.app.as_str(),
-                            app_name: g.app.display_name(),
+                            app_id: g.app_id.as_str(),
+                            app_name: g.app_name.as_str(),
                             scope_label: g.scope_label.as_str(),
                             active: g.active,
                         })
@@ -1793,9 +1811,6 @@ impl SessionService {
 
 impl session_mgr::Server<Handle> for SessionService {
     fn status<'a>(&'a mut self) -> StatusReply<'a> {
-        for (slot, rec) in self.status_apps.iter_mut().zip(self.core.apps().iter()) {
-            *slot = AppInfo { app_id: rec.app_id.as_str(), name: rec.app_id.display_name(), running: rec.running, restarts: rec.restarts };
-        }
         StatusReply {
             status: SessionStatus {
                 state: self.core.state(),
@@ -1803,7 +1818,7 @@ impl session_mgr::Server<Handle> for SessionService {
                 dark_theme: self.core.dark_theme(),
                 tpm_verified: self.core.tpm_verified(),
                 compositor_restarts: self.core.compositor_restarts(),
-                apps: Array::new(&self.status_apps),
+                apps: Array::new(&[]),
             },
         }
     }

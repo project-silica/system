@@ -1,0 +1,7 @@
+[app]
+id = "settings"
+name = "Settings"
+version = "0.1.0"
+bin = "bin/settings"
+memory_bits = 24
+caps = ["ui", "device:list", "audio:control", "net:observe", "system:observe", "slots:read", "session:control"]

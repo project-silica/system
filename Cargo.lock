@@ -586,6 +586,7 @@ version = "0.0.0"
 dependencies = [
  "silica-formats",
  "silica-fs",
+ "silica-protocols",
 ]
 
 [[package]]
