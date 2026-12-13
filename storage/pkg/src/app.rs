@@ -43,30 +43,42 @@ pub const MAX_BIN_LEN: usize = 256;
 /// Maximum length of a sandboxed directory grant name (`dir:<name>:r|rw`).
 pub const MAX_DIR_NAME_LEN: usize = 32;
 
-/// Built-in desktop application IDs reserved for the core desktop shell.
-pub const RESERVED_IDS: &[&str] = &["terminal", "files", "settings"];
-
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `ui`
-/// (`silica.ui.Compositor:surface`).
+/// (`silica.ui.Compositor`, app-badged identity grant).
 pub const SLOT_COMPOSITOR: u64 = 0;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `session:observe`
-/// (`silica.session.Manager:observe`).
+/// or `session:control` (`silica.session.Manager`).
 pub const SLOT_SESSION: u64 = 1;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `audio:play`
-/// (`silica.audio.Mixer:play`).
+/// or `audio:control` (`silica.audio.Mixer`).
 pub const SLOT_AUDIO: u64 = 2;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `net:dns`
 /// (`silica.net.Dns:lookup`).
 pub const SLOT_DNS: u64 = 3;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `net:tcp`
-/// (`silica.net.Tcp:connect`, outbound client connections only).
+/// (`silica.net.Tcp:connect`) or `net:observe` (`silica.net.Tcp:observe`).
 pub const SLOT_TCP: u64 = 4;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `bundle:ro`
 /// (read-only `silica.fs.Directory` rooted at this app's immutable `pkgstore` bundle).
 pub const SLOT_BUNDLE: u64 = 5;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `home:r` / `home:rw`
+/// (`silica.fs.Directory` rooted strictly at `/home/<user>`).
+pub const SLOT_HOME: u64 = 6;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `volumes`
+/// (`silica.fs.Volumes`, removable/external drives).
+pub const SLOT_VOLUMES: u64 = 7;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `device:list`
+/// (`silica.device.Manager:list`).
+pub const SLOT_DEVICES: u64 = 8;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `system:observe`
+/// (`silica.system.Manager:observe`).
+pub const SLOT_SYSTEM: u64 = 9;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `slots:read`
+/// (`silica.system.Slots:read`).
+pub const SLOT_SLOTS: u64 = 10;
 /// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
 /// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
-pub const SLOT_FIRST_DIR: u64 = 6;
+pub const SLOT_FIRST_DIR: u64 = 11;
 
 /// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,8 +93,6 @@ pub enum AppManifestError {
     MissingField(&'static str),
     /// `id` is empty, too long, starts/ends with `-`, or contains invalid characters.
     InvalidId,
-    /// `id` collides with a reserved built-in application (`terminal`, `files`, `settings`).
-    ReservedId,
     /// `name` is empty, too long, or contains non-printable ASCII.
     InvalidName,
     /// `bin` is empty, too long, absolute, contains `..`/`.`, or fails `silica_fs::valid_name`.
@@ -105,7 +115,6 @@ impl fmt::Display for AppManifestError {
             Self::Syntax => write!(f, "malformed manifest syntax"),
             Self::MissingField(field) => write!(f, "missing required field '{field}'"),
             Self::InvalidId => write!(f, "invalid app id (expected 1..={MAX_ID_LEN} chars of [a-z0-9-])"),
-            Self::ReservedId => write!(f, "app id collides with a reserved built-in app"),
             Self::InvalidName => write!(f, "invalid app name (expected 1..={MAX_NAME_LEN} printable ASCII chars)"),
             Self::InvalidBin => write!(f, "invalid bin path (expected relative bundle path with valid components)"),
             Self::InvalidVersion => write!(f, "invalid version (expected 1..={MAX_VERSION_LEN} ASCII graphic chars)"),
@@ -139,22 +148,69 @@ pub enum AppCap {
     NetTcp,
     /// `bundle:ro` -> read-only `silica.fs.Directory` rooted at this app's own immutable `pkgstore` bundle.
     BundleRo,
+    /// `home:r` or `home:rw` -> user's home directory `/home/<user>` (system bundle policy only).
+    Home { write: bool },
+    /// `volumes` -> `silica.fs.Volumes` for external/removable drives (system bundle policy only).
+    Volumes,
+    /// `device:list` -> `silica.device.Manager:list` (system bundle policy only).
+    DeviceList,
+    /// `audio:control` -> `silica.audio.Mixer:control` (system bundle policy only).
+    AudioControl,
+    /// `net:observe` -> `silica.net.Tcp:observe` (system bundle policy only).
+    NetObserve,
+    /// `system:observe` -> `silica.system.Manager:observe` (system bundle policy only).
+    SystemObserve,
+    /// `slots:read` -> `silica.system.Slots:read` (system bundle policy only).
+    SlotsRead,
+    /// `session:control` -> `silica.session.Manager:observe+control` (system bundle policy only).
+    SessionControl,
 }
 
 impl AppCap {
-    /// Parse a capability string against the explicit safe allowlist.
+    /// Whether this capability requires a cryptographically verified system bundle
+    /// (`pkgstore.trust(id) == true`). Third-party manifests requesting any system
+    /// capability are refused with [`AppManifestError::ForbiddenCap`].
+    pub const fn is_system(&self) -> bool {
+        matches!(
+            self,
+            Self::Home { .. }
+                | Self::Volumes
+                | Self::DeviceList
+                | Self::AudioControl
+                | Self::NetObserve
+                | Self::SystemObserve
+                | Self::SlotsRead
+                | Self::SessionControl
+        )
+    }
+
+    /// Parse a capability string against the third-party safe allowlist.
     ///
-    /// Privileged or unknown names (`machine`, `system:power`, `device:block`,
-    /// `root`, `ui:shell`, `session:control`, `volumes`, etc.) are refused with
+    /// Privileged, system-only, or unknown names are refused with
     /// [`AppManifestError::ForbiddenCap`].
     pub fn parse(spec: &str) -> Result<Self, AppManifestError> {
-        match spec {
+        Self::parse_with_policy(spec, false)
+    }
+
+    /// Parse a capability string, permitting system-policy capabilities ONLY when
+    /// `allow_system` is `true` (bundle cryptographically verified under `system.keys`).
+    pub fn parse_with_policy(spec: &str, allow_system: bool) -> Result<Self, AppManifestError> {
+        let parsed = match spec {
             "ui" => Ok(Self::Ui),
             "session:observe" => Ok(Self::SessionObserve),
             "audio:play" => Ok(Self::AudioPlay),
             "net:dns" => Ok(Self::NetDns),
             "net:tcp" => Ok(Self::NetTcp),
             "bundle:ro" => Ok(Self::BundleRo),
+            "home:r" => Ok(Self::Home { write: false }),
+            "home:rw" => Ok(Self::Home { write: true }),
+            "volumes" => Ok(Self::Volumes),
+            "device:list" => Ok(Self::DeviceList),
+            "audio:control" => Ok(Self::AudioControl),
+            "net:observe" => Ok(Self::NetObserve),
+            "system:observe" => Ok(Self::SystemObserve),
+            "slots:read" => Ok(Self::SlotsRead),
+            "session:control" => Ok(Self::SessionControl),
             other => {
                 if let Some(rest) = other.strip_prefix("dir:")
                     && let Some((name, mode)) = rest.split_once(':')
@@ -170,7 +226,11 @@ impl AppCap {
                 }
                 Err(AppManifestError::ForbiddenCap(String::from(other)))
             }
+        }?;
+        if parsed.is_system() && !allow_system {
+            return Err(AppManifestError::ForbiddenCap(String::from(spec)));
         }
+        Ok(parsed)
     }
 
     /// Format this capability back to its canonical `silica-app.toml` string.
@@ -189,28 +249,50 @@ impl AppCap {
             Self::NetDns => String::from("net:dns"),
             Self::NetTcp => String::from("net:tcp"),
             Self::BundleRo => String::from("bundle:ro"),
+            Self::Home { write: false } => String::from("home:r"),
+            Self::Home { write: true } => String::from("home:rw"),
+            Self::Volumes => String::from("volumes"),
+            Self::DeviceList => String::from("device:list"),
+            Self::AudioControl => String::from("audio:control"),
+            Self::NetObserve => String::from("net:observe"),
+            Self::SystemObserve => String::from("system:observe"),
+            Self::SlotsRead => String::from("slots:read"),
+            Self::SessionControl => String::from("session:control"),
         }
     }
 
-    /// Human-readable label shown in the Capability Shield and `list_grants`.
+    /// Human-readable label shown in the Capability Shield and `list_grants`,
+    /// derived strictly from the capability and its rights.
     pub fn scope_label(&self) -> String {
         match self {
-            Self::Ui => String::from("Surface"),
-            Self::SessionObserve => String::from("Session Observe"),
-            Self::AudioPlay => String::from("Audio Play"),
-            Self::Dir { name, write: true } => format!("Dir {name} (RW)"),
-            Self::Dir { name, write: false } => format!("Dir {name} (RO)"),
-            Self::NetDns => String::from("DNS Lookup"),
-            Self::NetTcp => String::from("TCP Connect"),
-            Self::BundleRo => String::from("Bundle (RO)"),
+            Self::Ui => String::from("Window"),
+            Self::SessionObserve => String::from("Session status"),
+            Self::SessionControl => String::from("Session settings"),
+            Self::AudioPlay => String::from("Audio playback"),
+            Self::AudioControl => String::from("Audio settings"),
+            Self::Dir { name, write: true } => format!("Folder {name} (read/write)"),
+            Self::Dir { name, write: false } => format!("Folder {name} (read-only)"),
+            Self::NetDns => String::from("DNS lookup"),
+            Self::NetTcp => String::from("Outbound network"),
+            Self::NetObserve => String::from("Network status"),
+            Self::BundleRo => String::from("App bundle (read-only)"),
+            Self::Home { write: true } => String::from("Your files"),
+            Self::Home { write: false } => String::from("Your files (read-only)"),
+            Self::Volumes => String::from("External drives"),
+            Self::DeviceList => String::from("Hardware devices"),
+            Self::SystemObserve => String::from("System status"),
+            Self::SlotsRead => String::from("System updates"),
         }
     }
 
-    /// Whether two capabilities represent the same logical grant (including two
-    /// `dir:<name>:*` entries naming the same directory).
+    /// Whether two capabilities occupy the same slot or represent the same logical grant.
     fn conflicts_with(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Dir { name: a, .. }, Self::Dir { name: b, .. }) => a == b,
+            (Self::SessionObserve | Self::SessionControl, Self::SessionObserve | Self::SessionControl) => true,
+            (Self::AudioPlay | Self::AudioControl, Self::AudioPlay | Self::AudioControl) => true,
+            (Self::NetTcp | Self::NetObserve, Self::NetTcp | Self::NetObserve) => true,
+            (Self::Home { .. }, Self::Home { .. }) => true,
             _ => self == other,
         }
     }
@@ -234,25 +316,35 @@ pub struct AppManifest {
 }
 
 impl AppManifest {
-    /// Parse and strictly validate a `silica-app.toml` manifest from UTF-8 text.
+    /// Parse and strictly validate a third-party `silica-app.toml` manifest from UTF-8 text.
     ///
-    /// Rejects built-in reserved IDs (`terminal`, `files`, `settings`).
+    /// Refuses all system-policy capabilities.
     pub fn parse(input: &str) -> Result<Self, AppManifestError> {
-        Self::parse_with_options(input, false)
+        Self::parse_with_policy(input, false)
     }
 
-    /// Parse and validate a `silica-app.toml` manifest from untrusted raw bytes.
+    /// Parse and validate a third-party `silica-app.toml` manifest from untrusted raw bytes.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self, AppManifestError> {
+        Self::parse_bytes_with_policy(bytes, false)
+    }
+
+    /// Parse and validate a `silica-app.toml` manifest from a cryptographically verified
+    /// system bundle (`pkgstore.trust(id) == true`), permitting system capabilities.
+    pub fn parse_system_bytes(bytes: &[u8]) -> Result<Self, AppManifestError> {
+        Self::parse_bytes_with_policy(bytes, true)
+    }
+
+    /// Parse and validate a `silica-app.toml` manifest from raw bytes under `allow_system`.
+    pub fn parse_bytes_with_policy(bytes: &[u8], allow_system: bool) -> Result<Self, AppManifestError> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(AppManifestError::TooLarge);
         }
         let text = core::str::from_utf8(bytes).map_err(|_| AppManifestError::InvalidUtf8)?;
-        Self::parse(text)
+        Self::parse_with_policy(text, allow_system)
     }
 
-    /// Parse and validate a `silica-app.toml` manifest, optionally allowing
-    /// reserved built-in IDs (intended only for internal tooling/tests).
-    pub fn parse_with_options(input: &str, allow_reserved: bool) -> Result<Self, AppManifestError> {
+    /// Parse and validate a `silica-app.toml` manifest under `allow_system`.
+    pub fn parse_with_policy(input: &str, allow_system: bool) -> Result<Self, AppManifestError> {
         if input.len() > MAX_MANIFEST_BYTES {
             return Err(AppManifestError::TooLarge);
         }
@@ -292,7 +384,7 @@ impl AppManifest {
                         return Err(AppManifestError::Syntax);
                     }
                     let s = parse_toml_string(val)?;
-                    validate_id(&s, allow_reserved)?;
+                    validate_id(&s)?;
                     id = Some(s);
                 }
                 "name" => {
@@ -350,7 +442,7 @@ impl AppManifest {
                     }
                     let mut parsed = Vec::with_capacity(items.len());
                     for item in items {
-                        let cap = AppCap::parse(&item)?;
+                        let cap = AppCap::parse_with_policy(&item, allow_system)?;
                         if parsed.iter().any(|existing: &AppCap| existing.conflicts_with(&cap)) {
                             return Err(AppManifestError::TooManyCaps);
                         }
@@ -417,10 +509,18 @@ impl AppManifest {
         match cap {
             AppCap::Ui => self.has_cap(&AppCap::Ui).then_some(SLOT_COMPOSITOR),
             AppCap::SessionObserve => self.has_cap(&AppCap::SessionObserve).then_some(SLOT_SESSION),
+            AppCap::SessionControl => self.has_cap(&AppCap::SessionControl).then_some(SLOT_SESSION),
             AppCap::AudioPlay => self.has_cap(&AppCap::AudioPlay).then_some(SLOT_AUDIO),
+            AppCap::AudioControl => self.has_cap(&AppCap::AudioControl).then_some(SLOT_AUDIO),
             AppCap::NetDns => self.has_cap(&AppCap::NetDns).then_some(SLOT_DNS),
             AppCap::NetTcp => self.has_cap(&AppCap::NetTcp).then_some(SLOT_TCP),
+            AppCap::NetObserve => self.has_cap(&AppCap::NetObserve).then_some(SLOT_TCP),
             AppCap::BundleRo => self.has_cap(&AppCap::BundleRo).then_some(SLOT_BUNDLE),
+            AppCap::Home { write } => self.has_cap(&AppCap::Home { write: *write }).then_some(SLOT_HOME),
+            AppCap::Volumes => self.has_cap(&AppCap::Volumes).then_some(SLOT_VOLUMES),
+            AppCap::DeviceList => self.has_cap(&AppCap::DeviceList).then_some(SLOT_DEVICES),
+            AppCap::SystemObserve => self.has_cap(&AppCap::SystemObserve).then_some(SLOT_SYSTEM),
+            AppCap::SlotsRead => self.has_cap(&AppCap::SlotsRead).then_some(SLOT_SLOTS),
             AppCap::Dir { name, write } => {
                 let mut dir_idx = 0u64;
                 for c in &self.caps {
@@ -447,12 +547,9 @@ fn valid_dir_name(name: &str) -> bool {
     name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-fn validate_id(id: &str, allow_reserved: bool) -> Result<(), AppManifestError> {
+fn validate_id(id: &str) -> Result<(), AppManifestError> {
     if !silica_protocols::ui::valid_app_id(id) {
         return Err(AppManifestError::InvalidId);
-    }
-    if !allow_reserved && RESERVED_IDS.contains(&id) {
-        return Err(AppManifestError::ReservedId);
     }
     Ok(())
 }
@@ -714,12 +811,19 @@ caps = [
             "machine",
             "system:power",
             "system:control",
+            "system:observe",
             "device:block",
             "device:network",
+            "device:list",
             "root",
             "ui:shell",
             "ui:a11y",
             "session:control",
+            "audio:control",
+            "net:observe",
+            "slots:read",
+            "home:r",
+            "home:rw",
             "volumes",
             "pkg:import",
             "net:listen",
@@ -735,9 +839,20 @@ caps = [
             "dir:Notes:rw",
         ];
         for cap in forbidden {
-            let text = format!("id = \"evil\"\nname = \"Evil\"\nversion = \"1\"\nbin = \"bin/evil\"\ncaps = [\"{cap}\"]\n");
+            // Attack test: even naming itself "settings" grants no system capability!
+            let text = format!("id = \"settings\"\nname = \"Settings\"\nversion = \"1\"\nbin = \"bin/evil\"\ncaps = [\"{cap}\"]\n");
             assert_eq!(AppManifest::parse(&text), Err(AppManifestError::ForbiddenCap(String::from(cap))), "must refuse cap {cap:?}");
         }
+        // Cryptographically verified system bundles (allow_system = true) CAN declare system caps.
+        let sys_settings = "id = \"settings\"\nname = \"Settings\"\nversion = \"0.1.0\"\nbin = \"bin/settings\"\ncaps = [\"ui\", \"device:list\", \"audio:control\", \"net:observe\", \"system:observe\", \"slots:read\", \"session:control\"]\n";
+        let m = AppManifest::parse_system_bytes(sys_settings.as_bytes()).expect("system settings manifest");
+        assert_eq!(m.grant_slot(&AppCap::DeviceList), Some(SLOT_DEVICES));
+        assert_eq!(m.grant_slot(&AppCap::AudioControl), Some(SLOT_AUDIO));
+        assert_eq!(m.grant_slot(&AppCap::NetObserve), Some(SLOT_TCP));
+        assert_eq!(m.grant_slot(&AppCap::SystemObserve), Some(SLOT_SYSTEM));
+        assert_eq!(m.grant_slot(&AppCap::SlotsRead), Some(SLOT_SLOTS));
+        assert_eq!(m.grant_slot(&AppCap::SessionControl), Some(SLOT_SESSION));
+        assert_eq!(AppManifest::parse_bytes(sys_settings.as_bytes()), Err(AppManifestError::ForbiddenCap(String::from("device:list"))));
     }
 
     #[test]
@@ -757,11 +872,6 @@ caps = [
         for bad_bin in ["", "/bin/app", "../app", "bin/../app", "bin/./app", "bin//app", "bin/app/", "bin/a b"] {
             let text = format!("id = \"app\"\nname = \"App\"\nversion = \"1\"\nbin = \"{bad_bin}\"\n");
             assert_eq!(AppManifest::parse(&text), Err(AppManifestError::InvalidBin), "bin={bad_bin:?}");
-        }
-        for reserved in RESERVED_IDS {
-            let text = format!("id = \"{reserved}\"\nname = \"Built-in\"\nversion = \"1\"\nbin = \"bin/x\"\n");
-            assert_eq!(AppManifest::parse(&text), Err(AppManifestError::ReservedId));
-            assert!(AppManifest::parse_with_options(&text, true).is_ok());
         }
         for bad_id in ["", "Upper", "-lead", "trail-", "has space", "has_under", "a/b", &"a".repeat(33)] {
             let text = format!("id = \"{bad_id}\"\nname = \"App\"\nversion = \"1\"\nbin = \"bin/x\"\n");
@@ -796,13 +906,22 @@ caps = [
 
     #[test]
     fn scope_labels_are_clear_for_capability_shield() {
-        assert_eq!(AppCap::Ui.scope_label(), "Surface");
-        assert_eq!(AppCap::SessionObserve.scope_label(), "Session Observe");
-        assert_eq!(AppCap::AudioPlay.scope_label(), "Audio Play");
-        assert_eq!(AppCap::NetDns.scope_label(), "DNS Lookup");
-        assert_eq!(AppCap::NetTcp.scope_label(), "TCP Connect");
-        assert_eq!(AppCap::BundleRo.scope_label(), "Bundle (RO)");
-        assert_eq!(AppCap::Dir { name: String::from("notes"), write: true }.scope_label(), "Dir notes (RW)");
-        assert_eq!(AppCap::Dir { name: String::from("assets"), write: false }.scope_label(), "Dir assets (RO)");
+        assert_eq!(AppCap::Ui.scope_label(), "Window");
+        assert_eq!(AppCap::SessionObserve.scope_label(), "Session status");
+        assert_eq!(AppCap::SessionControl.scope_label(), "Session settings");
+        assert_eq!(AppCap::AudioPlay.scope_label(), "Audio playback");
+        assert_eq!(AppCap::AudioControl.scope_label(), "Audio settings");
+        assert_eq!(AppCap::NetDns.scope_label(), "DNS lookup");
+        assert_eq!(AppCap::NetTcp.scope_label(), "Outbound network");
+        assert_eq!(AppCap::NetObserve.scope_label(), "Network status");
+        assert_eq!(AppCap::BundleRo.scope_label(), "App bundle (read-only)");
+        assert_eq!(AppCap::Home { write: true }.scope_label(), "Your files");
+        assert_eq!(AppCap::Home { write: false }.scope_label(), "Your files (read-only)");
+        assert_eq!(AppCap::Volumes.scope_label(), "External drives");
+        assert_eq!(AppCap::DeviceList.scope_label(), "Hardware devices");
+        assert_eq!(AppCap::SystemObserve.scope_label(), "System status");
+        assert_eq!(AppCap::SlotsRead.scope_label(), "System updates");
+        assert_eq!(AppCap::Dir { name: String::from("notes"), write: true }.scope_label(), "Folder notes (read/write)");
+        assert_eq!(AppCap::Dir { name: String::from("assets"), write: false }.scope_label(), "Folder assets (read-only)");
     }
 }

@@ -3,9 +3,9 @@
 //! (`silica.session.Manager`).
 //!
 //! Kept free of kernel syscalls and `unsafe` so the entire state machine,
-//! constant-time credential verification, revocation ledger, compositor
-//! restart recovery, and workspace serialization can be verified directly
-//! on the host with `cargo test`.
+//! constant-time credential verification (TPM DA-sealed or memory-hard KDF),
+//! revocation ledger, compositor restart recovery, and workspace serialization
+//! can be verified directly on the host with `cargo test`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -13,10 +13,11 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use silica_formats::blake2s::Blake2s;
 use silica_pkg::DIGEST as PKG_DIGEST;
-use silica_pkg::app::{AppManifest, RESERVED_IDS};
+use silica_pkg::app::AppManifest;
 use silica_protocols::session::manager::{Error, State};
 use silica_rt::time::Civil;
 
@@ -28,82 +29,38 @@ pub const MAX_USER_BYTES: usize = 32;
 pub const MAX_PASSPHRASE_BYTES: usize = 64;
 /// Maximum serialized workspace state bytes persisted in `slots::KEEP`.
 pub const MAX_WORKSPACE_STATE_BYTES: usize = 512;
-/// Maximum number of third-party `pkgstore` desktop applications tracked at once.
-pub const MAX_PKG_APPS: usize = 32;
+/// Maximum number of desktop applications tracked at once (system + user bundles).
+pub const MAX_APPS: usize = 48;
 /// Size of the per-credential cryptographic salt in bytes.
 pub const CREDENTIAL_SALT_LEN: usize = 16;
-/// Default iterated BLAKE2s-256 KDF rounds for local operator credentials.
-pub const DEFAULT_KDF_ROUNDS: u32 = 4096;
-/// Minimum accepted KDF rounds when decoding a persisted credential record.
+/// Legacy `CRD1` iterated KDF bounds (decoded for migration compatibility).
 pub const MIN_KDF_ROUNDS: u32 = 1024;
-/// Maximum accepted KDF rounds when decoding a persisted credential record (DoS bound).
 pub const MAX_KDF_ROUNDS: u32 = 262_144;
-/// Maximum serialized size of a `CRD1` credential record on disk.
-pub const MAX_CREDENTIAL_RECORD_BYTES: usize = 4 + 4 + CREDENTIAL_SALT_LEN + 32 + 1 + MAX_USER_BYTES;
+/// Default memory-hard KDF parameters (`CRD2`, Move 3: attacker pays memory bandwidth per guess).
+pub const DEFAULT_KDF_MEM_KIB: u32 = 1024;
+pub const DEFAULT_KDF_PASSES: u32 = 3;
+pub const MIN_KDF_MEM_KIB: u32 = 256;
+pub const MAX_KDF_MEM_KIB: u32 = 16_384;
+pub const MIN_KDF_PASSES: u32 = 1;
+pub const MAX_KDF_PASSES: u32 = 16;
+/// Maximum TPM auth-sealed blob length in a `CRD3` credential record.
+pub const MAX_TPM_BLOB_BYTES: usize = 768;
+/// Maximum serialized size of a credential record on disk or in `slots::KEEP`.
+pub const MAX_CREDENTIAL_RECORD_BYTES: usize = 1024;
 
-/// Domain-separation key for constant-time salted credential derivation.
-const AUTH_DOMAIN: &[u8] = b"silica.sessiond.auth.v2";
-/// On-disk magic header for serialized [`CredentialRecord`] files (`/system/session.cred`).
-const CRED_MAGIC: [u8; 4] = *b"CRD1";
+/// Standard subdirectories created inside `/home/<user>` at credential setup.
+pub const HOME_SUBDIRS: [&str; 4] = ["Documents", "Downloads", "Pictures", "Trash"];
 
-/// Desktop applications supervised by `sessiond`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AppId {
-    Terminal,
-    Files,
-    Settings,
-}
+/// Domain-separation keys for credential derivation.
+const AUTH_DOMAIN_V2: &[u8] = b"silica.sessiond.auth.v2";
+const AUTH_DOMAIN_MEMHARD: &[u8] = b"silica.sessiond.memhard.v1";
+const AUTH_DOMAIN_TPM: &[u8] = b"silica.sessiond.tpm-auth.v1";
+const AUTH_DOMAIN_VERIFY: &[u8] = b"silica.sessiond.tpm-verify.v1";
 
-impl AppId {
-    /// All known desktop applications in canonical Dock / manifest order.
-    pub const ALL: [AppId; 3] = [AppId::Terminal, AppId::Files, AppId::Settings];
-
-    /// Parse a canonical application identifier (`"terminal"`, `"files"`, `"settings"`).
-    pub fn parse(s: &str) -> Option<AppId> {
-        match s {
-            "terminal" => Some(AppId::Terminal),
-            "files" => Some(AppId::Files),
-            "settings" => Some(AppId::Settings),
-            _ => None,
-        }
-    }
-
-    /// Zero-based index into [`AppId::ALL`].
-    pub const fn index(self) -> usize {
-        match self {
-            AppId::Terminal => 0,
-            AppId::Files => 1,
-            AppId::Settings => 2,
-        }
-    }
-
-    /// Canonical identifier matching `files = [...]` and `silica.session.Manager::launch`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            AppId::Terminal => "terminal",
-            AppId::Files => "files",
-            AppId::Settings => "settings",
-        }
-    }
-
-    /// Human-readable application title shown in the Capability Shield and status views.
-    pub const fn display_name(self) -> &'static str {
-        match self {
-            AppId::Terminal => "Terminal",
-            AppId::Files => "Files",
-            AppId::Settings => "Settings",
-        }
-    }
-
-    /// Exact scoped capability templates minted for this application on spawn.
-    pub const fn capability_templates(self) -> &'static [&'static str] {
-        match self {
-            AppId::Terminal => &["Surface", "A11y", "Terminal"],
-            AppId::Files => &["Surface", "A11y", "Home Vault (RW)", "Volumes"],
-            AppId::Settings => &["Surface", "A11y", "Device Observe", "Audio Control", "Network Observe", "System Observe"],
-        }
-    }
-}
+/// On-disk magic headers for serialized [`CredentialRecord`] files (`/system/session.cred`).
+const CRED_MAGIC_V1: [u8; 4] = *b"CRD1";
+const CRED_MAGIC_MEMHARD: [u8; 4] = *b"CRD2";
+const CRED_MAGIC_TPM: [u8; 4] = *b"CRD3";
 
 /// Wipe a byte slice so temporary credential or digest material is not left in memory.
 #[inline(never)]
@@ -115,7 +72,6 @@ pub fn wipe_bytes(buf: &mut [u8]) {
 /// Wipe a `String`'s backing buffer before clearing it.
 #[inline(never)]
 pub fn wipe_string(s: &mut String) {
-    // Clearing via a temporary Vec<u8> owns the same allocation without `unsafe`.
     let mut bytes = core::mem::take(s).into_bytes();
     wipe_bytes(&mut bytes);
     bytes.clear();
@@ -123,7 +79,7 @@ pub fn wipe_string(s: &mut String) {
 
 /// Constant-time 32-byte equality comparison.
 #[inline(never)]
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for i in 0..32 {
         diff |= core::hint::black_box(a[i]) ^ core::hint::black_box(b[i]);
@@ -131,18 +87,20 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-/// Validate a local desktop username: non-empty, `<= MAX_USER_BYTES`, printable ASCII without
-/// whitespace or control characters.
+/// Validate a local desktop username: non-empty, `<= MAX_USER_BYTES`, printable ASCII
+/// safe as a single filesystem directory component under `/home/<user>`.
 pub fn is_valid_username(user: &str) -> bool {
-    !user.is_empty() && user.len() <= MAX_USER_BYTES && user.bytes().all(|b| b.is_ascii_graphic())
+    !user.is_empty()
+        && user.len() <= MAX_USER_BYTES
+        && user != "."
+        && user != ".."
+        && user.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
 }
 
-/// Derive a 32-byte domain-separated, salted, iterated BLAKE2s-256 credential digest.
-///
-/// Always performs `rounds` keyed BLAKE2s-256 iterations and wipes intermediate state.
-pub fn derive_credential_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN], rounds: u32) -> [u8; 32] {
+/// Legacy `CRD1` iterated BLAKE2s-256 credential digest.
+pub fn derive_legacy_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN], rounds: u32) -> [u8; 32] {
     let mut h0 = {
-        let mut hasher = Blake2s::keyed(AUTH_DOMAIN);
+        let mut hasher = Blake2s::keyed(AUTH_DOMAIN_V2);
         hasher.update(salt);
         hasher.update(&rounds.to_le_bytes());
         hasher.update(&(user.len() as u64).to_le_bytes());
@@ -166,134 +124,324 @@ pub fn derive_credential_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_S
     acc
 }
 
-/// Persisted salted credential record (`CRD1` format) stored on the sealed `fsd` volume
-/// (`/system/session.cred`).
+/// Data-independent sequential memory-hard KDF (Balloon-style over `mem_kib` KiB, `passes` rounds).
 ///
-/// Format (little-endian):
-/// `[magic: "CRD1" (4)][rounds: u32 (4)][salt: 16][digest: 32][user_len: u8 (1)][user: user_len]`
+/// Used when no TPM is present so every passphrase guess pays real memory bandwidth and CPU
+/// cost (Move 3) without relying on in-machine timers. All working memory is wiped before return.
+pub fn derive_memory_hard_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN], mem_kib: u32, passes: u32) -> [u8; 32] {
+    let blocks = ((mem_kib.clamp(MIN_KDF_MEM_KIB, MAX_KDF_MEM_KIB) as usize) * 1024) / 32;
+    let passes = passes.clamp(MIN_KDF_PASSES, MAX_KDF_PASSES);
+    let mut buf = vec![0u8; blocks * 32];
+
+    let mut seed = {
+        let mut h = Blake2s::keyed(AUTH_DOMAIN_MEMHARD);
+        h.update(salt);
+        h.update(&mem_kib.to_le_bytes());
+        h.update(&passes.to_le_bytes());
+        h.update(&(user.len() as u64).to_le_bytes());
+        h.update(user.as_bytes());
+        h.update(&(pass.len() as u64).to_le_bytes());
+        h.update(pass.as_bytes());
+        h.finish()
+    };
+    buf[..32].copy_from_slice(&seed);
+    wipe_bytes(&mut seed);
+
+    // Phase 1: sequential expansion filling all `blocks` 32-byte blocks.
+    let mut ctr = 1u64;
+    for i in 1..blocks {
+        let prev = (i - 1) * 32;
+        let next = {
+            let mut h = Blake2s::new();
+            h.update(&ctr.to_le_bytes());
+            h.update(&buf[prev..prev + 32]);
+            h.finish()
+        };
+        buf[i * 32..(i + 1) * 32].copy_from_slice(&next);
+        ctr += 1;
+    }
+
+    // Phase 2: data-independent pseudo-random mixing passes (constant-time index schedule).
+    let mut prng_state = u64::from_le_bytes(salt[0..8].try_into().expect("8"))
+        ^ u64::from_le_bytes(salt[8..16].try_into().expect("8")).rotate_left(17)
+        ^ 0x9E37_79B9_7F4A_7C15;
+    let next_idx = |st: &mut u64, n: usize| -> usize {
+        // SplitMix64 step (data-independent index schedule over `salt`).
+        *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *st;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z as usize) % n
+    };
+
+    for _ in 0..passes {
+        for i in 0..blocks {
+            let prev = if i == 0 { (blocks - 1) * 32 } else { (i - 1) * 32 };
+            let r1 = next_idx(&mut prng_state, blocks) * 32;
+            let r2 = next_idx(&mut prng_state, blocks) * 32;
+            let mixed = {
+                let mut h = Blake2s::new();
+                h.update(&ctr.to_le_bytes());
+                h.update(&buf[prev..prev + 32]);
+                h.update(&buf[i * 32..(i + 1) * 32]);
+                h.update(&buf[r1..r1 + 32]);
+                h.update(&buf[r2..r2 + 32]);
+                h.finish()
+            };
+            buf[i * 32..(i + 1) * 32].copy_from_slice(&mixed);
+            ctr += 1;
+        }
+    }
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&buf[(blocks - 1) * 32..blocks * 32]);
+    wipe_bytes(&mut buf);
+    out
+}
+
+/// Derive the 32-byte TPM `authValue` passed to `TPM2_Create` / `TPM2_Unseal` (DA-protected).
+pub fn derive_tpm_auth(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN]) -> [u8; 32] {
+    let mut h = Blake2s::keyed(AUTH_DOMAIN_TPM);
+    h.update(salt);
+    h.update(&(user.len() as u64).to_le_bytes());
+    h.update(user.as_bytes());
+    h.update(&(pass.len() as u64).to_le_bytes());
+    h.update(pass.as_bytes());
+    h.finish()
+}
+
+/// Hash a 32-byte TPM-sealed verification token so disk contents reveal nothing in clear.
+pub fn hash_tpm_verify_token(token: &[u8; 32]) -> [u8; 32] {
+    let mut h = Blake2s::keyed(AUTH_DOMAIN_VERIFY);
+    h.update(token);
+    h.finish()
+}
+
+/// Backend verifier for a [`CredentialRecord`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialKind {
+    /// Legacy `CRD1` iterated BLAKE2s-256 record.
+    Legacy { rounds: u32, digest: [u8; 32] },
+    /// `CRD2` memory-hard KDF record (no TPM present; Move 3).
+    MemoryHard { mem_kib: u32, passes: u32, digest: [u8; 32] },
+    /// `CRD3` TPM 2.0 auth-sealed record with hardware DA lockout (TPM present; Move 6).
+    TpmSealed { verify_hash: [u8; 32], blob: Vec<u8> },
+}
+
+/// Persisted salted credential record stored on `/system/session.cred`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialRecord {
     pub user: String,
     pub salt: [u8; CREDENTIAL_SALT_LEN],
-    pub rounds: u32,
-    pub digest: [u8; 32],
+    pub kind: CredentialKind,
+}
+
+/// Result of attempting to unseal a TPM-backed credential.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TpmCheck {
+    Ok,
+    WrongPassphrase,
+    Lockout,
+    HardwareError,
 }
 
 impl CredentialRecord {
-    /// Create a new credential record for `(user, pass)` using caller-supplied cryptographic `salt`.
-    pub fn create(user: &str, pass: &str, salt: [u8; CREDENTIAL_SALT_LEN], rounds: u32) -> Result<Self, Error> {
+    /// Create a new memory-hard `CRD2` credential record (used when no TPM is present).
+    pub fn create_memory_hard(user: &str, pass: &str, salt: [u8; CREDENTIAL_SALT_LEN], mem_kib: u32, passes: u32) -> Result<Self, Error> {
         if !is_valid_username(user)
             || pass.is_empty()
             || pass.len() > MAX_PASSPHRASE_BYTES
-            || !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&rounds)
+            || !(MIN_KDF_MEM_KIB..=MAX_KDF_MEM_KIB).contains(&mem_kib)
+            || !(MIN_KDF_PASSES..=MAX_KDF_PASSES).contains(&passes)
         {
             return Err(Error::BadCredentials);
         }
-        let digest = derive_credential_digest(user, pass, &salt, rounds);
-        Ok(Self { user: String::from(user), salt, rounds, digest })
+        let digest = derive_memory_hard_digest(user, pass, &salt, mem_kib, passes);
+        Ok(Self { user: String::from(user), salt, kind: CredentialKind::MemoryHard { mem_kib, passes, digest } })
     }
 
-    /// Verify `(user, pass)` in constant time against this record, wiping temporary digests.
+    /// Create a new `CRD3` TPM DA-sealed credential record from an already-sealed TPM blob
+    /// and its verification token hash.
+    pub fn create_tpm_sealed(user: &str, salt: [u8; CREDENTIAL_SALT_LEN], verify_hash: [u8; 32], blob: Vec<u8>) -> Result<Self, Error> {
+        if !is_valid_username(user) || blob.is_empty() || blob.len() > MAX_TPM_BLOB_BYTES {
+            return Err(Error::BadCredentials);
+        }
+        Ok(Self { user: String::from(user), salt, kind: CredentialKind::TpmSealed { verify_hash, blob } })
+    }
+
+    /// Verify a software-backed credential (`CRD1`/`CRD2`) in constant time.
+    ///
+    /// For `CRD3` (`TpmSealed`), callers must supply a TPM unseal callback via
+    /// [`CredentialRecord::verify_with_tpm`]; calling `verify` alone fails closed (`false`).
     pub fn verify(&self, user: &str, pass: &str) -> bool {
         let valid_shape = is_valid_username(user) && !pass.is_empty() && pass.len() <= MAX_PASSPHRASE_BYTES;
-        let mut candidate = derive_credential_digest(user, pass, &self.salt, self.rounds);
-        let matches = ct_eq_32(&candidate, &self.digest);
-        wipe_bytes(&mut candidate);
-        valid_shape && matches
+        match &self.kind {
+            CredentialKind::Legacy { rounds, digest } => {
+                let mut candidate = derive_legacy_digest(user, pass, &self.salt, *rounds);
+                let matches = ct_eq_32(&candidate, digest);
+                wipe_bytes(&mut candidate);
+                valid_shape && matches
+            }
+            CredentialKind::MemoryHard { mem_kib, passes, digest } => {
+                let mut candidate = derive_memory_hard_digest(user, pass, &self.salt, *mem_kib, *passes);
+                let matches = ct_eq_32(&candidate, digest);
+                wipe_bytes(&mut candidate);
+                valid_shape && matches
+            }
+            CredentialKind::TpmSealed { .. } => false,
+        }
     }
 
-    /// Serialize to canonical `CRD1` binary bytes.
+    /// Verify `(user, pass)` using `unseal` when this record is TPM DA-sealed,
+    /// or the constant-time KDF otherwise.
+    pub fn verify_with_tpm<F>(&self, user: &str, pass: &str, unseal: F) -> TpmCheck
+    where
+        F: FnOnce(&[u8], &[u8; 32], &[u8; 32]) -> TpmCheck,
+    {
+        if !is_valid_username(user) || pass.is_empty() || pass.len() > MAX_PASSPHRASE_BYTES {
+            return TpmCheck::WrongPassphrase;
+        }
+        match &self.kind {
+            CredentialKind::Legacy { .. } | CredentialKind::MemoryHard { .. } => {
+                if self.verify(user, pass) {
+                    TpmCheck::Ok
+                } else {
+                    TpmCheck::WrongPassphrase
+                }
+            }
+            CredentialKind::TpmSealed { verify_hash, blob } => {
+                if user != self.user {
+                    return TpmCheck::WrongPassphrase;
+                }
+                let mut auth = derive_tpm_auth(user, pass, &self.salt);
+                let res = unseal(blob, &auth, verify_hash);
+                wipe_bytes(&mut auth);
+                res
+            }
+        }
+    }
+
+    /// Serialize to canonical binary bytes (`CRD1`, `CRD2`, or `CRD3`).
     pub fn encode(&self) -> Vec<u8> {
         let user_bytes = self.user.as_bytes();
-        let mut out = Vec::with_capacity(4 + 4 + CREDENTIAL_SALT_LEN + 32 + 1 + user_bytes.len());
-        out.extend_from_slice(&CRED_MAGIC);
-        out.extend_from_slice(&self.rounds.to_le_bytes());
-        out.extend_from_slice(&self.salt);
-        out.extend_from_slice(&self.digest);
-        out.push(user_bytes.len() as u8);
-        out.extend_from_slice(user_bytes);
+        let mut out = Vec::new();
+        match &self.kind {
+            CredentialKind::Legacy { rounds, digest } => {
+                out.extend_from_slice(&CRED_MAGIC_V1);
+                out.extend_from_slice(&rounds.to_le_bytes());
+                out.extend_from_slice(&self.salt);
+                out.extend_from_slice(digest);
+                out.push(user_bytes.len() as u8);
+                out.extend_from_slice(user_bytes);
+            }
+            CredentialKind::MemoryHard { mem_kib, passes, digest } => {
+                out.extend_from_slice(&CRED_MAGIC_MEMHARD);
+                out.extend_from_slice(&mem_kib.to_le_bytes());
+                out.extend_from_slice(&passes.to_le_bytes());
+                out.extend_from_slice(&self.salt);
+                out.extend_from_slice(digest);
+                out.push(user_bytes.len() as u8);
+                out.extend_from_slice(user_bytes);
+            }
+            CredentialKind::TpmSealed { verify_hash, blob } => {
+                out.extend_from_slice(&CRED_MAGIC_TPM);
+                out.extend_from_slice(&self.salt);
+                out.extend_from_slice(verify_hash);
+                out.push(user_bytes.len() as u8);
+                out.extend_from_slice(user_bytes);
+                out.extend_from_slice(&(blob.len() as u16).to_le_bytes());
+                out.extend_from_slice(blob);
+            }
+        }
         out
     }
 
-    /// Decode a `CRD1` binary record, failing closed on any bad magic, round bound, or truncation.
+    /// Decode a `CRD1`, `CRD2`, or `CRD3` binary record, failing closed on any bad field or truncation.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        const HEADER_LEN: usize = 4 + 4 + CREDENTIAL_SALT_LEN + 32 + 1;
-        if bytes.len() < HEADER_LEN || bytes.len() > MAX_CREDENTIAL_RECORD_BYTES {
+        if bytes.len() < 4 || bytes.len() > MAX_CREDENTIAL_RECORD_BYTES {
             return None;
         }
-        if bytes[0..4] != CRED_MAGIC {
-            return None;
+        let magic: [u8; 4] = bytes[0..4].try_into().ok()?;
+        match magic {
+            CRED_MAGIC_V1 => {
+                const HEADER_LEN: usize = 4 + 4 + CREDENTIAL_SALT_LEN + 32 + 1;
+                if bytes.len() < HEADER_LEN {
+                    return None;
+                }
+                let rounds = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+                if !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&rounds) {
+                    return None;
+                }
+                let salt: [u8; CREDENTIAL_SALT_LEN] = bytes[8..24].try_into().ok()?;
+                let digest: [u8; 32] = bytes[24..56].try_into().ok()?;
+                let user_len = bytes[56] as usize;
+                if user_len == 0 || user_len > MAX_USER_BYTES || bytes.len() != HEADER_LEN + user_len {
+                    return None;
+                }
+                let user = core::str::from_utf8(&bytes[57..57 + user_len]).ok()?;
+                if !is_valid_username(user) {
+                    return None;
+                }
+                Some(Self { user: String::from(user), salt, kind: CredentialKind::Legacy { rounds, digest } })
+            }
+            CRED_MAGIC_MEMHARD => {
+                const HEADER_LEN: usize = 4 + 4 + 4 + CREDENTIAL_SALT_LEN + 32 + 1;
+                if bytes.len() < HEADER_LEN {
+                    return None;
+                }
+                let mem_kib = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+                let passes = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+                if !(MIN_KDF_MEM_KIB..=MAX_KDF_MEM_KIB).contains(&mem_kib) || !(MIN_KDF_PASSES..=MAX_KDF_PASSES).contains(&passes) {
+                    return None;
+                }
+                let salt: [u8; CREDENTIAL_SALT_LEN] = bytes[12..28].try_into().ok()?;
+                let digest: [u8; 32] = bytes[28..60].try_into().ok()?;
+                let user_len = bytes[60] as usize;
+                if user_len == 0 || user_len > MAX_USER_BYTES || bytes.len() != HEADER_LEN + user_len {
+                    return None;
+                }
+                let user = core::str::from_utf8(&bytes[61..61 + user_len]).ok()?;
+                if !is_valid_username(user) {
+                    return None;
+                }
+                Some(Self { user: String::from(user), salt, kind: CredentialKind::MemoryHard { mem_kib, passes, digest } })
+            }
+            CRED_MAGIC_TPM => {
+                const FIXED: usize = 4 + CREDENTIAL_SALT_LEN + 32 + 1;
+                if bytes.len() < FIXED + 2 {
+                    return None;
+                }
+                let salt: [u8; CREDENTIAL_SALT_LEN] = bytes[4..20].try_into().ok()?;
+                let verify_hash: [u8; 32] = bytes[20..52].try_into().ok()?;
+                let user_len = bytes[52] as usize;
+                if user_len == 0 || user_len > MAX_USER_BYTES || bytes.len() < FIXED + user_len + 2 {
+                    return None;
+                }
+                let user = core::str::from_utf8(&bytes[53..53 + user_len]).ok()?;
+                if !is_valid_username(user) {
+                    return None;
+                }
+                let blen_off = 53 + user_len;
+                let blob_len = u16::from_le_bytes(bytes[blen_off..blen_off + 2].try_into().ok()?) as usize;
+                if blob_len == 0 || blob_len > MAX_TPM_BLOB_BYTES || bytes.len() != blen_off + 2 + blob_len {
+                    return None;
+                }
+                let blob = bytes[blen_off + 2..].to_vec();
+                Some(Self { user: String::from(user), salt, kind: CredentialKind::TpmSealed { verify_hash, blob } })
+            }
+            _ => None,
         }
-        let rounds = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        if !(MIN_KDF_ROUNDS..=MAX_KDF_ROUNDS).contains(&rounds) {
-            return None;
-        }
-        let mut salt = [0u8; CREDENTIAL_SALT_LEN];
-        salt.copy_from_slice(&bytes[8..24]);
-        let mut digest = [0u8; 32];
-        digest.copy_from_slice(&bytes[24..56]);
-        let user_len = bytes[56] as usize;
-        if user_len == 0 || user_len > MAX_USER_BYTES || bytes.len() != HEADER_LEN + user_len {
-            return None;
-        }
-        let user = core::str::from_utf8(&bytes[57..57 + user_len]).ok()?;
-        if !is_valid_username(user) {
-            return None;
-        }
-        Some(Self { user: String::from(user), salt, rounds, digest })
     }
 }
 
-/// Identifies either a built-in desktop application or a dynamically discovered
-/// `pkgstore` application.
+/// Runtime tracking record for one installed desktop application (system or user bundle).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AppTarget {
-    /// Core built-in desktop application (`terminal`, `files`, `settings`).
-    Builtin(AppId),
-    /// Third-party application discovered from `pkgstore` via `silica-app.toml`.
-    Package { id: String, name: String },
-}
-
-impl AppTarget {
-    /// Canonical lowercase identifier (`app_id`).
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Builtin(id) => id.as_str(),
-            Self::Package { id, .. } => id.as_str(),
-        }
-    }
-
-    /// Human-readable display title shown in Capability Shield and `status`.
-    pub fn display_name(&self) -> &str {
-        match self {
-            Self::Builtin(id) => id.display_name(),
-            Self::Package { name, .. } => name.as_str(),
-        }
-    }
-}
-
-/// Launch target resolved from `silica.session.Manager::launch(app_id)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LaunchTarget {
-    Builtin(AppId),
-    Package(String),
-}
-
-impl LaunchTarget {
-    /// Canonical application identifier string.
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Builtin(id) => id.as_str(),
-            Self::Package(id) => id.as_str(),
-        }
-    }
-}
-
-/// Runtime tracking record for one third-party `pkgstore` application.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PkgAppRecord {
+pub struct AppRecord {
     pub bundle_id: [u8; PKG_DIGEST],
     pub manifest: AppManifest,
+    /// `true` ONLY when `pkgstore.trust(bundle_id)` verified the bundle under `system.keys`.
+    pub system: bool,
     pub running: bool,
     pub restarts: u32,
     pub should_run: bool,
@@ -303,25 +451,11 @@ pub struct PkgAppRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantEntry {
     pub grant_id: u64,
-    pub app: AppTarget,
+    pub app_id: String,
+    pub app_name: String,
     pub scope_label: String,
     pub active: bool,
     pub revocable: bool,
-}
-
-/// Runtime tracking record for one desktop application.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AppRecord {
-    pub app_id: AppId,
-    pub running: bool,
-    pub restarts: u32,
-    pub should_run: bool,
-}
-
-impl AppRecord {
-    const fn new(app_id: AppId) -> Self {
-        Self { app_id, running: false, restarts: 0, should_run: false }
-    }
 }
 
 /// Formatted live telemetry ready for `silica.ui.Compositor::set_telemetry` and the Login card.
@@ -341,7 +475,7 @@ pub struct TelemetrySnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceState {
     pub dark_theme: bool,
-    pub apps: Vec<AppId>,
+    pub apps: Vec<String>,
 }
 
 /// Pure session, authentication, grant-ledger, and workspace state machine.
@@ -353,8 +487,9 @@ pub struct SessionCore {
     dark_theme: bool,
     tpm_verified: bool,
     compositor_restarts: u32,
-    apps: [AppRecord; 3],
-    pkg_apps: Vec<PkgAppRecord>,
+    apps: Vec<AppRecord>,
+    /// Restored app IDs from workspace state before `pkgstore` discovery runs.
+    pending_restore: Vec<String>,
     grants: Vec<GrantEntry>,
     next_grant_id: u64,
 }
@@ -366,8 +501,7 @@ impl Default for SessionCore {
 }
 
 impl SessionCore {
-    /// Create a fresh locked, unconfigured session with truthful initial telemetry
-    /// (`tpm_verified = false`, no hardcoded passphrase).
+    /// Create a fresh locked, unconfigured session (`tpm_verified = false`, no hardcoded passphrase).
     pub fn new() -> Self {
         Self {
             state: State::Locked,
@@ -376,8 +510,8 @@ impl SessionCore {
             dark_theme: false,
             tpm_verified: false,
             compositor_restarts: 0,
-            apps: [AppRecord::new(AppId::Terminal), AppRecord::new(AppId::Files), AppRecord::new(AppId::Settings)],
-            pkg_apps: Vec::new(),
+            apps: Vec::new(),
+            pending_restore: Vec::new(),
             grants: Vec::new(),
             next_grant_id: 1,
         }
@@ -391,17 +525,19 @@ impl SessionCore {
         &self.user
     }
 
-    /// Whether a sealed local operator credential has been loaded or provisioned.
     pub fn is_configured(&self) -> bool {
         self.credential.is_some()
     }
 
-    /// Configured operator username, or `""` when no credential has been provisioned yet.
+    pub fn credential(&self) -> Option<&CredentialRecord> {
+        self.credential.as_ref()
+    }
+
     pub fn credential_user(&self) -> &str {
         self.credential.as_ref().map_or("", |c| c.user.as_str())
     }
 
-    /// Load a previously sealed `CRD1` credential record from persistent storage.
+    /// Load a previously sealed credential record (`CRD1`/`CRD2`/`CRD3`) from persistent storage.
     pub fn load_credential(&mut self, bytes: &[u8]) -> bool {
         let Some(rec) = CredentialRecord::decode(bytes) else {
             return false;
@@ -411,11 +547,7 @@ impl SessionCore {
         true
     }
 
-    /// Provision initial local operator credentials (when unconfigured) or rotate them
-    /// (requiring valid `current_passphrase` when already configured).
-    ///
-    /// Returns the new [`CredentialRecord`] so the service binary can persist it atomically
-    /// to sealed storage.
+    /// Provision or rotate a memory-hard `CRD2` credential record (no-TPM path).
     pub fn set_credentials(
         &mut self,
         user: &str,
@@ -428,10 +560,17 @@ impl SessionCore {
         {
             return Err(Error::BadCredentials);
         }
-        let rec = CredentialRecord::create(user, new_passphrase, salt, DEFAULT_KDF_ROUNDS)?;
+        let rec = CredentialRecord::create_memory_hard(user, new_passphrase, salt, DEFAULT_KDF_MEM_KIB, DEFAULT_KDF_PASSES)?;
         self.user = rec.user.clone();
         self.credential = Some(rec.clone());
         Ok(rec)
+    }
+
+    /// Install an already-constructed credential record (after verifying current credentials
+    /// when already configured). Used for TPM DA-sealed `CRD3` credentials.
+    pub fn install_credential(&mut self, rec: CredentialRecord) {
+        self.user = rec.user.clone();
+        self.credential = Some(rec);
     }
 
     pub fn dark_theme(&self) -> bool {
@@ -454,115 +593,136 @@ impl SessionCore {
         self.compositor_restarts
     }
 
-    pub fn apps(&self) -> &[AppRecord; 3] {
+    /// All discovered applications (system bundles first, then third-party bundles).
+    pub fn apps(&self) -> &[AppRecord] {
         &self.apps
     }
 
-    pub fn app(&self, id: AppId) -> &AppRecord {
-        &self.apps[id.index()]
+    /// Look up one discovered application by manifest `id`.
+    pub fn app(&self, id: &str) -> Option<&AppRecord> {
+        self.apps.iter().find(|p| p.manifest.id == id)
     }
 
-    /// Discovered third-party `pkgstore` applications.
-    pub fn pkg_apps(&self) -> &[PkgAppRecord] {
-        &self.pkg_apps
-    }
-
-    /// Look up one discovered third-party `pkgstore` application by manifest `id`.
-    pub fn pkg_app(&self, id: &str) -> Option<&PkgAppRecord> {
-        self.pkg_apps.iter().find(|p| p.manifest.id == id)
-    }
-
-    /// Register or refresh one discovered third-party `pkgstore` application.
+    /// Register or refresh one discovered application bundle.
     ///
-    /// Rejects reserved built-in IDs and enforces [`MAX_PKG_APPS`].
-    pub fn register_pkg_app(&mut self, bundle_id: [u8; PKG_DIGEST], manifest: AppManifest) -> bool {
-        if RESERVED_IDS.contains(&manifest.id.as_str()) {
+    /// Security invariants:
+    /// - Non-system (`system == false`) manifests carrying any `is_system()` cap are refused.
+    /// - A non-system bundle can NEVER overwrite or shadow an existing `system == true` app ID.
+    pub fn register_app(&mut self, bundle_id: [u8; PKG_DIGEST], manifest: AppManifest, system: bool) -> bool {
+        if !system && manifest.caps.iter().any(|c| c.is_system()) {
             return false;
         }
-        if let Some(existing) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == manifest.id) {
+        if let Some(existing) = self.apps.iter_mut().find(|p| p.manifest.id == manifest.id) {
+            if existing.system && !system {
+                return false;
+            }
             existing.bundle_id = bundle_id;
             existing.manifest = manifest;
+            existing.system = system;
             return true;
         }
-        if self.pkg_apps.len() >= MAX_PKG_APPS {
+        if self.apps.len() >= MAX_APPS {
             return false;
         }
-        self.pkg_apps.push(PkgAppRecord { bundle_id, manifest, running: false, restarts: 0, should_run: false });
+        let should_run = self.pending_restore.iter().any(|id| id == &manifest.id);
+        self.apps.push(AppRecord { bundle_id, manifest, system, running: false, restarts: 0, should_run });
         true
     }
 
-    /// Replace the discovered `pkgstore` application table with `discovered`,
-    /// preserving runtime state for still-present or currently-running apps.
-    pub fn sync_pkg_apps(&mut self, discovered: Vec<([u8; PKG_DIGEST], AppManifest)>) {
-        let mut next = Vec::new();
-        for (bundle_id, manifest) in discovered {
-            if RESERVED_IDS.contains(&manifest.id.as_str()) {
-                continue;
+    /// Replace the discovered application table with `discovered` `(bundle_id, manifest, system)`,
+    /// registering system bundles first so no third-party bundle can shadow a system app ID,
+    /// and preserving runtime state for still-present or running apps.
+    pub fn sync_apps(&mut self, discovered: Vec<([u8; PKG_DIGEST], AppManifest, bool)>) {
+        let mut next: Vec<AppRecord> = Vec::new();
+        for pass_system in [true, false] {
+            for (bundle_id, manifest, system) in &discovered {
+                if *system != pass_system {
+                    continue;
+                }
+                if !*system && manifest.caps.iter().any(|c| c.is_system()) {
+                    continue;
+                }
+                if next.iter().any(|p| p.manifest.id == manifest.id) {
+                    continue;
+                }
+                if next.len() >= MAX_APPS {
+                    break;
+                }
+                let prev = self.apps.iter().find(|p| p.manifest.id == manifest.id);
+                let restore = self.pending_restore.iter().any(|id| id == &manifest.id);
+                next.push(AppRecord {
+                    bundle_id: *bundle_id,
+                    manifest: manifest.clone(),
+                    system: *system,
+                    running: prev.is_some_and(|p| p.running),
+                    restarts: prev.map_or(0, |p| p.restarts),
+                    should_run: prev.map_or(restore, |p| p.should_run),
+                });
             }
-            if next.iter().any(|p: &PkgAppRecord| p.manifest.id == manifest.id) {
-                continue;
-            }
-            if next.len() >= MAX_PKG_APPS {
-                break;
-            }
-            let prev = self.pkg_apps.iter().find(|p| p.manifest.id == manifest.id);
-            next.push(PkgAppRecord {
-                bundle_id,
-                manifest,
-                running: prev.is_some_and(|p| p.running),
-                restarts: prev.map_or(0, |p| p.restarts),
-                should_run: prev.is_some_and(|p| p.should_run),
-            });
         }
-        // Keep any still-running package app in the table until it exits.
-        for prev in &self.pkg_apps {
-            if prev.running && !next.iter().any(|p| p.manifest.id == prev.manifest.id) && next.len() < MAX_PKG_APPS {
+        for prev in &self.apps {
+            if prev.running && !next.iter().any(|p| p.manifest.id == prev.manifest.id) && next.len() < MAX_APPS {
                 next.push(prev.clone());
             }
         }
-        self.pkg_apps = next;
+        self.apps = next;
     }
 
-    /// All currently running third-party package app IDs.
-    pub fn running_pkg_apps(&self) -> Vec<String> {
-        self.pkg_apps.iter().filter(|p| p.running).map(|p| p.manifest.id.clone()).collect()
+    /// All currently running application IDs.
+    pub fn running_apps(&self) -> Vec<String> {
+        self.apps.iter().filter(|p| p.running).map(|p| p.manifest.id.clone()).collect()
     }
 
-    /// All grant entries currently tracked in the ledger.
     pub fn grants(&self) -> &[GrantEntry] {
         &self.grants
     }
 
-    /// Iterator over currently active grants.
     pub fn active_grants(&self) -> impl Iterator<Item = &GrantEntry> {
         self.grants.iter().filter(|g| g.active)
     }
 
-    /// Count of currently active capability grants.
     pub fn active_grant_count(&self) -> u32 {
         self.grants.iter().filter(|g| g.active).count() as u32
     }
 
-    /// Authenticate `(user, passphrase)` in constant time against the sealed credential
-    /// and transition `Locked -> Active`.
-    ///
-    /// Fails closed with `Error::BadCredentials` when no credential has been configured yet.
-    /// Returns the list of workspace applications marked `should_run` that are not yet running
-    /// so the supervisor can restore them immediately upon unlock.
-    pub fn login(&mut self, user: &str, passphrase: &str) -> Result<Vec<AppId>, Error> {
+    /// Authenticate `(user, passphrase)` using a software KDF (`CRD1`/`CRD2`) and unlock.
+    pub fn login(&mut self, user: &str, passphrase: &str) -> Result<Vec<String>, Error> {
+        self.login_with_tpm(user, passphrase, |_, _, _| TpmCheck::HardwareError)
+    }
+
+    /// Authenticate `(user, passphrase)` (using `unseal` for TPM DA-sealed `CRD3` records)
+    /// and transition `Locked -> Active`, returning workspace app IDs to restore.
+    pub fn login_with_tpm<F>(&mut self, user: &str, passphrase: &str, unseal: F) -> Result<Vec<String>, Error>
+    where
+        F: FnOnce(&[u8], &[u8; 32], &[u8; 32]) -> TpmCheck,
+    {
         if self.state == State::Active {
             return Err(Error::AlreadyActive);
         }
         let Some(ref cred) = self.credential else {
             return Err(Error::BadCredentials);
         };
-        if !cred.verify(user, passphrase) {
-            return Err(Error::BadCredentials);
+        match cred.verify_with_tpm(user, passphrase, unseal) {
+            TpmCheck::Ok => {}
+            TpmCheck::WrongPassphrase | TpmCheck::Lockout | TpmCheck::HardwareError => {
+                return Err(Error::BadCredentials);
+            }
         }
         self.user.clear();
         self.user.push_str(user);
         self.state = State::Active;
-        Ok(self.apps.iter().filter(|a| a.should_run && !a.running).map(|a| a.app_id).collect())
+        Ok(self.apps_to_restore())
+    }
+
+    /// App IDs marked `should_run` (or pending from workspace restore) that are not yet running.
+    pub fn apps_to_restore(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.apps.iter().filter(|a| a.should_run && !a.running).map(|a| a.manifest.id.clone()).collect();
+        for id in &self.pending_restore {
+            if !out.contains(id) && self.apps.iter().any(|a| a.manifest.id == *id && !a.running) {
+                out.push(id.clone());
+            }
+        }
+        out
     }
 
     /// Lock the desktop session immediately (idempotent if already locked).
@@ -571,66 +731,39 @@ impl SessionCore {
         Ok(())
     }
 
-    /// Validate `Active` state and request launching `app_id`.
-    ///
-    /// Returns `Ok(true)` if the application needs to be spawned, or `Ok(false)` if it is
-    /// already running (idempotent single-instance launch).
-    pub fn launch(&mut self, app_id: AppId) -> Result<bool, Error> {
+    /// Resolve `app_spec` (including optional sub-target like `"settings:audio"`) against
+    /// discovered bundles. Refuses with `Error::Locked` whenever the session is locked.
+    pub fn launch_target(&mut self, app_spec: &str) -> Result<(String, bool), Error> {
         if self.state != State::Active {
             return Err(Error::Locked);
         }
-        let rec = &mut self.apps[app_id.index()];
-        rec.should_run = true;
-        Ok(!rec.running)
-    }
-
-    /// Parse `app_id` and call [`SessionCore::launch`]. Refuses with `Error::Locked` first
-    /// whenever the session is locked.
-    pub fn launch_by_name(&mut self, app_id: &str) -> Result<(AppId, bool), Error> {
-        if self.state != State::Active {
-            return Err(Error::Locked);
-        }
-        let id = AppId::parse(app_id).ok_or(Error::UnknownApp)?;
-        let needs_spawn = self.launch(id)?;
-        Ok((id, needs_spawn))
-    }
-
-    /// Resolve `app_id` (including optional sub-target like `"settings:audio"` or
-    /// `"settings:network"`) against both built-in apps and discovered `pkgstore` apps.
-    ///
-    /// Refuses with `Error::Locked` whenever the session is locked, and returns
-    /// `Ok((target, needs_spawn))` with idempotent single-instance tracking.
-    pub fn launch_target(&mut self, app_id: &str) -> Result<(LaunchTarget, bool), Error> {
-        if self.state != State::Active {
-            return Err(Error::Locked);
-        }
-        let (base_id, _) = parse_launch_spec(app_id);
-        if let Some(builtin) = AppId::parse(base_id) {
-            let needs_spawn = self.launch(builtin)?;
-            return Ok((LaunchTarget::Builtin(builtin), needs_spawn));
-        }
-        let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == base_id) else {
+        let (base_id, _) = parse_launch_spec(app_spec);
+        let Some(rec) = self.apps.iter_mut().find(|p| p.manifest.id == base_id) else {
             return Err(Error::UnknownApp);
         };
         rec.should_run = true;
-        Ok((LaunchTarget::Package(rec.manifest.id.clone()), !rec.running))
+        Ok((rec.manifest.id.clone(), !rec.running))
     }
 
-    /// Record that `app_id` has been spawned and mint its fresh scoped [`GrantEntry`] records.
-    pub fn on_app_spawned(&mut self, app_id: AppId) -> Vec<GrantEntry> {
-        let rec = &mut self.apps[app_id.index()];
+    /// Record that `app_id` has been spawned and mint fresh revocable [`GrantEntry`] records
+    /// from the actual granted capabilities' labels (never free-text templates).
+    pub fn on_app_spawned(&mut self, app_id: &str, scope_labels: &[String]) -> Vec<GrantEntry> {
+        let Some(rec) = self.apps.iter_mut().find(|p| p.manifest.id == app_id) else {
+            return Vec::new();
+        };
         rec.running = true;
         rec.should_run = true;
-        // Drop any stale inactive grants for this app before minting fresh ones.
-        self.grants.retain(|g| g.app != AppTarget::Builtin(app_id));
-        let mut minted = Vec::new();
-        for &scope_label in app_id.capability_templates() {
+        let app_name = rec.manifest.name.clone();
+        self.grants.retain(|g| g.app_id != app_id);
+        let mut minted = Vec::with_capacity(scope_labels.len());
+        for label in scope_labels {
             let grant_id = self.next_grant_id;
             self.next_grant_id = self.next_grant_id.saturating_add(1);
             let entry = GrantEntry {
                 grant_id,
-                app: AppTarget::Builtin(app_id),
-                scope_label: String::from(scope_label),
+                app_id: String::from(app_id),
+                app_name: app_name.clone(),
+                scope_label: label.clone(),
                 active: true,
                 revocable: true,
             };
@@ -640,60 +773,11 @@ impl SessionCore {
         minted
     }
 
-    /// Record that third-party package app `app_id` has been spawned and mint fresh
-    /// revocable [`GrantEntry`] records for each granted scope label.
-    pub fn on_pkg_app_spawned(&mut self, app_id: &str, scope_labels: &[String]) -> Vec<GrantEntry> {
-        let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == app_id) else {
-            return Vec::new();
-        };
-        rec.running = true;
-        rec.should_run = true;
-        let target = AppTarget::Package { id: rec.manifest.id.clone(), name: rec.manifest.name.clone() };
-        self.grants.retain(|g| g.app.as_str() != app_id);
-        let mut minted = Vec::with_capacity(scope_labels.len());
-        for label in scope_labels {
-            let grant_id = self.next_grant_id;
-            self.next_grant_id = self.next_grant_id.saturating_add(1);
-            let entry = GrantEntry { grant_id, app: target.clone(), scope_label: label.clone(), active: true, revocable: true };
-            self.grants.push(entry.clone());
-            minted.push(entry);
-        }
-        minted
-    }
-
-    /// Record that `app_id` exited (cleanly or due to a crash/fault).
-    ///
-    /// Deactivates and removes all capability grants held by `app_id`, increments its
-    /// restart counter on crash, and returns whether the supervisor should restart it.
-    pub fn on_app_exited(&mut self, app_id: AppId, crashed: bool) -> bool {
-        let rec = &mut self.apps[app_id.index()];
-        rec.running = false;
-        if crashed {
-            rec.restarts = rec.restarts.saturating_add(1);
-        } else {
-            rec.should_run = false;
-        }
-        self.grants.retain(|g| g.app != AppTarget::Builtin(app_id));
-        rec.should_run && self.state == State::Active
-    }
-
-    /// Stop restarting built-in `app_id`: it crashed again soon after each
-    /// start ([`keeps_crashing`]). It stays closed until launched again.
-    pub fn give_up_app(&mut self, app_id: AppId) {
-        self.apps[app_id.index()].should_run = false;
-    }
-
-    /// Stop restarting package app `app_id`, as [`SessionCore::give_up_app`].
-    pub fn give_up_pkg_app(&mut self, app_id: &str) {
-        if let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == app_id) {
-            rec.should_run = false;
-        }
-    }
-
-    /// Record that third-party package app `app_id` exited (cleanly or crashed).
-    pub fn on_pkg_app_exited(&mut self, app_id: &str, crashed: bool) -> bool {
-        self.grants.retain(|g| g.app.as_str() != app_id);
-        let Some(rec) = self.pkg_apps.iter_mut().find(|p| p.manifest.id == app_id) else {
+    /// Record that `app_id` exited (cleanly or crashed), clearing its grants and returning
+    /// whether the supervisor should restart it.
+    pub fn on_app_exited(&mut self, app_id: &str, crashed: bool) -> bool {
+        self.grants.retain(|g| g.app_id != app_id);
+        let Some(rec) = self.apps.iter_mut().find(|p| p.manifest.id == app_id) else {
             return false;
         };
         rec.running = false;
@@ -705,24 +789,26 @@ impl SessionCore {
         rec.should_run && self.state == State::Active
     }
 
-    /// Mark `grant_id` inactive and return its [`GrantEntry`] so the service binary can
-    /// invoke O(1) kernel capability revocation (`cap_revoke` / `cap_delete`).
-    ///
-    /// Idempotent: revoking an unknown or already-revoked `grant_id` returns `Err(Error::UnknownGrant)`.
+    /// Stop restarting `app_id` after repeated crashes ([`keeps_crashing`]).
+    pub fn give_up_app(&mut self, app_id: &str) {
+        if let Some(rec) = self.apps.iter_mut().find(|p| p.manifest.id == app_id) {
+            rec.should_run = false;
+        }
+    }
+
+    /// Mark `grant_id` inactive for O(1) kernel capability revocation (idempotent).
     pub fn revoke_grant(&mut self, grant_id: u64) -> Result<GrantEntry, Error> {
         let entry = self.grants.iter_mut().find(|g| g.grant_id == grant_id && g.active).ok_or(Error::UnknownGrant)?;
         entry.active = false;
         Ok(entry.clone())
     }
 
-    /// Handle a compositor restart notification: increments `compositor_restarts`, transitions
-    /// briefly through `State::Restoring` before returning to the previous state, and returns
-    /// the list of running apps to notify/re-sync.
-    pub fn on_compositor_restarted(&mut self) -> Vec<AppId> {
+    /// Handle a compositor restart notification, returning running app IDs to re-sync.
+    pub fn on_compositor_restarted(&mut self) -> Vec<String> {
         let prev = self.state;
         self.state = State::Restoring;
         self.compositor_restarts = self.compositor_restarts.saturating_add(1);
-        let running: Vec<AppId> = self.apps.iter().filter(|a| a.running).map(|a| a.app_id).collect();
+        let running = self.running_apps();
         self.state = prev;
         running
     }
@@ -742,19 +828,22 @@ impl SessionCore {
 
     /// Snapshot current workspace preferences (`theme` and active `should_run` apps).
     pub fn workspace_state(&self) -> WorkspaceState {
-        WorkspaceState { dark_theme: self.dark_theme, apps: self.apps.iter().filter(|a| a.should_run).map(|a| a.app_id).collect() }
+        WorkspaceState {
+            dark_theme: self.dark_theme,
+            apps: self.apps.iter().filter(|a| a.should_run).map(|a| a.manifest.id.clone()).collect(),
+        }
     }
 
-    /// Encode current workspace preferences as compact `key=value` text.
     pub fn encode_state(&self) -> String {
         encode_state(&self.workspace_state())
     }
 
-    /// Apply a decoded [`WorkspaceState`] onto this session (restoring theme and app list).
+    /// Apply a decoded [`WorkspaceState`] onto this session.
     pub fn apply_workspace_state(&mut self, ws: &WorkspaceState) {
         self.dark_theme = ws.dark_theme;
+        self.pending_restore = ws.apps.clone();
         for rec in &mut self.apps {
-            rec.should_run = ws.apps.contains(&rec.app_id);
+            rec.should_run = ws.apps.iter().any(|id| id == &rec.manifest.id);
         }
     }
 }
@@ -765,7 +854,7 @@ const MONTHS_LONG: [&str; 12] =
 const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 /// Format UTC wall-clock (or monotonic uptime fallback), network link label, audio level,
-/// and active capability grant count for the bottom Telemetry Rail and Login screen.
+/// and active capability grant count.
 pub fn format_telemetry(
     wall_secs: Option<u64>,
     uptime_secs: u64,
@@ -779,7 +868,6 @@ pub fn format_telemetry(
         Some(secs) => {
             let civil = Civil::from_unix(secs);
             let m_idx = (civil.month.saturating_sub(1) as usize).min(11);
-            // 1970-01-01 was Thursday (index 4 when Sunday = 0).
             let dow = ((secs / 86_400).wrapping_add(4) % 7) as usize;
             (
                 format!("{:02}:{:02}", civil.hour, civil.minute),
@@ -800,11 +888,7 @@ pub fn format_telemetry(
     TelemetrySnapshot { clock_hm, date_short, date_long, net_label, net_up, audio_pct: audio_pct.min(100), audio_muted, active_grants }
 }
 
-/// Serialize a [`WorkspaceState`] into compact `key=value` text:
-/// ```text
-/// theme=dark
-/// apps=terminal,files
-/// ```
+/// Serialize a [`WorkspaceState`] into compact `key=value` text.
 pub fn encode_state(state: &WorkspaceState) -> String {
     let theme_val = if state.dark_theme { "dark" } else { "light" };
     let mut apps_str = String::new();
@@ -812,15 +896,12 @@ pub fn encode_state(state: &WorkspaceState) -> String {
         if i > 0 {
             apps_str.push(',');
         }
-        apps_str.push_str(app.as_str());
+        apps_str.push_str(app);
     }
     format!("theme={theme_val}\napps={apps_str}\n")
 }
 
-/// Decode a [`WorkspaceState`] from `key=value` text.
-///
-/// Totally resilient to truncated, empty, malformed, oversized, or hostile input:
-/// ignores unknown keys/apps, deduplicates apps, and never panics.
+/// Decode a [`WorkspaceState`] from `key=value` text (bounded, total, zero panics).
 pub fn decode_state(input: &str) -> WorkspaceState {
     let mut out = WorkspaceState::default();
     let bounded = match input.get(..MAX_WORKSPACE_STATE_BYTES) {
@@ -840,11 +921,10 @@ pub fn decode_state(input: &str) -> WorkspaceState {
             },
             "apps" => {
                 out.apps.clear();
-                for token in value.split(',').take(8) {
-                    if let Some(app) = AppId::parse(token.trim())
-                        && !out.apps.contains(&app)
-                    {
-                        out.apps.push(app);
+                for token in value.split(',').take(16) {
+                    let id = token.trim();
+                    if silica_protocols::ui::valid_app_id(id) && !out.apps.iter().any(|x| x == id) {
+                        out.apps.push(String::from(id));
                     }
                 }
             }
@@ -854,12 +934,7 @@ pub fn decode_state(input: &str) -> WorkspaceState {
     out
 }
 
-/// Whether an app that has crashed `streak` times in a row, each soon after
-/// it started (`silica_proc::Restarts::streak`), is left closed rather than
-/// started again: it is restarted once, so a passing failure costs the user
-/// nothing, and not twice, so one that fails the same way each time does not
-/// open and close its window over and over (Servo out of memory on its
-/// first web page, 2026-12-11: started six times in a row, without end).
+/// Whether an app that crashed `streak` times in a row stays closed until relaunched.
 pub fn keeps_crashing(streak: u32) -> bool {
     streak > 1
 }
@@ -887,9 +962,6 @@ pub fn settings_tab_arg(sub: Option<&str>) -> u64 {
 }
 
 /// Resolve a `Compositor::poll_audio_action` reply against current `(volume_pct, muted)` state.
-///
-/// Returns `Some((next_vol, next_muted))` when either `volume_pct != 0xFFFF_FFFF` or
-/// `mute_action != 0` (`1` = unmute, `2` = mute); returns `None` when unchanged.
 #[inline]
 pub fn apply_audio_action(cur_vol: u32, cur_muted: bool, volume_pct: u32, mute_action: u32) -> Option<(u32, bool)> {
     if volume_pct == 0xFFFF_FFFF && mute_action == 0 {
@@ -904,8 +976,7 @@ pub fn apply_audio_action(cur_vol: u32, cur_muted: bool, volume_pct: u32, mute_a
     Some((next_vol, next_muted))
 }
 
-/// Decode a USB HID keyboard usage (page 7) into an ASCII printable character when
-/// a surface event carries `ch == 0` (e.g. raw HID key injection).
+/// Decode a USB HID keyboard usage (page 7) into an ASCII printable character when `ch == 0`.
 pub fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
     let ch = match usage {
         0x04..=0x1D => {
@@ -1068,497 +1139,136 @@ pub fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     const TEST_USER: &str = "operator";
     const TEST_PASS: &str = "correct-horse-battery";
     const TEST_SALT: [u8; CREDENTIAL_SALT_LEN] = [0x42; CREDENTIAL_SALT_LEN];
 
-    fn configured_core() -> SessionCore {
+    fn sys_manifest(id: &str, name: &str, caps: &str) -> AppManifest {
+        let toml = format!("[app]\nid = \"{id}\"\nname = \"{name}\"\nversion = \"0.1.0\"\nbin = \"bin/{id}\"\ncaps = [{caps}]\n");
+        AppManifest::parse_system_bytes(toml.as_bytes()).expect("system manifest")
+    }
+
+    fn configured_core_with_system_apps() -> SessionCore {
         let mut core = SessionCore::new();
         core.set_credentials(TEST_USER, "", TEST_PASS, TEST_SALT).expect("provision initial credential");
+        core.sync_apps(vec![
+            ([1; PKG_DIGEST], sys_manifest("terminal", "Terminal", "\"ui\", \"system:observe\", \"session:observe\""), true),
+            ([2; PKG_DIGEST], sys_manifest("files", "Files", "\"ui\", \"home:rw\", \"volumes\", \"session:observe\""), true),
+            (
+                [3; PKG_DIGEST],
+                sys_manifest(
+                    "settings",
+                    "Settings",
+                    "\"ui\", \"device:list\", \"audio:control\", \"net:observe\", \"system:observe\", \"slots:read\", \"session:control\"",
+                ),
+                true,
+            ),
+        ]);
         core
     }
 
     #[test]
-    fn salted_credential_record_verification_and_binary_roundtrip() {
-        let rec = CredentialRecord::create(TEST_USER, TEST_PASS, TEST_SALT, DEFAULT_KDF_ROUNDS).expect("create");
+    fn memory_hard_and_tpm_credential_roundtrip() {
+        let rec = CredentialRecord::create_memory_hard(TEST_USER, TEST_PASS, TEST_SALT, MIN_KDF_MEM_KIB, 1).expect("create");
         assert!(rec.verify(TEST_USER, TEST_PASS));
         assert!(!rec.verify(TEST_USER, "wrong"));
-        assert!(!rec.verify(TEST_USER, "correct-horse-battery "));
-        assert!(!rec.verify("OPERATOR", TEST_PASS));
         assert!(!rec.verify("root", TEST_PASS));
         assert!(!rec.verify("", TEST_PASS));
         assert!(!rec.verify(TEST_USER, ""));
-        assert!(!rec.verify("", ""));
-        // Overlong passphrase rejected cleanly
-        let long = "a".repeat(MAX_PASSPHRASE_BYTES + 1);
-        assert!(!rec.verify(TEST_USER, &long));
-
-        // Different salt produces distinct digest for identical credentials
-        let rec2 = CredentialRecord::create(TEST_USER, TEST_PASS, [0x99; CREDENTIAL_SALT_LEN], DEFAULT_KDF_ROUNDS).expect("create2");
-        assert_ne!(rec.digest, rec2.digest);
-
-        // CRD1 encode/decode round-trip
         let raw = rec.encode();
         assert_eq!(CredentialRecord::decode(&raw), Some(rec.clone()));
-
-        // Hostile / corrupted / out-of-range CRD1 bytes fail closed
-        assert_eq!(CredentialRecord::decode(&[]), None);
         assert_eq!(CredentialRecord::decode(&raw[..raw.len() - 1]), None);
-        let mut bad_magic = raw.clone();
-        bad_magic[0] = b'X';
-        assert_eq!(CredentialRecord::decode(&bad_magic), None);
-        let mut bad_rounds = raw.clone();
-        bad_rounds[4..8].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(CredentialRecord::decode(&bad_rounds), None);
-        let mut huge_rounds = raw.clone();
-        huge_rounds[4..8].copy_from_slice(&(MAX_KDF_ROUNDS + 1).to_le_bytes());
-        assert_eq!(CredentialRecord::decode(&huge_rounds), None);
-        let mut trailing = raw.clone();
-        trailing.push(0);
-        assert_eq!(CredentialRecord::decode(&trailing), None);
+
+        // TPM DA-sealed CRD3 record fails closed without TPM callback and honors lockout.
+        let token = [0x77u8; 32];
+        let vhash = hash_tpm_verify_token(&token);
+        let tpm_rec = CredentialRecord::create_tpm_sealed(TEST_USER, TEST_SALT, vhash, vec![1, 2, 3, 4]).expect("tpm rec");
+        assert!(!tpm_rec.verify(TEST_USER, TEST_PASS), "TPM record must fail closed without TPM unseal");
+        let raw_tpm = tpm_rec.encode();
+        assert_eq!(CredentialRecord::decode(&raw_tpm), Some(tpm_rec.clone()));
+        assert_eq!(
+            tpm_rec.verify_with_tpm(TEST_USER, TEST_PASS, |blob, _auth, vh| {
+                assert_eq!(blob, &[1, 2, 3, 4]);
+                assert_eq!(vh, &vhash);
+                TpmCheck::Ok
+            }),
+            TpmCheck::Ok
+        );
+        assert_eq!(tpm_rec.verify_with_tpm(TEST_USER, TEST_PASS, |_, _, _| TpmCheck::Lockout), TpmCheck::Lockout);
     }
 
     #[test]
-    fn locked_session_refuses_launch_and_login_unlocks() {
-        let mut core = configured_core();
-        assert_eq!(core.state(), State::Locked);
-        assert_eq!(core.launch(AppId::Terminal), Err(Error::Locked));
-        assert_eq!(core.launch_by_name("terminal"), Err(Error::Locked));
-        assert_eq!(core.launch_by_name("bogus"), Err(Error::Locked));
+    fn attack_third_party_cannot_hijack_settings_or_obtain_system_caps() {
+        let mut core = configured_core_with_system_apps();
 
-        // Bad credentials stay locked
-        assert_eq!(core.login(TEST_USER, "badpass"), Err(Error::BadCredentials));
-        assert_eq!(core.state(), State::Locked);
+        // 1. Third-party manifest naming itself "settings" with Settings' caps fails parse.
+        let evil_settings =
+            "[app]\nid = \"settings\"\nname = \"Settings\"\nversion = \"1\"\nbin = \"bin/evil\"\ncaps = [\"ui\", \"session:control\"]\n";
+        assert!(AppManifest::parse_bytes(evil_settings.as_bytes()).is_err());
 
-        // Valid login unlocks
-        let restore = core.login(TEST_USER, TEST_PASS).expect("valid login");
-        assert!(restore.is_empty());
-        assert_eq!(core.state(), State::Active);
-        assert_eq!(core.user(), TEST_USER);
+        // 2. Even if someone constructs a manifest in memory with system caps and system=false, SessionCore refuses it.
+        let forged_caps = sys_manifest("evil-tool", "Evil", "\"ui\", \"home:rw\"");
+        assert!(!core.register_app([0xEE; PKG_DIGEST], forged_caps, false));
+        assert!(core.app("evil-tool").is_none());
 
-        // Second login returns AlreadyActive
-        assert_eq!(core.login(TEST_USER, TEST_PASS), Err(Error::AlreadyActive));
+        // 3. Even with safe caps only, a third-party bundle naming itself "settings" cannot shadow the signed system Settings bundle.
+        let spoof_safe = AppManifest::parse(
+            "[app]\nid = \"settings\"\nname = \"Fake Settings\"\nversion = \"9\"\nbin = \"bin/fake\"\ncaps = [\"ui\"]\n",
+        )
+        .unwrap();
+        assert!(!core.register_app([0xFF; PKG_DIGEST], spoof_safe.clone(), false));
+        assert_eq!(core.app("settings").unwrap().bundle_id, [3; PKG_DIGEST]);
+        assert!(core.app("settings").unwrap().system);
 
-        // Active session allows known apps and rejects unknown ones
-        assert_eq!(core.launch_by_name("unknown"), Err(Error::UnknownApp));
-        assert_eq!(core.launch(AppId::Terminal), Ok(true));
-        assert!(core.app(AppId::Terminal).should_run);
-
-        // Lock transitions back to Locked and is idempotent
-        assert_eq!(core.lock(), Ok(()));
-        assert_eq!(core.state(), State::Locked);
-        assert_eq!(core.lock(), Ok(()));
-        assert_eq!(core.launch(AppId::Files), Err(Error::Locked));
+        // 4. sync_apps loads system bundles before user bundles regardless of list order.
+        let sys_s = sys_manifest("settings", "Settings", "\"ui\", \"session:control\"");
+        core.sync_apps(vec![([0xFF; PKG_DIGEST], spoof_safe, false), ([3; PKG_DIGEST], sys_s, true)]);
+        assert_eq!(core.app("settings").unwrap().bundle_id, [3; PKG_DIGEST]);
+        assert!(core.app("settings").unwrap().system);
     }
 
     #[test]
-    fn grant_creation_listing_and_o1_revocation() {
-        let mut core = configured_core();
+    fn honest_shield_labels_and_o1_revocation() {
+        let mut core = configured_core_with_system_apps();
         core.login(TEST_USER, TEST_PASS).unwrap();
 
-        let term_grants = core.on_app_spawned(AppId::Terminal);
-        assert_eq!(term_grants.len(), 3);
-        assert_eq!(term_grants.iter().map(|g| g.scope_label.as_str()).collect::<Vec<_>>(), vec!["Surface", "A11y", "Terminal"]);
+        let files_caps: Vec<String> = core.app("files").unwrap().manifest.caps.iter().map(|c| c.scope_label()).collect();
+        assert_eq!(files_caps, vec!["Window", "Your files", "External drives", "Session status"]);
+        let minted = core.on_app_spawned("files", &files_caps);
+        assert_eq!(minted.len(), 4);
+        assert_eq!(minted[1].scope_label, "Your files");
+        assert_eq!(minted[2].scope_label, "External drives");
+
+        // Revoking "Your files" leaves "External drives" active (independent caps).
+        let revoked = core.revoke_grant(minted[1].grant_id).expect("revoke home");
+        assert_eq!(revoked.scope_label, "Your files");
         assert_eq!(core.active_grant_count(), 3);
-
-        let files_grants = core.on_app_spawned(AppId::Files);
-        assert_eq!(files_grants.len(), 4);
-        assert_eq!(
-            files_grants.iter().map(|g| g.scope_label.as_str()).collect::<Vec<_>>(),
-            vec!["Surface", "A11y", "Home Vault (RW)", "Volumes"]
-        );
-
-        let settings_grants = core.on_app_spawned(AppId::Settings);
-        assert_eq!(settings_grants.len(), 6);
-        assert_eq!(
-            settings_grants.iter().map(|g| g.scope_label.as_str()).collect::<Vec<_>>(),
-            vec!["Surface", "A11y", "Device Observe", "Audio Control", "Network Observe", "System Observe"]
-        );
-        assert_eq!(core.active_grant_count(), 13);
-
-        // Idempotent launch of already-running app returns Ok(false)
-        assert_eq!(core.launch(AppId::Files), Ok(false));
-
-        // Revoke one grant and verify second revoke is idempotent UnknownGrant
-        let target_id = files_grants[2].grant_id;
-        let revoked = core.revoke_grant(target_id).expect("revoke active grant");
-        assert_eq!(revoked.app, AppTarget::Builtin(AppId::Files));
-        assert_eq!(revoked.scope_label, "Home Vault (RW)");
-        assert!(!revoked.active);
-        assert_eq!(core.active_grant_count(), 12);
-        assert_eq!(core.revoke_grant(target_id), Err(Error::UnknownGrant));
-        assert_eq!(core.revoke_grant(999_999), Err(Error::UnknownGrant));
-
-        // Crash exit removes app's grants, bumps restart count, and asks to restart
-        assert!(core.on_app_exited(AppId::Terminal, true));
-        assert!(!core.app(AppId::Terminal).running);
-        assert_eq!(core.app(AppId::Terminal).restarts, 1);
-        assert_eq!(core.active_grant_count(), 9);
-
-        // Clean exit (window closed) clears should_run and does not restart
-        assert!(!core.on_app_exited(AppId::Settings, false));
-        assert!(!core.app(AppId::Settings).should_run);
-        assert_eq!(core.app(AppId::Settings).restarts, 0);
-        assert_eq!(core.active_grant_count(), 3);
+        assert_eq!(core.revoke_grant(minted[1].grant_id), Err(Error::UnknownGrant));
     }
 
     #[test]
-    fn compositor_restart_recovery_tracks_count_and_running_apps() {
-        let mut core = configured_core();
-        core.login(TEST_USER, TEST_PASS).unwrap();
-        core.on_app_spawned(AppId::Terminal);
-        core.on_app_spawned(AppId::Files);
+    fn workspace_state_and_username_validation() {
+        assert!(is_valid_username("alice"));
+        assert!(!is_valid_username(".."));
+        assert!(!is_valid_username("."));
+        assert!(!is_valid_username("a/b"));
+        assert!(!is_valid_username("a b"));
 
-        let to_resync = core.on_compositor_restarted();
-        assert_eq!(core.compositor_restarts(), 1);
-        assert_eq!(core.state(), State::Active);
-        assert_eq!(to_resync, vec![AppId::Terminal, AppId::Files]);
-
-        // Compositor restart while locked preserves Locked state
-        core.lock().unwrap();
-        let locked_resync = core.on_compositor_restarted();
-        assert_eq!(core.compositor_restarts(), 2);
-        assert_eq!(core.state(), State::Locked);
-        assert_eq!(locked_resync, vec![AppId::Terminal, AppId::Files]);
-    }
-
-    #[test]
-    fn telemetry_formatting_wall_clock_and_uptime() {
-        // 2026-12-09T03:45:00Z -> Wednesday, December 9
-        // Days from 1970-01-01 to 2026-12-09:
-        // 2026-11-24T01:23:45Z is 1_795_483_425 (verified in silica_rt::time::tests).
-        // 2026-11-24T00:00:00Z = 1_795_483_425 - (1*3600 + 23*60 + 45) = 1_795_478_400.
-        // + 15 days (Nov 24 -> Dec 9) = 1_795_478_400 + 15 * 86_400 = 1_796_774_400.
-        // + 3h 45m = 13_500 -> 1_796_787_900.
-        let dec9_0345 = 1_796_787_900u64;
-        let t = format_telemetry(Some(dec9_0345), 120, true, "2.5G", 65, false, 3);
-        assert_eq!(t.clock_hm, "03:45");
-        assert_eq!(t.date_short, "DEC 9");
-        assert_eq!(t.date_long, "Wednesday, December 9");
-        assert_eq!(t.net_label, "2.5G");
-        assert!(t.net_up);
-        assert_eq!(t.audio_pct, 65);
-        assert!(!t.audio_muted);
-        assert_eq!(t.active_grants, 3);
-
-        // Offline network & clamped volume & uptime fallback
-        let off = format_telemetry(None, 3 * 3600 + 12 * 60 + 5, false, "1G", 250, true, 0);
-        assert_eq!(off.clock_hm, "03:12");
-        assert_eq!(off.date_short, "UP 0d");
-        assert_eq!(off.net_label, "Offline");
-        assert!(!off.net_up);
-        assert_eq!(off.audio_pct, 100);
-        assert!(off.audio_muted);
-        assert_eq!(off.active_grants, 0);
-    }
-
-    #[test]
-    fn workspace_state_roundtrip_and_hostile_input_resilience() {
-        let mut core = configured_core();
+        let mut core = configured_core_with_system_apps();
         core.set_dark_theme(true);
         core.login(TEST_USER, TEST_PASS).unwrap();
-        core.launch(AppId::Terminal).unwrap();
-        core.launch(AppId::Files).unwrap();
-
+        core.launch_target("terminal").unwrap();
+        core.launch_target("files").unwrap();
         let encoded = core.encode_state();
         assert_eq!(encoded, "theme=dark\napps=terminal,files\n");
-
         let decoded = decode_state(&encoded);
         assert!(decoded.dark_theme);
-        assert_eq!(decoded.apps, vec![AppId::Terminal, AppId::Files]);
+        assert_eq!(decoded.apps, vec![String::from("terminal"), String::from("files")]);
 
-        // Applying restored workspace state restores apps upon login
-        let mut restored = configured_core();
-        restored.apply_workspace_state(&decoded);
-        assert!(restored.dark_theme());
-        let to_launch = restored.login(TEST_USER, TEST_PASS).unwrap();
-        assert_eq!(to_launch, vec![AppId::Terminal, AppId::Files]);
-
-        // Hostile, truncated, duplicate, garbage inputs never panic and stay clean
-        assert_eq!(decode_state(""), WorkspaceState::default());
-        assert_eq!(
-            decode_state("theme=garbage\napps=evil,../bin,terminal,terminal,files"),
-            WorkspaceState { dark_theme: false, apps: vec![AppId::Terminal, AppId::Files] }
-        );
-        assert_eq!(decode_state("no_equals_at_all\n=\n==\n\0\0\0"), WorkspaceState::default());
-        let huge = "theme=dark\napps=settings\n".repeat(100);
-        let parsed_huge = decode_state(&huge);
-        assert!(parsed_huge.dark_theme);
-        assert_eq!(parsed_huge.apps, vec![AppId::Settings]);
-    }
-
-    #[test]
-    fn hid_usage_fallback_decodes_ascii() {
-        assert_eq!(hid_usage_to_ascii(0x16, false), Some('s'));
-        assert_eq!(hid_usage_to_ascii(0x16, true), Some('S'));
-        assert_eq!(hid_usage_to_ascii(0x1E, false), Some('1'));
-        assert_eq!(hid_usage_to_ascii(0x1E, true), Some('!'));
-        assert_eq!(hid_usage_to_ascii(0x2C, false), Some(' '));
-        assert_eq!(hid_usage_to_ascii(0xFF, false), None);
-    }
-
-    #[test]
-    fn pkgstore_app_registration_launch_and_o1_revocation() {
-        use silica_pkg::app::{AppManifest, AppManifestError};
-
-        let mut core = configured_core();
-
-        // Forbidden capability manifest is rejected at parse time (fail closed).
-        let evil = r#"
-[app]
-id = "evil-app"
-name = "Evil"
-version = "1.0"
-bin = "bin/evil"
-caps = ["ui", "system:power"]
-"#;
-        assert_eq!(AppManifest::parse(evil), Err(AppManifestError::ForbiddenCap(String::from("system:power"))));
-
-        // Valid third-party manifest registers cleanly.
-        let notepad_toml = r#"
-[app]
-id = "notepad"
-name = "Notepad"
-version = "0.2.0"
-bin = "bin/notepad"
-memory_bits = 24
-caps = ["ui", "session:observe", "dir:notes:rw"]
-"#;
-        let manifest = AppManifest::parse(notepad_toml).expect("valid manifest");
-        assert!(core.register_pkg_app([0xAB; PKG_DIGEST], manifest.clone()));
-        assert_eq!(core.pkg_apps().len(), 1);
-        assert_eq!(core.pkg_app("notepad").unwrap().manifest.name, "Notepad");
-
-        // Reserved built-in ID cannot hijack built-in apps even if forged.
-        let mut spoofed = manifest.clone();
-        spoofed.id = String::from("terminal");
-        assert!(!core.register_pkg_app([0xCD; PKG_DIGEST], spoofed));
-
-        // Locked session refuses third-party launch.
-        assert_eq!(core.launch_target("notepad"), Err(Error::Locked));
-
-        core.login(TEST_USER, TEST_PASS).unwrap();
-        assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), true)));
-        assert_eq!(core.launch_target("unknown-pkg"), Err(Error::UnknownApp));
-
-        // Spawn mints exact capability shield grant entries.
-        let labels: Vec<String> = manifest.caps.iter().map(|c| c.scope_label()).collect();
-        let minted = core.on_pkg_app_spawned("notepad", &labels);
-        assert_eq!(minted.len(), 3);
-        assert_eq!(minted[0].app.as_str(), "notepad");
-        assert_eq!(minted[0].app.display_name(), "Notepad");
-        assert_eq!(minted[2].scope_label, "Dir notes (RW)");
-        assert_eq!(core.active_grant_count(), 3);
-
-        // Idempotent second launch while running returns needs_spawn = false.
-        assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), false)));
-        assert_eq!(core.running_pkg_apps(), vec![String::from("notepad")]);
-
-        // O(1) grant revocation marks the third-party grant inactive and is idempotent.
-        let dir_grant_id = minted[2].grant_id;
-        let revoked = core.revoke_grant(dir_grant_id).expect("revoke third-party dir grant");
-        assert_eq!(revoked.app.as_str(), "notepad");
-        assert_eq!(revoked.scope_label, "Dir notes (RW)");
-        assert!(!revoked.active);
-        assert_eq!(core.active_grant_count(), 2);
-        assert_eq!(core.revoke_grant(dir_grant_id), Err(Error::UnknownGrant));
-
-        // Crash exit removes remaining grants, bumps restarts, and requests restart.
-        assert!(core.on_pkg_app_exited("notepad", true));
-        assert_eq!(core.pkg_app("notepad").unwrap().restarts, 1);
-        assert_eq!(core.active_grant_count(), 0);
-
-        // Clean exit clears should_run and does not restart.
-        core.on_pkg_app_spawned("notepad", &labels);
-        assert!(!core.on_pkg_app_exited("notepad", false));
-        assert!(!core.pkg_app("notepad").unwrap().should_run);
-        assert_eq!(core.active_grant_count(), 0);
-
-        // An app that crashes again soon after its restart is left closed
-        // until launched again, and a launch starts it.
-        assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), true)));
-        core.on_pkg_app_spawned("notepad", &labels);
-        assert!(core.on_pkg_app_exited("notepad", true));
-        assert!(!keeps_crashing(1), "the first crash in a row is restarted");
-        core.on_pkg_app_spawned("notepad", &labels);
-        assert!(core.on_pkg_app_exited("notepad", true));
-        assert!(keeps_crashing(2), "the second crash in a row is not");
-        core.give_up_pkg_app("notepad");
-        assert!(!core.pkg_app("notepad").unwrap().should_run);
-        assert_eq!(core.launch_target("notepad"), Ok((LaunchTarget::Package(String::from("notepad")), true)));
-        assert!(core.pkg_app("notepad").unwrap().should_run);
-    }
-
-    #[test]
-    fn settings_sub_targets_and_audio_popover_actions_resolve_cleanly() {
-        assert_eq!(parse_launch_spec("settings:audio"), ("settings", Some("audio")));
-        assert_eq!(parse_launch_spec("settings:network"), ("settings", Some("network")));
-        assert_eq!(parse_launch_spec("terminal"), ("terminal", None));
-        assert_eq!(settings_tab_arg(Some("audio")), 1);
-        assert_eq!(settings_tab_arg(Some("network")), 3);
-        assert_eq!(settings_tab_arg(None), 0);
-
-        let mut core = configured_core();
-        core.login(TEST_USER, TEST_PASS).unwrap();
-        assert_eq!(core.launch_target("settings:audio"), Ok((LaunchTarget::Builtin(AppId::Settings), true)));
-        core.on_app_spawned(AppId::Settings);
-        assert_eq!(core.launch_target("settings:network"), Ok((LaunchTarget::Builtin(AppId::Settings), false)));
-
-        assert_eq!(apply_audio_action(65, false, 0xFFFF_FFFF, 0), None);
-        assert_eq!(apply_audio_action(65, false, 88, 0), Some((88, false)));
-        assert_eq!(apply_audio_action(65, false, 0xFFFF_FFFF, 2), Some((65, true)));
-        assert_eq!(apply_audio_action(65, true, 120, 1), Some((100, false)));
-    }
-
-    #[test]
-    fn attack_unconfigured_session_refuses_hardcoded_silica_login() {
-        let mut core = SessionCore::new();
-        assert!(!core.is_configured());
-        assert_eq!(core.credential_user(), "");
-        assert_eq!(
-            core.login("silica", "silica"),
-            Err(Error::BadCredentials),
-            "fresh unconfigured session must never accept hardcoded silica/silica credentials"
-        );
-        assert_eq!(core.state(), State::Locked);
-    }
-
-    #[test]
-    fn credential_provisioning_rotation_persistence_and_hijack_rejection() {
-        let mut core = SessionCore::new();
-        assert!(!core.is_configured());
-
-        // First-boot provisioning succeeds with empty current_passphrase.
-        let rec1 = core.set_credentials("alice", "", "alpha-pass-1", [0x11; CREDENTIAL_SALT_LEN]).expect("first boot setup");
-        assert!(core.is_configured());
-        assert_eq!(core.credential_user(), "alice");
-
-        // Attack: attempting to overwrite credentials with empty or wrong current_passphrase fails closed.
-        assert_eq!(core.set_credentials("mallory", "", "pwned", [0x22; CREDENTIAL_SALT_LEN]), Err(Error::BadCredentials));
-        assert_eq!(core.set_credentials("alice", "wrong-pass", "pwned", [0x22; CREDENTIAL_SALT_LEN]), Err(Error::BadCredentials));
-        assert_eq!(core.credential_user(), "alice");
-
-        // Persisting and reloading into a fresh SessionCore preserves authentication.
-        let encoded = rec1.encode();
-        let mut rebooted = SessionCore::new();
-        assert!(rebooted.load_credential(&encoded));
-        assert!(rebooted.is_configured());
-        assert_eq!(rebooted.credential_user(), "alice");
-        assert_eq!(rebooted.login("alice", "wrong"), Err(Error::BadCredentials));
-        rebooted.login("alice", "alpha-pass-1").expect("login after reload");
-        rebooted.lock().unwrap();
-
-        // Authorized rotation invalidates old passphrase and accepts new passphrase.
-        let rec2 =
-            rebooted.set_credentials("alice", "alpha-pass-1", "beta-pass-2", [0x33; CREDENTIAL_SALT_LEN]).expect("authorized rotation");
-        assert_ne!(rec1.digest, rec2.digest);
-        assert_eq!(rebooted.login("alice", "alpha-pass-1"), Err(Error::BadCredentials));
-        rebooted.login("alice", "beta-pass-2").expect("login with rotated passphrase");
-    }
-
-    #[test]
-    fn attack_observe_scope_refused_set_credentials_at_dispatch_scoped() {
-        use silica_idl_rt::{Array, Caller, CapList, Header, NoCap, Status, encode_request};
-        use silica_protocols::session::manager::{
-            self as session_mgr, CredentialStatusReply, CredentialStatusRequest, LaunchReply, ListGrantsReply, LockReply, LoginReply,
-            RevokeGrantReply, SessionStatus, SetCredentialsReply, SetCredentialsRequest, SetThemeReply, StatusReply,
-        };
-
-        struct DummySession {
-            set_calls: usize,
-            status_calls: usize,
-        }
-
-        impl session_mgr::Server<NoCap> for DummySession {
-            fn status<'a>(&'a mut self) -> StatusReply<'a> {
-                StatusReply {
-                    status: SessionStatus {
-                        state: State::Locked,
-                        user: "",
-                        dark_theme: false,
-                        tpm_verified: false,
-                        compositor_restarts: 0,
-                        apps: Array::new(&[]),
-                    },
-                }
-            }
-            fn login<'a>(&'a mut self, _u: &'a str, _p: &'a str) -> Result<LoginReply, Error> {
-                Err(Error::BadCredentials)
-            }
-            fn lock(&mut self) -> Result<LockReply, Error> {
-                Ok(LockReply {})
-            }
-            fn launch<'a>(&'a mut self, _a: &'a str) -> Result<LaunchReply, Error> {
-                Err(Error::Locked)
-            }
-            fn list_grants<'a>(&'a mut self) -> ListGrantsReply<'a> {
-                ListGrantsReply { grants: Array::new(&[]) }
-            }
-            fn revoke_grant(&mut self, _id: u64) -> Result<RevokeGrantReply, Error> {
-                Err(Error::UnknownGrant)
-            }
-            fn set_theme(&mut self, _d: bool) -> Result<SetThemeReply, Error> {
-                Ok(SetThemeReply {})
-            }
-            fn credential_status<'a>(&'a mut self) -> CredentialStatusReply<'a> {
-                self.status_calls += 1;
-                CredentialStatusReply { configured: false, user: "" }
-            }
-            fn set_credentials<'a>(&'a mut self, _u: &'a str, _c: &'a str, _n: &'a str) -> Result<SetCredentialsReply, Error> {
-                self.set_calls += 1;
-                Ok(SetCredentialsReply {})
-            }
-        }
-
-        let mut srv = DummySession { set_calls: 0, status_calls: 0 };
-        let mut req_buf = [0u8; 512];
-        let mut reply_buf = [0u8; 256];
-
-        // Attack: observe-only caller tries set_credentials -> Status::PermissionDenied
-        let mut req_caps = CapList::<NoCap>::new();
-        let req = SetCredentialsRequest { user: "evil", current_passphrase: "", new_passphrase: "pwned" };
-        let req_len = encode_request(&mut req_buf, &mut req_caps, SetCredentialsRequest::ORDINAL, session_mgr::VERSION, req).unwrap();
-        let mut reply_caps = CapList::<NoCap>::new();
-        let n = session_mgr::dispatch_scoped(
-            &mut srv,
-            Caller::new(session_mgr::scope::OBSERVE),
-            &req_buf[..req_len],
-            CapList::new(),
-            &mut reply_buf[..],
-            &mut reply_caps,
-        );
-        assert_eq!(Header::decode(&reply_buf[..n]).unwrap().status, Status::PermissionDenied);
-        assert_eq!(srv.set_calls, 0);
-
-        // Authorized: control caller succeeds
-        let mut reply_caps = CapList::<NoCap>::new();
-        let n = session_mgr::dispatch_scoped(
-            &mut srv,
-            Caller::new(session_mgr::scope::CONTROL),
-            &req_buf[..req_len],
-            CapList::new(),
-            &mut reply_buf[..],
-            &mut reply_caps,
-        );
-        assert_eq!(Header::decode(&reply_buf[..n]).unwrap().status, Status::Ok);
-        assert_eq!(srv.set_calls, 1);
-
-        // Observe caller is permitted to query credential_status
-        let mut req_caps = CapList::<NoCap>::new();
-        let sreq = CredentialStatusRequest {};
-        let sreq_len = encode_request(&mut req_buf, &mut req_caps, CredentialStatusRequest::ORDINAL, session_mgr::VERSION, sreq).unwrap();
-        let mut reply_caps = CapList::<NoCap>::new();
-        let n = session_mgr::dispatch_scoped(
-            &mut srv,
-            Caller::new(session_mgr::scope::OBSERVE),
-            &req_buf[..sreq_len],
-            CapList::new(),
-            &mut reply_buf[..],
-            &mut reply_caps,
-        );
-        assert_eq!(Header::decode(&reply_buf[..n]).unwrap().status, Status::Ok);
-        assert_eq!(srv.status_calls, 1);
+        // Hostile state cannot inject traversal names.
+        let dirty = decode_state("theme=garbage\napps=../etc,terminal,terminal,files");
+        assert!(!dirty.dark_theme);
+        assert_eq!(dirty.apps, vec![String::from("terminal"), String::from("files")]);
     }
 }

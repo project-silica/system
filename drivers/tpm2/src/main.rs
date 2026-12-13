@@ -33,8 +33,8 @@ use silica_driver::{Device, DeviceError, grant, granted};
 use silica_formats::tpm2::{self as cmd, Command};
 use silica_idl_rt::CapList;
 use silica_protocols::tpm::device::{
-    self as tpm, AttestationKeyReply, Error, GetRandomReply, Info, InfoReply, PcrExtendReply, PcrReadReply, QuoteReply, SealReply,
-    UnsealReply,
+    self as tpm, AttestationKeyReply, Error, GetRandomReply, Info, InfoReply, PcrExtendReply, PcrReadReply, QuoteReply, SealAuthReply,
+    SealReply, UnsealAuthReply, UnsealReply,
 };
 use silica_rt::ipc::{Events, Handle, serve_events};
 use silica_rt::mmio::Mmio;
@@ -455,6 +455,41 @@ impl tpm::Server<Handle> for Tpm {
         let key = self.primary(cmd::RH_ENDORSEMENT, true)?;
         self.flush(key);
         Ok(AttestationKeyReply { point: &self.point })
+    }
+
+    fn seal_auth(&mut self, auth: &[u8], secret: &[u8]) -> Result<SealAuthReply<'_>, Error> {
+        if auth.is_empty() || auth.len() > cmd::AUTH_MAX || secret.is_empty() || secret.len() > cmd::SECRET_MAX {
+            return Err(Error::Invalid);
+        }
+        self.out.clear();
+        self.out.resize(cmd::MAX, 0);
+        match self.tpm.seal_auth(auth, secret, &mut self.out) {
+            Ok(n) => {
+                self.out.truncate(n);
+                Ok(SealAuthReply { blob: &self.out })
+            }
+            Err(e) if e.lockout() => Err(Error::Lockout),
+            Err(e) => Err(self.why(refused(e))),
+        }
+    }
+
+    fn unseal_auth(&mut self, blob: &[u8], auth: &[u8]) -> Result<UnsealAuthReply<'_>, Error> {
+        if auth.is_empty() || auth.len() > cmd::AUTH_MAX {
+            return Err(Error::Invalid);
+        }
+        self.out.clear();
+        self.out.resize(cmd::SECRET_MAX, 0);
+        match self.tpm.unseal_auth(blob, auth, &mut self.out) {
+            Ok(n) => {
+                self.out.truncate(n);
+                Ok(UnsealAuthReply { secret: &self.out })
+            }
+            Err(e) if e.lockout() => Err(Error::Lockout),
+            Err(e) if e.auth_failed() => Err(Error::AuthFailed),
+            Err(cmd::Error::Tpm(_)) => Err(Error::PolicyMismatch),
+            Err(cmd::Error::TooLarge) => Err(Error::Invalid),
+            Err(cmd::Error::Malformed) => Err(self.why(Error::Invalid)),
+        }
     }
 }
 

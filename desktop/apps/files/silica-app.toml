@@ -1,0 +1,7 @@
+[app]
+id = "files"
+name = "Files"
+version = "0.1.0"
+bin = "bin/files"
+memory_bits = 24
+caps = ["ui", "home:rw", "volumes", "session:observe"]

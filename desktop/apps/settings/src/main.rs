@@ -39,20 +39,20 @@ use silica_rt::mem::OwnedObject;
 use silica_rt::sys::{Cap, ObjectType, Wait};
 use silica_rt::{ProcessInfo, println, slots};
 use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
-use silica_sdk::{HeaderControl, Surface};
+use silica_sdk::{HeaderControl, SLOT_AUDIO, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, Surface};
 
 silica_rt::main!(main);
 
-/// Capability grants received from `sessiond` (`slots::FIRST_GRANT + n`).
+/// Canonical SDK capability grants received from `sessiond` (`silica-app.toml`).
 /// Every provider is more trusted than this app, so no call carries a time
 /// limit: a provider that exits or is revoked ends the call from the kernel.
-const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT);
-const DEVICES: Cap = Cap(slots::FIRST_GRANT + 1);
-const MIXER: Cap = Cap(slots::FIRST_GRANT + 2);
-const NET_TCP: Cap = Cap(slots::FIRST_GRANT + 3);
-const SYSTEM: Cap = Cap(slots::FIRST_GRANT + 4);
-const SLOTS: Cap = Cap(slots::FIRST_GRANT + 5);
-const SESSION: Cap = Cap(slots::FIRST_GRANT + 6);
+const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + SLOT_COMPOSITOR);
+const DEVICES: Cap = Cap(slots::FIRST_GRANT + SLOT_DEVICES);
+const MIXER: Cap = Cap(slots::FIRST_GRANT + SLOT_AUDIO);
+const NET_TCP: Cap = Cap(slots::FIRST_GRANT + SLOT_TCP);
+const SYSTEM: Cap = Cap(slots::FIRST_GRANT + SLOT_SYSTEM);
+const SLOTS: Cap = Cap(slots::FIRST_GRANT + SLOT_SLOTS);
+const SESSION: Cap = Cap(slots::FIRST_GRANT + SLOT_SESSION);
 
 /// Smallest size the settings layout supports.
 const MIN_WIDTH: u32 = 360;

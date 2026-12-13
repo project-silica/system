@@ -21,7 +21,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use silica_idl_rt::{CallError, TransportError};
 use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS};
-pub use silica_pkg::app::{SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DNS, SLOT_FIRST_DIR, SLOT_SESSION, SLOT_TCP};
+pub use silica_pkg::app::{
+    SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM,
+    SLOT_TCP, SLOT_VOLUMES,
+};
 use silica_protocols::audio::mixer;
 use silica_protocols::fs::directory;
 use silica_protocols::net::{dns, tcp};
@@ -75,10 +78,11 @@ impl Grants {
     pub fn from_manifest(manifest: &AppManifest) -> Self {
         let slot_cap = |offset: u64| Cap(slots::FIRST_GRANT + offset);
         let compositor = manifest.has_cap(&AppCap::Ui).then_some(slot_cap(SLOT_COMPOSITOR));
-        let session = manifest.has_cap(&AppCap::SessionObserve).then_some(slot_cap(SLOT_SESSION));
-        let audio = manifest.has_cap(&AppCap::AudioPlay).then_some(slot_cap(SLOT_AUDIO));
+        let session =
+            (manifest.has_cap(&AppCap::SessionObserve) || manifest.has_cap(&AppCap::SessionControl)).then_some(slot_cap(SLOT_SESSION));
+        let audio = (manifest.has_cap(&AppCap::AudioPlay) || manifest.has_cap(&AppCap::AudioControl)).then_some(slot_cap(SLOT_AUDIO));
         let dns = manifest.has_cap(&AppCap::NetDns).then_some(slot_cap(SLOT_DNS));
-        let tcp = manifest.has_cap(&AppCap::NetTcp).then_some(slot_cap(SLOT_TCP));
+        let tcp = (manifest.has_cap(&AppCap::NetTcp) || manifest.has_cap(&AppCap::NetObserve)).then_some(slot_cap(SLOT_TCP));
         let bundle = manifest.has_cap(&AppCap::BundleRo).then_some(slot_cap(SLOT_BUNDLE));
         let mut dirs = Vec::new();
         for (i, (name, _write)) in manifest.dir_caps().enumerate() {

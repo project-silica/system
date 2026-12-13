@@ -33,9 +33,8 @@ use silica_rt::ipc::{Channel, Handle, Listener};
 use silica_rt::mem::OwnedObject;
 use silica_rt::sys::{self, Cap, ObjectType, Wait};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_sdk::HeaderControl;
-use silica_sdk::Surface;
 use silica_sdk::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
+use silica_sdk::{HeaderControl, SLOT_COMPOSITOR, SLOT_SESSION, SLOT_SYSTEM, Surface};
 use silica_ui::a11y::A11yTree;
 use silica_ui::chrome::WindowHeaderHits;
 use silica_ui::font::GlyphAtlas;
@@ -43,12 +42,12 @@ use silica_ui::tokens::ThemeKind;
 
 silica_rt::main!(main);
 
-/// Exact grant slots received from `sessiond` (`silica_rt::slots::FIRST_GRANT + n`).
+/// Canonical SDK capability grant slots provided by `sessiond` (`silica-app.toml`).
 /// Every provider is more trusted than the terminal, so no call carries a
 /// time limit: one that exits or is revoked ends the call from the kernel.
-const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT);
-const SYSTEM: Cap = Cap(slots::FIRST_GRANT + 1);
-const SESSION: Cap = Cap(slots::FIRST_GRANT + 2);
+const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + SLOT_COMPOSITOR);
+const SYSTEM: Cap = Cap(slots::FIRST_GRANT + SLOT_SYSTEM);
+const SESSION: Cap = Cap(slots::FIRST_GRANT + SLOT_SESSION);
 
 /// Smallest size the terminal grid lays out.
 const MIN_WIDTH: u32 = 200;

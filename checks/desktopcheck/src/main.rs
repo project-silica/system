@@ -855,24 +855,37 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
 }
 
 fn check_revoke(session: &mut SessionClient, timer: &OwnedObject) -> Result<(), String> {
-    let grant_id = {
+    let (grant_id, volumes_grant_id) = {
         let rep = session.list_grants().map_err(|e| format!("session.list_grants: {e:?}"))?;
-        rep.grants
+        let home_id = rep
+            .grants
             .iter()
-            .find(|g| g.app_id == "files" && g.scope_label == "Home Vault (RW)" && g.active)
-            .or_else(|| rep.grants.iter().find(|g| g.app_id == "files" && g.scope_label == "Volumes" && g.active))
+            .find(|g| g.app_id == "files" && g.scope_label == "Your files" && g.active)
             .map(|g| g.grant_id)
-            .ok_or_else(|| String::from("no active 'files' volume grant found to revoke"))?
+            .ok_or_else(|| String::from("no active 'files' Your files (/home/<user>) grant found"))?;
+        let vol_id = rep
+            .grants
+            .iter()
+            .find(|g| g.app_id == "files" && g.scope_label == "External drives" && g.active)
+            .map(|g| g.grant_id)
+            .ok_or_else(|| String::from("no active 'files' External drives grant found"))?;
+        (home_id, Some(vol_id))
     };
 
     session.revoke_grant(grant_id).map_err(|e| format!("session.revoke_grant({grant_id}): {e:?}"))?;
 
-    let still_active = {
+    let (still_active, vol_still_active) = {
         let rep = session.list_grants().map_err(|e| format!("session.list_grants after revoke: {e:?}"))?;
-        rep.grants.iter().any(|g| g.grant_id == grant_id && g.active)
+        (
+            rep.grants.iter().any(|g| g.grant_id == grant_id && g.active),
+            volumes_grant_id.is_none_or(|vid| rep.grants.iter().any(|g| g.grant_id == vid && g.active)),
+        )
     };
     if still_active {
         return Err(format!("grant {grant_id} remained active after revoke_grant"));
+    }
+    if !vol_still_active {
+        return Err(String::from("revoking 'Your files' unexpectedly revoked 'External drives' (caps must be separate)"));
     }
 
     sleep_ns(timer, 300 * MILLI);
