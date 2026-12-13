@@ -1,13 +1,15 @@
-//! Gamma-2.2 linear light lookup tables, ordered Bayer dithering, rectangle geometry,
-//! and clipped BGRA8888 software [`Canvas`].
+//! True IEC 61966-2-1 sRGB piecewise linear-light lookup tables, ordered Bayer dithering,
+//! rectangle geometry, scale helpers, and clipped BGRA8888 software [`Canvas`].
 
-use crate::math::pow_f64;
+use crate::math::{pow_f64, round_f32};
 use crate::tokens::Color;
 
-/// Precomputed sRGB (`0..=255`) to linear light (`0..=4095`, gamma 2.2) lookup table.
+/// Precomputed sRGB (`0..=255`) to linear light (`0..=4095`, IEC 61966-2-1 piecewise transfer)
+/// lookup table, matching [`Color::relative_luminance`].
 pub static SRGB_TO_LIN: [u16; 256] = build_srgb_to_lin();
 
-/// Precomputed linear light (`0..=4095`) to sRGB (`0..=255`, gamma `1/2.2`) lookup table.
+/// Precomputed linear light (`0..=4095`) to sRGB (`0..=255`, IEC 61966-2-1 inverse transfer)
+/// lookup table.
 pub static LIN_TO_SRGB: [u8; 4096] = build_lin_to_srgb();
 
 /// 4x4 ordered Bayer 1-LSB dither matrix (`-8..=7`, scaled by caller to ±0.5..1 LSB).
@@ -18,7 +20,8 @@ const fn build_srgb_to_lin() -> [u16; 256] {
     let mut i = 0;
     while i < 256 {
         let s = (i as f64) / 255.0;
-        let lin = pow_f64(s, 2.2) * 4095.0 + 0.5;
+        let lin_f = if s <= 0.04045 { s / 12.92 } else { pow_f64((s + 0.055) / 1.055, 2.4) };
+        let lin = lin_f * 4095.0 + 0.5;
         let v = if lin <= 0.0 {
             0
         } else if lin >= 4095.0 {
@@ -37,7 +40,8 @@ const fn build_lin_to_srgb() -> [u8; 4096] {
     let mut i = 0;
     while i < 4096 {
         let l = (i as f64) / 4095.0;
-        let s = pow_f64(l, 1.0 / 2.2) * 255.0 + 0.5;
+        let s_f = if l <= 0.0031308 { 12.92 * l } else { 1.055 * pow_f64(l, 1.0 / 2.4) - 0.055 };
+        let s = s_f * 255.0 + 0.5;
         let v = if s <= 0.0 {
             0
         } else if s >= 255.0 {
@@ -65,7 +69,7 @@ pub fn dither_bgra(px: u32, x: i32, y: i32) -> u32 {
     (px & 0xFF00_0000) | (r << 16) | (g << 8) | b
 }
 
-/// Gamma-correct (2.2) Porter-Duff source-over blend of `fg` scaled by `coverage`
+/// Linear-light sRGB Porter-Duff source-over blend of `fg` scaled by `coverage`
 /// (`0..=255`) onto `dst_bgra` (`0xAARRGGBB`).
 ///
 /// Preserves straight alpha when `dst_bgra` is transparent (`dst_a < 255`) so
@@ -283,39 +287,174 @@ impl Rect {
             Rect { x: self.x.saturating_add(px), y: self.y.saturating_add(px), w: nw as u32, h: nh as u32 }
         }
     }
+
+    /// Scale a logical rectangle into physical device pixels at `scale_pct` (100 = 1x, 200 = 2x).
+    #[inline]
+    pub const fn scale_to_phys(self, scale_pct: u16) -> Rect {
+        if scale_pct == 100 || self.is_empty() {
+            return self;
+        }
+        let s = scale_pct as i64;
+        let x0 = (self.x as i64 * s + if self.x >= 0 { 50 } else { -50 }) / 100;
+        let y0 = (self.y as i64 * s + if self.y >= 0 { 50 } else { -50 }) / 100;
+        let x1 = (self.right() as i64 * s + if self.right() >= 0 { 50 } else { -50 }) / 100;
+        let y1 = (self.bottom() as i64 * s + if self.bottom() >= 0 { 50 } else { -50 }) / 100;
+        if x1 <= x0 || y1 <= y0 { Rect::EMPTY } else { Rect { x: x0 as i32, y: y0 as i32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 } }
+    }
 }
 
-/// Borrowed BGRA8888 pixel canvas with an active clip rectangle.
+/// Display scale factor stored as integer percent (`100` = 1x, `150` = 1.5x, `200` = 2x).
+/// Clamped to `50..=400` so coordinate scaling cannot overflow or divide by zero.
+#[inline]
+pub const fn clamp_scale_pct(scale_pct: u16) -> u16 {
+    if scale_pct < 50 {
+        50
+    } else if scale_pct > 400 {
+        400
+    } else {
+        scale_pct
+    }
+}
+
+/// Borrowed BGRA8888 pixel canvas with an active physical clip rectangle and display scale.
+///
+/// `width`, `height`, `stride`, and `clip` are in physical device pixels. High-level drawing
+/// operations accept logical coordinates and render at device resolution according to `scale_pct`.
+/// At `scale_pct == 100` (default), logical and physical coordinates are identical.
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
     pub width: u32,
     pub height: u32,
     pub stride: u32,
     pub clip: Rect,
+    /// Display scale in percent (`100` = 1x, `200` = 2x).
+    pub scale_pct: u16,
 }
 
 impl<'a> Canvas<'a> {
-    /// Wrap a BGRA8888 pixel slice with dimensions `(width, height)` and row `stride` (in pixels).
+    /// Wrap a BGRA8888 pixel slice at 1x scale (`scale_pct = 100`) with dimensions `(width, height)`
+    /// and row `stride` (in pixels).
     pub fn new(pixels: &'a mut [u32], width: u32, height: u32, stride: u32) -> Self {
-        let usable_h = if stride == 0 { 0 } else { height.min((pixels.len() / stride as usize) as u32) };
-        let usable_w = width.min(stride);
-        Self { pixels, width: usable_w, height: usable_h, stride, clip: Rect::new(0, 0, usable_w, usable_h) }
+        Self::new_scaled(pixels, width, height, stride, 100)
     }
 
-    /// Full bounds rectangle of this canvas.
+    /// Wrap a physical BGRA8888 pixel slice with explicit display scale (`100` = 1x, `200` = 2x).
+    pub fn new_scaled(pixels: &'a mut [u32], width: u32, height: u32, stride: u32, scale_pct: u16) -> Self {
+        let usable_h = if stride == 0 { 0 } else { height.min((pixels.len() / stride as usize) as u32) };
+        let usable_w = width.min(stride);
+        Self {
+            pixels,
+            width: usable_w,
+            height: usable_h,
+            stride,
+            clip: Rect::new(0, 0, usable_w, usable_h),
+            scale_pct: clamp_scale_pct(scale_pct),
+        }
+    }
+
+    /// Scale multiplier as a float (`1.0` at 100%, `2.0` at 200%).
+    #[inline]
+    pub const fn scale_factor(&self) -> f32 {
+        (self.scale_pct as f32) * 0.01
+    }
+
+    /// Convert a logical signed coordinate or offset to physical device pixels.
+    #[inline]
+    pub const fn to_phys_i32(&self, logical: i32) -> i32 {
+        if self.scale_pct == 100 {
+            return logical;
+        }
+        let s = self.scale_pct as i64;
+        let v = logical as i64 * s;
+        ((v + if v >= 0 { 50 } else { -50 }) / 100) as i32
+    }
+
+    /// Convert a logical unsigned dimension to physical device pixels.
+    #[inline]
+    pub const fn to_phys_u32(&self, logical: u32) -> u32 {
+        if self.scale_pct == 100 {
+            return logical;
+        }
+        ((logical as u64 * self.scale_pct as u64 + 50) / 100) as u32
+    }
+
+    /// Convert a logical font size (`u16`) to physical device pixels.
+    #[inline]
+    pub const fn to_phys_u16(&self, logical: u16) -> u16 {
+        if self.scale_pct == 100 {
+            return logical;
+        }
+        let v = (logical as u32 * self.scale_pct as u32 + 50) / 100;
+        if v > u16::MAX as u32 { u16::MAX } else { v as u16 }
+    }
+
+    /// Convert a logical floating-point distance (radius, stroke width) to physical pixels.
+    #[inline]
+    pub fn to_phys_f32(&self, logical: f32) -> f32 {
+        if self.scale_pct == 100 { logical } else { logical * self.scale_factor() }
+    }
+
+    /// Convert a logical rectangle to physical device pixels.
+    #[inline]
+    pub const fn to_phys_rect(&self, logical: Rect) -> Rect {
+        logical.scale_to_phys(self.scale_pct)
+    }
+
+    /// Convert a physical signed coordinate back to logical pixels.
+    #[inline]
+    pub fn from_phys_i32(&self, phys: i32) -> i32 {
+        if self.scale_pct == 100 {
+            return phys;
+        }
+        round_f32((phys as f32) * 100.0 / (self.scale_pct as f32)) as i32
+    }
+
+    /// Logical width of this canvas in logical pixels.
+    #[inline]
+    pub const fn logical_width(&self) -> u32 {
+        if self.scale_pct == 100 { self.width } else { ((self.width as u64 * 100) / self.scale_pct as u64) as u32 }
+    }
+
+    /// Logical height of this canvas in logical pixels.
+    #[inline]
+    pub const fn logical_height(&self) -> u32 {
+        if self.scale_pct == 100 { self.height } else { ((self.height as u64 * 100) / self.scale_pct as u64) as u32 }
+    }
+
+    /// Full physical bounds rectangle of this canvas.
     #[inline]
     pub const fn bounds(&self) -> Rect {
         Rect::new(0, 0, self.width, self.height)
     }
 
-    /// Borrow a sub-view of this canvas with the clip intersected by `clip`.
+    /// Full logical bounds rectangle of this canvas.
     #[inline]
-    pub fn with_clip(&mut self, clip: Rect) -> Canvas<'_> {
-        let next_clip = self.clip.intersect(clip).intersect(self.bounds());
-        Canvas { pixels: self.pixels, width: self.width, height: self.height, stride: self.stride, clip: next_clip }
+    pub const fn logical_bounds(&self) -> Rect {
+        Rect::new(0, 0, self.logical_width(), self.logical_height())
     }
 
-    /// Read a pixel at `(x, y)` if inside canvas bounds.
+    /// Borrow a sub-view of this canvas with the clip intersected by a logical `clip` rectangle.
+    #[inline]
+    pub fn with_clip(&mut self, clip: Rect) -> Canvas<'_> {
+        let phys = self.to_phys_rect(clip);
+        self.with_clip_phys(phys)
+    }
+
+    /// Borrow a sub-view of this canvas with the clip intersected by a physical `clip` rectangle.
+    #[inline]
+    pub fn with_clip_phys(&mut self, clip: Rect) -> Canvas<'_> {
+        let next_clip = self.clip.intersect(clip).intersect(self.bounds());
+        Canvas {
+            pixels: self.pixels,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            clip: next_clip,
+            scale_pct: self.scale_pct,
+        }
+    }
+
+    /// Read a physical pixel at `(x, y)` if inside canvas bounds.
     #[inline]
     pub fn get_pixel(&self, x: i32, y: i32) -> Option<u32> {
         if x < 0 || y < 0 || (x as u32) >= self.width || (y as u32) >= self.height {
@@ -325,7 +464,7 @@ impl<'a> Canvas<'a> {
         self.pixels.get(idx).copied()
     }
 
-    /// Blend a single pixel at `(x, y)` with `color` and coverage `cov` (`0..=255`).
+    /// Blend a single physical pixel at `(x, y)` with `color` and coverage `cov` (`0..=255`).
     #[inline]
     pub fn put_pixel_aa(&mut self, x: i32, y: i32, color: Color, cov: u8) {
         if cov == 0 || !self.clip.contains(x, y) {
@@ -337,8 +476,14 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Fill `rect` with an opaque color (ignoring alpha; use [`blend_rect`](Self::blend_rect) for alpha).
+    /// Fill logical `rect` with an opaque color (ignoring alpha; use [`blend_rect`](Self::blend_rect) for alpha).
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let phys = self.to_phys_rect(rect);
+        self.fill_rect_phys(phys, color);
+    }
+
+    /// Fill physical `rect` with an opaque color.
+    pub fn fill_rect_phys(&mut self, rect: Rect, color: Color) {
         let r = rect.intersect(self.clip).intersect(self.bounds());
         if r.is_empty() {
             return;
@@ -353,13 +498,19 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Alpha-blend `rect` using gamma-2.2 linear compositing.
+    /// Alpha-blend logical `rect` using linear-light sRGB compositing.
     pub fn blend_rect(&mut self, rect: Rect, color: Color) {
+        let phys = self.to_phys_rect(rect);
+        self.blend_rect_phys(phys, color);
+    }
+
+    /// Alpha-blend physical `rect` using linear-light sRGB compositing.
+    pub fn blend_rect_phys(&mut self, rect: Rect, color: Color) {
         if color.a == 0 {
             return;
         }
         if color.a == 255 {
-            self.fill_rect(rect, color);
+            self.fill_rect_phys(rect, color);
             return;
         }
         let r = rect.intersect(self.clip).intersect(self.bounds());
@@ -386,12 +537,12 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Blit another [`Canvas`] onto `self` at `(dst_x, dst_y)`, respecting clip and source alpha.
+    /// Blit another [`Canvas`] onto `self` at physical `(dst_x, dst_y)`, respecting clip and source alpha.
     pub fn blit_canvas(&mut self, src: &Canvas<'_>, dst_x: i32, dst_y: i32) {
         self.blit_bgra(src.pixels, src.width, src.height, src.stride, dst_x, dst_y);
     }
 
-    /// Blit a raw `BGRA8888` pixel buffer onto `self` at `(dst_x, dst_y)`.
+    /// Blit a raw `BGRA8888` pixel buffer onto `self` at physical `(dst_x, dst_y)`.
     ///
     /// Fully opaque pixels (`a == 255`) copy directly; semi-transparent pixels blend in
     /// linear light; fully transparent pixels (`a == 0`) are skipped.

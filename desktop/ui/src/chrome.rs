@@ -431,7 +431,7 @@ pub fn draw_dock(
         let initial_byte = app.name.bytes().find(|b| b.is_ascii_alphanumeric()).map(|b| b.to_ascii_uppercase()).unwrap_or(b'A');
         let initial_buf = [initial_byte];
         let initial_str = core::str::from_utf8(&initial_buf).unwrap_or("A");
-        let (tw, th_px) = measure_text(FontFamily::Sans, 12, Weight::SemiBold, initial_str);
+        let (tw, th_px) = atlas.measure_text(FontFamily::Sans, 12, Weight::SemiBold, initial_str);
         let tx = badge.x + ((badge.w as i32 - tw as i32) / 2);
         let ty = badge.y + ((badge.h as i32 - th_px as i32) / 2);
         let glyph_col = if is_focused || is_pressed { th.text_on_accent } else { th.text_primary };
@@ -476,7 +476,7 @@ pub fn draw_dock(
     );
     {
         let mut cc = canvas.with_clip(cr.inset(2));
-        let (hm_w, hm_h) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, state.clock_hm);
+        let (hm_w, hm_h) = atlas.measure_text(FontFamily::Sans, 14, Weight::SemiBold, state.clock_hm);
         let hm_x = cr.x + 8;
         let hm_y = cr.y + ((cr.h as i32 - hm_h as i32) / 2);
         draw_text(&mut cc, atlas, hm_x, hm_y, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, state.clock_hm);
@@ -510,7 +510,7 @@ pub fn draw_dock(
     let net_border = if net_hov || net_prs { th.accent_primary } else { th.divider_hairline };
     draw_pill(canvas, nr, pill_fill, Some(net_border), None);
     fill_circle(canvas, (nr.x + 12) as f32, (nr.y as f32) + (nr.h as f32) * 0.5, 3.0, dot_col);
-    let (_, nh) = measure_text(FontFamily::Sans, 12, Weight::Medium, state.net_label);
+    let (_, nh) = atlas.measure_text(FontFamily::Sans, 12, Weight::Medium, state.net_label);
     let net_budget = nr.w.saturating_sub(28);
     if net_budget > 0 {
         draw_text_truncated(
@@ -604,7 +604,7 @@ pub fn draw_dock(
         let bcy = (sr.y + 8) as f32;
         fill_circle(canvas, bcx, bcy, 7.0, th.accent_primary);
         let count_s = if state.active_grants > 9 { String::from("9+") } else { format!("{}", state.active_grants) };
-        let (cw, ch) = measure_text(FontFamily::Sans, 9, Weight::SemiBold, &count_s);
+        let (cw, ch) = atlas.measure_text(FontFamily::Sans, 9, Weight::SemiBold, &count_s);
         let badge_fg = th.text_on_accent;
         draw_text(
             canvas,
@@ -642,7 +642,7 @@ pub fn draw_dock(
             _ => (Rect::EMPTY, String::new()),
         };
         if !anchor.is_empty() && !tip.is_empty() {
-            let (tw, th_px) = measure_text(FontFamily::Sans, 11, Weight::Medium, &tip);
+            let (tw, th_px) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, &tip);
             let pill_w = tw + 18;
             let pill_h: u32 = 24;
             let max_x = (canvas.width as i32) - (pill_w as i32) - 8;
@@ -839,14 +839,14 @@ pub fn draw_window_header_v2(
     // Title on left (visibly dimmed when unfocused while preserving WCAG AA)
     let title_x = rect.x + 14;
     let title_col = if opts.focused { th.text_primary } else { th.text_secondary };
-    let (tw, th_px) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, opts.title);
+    let (tw, th_px) = atlas.measure_text(FontFamily::Sans, 14, Weight::SemiBold, opts.title);
     let max_title_w = (min_x - title_x - 12).max(24) as u32;
     let title_y = rect.y + ((title_row_h as i32 - th_px as i32) / 2);
     draw_text_truncated(canvas, atlas, title_x, title_y, max_title_w, FontFamily::Sans, 14, Weight::SemiBold, title_col, opts.title);
 
     // Optional capability/status badge beside title
     if let Some((badge_text, is_ok)) = opts.badge {
-        let (bw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, badge_text);
+        let (bw, _) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, badge_text);
         let pill_w = bw + 16;
         let pill_x = title_x + (tw.min(max_title_w) as i32) + 10;
         if pill_x + (pill_w as i32) + 8 <= min_x {
@@ -879,7 +879,7 @@ pub fn draw_window_header_v2(
 
         let mut tx = tab_bar.x + 14;
         for (i, &label) in opts.tabs.iter().enumerate() {
-            let (lw, lh) = measure_text(FontFamily::Sans, 13, Weight::Medium, label);
+            let (lw, lh) = atlas.measure_text(FontFamily::Sans, 13, Weight::Medium, label);
             let tab_w = lw + 12;
             if tx + (tab_w as i32) > tab_bar.right() - 8 {
                 break;
@@ -984,7 +984,7 @@ pub fn draw_command_prism_hits(
     draw_icon(canvas, Icon::Search, Rect::new(input_rect.x + 4, input_rect.y + 10, 20, 20), th.accent_primary);
 
     fill_rounded_rect_bordered(canvas, esc_rect, 6.0, th.surface_elevated, th.divider_hairline, 1.0);
-    let (ew, eh) = measure_text(FontFamily::Sans, 11, Weight::Medium, "Esc");
+    let (ew, eh) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, "Esc");
     draw_text(
         canvas,
         atlas,
@@ -999,7 +999,7 @@ pub fn draw_command_prism_hits(
 
     let text_x = input_rect.x + 34;
     let text_max_w = (input_rect.right() - text_x - 4).max(40) as u32;
-    let (_, qh) = measure_text(FontFamily::Sans, 22, Weight::Regular, "Ag");
+    let (_, qh) = atlas.measure_text(FontFamily::Sans, 22, Weight::Regular, "Ag");
     let text_y = input_rect.y + ((input_rect.h as i32 - qh as i32) / 2);
     if query.is_empty() {
         draw_text_truncated(
@@ -1039,7 +1039,7 @@ pub fn draw_command_prism_hits(
     let mut rows = Vec::new();
     if max_items == 0 {
         let msg = "No matching commands";
-        let (mw, mh) = measure_text(FontFamily::Sans, 13, Weight::Regular, msg);
+        let (mw, mh) = atlas.measure_text(FontFamily::Sans, 13, Weight::Regular, msg);
         let mx = list_rect.x + ((list_rect.w as i32 - mw as i32) / 2).max(12);
         let my = list_rect.y + ((list_rect.h as i32 - mh as i32) / 2);
         draw_text_truncated(
@@ -1097,7 +1097,7 @@ pub fn draw_command_prism_hits(
             let enter_rect = Rect::new(rr.right() - 52, rr.y + 9, 44, 22);
             fill_rounded_rect(canvas, enter_rect, 6.0, th.surface_elevated);
             stroke_rounded_rect(canvas, enter_rect, 6.0, 1.0, th.divider_hairline);
-            let (kw, kh) = measure_text(FontFamily::Sans, 11, Weight::Medium, "Enter");
+            let (kw, kh) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, "Enter");
             draw_text(
                 canvas,
                 atlas,
@@ -1194,7 +1194,7 @@ pub fn draw_cap_popover_scrollable(
     draw_text(canvas, atlas, bounds.x + 38, bounds.y + 12, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, "Active Capabilities");
 
     let count_label = format!("{} active", grants.len());
-    let (cw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &count_label);
+    let (cw, _) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, &count_label);
     let pill_w = cw + 14;
     let pill_r = Rect::new(bounds.right() - 14 - (pill_w as i32), bounds.y + 11, pill_w, 20);
     draw_pill(canvas, pill_r, th.status_ok_tint, None, Some((atlas, &count_label, th.status_ok)));
@@ -1283,7 +1283,7 @@ pub fn draw_cap_popover_scrollable(
             let fg = if hovered { th.text_on_accent } else { th.status_danger };
             let border = if hovered { th.status_danger } else { th.divider_hairline };
             fill_rounded_rect_bordered(&mut clipped, btn_rect, 6.0, fill, border, 1.0);
-            let (rw, rh) = measure_text(FontFamily::Sans, 11, Weight::Medium, "Revoke");
+            let (rw, rh) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, "Revoke");
             draw_text(
                 &mut clipped,
                 atlas,
@@ -1353,7 +1353,7 @@ pub fn draw_audio_popover(
     draw_icon(canvas, icon, Rect::new(panel.x + 14, panel.y + 13, 18, 18), if muted { th.text_muted } else { th.accent_primary });
     draw_text(canvas, atlas, panel.x + 38, panel.y + 13, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, "Audio Output");
 
-    let (vw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &val_label);
+    let (vw, _) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, &val_label);
     let pill_w = vw + 14;
     let pill_r = Rect::new(panel.right() - 14 - (pill_w as i32), panel.y + 12, pill_w, 20);
     let (pf, pfg) = if muted { (th.surface_elevated, th.text_muted) } else { (th.accent_tint, th.accent_primary) };
@@ -1459,7 +1459,7 @@ pub fn draw_clock_popover(
     canvas.blend_rect(Rect::new(panel.x + 1, panel.y + 72, panel.w.saturating_sub(2), 1), th.divider_hairline);
 
     draw_text(canvas, atlas, panel.x + 16, panel.y + 82, FontFamily::Sans, 11, Weight::Medium, th.text_muted, "UPTIME");
-    let (uw, _) = measure_text(FontFamily::Mono, 11, Weight::Regular, uptime_label);
+    let (uw, _) = atlas.measure_text(FontFamily::Mono, 11, Weight::Regular, uptime_label);
     let ux = (panel.right() - 16 - (uw as i32)).max(panel.x + 76);
     draw_text_truncated(
         canvas,
@@ -1519,7 +1519,7 @@ pub fn draw_network_popover(
     fill_circle(canvas, (panel.x + 20) as f32, (panel.y + 22) as f32, 4.0, dot_col);
     draw_text(canvas, atlas, panel.x + 32, panel.y + 13, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, "Network");
 
-    let (sw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, status_text);
+    let (sw, _) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, status_text);
     let pill_w = sw + 14;
     let pill_r = Rect::new(panel.right() - 14 - (pill_w as i32), panel.y + 12, pill_w, 20);
     let (pf, pfg) = if net_up { (th.status_ok_tint, th.status_ok) } else { (th.surface_elevated, th.text_muted) };
@@ -1529,7 +1529,7 @@ pub fn draw_network_popover(
 
     draw_text(canvas, atlas, panel.x + 16, panel.y + 54, FontFamily::Sans, 11, Weight::Medium, th.text_muted, "LINK");
     let link_str = if net_label.is_empty() { "Unavailable" } else { net_label };
-    let (lw, _) = measure_text(FontFamily::Mono, 12, Weight::Regular, link_str);
+    let (lw, _) = atlas.measure_text(FontFamily::Mono, 12, Weight::Regular, link_str);
     let lx = (panel.right() - 16 - (lw as i32)).max(panel.x + 64);
     draw_text_truncated(
         canvas,
@@ -1648,11 +1648,11 @@ pub fn draw_login_card_v3(
     let top_y = (((screen_h as i32) - (total_h as i32)) / 2).max(24);
 
     // 56 px Light Clock + Date above Prism card
-    let (cw, ch) = measure_text(FontFamily::Sans, 56, Weight::Light, clock_hm);
+    let (cw, ch) = atlas.measure_text(FontFamily::Sans, 56, Weight::Light, clock_hm);
     let clock_x = ((screen_w as i32) - (cw as i32)) / 2;
     draw_text(canvas, atlas, clock_x, top_y, FontFamily::Sans, 56, Weight::Light, th.text_primary, clock_hm);
 
-    let (dw, _) = measure_text(FontFamily::Sans, 14, Weight::Regular, date_str);
+    let (dw, _) = atlas.measure_text(FontFamily::Sans, 14, Weight::Regular, date_str);
     let date_x = ((screen_w as i32) - (dw as i32)) / 2;
     draw_text(canvas, atlas, date_x, top_y + (ch as i32) + 4, FontFamily::Sans, 14, Weight::Regular, th.text_secondary, date_str);
     let time_w = cw.max(dw);
@@ -1680,7 +1680,7 @@ pub fn draw_login_card_v3(
     fill_rounded_rect(canvas, emblem_rect, 10.0, th.accent_tint);
     draw_icon(canvas, Icon::Prism, emblem_rect.inset(7), th.accent_primary);
 
-    let (uw, _) = measure_text(FontFamily::Sans, 16, Weight::SemiBold, heading);
+    let (uw, _) = atlas.measure_text(FontFamily::Sans, 16, Weight::SemiBold, heading);
     draw_text_truncated(
         canvas,
         atlas,
@@ -1719,7 +1719,7 @@ pub fn draw_login_card_v3(
     {
         let mut pc = canvas.with_clip(dots_clip);
         if pass_len == 0 {
-            let (_, ph) = measure_text(FontFamily::Sans, 13, Weight::Regular, placeholder);
+            let (_, ph) = atlas.measure_text(FontFamily::Sans, 13, Weight::Regular, placeholder);
             draw_text_truncated(
                 &mut pc,
                 atlas,
@@ -1768,7 +1768,7 @@ pub fn draw_login_card_v3(
     // Reserved error message slot (constant vertical cadence whether Some or None)
     let err_y = pass_input.bottom() + 8;
     if let Some(err) = error_msg {
-        let (ew, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, err);
+        let (ew, _) = atlas.measure_text(FontFamily::Sans, 12, Weight::Medium, err);
         let max_err_w = card.w.saturating_sub(48);
         let ex = card.x + ((card.w as i32 - (ew.min(max_err_w) as i32)) / 2);
         draw_text_truncated(canvas, atlas, ex, err_y, max_err_w, FontFamily::Sans, 12, Weight::Medium, th.status_danger, err);
@@ -1789,7 +1789,7 @@ pub fn draw_login_card_v3(
     } else if ui.hovered_submit && !ui.pressed_submit {
         stroke_rounded_rect(canvas, submit_btn, 8.0, 1.0, th.glass_rim_top);
     }
-    let (sw, sh) = measure_text(FontFamily::Sans, 13, Weight::SemiBold, submit_label);
+    let (sw, sh) = atlas.measure_text(FontFamily::Sans, 13, Weight::SemiBold, submit_label);
     draw_text(
         canvas,
         atlas,
@@ -1809,13 +1809,13 @@ pub fn draw_login_card_v3(
 
     // Measured Boot · TPM2 Verified status pill
     let tpm_text = if tpm_verified { "Measured Boot · TPM2 Verified" } else { "Measured Boot · Unverified" };
-    let (tw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, tpm_text);
+    let (tw, _) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, tpm_text);
     let pill_w = (tw + 28).min(card.w.saturating_sub(32));
     let pill_rect = Rect::new(card.x + ((card.w as i32 - pill_w as i32) / 2), submit_btn.bottom() + 18, pill_w, 24);
     let (p_fill, p_fg) = if tpm_verified { (th.status_ok_tint, th.status_ok) } else { (th.surface_elevated, th.status_warn) };
     draw_pill(canvas, pill_rect, p_fill, None, None);
     fill_circle(canvas, (pill_rect.x + 11) as f32, (pill_rect.y as f32) + 12.0, 3.0, p_fg);
-    let (_, th_p) = measure_text(FontFamily::Sans, 11, Weight::Medium, tpm_text);
+    let (_, th_p) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, tpm_text);
     draw_text_truncated(
         canvas,
         atlas,

@@ -5127,7 +5127,16 @@ fn glass_damage(damage: Rect, glass: &[Rect], halo: i32, bounds: Rect) -> Rect {
 /// Copy `r` of `fb` (row stride `stride` pixels) into `out`, row by row.
 fn save_rect(fb: &[u32], stride: u32, r: Rect, out: &mut Vec<u32>) {
     out.clear();
-    let (s, x0, w) = (stride as usize, r.x as usize, r.w as usize);
+    let (s, x0, w, h) = (stride as usize, r.x as usize, r.w as usize, r.h as usize);
+    let need = w.saturating_mul(h);
+    if out.capacity() < need {
+        // Release the smaller buffer before allocating the exact size so peak heap
+        // never holds both the old and doubled capacities simultaneously.
+        out.shrink_to(0);
+        if out.try_reserve_exact(need).is_err() {
+            return;
+        }
+    }
     for y in r.y..r.bottom() {
         let o = (y as usize) * s + x0;
         if let Some(row) = fb.get(o..o + w) {
