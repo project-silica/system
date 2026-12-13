@@ -2,33 +2,27 @@
 //! zero-idle-wakeup event loop, release-before-grow resizing, and `silica.ui.A11y`
 //! serving, built on [`Surface`].
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
-use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
+use silica_protocols::ui::a11y::Action as A11yAction;
 use silica_protocols::ui::compositor::SurfaceRole;
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::{Cursor, Tile};
-use silica_rt::ipc::Listener;
-use silica_rt::mem::OwnedObject;
-use silica_rt::sys::{ObjectType, Wait};
+use silica_rt::sys::{self, Wait};
 use silica_rt::{ProcessInfo, slots};
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_DISMISS, ACTION_FOCUS, Role, STATE_FOCUSED};
 use silica_ui::chrome::{
     WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2, graft_header_a11y,
 };
-use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{Theme, ThemeKind, theme};
 
 use crate::Surface;
 use crate::grants::Grants;
-use crate::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
 pub use crate::surface::{HeaderControl, next_expand_tile, next_split_tile};
 pub use crate::surface::{MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, surface_frame_bits, tile_from_configure_flags};
-use silica_idl_rt::CapList;
-use silica_rt::ipc::Handle;
+use crate::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
 
 /// Minimum supported surface width in logical pixels.
 pub const MIN_SURFACE_WIDTH: u32 = 240;
@@ -272,17 +266,11 @@ impl<'a> RenderCtx<'a> {
         if matches!(self.tile, Tile::Floating) { WINDOW_CORNER_RADIUS } else { 0.0 }
     }
 
-    /// Clear the surface to transparent and fill the window body
-    /// with the active theme's `surface_primary` background.
+    /// Fill the window body with the active theme's `surface_primary` background
+    /// (outer 16 px rounded corners and border rim are owned by the compositor).
     pub fn clear_window_surface(&mut self) {
-        self.canvas.pixels.fill(0);
         let full = Rect::new(0, 0, self.width, self.height);
-        let r = self.corner_radius();
-        if r == 0.0 {
-            self.canvas.fill_rect(full, self.theme.surface_primary);
-        } else {
-            fill_rounded_rect(&mut self.canvas, full, r, self.theme.surface_primary);
-        }
+        self.canvas.fill_rect(full, self.theme.surface_primary);
     }
 
     /// Draw Silica's translucent rounded frosted-glass window header with
@@ -309,18 +297,15 @@ impl<'a> RenderCtx<'a> {
         if hdr_rect.is_empty() {
             return WindowHeaderHits::default();
         }
-        let r = self.corner_radius();
         let maximized_or_tiled = !matches!(self.tile, Tile::Floating);
 
-        // Pre-tint the top region so the optical glass panel meets WCAG AA
-        // contrast in both Daylight Quartz and Dark Prism.
-        {
-            let mut hdr_clip = self.canvas.with_clip(hdr_rect);
-            if r == 0.0 {
-                hdr_clip.fill_rect(hdr_rect, self.theme.canvas_bg_mid);
-            } else {
-                let extended_top = Rect::new(0, 0, self.width, hh.saturating_add(12));
-                fill_rounded_rect(&mut hdr_clip, extended_top, r, self.theme.canvas_bg_mid);
+        // Leave the header transparent so the compositor's `MaterialService` renders
+        // live linear-light `MaterialKind::Toolbar` glass behind the controls and title.
+        for y in hdr_rect.y..hdr_rect.bottom() {
+            let off = (y as usize) * (self.canvas.stride as usize) + (hdr_rect.x as usize);
+            let w = hdr_rect.w as usize;
+            if let Some(row) = self.canvas.pixels.get_mut(off..off + w) {
+                row.fill(0);
             }
         }
 
@@ -346,16 +331,8 @@ impl<'a> RenderCtx<'a> {
         hits
     }
 
-    /// Stroke the crisp 1 px outer hairline border around the entire floating window.
-    pub fn draw_window_border(&mut self) {
-        let r = self.corner_radius();
-        if r == 0.0 {
-            return;
-        }
-        let full = Rect::new(0, 0, self.width, self.height);
-        let border = if self.focused { self.theme.accent_primary.with_alpha(150) } else { self.theme.divider_hairline };
-        stroke_rounded_rect(&mut self.canvas, full, r, 1.0, border);
-    }
+    /// No-op: the compositor owns the 16 px rounded corners and 1 px specular rim/border.
+    pub fn draw_window_border(&mut self) {}
 }
 
 /// Event context passed to [`App::on_event`] and [`App::on_a11y_action`].
@@ -515,7 +492,6 @@ pub struct AppWindow {
     config: WindowConfig,
     grants: Grants,
     surface: Surface,
-    a11y_endpoint: OwnedObject,
     atlas: GlyphAtlas,
     a11y: A11yTree,
     header_hits: WindowHeaderHits,
@@ -546,7 +522,6 @@ impl AppWindow {
 
     fn open_inner(config: WindowConfig, grants: Grants, initial_dark: bool) -> Result<Self, WindowError> {
         let compositor = grants.compositor_client().ok_or(WindowError::NoCompositorGrant)?;
-        let a11y_endpoint = OwnedObject::new(ObjectType::Endpoint, 0).map_err(|_| WindowError::EndpointAllocFailed)?;
         let spec = SurfaceSpec {
             title: config.title.clone(),
             role: config.role,
@@ -560,7 +535,6 @@ impl AppWindow {
             config,
             grants,
             surface,
-            a11y_endpoint,
             atlas: GlyphAtlas::with_capacity(256),
             a11y: A11yTree::new(),
             header_hits: WindowHeaderHits::default(),
@@ -594,26 +568,10 @@ impl AppWindow {
     /// receives `silica_rt::END`. Returns the process exit code (`0` on clean exit).
     pub fn run<A: App>(mut self, app: &mut A) -> i64 {
         self.connect(app);
-        let a11y_cap = self.a11y_endpoint.cap();
-        let mut listener = Box::new(Listener::new(a11y_cap));
 
         while !self.should_exit {
-            match listener.recv_listening(slots::EVENTS, Wait::Forever) {
-                Ok(msg) => {
-                    if let Some(bits) = msg.signals() {
-                        self.handle_signals(bits, app);
-                        continue;
-                    }
-                    let mut follow_up = HeaderAction::None;
-                    listener.answer(&msg, |req, caps, reply, reply_caps| {
-                        let (len, act) = self.answer_a11y(req, caps, reply, reply_caps, app);
-                        follow_up = act;
-                        len
-                    });
-                    if self.apply_header_action(follow_up) && !self.should_exit {
-                        self.render_and_present(app);
-                    }
-                }
+            match sys::recv(slots::EVENTS, Wait::Forever) {
+                Ok(msg) => self.handle_signals(msg.badge, app),
                 Err(_) => return 1,
             }
         }
@@ -622,7 +580,7 @@ impl AppWindow {
 
     /// Create the surface (if the compositor grant is live) and paint the first frame.
     fn connect<A: App>(&mut self, app: &mut A) {
-        if self.grants.compositor().is_some_and(Grants::is_alive) && self.surface.connect(Some(self.a11y_endpoint.cap())) {
+        if self.grants.compositor().is_some_and(Grants::is_alive) && self.surface.connect() {
             self.render_and_present(app);
         }
     }
@@ -675,6 +633,7 @@ impl AppWindow {
         }
 
         app.build_a11y(&mut self.a11y, window_a11y_id);
+        let _ = self.surface.push_a11y_tree(&self.a11y);
 
         // A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
         self.surface.present(&[]);
@@ -710,6 +669,12 @@ impl AppWindow {
                 self.apply_header_action(HeaderAction::Close);
                 break;
             }
+            if let UiEvent::A11yPerform { node_id, action } = ev {
+                let act = A11yAction::from_raw(action);
+                let follow = self.handle_a11y_perform(node_id, act, app);
+                dirty |= self.apply_header_action(follow);
+                continue;
+            }
 
             // First check built-in header controls (`minimize` / `split` / `expand` / `close`).
             let hdr_act = self.header_state.handle_event(ev, &self.header_hits);
@@ -732,17 +697,20 @@ impl AppWindow {
         }
     }
 
-    fn answer_a11y<A: App>(
-        &mut self,
-        request: &[u8],
-        caps: CapList<Handle>,
-        reply: &mut [u8],
-        reply_caps: &mut CapList<Handle>,
-        app: &mut A,
-    ) -> (usize, HeaderAction) {
-        let mut server = WindowA11y { win: self, app, follow_up: HeaderAction::None };
-        let len = answer_a11y(request, caps, reply, reply_caps, &mut server);
-        (len, server.follow_up)
+    fn handle_a11y_perform<A: App>(&mut self, node_id: u32, action: A11yAction, app: &mut A) -> HeaderAction {
+        if self.a11y.find(node_id).is_none() {
+            return HeaderAction::None;
+        }
+        let (handled, requests) = match classify_a11y_action(node_id, action, &self.header_hits.a11y, self.window_a11y_id) {
+            A11yDispatch::Header(act) => return act,
+            A11yDispatch::Focus => {
+                self.a11y.set_focus(Some(node_id));
+                let (_, requests) = self.with_event_ctx(|ctx| app.on_a11y_action(node_id, A11yAction::Focus, ctx));
+                (true, requests)
+            }
+            A11yDispatch::App => self.with_event_ctx(|ctx| app.on_a11y_action(node_id, action, ctx)),
+        };
+        if !handled || self.apply_requests(requests) { HeaderAction::None } else { HeaderAction::Redraw }
     }
 
     fn handle_signals<A: App>(&mut self, bits: u64, app: &mut A) {
@@ -807,42 +775,6 @@ impl AppWindow {
             self.apply_header_action(HeaderAction::Close);
         }
         requests.close
-    }
-}
-
-/// [`AppWindow`]'s `silica.ui.A11y` side: window controls are the SDK's,
-/// everything else is the application's.
-struct WindowA11y<'a, A: App> {
-    win: &'a mut AppWindow,
-    app: &'a mut A,
-    follow_up: HeaderAction,
-}
-
-impl<A: App> A11yServer for WindowA11y<'_, A> {
-    fn tree(&self) -> &A11yTree {
-        &self.win.a11y
-    }
-
-    fn perform(&mut self, node_id: u32, action: A11yAction) -> Result<(), A11yError> {
-        let win = &mut *self.win;
-        let app = &mut *self.app;
-        let (handled, requests) = match classify_a11y_action(node_id, action, &win.header_hits.a11y, win.window_a11y_id) {
-            A11yDispatch::Header(act) => {
-                self.follow_up = act;
-                return Ok(());
-            }
-            A11yDispatch::Focus => {
-                win.a11y.set_focus(Some(node_id));
-                let (_, requests) = win.with_event_ctx(|ctx| app.on_a11y_action(node_id, A11yAction::Focus, ctx));
-                (true, requests)
-            }
-            A11yDispatch::App => win.with_event_ctx(|ctx| app.on_a11y_action(node_id, action, ctx)),
-        };
-        if !handled {
-            return Err(A11yError::UnsupportedAction);
-        }
-        self.follow_up = if win.apply_requests(requests) { HeaderAction::None } else { HeaderAction::Redraw };
-        Ok(())
     }
 }
 

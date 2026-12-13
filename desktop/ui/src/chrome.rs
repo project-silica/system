@@ -771,18 +771,13 @@ pub fn draw_window_header_v2(
         return hits;
     }
 
-    // If the caller left the header transparent (`alpha == 0`, intending compositor-backed
-    // optical glass via `set_glass_regions`), skip the local blur pass so the compositor's
-    // live backdrop blur shows through instead of blurring transparent black into opaque gray.
+    // Optical glass blur and outer 16 px window corner clipping are owned exclusively by
+    // the compositor's material service (`Surface::set_regions`). Clients leave the header
+    // transparent (`alpha == 0`) for live backdrop glass; on opaque host-preview canvases,
+    // fill with the crisp elevated surface token without running any client-side blur.
     let mid_alpha = canvas.get_pixel(rect.x + (rect.w as i32) / 2, rect.y + (rect.h as i32) / 2).map_or(255, |px| px >> 24);
     if mid_alpha > 0 {
-        let corner_r: u32 = if opts.maximized_or_tiled { 0 } else { 12 };
-        // Extend the rounded panel past the bottom while clipping to `rect` so floating
-        // headers have sculpted top corners and a flush square bottom edge meeting the body,
-        // without drawing a duplicate outer border that conflicts with the window frame.
-        let mut hdr_canvas = canvas.with_clip(rect);
-        let extended = Rect::new(rect.x, rect.y, rect.w, rect.h.saturating_add(corner_r));
-        draw_glass_panel(&mut hdr_canvas, extended, corner_r, th, false);
+        canvas.fill_rect(rect, th.surface_elevated);
     }
     // Bottom hairline separating header from content surface.
     canvas.blend_rect(Rect::new(rect.x + 1, rect.bottom() - 1, rect.w.saturating_sub(2), 1), th.divider_hairline);

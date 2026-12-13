@@ -115,6 +115,7 @@ pub mod mem;
 pub use silica_shm::mmio;
 pub mod random;
 pub use silica_shm::ring;
+pub use silica_shm::seqlock;
 pub mod text;
 pub mod thread;
 pub mod time;

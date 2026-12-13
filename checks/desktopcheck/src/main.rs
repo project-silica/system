@@ -691,7 +691,7 @@ fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, 
     // Draw into the front buffer (not shown) and make the compositor
     // recomposite the window: nothing of it may appear.
     fill_frame(&front, GREEN);
-    surf.set_glass_regions(Array::new(&[])).map_err(|e| format!("set_glass_regions: {e:?}"))?;
+    surf.set_regions(Array::new(&[]), Array::new(&[]), Array::new(&[])).map_err(|e| format!("set_regions: {e:?}"))?;
     let green = count_px(comp, primary.id, &capture, GREEN)?;
     if green != 0 {
         return Err(format!("{green} pixels of the buffer being drawn reached the screen"));

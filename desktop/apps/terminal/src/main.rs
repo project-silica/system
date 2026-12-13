@@ -14,7 +14,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -25,15 +24,14 @@ use ::terminal::{
 use silica_idl_rt::{CallError, TransportError};
 use silica_protocols::session::manager as session_mgr;
 use silica_protocols::system::manager as system_mgr;
-use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
+use silica_protocols::ui::a11y::Action as A11yAction;
 use silica_protocols::ui::compositor::SurfaceRole;
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::Tile;
-use silica_rt::ipc::{Channel, Handle, Listener};
-use silica_rt::mem::OwnedObject;
+use silica_rt::ipc::{Channel, Handle};
 use silica_rt::sys::{self, Cap, ObjectType, Wait};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_sdk::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
+use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
 use silica_sdk::{HeaderControl, SLOT_COMPOSITOR, SLOT_SESSION, SLOT_SYSTEM, Surface};
 use silica_ui::a11y::A11yTree;
 use silica_ui::chrome::WindowHeaderHits;
@@ -157,7 +155,6 @@ impl TelemetryProvider for LiveTelemetry {
 
 /// Complete runtime state of the `terminal` application process.
 struct TerminalApp {
-    a11y_endpoint: OwnedObject,
     telemetry: LiveTelemetry,
     terminal: TerminalState,
     surface: Surface,
@@ -170,7 +167,7 @@ struct TerminalApp {
 }
 
 impl TerminalApp {
-    fn new(a11y_endpoint: OwnedObject, initial_dark: bool) -> Self {
+    fn new(initial_dark: bool) -> Self {
         let mut telemetry = LiveTelemetry::new();
         let mut terminal = TerminalState::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
         if let Ok(st) = telemetry.session_status() {
@@ -186,7 +183,6 @@ impl TerminalApp {
         let mut surface = Surface::on(COMPOSITOR, spec, DEFAULT_WIDTH, DEFAULT_HEIGHT);
         surface.set_initial_dark_theme(initial_dark);
         Self {
-            a11y_endpoint,
             telemetry,
             terminal,
             surface,
@@ -201,7 +197,7 @@ impl TerminalApp {
     /// Create (or recreate after a compositor restart) the surface and paint,
     /// keeping all terminal history, scrollback, and input.
     fn connect_surface(&mut self) {
-        if !endpoint_alive(COMPOSITOR) || !self.surface.connect(Some(self.a11y_endpoint.cap())) {
+        if !endpoint_alive(COMPOSITOR) || !self.surface.connect() {
             return;
         }
         self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
@@ -237,6 +233,7 @@ impl TerminalApp {
             return;
         };
         self.hits = self.terminal.render(&mut canvas, &mut self.atlas, kind, focused, &mut self.a11y);
+        let _ = self.surface.push_a11y_tree(&self.a11y);
         self.surface.present(&[]);
     }
 
@@ -296,6 +293,15 @@ impl TerminalApp {
                     let action = self.terminal.handle_ui_event(ev, &hits, &mut self.telemetry);
                     dirty |= self.apply_action(action);
                 }
+                UiEvent::A11yPerform { node_id, action } => {
+                    let act = A11yAction::from_raw(action);
+                    if let Ok(ta) = self.terminal.perform_a11y(node_id, act, &self.hits) {
+                        if act == A11yAction::Focus {
+                            self.a11y.set_focus(Some(node_id));
+                        }
+                        dirty |= self.apply_action(ta);
+                    }
+                }
                 other => {
                     let hits = self.hits.clone();
                     let action = self.terminal.handle_ui_event(other, &hits, &mut self.telemetry);
@@ -326,47 +332,17 @@ impl TerminalApp {
     }
 }
 
-impl A11yServer for TerminalApp {
-    fn tree(&self) -> &A11yTree {
-        &self.a11y
-    }
-
-    fn perform(&mut self, node: u32, action: A11yAction) -> Result<(), A11yError> {
-        let act = self.terminal.perform_a11y(node, action, &self.hits)?;
-        if action == A11yAction::Focus {
-            self.a11y.set_focus(Some(node));
-        }
-        if self.apply_action(act) && !self.should_exit {
-            self.render_and_present();
-        }
-        Ok(())
-    }
-}
-
 fn main(info: &'static ProcessInfo) -> i64 {
-    let Ok(a11y_endpoint) = OwnedObject::new(ObjectType::Endpoint, 0) else {
-        println!("ERROR: terminal: failed to create A11y endpoint");
-        return 1;
-    };
-    let a11y_cap = a11y_endpoint.cap();
     let initial_dark = info.args[0] != 0;
 
-    let mut app = TerminalApp::new(a11y_endpoint, initial_dark);
+    let mut app = TerminalApp::new(initial_dark);
     app.connect_surface();
 
-    // Heap-allocate Listener (16 KiB request/reply buffers) to keep thread stack lean.
-    let mut listener = Box::new(Listener::new(a11y_cap));
     while !app.should_exit {
-        match listener.recv_listening(slots::EVENTS, Wait::Forever) {
-            Ok(msg) => {
-                if let Some(bits) = msg.signals() {
-                    app.handle_signals(bits);
-                    continue;
-                }
-                listener.answer(&msg, |req, caps, reply, reply_caps| answer_a11y(req, caps, reply, reply_caps, &mut app));
-            }
+        match sys::recv(slots::EVENTS, Wait::Forever) {
+            Ok(msg) => app.handle_signals(msg.badge),
             Err(_) => {
-                println!("ERROR: terminal: A11y event loop lost endpoint");
+                println!("ERROR: terminal: events notification closed");
                 return 1;
             }
         }

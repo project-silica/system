@@ -14,16 +14,18 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use silica_idl_rt::{Array, CallError, CapList, Capability, Header, Status, TransportError, encode_error_reply, refusal, status_reply};
-use silica_protocols::paging::PART_BYTES;
-use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError};
+use silica_idl_rt::{Array, CallError, TransportError};
 use silica_protocols::ui::compositor::{self, SurfaceRole};
-use silica_protocols::ui::events::{CONFIGURE_DARK, CONFIGURE_FOCUSED, EVENT_RING_VERSION, RECORD_SIZE, UiEvent, configure_tile};
-use silica_protocols::ui::surface::{self, Cursor, Rect as WireRect, Tile};
+use silica_protocols::ui::events::{
+    CONFIGURE_CLOSED, CONFIGURE_DARK, CONFIGURE_FOCUSED, EVENT_RING_VERSION, RECORD_SIZE, STATE_SLOT_OFFSET, STATE_SLOT_WORDS,
+    SurfaceState, UiEvent, configure_tile,
+};
+use silica_protocols::ui::surface::{self, Cursor, MaterialKind, MaterialRegion, Rect as WireRect, Tile};
 use silica_shm::ring;
+use silica_shm::seqlock::SeqSlotReader;
 
 use crate::platform::{Grant, Platform};
-use silica_ui::a11y::A11yTree;
+use silica_ui::a11y::{A11yTree, encode_a11y_frame};
 use silica_ui::gamma::Canvas;
 
 /// Largest surface width the compositor configures or accepts, in pixels.
@@ -67,6 +69,7 @@ pub const fn tile_from_configure_flags(flags: u32) -> Tile {
         3 => Tile::Right,
         4 => Tile::Maximized,
         5 => Tile::Minimized,
+        6 => Tile::Fullscreen,
         _ => Tile::Floating,
     }
 }
@@ -260,19 +263,14 @@ impl<P: Platform> PixelBuffers<P> {
 struct Conn<P: Platform> {
     surface: surface::Client<P::Chan, P::Handle>,
     pixels: PixelBuffers<P>,
-    /// Kept alive for the lifetime of `events`.
+    /// Kept alive for the lifetime of `events` and `state_slot`.
     _event_ring_mem: P::Shared,
     events: ring::Consumer<RECORD_SIZE>,
-    /// Revocable gate in front of the application's `silica.ui.A11y` endpoint.
-    a11y_gate: Option<P::Handle>,
-}
-
-impl<P: Platform> Drop for Conn<P> {
-    fn drop(&mut self) {
-        if let Some(gate) = self.a11y_gate.take() {
-            P::revoke(&gate);
-        }
-    }
+    /// Seqlock reader for level-triggered `SurfaceState` at `STATE_SLOT_OFFSET` in `_event_ring_mem`.
+    state_slot: SeqSlotReader<STATE_SLOT_WORDS>,
+    /// Reusable shared frame for push-model `Surface::set_a11y_tree`.
+    a11y_frame: Option<(P::Shared, u8)>,
+    last_a11y_gen: u64,
 }
 
 /// One `silica.ui.Surface`, its lent frames, and the state the compositor
@@ -282,11 +280,11 @@ pub struct Surface<P: Platform> {
     make_surface_channel: fn(P::Handle) -> P::Chan,
     event_signal: u64,
     spec: SurfaceSpec,
-    glass_regions: Option<Vec<WireRect>>,
+    drag_regions: Vec<WireRect>,
+    control_regions: Vec<WireRect>,
+    material_regions: Option<Vec<MaterialRegion>>,
     conn: Option<Conn<P>>,
     lost: Option<Lost>,
-    /// The application's `silica.ui.A11y` endpoint and badge the last `connect` was given.
-    a11y: Option<(P::Cap, u64)>,
     width: u32,
     height: u32,
     scale_pct: u32,
@@ -299,6 +297,7 @@ pub struct Surface<P: Platform> {
     presented: u64,
     focused: bool,
     dark_theme: bool,
+    accent: u8,
     tile: Tile,
     cursor: Cursor,
 }
@@ -325,10 +324,11 @@ impl<P: Platform> Surface<P> {
             make_surface_channel,
             event_signal: SIG_SURFACE_EVENTS,
             spec,
-            glass_regions: None,
+            drag_regions: Vec::new(),
+            control_regions: Vec::new(),
+            material_regions: None,
             conn: None,
             lost: None,
-            a11y: None,
             width: 0,
             height: 0,
             scale_pct: 100,
@@ -337,6 +337,7 @@ impl<P: Platform> Surface<P> {
             presented: 0,
             focused: true,
             dark_theme: false,
+            accent: 0,
             tile: Tile::Floating,
             cursor: Cursor::Default,
         };
@@ -430,6 +431,11 @@ impl<P: Platform> Surface<P> {
         self.dark_theme
     }
 
+    /// Current system accent palette index (`0..=7`) published in the seqlock state slot.
+    pub const fn accent(&self) -> u8 {
+        self.accent
+    }
+
     /// Current tile state.
     pub const fn tile(&self) -> Tile {
         self.tile
@@ -469,26 +475,17 @@ impl<P: Platform> Surface<P> {
     }
 
     /// Create the surface (dropping any old one), lend the event ring and
-    /// pixel buffers at the configured size, declare the glass strip, and
-    /// register `a11y` (an endpoint the caller serves) behind a gate that is
-    /// revoked when this connection ends. Returns `false` if the compositor
-    /// refused or is gone.
-    pub fn connect(&mut self, a11y: Option<P::Cap>) -> bool {
-        self.connect_badged(a11y.map(|ep| (ep, 0)))
-    }
-
-    /// Like [`Surface::connect`], but badges the derived `silica.ui.A11y` capability
-    /// with `badge` (for services multiplexing multiple protocols on one endpoint).
-    pub fn connect_badged(&mut self, a11y: Option<(P::Cap, u64)>) -> bool {
+    /// pixel buffers at the configured size, and declare the material/drag/control regions.
+    /// Returns `false` if the compositor refused or is gone.
+    pub fn connect(&mut self) -> bool {
         self.conn = None;
-        self.a11y = a11y;
         P::trim();
         let (w, h) = (self.width, self.height);
         let (min_w, min_h) = (self.spec.min_width.min(MAX_SURFACE_WIDTH), self.spec.min_height.min(MAX_SURFACE_HEIGHT));
         let (title, role) = (&self.spec.title, self.spec.role);
 
         // The event ring is lent with the window, so the window exists only
-        // while this client does; its first `Configure` is in the ring
+        // while this client does; its first `Configure` is in the seqlock & ring
         // before the reply and sizes the pixel buffers, allocated once.
         let Some(event_ring_mem) = P::shared(12) else { return false };
         let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
@@ -501,17 +498,26 @@ impl<P: Platform> Surface<P> {
             }
         };
         let mut surf = surface::Client::<P::Chan, P::Handle>::from((self.make_surface_channel)(created.surface));
-        let Some(mut events) = ring::Consumer::<RECORD_SIZE>::new(P::region(&event_ring_mem), UI_EVENT_RING_CAP) else { return false };
-        let Some(UiEvent::Configure { width: cw, height: chh, flags, serial, scale_pct }) =
-            events.pop().ok().flatten().and_then(|raw| UiEvent::decode(&raw))
-        else {
+        let ring_region = P::region(&event_ring_mem);
+        let Some(mut events) = ring::Consumer::<RECORD_SIZE>::new(ring_region, UI_EVENT_RING_CAP) else { return false };
+        let Some(state_slot) = SeqSlotReader::<STATE_SLOT_WORDS>::new(ring_region, STATE_SLOT_OFFSET) else { return false };
+
+        // Read initial configure from the seqlock slot (falling back to the initial ring Configure).
+        let ring_init = events.pop().ok().flatten().and_then(|raw| UiEvent::decode(&raw));
+        let init_state = state_slot.read().and_then(|(_, w)| SurfaceState::decode_words(&w)).filter(|s| s.serial != 0);
+        let (cw, chh, flags, serial, scale_pct, accent) = if let Some(st) = init_state {
+            (st.width, st.height, st.flags, st.serial, st.scale_pct, st.accent)
+        } else if let Some(UiEvent::Configure { width: cw, height: chh, flags, serial, scale_pct }) = ring_init {
+            (cw, chh, flags, u64::from(serial), scale_pct, 0)
+        } else {
             return false;
         };
-        let serial = u64::from(serial);
+
         (self.applied, self.drawing_for, self.presented) = (serial, serial, 0);
         self.scale_pct = u32::from(scale_pct).clamp(100, 400);
         self.focused = flags & CONFIGURE_FOCUSED != 0;
         self.dark_theme = flags & CONFIGURE_DARK != 0;
+        self.accent = accent;
         self.tile = tile_from_configure_flags(flags);
         let (w, h) = if cw > 0 && chh > 0 { Self::clamp(cw, chh) } else { (w, h) };
         let _ = events.sleep();
@@ -521,63 +527,112 @@ impl<P: Platform> Surface<P> {
             return false;
         }
 
-        let a11y_gate = a11y.and_then(|(ep, _)| P::derive(ep, Grant::Call, 0));
-        if let (Some((_, badge)), Some(gate)) = (a11y, a11y_gate.as_ref())
-            && let Some(a11y_cap) = P::derive(P::cap(gate), Grant::Call, badge)
-        {
-            let _ = surf.set_a11y(a11y_cap);
-        }
-
-        self.conn = Some(Conn { surface: surf, pixels, _event_ring_mem: event_ring_mem, events, a11y_gate });
+        self.conn =
+            Some(Conn { surface: surf, pixels, _event_ring_mem: event_ring_mem, events, state_slot, a11y_frame: None, last_a11y_gen: 0 });
         self.lost = None;
         self.width = w;
         self.height = h;
         self.cursor = Cursor::Default;
-        self.apply_glass();
+        self.apply_regions();
         self.conn.is_some()
     }
 
-    fn apply_glass(&mut self) {
-        if let Some(regions) = self.glass_regions.as_ref() {
-            let regions = regions.clone();
-            let Some(conn) = self.conn.as_mut() else { return };
-            let r = conn.surface.set_glass_regions(Array::new(&regions));
-            self.note(r);
+    fn apply_regions(&mut self) {
+        let drag = self.drag_regions.clone();
+        let controls = self.control_regions.clone();
+        let material = if let Some(explicit) = self.material_regions.as_ref() {
+            explicit.clone()
+        } else {
+            let hh = self.spec.glass_height.min(self.height);
+            if hh == 0 {
+                Vec::new()
+            } else {
+                alloc::vec![MaterialRegion { x: 0, y: 0, width: self.width, height: hh, radius: 16, kind: MaterialKind::Toolbar }]
+            }
+        };
+        if drag.is_empty() && controls.is_empty() && material.is_empty() && self.material_regions.is_none() {
             return;
         }
-        let hh = self.spec.glass_height.min(self.height);
-        if hh == 0 {
-            return;
-        }
-        let glass = [WireRect { x: 0, y: 0, width: self.width, height: hh }];
         let Some(conn) = self.conn.as_mut() else { return };
-        let r = conn.surface.set_glass_regions(Array::new(&glass));
+        let r = conn.surface.set_regions(Array::new(&drag), Array::new(&controls), Array::new(&material));
         self.note(r);
     }
 
-    /// Change the frosted-glass strip height (clears custom regions set via [`Self::set_glass_regions`]).
+    /// Declare surface-local drag, client control, and optical material regions (`Surface::set_regions @15`).
+    pub fn set_regions(&mut self, drag: &[WireRect], controls: &[WireRect], material: &[MaterialRegion]) {
+        if self.drag_regions.as_slice() == drag
+            && self.control_regions.as_slice() == controls
+            && self.material_regions.as_deref() == Some(material)
+        {
+            return;
+        }
+        self.drag_regions = drag.to_vec();
+        self.control_regions = controls.to_vec();
+        self.material_regions = Some(material.to_vec());
+        self.apply_regions();
+    }
+
+    /// Change the frosted-glass strip height (clears custom material regions set via [`Self::set_glass_regions`]).
     pub fn set_glass_height(&mut self, height: u32) {
-        if self.spec.glass_height != height || self.glass_regions.is_some() {
-            self.glass_regions = None;
+        if self.spec.glass_height != height || self.material_regions.is_some() {
+            self.material_regions = None;
             self.spec.glass_height = height;
-            if height == 0 {
+            if height == 0 && self.drag_regions.is_empty() && self.control_regions.is_empty() {
                 if let Some(conn) = self.conn.as_mut() {
-                    let r = conn.surface.set_glass_regions(Array::new(&[]));
+                    let r = conn.surface.set_regions(Array::new(&[]), Array::new(&[]), Array::new(&[]));
                     self.note(r);
                 }
             } else {
-                self.apply_glass();
+                self.apply_regions();
             }
         }
     }
 
     /// Declare explicit surface-local frosted-glass backdrop rectangles (empty disables glass).
     pub fn set_glass_regions(&mut self, regions: &[WireRect]) {
-        if self.glass_regions.as_deref() == Some(regions) {
+        let mats: Vec<MaterialRegion> = regions
+            .iter()
+            .map(|r| MaterialRegion { x: r.x, y: r.y, width: r.width, height: r.height, radius: 16, kind: MaterialKind::Toolbar })
+            .collect();
+        if self.material_regions.as_deref() == Some(mats.as_slice()) {
             return;
         }
-        self.glass_regions = Some(regions.to_vec());
-        self.apply_glass();
+        self.material_regions = Some(mats);
+        self.apply_regions();
+    }
+
+    /// Push the current frame's accessibility tree to the compositor via `Surface::set_a11y_tree @16`.
+    /// Uses one reusable client-owned read-only lent frame; skips redundant pushes for unchanged generations.
+    pub fn push_a11y_tree(&mut self, tree: &A11yTree) -> bool {
+        let generation = tree.generation();
+        let Some(conn) = self.conn.as_mut() else { return false };
+        if generation != 0 && generation == conn.last_a11y_gen {
+            return true;
+        }
+        let encoded = encode_a11y_frame(tree.nodes(), 64 * 1024);
+        if encoded.len() > 64 * 1024 {
+            return false;
+        }
+        let need_bits = encoded.len().max(4096).next_power_of_two().trailing_zeros().max(12) as u8;
+        let need_alloc = conn.a11y_frame.as_ref().is_none_or(|(_, bits)| *bits < need_bits);
+        if need_alloc {
+            conn.a11y_frame = None;
+            let Some(shm) = P::shared(need_bits) else { return false };
+            conn.a11y_frame = Some((shm, need_bits));
+        }
+        let Some((shm, _)) = conn.a11y_frame.as_ref() else { return false };
+        P::region(shm).write_bytes(0, &encoded);
+        let Some(cap) = P::lend_shared_ro(shm) else { return false };
+        let next_gen = if generation == 0 { conn.last_a11y_gen.saturating_add(1) } else { generation };
+        let r = conn.surface.set_a11y_tree(cap, encoded.len() as u32, next_gen);
+        if self.note(r).is_some() {
+            if let Some(conn) = self.conn.as_mut() {
+                conn.last_a11y_gen = next_gen;
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Follow a configure: acknowledge it and lend buffers at its size. When
@@ -616,8 +671,7 @@ impl<P: Platform> Surface<P> {
                     // beyond repair, not the compositor gone. A new one is made at
                     // the configured size, so the window comes back.
                     (self.width, self.height) = (w, h);
-                    let a11y = self.a11y;
-                    if !self.connect_badged(a11y) {
+                    if !self.connect() {
                         self.drop_conn(Lost::PeerGone);
                     }
                     return self.is_connected();
@@ -626,15 +680,16 @@ impl<P: Platform> Surface<P> {
             return false;
         }
         (self.width, self.height) = (w, h);
-        self.apply_glass();
+        self.apply_regions();
         self.is_connected()
     }
 
-    /// Drain the event ring into `out`, applying each configure (size, focus,
-    /// theme, tile, scale) to this surface first. A `Configure` is passed on with the size actually
-    /// attached, so the application lays out for the pixels it draws into.
+    /// Drain the event ring into `out` and read the level-triggered seqlock `SurfaceState`
+    /// slot, applying each configure (size, focus, theme, accent, tile, scale) to this surface
+    /// first. A `Configure` is passed on with the size actually attached.
     pub fn poll_events(&mut self, out: &mut Vec<UiEvent>) {
         let start = out.len();
+        let mut slot_state: Option<SurfaceState> = None;
         if let Some(conn) = self.conn.as_mut() {
             loop {
                 match conn.events.pop() {
@@ -651,21 +706,63 @@ impl<P: Platform> Surface<P> {
                     Err(_) => conn.events.skip(),
                 }
             }
+            slot_state = conn.state_slot.read().and_then(|(_, w)| SurfaceState::decode_words(&w)).filter(|s| s.serial != 0);
         }
+        let mut saw_configure = false;
+        let mut saw_close = false;
         for ev in &mut out[start..] {
-            if let UiEvent::Configure { width, height, flags, serial, scale_pct } = *ev {
-                self.focused = flags & CONFIGURE_FOCUSED != 0;
-                self.dark_theme = flags & CONFIGURE_DARK != 0;
-                self.tile = tile_from_configure_flags(flags);
-                self.scale_pct = u32::from(scale_pct).clamp(100, 400);
-                self.applied = u64::from(serial);
-                if width > 0 && height > 0 {
-                    self.apply_configure(width, height, serial);
+            match *ev {
+                UiEvent::Configure { width, height, flags, serial, scale_pct } => {
+                    saw_configure = true;
+                    self.focused = flags & CONFIGURE_FOCUSED != 0;
+                    self.dark_theme = flags & CONFIGURE_DARK != 0;
+                    self.tile = tile_from_configure_flags(flags);
+                    self.scale_pct = u32::from(scale_pct).clamp(100, 400);
+                    self.applied = u64::from(serial);
+                    if let Some(st) = slot_state
+                        && st.serial >= self.applied
+                    {
+                        self.accent = st.accent;
+                    }
+                    if width > 0 && height > 0 {
+                        self.apply_configure(width, height, serial);
+                    } else if let Some(conn) = self.conn.as_mut() {
+                        let r = conn.surface.ack_configure(u64::from(serial));
+                        self.note(r);
+                    }
+                    *ev = UiEvent::Configure { width: self.width, height: self.height, flags, serial, scale_pct: self.scale_pct as u16 };
+                }
+                UiEvent::Close => saw_close = true,
+                _ => {}
+            }
+        }
+        // Reconcile against the seqlock state slot so ring overflow never loses a configure or close.
+        if let Some(st) = slot_state {
+            if st.serial > self.applied {
+                self.focused = st.flags & CONFIGURE_FOCUSED != 0;
+                self.dark_theme = st.flags & CONFIGURE_DARK != 0;
+                self.accent = st.accent;
+                self.tile = tile_from_configure_flags(st.flags);
+                self.scale_pct = u32::from(st.scale_pct).clamp(100, 400);
+                self.applied = st.serial;
+                if st.width > 0 && st.height > 0 {
+                    self.apply_configure(st.width, st.height, st.serial as u32);
                 } else if let Some(conn) = self.conn.as_mut() {
-                    let r = conn.surface.ack_configure(u64::from(serial));
+                    let r = conn.surface.ack_configure(st.serial);
                     self.note(r);
                 }
-                *ev = UiEvent::Configure { width: self.width, height: self.height, flags, serial, scale_pct: self.scale_pct as u16 };
+                if !saw_configure {
+                    out.push(UiEvent::Configure {
+                        width: self.width,
+                        height: self.height,
+                        flags: st.flags,
+                        serial: st.serial as u32,
+                        scale_pct: self.scale_pct as u16,
+                    });
+                }
+            }
+            if (st.flags & CONFIGURE_CLOSED) != 0 && !saw_close {
+                out.push(UiEvent::Close);
             }
         }
     }
@@ -785,61 +882,6 @@ impl<P: Platform> Surface<P> {
         let conn = self.conn.as_mut()?;
         let r = conn.surface.clipboard_get().map(|rep| String::from(rep.text));
         self.note(r)
-    }
-}
-
-/// A program's `silica.ui.A11y` side: the tree it publishes and what an
-/// action on one of its nodes does.
-pub trait A11yServer {
-    /// The tree of the last rendered frame.
-    fn tree(&self) -> &A11yTree;
-    /// Perform `action` on `node`, which is in [`A11yServer::tree`].
-    fn perform(&mut self, node: u32, action: A11yAction) -> Result<(), A11yError>;
-}
-
-/// Answer one `silica.ui.A11y` request: `snapshot` pages through the
-/// server's tree, `perform` on a node in that tree goes to the server and on
-/// any other node is refused with `unknown_node`. Returns the reply length.
-pub fn answer_a11y<H: Capability, S: A11yServer + ?Sized>(
-    request: &[u8],
-    caps: CapList<H>,
-    reply: &mut [u8],
-    reply_caps: &mut CapList<H>,
-    server: &mut S,
-) -> usize {
-    let ordinal = match Header::decode(request) {
-        Ok(h) if !h.reply => h.ordinal,
-        _ => return status_reply(reply, reply_caps, 0, a11y::VERSION, Status::MalformedRequest),
-    };
-    match ordinal {
-        1 => {
-            let req = match a11y::SnapshotRequest::decode_message(request, caps) {
-                Ok(r) => r,
-                Err(e) => return status_reply(reply, reply_caps, 1, a11y::VERSION, refusal(e)),
-            };
-            let (page, total, generation) = server.tree().snapshot_page(req.start_index, PART_BYTES);
-            let wire_nodes: Vec<a11y::Node<'_>> = page.iter().map(|n| n.to_wire()).collect();
-            let rep = a11y::SnapshotReply { nodes: Array::new(&wire_nodes), total, generation };
-            rep.encode_message(reply, reply_caps)
-                .unwrap_or_else(|_| status_reply(reply, reply_caps, 1, a11y::VERSION, Status::ReplyTooLarge))
-        }
-        2 => {
-            let req = match a11y::PerformRequest::decode_message(request, caps) {
-                Ok(r) => r,
-                Err(e) => return status_reply(reply, reply_caps, 2, a11y::VERSION, refusal(e)),
-            };
-            let res = if server.tree().find(req.node_id).is_none() {
-                Err(A11yError::UnknownNode)
-            } else {
-                server.perform(req.node_id, req.action)
-            };
-            match res {
-                Ok(()) => a11y::PerformReply {}.encode_message(reply, reply_caps),
-                Err(err) => encode_error_reply(reply, reply_caps, 2, a11y::VERSION, &err),
-            }
-            .unwrap_or_else(|_| status_reply(reply, reply_caps, 2, a11y::VERSION, Status::ReplyTooLarge))
-        }
-        _ => status_reply(reply, reply_caps, ordinal, a11y::VERSION, Status::UnknownMethod),
     }
 }
 

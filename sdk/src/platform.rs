@@ -54,6 +54,10 @@ pub trait Platform {
     fn region(mem: &Self::Shared) -> Mmio;
     /// A read-write capability to the shared memory, to lend.
     fn lend_shared(mem: &Self::Shared) -> Option<Self::Handle>;
+    /// A read-only capability to the shared memory, to lend (e.g., pushed `set_a11y_tree`).
+    fn lend_shared_ro(mem: &Self::Shared) -> Option<Self::Handle> {
+        Self::lend_shared(mem)
+    }
     /// `2^bits` bytes of pixel memory.
     fn pixels(bits: u8) -> Option<Self::Pixels>;
     /// A read-only capability to pixel memory, to lend.
@@ -133,6 +137,9 @@ pub mod rt {
         fn lend_shared(mem: &SharedMemory) -> Option<Handle> {
             derive_handle(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0)
         }
+        fn lend_shared_ro(mem: &SharedMemory) -> Option<Handle> {
+            derive_handle(mem.frame(), Rights::READ, 0)
+        }
         fn pixels(bits: u8) -> Option<ReadLentMemory> {
             ReadLentMemory::new(bits).ok()
         }
@@ -205,6 +212,9 @@ pub mod native {
         }
         fn lend_shared(mem: &OwnedMem) -> Option<CapHandle> {
             mem.derive_frame(true)
+        }
+        fn lend_shared_ro(mem: &OwnedMem) -> Option<CapHandle> {
+            mem.derive_frame(false)
         }
         fn pixels(bits: u8) -> Option<ReadLentMem> {
             ReadLentMem::new(bits)

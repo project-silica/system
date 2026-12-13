@@ -2084,15 +2084,9 @@ impl FilesState {
         let th = theme(theme_kind);
         let full = Rect::new(0, 0, w, h);
         self.viewport_rect = full;
-        let corner_r = if self.maximized_or_tiled { 0.0 } else { 12.0 };
 
-        // Clear to transparent and fill Tier-2 reading surface inside crisp rounded/square corners.
-        canvas.pixels.fill(0);
-        if corner_r > 0.0 {
-            fill_rounded_rect(canvas, full, corner_r, th.surface_primary);
-        } else {
-            canvas.fill_rect(full, th.surface_primary);
-        }
+        // Fill rectangular reading surface; outer 16 px corners and border rim are owned by the compositor.
+        canvas.fill_rect(full, th.surface_primary);
 
         let (pill_text, pill_ok) = self.status_pill();
         let win_id = a11y.push(
@@ -2167,10 +2161,6 @@ impl FilesState {
             self.context_menu_layout = self.context_menu.layout(&items, full);
             draw_context_menu(canvas, atlas, &self.context_menu_layout, &items, &self.context_menu, th);
         }
-
-        // Single crisp 1 px outer window hairline (12 px when floating, 0 px when maximized/tiled).
-        let border_col = if focused { th.accent_primary.with_alpha(150) } else { th.glass_border };
-        stroke_rounded_rect(canvas, full, corner_r, 1.0, border_col);
     }
 
     /// Window controls are recognised by the IDs the header drew them with, never by name.

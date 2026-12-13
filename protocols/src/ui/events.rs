@@ -14,8 +14,17 @@
 /// Byte size of one encoded UI event record.
 pub const RECORD_SIZE: usize = 16;
 
-/// The ring record format negotiated in `Surface::attach_events`.
-pub const EVENT_RING_VERSION: u32 = 3;
+/// The ring record format negotiated in `Compositor::create_window` / `create_panel` / `create_popup`.
+/// Format 4 adds the seqlock level-triggered [`SurfaceState`] slot at [`STATE_SLOT_OFFSET`]
+/// inside the 4 KiB ring page and [`UiEvent::A11yPerform`] (`KIND_A11Y_PERFORM = 11`).
+pub const EVENT_RING_VERSION: u32 = 4;
+
+/// Byte offset of the level-triggered [`SurfaceState`] seqlock slot inside the 4 KiB event ring page.
+/// Placed past the 128-record ring (`64 + 128 * 16 = 2112` bytes) and aligned to a 64-byte cache line.
+pub const STATE_SLOT_OFFSET: usize = 3840;
+
+/// Number of `u32` payload words in the seqlock state slot (`seq` + 8 words = 36 bytes).
+pub const STATE_SLOT_WORDS: usize = 8;
 
 /// Event kind discriminants (byte 0). Kinds 6 and 7 are retired.
 pub const KIND_KEY: u8 = 1;
@@ -26,6 +35,7 @@ pub const KIND_CONFIGURE: u8 = 5;
 pub const KIND_CLOSE: u8 = 8;
 pub const KIND_POINTER_LEAVE: u8 = 9;
 pub const KIND_TEXT: u8 = 10;
+pub const KIND_A11Y_PERFORM: u8 = 11;
 
 /// Standard pointer button indices matching `silica_input::BTN_*`.
 pub const BTN_LEFT: u16 = 1;
@@ -52,8 +62,72 @@ pub const CONFIGURE_FOCUSED: u32 = 1 << 0;
 pub const CONFIGURE_DARK: u32 = 1 << 1;
 /// `Configure` flags shift of the 3-bit `silica.ui.Surface.Tile` value.
 pub const CONFIGURE_TILE_SHIFT: u32 = 2;
-/// `Configure` flags mask of the bits format 3 defines.
-const CONFIGURE_FLAGS_MASK: u32 = 0x1F;
+/// `Configure` flags bit: the compositor requested that the window close.
+pub const CONFIGURE_CLOSED: u32 = 1 << 5;
+/// `Configure` flags mask of the bits format 4 defines.
+const CONFIGURE_FLAGS_MASK: u32 = 0x3F;
+
+/// Level-triggered surface state published in place under the seqlock slot at [`STATE_SLOT_OFFSET`].
+///
+/// Replaces lossy queued configure events: even if an application stalls while pointer motion
+/// overflows the edge-event ring, reading the state slot always yields the exact latest
+/// size, scale, focus, tile, theme, accent, and close state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceState {
+    pub width: u32,
+    pub height: u32,
+    pub flags: u32,
+    pub serial: u64,
+    pub scale_pct: u16,
+    pub accent: u8,
+}
+
+impl SurfaceState {
+    /// Whether the surface currently has keyboard focus.
+    #[inline]
+    pub const fn focused(&self) -> bool {
+        (self.flags & CONFIGURE_FOCUSED) != 0
+    }
+
+    /// Whether the desktop is currently using the dark theme.
+    #[inline]
+    pub const fn dark(&self) -> bool {
+        (self.flags & CONFIGURE_DARK) != 0
+    }
+
+    /// Whether the compositor requested that this surface close.
+    #[inline]
+    pub const fn closed(&self) -> bool {
+        (self.flags & CONFIGURE_CLOSED) != 0
+    }
+
+    /// Current tile discriminant (`silica.ui.Surface.Tile`).
+    #[inline]
+    pub const fn tile(&self) -> u32 {
+        configure_tile(self.flags)
+    }
+
+    /// Encode into the 8 payload words of the seqlock state slot.
+    pub const fn encode_words(self) -> [u32; STATE_SLOT_WORDS] {
+        let serial_lo = (self.serial & 0xFFFF_FFFF) as u32;
+        let serial_hi = (self.serial >> 32) as u32;
+        [self.width, self.height, self.flags & CONFIGURE_FLAGS_MASK, serial_lo, serial_hi, self.scale_pct as u32, self.accent as u32, 0]
+    }
+
+    /// Decode from the 8 payload words of the seqlock state slot, rejecting hostile/invalid states.
+    pub const fn decode_words(words: &[u32; STATE_SLOT_WORDS]) -> Option<Self> {
+        let width = words[0];
+        let height = words[1];
+        let flags = words[2];
+        let serial = (words[3] as u64) | ((words[4] as u64) << 32);
+        let scale_pct = words[5];
+        let accent = words[6];
+        if serial == 0 || scale_pct == 0 || scale_pct > 1000 || (flags & !CONFIGURE_FLAGS_MASK) != 0 {
+            return None;
+        }
+        Some(Self { width, height, flags, serial, scale_pct: scale_pct as u16, accent: (accent & 0xFF) as u8 })
+    }
+}
 
 /// Maximum UTF-8 payload bytes in a single [`UiEvent::Text`] record.
 pub const MAX_TEXT_CHUNK: usize = 14;
@@ -81,6 +155,9 @@ pub enum UiEvent {
     PointerLeave,
     /// Composed / IME UTF-8 text commit (`1..=14` valid UTF-8 bytes).
     Text { len: u8, bytes: [u8; MAX_TEXT_CHUNK] },
+    /// Asynchronous accessibility action dispatched from the compositor's `A11y::perform`
+    /// without blocking the compositor on the client (format 4).
+    A11yPerform { node_id: u32, action: u32 },
 }
 
 /// Pack `Configure` flags from window state.
@@ -163,6 +240,7 @@ impl UiEvent {
             UiEvent::Close => (KIND_CLOSE, 0, 0, 0, 0, 0),
             UiEvent::PointerLeave => (KIND_POINTER_LEAVE, 0, 0, 0, 0, 0),
             UiEvent::Text { .. } => return out,
+            UiEvent::A11yPerform { node_id, action } => (KIND_A11Y_PERFORM, 0, 0, node_id as i32, action as i32, 0),
         };
         out[0] = kind;
         out[1] = flags;
@@ -238,6 +316,14 @@ impl UiEvent {
                 }
                 Some(UiEvent::Text { len: flags, bytes })
             }
+            KIND_A11Y_PERFORM => {
+                let node_id = a as u32;
+                let action = b as u32;
+                if node_id == 0 || action == 0 {
+                    return None;
+                }
+                Some(UiEvent::A11yPerform { node_id, action })
+            }
             _ => None,
         }
     }
@@ -260,7 +346,19 @@ mod tests {
             UiEvent::Close,
             UiEvent::PointerLeave,
             UiEvent::text("éñü").unwrap(),
+            UiEvent::A11yPerform { node_id: 17, action: 1 },
         ];
+        let st = SurfaceState {
+            width: 1280,
+            height: 800,
+            flags: configure_flags(true, true, 4) | CONFIGURE_CLOSED,
+            serial: 0x1_0000_002A,
+            scale_pct: 200,
+            accent: 3,
+        };
+        assert_eq!(SurfaceState::decode_words(&st.encode_words()), Some(st));
+        assert!(st.focused() && st.dark() && st.closed() && st.tile() == 4);
+        assert_eq!(SurfaceState::decode_words(&[0; STATE_SLOT_WORDS]), None);
         for ev in cases {
             let enc = ev.encode();
             assert_eq!(UiEvent::decode(&enc), Some(ev));

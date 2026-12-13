@@ -12,6 +12,7 @@ use silica_idl_rt::MAX_CAPS;
 use silica_idl_rt::{CapList, Capability, Inline, MAX_MESSAGE, Transport, TransportError};
 pub use silica_shm::mmio::Mmio;
 pub use silica_shm::ring;
+pub use silica_shm::seqlock;
 
 /// Kernel capability right bits (`silica_abi::Rights`).
 pub mod rights {

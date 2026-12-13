@@ -19,36 +19,47 @@ use alloc::vec::Vec;
 
 use silica_input::BTN_LEFT;
 use silica_protocols::ui::MAX_SURFACE_DIM;
-use silica_protocols::ui::compositor::{SurfaceRole, Theme as WireTheme};
-use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
+use silica_protocols::ui::compositor::{Anchor, SurfaceRole, Theme as WireTheme};
+use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, SurfaceState, UiEvent};
 use silica_protocols::ui::surface::{Cursor, Error as SurfaceError, Tile};
 use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED, STATE_LIVE,
     STATE_SELECTED,
 };
-use silica_ui::blur::{BlurScratch, GLASS_BLUR_RADIUS, backdrop_halo};
 use silica_ui::chrome::{
     AudioPopoverHits, CapGrantView, ClockPopoverHits, DockAppView, DockHover, DockLayout, DockState, MAX_DOCK_EXTRA_APPS,
     NetworkPopoverHits, PopoverHits, PrismHits, PrismItem, WINDOW_HEADER_H as CHROME_WINDOW_HEADER_H, draw_audio_popover,
     draw_cap_popover_scrollable, draw_clock_popover, draw_command_prism_hits, draw_dock, draw_network_popover, layout_dock,
     render_wallpaper,
 };
-use silica_ui::draw::{Icon, draw_icon, draw_shadow, fill_rounded_rect, sd_rounded_box, stroke_rounded_rect};
+use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::GlyphAtlas;
-use silica_ui::gamma::{Canvas, Rect, blend_pixel_linear};
-use silica_ui::tokens::{Color, ThemeKind, theme};
+use silica_ui::gamma::{Canvas, Rect};
+use silica_ui::tokens::{Color, Elevation, MaterialKind, Radii, ThemeKind, theme};
 use silica_ui::widgets::{ButtonState, ScrollbarEvent, ScrollbarState, SliderEvent, SliderState};
+
+pub mod buffers;
+pub mod dst;
+pub mod input;
+pub mod layout;
+pub mod material;
+pub mod render;
+pub mod window;
+
+pub use input::Grab;
+pub use layout::{DamageTracker, MAX_DAMAGE_RECTS, OutputGeometry, ResizeEdge, default_output_scale_pct};
+pub use material::MaterialService;
+pub use window::{
+    AppIdentities, CONFIGURE_HISTORY, Configure, GrantError, MAX_CLIENT_REGIONS, MaterialRegionSpec, PanelConfig, PopupConfig,
+    WindowChromeRects, WindowPhase, WindowRegions, WindowState, wire_to_material_kind,
+};
 
 /// Maximum concurrent client surfaces accepted by the compositor.
 pub const MAX_SURFACES: usize = 16;
 /// Maximum simultaneous display outputs tracked by the compositor.
 pub const MAX_OUTPUTS: usize = 4;
-/// Maximum accumulated damage rectangles before collapsing to a bounding union.
-pub const MAX_DAMAGE_RECTS: usize = 32;
-/// Coalescing threshold: when more than 8 disjoint rects accumulate, merge into one bounding rect.
-const DAMAGE_COLLAPSE_THRESHOLD: usize = 8;
 /// Maximum glass backdrop regions accepted per surface.
-pub const MAX_GLASS_REGIONS: usize = 16;
+pub const MAX_GLASS_REGIONS: usize = MAX_CLIENT_REGIONS;
 /// Maximum dynamic `pkgstore` applications displayed in Command Prism and the Dock.
 pub const MAX_INSTALLED_APPS: usize = 32;
 
@@ -69,15 +80,10 @@ pub const WINDOW_HEADER_H: i32 = CHROME_WINDOW_HEADER_H as i32;
 pub const MIN_WIN_W: u32 = 280;
 /// Minimum floating window height during interactive resize.
 pub const MIN_WIN_H: u32 = 200;
-/// Configures remembered per window, so an acknowledgement that lags a few
-/// behind still names a size (`ack_configure` refuses older ones).
-pub const CONFIGURE_HISTORY: usize = 8;
 /// Maximum UTF-8 byte length stored in the focus-gated system clipboard.
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
-/// Outer corner radius (in pixels) applied to floating windows.
-const WINDOW_CORNER_RADIUS: u32 = 12;
-/// Extra damage margin around floating windows to cover elevation drop shadows cleanly.
-const WINDOW_SHADOW_PAD: i32 = 28;
+/// Outer corner radius (in pixels) applied to Silica Glass windows.
+const WINDOW_CORNER_RADIUS: u32 = Radii::WINDOW;
 /// Extra vertical band above the Telemetry Rail reserved for floating hover tooltip pills.
 const DOCK_TOOLTIP_PAD: u32 = 42;
 /// Magnetic edge alignment threshold (in pixels) when gliding a window near screen borders.
@@ -98,8 +104,8 @@ pub const FRAME_INTERVAL_NS: u64 = 16_666_667;
 const MAX_PENDING_SHELL_ACTIONS: usize = 32;
 /// Scroll wheel step (in pixels) inside the Capability Shield popover list.
 const CAP_SCROLL_STEP_PX: u32 = 46;
-
-pub mod buffers;
+/// Maximum remembered floating window geometries cached per `app_id`.
+const MAX_REMEMBERED_GEOMETRY: usize = 32;
 
 /// USB HID keyboard usage codes (Page 7) used by compositor shortcuts and text input.
 pub mod hid {
@@ -168,174 +174,11 @@ const fn button_bit(button: u16) -> u8 {
 const fn role_layer(role: SurfaceRole) -> u8 {
     match role {
         SurfaceRole::Dialog => 1,
-        SurfaceRole::Overlay => 2,
-        SurfaceRole::Login => 3,
+        SurfaceRole::Panel => 2,
+        SurfaceRole::Overlay => 3,
+        SurfaceRole::Popup => 4,
+        SurfaceRole::Login => 5,
         _ => 0,
-    }
-}
-
-/// Bounded damage rectangle accumulator with clamping and overlap/adjacency coalescing.
-#[derive(Clone, Debug, Default)]
-pub struct DamageTracker {
-    bounds: Rect,
-    rects: Vec<Rect>,
-}
-
-impl DamageTracker {
-    /// Create a clean damage tracker clamped to `[0, width) x [0, height)`.
-    pub fn new(width: u32, height: u32) -> Self {
-        Self { bounds: Rect::new(0, 0, width, height), rects: Vec::new() }
-    }
-
-    /// Update the clamping bounds and mark the new bounds dirty.
-    pub fn resize(&mut self, width: u32, height: u32) {
-        self.bounds = Rect::new(0, 0, width, height);
-        self.rects.clear();
-        self.mark_full();
-    }
-
-    /// Output clamping bounds.
-    #[inline]
-    pub const fn bounds(&self) -> Rect {
-        self.bounds
-    }
-
-    /// Mark the entire output dirty.
-    pub fn mark_full(&mut self) {
-        self.rects.clear();
-        if !self.bounds.is_empty() {
-            self.rects.push(self.bounds);
-        }
-    }
-
-    /// Accumulate a dirty rectangle, clamped to output bounds and coalesced with any
-    /// overlapping or adjacent rectangles. Collapses to a single bounding union if more
-    /// than 8 disjoint rectangles accumulate.
-    pub fn add(&mut self, rect: Rect) {
-        let mut r = rect.intersect(self.bounds);
-        if r.is_empty() {
-            return;
-        }
-        loop {
-            let mut merged = false;
-            let mut i = 0;
-            while i < self.rects.len() {
-                if rects_touch_or_overlap(r, self.rects[i]) {
-                    r = r.union(self.rects.swap_remove(i));
-                    merged = true;
-                } else {
-                    i += 1;
-                }
-            }
-            if !merged {
-                break;
-            }
-        }
-        self.rects.push(r);
-        if self.rects.len() > DAMAGE_COLLAPSE_THRESHOLD || self.rects.len() >= MAX_DAMAGE_RECTS {
-            let union = self.union_rect();
-            self.rects.clear();
-            if !union.is_empty() {
-                self.rects.push(union);
-            }
-        }
-    }
-
-    /// Active accumulated dirty rectangles.
-    #[inline]
-    pub fn rects(&self) -> &[Rect] {
-        &self.rects
-    }
-
-    /// Whether any region is currently dirty.
-    #[inline]
-    pub fn is_dirty(&self) -> bool {
-        !self.rects.is_empty()
-    }
-
-    /// Clear all accumulated dirty rectangles.
-    #[inline]
-    pub fn clear(&mut self) {
-        self.rects.clear();
-    }
-
-    /// Compute the bounding union of all dirty rectangles without clearing.
-    pub fn union_rect(&self) -> Rect {
-        let mut u = Rect::EMPTY;
-        for &r in &self.rects {
-            u = u.union(r);
-        }
-        u
-    }
-
-    /// Take all accumulated coalesced dirty rectangles and clear the tracker.
-    pub fn take_rects(&mut self) -> Vec<Rect> {
-        core::mem::take(&mut self.rects)
-    }
-
-    /// Return the bounding union of all dirty rectangles and clear the tracker.
-    pub fn take_union(&mut self) -> Option<Rect> {
-        if self.rects.is_empty() {
-            return None;
-        }
-        let u = self.union_rect();
-        self.rects.clear();
-        (!u.is_empty()).then_some(u)
-    }
-}
-
-#[inline]
-const fn rects_touch_or_overlap(a: Rect, b: Rect) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
-}
-
-/// Geometry and timing metadata for one display output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OutputGeometry {
-    pub id: u32,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub refresh_mhz: u32,
-    pub primary: bool,
-    /// Output HiDPI scale factor in percent (`100` = 1.0x, `150` = 1.5x, `200` = 2.0x; `0` auto-derives from resolution).
-    pub scale_pct: u32,
-}
-
-/// Default HiDPI scale percentage from display mode resolution (`100`, `150`, or `200`).
-#[inline]
-pub const fn default_output_scale_pct(width: u32, height: u32) -> u32 {
-    if width >= 3200 || height >= 1800 {
-        200
-    } else if width >= 2560 || height >= 1440 {
-        150
-    } else {
-        100
-    }
-}
-
-impl OutputGeometry {
-    /// Bounding rectangle in virtual desktop coordinates.
-    #[inline]
-    pub const fn desktop_rect(self) -> Rect {
-        Rect::new(self.x, self.y, self.width, self.height)
-    }
-
-    /// Effective clamped HiDPI scale percentage (`100..=400`).
-    #[inline]
-    pub const fn effective_scale_pct(self) -> u32 {
-        let s = if self.scale_pct == 0 { default_output_scale_pct(self.width, self.height) } else { self.scale_pct };
-        if s < 100 {
-            100
-        } else if s > 400 {
-            400
-        } else {
-            s
-        }
     }
 }
 
@@ -391,295 +234,6 @@ pub enum ActivePopover {
     Clock,
     Network,
     CapShield,
-}
-
-/// Which edge or corner of a floating window is being hovered or resized.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResizeEdge {
-    N,
-    S,
-    E,
-    W,
-    NE,
-    NW,
-    SE,
-    SW,
-}
-
-impl ResizeEdge {
-    /// Matching directional resize cursor shape for this edge or corner.
-    #[inline]
-    pub const fn cursor(self) -> Cursor {
-        match self {
-            Self::E | Self::W => Cursor::ResizeEw,
-            Self::N | Self::S => Cursor::ResizeNs,
-            Self::NW | Self::SE => Cursor::ResizeNwse,
-            Self::NE | Self::SW => Cursor::ResizeNesw,
-        }
-    }
-}
-
-/// Why [`AppIdentities::grant`] named no application.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GrantError {
-    /// Not an application identifier ([`silica_protocols::ui::valid_app_id`]).
-    BadAppId,
-    /// A new identity would not fit the kept page.
-    Full,
-}
-
-/// The applications `silica.ui.Compositor::app_grant` has named, by index:
-/// a capability minted for an application carries its index in its badge,
-/// so the table must outlive the compositor for those capabilities to keep
-/// meaning the same application across its restarts. It lives in the
-/// compositor's kept page, the holder's own memory (Move 3), and holds as
-/// many identities as fit there ([`AppIdentities::min_capacity`] of the
-/// longest kind: over a hundred in 4 KiB, far more than `sessiond` names,
-/// one per installed application). An index never names another
-/// application while the page lives.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AppIdentities {
-    ids: Vec<String>,
-    page_bytes: usize,
-}
-
-impl AppIdentities {
-    const MAGIC: &'static [u8] = b"AID1";
-    /// Bytes before the entries: the magic, then the count as a `u16`.
-    const HEADER: usize = Self::MAGIC.len() + core::mem::size_of::<u16>();
-
-    /// No identities yet, to be kept in a page of `page_bytes`.
-    pub fn empty(page_bytes: usize) -> Self {
-        Self { ids: Vec::new(), page_bytes }
-    }
-
-    /// Identities of the longest kind that fit a page of `page_bytes`: each
-    /// is a length byte and at most `MAX_APP_ID_LEN` bytes.
-    pub fn min_capacity(page_bytes: usize) -> usize {
-        page_bytes.saturating_sub(Self::HEADER) / (1 + silica_protocols::ui::MAX_APP_ID_LEN)
-    }
-
-    /// The table in a kept page: empty for a page never written (a first
-    /// start), and only the entries before anything that is not one.
-    pub fn decode(page: &[u8]) -> Self {
-        let mut out = Self::empty(page.len());
-        let (Some(magic), Some(count)) = (page.get(..Self::MAGIC.len()), page.get(Self::MAGIC.len()..Self::HEADER)) else {
-            return out;
-        };
-        if magic != Self::MAGIC {
-            return out;
-        }
-        let count = u16::from_le_bytes(count.try_into().unwrap_or_default());
-        let mut at = Self::HEADER;
-        for _ in 0..count {
-            let Some(&len) = page.get(at) else { break };
-            let Some(bytes) = page.get(at + 1..at + 1 + usize::from(len)) else { break };
-            let Ok(id) = core::str::from_utf8(bytes) else { break };
-            if !silica_protocols::ui::valid_app_id(id) || out.ids.iter().any(|e| e == id) {
-                break;
-            }
-            out.ids.push(String::from(id));
-            at += 1 + usize::from(len);
-        }
-        out
-    }
-
-    /// The bytes that keep this table (no more than its page holds).
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.encoded_len());
-        out.extend_from_slice(Self::MAGIC);
-        out.extend_from_slice(&(self.ids.len() as u16).to_le_bytes());
-        for id in &self.ids {
-            out.push(id.len() as u8);
-            out.extend_from_slice(id.as_bytes());
-        }
-        out
-    }
-
-    fn encoded_len(&self) -> usize {
-        Self::HEADER + self.ids.iter().map(|id| 1 + id.len()).sum::<usize>()
-    }
-
-    /// The application index `i` names.
-    pub fn name(&self, i: usize) -> Option<&str> {
-        self.ids.get(i).map(String::as_str)
-    }
-
-    /// The index naming `app_id`: the one it already has, or a new one.
-    /// `Ok((index, true))` when the table changed and must be kept again.
-    pub fn grant(&mut self, app_id: &str) -> Result<(usize, bool), GrantError> {
-        if !silica_protocols::ui::valid_app_id(app_id) {
-            return Err(GrantError::BadAppId);
-        }
-        if let Some(i) = self.ids.iter().position(|e| e == app_id) {
-            return Ok((i, false));
-        }
-        if self.encoded_len() + 1 + app_id.len() > self.page_bytes {
-            return Err(GrantError::Full);
-        }
-        self.ids.push(String::from(app_id));
-        Ok((self.ids.len() - 1, true))
-    }
-}
-
-/// A window's latest state as the compositor configured it: what its
-/// `Configure` ring record carries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Configure {
-    pub serial: u64,
-    pub width: u32,
-    pub height: u32,
-    pub scale_pct: u32,
-    pub focused: bool,
-    pub dark_theme: bool,
-    pub tile: Tile,
-    pub closed: bool,
-}
-/// Compositor-managed state for one client window surface.
-#[derive(Clone, Debug)]
-pub struct WindowState {
-    pub id: u32,
-    pub title: String,
-    pub app_id: String,
-    pub role: SurfaceRole,
-    pub tile: Tile,
-    pub restore_tile: Tile,
-    pub rect: Rect,
-    pub restore_rect: Rect,
-    pub width: u32,
-    pub height: u32,
-    pub stride: u32,
-    pub glass_regions: Vec<Rect>,
-    pub requested_cursor: Cursor,
-    pub focused: bool,
-    pub visible: bool,
-    pub configure_serial: u64,
-    pub acked_configure_serial: u64,
-    /// Size of each configure sent, by serial (`serial % CONFIGURE_HISTORY`).
-    configured: [(u64, u32, u32); CONFIGURE_HISTORY],
-    /// Size of the configure last acknowledged: the one `attach` must use.
-    pub acked_size: Option<(u32, u32)>,
-    /// Smallest size the client lays out in (`create_surface` min; `0` none).
-    pub min_size: (u32, u32),
-    /// Serial the frame shown was drawn for (`present`; `0` before the first).
-    pub drawn_for: u64,
-    /// Whether the frame last presented has been composited onto its output.
-    pub composited: bool,
-    pub scale_pct: u32,
-    pub pending_close: bool,
-}
-
-/// Chrome hit rectangles along a window's top 36 px header strip.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WindowChromeRects {
-    pub header: Rect,
-    pub minimize: Rect,
-    pub split: Rect,
-    pub expand: Rect,
-    pub close: Rect,
-}
-
-impl WindowState {
-    /// The size the compositor configures this window to: its layout rect,
-    /// bounded by what a surface may lend.
-    pub fn configured_size(&self) -> (u32, u32) {
-        (self.rect.w.clamp(1, MAX_SURFACE_DIM), self.rect.h.clamp(1, MAX_SURFACE_DIM))
-    }
-
-    /// The part of the layout rect the attached buffer draws: what is shown,
-    /// and the only part that takes input. Before a buffer is attached the
-    /// whole rect (nothing is shown or hit until then: `visible` is false).
-    pub fn drawn_rect(&self) -> Rect {
-        let w = if self.width > 0 { self.width.min(self.rect.w) } else { self.rect.w };
-        let h = if self.height > 0 { self.height.min(self.rect.h) } else { self.rect.h };
-        Rect::new(self.rect.x, self.rect.y, w, h)
-    }
-
-    /// Start a new configure for the current layout: the next serial, with
-    /// its size remembered for `ack_configure`.
-    /// Ring records carry 32-bit serials, so the serial stops at `u32::MAX`
-    /// (after which the latest size is the one remembered for it).
-    fn reconfigure(&mut self) {
-        self.configure_serial = self.configure_serial.saturating_add(1).min(u64::from(u32::MAX));
-        self.record_configure();
-    }
-
-    /// Remember the size of the configure with the current serial.
-    fn record_configure(&mut self) {
-        let (w, h) = self.configured_size();
-        self.configured[(self.configure_serial % CONFIGURE_HISTORY as u64) as usize] = (self.configure_serial, w, h);
-    }
-
-    /// The size configure `serial` carried, while it is still remembered.
-    fn configured_size_of(&self, serial: u64) -> Option<(u32, u32)> {
-        let (s, w, h) = self.configured[(serial % CONFIGURE_HISTORY as u64) as usize];
-        (s == serial && serial != 0).then_some((w, h))
-    }
-
-    /// Smallest floating size within `work`: the client's minimum, never
-    /// below the compositor's, never beyond the work area.
-    fn min_size_in(&self, work: Rect) -> (u32, u32) {
-        let w = self.min_size.0.max(MIN_WIN_W).min(work.w.max(1));
-        let h = self.min_size.1.max(MIN_WIN_H).min(work.h.max(1));
-        (w, h)
-    }
-
-    /// Compute top-header drag and 4 button rectangles matching `silica_ui::chrome::draw_window_header_v2`.
-    pub fn chrome_rects(&self) -> WindowChromeRects {
-        let drawn = self.drawn_rect();
-        let (vis_w, vis_h) = (drawn.w, drawn.h);
-        let header_h = (WINDOW_HEADER_H as u32).min(vis_h);
-        let header = Rect::new(self.rect.x, self.rect.y, vis_w, header_h);
-        let ctrl_size: u32 = 24;
-        let ctrl_gap: i32 = 4;
-        let ctrl_y = self.rect.y + ((header_h as i32 - ctrl_size as i32) / 2);
-        let close_x = header.right() - 10 - (ctrl_size as i32);
-        let expand_x = close_x - ctrl_gap - (ctrl_size as i32);
-        let split_x = expand_x - ctrl_gap - (ctrl_size as i32);
-        let min_x = split_x - ctrl_gap - (ctrl_size as i32);
-        WindowChromeRects {
-            header,
-            minimize: Rect::new(min_x, ctrl_y, ctrl_size, ctrl_size),
-            split: Rect::new(split_x, ctrl_y, ctrl_size, ctrl_size),
-            expand: Rect::new(expand_x, ctrl_y, ctrl_size, ctrl_size),
-            close: Rect::new(close_x, ctrl_y, ctrl_size, ctrl_size),
-        }
-    }
-
-    /// This window's latest state, as its `Configure` ring record carries it.
-    pub fn configure(&self, dark_theme: bool) -> Configure {
-        let (width, height) = self.configured_size();
-        Configure {
-            serial: self.configure_serial,
-            width,
-            height,
-            scale_pct: self.scale_pct,
-            focused: self.focused,
-            dark_theme,
-            tile: self.tile,
-            closed: self.pending_close,
-        }
-    }
-
-    /// Whether what is shown reflects this window's latest state: its last
-    /// `present` was drawn for the latest configure and has been composited.
-    /// A window not yet presented is not settled (the screen lacks it); a
-    /// minimized one is (it is not on screen).
-    pub fn is_settled(&self) -> bool {
-        self.tile == Tile::Minimized || (self.drawn_for == self.configure_serial && self.composited)
-    }
-
-    /// Build a [`UiEvent::Configure`] record matching this window's latest configure serial and scale.
-    fn configure_event(&self, dark_theme: bool) -> UiEvent {
-        let (width, height) = self.configured_size();
-        UiEvent::Configure {
-            width,
-            height,
-            flags: encode_configure_flags(self.focused, dark_theme, self.tile),
-            serial: self.configure_serial as u32,
-            scale_pct: self.scale_pct.clamp(100, 400) as u16,
-        }
-    }
 }
 
 /// Shell action triggered by compositor chrome or global keyboard shortcuts,
@@ -1042,29 +596,6 @@ enum WindowCtrl {
     Close,
 }
 
-/// Active window drag operation including hysteresis, edge-snap preview, and drag-to-unsnap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DragState {
-    window_id: u32,
-    offset_x: i32,
-    offset_y: i32,
-    start_px: i32,
-    start_py: i32,
-    started_tiled: bool,
-    moved: bool,
-    snap_preview: Option<Tile>,
-}
-
-/// Active 8-edge/corner floating window resize operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ResizeState {
-    window_id: u32,
-    edge: ResizeEdge,
-    start_px: i32,
-    start_py: i32,
-    orig_rect: Rect,
-}
-
 /// Active Alt+Tab / Super+Tab MRU window switcher session.
 #[derive(Clone, Debug)]
 struct TabCycleState {
@@ -1082,7 +613,7 @@ struct AnimationState {
     progress_milli: u32,
 }
 
-/// Target binding for a compositor-owned A11y node so `perform_a11y_action` dispatches semantically.
+/// Target binding for a compositor-owned or client-pushed A11y node so `perform_a11y_action` dispatches semantically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum A11yTarget {
     DockApp(usize),
@@ -1100,14 +631,17 @@ enum A11yTarget {
     PrismItem(usize),
     Popover,
     Window(u32),
+    /// Non-blocking client-pushed a11y node `(window_id, client_node_id)` dispatched via `UiEvent::A11yPerform`.
+    ClientNode(u32, u32),
 }
 
 /// Pure `#![no_std]` compositor core holding windows, chrome, cached wallpaper,
-/// damage trackers, input state, pointer capture, clipboard, popovers, and root A11y tree.
+/// damage trackers, unified `Grab` input state, clipboard, popovers, material service, and root A11y tree.
 pub struct CompositorCore {
     outputs: Vec<OutputGeometry>,
     damage: Vec<DamageTracker>,
     theme: ThemeKind,
+    accent: u8,
     locked: bool,
     wallpaper: Vec<u32>,
     wallpaper_w: u32,
@@ -1115,8 +649,8 @@ pub struct CompositorCore {
     wallpaper_theme: Option<ThemeKind>,
     wallpaper_builds: u64,
     windows: Vec<WindowState>,
+    remembered_geometry: Vec<(String, Rect)>,
     next_surface_id: u32,
-    next_cascade: i32,
     // Command Prism state
     prism_open: bool,
     prism_query: String,
@@ -1154,9 +688,8 @@ pub struct CompositorCore {
     pressed_win_ctrl: Option<(u32, WindowCtrl)>,
     hovered_resize_edge: Option<(u32, ResizeEdge)>,
     last_header_click: Option<(u32, u64, i32, i32)>,
-    // Pointer capture & hover tracking
-    captured_surface: Option<u32>,
-    captured_buttons: u8,
+    // Unified grab & hover tracking
+    grab: Grab,
     dismiss_swallow_buttons: u8,
     hovered_surface: Option<u32>,
     active_cursor: Cursor,
@@ -1164,12 +697,10 @@ pub struct CompositorCore {
     telemetry: OwnedTelemetry,
     grants: Vec<OwnedGrant>,
     installed_apps: Vec<OwnedInstalledApp>,
-    // Pointer, drag, resize, keyboard, focus-gated clipboard
+    // Pointer, keyboard, focus-gated clipboard
     cursor_x: i32,
     cursor_y: i32,
     cursor_visible: bool,
-    dragging: Option<DragState>,
-    resizing: Option<ResizeState>,
     tab_cycle: Option<TabCycleState>,
     keyboard: KeyboardState,
     held_key: Option<HeldKey>,
@@ -1178,7 +709,7 @@ pub struct CompositorCore {
     animation: Option<AnimationState>,
     stats: CompositorStats,
     atlas: GlyphAtlas,
-    blur_scratch: BlurScratch,
+    materials: MaterialService,
     /// What a repaint puts back around its damage after recomposing out to
     /// the glass halo (see `compose_output_rects`): at most one output.
     ring_scratch: Vec<u32>,
@@ -1207,6 +738,7 @@ impl CompositorCore {
             outputs: Vec::new(),
             damage: Vec::new(),
             theme: ThemeKind::DaylightQuartz,
+            accent: 0,
             locked: false,
             wallpaper: Vec::new(),
             wallpaper_w: 0,
@@ -1214,8 +746,8 @@ impl CompositorCore {
             wallpaper_theme: None,
             wallpaper_builds: 0,
             windows: Vec::new(),
+            remembered_geometry: Vec::new(),
             next_surface_id: 1,
-            next_cascade: 0,
             prism_open: false,
             prism_query: String::new(),
             prism_selected: 0,
@@ -1246,8 +778,7 @@ impl CompositorCore {
             pressed_win_ctrl: None,
             hovered_resize_edge: None,
             last_header_click: None,
-            captured_surface: None,
-            captured_buttons: 0,
+            grab: Grab::None,
             dismiss_swallow_buttons: 0,
             hovered_surface: None,
             active_cursor: Cursor::Default,
@@ -1257,8 +788,6 @@ impl CompositorCore {
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: false,
-            dragging: None,
-            resizing: None,
             tab_cycle: None,
             keyboard: KeyboardState::default(),
             held_key: None,
@@ -1266,7 +795,7 @@ impl CompositorCore {
             animation: None,
             stats: CompositorStats::default(),
             atlas: GlyphAtlas::new(),
-            blur_scratch: BlurScratch::new(),
+            materials: MaterialService::new(),
             ring_scratch: Vec::new(),
             a11y: A11yTree::new(),
             a11y_scratch: A11yTree::new(),
@@ -1378,19 +907,24 @@ impl CompositorCore {
         r
     }
 
-    /// Usable tiling work area for a specific output (reserves bottom dock band on primary only).
-    fn work_area_for_output(o: OutputGeometry) -> Rect {
-        if o.primary {
-            Rect::new(o.x, o.y, o.width, o.height.saturating_sub(DOCK_RESERVE_H).max(120.min(o.height.max(1))))
-        } else {
-            o.desktop_rect()
-        }
+    /// Active panels currently registered across outputs.
+    fn active_panels(&self) -> Vec<PanelConfig> {
+        self.windows.iter().filter_map(|w| if !w.phase.is_dead() { w.panel } else { None }).collect()
     }
 
-    /// Usable tiling work area on the primary output (excludes the bottom Telemetry Rail reserve).
+    /// Usable tiling work area for a specific output (subtracts shell `Panel` exclusive zones,
+    /// falling back to the legacy bottom dock reserve on primary when no bottom panel is registered).
+    fn work_area_for_output(&self, o: OutputGeometry) -> Rect {
+        let panels = self.active_panels();
+        let w = layout::work_area_with_panels(o, &panels, DOCK_RESERVE_H);
+        let min_h = 120.min(o.height.max(1));
+        Rect::new(w.x, w.y, w.w, w.h.max(min_h).min(o.height.max(1)))
+    }
+
+    /// Usable tiling work area on the primary output.
     pub fn work_area(&self) -> Rect {
         match self.primary_output() {
-            Some(p) => Self::work_area_for_output(p),
+            Some(p) => self.work_area_for_output(p),
             None => Rect::new(0, 0, 1280, 720u32.saturating_sub(DOCK_RESERVE_H)),
         }
     }
@@ -1398,7 +932,7 @@ impl CompositorCore {
     /// Usable work area for the output containing `(px, py)` (falling back to primary output).
     pub fn work_area_for_point(&self, px: i32, py: i32) -> Rect {
         if let Some(o) = self.outputs.iter().copied().find(|o| o.desktop_rect().contains(px, py)) {
-            Self::work_area_for_output(o)
+            self.work_area_for_output(o)
         } else {
             self.work_area()
         }
@@ -1448,6 +982,45 @@ impl CompositorCore {
         self.set_theme(self.theme.toggled());
     }
 
+    /// Current system accent palette index (`0..=7`).
+    #[inline]
+    pub const fn accent(&self) -> u8 {
+        self.accent
+    }
+
+    /// Update the live system accent palette index (`0..=7`) and reconfigure all open surfaces.
+    pub fn set_accent(&mut self, accent: u8) {
+        let clamped = accent.min(7);
+        if self.accent == clamped {
+            return;
+        }
+        self.accent = clamped;
+        self.mark_all_outputs_dirty();
+        let dark = self.theme.is_dark();
+        for i in 0..self.windows.len() {
+            self.windows[i].reconfigure();
+            let (wid, ev) = (self.windows[i].id, self.windows[i].configure_event(dark));
+            self.push_surface_event(wid, ev);
+        }
+    }
+
+    /// Current active input grab owned by the compositor.
+    #[inline]
+    pub fn active_grab(&self) -> &Grab {
+        &self.grab
+    }
+
+    /// Currently hovered client surface ID, if any.
+    #[inline]
+    pub const fn hovered_window_id(&self) -> Option<u32> {
+        self.hovered_surface
+    }
+
+    /// Latest level-triggered [`SurfaceState`] for surface `id` (published via the seqlock slot).
+    pub fn latest_surface_state(&self, id: u32) -> Option<SurfaceState> {
+        self.configure_for(id).map(Configure::to_surface_state)
+    }
+
     /// Update monotonic uptime seconds displayed in the Clock popover.
     #[inline]
     pub fn set_uptime_secs(&mut self, secs: u64) {
@@ -1474,11 +1047,8 @@ impl CompositorCore {
         self.locked = locked;
         self.held_key = None;
         self.keyboard.pending_dead = None;
-        self.dragging = None;
-        self.resizing = None;
+        self.grab.clear();
         self.tab_cycle = None;
-        self.captured_surface = None;
-        self.captured_buttons = 0;
         self.dismiss_swallow_buttons = 0;
         self.set_hovered_surface(None);
         self.hovered_dock = None;
@@ -1489,6 +1059,11 @@ impl CompositorCore {
         self.last_header_click = None;
         self.a11y_dirty = true;
         if locked {
+            // Dismiss all popups strictly before lock screen takes over.
+            let popup_ids: Vec<u32> = self.windows.iter().filter(|w| w.role == SurfaceRole::Popup).map(|w| w.id).collect();
+            for pid in popup_ids {
+                self.remove_surface(pid);
+            }
             self.prism_open = false;
             self.prism_query.clear();
             self.prism_selected = 0;
@@ -1638,13 +1213,10 @@ impl CompositorCore {
     /// Effective pointer cursor shape considering resize edges, drags, chrome hover,
     /// captured surface, and hovered client surface.
     pub fn effective_cursor(&self) -> Cursor {
-        if let Some(rs) = self.resizing {
-            return rs.edge.cursor();
-        }
-        if let Some(drag) = self.dragging
-            && drag.moved
-        {
-            return Cursor::Grabbing;
+        match &self.grab {
+            Grab::Resize { edge, .. } => return edge.cursor(),
+            Grab::Move { moved: true, .. } => return Cursor::Grabbing,
+            _ => {}
         }
         if self.audio_slider.dragging || self.cap_scrollbar.dragging {
             return Cursor::Grabbing;
@@ -1676,8 +1248,8 @@ impl CompositorCore {
                 return Cursor::Pointer;
             }
         }
-        if let Some(wid) = self.captured_surface
-            && let Some(w) = self.window(wid)
+        if let Grab::Implicit { window_id, .. } = self.grab
+            && let Some(w) = self.window(window_id)
         {
             return w.requested_cursor;
         }
@@ -1852,6 +1424,15 @@ impl CompositorCore {
         &self.a11y
     }
 
+    /// Ensure the root accessibility tree reflects current structural state (including
+    /// client-pushed subtrees) and return it without performing any blocking IPC.
+    pub fn ensure_a11y_tree(&mut self) -> &A11yTree {
+        if self.a11y_dirty {
+            self.rebuild_a11y();
+        }
+        &self.a11y
+    }
+
     /// Map from `surface_id` to its `Role::Window` node ID in [`Self::a11y_tree`].
     #[inline]
     pub fn window_a11y_ids(&self) -> &[(u32, u32)] {
@@ -1960,9 +1541,25 @@ impl CompositorCore {
         self.create_surface_with_min(title, app_id, role, width, height, (0, 0))
     }
 
+    /// Convenience wrapper matching `Compositor::create_window`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_window(
+        &mut self,
+        title: &str,
+        app_id: &str,
+        role: SurfaceRole,
+        width: u32,
+        height: u32,
+        min_width: u32,
+        min_height: u32,
+    ) -> Option<u32> {
+        self.create_surface_with_min(title, app_id, role, width, height, (min_width, min_height))
+    }
+
     /// [`Self::create_surface`] for a client that lays out no smaller than `min`
     /// (`create_surface` `min_width`, `min_height`; `0` for none): a floating
-    /// window starts, and is resized, no smaller (within the work area).
+    /// window starts centered (or at its remembered per-app geometry) and cascades
+    /// only on origin collision.
     pub fn create_surface_with_min(
         &mut self,
         title: &str,
@@ -1975,6 +1572,11 @@ impl CompositorCore {
         if self.windows.len() >= MAX_SURFACES {
             return None;
         }
+        // Reject Panel/Popup via generic create_surface — they require create_panel/create_popup.
+        let role = match role {
+            SurfaceRole::Panel | SurfaceRole::Popup => SurfaceRole::Normal,
+            other => other,
+        };
         let id = self.next_surface_id;
         self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
 
@@ -1987,48 +1589,30 @@ impl CompositorCore {
             _ => {
                 let min_w = min.0.clamp(MIN_WIN_W, MAX_SURFACE_DIM).min(work.w.max(1));
                 let min_h = min.1.clamp(MIN_WIN_H, MAX_SURFACE_DIM).min(work.h.max(1));
-                let w = width.clamp(min_w, work.w.max(min_w));
-                let h = height.clamp(min_h, work.h.max(min_h));
-                let step = (self.next_cascade % 6) * 28;
-                self.next_cascade = self.next_cascade.wrapping_add(1);
-                let x = work.x + 48 + step;
-                let y = work.y + 40 + step;
-                let clamped_x = x.min(work.right() - (w as i32)).max(work.x);
-                let clamped_y = y.min(work.bottom() - (h as i32)).max(work.y);
-                (Rect::new(clamped_x, clamped_y, w, h), Tile::Floating)
+                let remembered = if !app_id.is_empty() && role == SurfaceRole::Normal {
+                    self.remembered_geometry.iter().find(|(k, _)| k.eq_ignore_ascii_case(app_id)).map(|(_, r)| *r)
+                } else {
+                    None
+                };
+                let r = layout::place_centered_with_cascade(work, &self.windows, width, height, min_w, min_h, remembered);
+                (r, Tile::Floating)
             }
         };
 
         let scale_pct = self.scale_for_rect(rect);
-        let mut win = WindowState {
+        let mut win = WindowState::new(
             id,
-            title: String::from(title),
-            app_id: String::from(app_id),
+            String::from(title),
+            String::from(app_id),
             role,
             tile,
-            restore_tile: tile,
             rect,
-            restore_rect: rect,
-            width: 0,
-            height: 0,
-            stride: 0,
-            glass_regions: Vec::new(),
-            requested_cursor: Cursor::Default,
-            focused: false,
-            visible: false,
-            configure_serial: 1,
-            acked_configure_serial: 0,
-            configured: [(0, 0, 0); CONFIGURE_HISTORY],
-            acked_size: None,
-            min_size: (min.0.min(MAX_SURFACE_DIM), min.1.min(MAX_SURFACE_DIM)),
-            drawn_for: 0,
-            composited: false,
+            (min.0.min(MAX_SURFACE_DIM), min.1.min(MAX_SURFACE_DIM)),
             scale_pct,
-            pending_close: false,
-        };
-        win.record_configure();
-        // Its client learns its first state the way it learns every later
-        // one: a `Configure` in its ring, there before `create_window` returns.
+            None,
+            None,
+        );
+        win.reconfigure();
         let first = win.configure_event(self.theme.is_dark());
         self.insert_window_in_layer(win);
         self.push_surface_event(id, first);
@@ -2037,9 +1621,96 @@ impl CompositorCore {
         Some(id)
     }
 
-    /// Damage rectangle for a window including its architectural drop shadow (floating only).
+    /// Create a shell-only anchored panel surface (`Compositor::create_panel @17`).
+    pub fn create_panel(&mut self, anchor: Anchor, exclusive_zone: u32, width: u32, height: u32) -> Option<u32> {
+        if self.windows.len() >= MAX_SURFACES {
+            return None;
+        }
+        let out = self.primary_output().unwrap_or(OutputGeometry {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            refresh_mhz: 60_000,
+            primary: true,
+            scale_pct: 100,
+        });
+        let clamped_zone = exclusive_zone.min(out.height / 3).min(out.width / 3);
+        let cfg = PanelConfig { anchor, exclusive_zone: clamped_zone };
+        let rect = layout::panel_rect_on_output(out, cfg, width.max(1), height.max(1));
+        let id = self.next_surface_id;
+        self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
+        let scale_pct = out.effective_scale_pct();
+        let mut win = WindowState::new(
+            id,
+            String::from("Panel"),
+            String::from("shell"),
+            SurfaceRole::Panel,
+            Tile::Floating,
+            rect,
+            (1, 1),
+            scale_pct,
+            Some(cfg),
+            None,
+        );
+        win.reconfigure();
+        let first = win.configure_event(self.theme.is_dark());
+        self.insert_window_in_layer(win);
+        self.push_surface_event(id, first);
+        self.a11y_dirty = true;
+        self.mark_all_outputs_dirty();
+        Some(id)
+    }
+
+    /// Create a parent-anchored popup surface (`Compositor::create_popup @18`).
+    /// Refused while the session is locked or if `parent_id` does not exist.
+    pub fn create_popup(&mut self, parent_id: u32, anchor_x: i32, anchor_y: i32, width: u32, height: u32) -> Option<u32> {
+        if self.locked || self.windows.len() >= MAX_SURFACES {
+            return None;
+        }
+        let parent = self.window(parent_id)?;
+        if parent.phase.is_dead() {
+            return None;
+        }
+        let parent_rect = parent.rect;
+        let parent_app_id = parent.app_id.clone();
+        let out = self
+            .outputs
+            .iter()
+            .copied()
+            .find(|o| o.desktop_rect().contains(parent_rect.x + parent_rect.w as i32 / 2, parent_rect.y + parent_rect.h as i32 / 2))
+            .or_else(|| self.primary_output())
+            .unwrap_or(OutputGeometry { id: 0, x: 0, y: 0, width: 1280, height: 720, refresh_mhz: 60_000, primary: true, scale_pct: 100 });
+        let rect = layout::popup_rect_on_output(out, parent_rect, anchor_x, anchor_y, width.max(1), height.max(1));
+        let id = self.next_surface_id;
+        self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
+        let scale_pct = out.effective_scale_pct();
+        let cfg = PopupConfig { parent_id, anchor_x, anchor_y };
+        let mut win = WindowState::new(
+            id,
+            String::from("Popup"),
+            parent_app_id,
+            SurfaceRole::Popup,
+            Tile::Floating,
+            rect,
+            (1, 1),
+            scale_pct,
+            None,
+            Some(cfg),
+        );
+        win.reconfigure();
+        let first = win.configure_event(self.theme.is_dark());
+        self.insert_window_in_layer(win);
+        self.push_surface_event(id, first);
+        self.a11y_dirty = true;
+        Some(id)
+    }
+
+    /// Damage rectangle for a window including its compositor-owned elevation drop shadow.
     fn window_damage_rect(win: &WindowState) -> Rect {
-        if win.role != SurfaceRole::Login && win.tile == Tile::Floating { win.rect.inset(-WINDOW_SHADOW_PAD) } else { win.rect }
+        let elev = render::window_elevation(win.role, win.tile, win.focused, false);
+        if !matches!(elev, Elevation::Level0) { win.rect.inset(-render::WINDOW_SHADOW_OUTSET) } else { win.rect }
     }
 
     /// Damage rectangle covering the bottom Telemetry Rail plus any floating hover tooltip pill.
@@ -2077,9 +1748,13 @@ impl CompositorCore {
                 areas.push(r);
             }
             let local = Rect::new(win.rect.x.saturating_sub(out.x), win.rect.y.saturating_sub(out.y), win.rect.w, win.rect.h);
-            for gr in &win.glass_regions {
-                let g =
-                    Rect::new(local.x.saturating_add(gr.x), local.y.saturating_add(gr.y), gr.w, gr.h.saturating_add(WINDOW_CORNER_RADIUS));
+            for mat in &win.regions.material {
+                let g = Rect::new(
+                    local.x.saturating_add(mat.rect.x),
+                    local.y.saturating_add(mat.rect.y),
+                    mat.rect.w,
+                    mat.rect.h.saturating_add(WINDOW_CORNER_RADIUS),
+                );
                 let g = g.intersect(local);
                 if !g.is_empty() {
                     areas.push(g);
@@ -2195,7 +1870,7 @@ impl CompositorCore {
             return None;
         }
         let win = self.window_at(px, py)?;
-        if win.role == SurfaceRole::Login {
+        if matches!(win.role, SurfaceRole::Login | SurfaceRole::Panel | SurfaceRole::Popup) || win.has_declared_regions() {
             return None;
         }
         let chrome = win.chrome_rects();
@@ -2230,7 +1905,7 @@ impl CompositorCore {
             }
             // Only what the buffer draws has edges (or blocks the windows behind).
             let r = win.drawn_rect();
-            if win.role == SurfaceRole::Login || win.tile != Tile::Floating {
+            if matches!(win.role, SurfaceRole::Login | SurfaceRole::Panel | SurfaceRole::Popup) || win.tile != Tile::Floating {
                 // An opaque non-floating window in front blocks resize bands behind it.
                 if r.contains(px, py) {
                     return None;
@@ -2292,8 +1967,9 @@ impl CompositorCore {
     /// hover moves off it while it is not pointer-captured.
     fn set_hovered_surface(&mut self, next: Option<u32>) {
         if self.hovered_surface != next {
+            let captured = matches!(self.grab, Grab::Implicit { window_id, .. } if Some(window_id) == self.hovered_surface);
             if let Some(old_wid) = self.hovered_surface
-                && self.captured_surface != Some(old_wid)
+                && !captured
                 && self.windows.iter().any(|w| w.id == old_wid)
             {
                 self.push_surface_event(old_wid, UiEvent::PointerLeave);
@@ -2314,26 +1990,54 @@ impl CompositorCore {
         }
     }
 
-    /// Remove a closed or revoked surface and damage its former screen rectangle.
+    /// Dismiss all currently active popups (sending `Close` and removing them from the window list).
+    fn dismiss_all_popups(&mut self) {
+        let popup_ids: Vec<u32> = self.windows.iter().filter(|w| w.role == SurfaceRole::Popup).map(|w| w.id).collect();
+        for pid in popup_ids {
+            self.push_surface_event(pid, UiEvent::Close);
+            self.remove_surface(pid);
+        }
+    }
+
+    /// Save floating geometry for `app_id` so the next window of this app opens where the user left it.
+    fn remember_app_geometry(&mut self, app_id: &str, rect: Rect) {
+        if app_id.is_empty() || rect.w < MIN_WIN_W || rect.h < MIN_WIN_H {
+            return;
+        }
+        if let Some((_, existing)) = self.remembered_geometry.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(app_id)) {
+            *existing = rect;
+            return;
+        }
+        if self.remembered_geometry.len() >= MAX_REMEMBERED_GEOMETRY {
+            self.remembered_geometry.remove(0);
+        }
+        self.remembered_geometry.push((String::from(app_id), rect));
+    }
+
+    /// Remove a closed or revoked surface, recursively remove any child popups,
+    /// clean up grabs/focus, and damage its former screen rectangle.
     pub fn remove_surface(&mut self, id: u32) -> bool {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return false;
         };
-        let removed = self.windows.remove(pos);
-        if self.dragging.is_some_and(|d| d.window_id == id) {
-            if let Some(tile) = self.dragging.and_then(|d| d.snap_preview) {
-                let pr = self.snap_preview_rect_at(tile, self.cursor_x, self.cursor_y);
-                self.mark_desktop_damage(pr.inset(-6));
-            }
-            self.dragging = None;
+        let mut removed = self.windows.remove(pos);
+        let _ = removed.transition(WindowPhase::Dead);
+
+        // Save last floating geometry for Normal apps.
+        if removed.role == SurfaceRole::Normal && !removed.app_id.is_empty() {
+            let geom = if removed.tile == Tile::Floating { removed.rect } else { removed.restore_rect };
+            self.remember_app_geometry(&removed.app_id, geom);
         }
-        if self.resizing.is_some_and(|r| r.window_id == id) {
-            self.resizing = None;
+
+        // Clean up any snap preview damage if this window was being moved.
+        if let Grab::Move { window_id, snap_preview: Some(tile), .. } = self.grab
+            && window_id == id
+        {
+            let pr = self.snap_preview_rect_at(tile, self.cursor_x, self.cursor_y);
+            self.mark_desktop_damage(pr.inset(-6));
         }
-        if self.captured_surface == Some(id) {
-            self.captured_surface = None;
-            self.captured_buttons = 0;
-        }
+        self.grab.clear_for_window(id);
+
         if self.hovered_surface == Some(id) {
             self.hovered_surface = None;
         }
@@ -2357,13 +2061,20 @@ impl CompositorCore {
         if removed.tile != Tile::Minimized {
             self.mark_desktop_damage(Self::window_damage_rect(&removed));
         }
+        if removed.role == SurfaceRole::Panel {
+            self.mark_all_outputs_dirty();
+        }
+
+        // Recursively remove any popups parented to this window (no orphan popups!).
+        let child_popups: Vec<u32> = self.windows.iter().filter(|w| w.popup.is_some_and(|p| p.parent_id == id)).map(|w| w.id).collect();
+        for cid in child_popups {
+            self.push_surface_event(cid, UiEvent::Close);
+            self.remove_surface(cid);
+        }
+
         if removed.focused {
-            let next_focus = self
-                .windows
-                .iter()
-                .rev()
-                .find(|w| w.visible && w.tile != Tile::Minimized && (!self.locked || w.role == SurfaceRole::Login))
-                .map(|w| w.id);
+            let next_focus =
+                self.windows.iter().rev().find(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login)).map(|w| w.id);
             self.apply_focus(next_focus);
         }
         if let Some(dock_rect) = self.dock_damage_rect() {
@@ -2409,9 +2120,8 @@ impl CompositorCore {
         if self.hovered_surface == Some(id) {
             self.set_hovered_surface(None);
         }
-        if self.captured_surface == Some(id) {
-            self.captured_surface = None;
-            self.captured_buttons = 0;
+        if matches!(self.grab, Grab::Implicit { window_id, .. } if window_id == id) {
+            self.grab.clear();
         }
     }
 
@@ -2429,8 +2139,31 @@ impl CompositorCore {
         }
         win.drawn_for = drawn_for;
         win.composited = false;
+        win.pending_frame_done = true;
         self.show_surface(id, damage_rects);
         Ok(())
+    }
+
+    /// Explicitly mark `pending_frame_done` for surface `id`.
+    pub fn mark_frame_done_pending(&mut self, id: u32) -> bool {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        win.pending_frame_done = true;
+        true
+    }
+
+    /// Drain every window ID that has a pending `frame_done` completion — including occluded
+    /// and minimized surfaces — so clients never stall on frame pacing.
+    pub fn take_frame_done_windows(&mut self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for w in &mut self.windows {
+            if w.pending_frame_done {
+                w.pending_frame_done = false;
+                out.push(w.id);
+            }
+        }
+        out
     }
 
     /// How much of the desktop is still changing: the windows on screen whose
@@ -2456,13 +2189,20 @@ impl CompositorCore {
         let was_visible = self.windows[idx].visible;
         let role = self.windows[idx].role;
         let is_minimized = self.windows[idx].tile == Tile::Minimized;
-        self.windows[idx].visible = true;
+        if is_minimized {
+            self.windows[idx].visible = true;
+        } else {
+            let _ = self.windows[idx].transition(WindowPhase::Mapped);
+        }
         let rect = self.windows[idx].rect;
         let dmg_full = Self::window_damage_rect(&self.windows[idx]);
 
         if !was_visible {
             self.a11y_dirty = true;
-            let should_focus = if self.locked { role == SurfaceRole::Login } else { !is_minimized };
+            if role == SurfaceRole::Popup && !self.locked {
+                self.grab.push_popup(id);
+            }
+            let should_focus = if self.locked { role == SurfaceRole::Login } else { !is_minimized && role != SurfaceRole::Panel };
             if should_focus {
                 let win = self.windows.remove(idx);
                 self.insert_window_in_layer(win);
@@ -2501,22 +2241,39 @@ impl CompositorCore {
         if !minimized {
             self.mark_desktop_damage(rect);
         }
-        // The Dock shows minimized windows by title: a change can move
-        // every entry in it.
         if let Some(dock_rect) = self.dock_damage_rect() {
             self.mark_desktop_damage(dock_rect);
         }
         true
     }
 
-    /// Update bounded optical glass backdrop regions for surface `id`.
+    /// Update client-declared `drag`, `controls`, and `material` regions (`Surface::set_regions @15`).
+    pub fn set_regions(&mut self, id: u32, drag: Vec<Rect>, controls: Vec<Rect>, material: Vec<MaterialRegionSpec>) -> bool {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        win.regions.drag = drag.into_iter().filter(|r| !r.is_empty()).take(MAX_CLIENT_REGIONS).collect();
+        win.regions.controls = controls.into_iter().filter(|r| !r.is_empty()).take(MAX_CLIENT_REGIONS).collect();
+        win.regions.material = material.into_iter().filter(|m| !m.rect.is_empty()).take(MAX_CLIENT_REGIONS).collect();
+        win.glass_regions = win.regions.material.iter().map(|m| m.rect).collect();
+        let rect = win.rect;
+        let minimized = win.tile == Tile::Minimized;
+        if !minimized {
+            self.mark_desktop_damage(rect);
+        }
+        true
+    }
+
+    /// Update bounded optical glass backdrop regions for surface `id` (convenience wrapper over `set_regions`).
     pub fn set_surface_glass_regions(&mut self, id: u32, regions: &[Rect]) -> bool {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
         };
+        win.regions.material.clear();
         win.glass_regions.clear();
         for &r in regions.iter().take(MAX_GLASS_REGIONS) {
             if !r.is_empty() {
+                win.regions.material.push(MaterialRegionSpec { rect: r, radius: WINDOW_CORNER_RADIUS, kind: MaterialKind::Toolbar });
                 win.glass_regions.push(r);
             }
         }
@@ -2528,10 +2285,34 @@ impl CompositorCore {
         true
     }
 
+    /// Store a client's pushed accessibility tree (`Surface::set_a11y_tree @16`, zero blocking pulls).
+    pub fn set_pushed_a11y(&mut self, id: u32, nodes: Vec<A11yNode>, generation: u64) -> bool {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return false;
+        };
+        if generation < win.a11y_generation {
+            return false;
+        }
+        win.a11y_nodes = nodes;
+        win.a11y_generation = generation;
+        self.a11y_dirty = true;
+        true
+    }
+
+    /// Enqueue a non-blocking `UiEvent::A11yPerform` record on surface `id`'s event ring.
+    pub fn queue_a11y_perform(&mut self, id: u32, client_node_id: u32, action: A11yAction) -> bool {
+        if !self.windows.iter().any(|w| w.id == id) {
+            return false;
+        }
+        self.push_surface_event(id, UiEvent::A11yPerform { node_id: client_node_id, action: action.raw() });
+        true
+    }
+
     /// Return the current [`Configure`] state for surface `id`.
     pub fn configure_for(&self, id: u32) -> Option<Configure> {
         let dark = self.theme.is_dark();
-        self.windows.iter().find(|w| w.id == id).map(|w| w.configure(dark))
+        let accent = self.accent;
+        self.windows.iter().find(|w| w.id == id).map(|w| w.configure(dark, accent))
     }
 
     /// Acknowledge a configure serial: its size is the one the next `attach`
@@ -2636,12 +2417,15 @@ impl CompositorCore {
         }
     }
 
-    /// Tile, minimize, or restore window `id`, respecting the work area of the output containing
+    /// Tile, minimize, fullscreen, or restore window `id`, respecting the work area of the output containing
     /// the window's center.
     pub fn tile_window(&mut self, id: u32, tile: Tile, _now_ns: u64) -> bool {
         let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
             return false;
         };
+        if matches!(self.windows[idx].role, SurfaceRole::Panel | SurfaceRole::Popup | SurfaceRole::Login) {
+            return false;
+        }
         let old_dmg = Self::window_damage_rect(&self.windows[idx]);
         let old_rect = self.windows[idx].rect;
         let old_tile = self.windows[idx].tile;
@@ -2656,8 +2440,9 @@ impl CompositorCore {
             }
             self.windows[idx].restore_tile = old_tile;
             self.windows[idx].tile = Tile::Minimized;
-            self.windows[idx].reconfigure();
             let was_focused = self.windows[idx].focused;
+            let _ = self.windows[idx].transition(WindowPhase::Unmapped);
+            self.windows[idx].reconfigure();
             let wid = self.windows[idx].id;
             let mut ev = self.windows[idx].configure_event(self.theme.is_dark());
             if let UiEvent::Configure { ref mut flags, .. } = ev {
@@ -2665,29 +2450,16 @@ impl CompositorCore {
             }
             self.push_surface_event(wid, ev);
 
-            if self.captured_surface == Some(wid) {
-                self.captured_surface = None;
-                self.captured_buttons = 0;
-            }
+            self.grab.clear_for_window(wid);
             if self.hovered_surface == Some(wid) {
                 self.set_hovered_surface(None);
-            }
-            if self.dragging.is_some_and(|d| d.window_id == wid) {
-                self.dragging = None;
-            }
-            if self.resizing.is_some_and(|r| r.window_id == wid) {
-                self.resizing = None;
             }
             self.tab_cycle = None;
             self.a11y_dirty = true;
             self.mark_desktop_damage(old_dmg);
             if was_focused {
-                let next_focus = self
-                    .windows
-                    .iter()
-                    .rev()
-                    .find(|w| w.visible && w.tile != Tile::Minimized && (!self.locked || w.role == SurfaceRole::Login))
-                    .map(|w| w.id);
+                let next_focus =
+                    self.windows.iter().rev().find(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login)).map(|w| w.id);
                 self.apply_focus(next_focus);
             }
             if let Some(dock_rect) = self.dock_damage_rect() {
@@ -2700,6 +2472,8 @@ impl CompositorCore {
             self.windows[idx].restore_rect = old_rect;
         }
 
+        let out_rect =
+            self.output_rect_at(old_rect.x.saturating_add((old_rect.w / 2) as i32), old_rect.y.saturating_add((old_rect.h / 2) as i32));
         let new_rect = match tile {
             Tile::Left => Rect::new(work.x, work.y, work.w / 2, work.h),
             Tile::Right => {
@@ -2707,8 +2481,15 @@ impl CompositorCore {
                 Rect::new(work.x + (half as i32), work.y, work.w - half, work.h)
             }
             Tile::Maximized => work,
+            Tile::Fullscreen => {
+                if !out_rect.is_empty() {
+                    out_rect
+                } else {
+                    work
+                }
+            }
             _ => {
-                let (min_w, min_h) = self.windows[idx].min_size_in(work);
+                let (min_w, min_h) = self.windows[idx].min_floating_size(work, MIN_WIN_W, MIN_WIN_H);
                 let mut r = self.windows[idx].restore_rect;
                 r.w = r.w.clamp(min_w, work.w.max(min_w));
                 r.h = r.h.clamp(min_h, work.h.max(min_h));
@@ -2725,6 +2506,9 @@ impl CompositorCore {
         win.restore_tile = tile;
         win.rect = new_rect;
         win.scale_pct = new_scale;
+        if old_tile == Tile::Minimized && win.visible {
+            let _ = win.transition(WindowPhase::Mapped);
+        }
         win.reconfigure();
         let wid = win.id;
         let ev = win.configure_event(dark);
@@ -3133,6 +2917,17 @@ impl CompositorCore {
             return ShellAction::default();
         }
 
+        // Esc dismisses active popup grab stack (topmost first).
+        if !self.locked
+            && down
+            && usage == hid::KEY_ESC
+            && let Some(pid) = self.grab.popup_top()
+        {
+            self.push_surface_event(pid, UiEvent::Close);
+            self.remove_surface(pid);
+            return ShellAction::default();
+        }
+
         // Esc dismisses any active Dock popover.
         if !self.locked && self.active_popover.is_some() && down && usage == hid::KEY_ESC {
             self.close_popover();
@@ -3238,22 +3033,22 @@ impl CompositorCore {
         self.cursor_visible = true;
 
         // 1. Active 8-edge floating window resize.
-        if let Some(rs) = self.resizing {
-            let work = self.work_area_for_rect(rs.orig_rect);
-            if let Some(idx) = self.windows.iter().position(|w| w.id == rs.window_id) {
+        if let Grab::Resize { window_id, edge, start_px, start_py, orig_rect } = self.grab {
+            let work = self.work_area_for_rect(orig_rect);
+            if let Some(idx) = self.windows.iter().position(|w| w.id == window_id) {
                 let old_dmg = Self::window_damage_rect(&self.windows[idx]);
                 let old_rect = self.windows[idx].rect;
-                let dx = nx - rs.start_px;
-                let dy = ny - rs.start_py;
-                let (min_w, min_h) = self.windows[idx].min_size_in(work);
+                let dx = nx - start_px;
+                let dy = ny - start_py;
+                let (min_w, min_h) = self.windows[idx].min_floating_size(work, MIN_WIN_W, MIN_WIN_H);
                 let (min_w, min_h) = (min_w as i32, min_h as i32);
 
-                let mut left = rs.orig_rect.x;
-                let mut top = rs.orig_rect.y;
-                let mut right = rs.orig_rect.right();
-                let mut bottom = rs.orig_rect.bottom();
+                let mut left = orig_rect.x;
+                let mut top = orig_rect.y;
+                let mut right = orig_rect.right();
+                let mut bottom = orig_rect.bottom();
 
-                match rs.edge {
+                match edge {
                     ResizeEdge::E | ResizeEdge::NE | ResizeEdge::SE => {
                         let lo = left.saturating_add(min_w).min(work.right());
                         right = right.saturating_add(dx).clamp(lo, work.right().max(lo));
@@ -3264,7 +3059,7 @@ impl CompositorCore {
                     }
                     ResizeEdge::N | ResizeEdge::S => {}
                 }
-                match rs.edge {
+                match edge {
                     ResizeEdge::S | ResizeEdge::SE | ResizeEdge::SW => {
                         let lo = top.saturating_add(min_h).min(work.bottom());
                         bottom = bottom.saturating_add(dy).clamp(lo, work.bottom().max(lo));
@@ -3301,18 +3096,20 @@ impl CompositorCore {
         }
 
         // 2. Active window drag with 4 px (floating) / 6 px (tiled) hysteresis.
-        if let Some(mut drag) = self.dragging {
+        if let Grab::Move { window_id, mut offset_x, mut offset_y, start_px, start_py, mut started_tiled, mut moved, mut snap_preview } =
+            self.grab
+        {
             let desktop = self.desktop_bounds();
             let out_rect = self.output_rect_at(nx, ny);
             let work = self.work_area_for_point(nx, ny);
-            if let Some(idx) = self.windows.iter().position(|w| w.id == drag.window_id) {
-                let thresh = if drag.started_tiled { TILED_DRAG_HYSTERESIS_PX } else { DRAG_HYSTERESIS_PX };
-                if !drag.moved {
-                    if (nx - drag.start_px).abs() < thresh && (ny - drag.start_py).abs() < thresh {
+            if let Some(idx) = self.windows.iter().position(|w| w.id == window_id) {
+                let thresh = if started_tiled { TILED_DRAG_HYSTERESIS_PX } else { DRAG_HYSTERESIS_PX };
+                if !moved {
+                    if (nx - start_px).abs() < thresh && (ny - start_py).abs() < thresh {
                         self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
                         return;
                     }
-                    drag.moved = true;
+                    moved = true;
                     self.last_header_click = None;
                 }
 
@@ -3320,16 +3117,16 @@ impl CompositorCore {
                 let old_win_rect = self.windows[idx].rect;
 
                 // Tearing a maximized/tiled window cleanly restores it to `restore_rect` right when drag starts.
-                if drag.started_tiled {
-                    let (min_w, min_h) = self.windows[idx].min_size_in(work);
+                if started_tiled {
+                    let (min_w, min_h) = self.windows[idx].min_floating_size(work, MIN_WIN_W, MIN_WIN_H);
                     let mut r = self.windows[idx].restore_rect;
                     r.w = r.w.clamp(min_w, work.w.max(min_w));
                     r.h = r.h.clamp(min_h, work.h.max(min_h));
                     let old_w = old_win_rect.w.max(1) as i64;
-                    let scaled_off = ((drag.offset_x as i64) * (r.w as i64)) / old_w;
-                    drag.offset_x = scaled_off.clamp(24, (r.w as i64).saturating_sub(96).max(24)) as i32;
-                    drag.offset_y = drag.offset_y.clamp(4, WINDOW_HEADER_H - 4);
-                    drag.started_tiled = false;
+                    let scaled_off = ((offset_x as i64) * (r.w as i64)) / old_w;
+                    offset_x = scaled_off.clamp(24, (r.w as i64).saturating_sub(96).max(24)) as i32;
+                    offset_y = offset_y.clamp(4, WINDOW_HEADER_H - 4);
+                    started_tiled = false;
 
                     let dark = self.theme.is_dark();
                     let win = &mut self.windows[idx];
@@ -3348,7 +3145,7 @@ impl CompositorCore {
                 let keep_x = 96.min(win_w.max(32));
                 let min_x = desktop.x - win_w + keep_x;
                 let max_x = desktop.right() - keep_x;
-                let mut new_x = (nx - drag.offset_x).clamp(min_x, max_x.max(min_x));
+                let mut new_x = (nx - offset_x).clamp(min_x, max_x.max(min_x));
                 if (new_x - work.x).abs() <= EDGE_MAGNET_PX {
                     new_x = work.x;
                 } else if ((new_x + win_w) - work.right()).abs() <= EDGE_MAGNET_PX {
@@ -3357,7 +3154,7 @@ impl CompositorCore {
 
                 let min_y = desktop.y;
                 let max_y = (desktop.bottom() - WINDOW_HEADER_H).max(min_y);
-                let mut new_y = (ny - drag.offset_y).clamp(min_y, max_y);
+                let mut new_y = (ny - offset_y).clamp(min_y, max_y);
                 if (new_y - work.y).abs() <= EDGE_MAGNET_PX {
                     new_y = work.y;
                 } else if ((new_y + win_h) - work.bottom()).abs() <= EDGE_MAGNET_PX {
@@ -3374,8 +3171,8 @@ impl CompositorCore {
                     None
                 };
 
-                if next_preview != drag.snap_preview {
-                    if let Some(old_tile) = drag.snap_preview {
+                if next_preview != snap_preview {
+                    if let Some(old_tile) = snap_preview {
                         let r = self.snap_preview_rect_at(old_tile, nx, ny);
                         self.mark_desktop_damage(r.inset(-6));
                     }
@@ -3383,10 +3180,10 @@ impl CompositorCore {
                         let r = self.snap_preview_rect_at(new_tile, nx, ny);
                         self.mark_desktop_damage(r.inset(-6));
                     }
-                    drag.snap_preview = next_preview;
+                    snap_preview = next_preview;
                 }
 
-                self.dragging = Some(drag);
+                self.grab = Grab::Move { window_id, offset_x, offset_y, start_px, start_py, started_tiled, moved, snap_preview };
                 if new_x != old_win_rect.x || new_y != old_win_rect.y || self.windows[idx].rect.w != old_win_rect.w {
                     self.windows[idx].rect.x = new_x;
                     self.windows[idx].rect.y = new_y;
@@ -3412,19 +3209,16 @@ impl CompositorCore {
         }
 
         // 3. Active pointer capture on a client surface (routes ALL motion to `wid`, even outside `win.rect`!).
-        if let Some(wid) = self.captured_surface {
-            if let Some(rect) = self
-                .window(wid)
-                .filter(|w| w.visible && w.tile != Tile::Minimized && (!self.locked || w.role == SurfaceRole::Login))
-                .map(|w| w.rect)
+        if let Grab::Implicit { window_id: wid, .. } = self.grab {
+            if let Some(rect) =
+                self.window(wid).filter(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login)).map(|w| w.rect)
             {
                 let mods = self.keyboard.mods();
                 self.push_surface_event(wid, UiEvent::PointerMove { x: nx - rect.x, y: ny - rect.y, mods });
                 self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
                 return;
             } else {
-                self.captured_surface = None;
-                self.captured_buttons = 0;
+                self.grab.clear();
             }
         }
 
@@ -3644,10 +3438,10 @@ impl CompositorCore {
         }
 
         // 1. Active window resize release/consumption.
-        if let Some(rs) = self.resizing {
+        if let Grab::Resize { window_id, .. } = self.grab {
             if button == BTN_LEFT && !pressed {
-                self.resizing = None;
-                if let Some(w) = self.window(rs.window_id) {
+                self.grab.clear();
+                if let Some(w) = self.window(window_id) {
                     let dmg = Self::window_damage_rect(w);
                     self.mark_desktop_damage(dmg);
                 }
@@ -3657,16 +3451,14 @@ impl CompositorCore {
         }
 
         // 2. Active window drag release/consumption.
-        if let Some(drag) = self.dragging {
+        if let Grab::Move { window_id, moved, snap_preview, .. } = self.grab {
             if button == BTN_LEFT && !pressed {
-                self.dragging = None;
-                if let Some(tile) = drag.snap_preview {
+                self.grab.clear();
+                if let Some(tile) = snap_preview {
                     let pr = self.snap_preview_rect_at(tile, px, py);
                     self.mark_desktop_damage(pr.inset(-6));
-                    self.tile_window(drag.window_id, tile, now_ns);
-                } else if drag.moved
-                    && let Some(w) = self.window(drag.window_id)
-                {
+                    self.tile_window(window_id, tile, now_ns);
+                } else if moved && let Some(w) = self.window(window_id) {
                     let dmg = Self::window_damage_rect(w);
                     self.mark_desktop_damage(dmg);
                 }
@@ -3675,34 +3467,55 @@ impl CompositorCore {
             return ShellAction::default();
         }
 
+        // 2b. Active popup grab stack: click outside every popup in the stack dismisses all popups.
+        if let Grab::Popup { ref stack } = self.grab {
+            if pressed {
+                let hit_popup = stack
+                    .iter()
+                    .rev()
+                    .find_map(|&pid| self.window(pid).filter(|w| w.drawn_rect().contains(px, py)).map(|w| (w.id, w.rect)));
+                if let Some((pid, prect)) = hit_popup {
+                    self.push_surface_event(pid, UiEvent::PointerButton { button, pressed: true, x: px - prect.x, y: py - prect.y, mods });
+                } else {
+                    self.dismiss_swallow_buttons |= button_bit(button);
+                    self.dismiss_all_popups();
+                }
+            } else if let Some(pid) = stack.last().copied()
+                && let Some(prect) = self.window(pid).map(|w| w.rect)
+            {
+                self.push_surface_event(pid, UiEvent::PointerButton { button, pressed: false, x: px - prect.x, y: py - prect.y, mods });
+            }
+            return ShellAction::default();
+        }
+
         // 3. Active pointer capture on a client surface (delivers ALL presses/releases until all buttons up).
-        if let Some(wid) = self.captured_surface {
-            if let Some(rect) = self
-                .window(wid)
-                .filter(|w| w.visible && w.tile != Tile::Minimized && (!self.locked || w.role == SurfaceRole::Login))
-                .map(|w| w.rect)
+        if let Grab::Implicit { window_id: wid, mut buttons } = self.grab {
+            if let Some(rect) =
+                self.window(wid).filter(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login)).map(|w| w.rect)
             {
                 let bit = button_bit(button);
                 if pressed {
-                    self.captured_buttons |= bit;
+                    buttons |= bit;
+                    self.grab = Grab::Implicit { window_id: wid, buttons };
                     self.push_surface_event(wid, UiEvent::PointerButton { button, pressed: true, x: px - rect.x, y: py - rect.y, mods });
                 } else {
-                    self.captured_buttons &= !bit;
+                    buttons &= !bit;
                     self.push_surface_event(wid, UiEvent::PointerButton { button, pressed: false, x: px - rect.x, y: py - rect.y, mods });
-                    if self.captured_buttons == 0 {
-                        self.captured_surface = None;
+                    if buttons == 0 {
+                        self.grab.clear();
                         let over_dock = !self.locked && self.primary_dock_layout().is_some_and(|dl| dl.dock.contains(px, py));
                         let under = if over_dock { None } else { self.window_at(px, py).map(|w| w.id) };
                         if under != Some(wid) {
                             self.push_surface_event(wid, UiEvent::PointerLeave);
                         }
                         self.hovered_surface = under;
+                    } else {
+                        self.grab = Grab::Implicit { window_id: wid, buttons };
                     }
                 }
                 return ShellAction::default();
             } else {
-                self.captured_surface = None;
-                self.captured_buttons = 0;
+                self.grab.clear();
             }
         }
 
@@ -3988,61 +3801,80 @@ impl CompositorCore {
             if let Some((wid, edge)) = self.resize_edge_at(px, py) {
                 self.focus_window(wid);
                 if let Some(rect) = self.window(wid).map(|w| w.rect) {
-                    self.resizing = Some(ResizeState { window_id: wid, edge, start_px: px, start_py: py, orig_rect: rect });
+                    self.grab = Grab::Resize { window_id: wid, edge, start_px: px, start_py: py, orig_rect: rect };
                     self.set_hovered_surface(None);
                 }
                 return ShellAction::default();
             }
 
-            if let Some((wid, rect, tile, chrome)) = self.window_at(px, py).map(|w| (w.id, w.rect, w.tile, w.chrome_rects())) {
-                self.focus_window(wid);
-                if chrome.header.contains(px, py) {
-                    let ctrl = if chrome.close.contains(px, py) {
-                        Some(WindowCtrl::Close)
-                    } else if chrome.expand.contains(px, py) {
-                        Some(WindowCtrl::Expand)
-                    } else if chrome.split.contains(px, py) {
-                        Some(WindowCtrl::Split)
-                    } else if chrome.minimize.contains(px, py) {
-                        Some(WindowCtrl::Minimize)
-                    } else {
-                        None
-                    };
-                    if let Some(c) = ctrl {
-                        self.pressed_win_ctrl = Some((wid, c));
-                        self.hovered_win_ctrl = Some((wid, c));
-                        self.mark_desktop_damage(chrome.header);
+            if let Some((wid, role, rect, tile, chrome, has_declared, in_controls, in_drag)) = self.window_at(px, py).map(|w| {
+                let lx = px - w.rect.x;
+                let ly = py - w.rect.y;
+                (
+                    w.id,
+                    w.role,
+                    w.rect,
+                    w.tile,
+                    w.chrome_rects(),
+                    w.has_declared_regions(),
+                    w.in_client_controls(lx, ly),
+                    input::is_drag_region(w, lx, ly, WINDOW_HEADER_H),
+                )
+            }) {
+                if role != SurfaceRole::Panel {
+                    self.focus_window(wid);
+                }
+                // Client-declared controls take priority over drag and legacy header chrome.
+                if role != SurfaceRole::Panel && role != SurfaceRole::Popup && role != SurfaceRole::Login && !in_controls {
+                    if !has_declared && chrome.header.contains(px, py) {
+                        let ctrl = if chrome.close.contains(px, py) {
+                            Some(WindowCtrl::Close)
+                        } else if chrome.expand.contains(px, py) {
+                            Some(WindowCtrl::Expand)
+                        } else if chrome.split.contains(px, py) {
+                            Some(WindowCtrl::Split)
+                        } else if chrome.minimize.contains(px, py) {
+                            Some(WindowCtrl::Minimize)
+                        } else {
+                            None
+                        };
+                        if let Some(c) = ctrl {
+                            self.pressed_win_ctrl = Some((wid, c));
+                            self.hovered_win_ctrl = Some((wid, c));
+                            self.mark_desktop_damage(chrome.header);
+                            return ShellAction::default();
+                        }
+                    }
+                    if in_drag {
+                        // Double-clicking drag region (with <= 6 px spatial drift) toggles Maximize / Restore.
+                        if let Some((prev_wid, prev_ns, prev_x, prev_y)) = self.last_header_click
+                            && prev_wid == wid
+                            && now_ns.saturating_sub(prev_ns) <= HEADER_DBLCLICK_NS
+                            && (px - prev_x).abs() <= HEADER_DBLCLICK_DIST_PX
+                            && (py - prev_y).abs() <= HEADER_DBLCLICK_DIST_PX
+                        {
+                            self.last_header_click = None;
+                            let next_tile = if tile == Tile::Maximized { Tile::Floating } else { Tile::Maximized };
+                            self.tile_window(wid, next_tile, now_ns);
+                            return ShellAction::default();
+                        }
+                        self.last_header_click = Some((wid, now_ns, px, py));
+                        self.grab = Grab::Move {
+                            window_id: wid,
+                            offset_x: px - rect.x,
+                            offset_y: py - rect.y,
+                            start_px: px,
+                            start_py: py,
+                            started_tiled: tile != Tile::Floating,
+                            moved: false,
+                            snap_preview: None,
+                        };
                         return ShellAction::default();
                     }
-                    // Double-clicking header (with <= 6 px spatial drift) toggles Maximize / Restore.
-                    if let Some((prev_wid, prev_ns, prev_x, prev_y)) = self.last_header_click
-                        && prev_wid == wid
-                        && now_ns.saturating_sub(prev_ns) <= HEADER_DBLCLICK_NS
-                        && (px - prev_x).abs() <= HEADER_DBLCLICK_DIST_PX
-                        && (py - prev_y).abs() <= HEADER_DBLCLICK_DIST_PX
-                    {
-                        self.last_header_click = None;
-                        let next_tile = if tile == Tile::Maximized { Tile::Floating } else { Tile::Maximized };
-                        self.tile_window(wid, next_tile, now_ns);
-                        return ShellAction::default();
-                    }
-                    self.last_header_click = Some((wid, now_ns, px, py));
-                    self.dragging = Some(DragState {
-                        window_id: wid,
-                        offset_x: px - rect.x,
-                        offset_y: py - rect.y,
-                        start_px: px,
-                        start_py: py,
-                        started_tiled: tile != Tile::Floating,
-                        moved: false,
-                        snap_preview: None,
-                    });
-                    return ShellAction::default();
                 }
 
-                // Client surface body click: start pointer capture!
-                self.captured_surface = Some(wid);
-                self.captured_buttons = button_bit(button);
+                // Client surface body (or client-declared control) click: start implicit pointer capture!
+                self.grab = Grab::Implicit { window_id: wid, buttons: button_bit(button) };
                 self.hovered_surface = Some(wid);
                 self.push_surface_event(wid, UiEvent::PointerButton { button, pressed: true, x: px - rect.x, y: py - rect.y, mods });
                 return ShellAction::default();
@@ -4051,11 +3883,12 @@ impl CompositorCore {
         }
 
         // 10. Non-left buttons (right/middle) or locked-mode login clicks.
-        if let Some((wid, rect)) = self.window_at(px, py).map(|w| (w.id, w.rect)) {
+        if let Some((wid, role, rect)) = self.window_at(px, py).map(|w| (w.id, w.role, w.rect)) {
             if pressed {
-                self.focus_window(wid);
-                self.captured_surface = Some(wid);
-                self.captured_buttons |= button_bit(button);
+                if role != SurfaceRole::Panel {
+                    self.focus_window(wid);
+                }
+                self.grab = Grab::Implicit { window_id: wid, buttons: button_bit(button) };
                 self.hovered_surface = Some(wid);
             }
             self.push_surface_event(wid, UiEvent::PointerButton { button, pressed, x: px - rect.x, y: py - rect.y, mods });
@@ -4213,6 +4046,13 @@ impl CompositorCore {
                 self.focus_window(wid);
                 Ok(ShellAction::default())
             }
+            (A11yTarget::ClientNode(wid, client_nid), act) => {
+                if self.queue_a11y_perform(wid, client_nid, act) {
+                    Ok(ShellAction::default())
+                } else {
+                    Err(A11yError::UnknownNode)
+                }
+            }
             (_, A11yAction::Focus) => {
                 self.a11y.set_focus(Some(node_id));
                 Ok(ShellAction::default())
@@ -4255,7 +4095,10 @@ impl CompositorCore {
         }
 
         let th = theme(self.theme);
-        let drag_snap = self.dragging.filter(|d| d.moved).and_then(|d| d.snap_preview.map(|t| (d.window_id, t)));
+        let drag_snap = match self.grab {
+            Grab::Move { window_id, moved: true, snap_preview: Some(t), .. } => Some((window_id, t)),
+            _ => None,
+        };
         let drag_snap_rect = drag_snap.map(|(wid, tile)| {
             let r = self.snap_preview_rect_at(tile, self.cursor_x, self.cursor_y);
             (wid, Rect::new(r.x - out.x, r.y - out.y, r.w, r.h))
@@ -4277,7 +4120,12 @@ impl CompositorCore {
         // frame left in `fb`: each damage rect is recomposed out to where the
         // halo reaches, and the ring outside the damage is put back after.
         let glass = self.glass_areas(&out, drag_snap_rect, dock_local_damage);
-        let halo = backdrop_halo(GLASS_BLUR_RADIUS);
+        let mut halo = MaterialService::max_halo(&[], self.theme);
+        for win in &self.windows {
+            if win.phase.is_mapped() {
+                halo = halo.max(MaterialService::max_halo(&win.regions.material, self.theme));
+            }
+        }
         let dirty_rects: Vec<Rect> = dirty_rects.into_iter().map(|d| glass_damage(d, &glass, halo, out_bounds)).collect();
         let mut ring_scratch = core::mem::take(&mut self.ring_scratch);
         let mut total_pixels = 0u64;
@@ -4329,7 +4177,7 @@ impl CompositorCore {
                         && drag_wid == win.id
                         && !snap_local.intersect(dirty).is_empty()
                     {
-                        self.blur_scratch.draw_glass_panel(&mut canvas, snap_local, WINDOW_CORNER_RADIUS, th, false);
+                        self.materials.scratch_mut().draw_glass_panel(&mut canvas, snap_local, WINDOW_CORNER_RADIUS, th, false);
                         fill_rounded_rect(
                             &mut canvas,
                             snap_local,
@@ -4341,145 +4189,23 @@ impl CompositorCore {
 
                     let wx = win.rect.x - out.x;
                     let wy = win.rect.y - out.y;
-                    let win_local = Rect::new(wx, wy, win.rect.w, win.rect.h);
-                    let is_dragging = self.dragging.is_some_and(|d| d.window_id == win.id && d.moved);
-                    // Floating windows get 12 px sculpted corners & shadow; maximized/tiled get crisp 0 px corners.
-                    let is_floating = win.role != SurfaceRole::Login && win.tile == Tile::Floating;
-                    let win_radius: u32 = if is_floating { WINDOW_CORNER_RADIUS } else { 0 };
+                    let is_dragging = matches!(self.grab, Grab::Move { window_id, moved: true, .. } if window_id == win.id);
 
-                    let win_outer_dirty = if is_floating { win_local.inset(-WINDOW_SHADOW_PAD) } else { win_local }.intersect(dirty);
-                    if win_outer_dirty.is_empty() {
-                        continue;
-                    }
+                    render::composite_window(
+                        &mut canvas,
+                        &mut self.materials,
+                        &mut self.row_scratch,
+                        win,
+                        wx,
+                        wy,
+                        dirty,
+                        th,
+                        is_dragging,
+                        &mut read_surface_row,
+                    );
 
-                    let drawn = win.drawn_rect();
-                    let (vis_w, vis_h) = (drawn.w, drawn.h);
-                    let surf_local = Rect::new(wx, wy, vis_w, vis_h);
-
-                    if is_floating && win.width > 0 && win.height > 0 {
-                        let (spread, dy, shadow_col) = if is_dragging {
-                            (20, 8, th.shadow_ambient.with_alpha(th.shadow_ambient.a.saturating_add(28)))
-                        } else if win.focused {
-                            (16, 6, th.shadow_ambient)
-                        } else {
-                            (10, 4, th.shadow_ambient.with_alpha(th.shadow_ambient.a / 2))
-                        };
-                        draw_shadow(&mut canvas, surf_local, win_radius as f32, shadow_col, spread, dy);
-                    }
-
-                    let win_dirty = win_local.intersect(dirty);
-                    if win_dirty.is_empty() || win.width == 0 || win.height == 0 {
-                        continue;
-                    }
-
-                    // Skip dead `draw_glass_panel` over opaque client buffers: probe a couple of rows
-                    // first and run backdrop blur ONLY when the client region actually has alpha < 255.
-                    let surf_vis = surf_local.intersect(win_dirty);
-                    for &gr in &win.glass_regions {
-                        let g_local = Rect::new(wx.saturating_add(gr.x), wy.saturating_add(gr.y), gr.w, gr.h);
-                        let g_clip = g_local.intersect(surf_vis);
-                        if g_clip.is_empty() {
-                            continue;
-                        }
-                        let gsx0 = (g_clip.x - wx) as u32;
-                        let gw = g_clip.w as usize;
-                        let sample_ys = [(g_clip.y - wy) as u32, (g_clip.y + (g_clip.h as i32) / 2 - wy) as u32];
-                        let mut has_alpha = false;
-                        for &sy in &sample_ys {
-                            if read_surface_row(win.id, sy, gsx0, &mut self.row_scratch[..gw])
-                                && self.row_scratch[..gw].iter().any(|&px| (px >> 24) < 255)
-                            {
-                                has_alpha = true;
-                                break;
-                            }
-                        }
-                        if has_alpha {
-                            let mut g_canvas = canvas.with_clip(g_clip);
-                            let extended = Rect::new(g_local.x, g_local.y, g_local.w, g_local.h.saturating_add(win_radius));
-                            self.blur_scratch.draw_glass_panel(&mut g_canvas, extended, win_radius, th, false);
-                        }
-                    }
-
-                    // Blit client surface pixels with analytical SDF rounded corners (floating only).
-                    let blit_bounds = surf_local.intersect(win_dirty);
-                    if blit_bounds.is_empty() {
-                        continue;
-                    }
-                    let sx0 = (blit_bounds.x - wx) as u32;
-                    let sy0 = (blit_bounds.y - wy) as u32;
-                    let copy_w = blit_bounds.w as usize;
-                    let d_stride = canvas.stride as usize;
-                    let rad_i = (win_radius as i32) + 1;
-                    let hx = (vis_w as f32) * 0.5;
-                    let hy = (vis_h as f32) * 0.5;
-                    let rf = (win_radius as f32).min(hx.min(hy));
-
-                    for row in 0..blit_bounds.h {
-                        let sy = sy0 + row;
-                        let dy = (blit_bounds.y as usize) + (row as usize);
-                        if !read_surface_row(win.id, sy, sx0, &mut self.row_scratch[..copy_w]) {
-                            break;
-                        }
-                        let d_off = dy * d_stride + (blit_bounds.x as usize);
-                        if d_off + copy_w > canvas.pixels.len() {
-                            break;
-                        }
-                        let dst_row = &mut canvas.pixels[d_off..d_off + copy_w];
-                        let in_corner_y = win_radius > 0 && ((sy as i32) < rad_i || (sy as i32) >= (vis_h as i32) - rad_i);
-                        if !in_corner_y {
-                            for (d, &s) in dst_row.iter_mut().zip(self.row_scratch[..copy_w].iter()) {
-                                let a = (s >> 24) as u8;
-                                if a == 255 {
-                                    *d = s;
-                                } else if a != 0 {
-                                    *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
-                                }
-                            }
-                        } else {
-                            let py = (sy as f32) + 0.5;
-                            for (col, (d, &s)) in dst_row.iter_mut().zip(self.row_scratch[..copy_w].iter()).enumerate() {
-                                let a = (s >> 24) as u8;
-                                if a == 0 {
-                                    continue;
-                                }
-                                let sx = sx0 + (col as u32);
-                                let in_corner_x = (sx as i32) < rad_i || (sx as i32) >= (vis_w as i32) - rad_i;
-                                if !in_corner_x {
-                                    if a == 255 {
-                                        *d = s;
-                                    } else {
-                                        *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
-                                    }
-                                    continue;
-                                }
-                                let dist = sd_rounded_box((sx as f32) + 0.5, py, hx, hy, hx, hy, rf);
-                                let cov = ((0.5 - dist).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                                if cov == 0 {
-                                    continue;
-                                }
-                                if cov == 255 && a == 255 {
-                                    *d = s;
-                                } else {
-                                    *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), cov);
-                                }
-                            }
-                        }
-                    }
-
-                    // Crisp outer border rim ONLY for floating windows (no duplicate overdraw on tiled/maximized).
-                    if is_floating {
-                        let border_col = if is_dragging {
-                            th.accent_primary
-                        } else if win.focused {
-                            th.accent_primary.with_alpha(150)
-                        } else {
-                            th.glass_border
-                        };
-                        stroke_rounded_rect(&mut canvas, surf_local, win_radius as f32, if is_dragging { 1.5 } else { 1.0 }, border_col);
-                    }
-
-                    // Instant zero-IPC hover & press feedback on window header controls `[min] [split] [expand] [x]`.
-                    if win.role != SurfaceRole::Login {
+                    // Instant zero-IPC hover & press feedback on legacy window header controls `[min] [split] [expand] [x]`.
+                    if !matches!(win.role, SurfaceRole::Login | SurfaceRole::Panel | SurfaceRole::Popup) && !win.has_declared_regions() {
                         let active_ctrl = self
                             .pressed_win_ctrl
                             .filter(|&(wid, c)| wid == win.id && self.hovered_win_ctrl == Some((wid, c)))
@@ -4743,6 +4469,31 @@ impl CompositorCore {
                 );
                 self.a11y_targets.push((node_id, A11yTarget::Window(win.id)));
                 self.window_a11y_ids.push((win.id, node_id));
+
+                // Splice client-pushed accessibility subtree (zero blocking IPC pulls!).
+                if !win.a11y_nodes.is_empty() {
+                    let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(win.a11y_nodes.len());
+                    for cn in &win.a11y_nodes {
+                        let mapped_parent = if cn.parent == 0 {
+                            node_id
+                        } else {
+                            id_map.iter().find(|&&(old, _)| old == cn.parent).map_or(node_id, |&(_, new)| new)
+                        };
+                        let world_bounds = Rect::new(
+                            win_local.x.saturating_add(cn.bounds.x),
+                            win_local.y.saturating_add(cn.bounds.y),
+                            cn.bounds.w,
+                            cn.bounds.h,
+                        )
+                        .intersect(vis_bounds);
+                        let mut spliced = A11yNode::new(mapped_parent, cn.role, cn.name.clone(), cn.value.clone(), world_bounds);
+                        spliced.state_flags = cn.state_flags;
+                        spliced.actions = cn.actions;
+                        let new_id = self.a11y.push(spliced);
+                        id_map.push((cn.id, new_id));
+                        self.a11y_targets.push((new_id, A11yTarget::ClientNode(win.id, cn.id)));
+                    }
+                }
             }
         }
 
@@ -5874,7 +5625,7 @@ mod tests {
         let serial = c.configure_for(attacker).unwrap().serial;
         c.ack_configure(attacker, serial).unwrap();
         let r = c.window(attacker).unwrap().rect;
-        let (px, py) = (r.x + a.w as i32 + 20, v.y + 40);
+        let (px, py) = ((r.x + a.w as i32 + 20).max(v.x + 20), v.y + 40);
         assert!(v.contains(px, py), "the point is on the victim");
         c.handle_pointer_move(px, py, false);
         c.handle_pointer_button(1, true, 0);
@@ -6390,7 +6141,7 @@ mod tests {
             attach_configured(&mut c, term);
             c.set_surface_glass_regions(term, &[Rect::new(0, 0, 640, 36)]);
             c.show_surface(term, &[]);
-            let files = c.create_surface("Files", "files", SurfaceRole::Normal, 640, 480).unwrap();
+            let files = c.create_surface("Files", "files", SurfaceRole::Normal, 640, 420).unwrap();
             attach_configured(&mut c, files);
             c.show_surface(files, &[]);
             let t = c.windows().iter().find(|w| w.id == term).unwrap().rect;
@@ -6614,6 +6365,34 @@ mod tests {
                 self.called += 1;
                 Ok(WatchSettledReply {})
             }
+            fn create_panel(
+                &mut self,
+                _anchor: Anchor,
+                _exclusive_zone: u32,
+                _width: u32,
+                _height: u32,
+                _event_ring: NoCap,
+                _events: NoCap,
+                _ring_version: u32,
+            ) -> Result<comp_proto::CreatePanelReply<NoCap>, CompError> {
+                Err(CompError::Unsupported)
+            }
+            fn create_popup(
+                &mut self,
+                _parent_id: u32,
+                _anchor_x: i32,
+                _anchor_y: i32,
+                _width: u32,
+                _height: u32,
+                _event_ring: NoCap,
+                _events: NoCap,
+                _ring_version: u32,
+            ) -> Result<comp_proto::CreatePopupReply<NoCap>, CompError> {
+                Err(CompError::Unsupported)
+            }
+            fn set_accent(&mut self, _accent: u32) -> Result<comp_proto::SetAccentReply, CompError> {
+                Ok(comp_proto::SetAccentReply {})
+            }
         }
 
         // Encode a valid `SetInstalledAppsRequest` wire message.
@@ -6767,6 +6546,77 @@ mod tests {
         let evs = c.drain_surface_events();
         assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::PointerWheel { dx: 0, dy: 0, dx_120: 0, dy_120: -30, .. })));
         assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::PointerButton { button: 4, pressed: true, .. })));
+    }
+
+    #[test]
+    fn dst_compositor_sequence_invariants() {
+        // 32 deterministic seeds x 200 steps = 6,400 randomized state-machine transitions.
+        for seed in 0..32u64 {
+            crate::dst::run_seeded_sequence(seed, 200);
+        }
+    }
+
+    #[test]
+    fn phase3_regions_panel_popup_pushed_a11y_and_fullscreen() {
+        let mut c = test_core();
+
+        // 1. Panel exclusive zone shrinks work area.
+        let base_work = c.work_area();
+        let panel = c.create_panel(Anchor::Top, 40, 1280, 40).unwrap();
+        let work_with_top = c.work_area();
+        assert_eq!(work_with_top.y, base_work.y + 40);
+        assert_eq!(work_with_top.h, base_work.h - 40);
+
+        // 2. Normal window declares regions: controls route to client, drag moves window.
+        let w = c.create_window("App", "files", SurfaceRole::Normal, 500, 340, 0, 0).unwrap();
+        attach_configured(&mut c, w);
+        c.show_surface(w, &[]);
+        c.set_regions(
+            w,
+            vec![Rect::new(0, 0, 500, 36)],
+            vec![Rect::new(440, 4, 52, 28)],
+            vec![MaterialRegionSpec { rect: Rect::new(0, 0, 500, 36), radius: 16, kind: MaterialKind::Toolbar }],
+        );
+        let r = c.window(w).unwrap().rect;
+        let _ = c.drain_surface_events();
+        // Clicking inside declared control delivers button to client (Grab::Implicit, NOT Move).
+        c.handle_pointer_move(r.x + 460, r.y + 16, true);
+        c.handle_pointer_button(BTN_LEFT, true, 100);
+        assert!(matches!(c.active_grab(), Grab::Implicit { window_id, .. } if *window_id == w));
+        c.handle_pointer_button(BTN_LEFT, false, 110);
+        // Clicking inside declared drag outside control starts Grab::Move.
+        c.handle_pointer_move(r.x + 120, r.y + 16, true);
+        c.handle_pointer_button(BTN_LEFT, true, 200);
+        assert!(matches!(c.active_grab(), Grab::Move { window_id, .. } if *window_id == w));
+        c.handle_pointer_button(BTN_LEFT, false, 210);
+
+        // 3. Popup grab: Escape dismisses popup cleanly.
+        let pop = c.create_popup(w, 20, 40, 180, 120).unwrap();
+        attach_configured(&mut c, pop);
+        c.show_surface(pop, &[]);
+        assert!(c.active_grab().is_popup());
+        c.handle_key(hid::KEY_ESC, true, 300);
+        assert!(c.window(pop).is_none());
+        assert!(c.active_grab().is_none());
+
+        // 4. Pushed a11y tree splices into root tree and dispatches non-blocking UiEvent::A11yPerform.
+        let mut client_node = A11yNode::new(0, Role::Button, "Open", "", Rect::new(12, 48, 80, 28)).with_actions(ACTION_ACTIVATE);
+        client_node.id = 42;
+        assert!(c.set_pushed_a11y(w, vec![client_node], 1));
+        c.rebuild_a11y();
+        let btn_id = c.a11y_tree().nodes().iter().find(|n| n.name == "Open").expect("spliced button").id;
+        let _ = c.drain_surface_events();
+        assert!(c.perform_a11y_action(btn_id, A11yAction::Activate, 400).is_ok());
+        let evs = c.drain_surface_events();
+        assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::A11yPerform { node_id: 42, .. })));
+
+        // 5. Fullscreen covers entire output (ignores panel/dock reserve).
+        assert!(c.tile_window(w, Tile::Fullscreen, 500));
+        assert_eq!(c.window(w).unwrap().rect, Rect::new(0, 0, 1280, 800));
+
+        // 6. Removing panel restores work area.
+        assert!(c.remove_surface(panel));
+        assert_eq!(c.work_area(), base_work);
     }
 }
 

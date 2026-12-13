@@ -30,15 +30,14 @@ use silica_idl_rt::{CallError, TransportError};
 use silica_protocols::fs::directory::{self as dir, EntryKind, Error as DirError};
 use silica_protocols::fs::file::{self, Error as FileError};
 use silica_protocols::fs::volumes::{self, Format, State as VolState};
-use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
+use silica_protocols::ui::a11y::Action as A11yAction;
 use silica_protocols::ui::compositor::SurfaceRole;
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::Tile;
-use silica_rt::ipc::{Channel, Handle, Listener};
-use silica_rt::mem::OwnedObject;
+use silica_rt::ipc::{Channel, Handle};
 use silica_rt::sys::{self, Cap, ObjectType, Wait};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_sdk::surface::{A11yServer, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, answer_a11y};
+use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
 use silica_sdk::{HeaderControl, SLOT_COMPOSITOR, SLOT_HOME, SLOT_VOLUMES, Surface};
 use silica_ui::a11y::A11yTree;
 use silica_ui::font::GlyphAtlas;
@@ -98,7 +97,6 @@ fn format_is_readonly(fmt: Format) -> bool {
 /// Live Files desktop application runtime.
 struct FilesApp {
     volumes: VolumesClient,
-    a11y_ep: OwnedObject,
     surface: Surface,
     dir_stack: Vec<DirClient>,
     dir_read_only: bool,
@@ -109,7 +107,7 @@ struct FilesApp {
 }
 
 impl FilesApp {
-    fn new(a11y_ep: OwnedObject, initial_dark: bool) -> Self {
+    fn new(initial_dark: bool) -> Self {
         let spec = SurfaceSpec {
             title: String::from("Files"),
             role: SurfaceRole::Normal,
@@ -122,7 +120,6 @@ impl FilesApp {
         surface.set_initial_dark_theme(initial_dark);
         Self {
             volumes: VolumesClient::from(Channel::new(VOLUMES)),
-            a11y_ep,
             surface,
             dir_stack: Vec::new(),
             dir_read_only: true,
@@ -142,9 +139,9 @@ impl FilesApp {
     }
 
     /// Create (or recreate after a compositor restart) the `"Files"` surface with its
-    /// `68 px` optical glass header region and `A11y` endpoint, and paint.
+    /// `68 px` optical glass header region, and paint.
     fn connect_surface(&mut self) {
-        if !self.surface.connect(Some(self.a11y_ep.cap())) {
+        if !self.surface.connect() {
             return;
         }
         self.state.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
@@ -164,6 +161,7 @@ impl FilesApp {
         let focused = self.surface.focused();
         let Some(mut canvas) = self.surface.canvas() else { return };
         self.state.render(&mut canvas, &mut self.atlas, theme, focused, &mut self.a11y);
+        let _ = self.surface.push_a11y_tree(&self.a11y);
         self.surface.present(&[]);
     }
 
@@ -704,6 +702,16 @@ impl FilesApp {
                 UiEvent::Close => {
                     self.execute_command(FilesCommand::WindowClose);
                 }
+                UiEvent::A11yPerform { node_id, action } => {
+                    let act = A11yAction::from_raw(action);
+                    if let Ok((dirty, cmd)) = self.state.perform_a11y_action(&mut self.a11y, node_id, act) {
+                        needs_redraw |= dirty;
+                        if cmd != FilesCommand::None {
+                            self.execute_command(cmd);
+                            needs_redraw = true;
+                        }
+                    }
+                }
                 other => {
                     let (dirty, cmd) = self.state.handle_event_at(other, now_ns);
                     needs_redraw |= dirty;
@@ -726,23 +734,6 @@ impl FilesApp {
     fn shutdown(&mut self) -> ! {
         self.dir_stack.clear();
         silica_rt::exit(0)
-    }
-}
-
-impl A11yServer for FilesApp {
-    fn tree(&self) -> &A11yTree {
-        &self.a11y
-    }
-
-    fn perform(&mut self, node: u32, action: A11yAction) -> Result<(), A11yError> {
-        let (dirty, cmd) = self.state.perform_a11y_action(&mut self.a11y, node, action)?;
-        if cmd != FilesCommand::None {
-            self.execute_command(cmd);
-            self.render_and_present();
-        } else if dirty {
-            self.render_and_present();
-        }
-        Ok(())
     }
 }
 
@@ -864,36 +855,27 @@ fn save_direct_and_sync(dir: &mut DirClient, name: &str, data: &[u8]) -> SaveOut
 }
 
 fn main(info: &'static ProcessInfo) -> i64 {
-    let Ok(a11y_ep) = OwnedObject::new(ObjectType::Endpoint, 0) else {
-        println!("ERROR: files: failed to allocate A11y endpoint");
-        return 1;
-    };
-
     let initial_dark = info.args[0] != 0;
-    let mut app = FilesApp::new(a11y_ep, initial_dark);
+    let mut app = FilesApp::new(initial_dark);
     app.mount_tab_volume(0);
     app.connect_surface();
 
-    let mut listener = Listener::new(app.a11y_ep.cap());
     loop {
-        match listener.recv_listening(slots::EVENTS, Wait::Forever) {
+        match sys::recv(slots::EVENTS, Wait::Forever) {
             Ok(msg) => {
-                if let Some(bits) = msg.signals() {
-                    if bits & silica_rt::END != 0 {
-                        app.shutdown();
-                    }
-                    if bits & SIG_COMPOSITOR_RESTART != 0 {
-                        app.connect_surface();
-                    }
-                    if bits & SIG_SURFACE_EVENTS != 0 {
-                        app.handle_surface_events();
-                    }
-                    continue;
+                let bits = msg.badge;
+                if bits & silica_rt::END != 0 {
+                    app.shutdown();
                 }
-                listener.answer(&msg, |req, caps, reply, reply_caps| answer_a11y(req, caps, reply, reply_caps, &mut app));
+                if bits & SIG_COMPOSITOR_RESTART != 0 {
+                    app.connect_surface();
+                }
+                if bits & SIG_SURFACE_EVENTS != 0 {
+                    app.handle_surface_events();
+                }
             }
             Err(_) => {
-                println!("ERROR: files: A11y listener endpoint closed");
+                println!("ERROR: files: events notification closed");
                 return 1;
             }
         }

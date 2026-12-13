@@ -273,3 +273,106 @@ pub fn verify_no_sibling_overlap(tree: &A11yTree, parent_id: u32) -> Result<(), 
     }
     Ok(())
 }
+
+/// Magic bytes prefixing a pushed serialized accessibility tree frame (`Surface::set_a11y_tree`).
+pub const A11Y_FRAME_MAGIC: [u8; 4] = *b"A11Y";
+/// Wire format version for pushed accessibility tree frames.
+pub const A11Y_FRAME_VERSION: u32 = 1;
+/// Hard bound on nodes accepted from one untrusted client surface frame.
+pub const MAX_PUSHED_A11Y_NODES: usize = 256;
+/// Hard bound on name or value string length in a pushed accessibility node.
+pub const MAX_PUSHED_A11Y_STR: usize = 256;
+
+/// Serialize `nodes` into a compact little-endian binary frame for `Surface::set_a11y_tree`.
+/// Truncates cleanly at `max_bytes` (always writing the exact count of encoded nodes in the header).
+pub fn encode_a11y_frame(nodes: &[A11yNode], max_bytes: usize) -> Vec<u8> {
+    if max_bytes < 12 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    out.extend_from_slice(&A11Y_FRAME_MAGIC);
+    out.extend_from_slice(&A11Y_FRAME_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut count = 0u32;
+    for node in nodes.iter().take(MAX_PUSHED_A11Y_NODES) {
+        let name = node.name.as_bytes();
+        let name_len = name.len().min(MAX_PUSHED_A11Y_STR);
+        let val = node.value.as_bytes();
+        let val_len = val.len().min(MAX_PUSHED_A11Y_STR);
+        let record_bytes = 40 + name_len + val_len;
+        if out.len() + record_bytes > max_bytes {
+            break;
+        }
+        out.extend_from_slice(&node.id.to_le_bytes());
+        out.extend_from_slice(&node.parent.to_le_bytes());
+        out.extend_from_slice(&node.role.raw().to_le_bytes());
+        out.extend_from_slice(&node.state_flags.to_le_bytes());
+        out.extend_from_slice(&node.bounds.x.to_le_bytes());
+        out.extend_from_slice(&node.bounds.y.to_le_bytes());
+        out.extend_from_slice(&node.bounds.w.to_le_bytes());
+        out.extend_from_slice(&node.bounds.h.to_le_bytes());
+        out.extend_from_slice(&node.actions.to_le_bytes());
+        out.extend_from_slice(&(name_len as u16).to_le_bytes());
+        out.extend_from_slice(&(val_len as u16).to_le_bytes());
+        out.extend_from_slice(&name[..name_len]);
+        out.extend_from_slice(&val[..val_len]);
+        count += 1;
+    }
+    out[8..12].copy_from_slice(&count.to_le_bytes());
+    out
+}
+
+/// Decode a pushed accessibility tree frame from an untrusted client, returning `None` on
+/// bad magic, unsupported version, truncated records, invalid UTF-8, or oversized counts.
+pub fn decode_a11y_frame(raw: &[u8]) -> Option<Vec<A11yNode>> {
+    if raw.len() < 12 || raw[0..4] != A11Y_FRAME_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(raw[4..8].try_into().ok()?);
+    if version != A11Y_FRAME_VERSION {
+        return None;
+    }
+    let count = u32::from_le_bytes(raw[8..12].try_into().ok()?) as usize;
+    if count > MAX_PUSHED_A11Y_NODES {
+        return None;
+    }
+    let mut nodes = Vec::with_capacity(count);
+    let mut pos = 12usize;
+    for _ in 0..count {
+        if pos + 40 > raw.len() {
+            return None;
+        }
+        let id = u32::from_le_bytes(raw[pos..pos + 4].try_into().ok()?);
+        let parent = u32::from_le_bytes(raw[pos + 4..pos + 8].try_into().ok()?);
+        let role_raw = u32::from_le_bytes(raw[pos + 8..pos + 12].try_into().ok()?);
+        let state_flags = u32::from_le_bytes(raw[pos + 12..pos + 16].try_into().ok()?);
+        let x = i32::from_le_bytes(raw[pos + 16..pos + 20].try_into().ok()?);
+        let y = i32::from_le_bytes(raw[pos + 20..pos + 24].try_into().ok()?);
+        let w = u32::from_le_bytes(raw[pos + 24..pos + 28].try_into().ok()?);
+        let h = u32::from_le_bytes(raw[pos + 28..pos + 32].try_into().ok()?);
+        let actions = u32::from_le_bytes(raw[pos + 32..pos + 36].try_into().ok()?);
+        let name_len = u16::from_le_bytes(raw[pos + 36..pos + 38].try_into().ok()?) as usize;
+        let val_len = u16::from_le_bytes(raw[pos + 38..pos + 40].try_into().ok()?) as usize;
+        pos += 40;
+        if name_len > MAX_PUSHED_A11Y_STR || val_len > MAX_PUSHED_A11Y_STR || pos + name_len + val_len > raw.len() {
+            return None;
+        }
+        let name = core::str::from_utf8(&raw[pos..pos + name_len]).ok()?;
+        pos += name_len;
+        let value = core::str::from_utf8(&raw[pos..pos + val_len]).ok()?;
+        pos += val_len;
+        let role = Role::from_raw(role_raw);
+        nodes.push(A11yNode {
+            id,
+            parent,
+            role,
+            name: String::from(name),
+            value: String::from(value),
+            state_flags,
+            bounds: Rect::new(x, y, w, h),
+            actions,
+        });
+    }
+    Some(nodes)
+}

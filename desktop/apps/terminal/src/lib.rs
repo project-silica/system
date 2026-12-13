@@ -1674,28 +1674,13 @@ impl TerminalState {
             return WindowHeaderHits::default();
         }
 
-        let corner_r = if self.maximized_or_tiled { 0.0 } else { 12.0 };
-        let corner_r_u32 = if self.maximized_or_tiled { 0u32 } else { 12u32 };
-
-        // Clear to transparent so outer rounded corners composite cleanly.
-        canvas.pixels.fill(0);
-
         let header_h = HEADER_HEIGHT.min(bounds.h);
         let header_rect = Rect::new(0, 0, bounds.w, header_h);
         let pane_rect = Rect::new(0, header_h as i32, bounds.w, bounds.h.saturating_sub(header_h));
         self.pane_rect = pane_rect;
 
-        // 1. Pre-tint the top header backing with `canvas_bg_mid` inside the top corners
-        //    so `draw_window_header_v2`'s optical glass fill blends to WCAG-verified contrast.
-        {
-            let mut hdr_clip = canvas.with_clip(header_rect);
-            let extended_top = Rect::new(0, 0, bounds.w, header_h.saturating_add(corner_r_u32));
-            if corner_r > 0.0 {
-                fill_rounded_rect(&mut hdr_clip, extended_top, corner_r, th.canvas_bg_mid);
-            } else {
-                hdr_clip.fill_rect(header_rect, th.canvas_bg_mid);
-            }
-        }
+        // 1. Fill header backing rectangularly; outer 16 px corners and border rim are owned by the compositor.
+        canvas.fill_rect(header_rect, th.surface_elevated);
 
         // 2. Render single-row frosted-glass window header v2 (`36 px`, Minimize/Split/Expand-or-Restore/Close).
         let opts = WindowHeaderOpts {
@@ -1716,12 +1701,7 @@ impl TerminalState {
         // 3. Render Tier-2 high-contrast ink terminal pane (`theme.surface_terminal` in BOTH themes).
         if !pane_rect.is_empty() {
             let mut pane_clip = canvas.with_clip(pane_rect);
-            let extended_bot = Rect::new(0, pane_rect.y - (corner_r_u32 as i32), bounds.w, pane_rect.h.saturating_add(corner_r_u32));
-            if corner_r > 0.0 {
-                fill_rounded_rect(&mut pane_clip, extended_bot, corner_r, th.surface_terminal);
-            } else {
-                pane_clip.fill_rect(pane_rect, th.surface_terminal);
-            }
+            pane_clip.fill_rect(pane_rect, th.surface_terminal);
 
             // Compute scrollbar & pill rects upfront so text reserves bottom margin cleanly when scrolled up!
             let max_off = self.max_scroll_offset();
@@ -1924,10 +1904,6 @@ impl TerminalState {
             self.context_menu_layout = self.context_menu.layout(&items, bounds);
             draw_context_menu(canvas, atlas, &self.context_menu_layout, &items, &self.context_menu, th);
         }
-
-        // Single crisp outer perimeter border around the entire window (12 px floating, 0 px tiled/maximized).
-        let border_col = if focused { th.accent_primary.with_alpha(150) } else { th.glass_border };
-        stroke_rounded_rect(canvas, bounds, corner_r, 1.0, border_col);
 
         // 7. Populate complete `A11yTree` (Window -> Header controls + Terminal pane)
         //    with zero sibling overlap and strict viewport containment.

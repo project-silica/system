@@ -10,6 +10,7 @@ extern crate std;
 use super::*;
 use alloc::vec;
 use core::cell::RefCell;
+use silica_idl_rt::CapList;
 use silica_idl_rt::{Capability, Inline, MAX_MESSAGE, Transport, TransportError};
 use silica_protocols::ui::compositor::{CapGrantInfo, DisplayInfo, Telemetry, Theme};
 use silica_protocols::ui::events::UiEvent;
@@ -251,9 +252,14 @@ impl surface::Server<MockCap> for World {
     fn set_window_title<'a>(&'a mut self, _: &'a str) -> Result<surface::SetWindowTitleReply, surface::Error> {
         Ok(surface::SetWindowTitleReply {})
     }
-    fn set_glass_regions<'a>(&'a mut self, regions: Array<'a, WireRect>) -> Result<surface::SetGlassRegionsReply, surface::Error> {
-        self.glass.push(regions.iter().collect());
-        Ok(surface::SetGlassRegionsReply {})
+    fn set_regions<'a>(
+        &'a mut self,
+        _: Array<'a, WireRect>,
+        _: Array<'a, WireRect>,
+        material: Array<'a, MaterialRegion>,
+    ) -> Result<surface::SetRegionsReply, surface::Error> {
+        self.glass.push(material.iter().map(|m| WireRect { x: m.x, y: m.y, width: m.width, height: m.height }).collect());
+        Ok(surface::SetRegionsReply {})
     }
     fn ack_configure(&mut self, serial: u64) -> Result<surface::AckConfigureReply, surface::Error> {
         let &(_, w, h) = self.sent.iter().find(|c| c.0 == serial).ok_or(surface::Error::Outside)?;
@@ -268,8 +274,8 @@ impl surface::Server<MockCap> for World {
         self.actions.push((tile, close));
         Ok(surface::RequestActionReply {})
     }
-    fn set_a11y(&mut self, _: MockCap) -> Result<surface::SetA11yReply, surface::Error> {
-        Ok(surface::SetA11yReply {})
+    fn set_a11y_tree(&mut self, _: MockCap, _: u32, _: u64) -> Result<surface::SetA11yTreeReply, surface::Error> {
+        Ok(surface::SetA11yTreeReply {})
     }
     fn set_cursor(&mut self, _: Cursor) -> Result<surface::SetCursorReply, surface::Error> {
         Ok(surface::SetCursorReply {})
@@ -370,6 +376,34 @@ impl compositor::Server<MockCap> for World {
     fn poll_audio_action(&mut self) -> compositor::PollAudioActionReply {
         compositor::PollAudioActionReply { volume_pct: 0, mute_action: 0 }
     }
+    fn create_panel(
+        &mut self,
+        _: compositor::Anchor,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: MockCap,
+        _: MockCap,
+        _: u32,
+    ) -> Result<compositor::CreatePanelReply<MockCap>, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn create_popup(
+        &mut self,
+        _: u32,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: u32,
+        _: MockCap,
+        _: MockCap,
+        _: u32,
+    ) -> Result<compositor::CreatePopupReply<MockCap>, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn set_accent(&mut self, _: u32) -> Result<compositor::SetAccentReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
 }
 
 fn spec() -> SurfaceSpec {
@@ -378,7 +412,7 @@ fn spec() -> SurfaceSpec {
 
 fn connected() -> Surface<Mock> {
     let mut s = Surface::<Mock>::on(0, spec(), 640, 480);
-    assert!(s.connect(None));
+    assert!(s.connect());
     s
 }
 
@@ -433,7 +467,7 @@ fn a_compositor_that_exits_mid_resize_is_reported_not_waited_for() {
 
     // A new compositor comes up (`SIG_COMPOSITOR_RESTART`): connect again.
     world(|w| w.fail = None);
-    assert!(s.connect(None));
+    assert!(s.connect());
     assert_eq!(s.lost(), None);
 }
 
@@ -443,7 +477,7 @@ fn a_revoked_surface_is_reported_as_revoked() {
     world(|w| w.fail = Some(TransportError::Revoked));
     assert!(!s.present(&[]));
     assert_eq!(s.lost(), Some(Lost::Revoked));
-    assert!(!s.connect(None));
+    assert!(!s.connect());
     assert_eq!(s.lost(), Some(Lost::Revoked));
 }
 
@@ -560,7 +594,7 @@ fn clipboard_text_over_the_limit_is_refused_not_cut() {
 }
 
 #[test]
-fn custom_channel_factory_event_signal_and_badged_a11y_are_used() {
+fn custom_channel_factory_event_signal_and_seqlock_state_are_used() {
     fn custom_chan(handle: MockCap) -> MockChan {
         world(|w| w.custom_factory_used = true);
         Mock::channel_owned(handle)
@@ -568,13 +602,27 @@ fn custom_channel_factory_event_signal_and_badged_a11y_are_used() {
     world(|w| *w = World { configure: (800, 600), ..World::default() });
     let mut s = Surface::<Mock>::with_channel_factory(compositor::Client::from(Mock::channel(0)), custom_chan, spec(), 800, 600);
     let custom_sig = 1u64 << 19;
-    let custom_badge = 1u64 << 31;
     s.set_event_signal(custom_sig);
-    assert!(s.connect_badged(Some((42, custom_badge))));
+    assert!(s.connect());
     assert!(world(|w| w.custom_factory_used));
     let badges = world(|w| w.derived_badges.clone());
     assert!(badges.contains(&custom_sig), "event notification must carry custom signal bit");
-    assert!(badges.contains(&custom_badge), "a11y capability must carry custom badge");
+
+    // Seqlock level-triggered state slot delivers configure + accent even without a ring record.
+    let ring = world(|w| w.ring).expect("ring");
+    world(|w| w.sent.push((12, 900, 700)));
+    let mut slot = silica_shm::seqlock::SeqSlotWriter::<STATE_SLOT_WORDS>::new(ring, STATE_SLOT_OFFSET).expect("slot");
+    let st = SurfaceState { width: 900, height: 700, flags: CONFIGURE_FOCUSED | CONFIGURE_DARK, serial: 12, scale_pct: 150, accent: 3 };
+    slot.write(&st.encode_words());
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    assert_eq!((s.width(), s.height(), s.scale_pct(), s.accent(), s.dark_theme()), (900, 700, 150, 3, true));
+    assert!(out.iter().any(|e| matches!(e, UiEvent::Configure { width: 900, height: 700, serial: 12, scale_pct: 150, .. })));
+
+    // Push-model accessibility tree sends cleanly via set_a11y_tree.
+    let mut tree = A11yTree::new();
+    tree.push(silica_ui::a11y::A11yNode::new(0, silica_ui::a11y::Role::Button, "OK", "", silica_ui::gamma::Rect::new(0, 0, 40, 24)));
+    assert!(s.push_a11y_tree(&tree));
 }
 
 #[test]
