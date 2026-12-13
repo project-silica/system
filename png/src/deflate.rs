@@ -200,6 +200,21 @@ fn code_lengths(freq: &[u32], max_len: u8) -> Vec<u8> {
         kraft -= 1u64 << (limit - u32::from(lengths[deepest]) - 1);
         lengths[deepest] += 1;
     }
+    // Restore exact Kraft completeness (`kraft == 1 << limit`): RFC 1951 §3.2.7
+    // and standard decoders (zlib, Go `compress/flate`) reject under-subscribed
+    // dynamic code-length Huffman trees.
+    let target = 1u64 << limit;
+    while kraft < target {
+        let deficit = target - kraft;
+        let Some(s) = (0..lengths.len())
+            .filter(|&s| lengths[s] > 1 && (1u64 << (limit - u32::from(lengths[s]))) <= deficit)
+            .max_by_key(|&s| (1u64 << (limit - u32::from(lengths[s])), freq[s]))
+        else {
+            break;
+        };
+        kraft += 1u64 << (limit - u32::from(lengths[s]));
+        lengths[s] -= 1;
+    }
     lengths
 }
 
@@ -336,4 +351,9 @@ pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
     out.extend(deflate(data));
     out.extend_from_slice(&adler32(data).to_be_bytes());
     out
+}
+
+#[cfg(test)]
+pub(crate) fn code_lengths_for_test(freq: &[u32], max_len: u8) -> Vec<u8> {
+    code_lengths(freq, max_len)
 }

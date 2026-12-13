@@ -767,7 +767,7 @@ impl<P: Platform> Surface<P> {
         }
     }
 
-    /// The buffer the next frame is drawn into, as a full-surface canvas.
+    /// The buffer the next frame is drawn into, as a full-surface canvas at 1x logical scale.
     /// The compositor is showing the other buffer (or none, before the first
     /// present). What is drawn reflects the configures applied so far.
     pub fn canvas(&mut self) -> Option<Canvas<'_>> {
@@ -775,6 +775,16 @@ impl<P: Platform> Surface<P> {
         let conn = self.conn.as_mut()?;
         let (w, h) = (conn.pixels.width, conn.pixels.height);
         conn.pixels.drawing_words().map(|words| Canvas::new(words, w, h, w))
+    }
+
+    /// The buffer the next frame is drawn into, as a full-surface canvas configured with
+    /// the compositor's current HiDPI [`Self::scale_pct`].
+    pub fn scaled_canvas(&mut self) -> Option<Canvas<'_>> {
+        self.drawing_for = self.applied;
+        let scale = self.scale_pct as u16;
+        let conn = self.conn.as_mut()?;
+        let (w, h) = (conn.pixels.width, conn.pixels.height);
+        conn.pixels.drawing_words().map(|words| Canvas::new_scaled(words, w, h, w, scale))
     }
 
     /// The buffer the next frame is drawn into, as `width * height` BGRA

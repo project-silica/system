@@ -58,28 +58,11 @@ pub const DOUBLE_CLICK_NS: u64 = 400_000_000;
 const EDITOR_FONT_SIZE: u16 = 13;
 const EDITOR_LINE_H: i32 = 20;
 
-// USB HID Keyboard/Keypad Page (0x07) usage codes.
-const KEY_A: u16 = 0x04;
-const KEY_C: u16 = 0x06;
-const KEY_N: u16 = 0x11;
-const KEY_R: u16 = 0x15;
-const KEY_S: u16 = 0x16;
-const KEY_V: u16 = 0x19;
-const KEY_X: u16 = 0x1B;
-const KEY_ENTER: u16 = 0x28;
-const KEY_ESC: u16 = 0x29;
-const KEY_BACKSPACE: u16 = 0x2A;
-const KEY_TAB: u16 = 0x2B;
-const KEY_HOME: u16 = 0x4A;
-const KEY_PAGE_UP: u16 = 0x4B;
-const KEY_DELETE: u16 = 0x4C;
-const KEY_END: u16 = 0x4D;
-const KEY_PAGE_DOWN: u16 = 0x4E;
-const KEY_RIGHT: u16 = 0x4F;
-const KEY_LEFT: u16 = 0x50;
-const KEY_DOWN: u16 = 0x51;
-const KEY_UP: u16 = 0x52;
-const KEY_KP_ENTER: u16 = 0x58;
+pub use silica_ui::keys::hid_usage_to_ascii;
+use silica_ui::keys::{
+    KEY_A, KEY_BACKSPACE, KEY_C, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME, KEY_KP_ENTER, KEY_LEFT, KEY_N, KEY_PAGE_DOWN,
+    KEY_PAGE_UP, KEY_R, KEY_RIGHT, KEY_S, KEY_TAB, KEY_UP, KEY_V, KEY_X,
+};
 
 // Context menu item IDs.
 const CTX_OPEN: u32 = 1;
@@ -2814,103 +2797,6 @@ pub fn format_entry_size(size: u64, is_dir: bool) -> String {
         let frac = ((size % (1024 * 1024)) * 10) / (1024 * 1024);
         if frac == 0 { format!("{mb} MB") } else { format!("{mb}.{frac} MB") }
     }
-}
-
-/// Decode a USB HID keyboard usage (page 7) into an ASCII printable character when
-/// a surface event carries `ch == 0`.
-pub fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
-    let ch = match usage {
-        0x04..=0x1D => {
-            let base = if shift { b'A' } else { b'a' };
-            (base + (usage as u8 - 0x04)) as char
-        }
-        0x1E..=0x27 => {
-            const DIGITS: &[u8; 10] = b"1234567890";
-            const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
-            let i = (usage - 0x1E) as usize;
-            (if shift { SHIFTED[i] } else { DIGITS[i] }) as char
-        }
-        0x2C => ' ',
-        0x2D => {
-            if shift {
-                '_'
-            } else {
-                '-'
-            }
-        }
-        0x2E => {
-            if shift {
-                '+'
-            } else {
-                '='
-            }
-        }
-        0x2F => {
-            if shift {
-                '{'
-            } else {
-                '['
-            }
-        }
-        0x30 => {
-            if shift {
-                '}'
-            } else {
-                ']'
-            }
-        }
-        0x31 => {
-            if shift {
-                '|'
-            } else {
-                '\\'
-            }
-        }
-        0x33 => {
-            if shift {
-                ':'
-            } else {
-                ';'
-            }
-        }
-        0x34 => {
-            if shift {
-                '"'
-            } else {
-                '\''
-            }
-        }
-        0x35 => {
-            if shift {
-                '~'
-            } else {
-                '`'
-            }
-        }
-        0x36 => {
-            if shift {
-                '<'
-            } else {
-                ','
-            }
-        }
-        0x37 => {
-            if shift {
-                '>'
-            } else {
-                '.'
-            }
-        }
-        0x38 => {
-            if shift {
-                '?'
-            } else {
-                '/'
-            }
-        }
-        _ => return None,
-    };
-    Some(ch)
 }
 
 fn prev_char_boundary(s: &str, mut pos: usize) -> usize {

@@ -71,31 +71,9 @@ const CTX_COPY: u32 = 1;
 const CTX_PASTE: u32 = 2;
 const CTX_CLEAR: u32 = 3;
 
-/// USB HID keyboard usage codes (Page 7) handled by the terminal.
-pub mod hid {
-    pub const KEY_A: u16 = 0x04;
-    pub const KEY_C: u16 = 0x06;
-    pub const KEY_D: u16 = 0x07;
-    pub const KEY_E: u16 = 0x08;
-    pub const KEY_K: u16 = 0x0E;
-    pub const KEY_L: u16 = 0x0F;
-    pub const KEY_U: u16 = 0x18;
-    pub const KEY_V: u16 = 0x19;
-    pub const KEY_W: u16 = 0x1A;
-    pub const KEY_ENTER: u16 = 0x28;
-    pub const KEY_ESC: u16 = 0x29;
-    pub const KEY_BACKSPACE: u16 = 0x2A;
-    pub const KEY_HOME: u16 = 0x4A;
-    pub const KEY_PAGE_UP: u16 = 0x4B;
-    pub const KEY_DELETE: u16 = 0x4C;
-    pub const KEY_END: u16 = 0x4D;
-    pub const KEY_PAGE_DOWN: u16 = 0x4E;
-    pub const KEY_RIGHT: u16 = 0x4F;
-    pub const KEY_LEFT: u16 = 0x50;
-    pub const KEY_DOWN: u16 = 0x51;
-    pub const KEY_UP: u16 = 0x52;
-    pub const KEY_KP_ENTER: u16 = 0x58;
-}
+/// USB HID keyboard usage codes (Page 7) re-exported from [`silica_ui::keys`].
+pub use silica_ui::keys as hid;
+pub use silica_ui::keys::hid_usage_to_ascii;
 
 /// Semantic color category for one terminal line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,111 +227,6 @@ pub fn sanitize_inline(raw: &str) -> String {
         }
     }
     out
-}
-
-/// Decode a USB HID keyboard usage (Page 7, including keypad digits/operators) to an ASCII
-/// printable character when a `UiEvent::Key` carries `ch == 0`.
-pub fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
-    let ch = match usage {
-        0x04..=0x1D => {
-            let base = if shift { b'A' } else { b'a' };
-            (base + (usage as u8 - 0x04)) as char
-        }
-        0x1E..=0x27 => {
-            const DIGITS: &[u8; 10] = b"1234567890";
-            const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
-            let i = (usage - 0x1E) as usize;
-            (if shift { SHIFTED[i] } else { DIGITS[i] }) as char
-        }
-        0x2C => ' ',
-        0x2D => {
-            if shift {
-                '_'
-            } else {
-                '-'
-            }
-        }
-        0x2E => {
-            if shift {
-                '+'
-            } else {
-                '='
-            }
-        }
-        0x2F => {
-            if shift {
-                '{'
-            } else {
-                '['
-            }
-        }
-        0x30 => {
-            if shift {
-                '}'
-            } else {
-                ']'
-            }
-        }
-        0x31 => {
-            if shift {
-                '|'
-            } else {
-                '\\'
-            }
-        }
-        0x33 => {
-            if shift {
-                ':'
-            } else {
-                ';'
-            }
-        }
-        0x34 => {
-            if shift {
-                '"'
-            } else {
-                '\''
-            }
-        }
-        0x35 => {
-            if shift {
-                '~'
-            } else {
-                '`'
-            }
-        }
-        0x36 => {
-            if shift {
-                '<'
-            } else {
-                ','
-            }
-        }
-        0x37 => {
-            if shift {
-                '>'
-            } else {
-                '.'
-            }
-        }
-        0x38 => {
-            if shift {
-                '?'
-            } else {
-                '/'
-            }
-        }
-        // Keypad operators & digits
-        0x54 => '/',
-        0x55 => '*',
-        0x56 => '-',
-        0x57 => '+',
-        0x59..=0x61 => (b'1' + (usage as u8 - 0x59)) as char,
-        0x62 => '0',
-        0x63 => '.',
-        _ => return None,
-    };
-    Some(ch)
 }
 
 /// Complete `#![no_std]` state for the Silica M6 Terminal application.

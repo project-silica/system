@@ -69,6 +69,8 @@ extern crate alloc;
 
 #[cfg(feature = "rt")]
 pub mod grants;
+#[cfg(feature = "rt")]
+pub mod kit_app;
 pub mod platform;
 pub mod surface;
 #[cfg(feature = "rt")]
@@ -82,6 +84,8 @@ pub use silica_protocols as protocols;
 #[cfg(feature = "rt")]
 pub use silica_rt as rt;
 pub use silica_ui as ui;
+pub use silica_ui::keys;
+pub use silica_ui::kit;
 
 #[cfg(feature = "rt")]
 pub use grants::{
@@ -106,6 +110,8 @@ pub type Surface = surface::Surface<platform::rt::Rt>;
 #[cfg(feature = "native")]
 pub type NativeSurface = surface::Surface<platform::native::Native>;
 
+#[cfg(feature = "rt")]
+pub use kit_app::{KitApp, KitWindow, UpdateCtx, ViewCtx, run_kit_app, run_kit_app_with_config};
 #[cfg(feature = "rt")]
 pub use window::{
     App, AppWindow, DEFAULT_HEADER_HEIGHT, EventCtx, HeaderAction, HeaderState, MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH, RenderCtx,

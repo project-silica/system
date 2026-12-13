@@ -1008,6 +1008,22 @@ pub fn draw_text_input(
 
     let pad_x = TextInputState::TEXT_PAD_X;
     let inner = Rect::new(rect.x + pad_x, rect.y + 2, rect.w.saturating_sub((pad_x * 2) as u32), rect.h.saturating_sub(4));
+    draw_text_input_content(canvas, atlas, inner, state, placeholder, masked, th);
+}
+
+/// Draw the clipped text, selection highlight, placeholder, and caret of a [`TextInputState`]
+/// inside `inner` without drawing an outer box border (used by pill-shaped `SearchField`s).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_input_content(
+    canvas: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    inner: Rect,
+    state: &mut TextInputState,
+    placeholder: &str,
+    masked: bool,
+    th: &Theme,
+) {
+    state.sanitize_indices();
     if inner.is_empty() {
         return;
     }

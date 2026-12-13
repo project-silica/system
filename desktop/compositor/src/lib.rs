@@ -107,39 +107,8 @@ const CAP_SCROLL_STEP_PX: u32 = 46;
 /// Maximum remembered floating window geometries cached per `app_id`.
 const MAX_REMEMBERED_GEOMETRY: usize = 32;
 
-/// USB HID keyboard usage codes (Page 7) used by compositor shortcuts and text input.
-pub mod hid {
-    pub const KEY_A: u16 = 0x04;
-    pub const KEY_L: u16 = 0x0F;
-    pub const KEY_S: u16 = 0x16;
-    pub const KEY_Z: u16 = 0x1D;
-    pub const KEY_1: u16 = 0x1E;
-    pub const KEY_2: u16 = 0x1F;
-    pub const KEY_3: u16 = 0x20;
-    pub const KEY_4: u16 = 0x21;
-    pub const KEY_5: u16 = 0x22;
-    pub const KEY_0: u16 = 0x27;
-    pub const KEY_ENTER: u16 = 0x28;
-    pub const KEY_ESC: u16 = 0x29;
-    pub const KEY_BACKSPACE: u16 = 0x2A;
-    pub const KEY_TAB: u16 = 0x2B;
-    pub const KEY_SPACE: u16 = 0x2C;
-    pub const KEY_SLASH: u16 = 0x38;
-    pub const KEY_CAPS_LOCK: u16 = 0x39;
-    pub const KEY_RIGHT: u16 = 0x4F;
-    pub const KEY_LEFT: u16 = 0x50;
-    pub const KEY_DOWN: u16 = 0x51;
-    pub const KEY_UP: u16 = 0x52;
-    pub const KEY_KP_ENTER: u16 = 0x58;
-    pub const KEY_LCTRL: u16 = 0xE0;
-    pub const KEY_LSHIFT: u16 = 0xE1;
-    pub const KEY_LALT: u16 = 0xE2;
-    pub const KEY_LSUPER: u16 = 0xE3;
-    pub const KEY_RCTRL: u16 = 0xE4;
-    pub const KEY_RSHIFT: u16 = 0xE5;
-    pub const KEY_RALT: u16 = 0xE6;
-    pub const KEY_RSUPER: u16 = 0xE7;
-}
+/// USB HID keyboard usage codes (Page 7) re-exported from [`silica_ui::keys`].
+pub use silica_ui::keys as hid;
 
 /// Convert protocol wire [`WireTheme`] to [`ThemeKind`].
 #[inline]
