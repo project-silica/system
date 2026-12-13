@@ -642,20 +642,12 @@ impl TextInputState {
 
     fn prev_char_boundary(&self, idx: usize) -> usize {
         let i = self.clamp_boundary(idx);
-        if i == 0 {
-            return 0;
-        }
-        self.text[..i].char_indices().next_back().map_or(0, |(pos, _)| pos)
+        crate::grapheme::prev_grapheme_boundary(&self.text, i)
     }
 
     fn next_char_boundary(&self, idx: usize) -> usize {
         let i = self.clamp_boundary(idx);
-        if i >= self.text.len() {
-            return self.text.len();
-        }
-        let mut it = self.text[i..].char_indices();
-        let _ = it.next();
-        it.next().map_or(self.text.len(), |(off, _)| i + off)
+        crate::grapheme::next_grapheme_boundary(&self.text, i)
     }
 
     #[inline]

@@ -138,7 +138,8 @@ silica-input = { path = "input" }
 silica-ui = { path = "desktop/ui" }
 silica-golden = { path = "desktop/golden" }
 silica-png = { path = "png" }
-ttf-parser = { version = "0.25.1", default-features = false, features = ["opentype-layout", "glyph-names"] }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["opentype-layout", "apple-layout", "variable-fonts", "glyph-names", "no-std-float"] }
+rustybuzz = { version = "0.20.1", default-features = false }
 silica-manifest = { path = "init/manifest" }
 silica-block = { path = "storage/block" }
 silica-fs = { path = "storage/fs" }

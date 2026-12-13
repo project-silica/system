@@ -1,10 +1,10 @@
 //! Analytical signed-distance antialiased vector primitives and crisp `1.5 px`
 //! monochrome geometric icons.
 
-use crate::font::{FontFamily, GlyphAtlas, Weight, draw_text_truncated, measure_text};
+use crate::font::{FontFamily, GlyphAtlas, Weight, draw_text_truncated};
 use crate::gamma::{BlendLut, Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear};
-use crate::math::{ceil_f32, cos_f32, floor_f32, sin_f32, sqrt_f32};
-use crate::tokens::Color;
+use crate::math::{ceil_f32, cos_f32, floor_f32, round_f32, sin_f32, sqrt_f32};
+use crate::tokens::{Color, Elevation};
 
 /// Signed distance from point `(px, py)` to a rounded box centered at `(cx, cy)`
 /// with half-extents `(hx, hy)` and corner radius `r`.
@@ -40,11 +40,13 @@ fn cov_from_sdf(d: f32) -> u8 {
     (c * 255.0 + 0.5) as u8
 }
 
-/// Fill an antialiased rounded rectangle using analytical SDF coverage and gamma-2.2 blending.
+/// Fill an antialiased rounded rectangle using analytical SDF coverage and linear-light sRGB blending.
 pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color: Color) {
     if color.a == 0 || rect.is_empty() {
         return;
     }
+    let rect = canvas.to_phys_rect(rect);
+    let radius = canvas.to_phys_f32(radius);
     let clipped = rect.intersect(canvas.clip);
     if clipped.is_empty() {
         return;
@@ -53,7 +55,7 @@ pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color
     let hy = (rect.h as f32) * 0.5;
     let r = radius.clamp(0.0, hx.min(hy));
     if r <= 0.25 {
-        canvas.blend_rect(rect, color);
+        canvas.blend_rect_phys(rect, color);
         return;
     }
 
@@ -124,8 +126,16 @@ pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color
     }
 }
 
-/// Stroke an antialiased rounded rectangle inset by `width_px` inside `rect`.
+/// Stroke an antialiased rounded rectangle inset by logical `width_px` inside logical `rect`.
 pub fn stroke_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, width_px: f32, color: Color) {
+    let phys_rect = canvas.to_phys_rect(rect);
+    let phys_r = canvas.to_phys_f32(radius);
+    let phys_w = canvas.to_phys_f32(width_px);
+    stroke_rounded_rect_phys(canvas, phys_rect, phys_r, phys_w, color);
+}
+
+/// Stroke an antialiased rounded rectangle using physical coordinates directly.
+pub(crate) fn stroke_rounded_rect_phys(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, width_px: f32, color: Color) {
     if color.a == 0 || rect.is_empty() || width_px <= 0.0 {
         return;
     }
@@ -183,6 +193,9 @@ pub fn fill_rounded_rect_bordered(canvas: &mut Canvas<'_>, rect: Rect, radius: f
         stroke_rounded_rect(canvas, rect, radius, border_w, border);
         return;
     }
+    let rect = canvas.to_phys_rect(rect);
+    let radius = canvas.to_phys_f32(radius);
+    let border_w = canvas.to_phys_f32(border_w);
     let clipped = rect.intersect(canvas.clip).intersect(canvas.bounds());
     if clipped.is_empty() {
         return;
@@ -279,11 +292,14 @@ pub fn fill_rounded_rect_bordered(canvas: &mut Canvas<'_>, rect: Rect, radius: f
     }
 }
 
-/// Fill an antialiased circle centered at `(cx, cy)` with radius `r`.
+/// Fill an antialiased circle centered at logical `(cx, cy)` with logical radius `r`.
 pub fn fill_circle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, color: Color) {
     if color.a == 0 || r <= 0.0 {
         return;
     }
+    let cx = canvas.to_phys_f32(cx);
+    let cy = canvas.to_phys_f32(cy);
+    let r = canvas.to_phys_f32(r);
     let x0 = floor_f32(cx - r - 1.5) as i32;
     let y0 = floor_f32(cy - r - 1.5) as i32;
     let x1 = ceil_f32(cx + r + 1.5) as i32;
@@ -308,11 +324,15 @@ pub fn fill_circle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, color: Col
     }
 }
 
-/// Stroke an antialiased circle centered at `(cx, cy)` with radius `r` and stroke `width_px`.
+/// Stroke an antialiased circle centered at logical `(cx, cy)` with logical radius `r` and stroke `width_px`.
 pub fn stroke_circle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, width_px: f32, color: Color) {
     if color.a == 0 || r <= 0.0 || width_px <= 0.0 {
         return;
     }
+    let cx = canvas.to_phys_f32(cx);
+    let cy = canvas.to_phys_f32(cy);
+    let r = canvas.to_phys_f32(r);
+    let width_px = canvas.to_phys_f32(width_px);
     let half_w = width_px * 0.5;
     let pad = r + half_w + 1.5;
     let x0 = floor_f32(cx - pad) as i32;
@@ -339,10 +359,34 @@ pub fn stroke_circle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, width_px
     }
 }
 
-/// Draw an antialiased round-capped line segment from `(x0, y0)` to `(x1, y1)` with `thickness`.
+/// Snap an axis-aligned coordinate to pixel centers (for odd widths) or pixel edges (for even widths)
+/// so crisp 1–2 px icon strokes never soften across adjacent pixel rows/columns.
+#[inline]
+fn snap_axis_coord(v: f32, thickness: f32) -> f32 {
+    let odd_px = (round_f32(thickness) as i32) & 1 == 1;
+    if odd_px { floor_f32(v) + 0.5 } else { round_f32(v) }
+}
+
+/// Draw an antialiased round-capped line segment from logical `(x0, y0)` to `(x1, y1)` with logical `thickness`.
+/// Axis-aligned horizontal and vertical strokes are pixel-snapped for crisp rendering at 1x and 2x.
 pub fn draw_line_aa(canvas: &mut Canvas<'_>, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: Color) {
     if color.a == 0 || thickness <= 0.0 {
         return;
+    }
+    let mut x0 = canvas.to_phys_f32(x0);
+    let mut y0 = canvas.to_phys_f32(y0);
+    let mut x1 = canvas.to_phys_f32(x1);
+    let mut y1 = canvas.to_phys_f32(y1);
+    let thickness = canvas.to_phys_f32(thickness);
+    if (x0 - x1).abs() < 0.05 {
+        let sx = snap_axis_coord(0.5 * (x0 + x1), thickness);
+        x0 = sx;
+        x1 = sx;
+    }
+    if (y0 - y1).abs() < 0.05 {
+        let sy = snap_axis_coord(0.5 * (y0 + y1), thickness);
+        y0 = sy;
+        y1 = sy;
     }
     let half_t = thickness * 0.5;
     let pad = half_t + 1.5;
@@ -370,12 +414,16 @@ pub fn draw_line_aa(canvas: &mut Canvas<'_>, x0: f32, y0: f32, x1: f32, y1: f32,
     }
 }
 
-/// Draw a soft architectural elevation shadow under `rect` with corner `radius`,
+/// Draw a soft architectural elevation shadow under logical `rect` with corner `radius`,
 /// blur `spread`, and vertical offset `dy`.
 pub fn draw_shadow(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color: Color, spread: i32, dy: i32) {
     if color.a == 0 || rect.is_empty() || spread <= 0 {
         return;
     }
+    let rect = canvas.to_phys_rect(rect);
+    let radius = canvas.to_phys_f32(radius);
+    let spread = canvas.to_phys_i32(spread).max(1);
+    let dy = canvas.to_phys_i32(dy);
     let sp = spread as f32;
     let outer = Rect::new(
         rect.x - spread,
@@ -430,13 +478,17 @@ pub fn draw_shadow(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color: Colo
     }
 }
 
-/// Draw a soft architectural elevation shadow strictly OUTSIDE the rounded casting rect `rect`
+/// Draw a soft architectural elevation shadow strictly OUTSIDE logical rounded `rect`
 /// (masking out pixels inside `rect` with complementary edge AA), so translucent glass panels
 /// never receive interior shadow darkening.
 pub(crate) fn draw_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color: Color, spread: i32, dy: i32) {
     if color.a == 0 || rect.is_empty() || spread <= 0 {
         return;
     }
+    let rect = canvas.to_phys_rect(rect);
+    let radius = canvas.to_phys_f32(radius);
+    let spread = canvas.to_phys_i32(spread).max(1);
+    let dy = canvas.to_phys_i32(dy);
     let sp = spread as f32;
     let outer = Rect::new(
         rect.x - spread,
@@ -496,6 +548,20 @@ pub(crate) fn draw_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius: f
     }
 }
 
+/// Draw a layered ambient + directional key elevation shadow strictly outside logical `rect`
+/// using a Silica Glass [`Elevation`] token.
+pub fn draw_elevation_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, elevation: Elevation, dark: bool) {
+    let spec = elevation.spec(dark);
+    if spec.ambient_spread > 0 && spec.ambient_alpha > 0 {
+        let base = if dark { Color::rgba(0, 4, 10, spec.ambient_alpha) } else { Color::rgba(20, 24, 28, spec.ambient_alpha) };
+        draw_shadow_outside(canvas, rect, radius, base, spec.ambient_spread as i32, spec.ambient_offset_y);
+    }
+    if spec.key_spread > 0 && spec.key_alpha > 0 {
+        let key = if dark { Color::rgba(0, 2, 6, spec.key_alpha) } else { Color::rgba(16, 20, 24, spec.key_alpha) };
+        draw_shadow_outside(canvas, rect, radius, key, spec.key_spread as i32, spec.key_offset_y);
+    }
+}
+
 /// Draw a full-pill badge (`radius = height / 2`) with optional 1 px border and centered,
 /// strictly clipped/truncated caption text.
 pub fn draw_pill(
@@ -519,7 +585,7 @@ pub fn draw_pill(
         let max_w = rect.w.saturating_sub((pad * 2) as u32);
         if max_w > 0 {
             let size = ((rect.h as i32) - 8).clamp(9, 13) as u16;
-            let (tw, th) = measure_text(FontFamily::Sans, size, Weight::Medium, label);
+            let (tw, th) = atlas.measure_text(FontFamily::Sans, size, Weight::Medium, label);
             let tx = if tw <= max_w { rect.x + ((rect.w as i32 - tw as i32) / 2) } else { rect.x + pad };
             let ty = rect.y + ((rect.h as i32 - th as i32) / 2);
             let mut clipped = canvas.with_clip(rect.inset(1));

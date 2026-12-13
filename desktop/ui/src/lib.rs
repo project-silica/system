@@ -12,11 +12,17 @@
 extern crate alloc;
 
 pub mod a11y;
+pub mod bidi;
 pub mod blur;
 pub mod chrome;
 pub mod draw;
 pub mod font;
 pub mod gamma;
+pub mod grapheme;
+pub mod icons;
+mod icons_data;
+pub mod l10n;
+pub mod linebreak;
 mod math;
 pub use silica_png as png;
 pub mod tokens;
@@ -53,46 +59,49 @@ mod tests {
             assert!(ratio >= min_ratio, "{label}: contrast {ratio:.2}:1 < required {min_ratio:.1}:1");
         };
 
-        for th in [&DAYLIGHT_QUARTZ, &DARK_PRISM] {
-            let tag = if th.kind.is_dark() { "DarkPrism" } else { "DaylightQuartz" };
-            let glass_over_mid = Color::composite_over(th.glass_fill, th.canvas_bg_mid);
-            let ok_pill_bg = Color::composite_over(th.status_ok_tint, th.surface_primary);
+        for kind in [ThemeKind::LIGHT, ThemeKind::DARK] {
+            for accent in crate::tokens::AccentColor::ALL {
+                let th = Theme::with_accent(kind, accent);
+                let tag = std::format!("{}({})", kind.label(), accent.label());
+                let glass_over_mid = Color::composite_over(th.glass_fill, th.canvas_bg_mid);
+                let ok_pill_bg = Color::composite_over(th.status_ok_tint, th.surface_primary);
 
-            // Body & primary text >= 4.5:1
-            check(&std::format!("{tag} text_primary on surface_primary"), th.text_primary, th.surface_primary, 4.5);
-            check(&std::format!("{tag} text_primary on surface_elevated"), th.text_primary, th.surface_elevated, 4.5);
-            check(&std::format!("{tag} text_primary on glass"), th.text_primary, glass_over_mid, 4.5);
-            check(&std::format!("{tag} text_secondary on surface_primary"), th.text_secondary, th.surface_primary, 4.5);
-            check(&std::format!("{tag} text_secondary on surface_elevated"), th.text_secondary, th.surface_elevated, 4.5);
-            check(&std::format!("{tag} text_secondary on glass"), th.text_secondary, glass_over_mid, 4.5);
-            check(&std::format!("{tag} text_muted on surface_primary"), th.text_muted, th.surface_primary, 4.5);
-            check(&std::format!("{tag} text_muted on surface_elevated"), th.text_muted, th.surface_elevated, 4.5);
+                // Body & primary text >= 4.5:1
+                check(&std::format!("{tag} text_primary on surface_primary"), th.text_primary, th.surface_primary, 4.5);
+                check(&std::format!("{tag} text_primary on surface_elevated"), th.text_primary, th.surface_elevated, 4.5);
+                check(&std::format!("{tag} text_primary on glass"), th.text_primary, glass_over_mid, 4.5);
+                check(&std::format!("{tag} text_secondary on surface_primary"), th.text_secondary, th.surface_primary, 4.5);
+                check(&std::format!("{tag} text_secondary on surface_elevated"), th.text_secondary, th.surface_elevated, 4.5);
+                check(&std::format!("{tag} text_secondary on glass"), th.text_secondary, glass_over_mid, 4.5);
+                check(&std::format!("{tag} text_muted on surface_primary"), th.text_muted, th.surface_primary, 4.5);
+                check(&std::format!("{tag} text_muted on surface_elevated"), th.text_muted, th.surface_elevated, 4.5);
 
-            // Semantic status & accent pairs
-            check(&std::format!("{tag} status_ok on surface_primary"), th.status_ok, th.surface_primary, 4.5);
-            check(&std::format!("{tag} status_ok on ok_pill_bg"), th.status_ok, ok_pill_bg, 4.5);
-            check(&std::format!("{tag} status_warn on surface_primary"), th.status_warn, th.surface_primary, 4.5);
-            check(&std::format!("{tag} status_danger on surface_primary"), th.status_danger, th.surface_primary, 4.5);
-            check(&std::format!("{tag} accent_primary on surface_primary"), th.accent_primary, th.surface_primary, 3.0);
-            check(&std::format!("{tag} accent_primary on glass"), th.accent_primary, glass_over_mid, 3.0);
+                // Semantic status & accent pairs
+                check(&std::format!("{tag} status_ok on surface_primary"), th.status_ok, th.surface_primary, 4.5);
+                check(&std::format!("{tag} status_ok on ok_pill_bg"), th.status_ok, ok_pill_bg, 4.5);
+                check(&std::format!("{tag} status_warn on surface_primary"), th.status_warn, th.surface_primary, 4.5);
+                check(&std::format!("{tag} status_danger on surface_primary"), th.status_danger, th.surface_primary, 4.5);
+                check(&std::format!("{tag} accent_primary on surface_primary"), th.accent_primary, th.surface_primary, 3.0);
+                check(&std::format!("{tag} accent_primary on glass"), th.accent_primary, glass_over_mid, 3.0);
 
-            // Extended interactive semantic tokens (WCAG AA)
-            let sel_over_primary = Color::composite_over(th.selection_bg, th.surface_primary);
-            check(&std::format!("{tag} text_on_accent on accent_primary"), th.text_on_accent, th.accent_primary, 4.5);
-            check(&std::format!("{tag} text_on_accent on accent_hover"), th.text_on_accent, th.accent_hover, 4.5);
-            check(&std::format!("{tag} text_on_accent on accent_pressed"), th.text_on_accent, th.accent_pressed, 4.5);
-            check(&std::format!("{tag} text_on_accent on status_danger"), th.text_on_accent, th.status_danger, 4.5);
-            check(&std::format!("{tag} accent_hover on surface_primary"), th.accent_hover, th.surface_primary, 3.0);
-            check(&std::format!("{tag} accent_pressed on surface_primary"), th.accent_pressed, th.surface_primary, 3.0);
-            check(&std::format!("{tag} focus_ring on surface_primary"), th.focus_ring, th.surface_primary, 3.0);
-            check(&std::format!("{tag} focus_ring on surface_elevated"), th.focus_ring, th.surface_elevated, 3.0);
-            check(&std::format!("{tag} focus_ring on glass"), th.focus_ring, glass_over_mid, 3.0);
-            check(&std::format!("{tag} text_primary on selection_bg"), th.text_primary, sel_over_primary, 4.5);
-            check(&std::format!("{tag} disabled_text on disabled_fill"), th.disabled_text, th.disabled_fill, 4.5);
-            check(&std::format!("{tag} scrollbar_thumb_active on surface_primary"), th.scrollbar_thumb_active, th.surface_primary, 3.0);
+                // Extended interactive semantic tokens (WCAG AA)
+                let sel_over_primary = Color::composite_over(th.selection_bg, th.surface_primary);
+                check(&std::format!("{tag} text_on_accent on accent_primary"), th.text_on_accent, th.accent_primary, 4.5);
+                check(&std::format!("{tag} text_on_accent on accent_hover"), th.text_on_accent, th.accent_hover, 4.5);
+                check(&std::format!("{tag} text_on_accent on accent_pressed"), th.text_on_accent, th.accent_pressed, 4.5);
+                check(&std::format!("{tag} text_on_accent on status_danger"), th.text_on_accent, th.status_danger, 4.5);
+                check(&std::format!("{tag} accent_hover on surface_primary"), th.accent_hover, th.surface_primary, 3.0);
+                check(&std::format!("{tag} accent_pressed on surface_primary"), th.accent_pressed, th.surface_primary, 3.0);
+                check(&std::format!("{tag} focus_ring on surface_primary"), th.focus_ring, th.surface_primary, 3.0);
+                check(&std::format!("{tag} focus_ring on surface_elevated"), th.focus_ring, th.surface_elevated, 3.0);
+                check(&std::format!("{tag} focus_ring on glass"), th.focus_ring, glass_over_mid, 3.0);
+                check(&std::format!("{tag} text_primary on selection_bg"), th.text_primary, sel_over_primary, 4.5);
+                check(&std::format!("{tag} disabled_text on disabled_fill"), th.disabled_text, th.disabled_fill, 4.5);
+                check(&std::format!("{tag} scrollbar_thumb_active on surface_primary"), th.scrollbar_thumb_active, th.surface_primary, 3.0);
 
-            // Terminal reading pane (always dark ink with Dark Prism light ink text)
-            check(&std::format!("{tag} dark text_primary on surface_terminal"), DARK_PRISM.text_primary, th.surface_terminal, 4.5);
+                // Terminal reading pane (always dark ink with Dark light ink text)
+                check(&std::format!("{tag} dark text_primary on surface_terminal"), DARK_PRISM.text_primary, th.surface_terminal, 4.5);
+            }
         }
     }
 
@@ -880,5 +889,394 @@ mod tests {
         let mut got = base.clone();
         Canvas::new(&mut got, 64, 5, 64).blit_bgra(&src, 64, 5, 64, 0, 0);
         assert_eq!(got, want, "blit_bgra differs from the per-pixel blend");
+    }
+
+    #[test]
+    fn phase2_real_fonts_shaping_kerning_and_fallback() {
+        use crate::bidi::Direction;
+        use crate::font::{FontSlot, shape_text};
+
+        // 1. Real weights produce genuinely distinct outlines (Regular vs Medium vs Bold)
+        let mut atlas = GlyphAtlas::new();
+        let mut render_char = |w: Weight| -> usize {
+            let mut buf = vec![0xFFFF_FFFFu32; 40 * 40];
+            let mut c = Canvas::new(&mut buf, 40, 40, 40);
+            draw_text(&mut c, &mut atlas, 4, 4, FontFamily::Sans, 24, w, Color::rgb(0, 0, 0), "H");
+            buf.iter().map(|&p| (255 - (p & 0xFF)) as usize).sum()
+        };
+        let ink_reg = render_char(Weight::Regular);
+        let ink_med = render_char(Weight::Medium);
+        let ink_bold = render_char(Weight::Bold);
+        assert!(
+            ink_reg > 0 && ink_med > ink_reg && ink_bold > ink_med,
+            "real weights must thicken stems: reg={ink_reg} med={ink_med} bold={ink_bold}"
+        );
+
+        // 2. OpenType GPOS kerning: "AV" must be narrower than "A" + "V" separately
+        let run_a = shape_text(FontFamily::Sans, 32, Weight::Regular, None, "A");
+        let run_v = shape_text(FontFamily::Sans, 32, Weight::Regular, None, "V");
+        let run_av = shape_text(FontFamily::Sans, 32, Weight::Regular, None, "AV");
+        assert!(
+            run_av.width < run_a.width + run_v.width - 0.5,
+            "GPOS kerning must tighten AV: AV={} vs A+V={}",
+            run_av.width,
+            run_a.width + run_v.width
+        );
+
+        // 3. International script fallback + Arabic contextual shaping
+        let ar = shape_text(FontFamily::Sans, 16, Weight::Regular, Some(Direction::Rtl), "الإعدادات");
+        assert!(!ar.glyphs.is_empty());
+        assert!(ar.glyphs.iter().all(|g| g.font == FontSlot::Arabic && g.rtl));
+
+        let he = shape_text(FontFamily::Sans, 16, Weight::Regular, Some(Direction::Rtl), "הגדרות");
+        assert!(he.glyphs.iter().all(|g| g.font == FontSlot::Hebrew && g.rtl));
+
+        let hi = shape_text(FontFamily::Sans, 16, Weight::Regular, None, "नमस्ते");
+        assert!(hi.glyphs.iter().all(|g| g.font == FontSlot::Devanagari));
+
+        let th = shape_text(FontFamily::Sans, 16, Weight::Regular, None, "สวัสดี");
+        assert!(th.glyphs.iter().all(|g| g.font == FontSlot::Thai));
+
+        // 4. Shaped-run cache hits and stays strictly bounded
+        let before = atlas.shaped_run_count();
+        let _ = atlas.measure_text(FontFamily::Sans, 13, Weight::Regular, "Silica Glass");
+        let after_first = atlas.shaped_run_count();
+        let _ = atlas.measure_text(FontFamily::Sans, 13, Weight::Regular, "Silica Glass");
+        assert_eq!(atlas.shaped_run_count(), after_first, "second measure must hit shaped-run cache");
+        assert!(after_first >= before);
+        for i in 0..320 {
+            let s = std::format!("cache-entry-{i}");
+            let _ = atlas.measure_text(FontFamily::Sans, 13, Weight::Regular, &s);
+        }
+        assert!(atlas.shaped_run_count() <= crate::font::MAX_SHAPED_RUNS);
+    }
+
+    #[test]
+    fn phase2_bidi_linebreak_grapheme_and_l10n() {
+        use crate::bidi::{Direction, analyze, detect_base_direction, mirrored_char, visual_runs};
+        use crate::grapheme::{grapheme_boundaries, next_grapheme_boundary, prev_grapheme_boundary};
+        use crate::l10n::{Catalog, LayoutDir, Locale, TextKey, mirror_rect};
+        use crate::linebreak::{BreakKind, line_breaks};
+        use crate::widgets::TextInputState;
+
+        // UAX #9 Bidi
+        assert_eq!(detect_base_direction("Hello"), Direction::Ltr);
+        assert_eq!(detect_base_direction("مرحبا"), Direction::Rtl);
+        assert_eq!(detect_base_direction("שלום"), Direction::Rtl);
+        assert_eq!(mirrored_char('('), ')');
+        assert_eq!(mirrored_char('['), ']');
+
+        let mixed = "مرحبا 2026 عالم";
+        let para = analyze(mixed, None);
+        assert_eq!(para.base_dir, Direction::Rtl);
+        let runs = visual_runs(mixed, None);
+        assert!(runs.len() >= 3, "expected RTL + LTR digits + RTL runs: {runs:?}");
+        // In RTL paragraph, "عالم" (logically last) appears visually first (leftmost),
+        // digits "2026" stay LTR in the middle, and "مرحبا" appears rightmost.
+        assert!(runs.first().unwrap().range.start > runs.last().unwrap().range.start);
+
+        // UAX #14 Line Breaking
+        let breaks = line_breaks("Silica Glass\nfast-path (ok)");
+        assert!(breaks.iter().any(|b| b.kind == BreakKind::Mandatory && b.byte_offset == 13));
+        assert!(breaks.iter().any(|b| b.kind == BreakKind::Opportunity && b.byte_offset == 7));
+        assert!(breaks.iter().any(|b| b.kind == BreakKind::Opportunity && b.byte_offset == 18)); // after '-'
+        // Never break inside "(ok)"
+        let open_paren = "Silica Glass\nfast-path (".len();
+        assert!(!breaks.iter().any(|b| b.byte_offset == open_paren));
+
+        // UAX #29 Extended Grapheme Clusters + TextInputState integration
+        let combining = "e\u{0301}x"; // e + combining acute + x
+        assert_eq!(grapheme_boundaries(combining), vec![0, 3, 4]);
+        assert_eq!(next_grapheme_boundary(combining, 0), 3);
+        assert_eq!(prev_grapheme_boundary(combining, 3), 0);
+
+        let zwj = "\u{1F469}\u{200D}\u{1F680}!"; // woman astronaut + !
+        assert_eq!(next_grapheme_boundary(zwj, 0), zwj.len() - 1);
+
+        let mut input = TextInputState::new(64);
+        input.set_text(combining);
+        assert_eq!(input.cursor, 4);
+        input.handle_key(0x50, 0, '\0'); // Left
+        assert_eq!(input.cursor, 3, "left from end lands before 'x'");
+        input.handle_key(0x50, 0, '\0'); // Left
+        assert_eq!(input.cursor, 0, "left skips whole e+acute grapheme cluster");
+        input.handle_key(0x4F, 0, '\0'); // Right
+        assert_eq!(input.cursor, 3, "right skips whole e+acute grapheme cluster");
+        input.handle_key(0x2A, 0, '\0'); // Backspace
+        assert_eq!(input.text, "x", "backspace removes entire grapheme cluster, not just combining mark");
+
+        // l10n catalogs, CLDR plurals, RTL mirroring
+        let en = Catalog::new(Locale::from_tag("en-US"));
+        let ar = Catalog::new(Locale::from_tag("ar-EG"));
+        let es = Catalog::new(Locale::from_tag("es"));
+        assert_eq!(en.layout_dir(), LayoutDir::Ltr);
+        assert_eq!(ar.layout_dir(), LayoutDir::Rtl);
+        assert_eq!(en.get(TextKey::ThemeLight), "Light");
+        assert_eq!(en.get(TextKey::ThemeDark), "Dark");
+        assert_eq!(en.format_count(TextKey::ItemCount, 1), "1 item");
+        assert_eq!(en.format_count(TextKey::ItemCount, 5), "5 items");
+        assert_eq!(ar.format_count(TextKey::ItemCount, 0), "لا عناصر");
+        assert_eq!(ar.format_count(TextKey::ItemCount, 2), "عنصران");
+        assert_eq!(ar.format_count(TextKey::ItemCount, 5), "5 عناصر");
+        assert_eq!(es.format_count(TextKey::WindowCount, 1), "1 ventana");
+        assert_eq!(mirror_rect(Rect::new(10, 0, 100, 40), Rect::new(18, 5, 20, 10)), Rect::new(82, 5, 20, 10));
+    }
+
+    #[test]
+    fn phase2_linear_blur_srgb_lut_and_spring_motion() {
+        use crate::tokens::{Motion, SpringState};
+
+        // True piecewise sRGB LUT matches Color::relative_luminance on pure channels
+        for v in [0u8, 5, 10, 11, 32, 128, 200, 255] {
+            let expected = Color::rgb(v, v, v).relative_luminance();
+            let got = (SRGB_TO_LIN[v as usize] as f32) / 4095.0;
+            assert!((got - expected).abs() < 0.001, "sRGB LUT mismatch at {v}: lut={got} vs rel_lum={expected}");
+        }
+
+        // Linear-light blur preserves physical energy (bright white stripe on black blurs brighter than naive sRGB average)
+        let mut buf = vec![0xFF00_0000u32; 64 * 64];
+        for y in 0..64 {
+            for x in 32..64 {
+                buf[y * 64 + x] = 0xFFFF_FFFF;
+            }
+        }
+        {
+            let mut c = Canvas::new(&mut buf, 64, 64, 64);
+            blur_region_2x(&mut c, Rect::new(0, 0, 64, 64), 8);
+        }
+        // Right at the boundary (x=31..32, y=32), linear 50% energy maps to sRGB ~186 (not naive ~127)
+        let mid_l = Color::from_bgra_u32(buf[32 * 64 + 31]).r as u32;
+        let mid_r = Color::from_bgra_u32(buf[32 * 64 + 32]).r as u32;
+        let avg = (mid_l + mid_r) / 2;
+        assert!(avg > 165, "linear-light blur midpoint should be ~186 sRGB, got {avg}");
+
+        // Critically-damped spring converges monotonically to target
+        let mut sp = SpringState::at(0.0);
+        sp.target = 100.0;
+        let mut settled = false;
+        for _ in 0..120 {
+            if sp.step(Motion::SPRING, 1.0 / 60.0, 0.05) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled && (sp.value - 100.0).abs() < 1e-3, "spring failed to settle: {sp:?}");
+    }
+
+    #[test]
+    fn phase2_goldens_text_ramp_tokens_and_icons() {
+        use crate::bidi::Direction;
+        use crate::blur::draw_material_panel;
+        use crate::draw::draw_elevation_shadow_outside;
+        use crate::font::draw_text_bidi;
+        use crate::icons::{AppIcon, SvgIcon, draw_app_icon, draw_svg_icon};
+        use crate::l10n::{Catalog, Locale, TextKey};
+        use crate::tokens::{AccentColor, Elevation, MaterialKind, Metrics, Radii, TypeRamp};
+
+        let mut atlas = GlyphAtlas::new();
+
+        // 1. Text ramp + weights + kerning + international scripts (Light 1x, Dark 1x, Light 2x)
+        let render_text_sheet = |atlas: &mut GlyphAtlas, kind: ThemeKind, scale_pct: u16| -> (u32, u32, Vec<u32>) {
+            let lw = 860u32;
+            let lh = 420u32;
+            let pw = (lw * scale_pct as u32) / 100;
+            let ph = (lh * scale_pct as u32) / 100;
+            let th = theme(kind);
+            let mut buf = vec![th.surface_primary.to_bgra_u32(); (pw * ph) as usize];
+            {
+                let mut c = Canvas::new_scaled(&mut buf, pw, ph, pw, scale_pct);
+                let mut y = Metrics::SPACE_4 as i32;
+                for (name, style) in TypeRamp::ALL {
+                    let sample = std::format!("{name} — AVATAR To Wa fi fl 0123456789");
+                    draw_text(
+                        &mut c,
+                        atlas,
+                        Metrics::SPACE_5 as i32,
+                        y,
+                        style.family,
+                        style.size_px,
+                        style.weight,
+                        th.text_primary,
+                        &sample,
+                    );
+                    y += style.line_height as i32 + Metrics::SPACE_2 as i32;
+                }
+                // Weight comparison row (Regular / Medium / Bold)
+                let wx = Metrics::SPACE_5 as i32;
+                let x1 = draw_text(&mut c, atlas, wx, y, FontFamily::Sans, 15, Weight::Regular, th.text_primary, "Regular Weight   ");
+                let x2 = draw_text(&mut c, atlas, x1, y, FontFamily::Sans, 15, Weight::Medium, th.text_primary, "Medium Weight   ");
+                draw_text(&mut c, atlas, x2, y, FontFamily::Sans, 15, Weight::Bold, th.text_primary, "Bold Weight");
+                y += 28;
+
+                // International & RTL scripts (Arabic RTL, Hebrew RTL, Devanagari, Thai)
+                let ar_cat = Catalog::new(Locale::Ar);
+                let ar_line = std::format!(
+                    "{} · {} · {}",
+                    ar_cat.get(TextKey::Settings),
+                    ar_cat.get(TextKey::Appearance),
+                    ar_cat.format_count(TextKey::ItemCount, 5)
+                );
+                let (ar_w, _) = atlas.measure_text(FontFamily::Sans, 16, Weight::Regular, &ar_line);
+                let ar_x = (lw as i32) - (Metrics::SPACE_5 as i32) - (ar_w as i32);
+                draw_text_bidi(
+                    &mut c,
+                    atlas,
+                    ar_x.max(20),
+                    y,
+                    FontFamily::Sans,
+                    16,
+                    Weight::Regular,
+                    Some(Direction::Rtl),
+                    th.text_primary,
+                    &ar_line,
+                );
+                y += 28;
+
+                draw_text_bidi(
+                    &mut c,
+                    atlas,
+                    wx,
+                    y,
+                    FontFamily::Sans,
+                    15,
+                    Weight::Regular,
+                    None,
+                    th.text_secondary,
+                    "Hebrew: שלום עולם   Devanagari: नमस्ते   Thai: สวัสดี",
+                );
+            }
+            (pw, ph, buf)
+        };
+
+        for (name, kind, scale) in [
+            ("text-ramp-light-1x", ThemeKind::LIGHT, 100u16),
+            ("text-ramp-dark-1x", ThemeKind::DARK, 100u16),
+            ("text-ramp-light-2x", ThemeKind::LIGHT, 200u16),
+        ] {
+            let (pw, ph, px) = render_text_sheet(&mut atlas, kind, scale);
+            silica_golden::assert_golden!(name, pw, ph, &px);
+        }
+
+        // 2. Design token swatches: accents, radii, elevation levels, and glass materials (Light/Dark)
+        let render_tokens_sheet = |atlas: &mut GlyphAtlas, kind: ThemeKind| -> (u32, u32, Vec<u32>) {
+            let (w, h) = (760u32, 520u32);
+            let th = theme(kind);
+            let mut buf = vec![0u32; (w * h) as usize];
+            render_wallpaper(&mut buf, w, h, kind);
+            {
+                let mut c = Canvas::new(&mut buf, w, h, w);
+                // Top card on surface_primary for accent swatches & radii
+                let top_card = Rect::new(20, 20, 720, 220);
+                draw_elevation_shadow_outside(&mut c, top_card, Radii::CARD as f32, Elevation::Level2, kind.is_dark());
+                fill_rounded_rect_bordered(&mut c, top_card, Radii::CARD as f32, th.surface_primary, th.glass_border, 1.0);
+                draw_text(&mut c, atlas, 36, 34, FontFamily::Sans, 17, Weight::SemiBold, th.text_primary, "Accent Palettes & Radii");
+
+                for (i, accent) in AccentColor::ALL.iter().enumerate() {
+                    let ath = Theme::with_accent(kind, *accent);
+                    let r = Rect::new(36 + (i as i32) * 86, 68, 76, 44);
+                    fill_rounded_rect(&mut c, r, Radii::CONTROL as f32, ath.accent_primary);
+                    let (tw, th_px) = atlas.measure_text(FontFamily::Sans, 13, Weight::Medium, accent.label());
+                    draw_text(
+                        &mut c,
+                        atlas,
+                        r.x + (r.w as i32 - tw as i32) / 2,
+                        r.y + (r.h as i32 - th_px as i32) / 2,
+                        FontFamily::Sans,
+                        13,
+                        Weight::Medium,
+                        ath.text_on_accent,
+                        accent.label(),
+                    );
+                }
+
+                // Radii + Elevation demo cards
+                for (i, (label, rad, elev)) in [
+                    ("Control r=8", Radii::CONTROL, Elevation::Level1),
+                    ("Card r=12", Radii::CARD, Elevation::Level2),
+                    ("Window r=16", Radii::WINDOW, Elevation::Level3),
+                    ("Panel r=22", Radii::PANEL, Elevation::Level3),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let r = Rect::new(36 + (i as i32) * 172, 136, 156, 80);
+                    draw_elevation_shadow_outside(&mut c, r, *rad as f32, *elev, kind.is_dark());
+                    fill_rounded_rect_bordered(&mut c, r, *rad as f32, th.surface_elevated, th.glass_border, 1.0);
+                    draw_text(&mut c, atlas, r.x + 14, r.y + 30, FontFamily::Sans, 13, Weight::Medium, th.text_primary, label);
+                }
+
+                // Bottom row: Silica Glass material samples directly over wallpaper
+                for (i, (label, mat)) in [
+                    ("Sidebar", MaterialKind::WindowSidebar),
+                    ("Toolbar", MaterialKind::Toolbar),
+                    ("Popover", MaterialKind::Popover),
+                    ("Dock", MaterialKind::Dock),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let r = Rect::new(24 + (i as i32) * 182, 276, 166, 210);
+                    draw_material_panel(&mut c, r, *mat, th);
+                    draw_text(&mut c, atlas, r.x + 16, r.y + 20, FontFamily::Sans, 15, Weight::SemiBold, th.text_primary, label);
+                    draw_text(&mut c, atlas, r.x + 16, r.y + 48, FontFamily::Sans, 13, Weight::Regular, th.text_secondary, "Linear glass");
+                }
+            }
+            (w, h, buf)
+        };
+
+        for (name, kind) in [("tokens-light-1x", ThemeKind::LIGHT), ("tokens-dark-1x", ThemeKind::DARK)] {
+            let (w, h, px) = render_tokens_sheet(&mut atlas, kind);
+            silica_golden::assert_golden!(name, w, h, &px);
+        }
+
+        // 3. Monochrome SVG icon sheet + full-color squircle app icons (Light 1x, Dark 1x, Light 2x)
+        let render_icons_sheet = |atlas: &mut GlyphAtlas, kind: ThemeKind, scale_pct: u16| -> (u32, u32, Vec<u32>) {
+            let (lw, lh) = (680u32, 420u32);
+            let pw = (lw * scale_pct as u32) / 100;
+            let ph = (lh * scale_pct as u32) / 100;
+            let th = theme(kind);
+            let mut buf = vec![th.surface_primary.to_bgra_u32(); (pw * ph) as usize];
+            {
+                let mut c = Canvas::new_scaled(&mut buf, pw, ph, pw, scale_pct);
+                draw_text(&mut c, atlas, 24, 18, FontFamily::Sans, 17, Weight::SemiBold, th.text_primary, "App Icons");
+                for (i, app_ic) in AppIcon::ALL.iter().enumerate() {
+                    let rx = 24 + (i as i32) * 104;
+                    let r = Rect::new(rx, 50, 64, 64);
+                    draw_elevation_shadow_outside(&mut c, r, 15.0, Elevation::Level2, kind.is_dark());
+                    draw_app_icon(&mut c, *app_ic, r);
+                    let (tw, _) = atlas.measure_text(FontFamily::Sans, 12, Weight::Medium, app_ic.label());
+                    draw_text(
+                        &mut c,
+                        atlas,
+                        rx + (64 - tw as i32) / 2,
+                        122,
+                        FontFamily::Sans,
+                        12,
+                        Weight::Medium,
+                        th.text_secondary,
+                        app_ic.label(),
+                    );
+                }
+
+                draw_text(&mut c, atlas, 24, 156, FontFamily::Sans, 17, Weight::SemiBold, th.text_primary, "Monochrome SVG Icons (24 px)");
+                for (i, ic) in SvgIcon::ALL.iter().enumerate() {
+                    let col = (i % 8) as i32;
+                    let row = (i / 8) as i32;
+                    let cell = Rect::new(24 + col * 80, 190 + row * 56, 72, 48);
+                    fill_rounded_rect_bordered(&mut c, cell, Radii::CONTROL as f32, th.surface_elevated, th.divider_hairline, 1.0);
+                    draw_svg_icon(&mut c, *ic, Rect::new(cell.x + 24, cell.y + 12, 24, 24), th.text_primary);
+                }
+            }
+            (pw, ph, buf)
+        };
+
+        for (name, kind, scale) in [
+            ("icons-light-1x", ThemeKind::LIGHT, 100u16),
+            ("icons-dark-1x", ThemeKind::DARK, 100u16),
+            ("icons-light-2x", ThemeKind::LIGHT, 200u16),
+        ] {
+            let (pw, ph, px) = render_icons_sheet(&mut atlas, kind, scale);
+            silica_golden::assert_golden!(name, pw, ph, &px);
+        }
     }
 }
