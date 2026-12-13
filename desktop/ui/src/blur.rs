@@ -9,8 +9,39 @@ use crate::gamma::{Canvas, Rect, blend_pixel_linear, dither_bgra};
 use crate::math::ceil_f32;
 use crate::tokens::Theme;
 
-/// Maximum downsampled pixels allocated for a single blur scratch buffer (~2 MiB cap).
-const MAX_BLUR_HALF_PIXELS: usize = 512 * 512;
+/// Blur radius of every glass panel's backdrop.
+pub const GLASS_BLUR_RADIUS: u32 = 10;
+
+/// How far outside its target a blur of `radius` reads: both separable
+/// passes at half resolution, one half-resolution texel for bilinear
+/// upsampling, and one pixel of alignment to the even 2x grid. A compositor
+/// that repaints part of a frame recomposes this much around any glass it
+/// redraws, so the glass never samples what an earlier frame left there.
+pub const fn backdrop_halo(radius: u32) -> i32 {
+    let (eff_rad, eff_rad2) = blur_radii(radius);
+    ((eff_rad + eff_rad2 + 2) * 2 + 1) as i32
+}
+
+/// The two separable passes' half-resolution radii for a blur of `radius`.
+const fn blur_radii(radius: u32) -> (usize, usize) {
+    let half = radius.div_ceil(2);
+    let eff_rad = if half == 0 {
+        1
+    } else if half > 32 {
+        32
+    } else {
+        half as usize
+    };
+    let e2 = eff_rad * 3 / 4;
+    let eff_rad2 = if e2 == 0 {
+        1
+    } else if e2 > 32 {
+        32
+    } else {
+        e2
+    };
+    (eff_rad, eff_rad2)
+}
 
 /// Reusable scratch buffers for zero-allocation repeated 2x separable blur passes.
 #[derive(Clone, Debug, Default)]
@@ -68,7 +99,7 @@ impl BlurScratch {
             return;
         }
         // Sample clean backdrop BEFORE drawing elevation shadow so shadow is never baked into the glass blur.
-        let blurred = blur_to_half_tile_into(canvas, clipped, 10, &mut self.half, &mut self.tmp);
+        let blurred = blur_to_half_tile_into(canvas, clipped, GLASS_BLUR_RADIUS, &mut self.half, &mut self.tmp);
         if shadow {
             draw_shadow_outside(canvas, rect, radius as f32, theme.shadow_ambient, 16, 6);
         }
@@ -170,8 +201,7 @@ fn blur_to_half_tile_into(
     half_out: &mut Vec<u32>,
     tmp_buf: &mut Vec<u32>,
 ) -> Option<(Rect, usize, usize)> {
-    let eff_rad = (radius.div_ceil(2).max(1) as usize).min(32);
-    let eff_rad2 = (eff_rad * 3 / 4).clamp(1, 32);
+    let (eff_rad, eff_rad2) = blur_radii(radius);
     // Halo covers both separable passes plus 1 half-res texel for bilinear upsampling,
     // aligned to even full-res coordinates so partial-damage repaints share the exact 2x phase.
     let halo_full = ((eff_rad + eff_rad2 + 2) * 2) as i32;
@@ -190,7 +220,9 @@ fn blur_to_half_tile_into(
     let hw = rw.div_ceil(2);
     let hh = rh.div_ceil(2);
     let total = hw.saturating_mul(hh);
-    if total == 0 || total > MAX_BLUR_HALF_PIXELS {
+    // Bounded by the canvas the caller already holds: a cap below it would
+    // draw large glass flat in a full repaint and blurred in a partial one.
+    if total == 0 {
         return None;
     }
 

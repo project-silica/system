@@ -26,7 +26,7 @@ use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED, STATE_LIVE,
     STATE_SELECTED,
 };
-use silica_ui::blur::BlurScratch;
+use silica_ui::blur::{BlurScratch, GLASS_BLUR_RADIUS, backdrop_halo};
 use silica_ui::chrome::{
     AudioPopoverHits, CapGrantView, ClockPopoverHits, DockAppView, DockHover, DockLayout, DockState, MAX_DOCK_EXTRA_APPS,
     NetworkPopoverHits, PopoverHits, PrismHits, PrismItem, WINDOW_HEADER_H as CHROME_WINDOW_HEADER_H, draw_audio_popover,
@@ -1063,6 +1063,9 @@ pub struct CompositorCore {
     stats: CompositorStats,
     atlas: GlyphAtlas,
     blur_scratch: BlurScratch,
+    /// What a repaint puts back around its damage after recomposing out to
+    /// the glass halo (see `compose_output_rects`): at most one output.
+    ring_scratch: Vec<u32>,
     // Cached A11y tree (rebuilt only on structural state changes)
     a11y: A11yTree,
     a11y_scratch: A11yTree,
@@ -1148,6 +1151,7 @@ impl CompositorCore {
             stats: CompositorStats::default(),
             atlas: GlyphAtlas::new(),
             blur_scratch: BlurScratch::new(),
+            ring_scratch: Vec::new(),
             a11y: A11yTree::new(),
             a11y_scratch: A11yTree::new(),
             a11y_dirty: true,
@@ -1939,8 +1943,53 @@ impl CompositorCore {
         r
     }
 
-    /// Damage rectangle covering the active (or just-closed) popover + ambient elevation shadow.
+    /// Output-local areas where this frame draws glass on `out`: window glass
+    /// regions (with the corner the glass is extended under), the snap
+    /// preview, and the shell's Dock strip, popover and Command Prism.
+    /// In compositing order, bottom first: the glass helpers rely on it.
+    fn glass_areas(&self, out: &OutputGeometry, snap: Option<(u32, Rect)>, dock_local: Rect) -> Vec<Rect> {
+        let mut areas = Vec::new();
+        for win in &self.windows {
+            if !win.visible || win.tile == Tile::Minimized || (self.locked && win.role != SurfaceRole::Login) {
+                continue;
+            }
+            if let Some((_, r)) = snap.filter(|(id, _)| *id == win.id) {
+                areas.push(r);
+            }
+            let local = Rect::new(win.rect.x.saturating_sub(out.x), win.rect.y.saturating_sub(out.y), win.rect.w, win.rect.h);
+            for gr in &win.glass_regions {
+                let g =
+                    Rect::new(local.x.saturating_add(gr.x), local.y.saturating_add(gr.y), gr.w, gr.h.saturating_add(WINDOW_CORNER_RADIUS));
+                let g = g.intersect(local);
+                if !g.is_empty() {
+                    areas.push(g);
+                }
+            }
+        }
+        if !dock_local.is_empty() {
+            areas.push(dock_local);
+        }
+        let to_local = |r: Rect| Rect::new(r.x.saturating_sub(out.x), r.y.saturating_sub(out.y), r.w, r.h);
+        if out.primary && !self.locked {
+            if self.active_popover.is_some() {
+                areas.push(to_local(self.active_popover_rect()));
+            }
+            if self.prism_open {
+                areas.push(to_local(self.prism_damage_rect()));
+            }
+        }
+        areas.retain(|r| !r.is_empty());
+        areas
+    }
+
+    /// Damage the active (or just-closed) popover.
     fn damage_active_popover(&mut self) {
+        let r = self.active_popover_rect();
+        self.mark_desktop_damage(r);
+    }
+
+    /// Rectangle covering the active (or just-closed) popover + ambient elevation shadow.
+    fn active_popover_rect(&self) -> Rect {
         let mut r = if !self.last_popover_rect.is_empty() { self.last_popover_rect.inset(-24) } else { Rect::EMPTY };
         if let Some(p) = self.primary_output()
             && let Some(pop) = self.active_popover
@@ -1968,7 +2017,7 @@ impl CompositorCore {
                 r = r.union(Rect::new(pop_x, pop_y, w, h).inset(-24));
             }
         }
-        self.mark_desktop_damage(r);
+        r
     }
 
     /// Target tile geometry for an active edge-snap preview on the output containing `(px, py)`.
@@ -2333,6 +2382,11 @@ impl CompositorCore {
         if !minimized {
             self.mark_desktop_damage(rect);
         }
+        // The Dock lays out its entries from app ids and shows minimized
+        // windows by title: either change can move every entry in it.
+        if let Some(dock_rect) = self.dock_damage_rect() {
+            self.mark_desktop_damage(dock_rect);
+        }
         true
     }
 
@@ -2449,10 +2503,15 @@ impl CompositorCore {
             let dark = self.theme.is_dark();
             let ev = self.windows.iter_mut().find(|w| w.id == wid).map(|w| {
                 w.reconfigure();
-                w.configure_event(dark)
+                let shown = w.visible && w.tile != Tile::Minimized;
+                (w.configure_event(dark), shown.then(|| Self::window_damage_rect(w)))
             });
-            if let Some(ev) = ev {
+            if let Some((ev, dmg)) = ev {
                 self.push_surface_event(wid, ev);
+                // The compositor draws focus too (the shadow outside the window).
+                if let Some(dmg) = dmg {
+                    self.mark_desktop_damage(dmg);
+                }
             }
             self.a11y_dirty = true;
         }
@@ -2820,7 +2879,7 @@ impl CompositorCore {
     /// Handle a USB HID keyboard key event (`usage`, `down`) at monotonic `now_ns`.
     /// Returns any immediate [`ShellAction`] produced (also queued for `poll_shell_action`).
     pub fn handle_key(&mut self, usage: u16, down: bool, now_ns: u64) -> ShellAction {
-        self.uptime_secs = self.uptime_secs.max(now_ns / 1_000_000_000);
+        self.set_uptime_secs(self.uptime_secs.max(now_ns / 1_000_000_000));
         let super_tapped = self.keyboard.update_modifiers(usage, down);
         let mods = self.keyboard.mods();
 
@@ -3454,7 +3513,7 @@ impl CompositorCore {
 
     /// Handle pointer button press or release (`button`: `BTN_LEFT = 1`, `BTN_RIGHT = 2`, ...).
     pub fn handle_pointer_button(&mut self, button: u16, pressed: bool, now_ns: u64) -> ShellAction {
-        self.uptime_secs = self.uptime_secs.max(now_ns / 1_000_000_000);
+        self.set_uptime_secs(self.uptime_secs.max(now_ns / 1_000_000_000));
         let (px, py) = (self.cursor_x, self.cursor_y);
         let mods = self.keyboard.mods();
         let old_cursor_rect = cursor_damage_rect(px, py, self.active_cursor);
@@ -4092,384 +4151,412 @@ impl CompositorCore {
             Rect::EMPTY
         };
 
+        // Glass shows a blur of what lies within a halo beneath it. So a
+        // change there changes the glass too: each damage rect first grows
+        // into the glass it reaches. And a repaint of glass must sample only
+        // layers composed beneath it in this pass, never what an earlier
+        // frame left in `fb`: each damage rect is recomposed out to where the
+        // halo reaches, and the ring outside the damage is put back after.
+        let glass = self.glass_areas(&out, drag_snap_rect, dock_local_damage);
+        let halo = backdrop_halo(GLASS_BLUR_RADIUS);
+        let dirty_rects: Vec<Rect> = dirty_rects.into_iter().map(|d| glass_damage(d, &glass, halo, out_bounds)).collect();
+        let mut ring_scratch = core::mem::take(&mut self.ring_scratch);
         let mut total_pixels = 0u64;
-        for &dirty in &dirty_rects {
-            total_pixels = total_pixels.saturating_add(u64::from(dirty.w) * u64::from(dirty.h));
-
-            // 2. Copy ONLY this dirty rectangle from the cached wallpaper into `fb`.
-            if self.wallpaper.len() >= (out.width as usize).saturating_mul(out.height as usize)
-                && self.wallpaper_w == out.width
-                && self.wallpaper_h == out.height
-            {
-                let w_stride = out.width as usize;
-                let d_stride = fb_stride as usize;
-                let x0 = dirty.x as usize;
-                let copy_w = dirty.w as usize;
-                for y in dirty.y..dirty.bottom() {
-                    let y_u = y as usize;
-                    let s_off = y_u * w_stride + x0;
-                    let d_off = y_u * d_stride + x0;
-                    if s_off + copy_w <= self.wallpaper.len() && d_off + copy_w <= fb.len() {
-                        fb[d_off..d_off + copy_w].copy_from_slice(&self.wallpaper[s_off..s_off + copy_w]);
-                    }
-                }
-            } else {
-                let mut full_canvas = Canvas::new(fb, out.width, out.height, fb_stride);
-                full_canvas.fill_rect(dirty, th.canvas_bg_mid);
+        for &damage in &dirty_rects {
+            let dirty = glass_reach(damage, &glass, halo, out_bounds);
+            let ring = dirty != damage;
+            if ring {
+                save_rect(fb, fb_stride, dirty, &mut ring_scratch);
             }
+            {
+                total_pixels = total_pixels.saturating_add(u64::from(dirty.w) * u64::from(dirty.h));
 
-            let mut base_canvas = Canvas::new(fb, out.width, out.height, fb_stride);
-            let mut canvas = base_canvas.with_clip(dirty);
-
-            // 3. Composite visible non-minimized windows in back-to-front layered z-order.
-            for win in &self.windows {
-                if !win.visible || win.tile == Tile::Minimized {
-                    continue;
-                }
-                if self.locked && win.role != SurfaceRole::Login {
-                    continue;
-                }
-
-                // Translucent frosted-glass edge-snap preview card directly beneath the dragged window.
-                if let Some((drag_wid, snap_local)) = drag_snap_rect
-                    && drag_wid == win.id
-                    && !snap_local.intersect(dirty).is_empty()
+                // 2. Copy ONLY this dirty rectangle from the cached wallpaper into `fb`.
+                if self.wallpaper.len() >= (out.width as usize).saturating_mul(out.height as usize)
+                    && self.wallpaper_w == out.width
+                    && self.wallpaper_h == out.height
                 {
-                    self.blur_scratch.draw_glass_panel(&mut canvas, snap_local, WINDOW_CORNER_RADIUS, th, false);
-                    fill_rounded_rect(
-                        &mut canvas,
-                        snap_local,
-                        WINDOW_CORNER_RADIUS as f32,
-                        th.accent_primary.with_alpha(if th.kind.is_dark() { 38 } else { 28 }),
-                    );
-                    stroke_rounded_rect(&mut canvas, snap_local, WINDOW_CORNER_RADIUS as f32, 1.5, th.accent_primary);
+                    let w_stride = out.width as usize;
+                    let d_stride = fb_stride as usize;
+                    let x0 = dirty.x as usize;
+                    let copy_w = dirty.w as usize;
+                    for y in dirty.y..dirty.bottom() {
+                        let y_u = y as usize;
+                        let s_off = y_u * w_stride + x0;
+                        let d_off = y_u * d_stride + x0;
+                        if s_off + copy_w <= self.wallpaper.len() && d_off + copy_w <= fb.len() {
+                            fb[d_off..d_off + copy_w].copy_from_slice(&self.wallpaper[s_off..s_off + copy_w]);
+                        }
+                    }
+                } else {
+                    let mut full_canvas = Canvas::new(fb, out.width, out.height, fb_stride);
+                    full_canvas.fill_rect(dirty, th.canvas_bg_mid);
                 }
 
-                let wx = win.rect.x - out.x;
-                let wy = win.rect.y - out.y;
-                let win_local = Rect::new(wx, wy, win.rect.w, win.rect.h);
-                let is_dragging = self.dragging.is_some_and(|d| d.window_id == win.id && d.moved);
-                // Floating windows get 12 px sculpted corners & shadow; maximized/tiled get crisp 0 px corners.
-                let is_floating = win.role != SurfaceRole::Login && win.tile == Tile::Floating;
-                let win_radius: u32 = if is_floating { WINDOW_CORNER_RADIUS } else { 0 };
+                let mut base_canvas = Canvas::new(fb, out.width, out.height, fb_stride);
+                let mut canvas = base_canvas.with_clip(dirty);
 
-                let win_outer_dirty = if is_floating { win_local.inset(-WINDOW_SHADOW_PAD) } else { win_local }.intersect(dirty);
-                if win_outer_dirty.is_empty() {
-                    continue;
-                }
-
-                let drawn = win.drawn_rect();
-                let (vis_w, vis_h) = (drawn.w, drawn.h);
-                let surf_local = Rect::new(wx, wy, vis_w, vis_h);
-
-                if is_floating && win.width > 0 && win.height > 0 {
-                    let (spread, dy, shadow_col) = if is_dragging {
-                        (20, 8, th.shadow_ambient.with_alpha(th.shadow_ambient.a.saturating_add(28)))
-                    } else if win.focused {
-                        (16, 6, th.shadow_ambient)
-                    } else {
-                        (10, 4, th.shadow_ambient.with_alpha(th.shadow_ambient.a / 2))
-                    };
-                    draw_shadow(&mut canvas, surf_local, win_radius as f32, shadow_col, spread, dy);
-                }
-
-                let win_dirty = win_local.intersect(dirty);
-                if win_dirty.is_empty() || win.width == 0 || win.height == 0 {
-                    continue;
-                }
-
-                // Skip dead `draw_glass_panel` over opaque client buffers: probe a couple of rows
-                // first and run backdrop blur ONLY when the client region actually has alpha < 255.
-                let surf_vis = surf_local.intersect(win_dirty);
-                for &gr in &win.glass_regions {
-                    let g_local = Rect::new(wx.saturating_add(gr.x), wy.saturating_add(gr.y), gr.w, gr.h);
-                    let g_clip = g_local.intersect(surf_vis);
-                    if g_clip.is_empty() {
+                // 3. Composite visible non-minimized windows in back-to-front layered z-order.
+                for win in &self.windows {
+                    if !win.visible || win.tile == Tile::Minimized {
                         continue;
                     }
-                    let gsx0 = (g_clip.x - wx) as u32;
-                    let gw = g_clip.w as usize;
-                    let sample_ys = [(g_clip.y - wy) as u32, (g_clip.y + (g_clip.h as i32) / 2 - wy) as u32];
-                    let mut has_alpha = false;
-                    for &sy in &sample_ys {
-                        if read_surface_row(win.id, sy, gsx0, &mut self.row_scratch[..gw])
-                            && self.row_scratch[..gw].iter().any(|&px| (px >> 24) < 255)
-                        {
-                            has_alpha = true;
+                    if self.locked && win.role != SurfaceRole::Login {
+                        continue;
+                    }
+
+                    // Translucent frosted-glass edge-snap preview card directly beneath the dragged window.
+                    if let Some((drag_wid, snap_local)) = drag_snap_rect
+                        && drag_wid == win.id
+                        && !snap_local.intersect(dirty).is_empty()
+                    {
+                        self.blur_scratch.draw_glass_panel(&mut canvas, snap_local, WINDOW_CORNER_RADIUS, th, false);
+                        fill_rounded_rect(
+                            &mut canvas,
+                            snap_local,
+                            WINDOW_CORNER_RADIUS as f32,
+                            th.accent_primary.with_alpha(if th.kind.is_dark() { 38 } else { 28 }),
+                        );
+                        stroke_rounded_rect(&mut canvas, snap_local, WINDOW_CORNER_RADIUS as f32, 1.5, th.accent_primary);
+                    }
+
+                    let wx = win.rect.x - out.x;
+                    let wy = win.rect.y - out.y;
+                    let win_local = Rect::new(wx, wy, win.rect.w, win.rect.h);
+                    let is_dragging = self.dragging.is_some_and(|d| d.window_id == win.id && d.moved);
+                    // Floating windows get 12 px sculpted corners & shadow; maximized/tiled get crisp 0 px corners.
+                    let is_floating = win.role != SurfaceRole::Login && win.tile == Tile::Floating;
+                    let win_radius: u32 = if is_floating { WINDOW_CORNER_RADIUS } else { 0 };
+
+                    let win_outer_dirty = if is_floating { win_local.inset(-WINDOW_SHADOW_PAD) } else { win_local }.intersect(dirty);
+                    if win_outer_dirty.is_empty() {
+                        continue;
+                    }
+
+                    let drawn = win.drawn_rect();
+                    let (vis_w, vis_h) = (drawn.w, drawn.h);
+                    let surf_local = Rect::new(wx, wy, vis_w, vis_h);
+
+                    if is_floating && win.width > 0 && win.height > 0 {
+                        let (spread, dy, shadow_col) = if is_dragging {
+                            (20, 8, th.shadow_ambient.with_alpha(th.shadow_ambient.a.saturating_add(28)))
+                        } else if win.focused {
+                            (16, 6, th.shadow_ambient)
+                        } else {
+                            (10, 4, th.shadow_ambient.with_alpha(th.shadow_ambient.a / 2))
+                        };
+                        draw_shadow(&mut canvas, surf_local, win_radius as f32, shadow_col, spread, dy);
+                    }
+
+                    let win_dirty = win_local.intersect(dirty);
+                    if win_dirty.is_empty() || win.width == 0 || win.height == 0 {
+                        continue;
+                    }
+
+                    // Skip dead `draw_glass_panel` over opaque client buffers: probe a couple of rows
+                    // first and run backdrop blur ONLY when the client region actually has alpha < 255.
+                    let surf_vis = surf_local.intersect(win_dirty);
+                    for &gr in &win.glass_regions {
+                        let g_local = Rect::new(wx.saturating_add(gr.x), wy.saturating_add(gr.y), gr.w, gr.h);
+                        let g_clip = g_local.intersect(surf_vis);
+                        if g_clip.is_empty() {
+                            continue;
+                        }
+                        let gsx0 = (g_clip.x - wx) as u32;
+                        let gw = g_clip.w as usize;
+                        let sample_ys = [(g_clip.y - wy) as u32, (g_clip.y + (g_clip.h as i32) / 2 - wy) as u32];
+                        let mut has_alpha = false;
+                        for &sy in &sample_ys {
+                            if read_surface_row(win.id, sy, gsx0, &mut self.row_scratch[..gw])
+                                && self.row_scratch[..gw].iter().any(|&px| (px >> 24) < 255)
+                            {
+                                has_alpha = true;
+                                break;
+                            }
+                        }
+                        if has_alpha {
+                            let mut g_canvas = canvas.with_clip(g_clip);
+                            let extended = Rect::new(g_local.x, g_local.y, g_local.w, g_local.h.saturating_add(win_radius));
+                            self.blur_scratch.draw_glass_panel(&mut g_canvas, extended, win_radius, th, false);
+                        }
+                    }
+
+                    // Blit client surface pixels with analytical SDF rounded corners (floating only).
+                    let blit_bounds = surf_local.intersect(win_dirty);
+                    if blit_bounds.is_empty() {
+                        continue;
+                    }
+                    let sx0 = (blit_bounds.x - wx) as u32;
+                    let sy0 = (blit_bounds.y - wy) as u32;
+                    let copy_w = blit_bounds.w as usize;
+                    let d_stride = canvas.stride as usize;
+                    let rad_i = (win_radius as i32) + 1;
+                    let hx = (vis_w as f32) * 0.5;
+                    let hy = (vis_h as f32) * 0.5;
+                    let rf = (win_radius as f32).min(hx.min(hy));
+
+                    for row in 0..blit_bounds.h {
+                        let sy = sy0 + row;
+                        let dy = (blit_bounds.y as usize) + (row as usize);
+                        if !read_surface_row(win.id, sy, sx0, &mut self.row_scratch[..copy_w]) {
                             break;
                         }
-                    }
-                    if has_alpha {
-                        let mut g_canvas = canvas.with_clip(g_clip);
-                        let extended = Rect::new(g_local.x, g_local.y, g_local.w, g_local.h.saturating_add(win_radius));
-                        self.blur_scratch.draw_glass_panel(&mut g_canvas, extended, win_radius, th, false);
-                    }
-                }
-
-                // Blit client surface pixels with analytical SDF rounded corners (floating only).
-                let blit_bounds = surf_local.intersect(win_dirty);
-                if blit_bounds.is_empty() {
-                    continue;
-                }
-                let sx0 = (blit_bounds.x - wx) as u32;
-                let sy0 = (blit_bounds.y - wy) as u32;
-                let copy_w = blit_bounds.w as usize;
-                let d_stride = canvas.stride as usize;
-                let rad_i = (win_radius as i32) + 1;
-                let hx = (vis_w as f32) * 0.5;
-                let hy = (vis_h as f32) * 0.5;
-                let rf = (win_radius as f32).min(hx.min(hy));
-
-                for row in 0..blit_bounds.h {
-                    let sy = sy0 + row;
-                    let dy = (blit_bounds.y as usize) + (row as usize);
-                    if !read_surface_row(win.id, sy, sx0, &mut self.row_scratch[..copy_w]) {
-                        break;
-                    }
-                    let d_off = dy * d_stride + (blit_bounds.x as usize);
-                    if d_off + copy_w > canvas.pixels.len() {
-                        break;
-                    }
-                    let dst_row = &mut canvas.pixels[d_off..d_off + copy_w];
-                    let in_corner_y = win_radius > 0 && ((sy as i32) < rad_i || (sy as i32) >= (vis_h as i32) - rad_i);
-                    if !in_corner_y {
-                        for (d, &s) in dst_row.iter_mut().zip(self.row_scratch[..copy_w].iter()) {
-                            let a = (s >> 24) as u8;
-                            if a == 255 {
-                                *d = s;
-                            } else if a != 0 {
-                                *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
-                            }
+                        let d_off = dy * d_stride + (blit_bounds.x as usize);
+                        if d_off + copy_w > canvas.pixels.len() {
+                            break;
                         }
-                    } else {
-                        let py = (sy as f32) + 0.5;
-                        for (col, (d, &s)) in dst_row.iter_mut().zip(self.row_scratch[..copy_w].iter()).enumerate() {
-                            let a = (s >> 24) as u8;
-                            if a == 0 {
-                                continue;
-                            }
-                            let sx = sx0 + (col as u32);
-                            let in_corner_x = (sx as i32) < rad_i || (sx as i32) >= (vis_w as i32) - rad_i;
-                            if !in_corner_x {
+                        let dst_row = &mut canvas.pixels[d_off..d_off + copy_w];
+                        let in_corner_y = win_radius > 0 && ((sy as i32) < rad_i || (sy as i32) >= (vis_h as i32) - rad_i);
+                        if !in_corner_y {
+                            for (d, &s) in dst_row.iter_mut().zip(self.row_scratch[..copy_w].iter()) {
+                                let a = (s >> 24) as u8;
                                 if a == 255 {
                                     *d = s;
-                                } else {
+                                } else if a != 0 {
                                     *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
                                 }
-                                continue;
                             }
-                            let dist = sd_rounded_box((sx as f32) + 0.5, py, hx, hy, hx, hy, rf);
-                            let cov = ((0.5 - dist).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                            if cov == 0 {
-                                continue;
-                            }
-                            if cov == 255 && a == 255 {
-                                *d = s;
-                            } else {
-                                *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), cov);
+                        } else {
+                            let py = (sy as f32) + 0.5;
+                            for (col, (d, &s)) in dst_row.iter_mut().zip(self.row_scratch[..copy_w].iter()).enumerate() {
+                                let a = (s >> 24) as u8;
+                                if a == 0 {
+                                    continue;
+                                }
+                                let sx = sx0 + (col as u32);
+                                let in_corner_x = (sx as i32) < rad_i || (sx as i32) >= (vis_w as i32) - rad_i;
+                                if !in_corner_x {
+                                    if a == 255 {
+                                        *d = s;
+                                    } else {
+                                        *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
+                                    }
+                                    continue;
+                                }
+                                let dist = sd_rounded_box((sx as f32) + 0.5, py, hx, hy, hx, hy, rf);
+                                let cov = ((0.5 - dist).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                                if cov == 0 {
+                                    continue;
+                                }
+                                if cov == 255 && a == 255 {
+                                    *d = s;
+                                } else {
+                                    *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), cov);
+                                }
                             }
                         }
                     }
-                }
 
-                // Crisp outer border rim ONLY for floating windows (no duplicate overdraw on tiled/maximized).
-                if is_floating {
-                    let border_col = if is_dragging {
-                        th.accent_primary
-                    } else if win.focused {
-                        th.accent_primary.with_alpha(150)
-                    } else {
-                        th.glass_border
-                    };
-                    stroke_rounded_rect(&mut canvas, surf_local, win_radius as f32, if is_dragging { 1.5 } else { 1.0 }, border_col);
-                }
-
-                // Instant zero-IPC hover & press feedback on window header controls `[min] [split] [expand] [x]`.
-                if win.role != SurfaceRole::Login {
-                    let active_ctrl = self
-                        .pressed_win_ctrl
-                        .filter(|&(wid, c)| wid == win.id && self.hovered_win_ctrl == Some((wid, c)))
-                        .map(|(_, c)| (c, true))
-                        .or_else(|| {
-                            if self.pressed_win_ctrl.is_none() {
-                                self.hovered_win_ctrl.filter(|&(wid, _)| wid == win.id).map(|(_, c)| (c, false))
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some((ctrl, pressed)) = active_ctrl {
-                        let chrome = win.chrome_rects();
-                        let (btn_world, icon) = match ctrl {
-                            WindowCtrl::Minimize => (chrome.minimize, Icon::Minimize),
-                            WindowCtrl::Split => (chrome.split, Icon::Split),
-                            WindowCtrl::Expand => (chrome.expand, if win.tile != Tile::Floating { Icon::Restore } else { Icon::Expand }),
-                            WindowCtrl::Close => (chrome.close, Icon::Close),
+                    // Crisp outer border rim ONLY for floating windows (no duplicate overdraw on tiled/maximized).
+                    if is_floating {
+                        let border_col = if is_dragging {
+                            th.accent_primary
+                        } else if win.focused {
+                            th.accent_primary.with_alpha(150)
+                        } else {
+                            th.glass_border
                         };
-                        let btn_local = Rect::new(btn_world.x - out.x, btn_world.y - out.y, btn_world.w, btn_world.h);
-                        let (fill, icon_col) = match (ctrl, pressed) {
-                            (WindowCtrl::Close, true) => (
-                                Color::rgb(
-                                    th.status_danger.r.saturating_sub(24),
-                                    th.status_danger.g.saturating_sub(24),
-                                    th.status_danger.b.saturating_sub(24),
+                        stroke_rounded_rect(&mut canvas, surf_local, win_radius as f32, if is_dragging { 1.5 } else { 1.0 }, border_col);
+                    }
+
+                    // Instant zero-IPC hover & press feedback on window header controls `[min] [split] [expand] [x]`.
+                    if win.role != SurfaceRole::Login {
+                        let active_ctrl = self
+                            .pressed_win_ctrl
+                            .filter(|&(wid, c)| wid == win.id && self.hovered_win_ctrl == Some((wid, c)))
+                            .map(|(_, c)| (c, true))
+                            .or_else(|| {
+                                if self.pressed_win_ctrl.is_none() {
+                                    self.hovered_win_ctrl.filter(|&(wid, _)| wid == win.id).map(|(_, c)| (c, false))
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some((ctrl, pressed)) = active_ctrl {
+                            let chrome = win.chrome_rects();
+                            let (btn_world, icon) = match ctrl {
+                                WindowCtrl::Minimize => (chrome.minimize, Icon::Minimize),
+                                WindowCtrl::Split => (chrome.split, Icon::Split),
+                                WindowCtrl::Expand => {
+                                    (chrome.expand, if win.tile != Tile::Floating { Icon::Restore } else { Icon::Expand })
+                                }
+                                WindowCtrl::Close => (chrome.close, Icon::Close),
+                            };
+                            let btn_local = Rect::new(btn_world.x - out.x, btn_world.y - out.y, btn_world.w, btn_world.h);
+                            let (fill, icon_col) = match (ctrl, pressed) {
+                                (WindowCtrl::Close, true) => (
+                                    Color::rgb(
+                                        th.status_danger.r.saturating_sub(24),
+                                        th.status_danger.g.saturating_sub(24),
+                                        th.status_danger.b.saturating_sub(24),
+                                    ),
+                                    Color::rgb(255, 255, 255),
                                 ),
-                                Color::rgb(255, 255, 255),
-                            ),
-                            (WindowCtrl::Close, false) => (th.status_danger, Color::rgb(255, 255, 255)),
-                            (_, true) => (th.accent_primary.with_alpha(72), th.accent_primary),
-                            (_, false) => (th.accent_tint, th.accent_primary),
-                        };
-                        fill_rounded_rect(&mut canvas, btn_local, 6.0, fill);
-                        draw_icon(&mut canvas, icon, btn_local.inset(5), icon_col);
-                    }
-                }
-            }
-
-            // 4. Unlocked desktop chrome on primary output: Telemetry Rail, Active Popover, Command Prism.
-            if out.primary && !self.locked {
-                let (date_month, date_day) = self.telemetry.date_parts();
-                let vis_pressed_dock = self.pressed_dock.filter(|p| self.hovered_dock == Some(*p));
-                let extra_owned = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
-                let extra_views: Vec<DockAppView<'_>> = extra_owned
-                    .iter()
-                    .map(|(_, name, running, focused)| DockAppView { name: name.as_str(), running: *running, focused: *focused })
-                    .collect();
-                let dock_state = build_dock_state_from(
-                    &self.windows,
-                    &self.telemetry,
-                    self.grants.len(),
-                    self.prism_open,
-                    self.active_popover == Some(ActivePopover::CapShield),
-                    self.hovered_dock,
-                    vis_pressed_dock,
-                    date_month,
-                    date_day,
-                    &extra_views,
-                );
-                let dock_layout = layout_dock(out.width, out.height, &dock_state);
-
-                if !dock_local_damage.intersect(dirty).is_empty() {
-                    self.a11y_scratch.clear();
-                    draw_dock(&mut canvas, &mut self.atlas, th, &dock_layout, &dock_state, &mut self.a11y_scratch);
-                }
-
-                // Active Dock Popover (translated to virtual desktop coordinates on hit storage!).
-                if let Some(pop) = self.active_popover {
-                    self.a11y_scratch.clear();
-                    match pop {
-                        ActivePopover::CapShield => {
-                            let grant_views: Vec<CapGrantView<'_>> = self
-                                .grants
-                                .iter()
-                                .map(|g| CapGrantView {
-                                    grant_id: g.grant_id,
-                                    app_name: g.app_name.as_str(),
-                                    scope_label: g.scope_label.as_str(),
-                                    revocable: g.revocable,
-                                })
-                                .collect();
-                            let mut hits = draw_cap_popover_scrollable(
-                                &mut canvas,
-                                &mut self.atlas,
-                                th,
-                                dock_layout.shield.x,
-                                dock_layout.dock.y,
-                                &grant_views,
-                                self.hovered_revoke,
-                                &mut self.cap_scrollbar,
-                                &mut self.a11y_scratch,
-                            );
-                            translate_popover_hits(&mut hits, out.x, out.y);
-                            self.last_popover_rect = hits.bounds;
-                            self.last_popover_hits = hits;
-                        }
-                        ActivePopover::Audio => {
-                            let mut hits = draw_audio_popover(
-                                &mut canvas,
-                                &mut self.atlas,
-                                th,
-                                dock_layout.audio.x + (dock_layout.audio.w as i32) / 2,
-                                dock_layout.dock.y,
-                                &self.audio_slider,
-                                self.telemetry.audio_muted,
-                                &self.audio_mute_btn,
-                                &self.audio_settings_btn,
-                                &mut self.a11y_scratch,
-                            );
-                            translate_audio_hits(&mut hits, out.x, out.y);
-                            self.last_popover_rect = hits.panel;
-                            self.last_audio_hits = hits;
-                        }
-                        ActivePopover::Clock => {
-                            let uptime_str = format_uptime_label(self.uptime_secs);
-                            let mut hits = draw_clock_popover(
-                                &mut canvas,
-                                &mut self.atlas,
-                                th,
-                                dock_layout.clock.x + (dock_layout.clock.w as i32) / 2,
-                                dock_layout.dock.y,
-                                &self.telemetry.clock_hm,
-                                &self.telemetry.date_short,
-                                &uptime_str,
-                                self.theme.is_dark(),
-                                &self.clock_theme_btn,
-                                &mut self.a11y_scratch,
-                            );
-                            translate_clock_hits(&mut hits, out.x, out.y);
-                            self.last_popover_rect = hits.panel;
-                            self.last_clock_hits = hits;
-                        }
-                        ActivePopover::Network => {
-                            let mut hits = draw_network_popover(
-                                &mut canvas,
-                                &mut self.atlas,
-                                th,
-                                dock_layout.network.x + (dock_layout.network.w as i32) / 2,
-                                dock_layout.dock.y,
-                                &self.telemetry.net_label,
-                                self.telemetry.net_up,
-                                &self.net_settings_btn,
-                                &mut self.a11y_scratch,
-                            );
-                            translate_network_hits(&mut hits, out.x, out.y);
-                            self.last_popover_rect = hits.panel;
-                            self.last_net_hits = hits;
+                                (WindowCtrl::Close, false) => (th.status_danger, Color::rgb(255, 255, 255)),
+                                (_, true) => (th.accent_primary.with_alpha(72), th.accent_primary),
+                                (_, false) => (th.accent_tint, th.accent_primary),
+                            };
+                            fill_rounded_rect(&mut canvas, btn_local, 6.0, fill);
+                            draw_icon(&mut canvas, icon, btn_local.inset(5), icon_col);
                         }
                     }
                 }
 
-                // Command Prism overlay (translated to virtual desktop coordinates!).
-                if self.prism_open {
-                    let entries = self.filtered_prism_entries();
-                    let items: Vec<PrismItem<'_>> = entries
+                // 4. Unlocked desktop chrome on primary output: Telemetry Rail, Active Popover, Command Prism.
+                if out.primary && !self.locked {
+                    let (date_month, date_day) = self.telemetry.date_parts();
+                    let vis_pressed_dock = self.pressed_dock.filter(|p| self.hovered_dock == Some(*p));
+                    let extra_owned = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
+                    let extra_views: Vec<DockAppView<'_>> = extra_owned
                         .iter()
-                        .map(|e| PrismItem { category: e.category, title: e.title.as_str(), subtitle: e.subtitle.as_str(), icon: e.icon })
+                        .map(|(_, name, running, focused)| DockAppView { name: name.as_str(), running: *running, focused: *focused })
                         .collect();
-                    let sel = if items.is_empty() { 0 } else { self.prism_selected.min(items.len() - 1) };
-                    self.a11y_scratch.clear();
-                    let mut prism_hits = draw_command_prism_hits(
-                        &mut canvas,
-                        &mut self.atlas,
-                        th,
-                        out.width,
-                        out.height,
-                        &self.prism_query,
-                        &items,
-                        sel,
-                        &mut self.a11y_scratch,
+                    let dock_state = build_dock_state_from(
+                        &self.windows,
+                        &self.telemetry,
+                        self.grants.len(),
+                        self.prism_open,
+                        self.active_popover == Some(ActivePopover::CapShield),
+                        self.hovered_dock,
+                        vis_pressed_dock,
+                        date_month,
+                        date_day,
+                        &extra_views,
                     );
-                    translate_prism_hits(&mut prism_hits, out.x, out.y);
-                    self.last_prism_hits = prism_hits;
+                    let dock_layout = layout_dock(out.width, out.height, &dock_state);
+
+                    if !dock_local_damage.intersect(dirty).is_empty() {
+                        self.a11y_scratch.clear();
+                        draw_dock(&mut canvas, &mut self.atlas, th, &dock_layout, &dock_state, &mut self.a11y_scratch);
+                    }
+
+                    // Active Dock Popover (translated to virtual desktop coordinates on hit storage!).
+                    if let Some(pop) = self.active_popover {
+                        self.a11y_scratch.clear();
+                        match pop {
+                            ActivePopover::CapShield => {
+                                let grant_views: Vec<CapGrantView<'_>> = self
+                                    .grants
+                                    .iter()
+                                    .map(|g| CapGrantView {
+                                        grant_id: g.grant_id,
+                                        app_name: g.app_name.as_str(),
+                                        scope_label: g.scope_label.as_str(),
+                                        revocable: g.revocable,
+                                    })
+                                    .collect();
+                                let mut hits = draw_cap_popover_scrollable(
+                                    &mut canvas,
+                                    &mut self.atlas,
+                                    th,
+                                    dock_layout.shield.x,
+                                    dock_layout.dock.y,
+                                    &grant_views,
+                                    self.hovered_revoke,
+                                    &mut self.cap_scrollbar,
+                                    &mut self.a11y_scratch,
+                                );
+                                translate_popover_hits(&mut hits, out.x, out.y);
+                                self.last_popover_rect = hits.bounds;
+                                self.last_popover_hits = hits;
+                            }
+                            ActivePopover::Audio => {
+                                let mut hits = draw_audio_popover(
+                                    &mut canvas,
+                                    &mut self.atlas,
+                                    th,
+                                    dock_layout.audio.x + (dock_layout.audio.w as i32) / 2,
+                                    dock_layout.dock.y,
+                                    &self.audio_slider,
+                                    self.telemetry.audio_muted,
+                                    &self.audio_mute_btn,
+                                    &self.audio_settings_btn,
+                                    &mut self.a11y_scratch,
+                                );
+                                translate_audio_hits(&mut hits, out.x, out.y);
+                                self.last_popover_rect = hits.panel;
+                                self.last_audio_hits = hits;
+                            }
+                            ActivePopover::Clock => {
+                                let uptime_str = format_uptime_label(self.uptime_secs);
+                                let mut hits = draw_clock_popover(
+                                    &mut canvas,
+                                    &mut self.atlas,
+                                    th,
+                                    dock_layout.clock.x + (dock_layout.clock.w as i32) / 2,
+                                    dock_layout.dock.y,
+                                    &self.telemetry.clock_hm,
+                                    &self.telemetry.date_short,
+                                    &uptime_str,
+                                    self.theme.is_dark(),
+                                    &self.clock_theme_btn,
+                                    &mut self.a11y_scratch,
+                                );
+                                translate_clock_hits(&mut hits, out.x, out.y);
+                                self.last_popover_rect = hits.panel;
+                                self.last_clock_hits = hits;
+                            }
+                            ActivePopover::Network => {
+                                let mut hits = draw_network_popover(
+                                    &mut canvas,
+                                    &mut self.atlas,
+                                    th,
+                                    dock_layout.network.x + (dock_layout.network.w as i32) / 2,
+                                    dock_layout.dock.y,
+                                    &self.telemetry.net_label,
+                                    self.telemetry.net_up,
+                                    &self.net_settings_btn,
+                                    &mut self.a11y_scratch,
+                                );
+                                translate_network_hits(&mut hits, out.x, out.y);
+                                self.last_popover_rect = hits.panel;
+                                self.last_net_hits = hits;
+                            }
+                        }
+                    }
+
+                    // Command Prism overlay (translated to virtual desktop coordinates!).
+                    if self.prism_open {
+                        let entries = self.filtered_prism_entries();
+                        let items: Vec<PrismItem<'_>> = entries
+                            .iter()
+                            .map(|e| PrismItem {
+                                category: e.category,
+                                title: e.title.as_str(),
+                                subtitle: e.subtitle.as_str(),
+                                icon: e.icon,
+                            })
+                            .collect();
+                        let sel = if items.is_empty() { 0 } else { self.prism_selected.min(items.len() - 1) };
+                        self.a11y_scratch.clear();
+                        let mut prism_hits = draw_command_prism_hits(
+                            &mut canvas,
+                            &mut self.atlas,
+                            th,
+                            out.width,
+                            out.height,
+                            &self.prism_query,
+                            &items,
+                            sel,
+                            &mut self.a11y_scratch,
+                        );
+                        translate_prism_hits(&mut prism_hits, out.x, out.y);
+                        self.last_prism_hits = prism_hits;
+                    }
+                }
+
+                // 5. Software pointer cursor when hardware cursor plane is unavailable.
+                if !hw_cursor && self.cursor_visible {
+                    let cx = self.cursor_x - out.x;
+                    let cy = self.cursor_y - out.y;
+                    draw_software_cursor_shape(&mut canvas, cx, cy, cursor_shape);
                 }
             }
-
-            // 5. Software pointer cursor when hardware cursor plane is unavailable.
-            if !hw_cursor && self.cursor_visible {
-                let cx = self.cursor_x - out.x;
-                let cy = self.cursor_y - out.y;
-                draw_software_cursor_shape(&mut canvas, cx, cy, cursor_shape);
+            if ring {
+                restore_ring(fb, fb_stride, dirty, damage, &ring_scratch);
             }
         }
+        self.ring_scratch = ring_scratch;
 
         // Rebuild cached A11y tree ONLY when structural state changed (never on plain mouse moves!).
         if out.primary && self.a11y_dirty {
@@ -4887,6 +4974,68 @@ impl CompositorCore {
 }
 
 #[inline]
+/// The rectangle a repaint of `damage` recomposes so that every glass pixel
+/// in `damage` samples only layers composed in the same pass. Going down
+/// from the top layer (`glass` is in compositing order, bottom first), glass
+/// that meets the region needed so far reads a `halo` beneath it, so the
+/// layers under it are needed one halo further out. Clamped to `bounds`;
+/// without glass in the way it is the damage itself.
+fn glass_reach(damage: Rect, glass: &[Rect], halo: i32, bounds: Rect) -> Rect {
+    let mut need = damage;
+    for g in glass.iter().rev() {
+        if !g.intersect(need).is_empty() {
+            need = need.inset(-halo).intersect(bounds);
+        }
+    }
+    need
+}
+
+/// What a change in `damage` repaints. Going up from the bottom layer
+/// (`glass` is in compositing order), glass within a `halo` of what changed
+/// blurs it, so that part of the glass changes too, and glass above sees
+/// that change in turn. Clamped to `bounds`.
+fn glass_damage(damage: Rect, glass: &[Rect], halo: i32, bounds: Rect) -> Rect {
+    let mut changed = damage;
+    for g in glass {
+        let hit = g.intersect(changed.inset(-halo));
+        if !hit.is_empty() {
+            changed = changed.union(hit).intersect(bounds);
+        }
+    }
+    changed
+}
+
+/// Copy `r` of `fb` (row stride `stride` pixels) into `out`, row by row.
+fn save_rect(fb: &[u32], stride: u32, r: Rect, out: &mut Vec<u32>) {
+    out.clear();
+    let (s, x0, w) = (stride as usize, r.x as usize, r.w as usize);
+    for y in r.y..r.bottom() {
+        let o = (y as usize) * s + x0;
+        if let Some(row) = fb.get(o..o + w) {
+            out.extend_from_slice(row);
+        }
+    }
+}
+
+/// Put back the part of `area` outside `keep` from what [`save_rect`] saved of `area`.
+fn restore_ring(fb: &mut [u32], stride: u32, area: Rect, keep: Rect, saved: &[u32]) {
+    let (s, w) = (stride as usize, area.w as usize);
+    let keep = keep.intersect(area);
+    let (l, r) = ((keep.x - area.x) as usize, (keep.right() - area.x) as usize);
+    for (i, y) in (area.y..area.bottom()).enumerate() {
+        let o = (y as usize) * s + area.x as usize;
+        let (Some(src), Some(dst)) = (saved.get(i * w..(i + 1) * w), fb.get_mut(o..o + w)) else {
+            return;
+        };
+        if !keep.is_empty() && y >= keep.y && y < keep.bottom() {
+            dst[..l].copy_from_slice(&src[..l]);
+            dst[r..].copy_from_slice(&src[r..]);
+        } else {
+            dst.copy_from_slice(src);
+        }
+    }
+}
+
 fn translate_rect(r: &mut Rect, ox: i32, oy: i32) {
     if !r.is_empty() {
         r.x = r.x.saturating_add(ox);
@@ -6099,6 +6248,89 @@ mod tests {
         let hash_b = render_once();
         assert_ne!(hash_a, 0);
         assert_eq!(hash_a, hash_b, "compositor render must be bit-deterministic");
+    }
+
+    /// Glass sees only the layers beneath it, so a partial repaint gives the
+    /// pixels a full one does. The CI shot that found this: Terminal's glass
+    /// header under the edge of Files, repainted on its own, blurred in Files
+    /// and its shadow left in the framebuffer by the frame before.
+    #[test]
+    fn a_partial_repaint_of_glass_matches_a_full_one() {
+        let setup = || {
+            let mut c = test_core();
+            let term = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 640, 420).unwrap();
+            attach_configured(&mut c, term);
+            c.set_surface_glass_regions(term, &[Rect::new(0, 0, 640, 36)]);
+            c.show_surface(term, &[]);
+            let files = c.create_surface("Files", "files", SurfaceRole::Normal, 640, 480).unwrap();
+            attach_configured(&mut c, files);
+            c.show_surface(files, &[]);
+            let t = c.windows().iter().find(|w| w.id == term).unwrap().rect;
+            let f = c.windows().iter().find(|w| w.id == files).unwrap().rect;
+            assert!(!t.intersect(f.inset(-24)).is_empty() && f.x > t.x, "Files overlaps Terminal's header from the right and below");
+            (c, term, files)
+        };
+        let pixels = |term: u32, files: u32| {
+            move |sid: u32, y: u32, x0: u32, dst: &mut [u32]| {
+                let px = if sid == term && y < 36 {
+                    Color::rgba(255, 255, 255, 40)
+                } else if sid == term {
+                    Color::rgb(0x1E, 0x20, 0x22)
+                } else if sid == files {
+                    Color::rgb(0xF6, 0xF4, 0xF0)
+                } else {
+                    return false;
+                };
+                let _ = x0;
+                dst.fill(px.to_bgra_u32());
+                true
+            }
+        };
+
+        let (mut full, term, files) = setup();
+        let mut want = vec![0u32; 1280 * 800];
+        assert!(full.compose_output(0, &mut want, 1280, false, pixels(term, files)).is_some());
+
+        let (mut partial, term, files) = setup();
+        let mut got = vec![0u32; 1280 * 800];
+        assert!(partial.compose_output(0, &mut got, 1280, false, pixels(term, files)).is_some());
+        assert!(got == want, "two full composes of one state agree");
+        // Terminal repaints a strip of its header that runs under Files' left edge.
+        let t = partial.windows().iter().find(|w| w.id == term).unwrap().rect;
+        let f = partial.windows().iter().find(|w| w.id == files).unwrap().rect;
+        let strip_x = (f.x - t.x - 8).max(0);
+        partial.show_surface(term, &[Rect::new(strip_x, 0, 24, 36)]);
+        assert!(partial.compose_output(0, &mut got, 1280, false, pixels(term, files)).is_some());
+        let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "a partial repaint must equal a full one; {differ} pixels differ");
+    }
+
+    /// The compositor draws a focused window's shadow larger than an
+    /// unfocused one's, outside the window: moving focus repaints both
+    /// shadows, not only what the clients present inside their windows.
+    #[test]
+    fn moving_focus_repaints_both_window_shadows() {
+        let fill = |sid: u32, _y: u32, _x0: u32, dst: &mut [u32]| {
+            dst.fill(Color::rgb(0x20 + sid as u8, 0x30, 0x40).to_bgra_u32());
+            true
+        };
+        let mut c = test_core();
+        let a = c.create_surface("A", "terminal", SurfaceRole::Normal, 400, 300).unwrap();
+        attach_configured(&mut c, a);
+        c.show_surface(a, &[]);
+        let mut got = vec![0u32; 1280 * 800];
+        assert!(c.compose_output(0, &mut got, 1280, false, fill).is_some());
+        let b = c.create_surface("B", "files", SurfaceRole::Normal, 400, 300).unwrap();
+        attach_configured(&mut c, b);
+        c.show_surface(b, &[]);
+        assert!(c.windows().iter().any(|w| w.id == b && w.focused) && c.windows().iter().any(|w| w.id == a && !w.focused));
+        assert!(c.compose_output(0, &mut got, 1280, false, fill).is_some());
+
+        let mut want = vec![0u32; 1280 * 800];
+        c.mark_desktop_damage(Rect::new(0, 0, 1280, 800));
+        assert!(c.compose_output(0, &mut want, 1280, false, fill).is_some());
+        let differ = got.iter().zip(&want).filter(|(x, y)| x != y).count();
+        assert_eq!(differ, 0, "{differ} pixels of a stale focused shadow remain");
     }
 
     #[test]
