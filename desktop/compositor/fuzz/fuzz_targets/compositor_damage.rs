@@ -18,6 +18,13 @@ use silica_protocols::ui::surface::Tile;
 use silica_ui::gamma::Rect;
 use silica_ui::tokens::ThemeKind;
 
+/// What every client lends: a pattern fixed per surface and row, so a
+/// region composed twice without new damage must come out the same.
+fn client_pixels(sid: u32, sy: u32, _sx: u32, dst: &mut [u32]) -> bool {
+    dst.fill(0xFF00_0000 | (sid.wrapping_mul(0x0013_579B) ^ sy.wrapping_mul(0x0001_0203)));
+    true
+}
+
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
@@ -234,6 +241,9 @@ fuzz_target!(|data: &[u8]| {
     let mut surface_ids: Vec<u32> = Vec::new();
     let mut now_ns: u64 = 1_000_000_000;
     let mut composed_once = false;
+    // Whether the cursor is on a hardware plane: one mode at a time, as a
+    // real output has, changed only where a compose picks it (op 14).
+    let mut hw_cursor_mode = false;
 
     for _ in 0..48 {
         let Some(op) = cur.u8() else { break };
@@ -427,8 +437,10 @@ fuzz_target!(|data: &[u8]| {
             }
             11 => {
                 // Pointer move / rel / abs + clamping invariant.
+                // Bit 0 once chose the cursor plane here; the output's
+                // single mode now does (kept so saved inputs decode alike).
                 let mode = cur.u8().unwrap_or(0);
-                let hw_cursor = mode & 1 != 0;
+                let hw_cursor = hw_cursor_mode;
                 match (mode >> 1) & 3 {
                     0 => core.handle_pointer_move(i32::from(cur.i16()), i32::from(cur.i16()), hw_cursor),
                     1 => core.handle_pointer_rel(i32::from(cur.i16()), i32::from(cur.i16()), hw_cursor),
@@ -463,11 +475,13 @@ fuzz_target!(|data: &[u8]| {
                 // Compose outputs and validate dirty rect & A11y tree invariants.
                 let hw_cursor = cur.u8().unwrap_or(0) & 1 != 0;
                 let out0_bounds = Rect::new(0, 0, primary_w, primary_h);
-                if let Some(dirty) = core.compose_output(0, &mut fb0, primary_w, hw_cursor, |sid, sy, _sx, dst| {
-                    let px = 0xFF00_0000 | (sid.wrapping_mul(0x0013_579B) ^ sy.wrapping_mul(0x0001_0203));
-                    dst.fill(px);
-                    true
-                }) {
+                // Moving the cursor between the plane and the framebuffer
+                // repaints what the software cursor covered (the caller's part).
+                if hw_cursor != hw_cursor_mode {
+                    core.mark_desktop_damage(out0_bounds);
+                }
+                hw_cursor_mode = hw_cursor;
+                if let Some(dirty) = core.compose_output(0, &mut fb0, primary_w, hw_cursor, client_pixels) {
                     assert!(!dirty.is_empty());
                     assert!(dirty.x >= 0 && dirty.y >= 0);
                     assert!(dirty.right() <= out0_bounds.right() && dirty.bottom() <= out0_bounds.bottom());
@@ -530,6 +544,19 @@ fuzz_target!(|data: &[u8]| {
         if w.tile != Tile::Minimized && w.drawn_for != w.configure_serial {
             assert!(!w.is_settled(), "a window whose state changed counts as settled");
         }
+    }
+
+    // Any damage history composes to the pixels a full repaint gives: glass
+    // samples only layers beneath it composed in the same pass, never what
+    // an earlier frame left in the framebuffer.
+    if composed_once {
+        let hw_cursor = hw_cursor_mode;
+        let _ = core.compose_output(0, &mut fb0, primary_w, hw_cursor, client_pixels);
+        let mut full = vec![0u32; (primary_w * primary_h) as usize];
+        core.mark_desktop_damage(Rect::new(0, 0, primary_w, primary_h));
+        let _ = core.compose_output(0, &mut full, primary_w, hw_cursor, client_pixels);
+        let differ = fb0.iter().zip(&full).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "a partial repaint differs from a full one in {differ} pixels");
     }
 
     // Ensure compose runs on sufficiently long inputs even if opcode 14 wasn't picked.
