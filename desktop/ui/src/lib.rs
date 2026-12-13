@@ -21,6 +21,8 @@ pub mod gamma;
 pub mod grapheme;
 pub mod icons;
 mod icons_data;
+pub mod keys;
+pub mod kit;
 pub mod l10n;
 pub mod linebreak;
 mod math;

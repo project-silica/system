@@ -651,4 +651,30 @@ mod tests {
         put(0, 5);
         assert_eq!(inflate(&w.to_le_bytes(), 10).map(|_| ()), Err(InflateError::BadDistance));
     }
+
+    #[test]
+    fn deflate_clamped_huffman_trees_are_kraft_complete() {
+        // Fibonacci-like skewed frequencies force Huffman depths > 7 (code-length table
+        // limit) and > 15 (lit/len table limit). RFC 1951 §3.2.7 requires complete trees
+        // (`sum(2^(max_len - l)) == 2^max_len`) so zlib/flate decoders accept every block.
+        let mut fib = [0u32; 19];
+        fib[0] = 1;
+        fib[1] = 1;
+        for i in 2..19 {
+            fib[i] = fib[i - 1].saturating_add(fib[i - 2]);
+        }
+        let cl = deflate::code_lengths_for_test(&fib, 7);
+        let kraft7: u64 = cl.iter().filter(|&&l| l > 0).map(|&l| 1u64 << (7 - u32::from(l))).sum();
+        assert_eq!(kraft7, 1u64 << 7, "7-bit code-length Huffman tree must be Kraft-complete: {cl:?}");
+
+        let mut skew = [0u32; 40];
+        let mut v = 1u32;
+        for s in &mut skew {
+            *s = v;
+            v = v.saturating_mul(2).min(1_000_000);
+        }
+        let ll = deflate::code_lengths_for_test(&skew, 15);
+        let kraft15: u64 = ll.iter().filter(|&&l| l > 0).map(|&l| 1u64 << (15 - u32::from(l))).sum();
+        assert_eq!(kraft15, 1u64 << 15, "15-bit lit/len Huffman tree must be Kraft-complete: {ll:?}");
+    }
 }
