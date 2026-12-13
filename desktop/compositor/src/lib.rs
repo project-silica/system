@@ -21,7 +21,7 @@ use silica_input::BTN_LEFT;
 use silica_protocols::ui::MAX_SURFACE_DIM;
 use silica_protocols::ui::compositor::{SurfaceRole, Theme as WireTheme};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
-use silica_protocols::ui::surface::{Configure, Cursor, Error as SurfaceError, Tile};
+use silica_protocols::ui::surface::{Cursor, Error as SurfaceError, Tile};
 use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED, STATE_LIVE,
     STATE_SELECTED,
@@ -419,6 +419,122 @@ impl ResizeEdge {
     }
 }
 
+/// Why [`AppIdentities::grant`] named no application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantError {
+    /// Not an application identifier ([`silica_protocols::ui::valid_app_id`]).
+    BadAppId,
+    /// A new identity would not fit the kept page.
+    Full,
+}
+
+/// The applications `silica.ui.Compositor::app_grant` has named, by index:
+/// a capability minted for an application carries its index in its badge,
+/// so the table must outlive the compositor for those capabilities to keep
+/// meaning the same application across its restarts. It lives in the
+/// compositor's kept page, the holder's own memory (Move 3), and holds as
+/// many identities as fit there ([`AppIdentities::min_capacity`] of the
+/// longest kind: over a hundred in 4 KiB, far more than `sessiond` names,
+/// one per installed application). An index never names another
+/// application while the page lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppIdentities {
+    ids: Vec<String>,
+    page_bytes: usize,
+}
+
+impl AppIdentities {
+    const MAGIC: &'static [u8] = b"AID1";
+    /// Bytes before the entries: the magic, then the count as a `u16`.
+    const HEADER: usize = Self::MAGIC.len() + core::mem::size_of::<u16>();
+
+    /// No identities yet, to be kept in a page of `page_bytes`.
+    pub fn empty(page_bytes: usize) -> Self {
+        Self { ids: Vec::new(), page_bytes }
+    }
+
+    /// Identities of the longest kind that fit a page of `page_bytes`: each
+    /// is a length byte and at most `MAX_APP_ID_LEN` bytes.
+    pub fn min_capacity(page_bytes: usize) -> usize {
+        page_bytes.saturating_sub(Self::HEADER) / (1 + silica_protocols::ui::MAX_APP_ID_LEN)
+    }
+
+    /// The table in a kept page: empty for a page never written (a first
+    /// start), and only the entries before anything that is not one.
+    pub fn decode(page: &[u8]) -> Self {
+        let mut out = Self::empty(page.len());
+        let (Some(magic), Some(count)) = (page.get(..Self::MAGIC.len()), page.get(Self::MAGIC.len()..Self::HEADER)) else {
+            return out;
+        };
+        if magic != Self::MAGIC {
+            return out;
+        }
+        let count = u16::from_le_bytes(count.try_into().unwrap_or_default());
+        let mut at = Self::HEADER;
+        for _ in 0..count {
+            let Some(&len) = page.get(at) else { break };
+            let Some(bytes) = page.get(at + 1..at + 1 + usize::from(len)) else { break };
+            let Ok(id) = core::str::from_utf8(bytes) else { break };
+            if !silica_protocols::ui::valid_app_id(id) || out.ids.iter().any(|e| e == id) {
+                break;
+            }
+            out.ids.push(String::from(id));
+            at += 1 + usize::from(len);
+        }
+        out
+    }
+
+    /// The bytes that keep this table (no more than its page holds).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        out.extend_from_slice(Self::MAGIC);
+        out.extend_from_slice(&(self.ids.len() as u16).to_le_bytes());
+        for id in &self.ids {
+            out.push(id.len() as u8);
+            out.extend_from_slice(id.as_bytes());
+        }
+        out
+    }
+
+    fn encoded_len(&self) -> usize {
+        Self::HEADER + self.ids.iter().map(|id| 1 + id.len()).sum::<usize>()
+    }
+
+    /// The application index `i` names.
+    pub fn name(&self, i: usize) -> Option<&str> {
+        self.ids.get(i).map(String::as_str)
+    }
+
+    /// The index naming `app_id`: the one it already has, or a new one.
+    /// `Ok((index, true))` when the table changed and must be kept again.
+    pub fn grant(&mut self, app_id: &str) -> Result<(usize, bool), GrantError> {
+        if !silica_protocols::ui::valid_app_id(app_id) {
+            return Err(GrantError::BadAppId);
+        }
+        if let Some(i) = self.ids.iter().position(|e| e == app_id) {
+            return Ok((i, false));
+        }
+        if self.encoded_len() + 1 + app_id.len() > self.page_bytes {
+            return Err(GrantError::Full);
+        }
+        self.ids.push(String::from(app_id));
+        Ok((self.ids.len() - 1, true))
+    }
+}
+
+/// A window's latest state as the compositor configured it: what its
+/// `Configure` ring record carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Configure {
+    pub serial: u64,
+    pub width: u32,
+    pub height: u32,
+    pub scale_pct: u32,
+    pub focused: bool,
+    pub dark_theme: bool,
+    pub tile: Tile,
+    pub closed: bool,
+}
 /// Compositor-managed state for one client window surface.
 #[derive(Clone, Debug)]
 pub struct WindowState {
@@ -530,7 +646,7 @@ impl WindowState {
         }
     }
 
-    /// Build a wire [`Configure`] snapshot for this surface.
+    /// This window's latest state, as its `Configure` ring record carries it.
     pub fn configure(&self, dark_theme: bool) -> Configure {
         let (width, height) = self.configured_size();
         Configure {
@@ -1911,7 +2027,11 @@ impl CompositorCore {
             pending_close: false,
         };
         win.record_configure();
+        // Its client learns its first state the way it learns every later
+        // one: a `Configure` in its ring, there before `create_window` returns.
+        let first = win.configure_event(self.theme.is_dark());
         self.insert_window_in_layer(win);
+        self.push_surface_event(id, first);
         self.tab_cycle = None;
         self.a11y_dirty = true;
         Some(id)
@@ -2367,23 +2487,22 @@ impl CompositorCore {
         true
     }
 
-    /// Update a surface's title and `app_id`.
-    pub fn set_surface_title(&mut self, id: u32, title: &str, app_id: &str) -> bool {
+    /// Update a surface's title. Its app identity is fixed when it is
+    /// created, from the capability it was created through.
+    pub fn set_surface_title(&mut self, id: u32, title: &str) -> bool {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
         };
         win.title.clear();
         win.title.push_str(title);
-        win.app_id.clear();
-        win.app_id.push_str(app_id);
         let rect = win.rect;
         let minimized = win.tile == Tile::Minimized;
         self.a11y_dirty = true;
         if !minimized {
             self.mark_desktop_damage(rect);
         }
-        // The Dock lays out its entries from app ids and shows minimized
-        // windows by title: either change can move every entry in it.
+        // The Dock shows minimized windows by title: a change can move
+        // every entry in it.
         if let Some(dock_rect) = self.dock_damage_rect() {
             self.mark_desktop_damage(dock_rect);
         }
@@ -6402,10 +6521,10 @@ mod tests {
     fn set_installed_apps_rejects_surface_only_caller_at_dispatch_scoped() {
         use silica_idl_rt::{Array, Caller, CapList, Header, NoCap, Status, encode_request};
         use silica_protocols::ui::compositor::{
-            self as comp_proto, CapGrantInfo, CaptureFrameReply, CreateSurfaceReply, DisplaysReply, Error as CompError, InjectInputReply,
-            InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply, SetInstalledAppsRequest,
-            SetLockedReply, SetTelemetryReply, SetThemeReply, SettledReply, SettledRequest, Stats as WireStats, StatsReply,
-            Telemetry as WireTelemetry, Theme as WireTheme, WatchSettledReply,
+            self as comp_proto, AppGrantReply, CapGrantInfo, CaptureFrameReply, CreateWindowReply, DisplaysReply, Error as CompError,
+            InjectInputReply, InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply,
+            SetInstalledAppsRequest, SetLockedReply, SetTelemetryReply, SetThemeReply, SettledReply, SettledRequest, Stats as WireStats,
+            StatsReply, Telemetry as WireTelemetry, Theme as WireTheme, WatchSettledReply,
         };
 
         struct DummyServer {
@@ -6413,17 +6532,22 @@ mod tests {
         }
 
         impl comp_proto::Server<NoCap> for DummyServer {
-            fn create_surface(
+            fn create_window(
                 &mut self,
                 _title: &str,
-                _app_id: &str,
                 _role: SurfaceRole,
                 _width: u32,
                 _height: u32,
                 _min_width: u32,
                 _min_height: u32,
-            ) -> Result<CreateSurfaceReply<NoCap>, CompError> {
+                _ring: NoCap,
+                _events: NoCap,
+                _ring_version: u32,
+            ) -> Result<CreateWindowReply<NoCap>, CompError> {
                 Err(CompError::TooManySurfaces)
+            }
+            fn app_grant(&mut self, _app_id: &str) -> Result<AppGrantReply<NoCap>, CompError> {
+                Err(CompError::NoIdentity)
             }
             fn displays<'a>(&'a mut self) -> DisplaysReply<'a> {
                 DisplaysReply { displays: Array::new(&[]), theme: WireTheme::DaylightQuartz }
@@ -6634,5 +6758,70 @@ mod tests {
         let evs = c.drain_surface_events();
         assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::PointerWheel { dx: 0, dy: 0, dx_120: 0, dy_120: -30, .. })));
         assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::PointerButton { button: 4, pressed: true, .. })));
+    }
+}
+
+#[cfg(test)]
+mod app_identity_tests {
+    use super::{AppIdentities, GrantError};
+    use alloc::format;
+    use alloc::vec;
+
+    /// A kept page: 4 KiB.
+    const PAGE: usize = 4096;
+
+    #[test]
+    fn an_index_names_the_same_application_after_a_restart() {
+        let mut t = AppIdentities::empty(PAGE);
+        assert_eq!(t.grant("files"), Ok((0, true)));
+        assert_eq!(t.grant("servo"), Ok((1, true)));
+        assert_eq!(t.grant("files"), Ok((0, false)), "named again, same index, nothing to keep");
+        let mut page = vec![0u8; PAGE];
+        let bytes = t.encode();
+        page[..bytes.len()].copy_from_slice(&bytes);
+        let back = AppIdentities::decode(&page);
+        assert_eq!(back, t);
+        assert_eq!(back.name(1), Some("servo"));
+    }
+
+    #[test]
+    fn a_page_never_written_or_damaged_names_nothing_wrong() {
+        assert_eq!(AppIdentities::decode(&[0u8; PAGE]), AppIdentities::empty(PAGE));
+        let mut t = AppIdentities::empty(PAGE);
+        t.grant("files").unwrap();
+        t.grant("servo").unwrap();
+        let mut page = t.encode();
+        // A second entry that is not an identifier: only the first is believed.
+        let second = 4 + 2 + 1 + "files".len() + 1;
+        page[second] = b'S';
+        let back = AppIdentities::decode(&page);
+        assert_eq!(back.name(0), Some("files"));
+        assert_eq!(back.name(1), None);
+        // A count beyond the page ends where the page does.
+        page[4] = 0xFF;
+        page[5] = 0xFF;
+        assert!(AppIdentities::decode(&page).name(1).is_none());
+    }
+
+    #[test]
+    fn identifiers_only_and_never_beyond_the_page() {
+        let mut t = AppIdentities::empty(PAGE);
+        for bad in ["", "Files", "-x", "x-", "a/b", "org.servo.browser", "a-very-long-application-identifier-x"] {
+            assert_eq!(t.grant(bad), Err(GrantError::BadAppId), "{bad}");
+        }
+        let mut n = 0;
+        loop {
+            let id = format!("{n:0>32}");
+            match t.grant(&id) {
+                Ok(_) => n += 1,
+                Err(e) => {
+                    assert_eq!(e, GrantError::Full);
+                    break;
+                }
+            }
+        }
+        assert!(n >= AppIdentities::min_capacity(PAGE), "{n} identities of the longest kind fit");
+        assert!(t.encode().len() <= PAGE);
+        assert_eq!(t.grant("0"), Ok((n, true)), "a shorter one may still fit");
     }
 }

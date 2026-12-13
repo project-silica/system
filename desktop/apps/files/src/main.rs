@@ -112,7 +112,6 @@ impl FilesApp {
     fn new(a11y_ep: OwnedObject, initial_dark: bool) -> Self {
         let spec = SurfaceSpec {
             title: String::from("Files"),
-            app_id: String::from("files"),
             role: SurfaceRole::Normal,
             min_width: MIN_WIDTH,
             min_height: MIN_HEIGHT,

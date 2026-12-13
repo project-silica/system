@@ -19,7 +19,6 @@ needs = [
     "silica.pkg.Store:read",
     "silica.fs.Directory:read+write+create+delete",
     "silica.entropy.Source",
-    "silica.ui.Compositor:surface",
     "silica.audio.Mixer:play",
     "silica.net.Tcp:connect",
 ]

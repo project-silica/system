@@ -33,7 +33,7 @@ pub const MAX_MEMORY_BITS: u8 = 30;
 /// Default `memory_bits` when omitted (`2^24` = 16 MiB).
 pub const DEFAULT_MEMORY_BITS: u8 = 24;
 /// Maximum length of `id` in bytes.
-pub const MAX_ID_LEN: usize = 32;
+pub const MAX_ID_LEN: usize = silica_protocols::ui::MAX_APP_ID_LEN;
 /// Maximum length of `name` in bytes.
 pub const MAX_NAME_LEN: usize = 48;
 /// Maximum length of `version` in bytes.
@@ -448,14 +448,7 @@ fn valid_dir_name(name: &str) -> bool {
 }
 
 fn validate_id(id: &str, allow_reserved: bool) -> Result<(), AppManifestError> {
-    if id.is_empty() || id.len() > MAX_ID_LEN {
-        return Err(AppManifestError::InvalidId);
-    }
-    let bytes = id.as_bytes();
-    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
-        return Err(AppManifestError::InvalidId);
-    }
-    if !bytes.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+    if !silica_protocols::ui::valid_app_id(id) {
         return Err(AppManifestError::InvalidId);
     }
     if !allow_reserved && RESERVED_IDS.contains(&id) {

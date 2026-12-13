@@ -72,8 +72,8 @@ use silica_ui::tokens::{ThemeKind, theme};
 
 silica_rt::main!(main);
 
-/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=13 `needs` in order
-/// (matching `sessiond/Cargo.toml`), 14..=16 `files` (`terminal`, `files`, `settings`).
+/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=12 `needs` in order
+/// (matching `sessiond/Cargo.toml`), 13..=15 `files` (`terminal`, `files`, `settings`).
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -85,12 +85,11 @@ const SLOTS: Cap = Cap(slots::FIRST_GRANT + 7);
 const PKG_STORE: Cap = Cap(slots::FIRST_GRANT + 8);
 const FS_ROOT: Cap = Cap(slots::FIRST_GRANT + 9);
 const ENTROPY: Cap = Cap(slots::FIRST_GRANT + 10);
-const COMPOSITOR_SURFACE: Cap = Cap(slots::FIRST_GRANT + 11);
-const MIXER_PLAY: Cap = Cap(slots::FIRST_GRANT + 12);
-const NET_TCP_CONNECT: Cap = Cap(slots::FIRST_GRANT + 13);
-const FILE_TERMINAL: u64 = slots::FIRST_GRANT + 14;
-const FILE_FILES: u64 = slots::FIRST_GRANT + 15;
-const FILE_SETTINGS: u64 = slots::FIRST_GRANT + 16;
+const MIXER_PLAY: Cap = Cap(slots::FIRST_GRANT + 11);
+const NET_TCP_CONNECT: Cap = Cap(slots::FIRST_GRANT + 12);
+const FILE_TERMINAL: u64 = slots::FIRST_GRANT + 13;
+const FILE_FILES: u64 = slots::FIRST_GRANT + 14;
+const FILE_SETTINGS: u64 = slots::FIRST_GRANT + 15;
 
 /// Directory and file scope bitmasks for `silica.fs.Directory` and `silica.fs.File`.
 const DIR_RO_RIGHTS: u32 = 1 << 0;
@@ -260,7 +259,7 @@ struct SessionService {
 
 impl SessionService {
     fn new(parent: Parent) -> Self {
-        let keep = mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
+        let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
         let mut core = SessionCore::new();
         if let Some(ref k) = keep {
             load_workspace_state(k, &mut core);
@@ -716,7 +715,6 @@ impl SessionService {
         let (w, h) = self.pick_login_dimensions();
         let spec = SurfaceSpec {
             title: String::from("Session Login"),
-            app_id: String::from("sessiond"),
             role: SurfaceRole::Login,
             min_width: 480,
             min_height: 460,
@@ -1091,6 +1089,16 @@ impl SessionService {
         Ok(())
     }
 
+    /// A `Compositor` capability for `app_id`, minted by the compositor so
+    /// that every window created through it belongs to `app_id` (whatever
+    /// the application calls itself), and the revocable gate the child gets
+    /// derived from it: `(gate, minted)`.
+    fn app_compositor(&mut self, app_id: &str, rights: Rights) -> Result<(Handle, Handle), Error> {
+        let minted = self.compositor.app_grant(app_id).map_err(|_| Error::SpawnFailed)?.compositor;
+        let gate = derive_handle(minted.cap(), rights, 0).ok_or(Error::SpawnFailed)?;
+        Ok((gate, minted))
+    }
+
     /// Spawn `app_id` from its boot-archive file frame with dedicated intermediate revocable
     /// CSpace slots for every declared capability grant.
     fn spawn_app(&mut self, app_id: AppId, initial_tab: u64) -> Result<(), Error> {
@@ -1120,13 +1128,13 @@ impl SessionService {
         match app_id {
             AppId::Terminal => {
                 // Templates: ["Surface", "A11y", "Terminal"]
-                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
+                let (g_surface, minted) = self.app_compositor(app_id.as_str(), rights)?;
                 let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_term = derive_handle(SYSTEM, rights, 0).ok_or(Error::SpawnFailed)?;
                 child_grants.push(Grant::lend(g_surface.cap(), rights));
                 child_grants.push(Grant::lend(g_term.cap(), rights));
                 child_grants.push(Grant::badged(g_a11y.cap(), rights, observe_badge));
-                template_gates.push(vec![g_surface]);
+                template_gates.push(vec![g_surface, minted]);
                 template_gates.push(vec![g_a11y]);
                 template_gates.push(vec![g_term]);
             }
@@ -1134,21 +1142,21 @@ impl SessionService {
                 // Templates: ["Surface", "A11y", "Home Vault (RW)", "Volumes"]
                 // Chain `VOLUMES -> g_volumes -> g_home_vault -> child` so revoking EITHER
                 // "Home Vault (RW)" or "Volumes" revokes the child's volume access in O(1).
-                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
+                let (g_surface, minted) = self.app_compositor(app_id.as_str(), rights)?;
                 let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_volumes = derive_handle(VOLUMES, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_home_vault = derive_handle(g_volumes.cap(), rights, 0).ok_or(Error::SpawnFailed)?;
                 child_grants.push(Grant::lend(g_surface.cap(), rights));
                 child_grants.push(Grant::lend(g_home_vault.cap(), rights));
                 child_grants.push(Grant::badged(g_a11y.cap(), rights, observe_badge));
-                template_gates.push(vec![g_surface]);
+                template_gates.push(vec![g_surface, minted]);
                 template_gates.push(vec![g_a11y]);
                 template_gates.push(vec![g_home_vault]);
                 template_gates.push(vec![g_volumes]);
             }
             AppId::Settings => {
                 // Templates: ["Surface", "A11y", "Device Observe", "Audio Control", "Network Observe", "System Observe"]
-                let g_surface = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
+                let (g_surface, minted) = self.app_compositor(app_id.as_str(), rights)?;
                 let g_a11y = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_dev = derive_handle(DEVICES, rights, 0).ok_or(Error::SpawnFailed)?;
                 let g_audio = derive_handle(MIXER, rights, 0).ok_or(Error::SpawnFailed)?;
@@ -1163,7 +1171,7 @@ impl SessionService {
                 child_grants.push(Grant::lend(g_slots.cap(), rights));
                 let settings_session_badge = CLIENTS | ((scope::SESSION_OBSERVE | scope::SESSION_CONTROL) << scope::SHIFT);
                 child_grants.push(Grant::badged(g_a11y.cap(), rights, settings_session_badge));
-                template_gates.push(vec![g_surface]);
+                template_gates.push(vec![g_surface, minted]);
                 template_gates.push(vec![g_a11y]);
                 template_gates.push(vec![g_dev]);
                 template_gates.push(vec![g_audio]);
@@ -1268,10 +1276,10 @@ impl SessionService {
         for cap in &manifest.caps {
             match cap {
                 AppCap::Ui => {
-                    let g = derive_handle(COMPOSITOR_SURFACE, rights, 0).ok_or(Error::SpawnFailed)?;
+                    let (g, minted) = self.app_compositor(&manifest.id, rights)?;
                     child_grants[SLOT_COMPOSITOR as usize] = Grant::lend(g.cap(), rights);
                     scope_labels.push(cap.scope_label());
-                    template_gates.push(vec![g]);
+                    template_gates.push(vec![g, minted]);
                 }
                 AppCap::SessionObserve => {
                     let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;

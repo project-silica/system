@@ -41,6 +41,22 @@ pub mod ui {
     /// Largest surface width or height the compositor configures or accepts
     /// in `silica.ui.Surface::attach`, in pixels: one bound shared by both ends.
     pub const MAX_SURFACE_DIM: u32 = 4096;
+
+    /// Longest application identifier, in bytes.
+    pub const MAX_APP_ID_LEN: usize = 32;
+
+    /// Whether `id` is an application identifier: 1 to [`MAX_APP_ID_LEN`]
+    /// bytes of `a-z`, `0-9` and `-`, not starting or ending with `-`. One
+    /// rule for every party that names an application: package manifests,
+    /// `silica.ui.Compositor::app_grant` and `silica.session.Manager`.
+    pub fn valid_app_id(id: &str) -> bool {
+        let b = id.as_bytes();
+        !b.is_empty()
+            && b.len() <= MAX_APP_ID_LEN
+            && b[0] != b'-'
+            && b[b.len() - 1] != b'-'
+            && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    }
 }
 
 /// `silica.session.Manager`.

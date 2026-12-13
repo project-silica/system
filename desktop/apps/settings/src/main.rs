@@ -84,7 +84,6 @@ impl SettingsRuntime {
         }
         let spec = SurfaceSpec {
             title: String::from("Settings"),
-            app_id: String::from("settings"),
             role: SurfaceRole::Normal,
             min_width: MIN_WIDTH,
             min_height: MIN_HEIGHT,

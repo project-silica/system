@@ -169,8 +169,6 @@ impl HeaderState {
 pub struct WindowConfig {
     /// Human-readable window title displayed in the header and Dock.
     pub title: String,
-    /// Canonical lowercase application identifier (`silica-app.toml` `id`).
-    pub app_id: String,
     /// Initial requested width in logical pixels (clamped to `240..=3840`).
     pub width: u32,
     /// Initial requested height in logical pixels (clamped to `160..=2160`).
@@ -194,11 +192,9 @@ impl WindowConfig {
     /// automatic 12 px translucent Silica chrome.
     pub fn new(title: impl Into<String>, width: u32, height: u32) -> Self {
         let title = title.into();
-        let app_id = silica_rt::option("app_id").map(String::from).unwrap_or_else(|| slugify(&title));
         let (w, h) = clamp_surface_size(width, height);
         Self {
             title,
-            app_id,
             width: w,
             height: h,
             header_height: DEFAULT_HEADER_HEIGHT,
@@ -206,12 +202,6 @@ impl WindowConfig {
             auto_chrome: true,
             header_badge: None,
         }
-    }
-
-    /// Override the application identifier sent to the compositor.
-    pub fn with_app_id(mut self, app_id: impl Into<String>) -> Self {
-        self.app_id = app_id.into();
-        self
     }
 
     /// Override the frosted-glass header strip height in pixels.
@@ -542,7 +532,7 @@ const fn theme_kind(dark: bool) -> ThemeKind {
 impl AppWindow {
     /// Open a managed desktop window using the process's current capability [`Grants`].
     pub fn open(config: WindowConfig) -> Result<Self, WindowError> {
-        // The first `Configure` from `attach_events` carries the theme before anything renders.
+        // The window's first `Configure`, in its ring at creation, carries the theme before anything renders.
         Self::open_inner(config, Grants::current(), false)
     }
 
@@ -559,7 +549,6 @@ impl AppWindow {
         let a11y_endpoint = OwnedObject::new(ObjectType::Endpoint, 0).map_err(|_| WindowError::EndpointAllocFailed)?;
         let spec = SurfaceSpec {
             title: config.title.clone(),
-            app_id: config.app_id.clone(),
             role: config.role,
             min_width: MIN_SURFACE_WIDTH,
             min_height: MIN_SURFACE_HEIGHT,
@@ -917,28 +906,6 @@ fn classify_a11y_action(node_id: u32, action: A11yAction, controls: &WindowHeade
     }
 }
 
-fn slugify(title: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = true;
-    for b in title.bytes() {
-        let c = b.to_ascii_lowercase();
-        if c.is_ascii_lowercase() || c.is_ascii_digit() {
-            out.push(c as char);
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-        if out.len() >= 32 {
-            break;
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    if out.is_empty() { String::from("app") } else { out }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,12 +1069,5 @@ mod tests {
         let none = WindowHeaderA11yIds::default();
         assert_eq!(classify_a11y_action(0, A11yAction::Activate, &none, 1), A11yDispatch::App);
         assert_eq!(classify_a11y_action(5, A11yAction::Activate, &none, 1), A11yDispatch::App);
-    }
-
-    #[test]
-    fn slugify_generates_valid_app_ids() {
-        assert_eq!(slugify("Silica Notepad!"), "silica-notepad");
-        assert_eq!(slugify("   "), "app");
-        assert_eq!(slugify("My_App 2.0"), "my-app-2-0");
     }
 }

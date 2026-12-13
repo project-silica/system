@@ -13,7 +13,7 @@ use core::cell::RefCell;
 use silica_idl_rt::{Capability, Inline, MAX_MESSAGE, Transport, TransportError};
 use silica_protocols::ui::compositor::{CapGrantInfo, DisplayInfo, Telemetry, Theme};
 use silica_protocols::ui::events::UiEvent;
-use silica_protocols::ui::surface::{Configure, Tile};
+use silica_protocols::ui::surface::Tile;
 use silica_shm::mmio::Mmio;
 use silica_shm::ring;
 
@@ -49,7 +49,7 @@ struct World {
     acked_size: Option<(u32, u32)>,
     /// Pixel memory above this size exponent cannot be had (`None`: any).
     pixel_bits_limit: Option<u8>,
-    /// The minimum `create_surface` carried.
+    /// The minimum `create_window` carried.
     created_min: Option<(u32, u32)>,
     /// The event ring the client lent.
     ring: Option<Mmio>,
@@ -248,24 +248,12 @@ impl surface::Server<MockCap> for World {
         }
         Ok(surface::PresentReply {})
     }
-    fn set_title<'a>(&'a mut self, _: &'a str, _: &'a str) -> Result<surface::SetTitleReply, surface::Error> {
-        Ok(surface::SetTitleReply {})
+    fn set_window_title<'a>(&'a mut self, _: &'a str) -> Result<surface::SetWindowTitleReply, surface::Error> {
+        Ok(surface::SetWindowTitleReply {})
     }
     fn set_glass_regions<'a>(&'a mut self, regions: Array<'a, WireRect>) -> Result<surface::SetGlassRegionsReply, surface::Error> {
         self.glass.push(regions.iter().collect());
         Ok(surface::SetGlassRegionsReply {})
-    }
-    fn attach_events(&mut self, ring: MockCap, _: MockCap, ring_version: u32) -> Result<surface::AttachEventsReply, surface::Error> {
-        if ring_version != EVENT_RING_VERSION {
-            return Err(surface::Error::Outside);
-        }
-        let MockCap::Ring(region) = ring else { return Err(surface::Error::BadMemory) };
-        self.ring = Some(region);
-        let (width, height) = self.configure;
-        self.sent.push((7, width, height));
-        let configure =
-            Configure { serial: 7, width, height, scale_pct: 100, focused: true, dark_theme: false, tile: Tile::Floating, closed: false };
-        Ok(surface::AttachEventsReply { configure, ring_version })
     }
     fn ack_configure(&mut self, serial: u64) -> Result<surface::AckConfigureReply, surface::Error> {
         let &(_, w, h) = self.sent.iter().find(|c| c.0 == serial).ok_or(surface::Error::Outside)?;
@@ -296,19 +284,35 @@ impl surface::Server<MockCap> for World {
 }
 
 impl compositor::Server<MockCap> for World {
-    fn create_surface<'a>(
+    fn create_window<'a>(
         &'a mut self,
-        _: &'a str,
         _: &'a str,
         _: SurfaceRole,
         _: u32,
         _: u32,
         min_width: u32,
         min_height: u32,
-    ) -> Result<compositor::CreateSurfaceReply<MockCap>, compositor::Error> {
+        ring: MockCap,
+        _: MockCap,
+        ring_version: u32,
+    ) -> Result<compositor::CreateWindowReply<MockCap>, compositor::Error> {
+        if ring_version != EVENT_RING_VERSION {
+            return Err(compositor::Error::Unsupported);
+        }
+        let MockCap::Ring(region) = ring else { return Err(compositor::Error::BadMemory) };
         self.created_min = Some((min_width, min_height));
         self.creates += 1;
-        Ok(compositor::CreateSurfaceReply { surface: MockCap::Plain("Endpoint"), surface_id: 1 })
+        // The window's first `Configure` is in its ring before the reply.
+        self.ring = Some(region);
+        let (width, height) = self.configure;
+        self.sent.push((7, width, height));
+        let mut p = ring::Producer::<RECORD_SIZE>::new(region, UI_EVENT_RING_CAP).ok_or(compositor::Error::BadMemory)?;
+        let first = UiEvent::Configure { width, height, flags: CONFIGURE_FOCUSED, serial: 7, scale_pct: 100 };
+        p.push(&first.encode()).map_err(|_| compositor::Error::BadMemory)?;
+        Ok(compositor::CreateWindowReply { surface: MockCap::Plain("Endpoint"), surface_id: 1 })
+    }
+    fn app_grant<'a>(&'a mut self, _: &'a str) -> Result<compositor::AppGrantReply<MockCap>, compositor::Error> {
+        Err(compositor::Error::NoIdentity)
     }
     fn displays<'a>(&'a mut self) -> compositor::DisplaysReply<'a> {
         const NONE: [DisplayInfo; 0] = [];
@@ -369,14 +373,7 @@ impl compositor::Server<MockCap> for World {
 }
 
 fn spec() -> SurfaceSpec {
-    SurfaceSpec {
-        title: String::from("t"),
-        app_id: String::from("t"),
-        role: SurfaceRole::Normal,
-        min_width: 100,
-        min_height: 80,
-        glass_height: 0,
-    }
+    SurfaceSpec { title: String::from("t"), role: SurfaceRole::Normal, min_width: 100, min_height: 80, glass_height: 0 }
 }
 
 fn connected() -> Surface<Mock> {

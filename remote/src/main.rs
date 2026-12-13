@@ -307,7 +307,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     // No request loop of the runtime's: it serves from here.
     silica_rt::serving();
     // A page of 4 KiB, read and written one access at a time.
-    let keep = silica_rt::mem::peer(slots::KEEP, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
+    let keep = silica_rt::mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
     let (newest, floor, approve_nonces) = Machine::kept(keep.as_ref(), owners.len());
     for (owner, nonce) in owners.iter_mut().zip(approve_nonces) {
         owner.last_approve_nonce = nonce;

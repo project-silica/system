@@ -108,8 +108,6 @@ pub enum HeaderControl {
 pub struct SurfaceSpec {
     /// Title shown in the header and the Dock.
     pub title: String,
-    /// Application identifier (`silica-app.toml` `id`).
-    pub app_id: String,
     /// Compositor surface role.
     pub role: SurfaceRole,
     /// Smallest width the application lays out in, told to the compositor:
@@ -487,13 +485,15 @@ impl<P: Platform> Surface<P> {
         P::trim();
         let (w, h) = (self.width, self.height);
         let (min_w, min_h) = (self.spec.min_width.min(MAX_SURFACE_WIDTH), self.spec.min_height.min(MAX_SURFACE_HEIGHT));
-        let (title, app_id, role) = (&self.spec.title, &self.spec.app_id, self.spec.role);
-        let created = match self.compositor.create_surface(title, app_id, role, w, h, min_w, min_h) {
-            // A version 3 compositor does not know the trailing minimum: ask without it.
-            Err(CallError::Transport(TransportError::UnknownField)) => self.compositor.create_surface(title, app_id, role, w, h, 0, 0),
-            r => r,
-        };
-        let created = match created {
+        let (title, role) = (&self.spec.title, self.spec.role);
+
+        // The event ring is lent with the window, so the window exists only
+        // while this client does; its first `Configure` is in the ring
+        // before the reply and sizes the pixel buffers, allocated once.
+        let Some(event_ring_mem) = P::shared(12) else { return false };
+        let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
+        let Some(ev_note) = P::derive(P::events(), Grant::Signal, self.event_signal) else { return false };
+        let created = match self.compositor.create_window(title, role, w, h, min_w, min_h, ring_cap, ev_note, EVENT_RING_VERSION) {
             Ok(c) => c,
             Err(e) => {
                 self.lost = Some(if matches!(e, CallError::Transport(TransportError::Revoked)) { Lost::Revoked } else { Lost::PeerGone });
@@ -501,25 +501,23 @@ impl<P: Platform> Surface<P> {
             }
         };
         let mut surf = surface::Client::<P::Chan, P::Handle>::from((self.make_surface_channel)(created.surface));
-
-        // Events first: the first configure sizes the pixel buffers, so they are allocated once.
-        let Some(event_ring_mem) = P::shared(12) else { return false };
-        let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
-        let Some(ev_note) = P::derive(P::events(), Grant::Signal, self.event_signal) else { return false };
-        let Ok(att) = surf.attach_events(ring_cap, ev_note, EVENT_RING_VERSION) else { return false };
-        let cfg = att.configure;
-        (self.applied, self.drawing_for, self.presented) = (cfg.serial, cfg.serial, 0);
-        self.scale_pct = if cfg.scale_pct == 0 { 100 } else { cfg.scale_pct.clamp(100, 400) };
-        self.focused = cfg.focused;
-        self.dark_theme = cfg.dark_theme;
-        self.tile = cfg.tile;
-        let (w, h) = if cfg.width > 0 && cfg.height > 0 { Self::clamp(cfg.width, cfg.height) } else { (w, h) };
-
         let Some(mut events) = ring::Consumer::<RECORD_SIZE>::new(P::region(&event_ring_mem), UI_EVENT_RING_CAP) else { return false };
+        let Some(UiEvent::Configure { width: cw, height: chh, flags, serial, scale_pct }) =
+            events.pop().ok().flatten().and_then(|raw| UiEvent::decode(&raw))
+        else {
+            return false;
+        };
+        let serial = u64::from(serial);
+        (self.applied, self.drawing_for, self.presented) = (serial, serial, 0);
+        self.scale_pct = u32::from(scale_pct).clamp(100, 400);
+        self.focused = flags & CONFIGURE_FOCUSED != 0;
+        self.dark_theme = flags & CONFIGURE_DARK != 0;
+        self.tile = tile_from_configure_flags(flags);
+        let (w, h) = if cw > 0 && chh > 0 { Self::clamp(cw, chh) } else { (w, h) };
         let _ = events.sleep();
 
         let mut pixels = PixelBuffers::<P>::new();
-        if pixels.attach(&mut surf, w, h, Some(cfg.serial)).is_err() {
+        if pixels.attach(&mut surf, w, h, Some(serial)).is_err() {
             return false;
         }
 
@@ -758,14 +756,16 @@ impl<P: Platform> Surface<P> {
         }
     }
 
-    /// Change the title shown in the header and Dock.
+    /// Change the title shown in the header and Dock. Which application
+    /// the window belongs to is fixed by the `Compositor` capability it was
+    /// created through, not by anything the window says.
     pub fn set_title(&mut self, title: &str) {
         if self.spec.title == title {
             return;
         }
         self.spec.title = String::from(title);
         let Some(conn) = self.conn.as_mut() else { return };
-        let r = conn.surface.set_title(&self.spec.title, &self.spec.app_id);
+        let r = conn.surface.set_window_title(&self.spec.title);
         self.note(r);
     }
 

@@ -179,7 +179,6 @@ impl TerminalApp {
         }
         let spec = SurfaceSpec {
             title: String::from("Terminal"),
-            app_id: String::from("terminal"),
             role: SurfaceRole::Normal,
             min_width: MIN_WIDTH,
             min_height: MIN_HEIGHT,
