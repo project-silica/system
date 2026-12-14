@@ -1647,17 +1647,18 @@ pub fn draw_login_card_v3(
     let clock_x = ((screen_w as i32) - (cw as i32)) / 2;
     draw_text(canvas, atlas, clock_x, top_y, FontFamily::Sans, 56, Weight::Light, th.text_primary, clock_hm);
 
-    let (dw, _) = atlas.measure_text(FontFamily::Sans, 14, Weight::Regular, date_str);
+    let (dw, dh) = atlas.measure_text(FontFamily::Sans, 14, Weight::Regular, date_str);
     let date_x = ((screen_w as i32) - (dw as i32)) / 2;
     draw_text(canvas, atlas, date_x, top_y + (ch as i32) + 4, FontFamily::Sans, 14, Weight::Regular, th.text_secondary, date_str);
-    let time_w = cw.max(dw);
+    let time_w = card_w.max(cw).max(dw);
+    let time_h = (ch + 4 + dh + 2).max(clock_block_h).min(clock_block_h + 20);
     a11y.push(
         A11yNode::new(
             0,
             Role::Label,
             "Time",
             format!("{clock_hm}, {date_str}"),
-            Rect::new(((screen_w as i32) - (time_w as i32)) / 2, top_y, time_w, clock_block_h),
+            Rect::new(((screen_w as i32) - (time_w as i32)) / 2, top_y, time_w, time_h),
         )
         .with_state(STATE_LIVE),
     );
