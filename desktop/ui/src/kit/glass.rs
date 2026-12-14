@@ -67,7 +67,7 @@ pub fn header(
     rect: Rect,
     opts: &WindowHeaderOpts<'_>,
     tree: &mut A11yTree,
-    app: SvgIcon,
+    app: impl Into<Option<SvgIcon>>,
 ) -> WindowHeaderHits {
     let mut hits = WindowHeaderHits { header: rect, ..Default::default() };
     if rect.is_empty() {
@@ -129,8 +129,12 @@ pub fn header(
     let left = rect.x + 16;
     let fg = if opts.focused { th.text_primary } else { th.text_secondary };
     if right > left + 24 {
-        draw_svg_icon(c, app, Rect::new(left, cy - 10, 20, 20), if opts.focused { th.accent_primary } else { fg });
-        let tx = left + 27;
+        let tx = if let Some(icon) = app.into() {
+            draw_svg_icon(c, icon, Rect::new(left, cy - 10, 20, 20), if opts.focused { th.accent_primary } else { fg });
+            left + 27
+        } else {
+            left
+        };
         let (tw, lh) = atlas.measure_text(FontFamily::Sans, 15, Weight::SemiBold, opts.title);
         draw_text_truncated(
             c,
