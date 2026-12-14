@@ -90,9 +90,7 @@ struct SettingsRuntime {
 impl SettingsRuntime {
     fn new(initial_dark: bool, initial_tab: Option<SettingsTab>) -> Self {
         let mut ui = SettingsApp::new(initial_dark, DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        if let Some(tab) = initial_tab {
-            ui.set_tab(tab);
-        }
+        ui.set_tab(initial_tab.unwrap_or(SettingsTab::Appearance));
         let spec = SurfaceSpec {
             title: String::from("Settings"),
             role: SurfaceRole::Normal,

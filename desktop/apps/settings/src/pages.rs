@@ -6,7 +6,7 @@ use silica_ui::kit::preferences::OwnedPrefs;
 use silica_ui::tokens::{AccentColor, accent_palette};
 use silica_ui::tz::ZONES;
 
-pub(super) fn position(t: SettingsTab) -> i32 {
+pub(super) const fn position(t: SettingsTab) -> i32 {
     [4, 5, 7, 6, 14, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13][t.index()]
 }
 pub(super) fn short_label(t: SettingsTab) -> &'static str {

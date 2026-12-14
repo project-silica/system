@@ -384,13 +384,16 @@ impl ShellModel {
         let mut results = Vec::new();
         let matches_q = |a: &str, b: &str| -> bool { q.is_empty() || contains_ci(a, q) || contains_ci(b, q) };
 
+        // A category title beats incidental words in an app description.
+        let page_match = !q.is_empty() && SETTINGS_PAGES.iter().any(|(title, _, _)| contains_ci(title, q));
+
         // 1. Applications (strictly deduplicated by app_id).
         let mut seen_apps: Vec<&str> = Vec::new();
         for app in &self.apps {
             if seen_apps.contains(&app.app_id.as_str()) {
                 continue;
             }
-            if matches_q(&app.name, &app.app_id) || (!q.is_empty() && contains_ci(&app.description, q)) {
+            if matches_q(&app.name, &app.app_id) || (!page_match && contains_ci(&app.description, q)) {
                 seen_apps.push(app.app_id.as_str());
                 let subtitle = if !app.description.is_empty() {
                     app.description.clone()

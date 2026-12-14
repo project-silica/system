@@ -32,6 +32,13 @@ pub enum PrismMsg {
     Close,
 }
 
+/// The first keystroke after opening the overlay belongs to its search field.
+pub fn prism_runtime() -> silica_ui::kit::KitRuntime {
+    let mut rt = silica_ui::kit::KitRuntime::new();
+    rt.set_focused(Some("prism_search".into()));
+    rt
+}
+
 /// Build the declarative `Node<PrismMsg>` tree for Command Prism.
 pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<PrismMsg> {
     let selected = if results.is_empty() { 0 } else { model.prism_selected.min(results.len() - 1) };

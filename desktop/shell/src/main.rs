@@ -575,8 +575,7 @@ impl ShellAppState {
         }
         self.model.overlay = kind;
         self.overlay_kind = kind;
-        self.overlay_rt = KitRuntime::new();
-
+        self.overlay_rt = if kind == OverlayKind::Prism { shelld::prism::prism_runtime() } else { KitRuntime::new() };
         let (ow, oh) = match kind {
             OverlayKind::Prism => PRISM_SIZE,
             OverlayKind::Switcher => switcher_size(&self.model),
@@ -653,13 +652,21 @@ impl ShellAppState {
                     self.dock_view.launch(target.split(':').next().unwrap_or(&target), silica_rt::clock().now());
                     self.dirty_dock = true;
                 }
-                if let Some(page) = target.strip_prefix("settings:") {
+                // Activation delivers arguments to an existing app. Only the
+                // shell can bring its window back in front of the desktop.
+                let launched = if let Some(page) = target.strip_prefix("settings:") {
                     let args = [page];
-                    let _ = self.sess.launch_with_args("settings", Array::new(&args));
+                    self.sess.launch_with_args("settings", Array::new(&args)).ok().map(|_| "settings")
                 } else if let Some(rel) = target.strip_prefix("open:") {
                     self.open_home_file(rel);
+                    None
                 } else {
-                    let _ = self.sess.launch(&target);
+                    self.sess.launch(&target).ok().map(|_| target.as_str())
+                };
+                if let Some(app) = launched
+                    && let Some(w) = self.model.windows.iter().find(|w| w.app_id == app)
+                {
+                    let _ = self.comp.control_window(w.surface_id, WindowAction::Focus);
                 }
                 self.refresh_windows();
             }
@@ -966,6 +973,7 @@ impl ShellAppState {
             for ev in evs {
                 match ev {
                     UiEvent::Configure { .. } => {
+                        self.popup_rt.invalidate();
                         self.dirty_popup = true;
                         if !surf.focused() {
                             close_it = true;
@@ -996,6 +1004,7 @@ impl ShellAppState {
             for ev in evs {
                 match ev {
                     UiEvent::Configure { .. } => {
+                        self.overlay_rt.invalidate();
                         self.dirty_overlay = true;
                         if !surf.focused() {
                             close_it = true;
@@ -1059,6 +1068,7 @@ impl ShellAppState {
             let tree = build_banner_view(&notif);
             for ev in evs {
                 if matches!(ev, UiEvent::Configure { .. }) {
+                    self.banner_rt.invalidate();
                     self.dirty_banner = true;
                 } else {
                     let out = self.banner_rt.handle_event(ev, &tree, now_ns, || None);
@@ -1115,9 +1125,11 @@ impl ShellAppState {
         {
             let tree = build_popover_view(&kind, &self.model);
             if let Some(mut canvas) = surf.scaled_canvas() {
-                let _ = self.popup_rt.render(&mut canvas, &mut self.atlas, &th, false, "Popover", true, &tree);
-                let _ = surf.push_a11y_tree(self.popup_rt.a11y());
-                let _ = surf.present(&[]);
+                let damage = self.popup_rt.render(&mut canvas, &mut self.atlas, &th, false, "Popover", true, &tree);
+                if !damage.is_empty() {
+                    let _ = surf.push_a11y_tree(self.popup_rt.a11y());
+                    let _ = surf.present(&[]);
+                }
                 self.dirty_popup = false;
             }
         }
@@ -1132,18 +1144,22 @@ impl ShellAppState {
                     let results = self.model.prism_results();
                     let tree = build_prism_view(&self.model, &results);
                     if let Some(mut canvas) = surf.scaled_canvas() {
-                        let _ = self.overlay_rt.render(&mut canvas, &mut self.atlas, &th, false, "Command Prism", true, &tree);
-                        let _ = surf.push_a11y_tree(self.overlay_rt.a11y());
-                        let _ = surf.present(&[]);
+                        let damage = self.overlay_rt.render(&mut canvas, &mut self.atlas, &th, false, "Command Prism", true, &tree);
+                        if !damage.is_empty() {
+                            let _ = surf.push_a11y_tree(self.overlay_rt.a11y());
+                            let _ = surf.present(&[]);
+                        }
                         self.dirty_overlay = false;
                     }
                 }
                 OverlayKind::Switcher => {
                     let tree = build_switcher_view(&self.model);
                     if let Some(mut canvas) = surf.scaled_canvas() {
-                        let _ = self.overlay_rt.render(&mut canvas, &mut self.atlas, &th, false, "Switch Window", true, &tree);
-                        let _ = surf.push_a11y_tree(self.overlay_rt.a11y());
-                        let _ = surf.present(&[]);
+                        let damage = self.overlay_rt.render(&mut canvas, &mut self.atlas, &th, false, "Switch Window", true, &tree);
+                        if !damage.is_empty() {
+                            let _ = surf.push_a11y_tree(self.overlay_rt.a11y());
+                            let _ = surf.present(&[]);
+                        }
                         self.dirty_overlay = false;
                     }
                 }
@@ -1158,9 +1174,11 @@ impl ShellAppState {
         {
             let tree = build_banner_view(&notif);
             if let Some(mut canvas) = surf.scaled_canvas() {
-                let _ = self.banner_rt.render(&mut canvas, &mut self.atlas, &th, false, "Notification", true, &tree);
-                let _ = surf.push_a11y_tree(self.banner_rt.a11y());
-                let _ = surf.present(&[]);
+                let damage = self.banner_rt.render(&mut canvas, &mut self.atlas, &th, false, "Notification", true, &tree);
+                if !damage.is_empty() {
+                    let _ = surf.push_a11y_tree(self.banner_rt.a11y());
+                    let _ = surf.present(&[]);
+                }
                 self.dirty_banner = false;
             }
         }

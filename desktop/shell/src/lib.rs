@@ -262,6 +262,27 @@ mod tests {
     }
 
     #[test]
+    fn prism_opens_ready_to_type_and_repaints_replaced_buffers() {
+        use silica_protocols::ui::events::UiEvent;
+        let model = sample_model(false);
+        let tree = build_prism_view(&model, &model.prism_results());
+        let mut rt = crate::prism::prism_runtime();
+        let (w, h) = PRISM_SIZE;
+        let mut buf = vec![0; (w * h) as usize];
+        let mut canvas = Canvas::new(&mut buf, w, h, w);
+        let mut atlas = GlyphAtlas::new();
+        let th = theme_for(false);
+        let mut render = |rt: &mut KitRuntime| rt.render(&mut canvas, &mut atlas, &th, false, "Command Prism", true, &tree);
+        assert!(!render(&mut rt).is_empty());
+        assert!(render(&mut rt).is_empty());
+        rt.invalidate();
+        assert_eq!(render(&mut rt), vec![silica_ui::gamma::Rect::new(0, 0, w, h)]);
+        let event = UiEvent::Key { usage: 0x16, pressed: true, repeat: false, mods: 0, ch: 's' as u32 };
+        let out = rt.handle_event(event, &tree, 0, || None);
+        assert_eq!(out.messages, vec![crate::prism::PrismMsg::QueryChanged("s".into())]);
+    }
+
+    #[test]
     fn prism_deduplicates_apps_and_groups() {
         let mut m = sample_model(false);
         // Inject a duplicate app entry to verify strict deduplication.
@@ -275,6 +296,9 @@ mod tests {
         m.prism_query = String::from("notes");
         let file_results = m.prism_results();
         assert!(file_results.iter().any(|r| r.group == "Files" && r.title == "Notes.txt"));
+
+        m.prism_query = String::from("appear");
+        assert_eq!(m.prism_results()[0].title, "Appearance");
 
         m.prism_query = String::from("timezone");
         let tz_results = m.prism_results();
@@ -312,7 +336,7 @@ mod tests {
             m_prism.overlay = OverlayKind::Prism;
             let results = m_prism.prism_results();
             let tree = build_prism_view(&m_prism, &results);
-            let mut rt = KitRuntime::new();
+            let mut rt = crate::prism::prism_runtime();
             rt.set_compositor_glass(false);
             let (pw, ph) = PRISM_SIZE;
             let mut pbuf = vec![bg; (pw * ph) as usize];
