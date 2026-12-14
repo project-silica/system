@@ -1,6 +1,6 @@
 //! Silica OS M6 desktop **Settings** UI engine (`#![no_std]`, `#![forbid(unsafe_code)]`).
 //!
-//! Pure, deterministic, host-testable settings state machine, 5-tab horizontal
+//! Pure, deterministic, host-testable settings state machine, adaptive five-pane
 //! frosted-glass layout (`Displays`, `Audio`, `Input`, `Network`, `System`),
 //! real `silica-ui` widgets (`SliderState`, `ScrollbarState`, `ButtonState`,
 //! `ToggleState`), scaled multi-display diagram, live theme/volume/output controls
@@ -25,7 +25,7 @@ use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderA11yIds, WindowHeade
 use silica_ui::draw::{Icon, draw_icon, draw_pill, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
 use silica_ui::gamma::{Canvas, Rect};
-use silica_ui::icons::SvgIcon;
+use silica_ui::icons::{SvgIcon, draw_svg_icon};
 use silica_ui::kit::glass;
 use silica_ui::tokens::{Color, Theme, ThemeKind, theme};
 use silica_ui::widgets::{
@@ -46,7 +46,7 @@ pub const VOLUME_STEP: u32 = 5;
 /// Standard Ethernet MTU displayed for active network adapters.
 pub const DEFAULT_ETH_MTU: u32 = 1500;
 
-/// Horizontal tab labels in canonical order (no left sidebar).
+/// Category labels in keyboard navigation order.
 pub const TAB_LABELS: [&str; 5] = ["Displays", "Audio", "Input", "Network", "System"];
 
 /// The five top-level Settings panes.
@@ -490,7 +490,7 @@ impl SettingsApp {
         app
     }
 
-    /// Current active horizontal tab.
+    /// Current active category.
     #[inline]
     pub const fn active_tab(&self) -> SettingsTab {
         self.tab
@@ -810,7 +810,7 @@ impl SettingsApp {
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
-        // Ctrl+Tab / Ctrl+Shift+Tab switches horizontal tabs from anywhere.
+        // Ctrl+Tab / Ctrl+Shift+Tab switches categories from anywhere.
         if usage == wkey::TAB && ctrl {
             let next = if shift { self.tab.prev() } else { self.tab.next() };
             self.set_tab(next);
@@ -947,7 +947,7 @@ impl SettingsApp {
             return EventOutcome { needs_redraw: true, action: None };
         }
 
-        // 2. Horizontal tabs (immediate switch on press)
+        // 2. Category tabs (immediate switch on press)
         if let Some(tab) = self.tab_at(x, y) {
             self.focused_control = Some(ControlTarget::Tab(tab));
             let changed = self.set_tab(tab);
@@ -1483,12 +1483,16 @@ impl SettingsApp {
             0
         }));
 
-        // 1. Frosted-glass tabbed window header (68 px, 5 horizontal tabs, v2 with Minimize & Restore).
-        let header_rect = Rect::new(0, 0, w, HEADER_HEIGHT.min(h));
+        // Keep a usable detail pane when tiled. Both arrangements publish the
+        // same tabs, in the same order, through the window's existing hit map.
+        let sidebar = w >= 560;
+        let rail_w = if sidebar { (w * 7 / 24).clamp(168, 220) } else { 0 };
+        let detail_w = w - rail_w;
+        let header_rect = Rect::new(rail_w as i32, 0, detail_w, if sidebar { 48 } else { HEADER_HEIGHT.min(h) });
         let opts = WindowHeaderOpts {
-            title: "Settings",
+            title: if sidebar { self.tab.label() } else { "Settings" },
             badge: None,
-            tabs: &TAB_LABELS,
+            tabs: if sidebar { &[] } else { &TAB_LABELS },
             active_tab: self.tab.index(),
             hovered_tab: self.hovered_tab.map(SettingsTab::index),
             focused: self.focused,
@@ -1497,7 +1501,11 @@ impl SettingsApp {
             pressed_btn: self.pressed_header_btn,
         };
         let mut hdr_a11y = A11yTree::new();
-        let hdr_hits = glass::header(&mut canvas, &mut self.atlas, th, header_rect, &opts, &mut hdr_a11y, SvgIcon::Settings);
+        let mut hdr_hits =
+            glass::header(&mut canvas, &mut self.atlas, th, header_rect, &opts, &mut hdr_a11y, (!sidebar).then_some(SvgIcon::Settings));
+        if sidebar {
+            self.render_sidebar(&mut canvas, th, Rect::new(0, 0, rail_w, h), &mut hdr_hits, &mut hdr_a11y);
+        }
         self.reparent_header_a11y(win_id, &hdr_a11y, hdr_hits.a11y);
 
         for (idx, &tr) in hdr_hits.tabs.iter().enumerate() {
@@ -1515,7 +1523,7 @@ impl SettingsApp {
         let footer_h = FOOTER_HEIGHT.min(h.saturating_sub(header_rect.h));
         let body_y = header_rect.bottom();
         let body_h = h.saturating_sub(header_rect.h + footer_h);
-        let body_rect = Rect::new(0, body_y, w, body_h);
+        let body_rect = Rect::new(header_rect.x, body_y, detail_w, body_h);
         self.body_rect = body_rect;
         let body_id = self.a11y.push(A11yNode::new(win_id, Role::Panel, self.tab.label(), "", body_rect));
 
@@ -1550,7 +1558,7 @@ impl SettingsApp {
 
         // 3. Bottom status & Refresh action bar (strictly disjoint from body).
         if footer_h > 0 {
-            let footer_rect = Rect::new(0, (h - footer_h) as i32, w, footer_h);
+            let footer_rect = Rect::new(header_rect.x, (h - footer_h) as i32, detail_w, footer_h);
             self.render_footer(&mut canvas, th, footer_rect, win_id);
         }
 
@@ -1559,6 +1567,76 @@ impl SettingsApp {
             && let Some(&(nid, _)) = self.a11y_targets.iter().find(|&&(_, t)| t == fc)
         {
             self.a11y.set_focus(Some(nid));
+        }
+    }
+
+    fn render_sidebar(&mut self, c: &mut Canvas<'_>, th: &Theme, rail: Rect, hits: &mut WindowHeaderHits, tree: &mut A11yTree) {
+        let (top, bottom) = if th.kind.is_dark() {
+            (Color::rgb(39, 46, 65), Color::rgb(28, 32, 46))
+        } else {
+            (Color::rgb(230, 239, 252), Color::rgb(227, 229, 245))
+        };
+        let panel_rect = Rect::new(5, 5, rail.w - 5, rail.h - 10);
+        glass::gradient(c, panel_rect, 15., top, bottom);
+        stroke_rounded_rect(c, panel_rect, 15., 1., th.divider_hairline);
+        draw_text(c, &mut self.atlas, 18, 13, FontFamily::Sans, 18, Weight::SemiBold, th.text_primary, "Settings");
+
+        let panel = tree.push(A11yNode::new(0, Role::Panel, "Settings", "", rail));
+        let user = &self.snapshot.system.session_user;
+        let mut y = 52;
+        if rail.h >= 342
+            && let Some(initial) = user.chars().next()
+        {
+            let avatar = Rect::new(16, y, 38, 38);
+            glass::gradient(c, avatar, 19., Color::rgb(87, 150, 246), Color::rgb(95, 75, 193));
+            glass::centered(
+                c,
+                &mut self.atlas,
+                avatar,
+                18,
+                Weight::SemiBold,
+                Color::rgb(255, 255, 255),
+                &format!("{}", initial.to_ascii_uppercase()),
+            );
+            draw_text_truncated(c, &mut self.atlas, 64, y + 1, rail.w - 76, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, user);
+            draw_text(c, &mut self.atlas, 64, y + 20, FontFamily::Sans, 12, Weight::Regular, th.text_secondary, "Signed in");
+            tree.push(A11yNode::new(panel, Role::Label, "Signed in", user.as_str(), Rect::new(16, y, rail.w - 32, 38)));
+            y += 52;
+            c.blend_rect(Rect::new(16, y, rail.w - 32, 1), th.divider_hairline);
+            y += 13;
+        }
+        let list = tree.push(A11yNode::new(panel, Role::TabList, "Settings categories", "", Rect::new(0, y, rail.w, rail.h - y as u32)));
+        for tab in SettingsTab::ALL {
+            let r = Rect::new(12, y, rail.w - 19, 37);
+            let selected = self.tab == tab;
+            let ink = if selected && self.focused {
+                glass::gradient(c, r, 11., Color::rgb(37, 124, 241), Color::rgb(15, 99, 223));
+                Color::rgb(255, 255, 255)
+            } else {
+                if selected || self.hovered_tab == Some(tab) {
+                    fill_rounded_rect(c, r, 11., th.divider_hairline);
+                }
+                th.text_primary
+            };
+            category_icon(c, tab, Rect::new(r.x + 7, y + 6, 24, 24));
+            draw_text(
+                c,
+                &mut self.atlas,
+                r.x + 40,
+                y + 9,
+                FontFamily::Sans,
+                14,
+                if selected { Weight::SemiBold } else { Weight::Medium },
+                ink,
+                tab.label(),
+            );
+            tree.push(
+                A11yNode::new(list, Role::Tab, tab.label(), if selected { "Selected" } else { "" }, r)
+                    .with_state(if selected { STATE_SELECTED } else { 0 })
+                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+            );
+            hits.tabs.push(r);
+            y += 41;
         }
     }
 
@@ -1663,7 +1741,7 @@ impl SettingsApp {
 
         let (note_text, note_col) = match &self.status_note {
             Some(msg) => (msg.as_str(), th.status_warn),
-            None if rect.w < 460 => ("Ctrl+Tab to switch panes", th.text_muted),
+            None if rect.w < 510 => ("Ctrl+Tab to switch panes", th.text_muted),
             None => ("Ctrl+Tab to switch panes   ·   Tab to move focus", th.text_muted),
         };
         let (_, nh) = measure_text(FontFamily::Sans, 12, Weight::Regular, note_text);
@@ -1957,8 +2035,19 @@ impl SettingsApp {
             if focused {
                 draw_focus_ring(canvas, r, th);
             }
-            let compact = r.w < 200;
-            let preview = Rect::new(r.x + 10, r.y + 10, if compact { 48 } else { 72 }, 42);
+            let compact = r.w < 181;
+            let preview = Rect::new(
+                r.x + 10,
+                r.y + 10,
+                if compact {
+                    44
+                } else if r.w < 220 {
+                    52
+                } else {
+                    72
+                },
+                42,
+            );
             glass::silk(canvas, preview, dark);
             let window = Rect::new(preview.x + 8, preview.y + 7, preview.w - 16, 28);
             let paper = if dark { Color::rgb(26, 31, 44) } else { Color::rgb(254, 254, 255) };
@@ -1967,7 +2056,7 @@ impl SettingsApp {
             for dy in [8, 14, 20] {
                 fill_rounded_rect(canvas, Rect::new(window.x + 5, window.y + dy, window.w - 10, 2), 1., line);
             }
-            let x = preview.right() + if compact { 6 } else { 14 };
+            let x = preview.right() + if compact { 6 } else { 10 };
             let width = (r.right() - x - 20).max(0) as u32;
             draw_text_truncated(
                 canvas,
@@ -1996,7 +2085,7 @@ impl SettingsApp {
                 );
             }
             if selected {
-                draw_icon(canvas, Icon::Check, Rect::new(r.right() - if compact { 20 } else { 30 }, r.y + 23, 16, 16), ink);
+                draw_icon(canvas, Icon::Check, Rect::new(r.right() - if compact { 20 } else { 24 }, r.y + 23, 16, 16), ink);
             }
         }
 
@@ -2284,18 +2373,11 @@ impl SettingsApp {
                 let hovered = ctrl_avail && self.hovered_output_id == Some(out.id);
                 let pressed = ctrl_avail && self.pressed_output_id == Some(out.id) && hovered;
 
-                let fill = if !ctrl_avail {
-                    th.disabled_fill
-                } else if pressed || out.active {
-                    th.accent_tint
-                } else if hovered {
-                    th.surface_elevated
-                } else {
-                    th.surface_primary
-                };
-                fill_rounded_rect(canvas, rr, 10., fill);
-                if focused || hovered {
-                    stroke_rounded_rect(canvas, rr, 10., 1., th.accent_primary);
+                if ry > list_rect.y {
+                    canvas.blend_rect(Rect::new(rr.x + 36, rr.y - 3, rr.w.saturating_sub(36), 1), th.divider_hairline);
+                }
+                if pressed || hovered {
+                    fill_rounded_rect(canvas, rr, 10., if pressed { th.accent_tint } else { th.surface_primary });
                 }
 
                 draw_icon(
@@ -2311,7 +2393,7 @@ impl SettingsApp {
                     },
                 );
 
-                let right_reserve = if out.active { 76 } else { 14 };
+                let right_reserve = if out.active { 28 } else { 14 };
                 let text_w = rr.w.saturating_sub(40 + right_reserve).max(40);
                 draw_text_truncated(
                     canvas,
@@ -2340,8 +2422,12 @@ impl SettingsApp {
                 );
 
                 if out.active {
-                    let active_r = Rect::new(rr.right() - 68, rr.y + 9, 58, 20);
-                    draw_pill(canvas, active_r, th.status_ok_tint, None, Some((&mut self.atlas, "Active", th.status_ok)));
+                    draw_svg_icon(
+                        canvas,
+                        SvgIcon::Check,
+                        Rect::new(rr.right() - 22, rr.y + 9, 20, 20),
+                        if ctrl_avail { th.accent_primary } else { th.disabled_text },
+                    );
                 }
                 if focused && ctrl_avail {
                     draw_focus_ring(canvas, rr, th);
@@ -2390,7 +2476,7 @@ impl SettingsApp {
         };
         let min_card1_h = (44 + rows_needed).max(92);
         let avail_card1_h = view.h.saturating_sub(24 + card2_h + (gap as u32));
-        let card1_h = min_card1_h.max(avail_card1_h);
+        let card1_h = min_card1_h.max(avail_card1_h.min(min_card1_h + 10));
 
         // Card 1: Connected Input & USB Devices
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
@@ -2456,7 +2542,10 @@ impl SettingsApp {
             for dev in &devices {
                 let rr = Rect::new(list_rect.x, ry, list_rect.w, row_h);
 
-                let kind_r = Rect::new(rr.x + 8, rr.y + 5, 52, 20);
+                if ry > list_rect.y {
+                    canvas.blend_rect(Rect::new(rr.x + 62, rr.y - 2, rr.w.saturating_sub(62), 1), th.divider_hairline);
+                }
+                let kind_r = Rect::new(rr.x, rr.y + 5, 52, 20);
                 draw_pill(canvas, kind_r, th.accent_tint, None, Some((&mut self.atlas, dev.kind.badge_label(), th.accent_primary)));
 
                 let id_str = format!("dev 0x{:04x}", dev.id);
@@ -2517,10 +2606,10 @@ impl SettingsApp {
         );
 
         const SHORTCUTS: [(&str, &str); 4] = [
-            ("Super", "Command Prism launcher"),
-            ("Super + Arrows", "Tile left, right, maximize, or restore"),
-            ("Super + S", "Capability Shield active grants popover"),
-            ("Super + L", "Lock desktop session immediately"),
+            ("Super", "Open Command Prism"),
+            ("Super + Arrows", "Tile, maximize or restore"),
+            ("Super + S", "Show Capability Shield"),
+            ("Super + L", "Lock screen"),
         ];
         let mut sy = card2.y + 34;
         let row_h: u32 = 24;
@@ -2570,7 +2659,7 @@ impl SettingsApp {
         let card_w = view.w.saturating_sub((pad * 2) as u32);
         let card1_h: u32 = 168;
         let avail_card2_h = view.h.saturating_sub(24 + card1_h + (gap as u32));
-        let card2_h: u32 = avail_card2_h.max(156);
+        let card2_h: u32 = avail_card2_h.clamp(156, 184);
 
         // Card 1: Interface & Addressing
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
@@ -2658,24 +2747,7 @@ impl SettingsApp {
         let row_h: u32 = 26;
         for (idx, (k, v, fam)) in rows.iter().enumerate() {
             let rr = Rect::new(card1.x + 16, ry, card1.w.saturating_sub(32), row_h);
-            if idx > 0 {
-                canvas.blend_rect(Rect::new(rr.x, rr.y - 2, rr.w, 1), th.divider_hairline);
-            }
-            draw_text(canvas, &mut self.atlas, rr.x, rr.y + 5, FontFamily::Sans, 12, Weight::Regular, th.text_secondary, k);
-            let label_w = 112i32.min((rr.w as i32) / 2);
-            let val_x = rr.x + label_w;
-            draw_text_truncated(
-                canvas,
-                &mut self.atlas,
-                val_x,
-                rr.y + 5,
-                rr.w.saturating_sub((label_w + 4) as u32),
-                *fam,
-                12,
-                Weight::Medium,
-                th.text_primary,
-                v,
-            );
+            detail_row(canvas, &mut self.atlas, th, rr, idx, (*k, *v), (*fam, th.text_secondary));
             if let Some(cid) = card1_id {
                 self.push_clipped_a11y(A11yNode::new(cid, Role::Row, *k, *v, rr), card1_vis);
             }
@@ -2719,50 +2791,20 @@ impl SettingsApp {
                 self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "TCP Telemetry Status", msg, grid), card2_vis);
             }
         } else {
-            let tile_w = (grid.w.saturating_sub(12)) / 2;
-            let tile_h = (grid.h.saturating_sub(10)) / 2;
             let metrics = [
-                ("Active Connections", format!("{}", self.snapshot.network.active_conns), th.text_primary),
+                ("Active connections", format!("{}", self.snapshot.network.active_conns), th.text_primary),
                 ("Listeners", format!("{}", self.snapshot.network.listeners), th.text_primary),
                 ("TIME_WAIT", format!("{}", self.snapshot.network.time_wait_conns), th.text_secondary),
                 (
-                    "RX Dropped",
+                    "Dropped packets",
                     format!("{}", self.snapshot.network.rx_dropped),
                     if self.snapshot.network.rx_dropped > 0 { th.status_warn } else { th.status_ok },
                 ),
             ];
             for (i, (label, val, val_col)) in metrics.iter().enumerate() {
-                let col = (i % 2) as i32;
-                let row = (i / 2) as i32;
-                let tr = Rect::new(grid.x + col * ((tile_w as i32) + 12), grid.y + row * ((tile_h as i32) + 10), tile_w, tile_h);
-                if tr.is_empty() {
-                    continue;
-                }
-                fill_rounded_rect(canvas, tr, 11.0, th.surface_primary);
-                draw_text_truncated(
-                    canvas,
-                    &mut self.atlas,
-                    tr.x + 12,
-                    tr.y + 8,
-                    tr.w.saturating_sub(24),
-                    FontFamily::Sans,
-                    11,
-                    Weight::Medium,
-                    th.text_muted,
-                    label,
-                );
-                draw_text_truncated(
-                    canvas,
-                    &mut self.atlas,
-                    tr.x + 12,
-                    tr.y + 24,
-                    tr.w.saturating_sub(24),
-                    FontFamily::Sans,
-                    18,
-                    Weight::SemiBold,
-                    *val_col,
-                    val,
-                );
+                let step = grid.h / 4;
+                let tr = Rect::new(grid.x, grid.y + i as i32 * step as i32, grid.w, step.saturating_sub(4));
+                detail_row(canvas, &mut self.atlas, th, tr, i, (label, val), (FontFamily::Sans, *val_col));
                 if let Some(cid) = card2_id {
                     self.push_clipped_a11y(A11yNode::new(cid, Role::Label, *label, val.clone(), tr), card2_vis);
                 }
@@ -2777,7 +2819,7 @@ impl SettingsApp {
         let card_w = view.w.saturating_sub((pad * 2) as u32);
         let card1_h: u32 = 152;
         let avail_card2_h = view.h.saturating_sub(24 + card1_h + (gap as u32));
-        let card2_h: u32 = avail_card2_h.max(164);
+        let card2_h: u32 = avail_card2_h.clamp(164, 212);
 
         // Card 1: A/B System Slots (`silica.system.Slots::status`)
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
@@ -3015,27 +3057,11 @@ impl SettingsApp {
             ("Attestation", trust_line.as_str()),
             ("Memory", mem_line.as_str()),
         ];
-        let mut sy = card2.y + 36;
-        let row_h: u32 = 24;
+        let mut sy = card2.y + 38;
+        let row_h = (card2.h - 46) / 4 - 4;
         for (idx, (k, v)) in sys_rows.iter().enumerate() {
             let rr = Rect::new(card2.x + 16, sy, card2.w.saturating_sub(32), row_h);
-            if idx > 0 {
-                canvas.blend_rect(Rect::new(rr.x, rr.y - 2, rr.w, 1), th.divider_hairline);
-            }
-            draw_text(canvas, &mut self.atlas, rr.x, rr.y + 4, FontFamily::Sans, 12, Weight::Regular, th.text_secondary, k);
-            let label_w = 104i32.min((rr.w as i32) / 2);
-            draw_text_truncated(
-                canvas,
-                &mut self.atlas,
-                rr.x + label_w,
-                rr.y + 4,
-                rr.w.saturating_sub((label_w + 4) as u32),
-                FontFamily::Sans,
-                13,
-                Weight::Medium,
-                th.text_primary,
-                v,
-            );
+            detail_row(canvas, &mut self.atlas, th, rr, idx, (*k, *v), (FontFamily::Sans, th.text_secondary));
             if let Some(cid) = card2_id {
                 self.push_clipped_a11y(A11yNode::new(cid, Role::Row, *k, *v, rr), card2_vis);
             }
@@ -3044,7 +3070,81 @@ impl SettingsApp {
     }
 }
 
-/// Group related settings on a single raised surface.
+/// Put a short label and a trailing value on a single baseline. Preserve a gap
+/// even for a long driver name or a narrow, tiled window.
+fn detail_row(
+    c: &mut Canvas<'_>,
+    atlas: &mut GlyphAtlas,
+    th: &Theme,
+    r: Rect,
+    index: usize,
+    (label, value): (&str, &str),
+    (family, ink): (FontFamily, Color),
+) {
+    if index > 0 {
+        c.blend_rect(Rect::new(r.x, r.y - 2, r.w, 1), th.divider_hairline);
+    }
+    let (lw, lh) = atlas.measure_text(FontFamily::Sans, 13, Weight::Medium, label);
+    let (vw, vh) = atlas.measure_text(family, 13, Weight::Regular, value);
+    let left = lw.min(r.w / 2);
+    let right = vw.min(r.w.saturating_sub(left + 10));
+    draw_text_truncated(
+        c,
+        atlas,
+        r.x,
+        r.y + (r.h as i32 - lh as i32) / 2,
+        left,
+        FontFamily::Sans,
+        13,
+        Weight::Medium,
+        th.text_primary,
+        label,
+    );
+    draw_text_truncated(
+        c,
+        atlas,
+        r.right() - right as i32,
+        r.y + (r.h as i32 - vh as i32) / 2,
+        right,
+        family,
+        13,
+        Weight::Regular,
+        ink,
+        value,
+    );
+}
+
+fn category_icon(c: &mut Canvas<'_>, tab: SettingsTab, r: Rect) {
+    let (top, bottom) = match tab {
+        SettingsTab::Displays => (Color::rgb(78, 200, 255), Color::rgb(0, 101, 242)),
+        SettingsTab::Audio => (Color::rgb(255, 113, 111), Color::rgb(226, 32, 72)),
+        SettingsTab::Input => (Color::rgb(176, 131, 255), Color::rgb(106, 65, 212)),
+        SettingsTab::Network => (Color::rgb(40, 213, 195), Color::rgb(0, 146, 159)),
+        SettingsTab::System => (Color::rgb(141, 157, 182), Color::rgb(81, 92, 115)),
+    };
+    glass::gradient(c, r, 6., top, bottom);
+    let white = Color::rgb(255, 255, 255);
+    stroke_rounded_rect(c, r, 6., 1., white.with_alpha(50));
+    match tab {
+        SettingsTab::Displays => {
+            stroke_rounded_rect(c, Rect::new(r.x + 4, r.y + 5, 16, 12), 2., 1.6, white);
+            fill_rounded_rect(c, Rect::new(r.x + 8, r.y + 18, 8, 2), 1., white);
+        }
+        SettingsTab::Input => {
+            stroke_rounded_rect(c, Rect::new(r.x + 3, r.y + 6, 18, 13), 2., 1.4, white);
+            for dy in [9, 12] {
+                for dx in [6, 9, 12, 15] {
+                    c.fill_rect(Rect::new(r.x + dx, r.y + dy, 2, 1), white);
+                }
+            }
+            c.fill_rect(Rect::new(r.x + 8, r.y + 15, 8, 1), white);
+        }
+        SettingsTab::Network => draw_svg_icon(c, SvgIcon::Network, r.inset(2), white),
+        SettingsTab::Audio => draw_svg_icon(c, SvgIcon::Volume, r.inset(2), white),
+        SettingsTab::System => draw_svg_icon(c, SvgIcon::Settings, r.inset(2), white),
+    }
+}
+
 fn draw_card_frame(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
     fill_rounded_rect(canvas, Rect::new(rect.x, rect.y + 1, rect.w, rect.h), 16., th.shadow_ambient.with_alpha(15));
     fill_rounded_rect(canvas, rect, 16., th.surface_elevated);
@@ -3377,6 +3477,34 @@ mod tests {
         assert!(app.dark_theme());
         app.rollback_theme(Some(String::from("Session theme control revoked")));
         assert!(!app.dark_theme());
+    }
+
+    #[test]
+    fn category_targets_follow_the_sidebar_across_resize() {
+        let mut app = SettingsApp::new(false, DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        let mut snap = rich_snapshot();
+        snap.system.session_user = String::from("long-account-name-for-the-sidebar");
+        app.update_snapshot(snap);
+        for (w, h, sidebar) in [(560, 300, true), (559, 300, false), (559, 480, false), (560, 342, true), (1024, 720, true)] {
+            app.resize(w, h);
+            let mut buf = vec![0u32; (w * h) as usize];
+            for tab in SettingsTab::ALL {
+                app.set_tab(tab);
+                app.render(&mut buf);
+                verify_full_a11y_tree(&app);
+                assert_eq!(app.header_hits.tabs.len(), SettingsTab::ALL.len());
+                let r = app.header_hits.tabs[tab.index()];
+                if sidebar {
+                    assert!(r.right() <= app.body_rect.x);
+                } else {
+                    assert!(r.bottom() <= app.body_rect.y);
+                }
+                assert_eq!(app.tab_at(r.x + 1, r.y + 1), Some(tab));
+                let selected = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Tab && n.state_flags & STATE_SELECTED != 0).unwrap();
+                assert_eq!(selected.bounds, r);
+                assert_eq!(selected.name, tab.label());
+            }
+        }
     }
 
     #[test]
