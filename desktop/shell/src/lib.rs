@@ -297,6 +297,9 @@ mod tests {
         let file_results = m.prism_results();
         assert!(file_results.iter().any(|r| r.group == "Files" && r.title == "Notes.txt"));
 
+        m.prism_query = String::from("appear");
+        assert_eq!(m.prism_results()[0].title, "Appearance");
+
         m.prism_query = String::from("timezone");
         let tz_results = m.prism_results();
         assert!(tz_results.iter().any(|r| r.group == "Settings" && r.title == "Date & Time"));

@@ -1025,7 +1025,7 @@ impl TerminalState {
                         query.pop();
                     } else if let Some(c) = char::from_u32(ch)
                         && !c.is_control()
-                        && query.len() < 128
+                        && query.chars().count() < 128
                     {
                         query.push(c);
                     }
@@ -1630,23 +1630,8 @@ impl TerminalState {
         let labels: Vec<_> = (1..=self.tab_count).map(|i| format!("Shell {i}")).collect();
         let mut tabs: Vec<_> = labels.iter().map(String::as_str).collect();
         tabs.extend(["+", if self.search.is_some() { "Done" } else { "Find" }]);
-        let title = if let Some(query) = &self.search {
-            format!(
-                "Find   {}▏{}",
-                query,
-                if query.is_empty() {
-                    "Enter text"
-                } else if self.found.is_none() {
-                    "   No matches"
-                } else {
-                    "   Enter for next"
-                }
-            )
-        } else {
-            String::from("Terminal")
-        };
         let opts = WindowHeaderOpts {
-            title: &title,
+            title: "Terminal",
             badge: self.search.is_none().then_some(("Local session", true)),
             tabs: &tabs,
             active_tab: self.current_tab,
@@ -1658,6 +1643,36 @@ impl TerminalState {
         };
         let mut hdr_a11y = A11yTree::new();
         let mut hits = glass::header(canvas, atlas, th, header_rect, &opts, &mut hdr_a11y, SvgIcon::Terminal);
+        if let Some(query) = &self.search
+            && hits.minimize.x >= 180
+            && header_h >= 34
+        {
+            let field = Rect::new(120, 5, (hits.minimize.x - 132) as u32, 25);
+            let border = if focused { th.accent_primary } else { th.glass_border };
+            fill_rounded_rect(canvas, field, 12., th.surface_elevated);
+            stroke_rounded_rect(canvas, field, 12., 1., border);
+            let mut input = Rect::new(field.x + 11, field.y, field.w - 22, field.h);
+            if input.w >= 206 && !query.is_empty() {
+                let hint = if self.found.is_none() { "No matches" } else { "Enter for next" };
+                let end = Rect::new(input.right() - 84, input.y, 84, input.h);
+                glass::centered(canvas, atlas, end, 11, Weight::Medium, th.text_secondary, hint);
+                input.w -= 92;
+            }
+            let (w, h) = atlas.measure_text(FontFamily::Sans, 13, Weight::Regular, query);
+            let x = input.x - (w + 3).saturating_sub(input.w) as i32;
+            let mut clip = canvas.with_clip(input);
+            let (text, ink) = if query.is_empty() { ("Find in scrollback", th.text_secondary) } else { (query.as_str(), th.text_primary) };
+            draw_text(&mut clip, atlas, x, input.y + (input.h as i32 - h as i32) / 2, FontFamily::Sans, 13, Weight::Regular, ink, text);
+            if focused {
+                clip.fill_rect(Rect::new(x + w as i32, input.y + 5, 2, 15), th.accent_primary);
+            }
+            let panel = hdr_a11y.nodes()[0].id;
+            hdr_a11y.push(A11yNode::new(panel, Role::TextInput, "Find in scrollback", query.as_str(), field).with_state(if focused {
+                STATE_FOCUSED
+            } else {
+                0
+            }));
+        }
         self.header_hits = hits.clone();
 
         // 3. Use opaque paper for predictable output contrast in either appearance.
@@ -1878,7 +1893,7 @@ impl TerminalState {
         if !pane_rect.is_empty() {
             a11y.push(
                 A11yNode::new(win_id, Role::Terminal, "Terminal Output", self.a11y_terminal_summary(), pane_rect)
-                    .with_state(if focused { STATE_FOCUSED } else { 0 })
+                    .with_state(if focused && self.search.is_none() { STATE_FOCUSED } else { 0 })
                     .with_actions(ACTION_FOCUS | ACTION_SCROLL_UP | ACTION_SCROLL_DOWN),
             );
         }
@@ -2031,6 +2046,29 @@ mod tests {
         assert!(term.scrollback().is_empty());
 
         assert_eq!(term.execute_line("exit", &mut prov), TerminalAction::RequestClose);
+    }
+
+    #[test]
+    fn find_in_scrollback_wraps_and_returns_focus_to_the_prompt() {
+        let mut term = TerminalState::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        let mut provider = MockTelemetry::healthy();
+        term.push_line("one MATCH", LineKind::Normal);
+        term.push_line("two match", LineKind::Normal);
+        term.handle_key(0x09, MOD_CTRL, 0, &mut provider);
+        term.paste_text("match");
+        let first = term.found.unwrap();
+        term.handle_key(0x28, 0, 0, &mut provider);
+        assert_eq!(term.found, Some(first + 1));
+        term.handle_key(0x28, 0, 0, &mut provider);
+        assert_eq!(term.found, Some(first));
+        let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        let mut atlas = GlyphAtlas::new();
+        let mut tree = A11yTree::new();
+        let mut canvas = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+        term.render(&mut canvas, &mut atlas, ThemeKind::DarkPrism, true, &mut tree);
+        assert!(tree.nodes().iter().any(|n| n.role == Role::TextInput && n.value == "match" && n.state_flags & STATE_FOCUSED != 0));
+        term.handle_key(0x29, 0, 0, &mut provider);
+        assert!(term.search.is_none() && term.found.is_none());
     }
 
     #[test]

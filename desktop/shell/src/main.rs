@@ -652,13 +652,21 @@ impl ShellAppState {
                     self.dock_view.launch(target.split(':').next().unwrap_or(&target), silica_rt::clock().now());
                     self.dirty_dock = true;
                 }
-                if let Some(page) = target.strip_prefix("settings:") {
+                // Activation delivers arguments to an existing app. Only the
+                // shell can bring its window back in front of the desktop.
+                let launched = if let Some(page) = target.strip_prefix("settings:") {
                     let args = [page];
-                    let _ = self.sess.launch_with_args("settings", Array::new(&args));
+                    self.sess.launch_with_args("settings", Array::new(&args)).ok().map(|_| "settings")
                 } else if let Some(rel) = target.strip_prefix("open:") {
                     self.open_home_file(rel);
+                    None
                 } else {
-                    let _ = self.sess.launch(&target);
+                    self.sess.launch(&target).ok().map(|_| target.as_str())
+                };
+                if let Some(app) = launched
+                    && let Some(w) = self.model.windows.iter().find(|w| w.app_id == app)
+                {
+                    let _ = self.comp.control_window(w.surface_id, WindowAction::Focus);
                 }
                 self.refresh_windows();
             }

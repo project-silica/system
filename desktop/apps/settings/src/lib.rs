@@ -104,6 +104,18 @@ impl SettingsTab {
         Self::Updates,
         Self::Storage,
     ];
+    /// The indices used for launch arguments and hit testing are stable.
+    /// Keyboard traversal follows the visible rows instead.
+    const SIDEBAR: [Self; Self::ALL.len()] = {
+        let mut tabs = Self::ALL;
+        let mut i = 0;
+        while i < tabs.len() {
+            let tab = Self::ALL[i];
+            tabs[pages::position(tab) as usize] = tab;
+            i += 1;
+        }
+        tabs
+    };
     pub const fn from_index(idx: usize) -> Option<Self> {
         if idx < Self::ALL.len() { Some(Self::ALL[idx]) } else { None }
     }
@@ -124,10 +136,10 @@ impl SettingsTab {
         TAB_LABELS[self.index()]
     }
     pub const fn next(self) -> Self {
-        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+        Self::SIDEBAR[(pages::position(self) as usize + 1) % Self::SIDEBAR.len()]
     }
     pub const fn prev(self) -> Self {
-        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+        Self::SIDEBAR[(pages::position(self) as usize + Self::SIDEBAR.len() - 1) % Self::SIDEBAR.len()]
     }
 }
 
@@ -530,9 +542,7 @@ impl SettingsApp {
         self.mute_btn.cancel();
         self.vol_dec_btn.cancel();
         self.vol_inc_btn.cancel();
-        if let Some(fc) = self.focused_control
-            && !matches!(fc, ControlTarget::Tab(_))
-        {
+        if self.focused_control.is_some() {
             self.focused_control = Some(ControlTarget::Tab(tab));
         }
         self.rebuild_default_focus_order();
@@ -1322,7 +1332,7 @@ impl SettingsApp {
 
     fn rebuild_default_focus_order(&mut self) {
         self.focus_order.clear();
-        for tab in SettingsTab::ALL {
+        for tab in SettingsTab::SIDEBAR {
             self.focus_order.push(ControlTarget::Tab(tab));
         }
         match self.tab {
@@ -3640,7 +3650,8 @@ mod tests {
             let mut app = SettingsApp::new(false, w, h);
             app.update_snapshot(rich_snapshot());
 
-            for expected in SettingsTab::ALL.into_iter().cycle().skip(1).take(SettingsTab::ALL.len()) {
+            app.set_tab(SettingsTab::Appearance);
+            for expected in SettingsTab::SIDEBAR.into_iter().cycle().skip(1).take(SettingsTab::ALL.len()) {
                 let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
                 assert!(out.needs_redraw);
                 assert_eq!(app.active_tab(), expected);
@@ -3649,7 +3660,7 @@ mod tests {
             }
             let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, repeat: false, mods: MOD_CTRL | MOD_SHIFT, ch: 0 });
             assert!(out.needs_redraw);
-            assert_eq!(app.active_tab(), SettingsTab::Storage);
+            assert_eq!(app.active_tab(), SettingsTab::System);
         }
     }
 }
