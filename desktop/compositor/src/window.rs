@@ -214,6 +214,16 @@ impl Configure {
     }
 }
 
+/// Client IME text-input anchor and surrounding context (`Surface::set_text_input @21`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextInputState {
+    pub enabled: bool,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub cursor_h: u32,
+    pub surrounding: String,
+}
+
 /// Single authoritative compositor record for one client surface.
 #[derive(Clone, Debug)]
 pub struct WindowState {
@@ -257,6 +267,8 @@ pub struct WindowState {
     pub pending_frame_done: bool,
     pub scale_pct: u32,
     pub pending_close: bool,
+    /// IME text-input cursor anchor and surrounding context (`Surface::set_text_input`).
+    pub text_input: TextInputState,
 }
 
 /// Chrome hit rectangles along a window's top 36 px header strip.
@@ -316,6 +328,7 @@ impl WindowState {
             pending_frame_done: false,
             scale_pct: scale_pct.max(100),
             pending_close: false,
+            text_input: TextInputState::default(),
         }
     }
 

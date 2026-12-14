@@ -43,11 +43,18 @@ pub const MAX_BIN_LEN: usize = 256;
 /// Maximum length of a sandboxed directory grant name (`dir:<name>:r|rw`).
 pub const MAX_DIR_NAME_LEN: usize = 32;
 
+/// Maximum length of `description` in bytes.
+pub const MAX_DESCRIPTION_LEN: usize = 160;
+/// Maximum number of `categories` entries.
+pub const MAX_CATEGORIES: usize = 8;
+/// Maximum number of `handles` MIME patterns.
+pub const MAX_HANDLES: usize = 16;
+
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `ui`
 /// (`silica.ui.Compositor`, app-badged identity grant).
 pub const SLOT_COMPOSITOR: u64 = 0;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `session:observe`
-/// or `session:control` (`silica.session.Manager`).
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `session:observe`,
+/// `session:launch`, or `session:control` (`silica.session.Manager`).
 pub const SLOT_SESSION: u64 = 1;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `audio:play`
 /// or `audio:control` (`silica.audio.Mixer`).
@@ -56,7 +63,7 @@ pub const SLOT_AUDIO: u64 = 2;
 /// (`silica.net.Dns:lookup`).
 pub const SLOT_DNS: u64 = 3;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `net:tcp`
-/// (`silica.net.Tcp:connect`) or `net:observe` (`silica.net.Tcp:observe`).
+/// (`silica.net.Tcp:connect`) or `net:observe` / `net:control` (`silica.net.Tcp`).
 pub const SLOT_TCP: u64 = 4;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `bundle:ro`
 /// (read-only `silica.fs.Directory` rooted at this app's immutable `pkgstore` bundle).
@@ -76,9 +83,18 @@ pub const SLOT_SYSTEM: u64 = 9;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `slots:read`
 /// (`silica.system.Slots:read`).
 pub const SLOT_SLOTS: u64 = 10;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `notify`
+/// (`silica.ui.Notifications:notify`).
+pub const SLOT_NOTIFY: u64 = 11;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `picker`
+/// (`silica.session.Picker:open+save`).
+pub const SLOT_PICKER: u64 = 12;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for single-instance
+/// `silica.app.Activation` receiver endpoint minted by `sessiond`.
+pub const SLOT_ACTIVATION: u64 = 13;
 /// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
 /// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
-pub const SLOT_FIRST_DIR: u64 = 11;
+pub const SLOT_FIRST_DIR: u64 = 14;
 
 /// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +180,14 @@ pub enum AppCap {
     SlotsRead,
     /// `session:control` -> `silica.session.Manager:observe+control` (system bundle policy only).
     SessionControl,
+    /// `session:launch` -> `silica.session.Manager:launch` (open documents / launch apps without session control).
+    SessionLaunch,
+    /// `notify` -> `silica.ui.Notifications:notify`.
+    Notify,
+    /// `picker` -> `silica.session.Picker:open+save` (trusted powerbox file picker).
+    Picker,
+    /// `net:control` -> `silica.net.Tcp:observe+control` (system bundle policy only; Settings network config).
+    NetControl,
 }
 
 impl AppCap {
@@ -178,6 +202,7 @@ impl AppCap {
                 | Self::DeviceList
                 | Self::AudioControl
                 | Self::NetObserve
+                | Self::NetControl
                 | Self::SystemObserve
                 | Self::SlotsRead
                 | Self::SessionControl
@@ -198,6 +223,9 @@ impl AppCap {
         let parsed = match spec {
             "ui" => Ok(Self::Ui),
             "session:observe" => Ok(Self::SessionObserve),
+            "session:launch" | "launch" => Ok(Self::SessionLaunch),
+            "notify" => Ok(Self::Notify),
+            "picker" => Ok(Self::Picker),
             "audio:play" => Ok(Self::AudioPlay),
             "net:dns" => Ok(Self::NetDns),
             "net:tcp" => Ok(Self::NetTcp),
@@ -208,6 +236,7 @@ impl AppCap {
             "device:list" => Ok(Self::DeviceList),
             "audio:control" => Ok(Self::AudioControl),
             "net:observe" => Ok(Self::NetObserve),
+            "net:control" => Ok(Self::NetControl),
             "system:observe" => Ok(Self::SystemObserve),
             "slots:read" => Ok(Self::SlotsRead),
             "session:control" => Ok(Self::SessionControl),
@@ -255,9 +284,13 @@ impl AppCap {
             Self::DeviceList => String::from("device:list"),
             Self::AudioControl => String::from("audio:control"),
             Self::NetObserve => String::from("net:observe"),
+            Self::NetControl => String::from("net:control"),
             Self::SystemObserve => String::from("system:observe"),
             Self::SlotsRead => String::from("slots:read"),
             Self::SessionControl => String::from("session:control"),
+            Self::SessionLaunch => String::from("session:launch"),
+            Self::Notify => String::from("notify"),
+            Self::Picker => String::from("picker"),
         }
     }
 
@@ -268,6 +301,9 @@ impl AppCap {
             Self::Ui => String::from("Window"),
             Self::SessionObserve => String::from("Session status"),
             Self::SessionControl => String::from("Session settings"),
+            Self::SessionLaunch => String::from("Open other apps"),
+            Self::Notify => String::from("Notifications"),
+            Self::Picker => String::from("Choose files"),
             Self::AudioPlay => String::from("Audio playback"),
             Self::AudioControl => String::from("Audio settings"),
             Self::Dir { name, write: true } => format!("Folder {name} (read/write)"),
@@ -275,6 +311,7 @@ impl AppCap {
             Self::NetDns => String::from("DNS lookup"),
             Self::NetTcp => String::from("Outbound network"),
             Self::NetObserve => String::from("Network status"),
+            Self::NetControl => String::from("Network settings"),
             Self::BundleRo => String::from("App bundle (read-only)"),
             Self::Home { write: true } => String::from("Your files"),
             Self::Home { write: false } => String::from("Your files (read-only)"),
@@ -289,16 +326,19 @@ impl AppCap {
     fn conflicts_with(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Dir { name: a, .. }, Self::Dir { name: b, .. }) => a == b,
-            (Self::SessionObserve | Self::SessionControl, Self::SessionObserve | Self::SessionControl) => true,
+            (
+                Self::SessionObserve | Self::SessionControl | Self::SessionLaunch,
+                Self::SessionObserve | Self::SessionControl | Self::SessionLaunch,
+            ) => true,
             (Self::AudioPlay | Self::AudioControl, Self::AudioPlay | Self::AudioControl) => true,
-            (Self::NetTcp | Self::NetObserve, Self::NetTcp | Self::NetObserve) => true,
+            (Self::NetTcp | Self::NetObserve | Self::NetControl, Self::NetTcp | Self::NetObserve | Self::NetControl) => true,
             (Self::Home { .. }, Self::Home { .. }) => true,
             _ => self == other,
         }
     }
 }
 
-/// Validated declarative application manifest parsed from `silica-app.toml`.
+/// Validated declarative application manifest parsed from `silica-app.toml` (v2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppManifest {
     /// Canonical lowercase application identifier (`[a-z0-9-]`, 1..=32 chars).
@@ -309,10 +349,22 @@ pub struct AppManifest {
     pub bin: String,
     /// Application version string (ASCII graphic, 1..=16 chars).
     pub version: String,
-    /// Bounded memory budget exponent (`20..=25`, default `24` = 16 MiB).
+    /// Bounded memory budget exponent (`20..=30`, default `24` = 16 MiB).
     pub memory_bits: u8,
     /// Explicit allowlisted capability grants requested by the application.
     pub caps: Vec<AppCap>,
+    /// Optional relative path to a PNG icon asset inside the bundle (v2).
+    pub icon: Option<String>,
+    /// Optional plain-language description shown in Command Prism & About (v2).
+    pub description: String,
+    /// Optional categories (e.g. `["Utilities", "Productivity"]`) (v2).
+    pub categories: Vec<String>,
+    /// MIME types or wildcards handled by this app (`text/plain`, `text/*`, `inode/directory`) (v2).
+    pub handles: Vec<String>,
+    /// Whether re-launching activates the existing instance via `silica.app.Activation` (default `true`) (v2).
+    pub single_instance: bool,
+    /// Optional default floating window `(width, height)` in logical pixels (v2).
+    pub default_size: Option<(u32, u32)>,
 }
 
 impl AppManifest {
@@ -355,7 +407,14 @@ impl AppManifest {
         let mut version: Option<String> = None;
         let mut memory_bits: Option<u8> = None;
         let mut caps: Option<Vec<AppCap>> = None;
+        let mut icon: Option<String> = None;
+        let mut description: Option<String> = None;
+        let mut categories: Option<Vec<String>> = None;
+        let mut handles: Vec<String> = Vec::new();
+        let mut single_instance: Option<bool> = None;
+        let mut default_size: Option<(u32, u32)> = None;
         let mut saw_app_section = false;
+        let mut in_handles_table = false;
 
         let lines: Vec<&str> = input.lines().collect();
         let mut idx = 0usize;
@@ -369,6 +428,11 @@ impl AppManifest {
             if line.starts_with('[') {
                 if line == "[app]" && !saw_app_section {
                     saw_app_section = true;
+                    in_handles_table = false;
+                    continue;
+                }
+                if line == "[[handles]]" {
+                    in_handles_table = true;
                     continue;
                 }
                 return Err(AppManifestError::Syntax);
@@ -378,6 +442,32 @@ impl AppManifest {
             };
             let key = raw_key.trim();
             let val = raw_val.trim();
+            if in_handles_table {
+                match key {
+                    "mime" | "type" => {
+                        let s = parse_toml_string(val)?;
+                        if s.is_empty() || s.len() > 64 || handles.len() >= MAX_HANDLES {
+                            return Err(AppManifestError::Syntax);
+                        }
+                        if !handles.contains(&s) {
+                            handles.push(s);
+                        }
+                    }
+                    "types" => {
+                        let items = parse_toml_string_array(val)?;
+                        for s in items {
+                            if s.is_empty() || s.len() > 64 || handles.len() >= MAX_HANDLES {
+                                return Err(AppManifestError::Syntax);
+                            }
+                            if !handles.contains(&s) {
+                                handles.push(s);
+                            }
+                        }
+                    }
+                    _ => return Err(AppManifestError::Syntax),
+                }
+                continue;
+            }
             match key {
                 "id" => {
                     if id.is_some() {
@@ -450,6 +540,68 @@ impl AppManifest {
                     }
                     caps = Some(parsed);
                 }
+                "icon" => {
+                    if icon.is_some() {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    let s = parse_toml_string(val)?;
+                    validate_bin(&s)?;
+                    icon = Some(s);
+                }
+                "description" => {
+                    if description.is_some() {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    let s = parse_toml_string(val)?;
+                    if s.len() > MAX_DESCRIPTION_LEN || s.chars().any(char::is_control) {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    description = Some(s);
+                }
+                "categories" => {
+                    if categories.is_some() {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    let items = parse_toml_string_array(val)?;
+                    if items.len() > MAX_CATEGORIES || items.iter().any(|s| s.is_empty() || s.len() > 32) {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    categories = Some(items);
+                }
+                "handles" => {
+                    let items = parse_toml_string_array(val)?;
+                    for s in items {
+                        if s.is_empty() || s.len() > 64 || handles.len() >= MAX_HANDLES {
+                            return Err(AppManifestError::Syntax);
+                        }
+                        if !handles.contains(&s) {
+                            handles.push(s);
+                        }
+                    }
+                }
+                "single_instance" => {
+                    if single_instance.is_some() {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    single_instance = Some(match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(AppManifestError::Syntax),
+                    });
+                }
+                "default_size" => {
+                    if default_size.is_some() {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    let inner = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')).ok_or(AppManifestError::Syntax)?;
+                    let mut parts = inner.split(',').map(str::trim);
+                    let w: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or(AppManifestError::Syntax)?;
+                    let h: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or(AppManifestError::Syntax)?;
+                    if parts.next().is_some() || !(240..=3840).contains(&w) || !(160..=2160).contains(&h) {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    default_size = Some((w, h));
+                }
                 _ => return Err(AppManifestError::Syntax),
             }
         }
@@ -461,7 +613,33 @@ impl AppManifest {
         let memory_bits = memory_bits.unwrap_or(DEFAULT_MEMORY_BITS);
         let caps = caps.unwrap_or_default();
 
-        Ok(Self { id, name, bin, version, memory_bits, caps })
+        Ok(Self {
+            id,
+            name,
+            bin,
+            version,
+            memory_bits,
+            caps,
+            icon,
+            description: description.unwrap_or_default(),
+            categories: categories.unwrap_or_default(),
+            handles,
+            single_instance: single_instance.unwrap_or(true),
+            default_size,
+        })
+    }
+
+    /// Whether this application's `handles` list matches `mime` (exact or `prefix/*` wildcard).
+    pub fn handles_mime(&self, mime: &str) -> bool {
+        self.handles.iter().any(|pat| {
+            if pat == "*" || pat == "*/*" || pat == mime {
+                true
+            } else if let Some(prefix) = pat.strip_suffix("/*") {
+                mime.starts_with(prefix) && mime.as_bytes().get(prefix.len()) == Some(&b'/')
+            } else {
+                false
+            }
+        })
     }
 
     /// Serialize this manifest into canonical `silica-app.toml` text.
@@ -486,6 +664,42 @@ impl AppManifest {
             out.push('"');
         }
         out.push_str("]\n");
+        if let Some(ref ic) = self.icon {
+            out.push_str(&format!("icon = \"{}\"\n", escape_toml(ic)));
+        }
+        if !self.description.is_empty() {
+            out.push_str(&format!("description = \"{}\"\n", escape_toml(&self.description)));
+        }
+        if !self.categories.is_empty() {
+            out.push_str("categories = [");
+            for (i, c) in self.categories.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('"');
+                out.push_str(&escape_toml(c));
+                out.push('"');
+            }
+            out.push_str("]\n");
+        }
+        if !self.handles.is_empty() {
+            out.push_str("handles = [");
+            for (i, h) in self.handles.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('"');
+                out.push_str(&escape_toml(h));
+                out.push('"');
+            }
+            out.push_str("]\n");
+        }
+        if !self.single_instance {
+            out.push_str("single_instance = false\n");
+        }
+        if let Some((w, h)) = self.default_size {
+            out.push_str(&format!("default_size = [{w}, {h}]\n"));
+        }
         out
     }
 
@@ -510,11 +724,15 @@ impl AppManifest {
             AppCap::Ui => self.has_cap(&AppCap::Ui).then_some(SLOT_COMPOSITOR),
             AppCap::SessionObserve => self.has_cap(&AppCap::SessionObserve).then_some(SLOT_SESSION),
             AppCap::SessionControl => self.has_cap(&AppCap::SessionControl).then_some(SLOT_SESSION),
+            AppCap::SessionLaunch => self.has_cap(&AppCap::SessionLaunch).then_some(SLOT_SESSION),
+            AppCap::Notify => self.has_cap(&AppCap::Notify).then_some(SLOT_NOTIFY),
+            AppCap::Picker => self.has_cap(&AppCap::Picker).then_some(SLOT_PICKER),
             AppCap::AudioPlay => self.has_cap(&AppCap::AudioPlay).then_some(SLOT_AUDIO),
             AppCap::AudioControl => self.has_cap(&AppCap::AudioControl).then_some(SLOT_AUDIO),
             AppCap::NetDns => self.has_cap(&AppCap::NetDns).then_some(SLOT_DNS),
             AppCap::NetTcp => self.has_cap(&AppCap::NetTcp).then_some(SLOT_TCP),
             AppCap::NetObserve => self.has_cap(&AppCap::NetObserve).then_some(SLOT_TCP),
+            AppCap::NetControl => self.has_cap(&AppCap::NetControl).then_some(SLOT_TCP),
             AppCap::BundleRo => self.has_cap(&AppCap::BundleRo).then_some(SLOT_BUNDLE),
             AppCap::Home { write } => self.has_cap(&AppCap::Home { write: *write }).then_some(SLOT_HOME),
             AppCap::Volumes => self.has_cap(&AppCap::Volumes).then_some(SLOT_VOLUMES),
@@ -909,11 +1127,15 @@ caps = [
         assert_eq!(AppCap::Ui.scope_label(), "Window");
         assert_eq!(AppCap::SessionObserve.scope_label(), "Session status");
         assert_eq!(AppCap::SessionControl.scope_label(), "Session settings");
+        assert_eq!(AppCap::SessionLaunch.scope_label(), "Open other apps");
         assert_eq!(AppCap::AudioPlay.scope_label(), "Audio playback");
         assert_eq!(AppCap::AudioControl.scope_label(), "Audio settings");
         assert_eq!(AppCap::NetDns.scope_label(), "DNS lookup");
         assert_eq!(AppCap::NetTcp.scope_label(), "Outbound network");
         assert_eq!(AppCap::NetObserve.scope_label(), "Network status");
+        assert_eq!(AppCap::NetControl.scope_label(), "Network settings");
+        assert_eq!(AppCap::Notify.scope_label(), "Notifications");
+        assert_eq!(AppCap::Picker.scope_label(), "Choose files");
         assert_eq!(AppCap::BundleRo.scope_label(), "App bundle (read-only)");
         assert_eq!(AppCap::Home { write: true }.scope_label(), "Your files");
         assert_eq!(AppCap::Home { write: false }.scope_label(), "Your files (read-only)");
@@ -923,5 +1145,47 @@ caps = [
         assert_eq!(AppCap::SlotsRead.scope_label(), "System updates");
         assert_eq!(AppCap::Dir { name: String::from("notes"), write: true }.scope_label(), "Folder notes (read/write)");
         assert_eq!(AppCap::Dir { name: String::from("assets"), write: false }.scope_label(), "Folder assets (read-only)");
+    }
+
+    #[test]
+    fn v2_manifest_metadata_handles_and_caps_round_trip() {
+        let toml = r#"
+[app]
+id = "text"
+name = "Text"
+version = "1.0.0"
+bin = "bin/text"
+icon = "icons/text.png"
+description = "Plain text editor"
+categories = ["Utilities", "Productivity"]
+handles = ["text/*", "application/json"]
+single_instance = false
+default_size = [760, 520]
+caps = ["ui", "notify", "picker", "session:launch"]
+"#;
+        let m = AppManifest::parse(toml).expect("v2 manifest parses");
+        assert_eq!(m.icon.as_deref(), Some("icons/text.png"));
+        assert_eq!(m.description, "Plain text editor");
+        assert_eq!(m.categories, ["Utilities", "Productivity"]);
+        assert_eq!(m.handles, ["text/*", "application/json"]);
+        assert!(!m.single_instance);
+        assert_eq!(m.default_size, Some((760, 520)));
+        assert!(m.handles_mime("text/plain"));
+        assert!(m.handles_mime("text/markdown"));
+        assert!(m.handles_mime("application/json"));
+        assert!(!m.handles_mime("image/png"));
+        assert!(m.has_cap(&AppCap::Notify));
+        assert!(m.has_cap(&AppCap::Picker));
+        assert!(m.has_cap(&AppCap::SessionLaunch));
+
+        let round = AppManifest::parse(&m.to_toml()).expect("v2 to_toml round-trips");
+        assert_eq!(round, m);
+
+        // `net:control` is built-in-only: rejected for third-party manifests, accepted for built-ins.
+        let builtin_toml =
+            "id = \"settings\"\nname = \"Settings\"\nversion = \"1\"\nbin = \"bin/settings\"\ncaps = [\"ui\", \"net:control\"]\n";
+        assert_eq!(AppManifest::parse(builtin_toml), Err(AppManifestError::ForbiddenCap(String::from("net:control"))));
+        let b = AppManifest::parse_with_policy(builtin_toml, true).expect("builtin allows net:control");
+        assert!(b.has_cap(&AppCap::NetControl));
     }
 }

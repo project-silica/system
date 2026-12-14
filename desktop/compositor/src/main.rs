@@ -13,11 +13,11 @@
 
 use ::compositor::buffers::SurfaceBuffers;
 use ::compositor::{
-    AppIdentities, CompositorCore, EVENT_RING_CAPACITY, GrantError, MAX_CLIENT_REGIONS, MAX_INSTALLED_APPS, MAX_OUTPUTS, MAX_SURFACES,
-    MaterialRegionSpec, OutputGeometry, OwnedGrant, OwnedInstalledApp, OwnedTelemetry, cursor_hotspot, render_hw_cursor_shape_rgba,
-    theme_to_wire, wire_to_material_kind, wire_to_theme,
+    AppIdentities, CompositorCore, EVENT_RING_CAPACITY, GrantError, MAX_CLIENT_REGIONS, MAX_CLIPBOARD_OFFER_BYTES, MAX_OUTPUTS,
+    MAX_SURFACES, MaterialRegionSpec, OutputGeometry, cursor_hotspot, render_hw_cursor_shape_rgba, theme_to_wire, wire_to_material_kind,
+    wire_to_theme,
 };
-use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, refusal, status_reply};
+use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, encode_error_reply, refusal, status_reply};
 use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
 use silica_protocols::device::manager;
 use silica_protocols::display::device::{self as display_dev, Format, Rect as DisplayRect};
@@ -27,16 +27,17 @@ use silica_protocols::scope;
 use silica_protocols::ui::MAX_SURFACE_DIM;
 use silica_protocols::ui::a11y::{self, Action as A11yAction, Error as A11yError, PerformReply, SnapshotReply, SnapshotRequest};
 use silica_protocols::ui::compositor::{
-    self as comp_proto, Anchor, AppGrantReply, CapGrantInfo, CaptureFrameReply, CreatePanelReply, CreatePopupReply, CreateWindowReply,
-    DisplayInfo, DisplaysReply, Error as CompError, InjectInputReply, InstalledAppInfo, OpenA11yReply, PollAudioActionReply,
-    PollShellActionReply, SetAccentReply, SetInstalledAppsReply, SetLockedReply, SetTelemetryReply, SetThemeReply, SettledReply,
-    Stats as WireStats, StatsReply, SurfaceRole, Telemetry as WireTelemetry, Theme as WireTheme, WatchSettledReply,
+    self as comp_proto, Anchor, AppGrantReply, CaptureFrameReply, ControlWindowReply, CreatePanelReply, CreatePopupReply,
+    CreateWindowReply, DisplayInfo, DisplaysReply, Error as CompError, InjectInputReply, OpenA11yReply, PollHotkeyReply, SetAccentReply,
+    SetKeyboardLayoutReply, SetLockedReply, SetReduceTransparencyReply, SetThemeReply, SettledReply, Stats as WireStats, StatsReply,
+    SurfaceRole, Theme as WireTheme, WatchSettledReply, WatchWindowsReply, WindowAction, WindowInfo, WindowsReply, WindowsRequest,
 };
 use silica_protocols::ui::events::{EVENT_RING_VERSION, RECORD_SIZE as UI_EVENT_RECORD_SIZE, STATE_SLOT_OFFSET, STATE_SLOT_WORDS, UiEvent};
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachBackReply, AttachReply, ClipboardGetReply, ClipboardSetReply, Cursor, Error as SurfError,
-    MaterialRegion as SurfMaterialRegion, PresentReply, Rect as SurfRect, RequestActionReply, SetA11yTreeReply, SetCursorReply,
-    SetRegionsReply, SetWindowTitleReply, Tile,
+    self, AckConfigureReply, AttachBackReply, AttachReply, ClipboardGetReply, ClipboardOfferReply, ClipboardReadReply, ClipboardSetReply,
+    ClipboardTypesReply, ClipboardTypesRequest, Cursor, Error as SurfError, MaterialRegion as SurfMaterialRegion, PresentReply,
+    Rect as SurfRect, RequestActionReply, SetA11yTreeReply, SetCursorReply, SetRegionsReply, SetTextInputReply, SetWindowTitleReply,
+    StartDragReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -278,11 +279,12 @@ struct CompositorService {
     surfaces: Vec<SurfaceRuntime>,
     /// Active surface ID during a `silica.ui.Surface` dispatch.
     active_surface_id: u32,
-    /// Optional notification armed by `sessiond` via `poll_shell_action`.
-    shell_action_wake: Option<Handle>,
+    /// Notification armed by `poll_hotkey @24` to wake the desktop shell on global hotkeys.
+    hotkey_wake: Option<Handle>,
+    /// Watchers registered via `watch_windows @21` (signaled on window/focus/title/tile/theme/lock changes).
+    window_watchers: Vec<(u64, Handle)>,
     /// Reusable reply buffers borrowed by `Compositor::Server` methods.
     idl_displays: Vec<DisplayInfo>,
-    idl_launch_app: String,
     /// Whether display recovery is in progress after a driver death notice.
     pending_display_recovery: bool,
     /// Badge of the `silica.ui.Compositor` call being dispatched.
@@ -310,9 +312,9 @@ impl CompositorService {
             inputs: Vec::new(),
             surfaces: Vec::new(),
             active_surface_id: 0,
-            shell_action_wake: None,
+            hotkey_wake: None,
+            window_watchers: Vec::new(),
             idl_displays: Vec::new(),
-            idl_launch_app: String::new(),
             pending_display_recovery: false,
             active_badge: 0,
             active_app: None,
@@ -718,7 +720,7 @@ impl CompositorService {
                                     cursor_touched = true;
                                 }
                                 InputEvent::Button { code, down } => {
-                                    let _ = self.core.handle_pointer_button(code, down, now_ns);
+                                    self.core.handle_pointer_button(code, down, now_ns);
                                     cursor_touched = true;
                                 }
                                 InputEvent::Wheel { dx, dy } => {
@@ -827,13 +829,20 @@ impl CompositorService {
         }
     }
 
-    /// Wake `sessiond` if a shell action is queued and a wakeup notification is armed.
+    /// Wake the desktop shell if a global hotkey is queued or open windows changed.
     fn notify_shell_if_pending(&mut self) {
-        if self.core.has_pending_shell_action()
-            && let Some(wake) = &self.shell_action_wake
+        if self.core.has_pending_hotkey()
+            && let Some(wake) = &self.hotkey_wake
             && sys::signal(wake.cap()).is_err()
         {
-            self.shell_action_wake = None;
+            self.hotkey_wake = None;
+        }
+        self.notify_window_watchers();
+    }
+
+    fn notify_window_watchers(&mut self) {
+        if self.core.take_windows_changed() {
+            self.window_watchers.retain(|(_, note)| sys::signal(note.cap()).is_ok());
         }
     }
 
@@ -864,7 +873,6 @@ impl CompositorService {
         }
 
         let start_ns = silica_rt::clock().now();
-        self.core.set_uptime_secs(start_ns / 1_000_000_000);
         let mut transport_failed = false;
 
         if let Some(disp) = &mut self.display {
@@ -918,6 +926,7 @@ impl CompositorService {
             self.core.mark_composited();
             self.signal_settled();
         }
+        self.notify_window_watchers();
     }
 
     /// Signal every `watch_settled` waiter once every window on screen shows
@@ -948,12 +957,75 @@ impl CompositorService {
         }
     }
 
+    fn answer_windows(
+        &mut self,
+        caller: Caller,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut [u8],
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        if !caller.has(scope::COMPOSITOR_SHELL) {
+            return status_reply(reply, reply_caps, WindowsRequest::ORDINAL, comp_proto::VERSION, Status::PermissionDenied);
+        }
+        if let Err(e) = WindowsRequest::decode_message(request, caps) {
+            return status_reply(reply, reply_caps, WindowsRequest::ORDINAL, comp_proto::VERSION, refusal(e));
+        }
+        self.reap_revoked_surfaces();
+        let list: Vec<WindowInfo<'_>> = self
+            .core
+            .windows()
+            .iter()
+            .rev()
+            .filter(|w| !w.phase.is_dead() && matches!(w.role, SurfaceRole::Normal | SurfaceRole::Dialog))
+            .map(|w| WindowInfo {
+                surface_id: w.id,
+                app_id: w.app_id.as_str(),
+                title: w.title.as_str(),
+                focused: w.focused,
+                minimized: w.tile == Tile::Minimized,
+                tile: w.tile.raw(),
+                x: w.rect.x,
+                y: w.rect.y,
+                width: w.rect.w,
+                height: w.rect.h,
+            })
+            .collect();
+        let rep = WindowsReply { windows: Array::new(&list) };
+        rep.encode_message(reply, reply_caps)
+            .unwrap_or_else(|_| status_reply(reply, reply_caps, WindowsRequest::ORDINAL, comp_proto::VERSION, Status::ReplyTooLarge))
+    }
+
+    fn answer_clipboard_types(
+        &mut self,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut [u8],
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        if let Err(e) = ClipboardTypesRequest::decode_message(request, caps) {
+            return status_reply(reply, reply_caps, ClipboardTypesRequest::ORDINAL, surface::VERSION, refusal(e));
+        }
+        let sid = self.active_surface_id;
+        match self.core.clipboard_types(sid) {
+            Ok(types) => {
+                let refs: Vec<&str> = types.iter().map(String::as_str).collect();
+                let rep = ClipboardTypesReply { mime_types: Array::new(&refs) };
+                rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
+                    status_reply(reply, reply_caps, ClipboardTypesRequest::ORDINAL, surface::VERSION, Status::ReplyTooLarge)
+                })
+            }
+            Err(e) => encode_error_reply(reply, reply_caps, ClipboardTypesRequest::ORDINAL, surface::VERSION, &e).unwrap_or(0),
+        }
+    }
+
     /// Clean shutdown on `silica_rt::END`.
     fn shutdown(&mut self) -> ! {
         self.surfaces.clear();
         self.inputs.clear();
         self.display = None;
-        self.shell_action_wake = None;
+        self.hotkey_wake = None;
+        self.window_watchers.clear();
         silica_rt::exit(0)
     }
 }
@@ -1188,34 +1260,6 @@ impl comp_proto::Server<Handle> for CompositorService {
         Ok(SetThemeReply {})
     }
 
-    fn set_telemetry<'a>(
-        &'a mut self,
-        telemetry: WireTelemetry<'a>,
-        grants: Array<'a, CapGrantInfo<'a>>,
-    ) -> Result<SetTelemetryReply, CompError> {
-        let owned_tel = OwnedTelemetry {
-            clock_hm: String::from(telemetry.clock_hm),
-            date_short: String::from(telemetry.date_short),
-            net_label: String::from(telemetry.net_label),
-            net_up: telemetry.net_up,
-            audio_pct: telemetry.audio_pct.min(100),
-            audio_muted: telemetry.audio_muted,
-            active_grants: telemetry.active_grants,
-        };
-        let mut owned_grants = Vec::new();
-        for g in grants.iter().take(64) {
-            owned_grants.push(OwnedGrant {
-                grant_id: g.grant_id,
-                app_name: String::from(g.app_name),
-                scope_label: String::from(g.scope_label),
-                revocable: g.revocable,
-            });
-        }
-        self.core.set_telemetry(owned_tel, owned_grants);
-        self.flush_outputs();
-        Ok(SetTelemetryReply {})
-    }
-
     fn set_locked(&mut self, locked: bool) -> Result<SetLockedReply, CompError> {
         self.core.set_locked(locked);
         self.flush_surface_events();
@@ -1288,22 +1332,6 @@ impl comp_proto::Server<Handle> for CompositorService {
         Ok(OpenA11yReply { a11y })
     }
 
-    fn poll_shell_action<'a>(&'a mut self, events: Option<Handle>) -> PollShellActionReply<'a> {
-        if let Some(note) = events
-            && matches!(sys::inspect_slot(slots::SPACE, note.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE))
-        {
-            self.shell_action_wake = Some(note);
-        }
-        let act = self.core.take_shell_action();
-        self.idl_launch_app = act.launch_app.unwrap_or_default();
-        PollShellActionReply {
-            launch_app: &self.idl_launch_app,
-            revoke_grant_id: act.revoke_grant_id.unwrap_or(0),
-            lock_requested: act.lock_requested,
-            toggle_theme: act.toggle_theme,
-        }
-    }
-
     fn inject_input(&mut self, kind: u32, code: u32, value_a: i32, value_b: i32) -> Result<InjectInputReply, CompError> {
         let now_ns = silica_rt::clock().now();
         let all_hw_cursor = self.all_outputs_hw_cursor();
@@ -1323,7 +1351,7 @@ impl comp_proto::Server<Handle> for CompositorService {
                 cursor_touched = true;
             }
             3 => {
-                let _ = self.core.handle_pointer_button(code as u16, value_a != 0, now_ns);
+                self.core.handle_pointer_button(code as u16, value_a != 0, now_ns);
                 cursor_touched = true;
             }
             4 => {
@@ -1351,21 +1379,6 @@ impl comp_proto::Server<Handle> for CompositorService {
         Ok(InjectInputReply {})
     }
 
-    fn poll_audio_action(&mut self) -> PollAudioActionReply {
-        let (volume_pct, mute_action) = self.core.take_audio_action();
-        PollAudioActionReply { volume_pct, mute_action }
-    }
-
-    fn set_installed_apps<'a>(&'a mut self, apps: Array<'a, InstalledAppInfo<'a>>) -> Result<SetInstalledAppsReply, CompError> {
-        let mut owned = Vec::new();
-        for a in apps.iter().take(MAX_INSTALLED_APPS) {
-            owned.push(OwnedInstalledApp { app_id: String::from(a.app_id), name: String::from(a.name), version: String::from(a.version) });
-        }
-        self.core.set_installed_apps(owned);
-        self.flush_outputs();
-        Ok(SetInstalledAppsReply {})
-    }
-
     fn settled(&mut self) -> SettledReply {
         SettledReply { unsettled: self.core.unsettled() }
     }
@@ -1378,9 +1391,55 @@ impl comp_proto::Server<Handle> for CompositorService {
         let badge = self.active_badge;
         self.settled_waiters.retain(|(b, _)| *b != badge);
         self.settled_waiters.push((badge, note));
-        // Settled already, or as soon as what is pending is composited.
         self.flush_outputs();
         Ok(WatchSettledReply {})
+    }
+
+    fn windows<'a>(&'a mut self) -> WindowsReply<'a> {
+        // Handled directly in `Events::call` via `answer_windows`.
+        WindowsReply { windows: Array::new(&[]) }
+    }
+
+    fn watch_windows(&mut self, note: Handle) -> Result<WatchWindowsReply, CompError> {
+        match sys::inspect_slot(slots::SPACE, note.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {}
+            _ => return Err(CompError::BadMemory),
+        }
+        let badge = self.active_badge;
+        self.window_watchers.retain(|(b, _)| *b != badge);
+        if self.window_watchers.len() >= 16 {
+            self.window_watchers.remove(0);
+        }
+        self.window_watchers.push((badge, note));
+        Ok(WatchWindowsReply {})
+    }
+
+    fn control_window(&mut self, surface_id: u32, action: WindowAction) -> Result<ControlWindowReply, CompError> {
+        let now_ns = silica_rt::clock().now();
+        self.core.control_window(surface_id, action, now_ns)?;
+        self.flush_surface_events();
+        self.flush_outputs();
+        Ok(ControlWindowReply {})
+    }
+
+    fn set_keyboard_layout<'a>(&'a mut self, layout_id: &'a str) -> Result<SetKeyboardLayoutReply, CompError> {
+        self.core.set_keyboard_layout(layout_id);
+        Ok(SetKeyboardLayoutReply {})
+    }
+
+    fn poll_hotkey(&mut self, note: Option<Handle>) -> PollHotkeyReply {
+        if let Some(n) = note
+            && matches!(sys::inspect_slot(slots::SPACE, n.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE))
+        {
+            self.hotkey_wake = Some(n);
+        }
+        PollHotkeyReply { hotkey: self.core.take_hotkey() }
+    }
+
+    fn set_reduce_transparency(&mut self, enabled: bool) -> Result<SetReduceTransparencyReply, CompError> {
+        self.core.set_reduce_transparency(enabled);
+        self.flush_outputs();
+        Ok(SetReduceTransparencyReply {})
     }
 }
 
@@ -1472,6 +1531,7 @@ impl surface::Server<Handle> for CompositorService {
         if !self.core.set_surface_title(sid, title) {
             return Err(SurfError::Closed);
         }
+        self.notify_window_watchers();
         Ok(SetWindowTitleReply {})
     }
 
@@ -1595,6 +1655,105 @@ impl surface::Server<Handle> for CompositorService {
         let text = self.core.clipboard_get(sid)?;
         Ok(ClipboardGetReply { text })
     }
+
+    fn clipboard_offer<'a>(
+        &'a mut self,
+        mime_types: Array<'a, &'a str>,
+        payload: Handle,
+        len: u32,
+    ) -> Result<ClipboardOfferReply, SurfError> {
+        let sid = self.active_surface_id;
+        let byte_len = len as usize;
+        if byte_len > MAX_CLIPBOARD_OFFER_BYTES {
+            return Err(SurfError::InvalidSize);
+        }
+        let bits = match sys::inspect_slot(slots::SPACE, payload.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(Rights::READ)
+                    && 1usize.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= byte_len) =>
+            {
+                s.bits
+            }
+            _ => return Err(SurfError::BadMemory),
+        };
+        let lent = mem::Lent::map(payload.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(byte_len).is_err() {
+            return Err(SurfError::BadMemory);
+        }
+        buf.resize(byte_len, 0);
+        lent.region().read_bytes(0, &mut buf);
+        let types: Vec<String> = mime_types.iter().take(8).map(String::from).collect();
+        self.core.clipboard_offer(sid, types, buf)?;
+        Ok(ClipboardOfferReply {})
+    }
+
+    fn clipboard_types<'a>(&'a mut self) -> Result<ClipboardTypesReply<'a>, SurfError> {
+        // Handled directly in `Events::call` via `answer_clipboard_types`.
+        Ok(ClipboardTypesReply { mime_types: Array::new(&[]) })
+    }
+
+    fn clipboard_read<'a>(&'a mut self, mime_type: &'a str, dst: Handle) -> Result<ClipboardReadReply, SurfError> {
+        let sid = self.active_surface_id;
+        let bytes = self.core.clipboard_read(sid, mime_type)?;
+        let byte_len = bytes.len();
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let bits = match sys::inspect_slot(slots::SPACE, dst.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(rw)
+                    && 1usize.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= byte_len) =>
+            {
+                s.bits
+            }
+            _ => return Err(SurfError::BadMemory),
+        };
+        let lent = mem::Lent::map(dst.cap(), bits, rw).map_err(|_| SurfError::BadMemory)?;
+        lent.region().write_bytes(0, bytes);
+        Ok(ClipboardReadReply { len: byte_len as u32 })
+    }
+
+    fn start_drag<'a>(&'a mut self, mime_types: Array<'a, &'a str>, payload: Handle, len: u32) -> Result<StartDragReply, SurfError> {
+        let sid = self.active_surface_id;
+        let byte_len = len as usize;
+        if byte_len > MAX_CLIPBOARD_OFFER_BYTES {
+            return Err(SurfError::InvalidSize);
+        }
+        let bits = match sys::inspect_slot(slots::SPACE, payload.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(Rights::READ)
+                    && 1usize.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= byte_len) =>
+            {
+                s.bits
+            }
+            _ => return Err(SurfError::BadMemory),
+        };
+        let lent = mem::Lent::map(payload.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(byte_len).is_err() {
+            return Err(SurfError::BadMemory);
+        }
+        buf.resize(byte_len, 0);
+        lent.region().read_bytes(0, &mut buf);
+        let types: Vec<String> = mime_types.iter().take(8).map(String::from).collect();
+        self.core.start_drag(sid, types, buf)?;
+        Ok(StartDragReply {})
+    }
+
+    fn set_text_input<'a>(
+        &'a mut self,
+        enabled: bool,
+        cursor_x: i32,
+        cursor_y: i32,
+        cursor_h: u32,
+        surrounding: &'a str,
+    ) -> Result<SetTextInputReply, SurfError> {
+        let sid = self.active_surface_id;
+        self.core.set_text_input(sid, enabled, cursor_x, cursor_y, cursor_h, surrounding)?;
+        Ok(SetTextInputReply {})
+    }
 }
 
 impl a11y::Server<Handle> for CompositorService {
@@ -1605,7 +1764,7 @@ impl a11y::Server<Handle> for CompositorService {
 
     fn perform(&mut self, node_id: u32, action: A11yAction) -> Result<PerformReply, A11yError> {
         let now_ns = silica_rt::clock().now();
-        let _ = self.core.perform_a11y_action(node_id, action, now_ns)?;
+        self.core.perform_a11y_action(node_id, action, now_ns)?;
         self.flush_surface_events();
         self.notify_shell_if_pending();
         if self.core.any_dirty() {
@@ -1634,7 +1793,15 @@ impl Events for CompositorService {
             };
             self.active_badge = badge;
             self.active_app = app;
-            return comp_proto::dispatch_scoped(self, Caller::new(scopes), request, caps, reply, reply_caps);
+            let caller = Caller::new(scopes);
+            if let Ok(h) = Header::decode(request)
+                && !h.reply
+                && h.version == comp_proto::VERSION
+                && h.ordinal == WindowsRequest::ORDINAL
+            {
+                return self.answer_windows(caller, request, caps, reply.buf(), reply_caps);
+            }
+            return comp_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps);
         }
         if badge & BADGE_A11Y_BIT != 0 {
             if let Ok(h) = Header::decode(request)
@@ -1646,6 +1813,13 @@ impl Events for CompositorService {
             return a11y::dispatch(self, request, caps, reply, reply_caps);
         }
         self.active_surface_id = (badge & BADGE_SURFACE_ID_MASK) as u32;
+        if let Ok(h) = Header::decode(request)
+            && !h.reply
+            && h.version == surface::VERSION
+            && h.ordinal == ClipboardTypesRequest::ORDINAL
+        {
+            return self.answer_clipboard_types(request, caps, reply.buf(), reply_caps);
+        }
         surface::dispatch(self, request, caps, reply, reply_caps)
     }
 

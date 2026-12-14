@@ -11,7 +11,7 @@ provides = "silica.session.Manager"
 needs = [
     "silica.ui.Compositor:surface+shell",
     "silica.audio.Mixer:control",
-    "silica.net.Tcp:observe+dns",
+    "silica.net.Tcp:observe+dns+control",
     "silica.device.Manager:list+tpm",
     "silica.system.Manager:observe+control+power",
     "silica.fs.Volumes:list+read+write",

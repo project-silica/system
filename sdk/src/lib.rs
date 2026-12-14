@@ -89,8 +89,8 @@ pub use silica_ui::kit;
 
 #[cfg(feature = "rt")]
 pub use grants::{
-    Grants, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_SESSION, SLOT_SLOTS,
-    SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
+    Grants, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_NOTIFY,
+    SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 pub use silica_protocols::ui::a11y::Action as A11yAction;
 pub use silica_protocols::ui::events::UiEvent;
@@ -99,8 +99,8 @@ pub use silica_ui::a11y::{A11yNode, A11yTree};
 pub use silica_ui::gamma::{Canvas, Rect};
 pub use silica_ui::tokens::{Theme, ThemeKind};
 pub use surface::{
-    APP_SIGNAL_SHIFT, HeaderControl, Lost, MAX_CLIPBOARD_BYTES, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, SIG_FRAME_DONE, SurfaceSpec,
-    app_signal_bit, next_expand_tile, next_split_tile, surface_frame_bits, tile_from_configure_flags,
+    APP_SIGNAL_SHIFT, HeaderControl, Lost, MAX_CLIPBOARD_BYTES, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, SIG_FRAME_DONE, SurfaceKind,
+    SurfaceSpec, app_signal_bit, next_expand_tile, next_split_tile, surface_frame_bits, tile_from_configure_flags,
 };
 
 /// A surface of a program on the native runtime.

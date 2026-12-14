@@ -125,10 +125,11 @@ impl Devices {
     }
 
     /// The first network interface with a driver, waited for (no wake-ups
-    /// while there is none). A machine without one is as up as its stack
-    /// gets: waiting, the stack says it serves (`silica_rt::serving`: the
-    /// system came up, an update's trial ends), and its callers wait with it.
-    fn interface(&mut self) -> Result<u32, &'static str> {
+    /// while there is none). While no NIC is present, the stack still answers
+    /// `inspect`, `get_config`, and `set_config` on `ENDPOINT` via
+    /// `serve_events_until` so callers (Settings, shell, `netctl`) never hang
+    /// on a machine without a network interface (M3-09).
+    fn interface(&mut self, config: &mut proto::NetConfig, keep: Option<Mmio>) -> Result<u32, &'static str> {
         let mut said = false;
         loop {
             let listed = self.client.list(manager::Class::Network, 0).map_err(|_| "the device manager does not answer")?;
@@ -137,11 +138,12 @@ impl Devices {
                 return Ok(d.id);
             }
             if !said {
-                println!("netd: no network interface yet; waiting for one");
+                println!("netd: no network interface yet; serving inspect/config while waiting for one");
                 said = true;
-                silica_rt::serving();
             }
-            self.wait()?;
+            let mut handler = NoNicHandler { config: config.clone(), keep, caller: 0, devices_changed: false };
+            silica_rt::ipc::serve_events_until(ENDPOINT, self.changed, &mut handler, |h| h.devices_changed);
+            *config = handler.config;
         }
     }
 
@@ -164,25 +166,35 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
     // interface's bits, the device manager's, then the programs' (`tcp`).
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     let mut devices = Devices::new(note.cap())?;
+    let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
+    let mut config = keep.as_ref().and_then(kept_config).unwrap_or_else(|| config_from_settings(&settings));
     // The page the program before this one left, when this is the first
     // instance of a new one: the service manager's last grant, beyond the
     // two every instance has. Looked at once.
     let mut left = (start.grants > 3).then(|| Cap(slots::FIRST_GRANT + start.grants - 1));
     loop {
-        let id = devices.interface()?;
+        let id = devices.interface(&mut config, keep)?;
         // An interface whose driver cannot be talked to (failing, or not
         // keeping to its protocol) is not the stack's to give up on: the
         // device manager restarts a failing driver, and a change is waited
         // for before the interface is tried again.
-        let Err(why) = use_interface(id, settings, said, left.take(), note.cap());
+        let Err(why) = use_interface(id, settings, &mut config, keep, said, left.take(), note.cap());
         println!("netd: interface {id:#x}: {why}; waiting for its driver to change");
         devices.wait()?;
     }
 }
 
 /// Run the stack on the interface `id` until it cannot be used.
-fn use_interface(id: u32, settings: Settings, said: &str, left: Option<Cap>, note: Cap) -> Result<core::convert::Infallible, &'static str> {
-    let fixed = settings.lease;
+fn use_interface(
+    id: u32,
+    settings: Settings,
+    config: &mut proto::NetConfig,
+    keep: Option<Mmio>,
+    said: &str,
+    left: Option<Cap>,
+    note: Cap,
+) -> Result<core::convert::Infallible, &'static str> {
+    let fixed = lease_from_config(config);
     let mut nic = Interface::open_on(DEVICES, id, note, 0).map_err(|e| match e {
         silica_net::client::Error::Refused(silica_queue::Refused::Busy) => "another program has it",
         silica_net::client::Error::Gone => "its driver ended",
@@ -223,7 +235,6 @@ fn use_interface(id: u32, settings: Settings, said: &str, left: Option<Cap>, not
     let now = silica_rt::clock().now();
     // The lease an earlier instance held on this boot, if it is this
     // interface's and has not ended: held again at once (`Client::resume`).
-    let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
     let kept = keep.as_ref().and_then(|k| kept_lease(k, mac));
     // An address the owner configured comes before DHCP: held for ever, and
     // no DHCP message is sent.
@@ -274,6 +285,7 @@ fn use_interface(id: u32, settings: Settings, said: &str, left: Option<Cap>, not
         bursts_free: (1 << BURSTS) - 1,
         dhcp,
         lease,
+        config: config.clone(),
         keep,
         neighbours: Neighbours::new(),
         defended: 0,
@@ -384,6 +396,166 @@ impl TimeClient {
 
 /// The mark of a lease in the page kept across restarts.
 const KEPT_LEASE: u64 = 0x4553_4145_4c5f_4454; // "TD_LEASE"
+/// The mark of a persisted `NetConfig` at bytes 88..112 of the keep page.
+const KEPT_CONFIG: u64 = 0x4746_435f_4454_3031;
+
+fn kept_config(k: &Mmio) -> Option<proto::NetConfig> {
+    if k.read64(88) != KEPT_CONFIG {
+        return None;
+    }
+    let w1 = k.read64(96);
+    let w2 = k.read64(104);
+    let cfg = proto::NetConfig {
+        dhcp: ((w1 >> 40) & 1) != 0,
+        ipv4: w1 as u32,
+        prefix: (w1 >> 32) as u8,
+        router: w2 as u32,
+        dns: (w2 >> 32) as u32,
+    };
+    validate_net_config(&cfg).ok().map(|()| cfg)
+}
+
+fn save_config(keep: Option<Mmio>, cfg: &proto::NetConfig) {
+    let Some(k) = keep else { return };
+    k.write64(88, 0);
+    k.write64(96, u64::from(cfg.ipv4) | (u64::from(cfg.prefix) << 32) | (u64::from(cfg.dhcp) << 40));
+    k.write64(104, u64::from(cfg.router) | (u64::from(cfg.dns) << 32));
+    k.write64(88, KEPT_CONFIG);
+}
+
+fn config_from_settings(settings: &Settings) -> proto::NetConfig {
+    match settings.lease {
+        Some(l) => proto::NetConfig {
+            dhcp: false,
+            ipv4: l.address.to_u32(),
+            prefix: l.prefix,
+            router: l.router.map_or(0, Ipv4::to_u32),
+            dns: l.dns[0].to_u32(),
+        },
+        None => proto::NetConfig { dhcp: true, ipv4: 0, prefix: 0, router: 0, dns: 0 },
+    }
+}
+
+fn validate_net_config(cfg: &proto::NetConfig) -> Result<(), proto::Error> {
+    if cfg.dhcp {
+        return Ok(());
+    }
+    if cfg.ipv4 == 0 || cfg.prefix == 0 || cfg.prefix > 32 {
+        return Err(proto::Error::BadArgument);
+    }
+    Ok(())
+}
+
+fn lease_from_config(cfg: &proto::NetConfig) -> Option<Lease> {
+    if cfg.dhcp {
+        return None;
+    }
+    Some(Lease {
+        address: Ipv4::from_u32(cfg.ipv4),
+        prefix: cfg.prefix,
+        router: (cfg.router != 0).then(|| Ipv4::from_u32(cfg.router)),
+        dns: [if cfg.dns != 0 { Ipv4::from_u32(cfg.dns) } else { Ipv4::UNSPECIFIED }, Ipv4::UNSPECIFIED, Ipv4::UNSPECIFIED],
+        ntp: [Ipv4::UNSPECIFIED; 3],
+        server: Ipv4::UNSPECIFIED,
+        seconds: u32::MAX,
+        renew_at: u64::MAX,
+        rebind_at: u64::MAX,
+        expires_at: u64::MAX,
+    })
+}
+
+/// Lightweight IPC handler active while no network interface has a driver.
+/// Answers `inspect`, `get_config`, and `set_config` immediately and wakes out
+/// of `serve_events_until` as soon as `DEVICES_CHANGED` is signaled.
+struct NoNicHandler {
+    config: proto::NetConfig,
+    keep: Option<Mmio>,
+    caller: u64,
+    devices_changed: bool,
+}
+
+impl Events for NoNicHandler {
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        self.caller = badge;
+        proto::dispatch(self, request, caps, reply, reply_caps)
+    }
+
+    fn signals(&mut self, signals: u64) {
+        if signals & DEVICES_CHANGED != 0 {
+            self.devices_changed = true;
+        }
+    }
+}
+
+impl proto::Server<Handle> for NoNicHandler {
+    fn add_memory(&mut self, _memory: Handle) -> Result<proto::AddMemoryReply, proto::Error> {
+        Err(proto::Error::NoAddress)
+    }
+    fn listen(&mut self, _port: u16, _backlog: u32, _ready: Handle) -> Result<proto::ListenReply, proto::Error> {
+        Err(proto::Error::NotGranted)
+    }
+    fn listen_given(&mut self, _backlog: u32, _ready: Handle) -> Result<proto::ListenGivenReply, proto::Error> {
+        Err(proto::Error::NotGranted)
+    }
+    fn listen_granted(&mut self, _ready: Handle) -> Result<proto::ListenGrantedReply, proto::Error> {
+        Err(proto::Error::NoAddress)
+    }
+    fn accept(&mut self, _listener: u32, _offset: u64, _bits: u8, _wake: Handle) -> Result<proto::AcceptReply<Handle>, proto::Error> {
+        Err(proto::Error::NoAddress)
+    }
+    fn connect(
+        &mut self,
+        _peer: proto::Endpoint,
+        _offset: u64,
+        _bits: u8,
+        _wake: Handle,
+    ) -> Result<proto::ConnectReply<Handle>, proto::Error> {
+        Err(proto::Error::NoAddress)
+    }
+    fn close(&mut self, _connection: u32) -> Result<proto::CloseReply, proto::Error> {
+        Err(proto::Error::NoSuch)
+    }
+    fn reset(&mut self, _connection: u32) -> Result<proto::ResetReply, proto::Error> {
+        Err(proto::Error::NoSuch)
+    }
+    fn unlisten(&mut self, _listener: u32) -> Result<proto::UnlistenReply, proto::Error> {
+        Err(proto::Error::NoSuch)
+    }
+    fn inspect(&mut self) -> Result<proto::InspectReply, proto::Error> {
+        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_OBSERVE) {
+            return Err(proto::Error::NotGranted);
+        }
+        Ok(proto::InspectReply { ipv4: 0, prefix: 0, router: 0, rx_dropped: 0, active_conns: 0, time_wait_conns: 0, listeners: 0 })
+    }
+    fn open_udp(&mut self, _port: u16, _ready: Handle) -> Result<proto::OpenUdpReply<Handle>, proto::Error> {
+        Err(proto::Error::NoAddress)
+    }
+    fn open_dns(&mut self) -> Result<proto::OpenDnsReply<Handle>, proto::Error> {
+        Err(proto::Error::NoAddress)
+    }
+    fn get_config(&mut self) -> Result<proto::GetConfigReply, proto::Error> {
+        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_OBSERVE) {
+            return Err(proto::Error::NotGranted);
+        }
+        Ok(proto::GetConfigReply { config: self.config.clone() })
+    }
+    fn set_config(&mut self, config: proto::NetConfig) -> Result<proto::SetConfigReply, proto::Error> {
+        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_CONTROL) {
+            return Err(proto::Error::NotGranted);
+        }
+        validate_net_config(&config)?;
+        save_config(self.keep, &config);
+        self.config = config;
+        Ok(proto::SetConfigReply {})
+    }
+}
 
 /// The stack's settings (`silica_inet::config`): the owner's `net.config`,
 /// provisioned for this machine in the boot archive and given as a file
@@ -490,6 +662,7 @@ struct Stack {
     bursts_free: u32,
     dhcp: Client,
     lease: Option<Lease>,
+    config: proto::NetConfig,
     /// The page kept across restarts (`slots::KEEP`), the lease in it.
     keep: Option<Mmio>,
     /// Who is where on the link, and the questions in flight.
@@ -724,13 +897,20 @@ impl Stack {
                 let router = l.router.map(|r| silica_rt::alloc::format!("{r}")).unwrap_or_else(|| "none".into());
                 let lease = if l.seconds == u32::MAX { "for ever".into() } else { silica_rt::alloc::format!("{} s", l.seconds) };
                 println!("netd: {}/{} from DHCP server {}, router {router}, DNS {servers}, lease {lease}", l.address, l.prefix, l.server);
+                let mut l = l;
+                if self.config.dns != 0 {
+                    l.dns[0] = Ipv4::from_u32(self.config.dns);
+                }
                 self.lease = Some(l);
                 self.keep_lease();
                 if let Some(r) = l.router {
                     self.ping(now, r);
                 }
             }
-            Some(Event::Renewed(l)) => {
+            Some(Event::Renewed(mut l)) => {
+                if self.config.dns != 0 {
+                    l.dns[0] = Ipv4::from_u32(self.config.dns);
+                }
                 self.lease = Some(l);
                 self.keep_lease();
             }
@@ -1490,6 +1670,55 @@ impl proto::Server<Handle> for Stack {
 
     fn open_dns(&mut self) -> Result<proto::OpenDnsReply<Handle>, proto::Error> {
         self.udp_dns.open_dns(self.caller)
+    }
+
+    fn get_config(&mut self) -> Result<proto::GetConfigReply, proto::Error> {
+        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_OBSERVE) {
+            return Err(proto::Error::NotGranted);
+        }
+        Ok(proto::GetConfigReply { config: self.config.clone() })
+    }
+
+    fn set_config(&mut self, config: proto::NetConfig) -> Result<proto::SetConfigReply, proto::Error> {
+        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_CONTROL) {
+            return Err(proto::Error::NotGranted);
+        }
+        validate_net_config(&config)?;
+        let now = silica_rt::clock().now();
+        let prev_addr = self.lease.map(|l| l.address);
+        save_config(self.keep, &config);
+        let static_lease = lease_from_config(&config);
+        self.config = config;
+        if let Some(static_lease) = static_lease {
+            if prev_addr != Some(static_lease.address) {
+                if let Some(tcp) = self.tcp.as_mut() {
+                    tcp.address_gone();
+                }
+                self.udp_dns.address_gone();
+            }
+            self.dhcp = Client::resume(self.mac, static_lease, now);
+            self.lease = Some(static_lease);
+            self.keep_lease();
+            if let Some(r) = static_lease.router {
+                self.ping(now, r);
+            }
+            println!("netd: switched to static {}/{}", static_lease.address, static_lease.prefix);
+        } else {
+            if prev_addr.is_some() {
+                if let Some(tcp) = self.tcp.as_mut() {
+                    tcp.address_gone();
+                }
+                self.udp_dns.address_gone();
+            }
+            self.lease = None;
+            if let Some(k) = self.keep {
+                k.write64(0, 0);
+            }
+            self.dhcp = Client::new(self.mac, now);
+            self.more = true;
+            println!("netd: switched to DHCP");
+        }
+        Ok(proto::SetConfigReply {})
     }
 }
 

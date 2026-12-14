@@ -210,6 +210,10 @@ struct Store {
     at: Option<(usize, Node)>,
     /// The system-bundle file the call being answered is to, when it is to one.
     at_file: Option<(usize, usize)>,
+    /// Badge of the current top-level `silica.pkg.Store` caller.
+    caller: u64,
+    /// Registered `Store::watch` notification handles `(caller_id, note)` (max 16).
+    watchers: Vec<(u64, Handle)>,
     buf: Vec<u8>,
 }
 
@@ -703,6 +707,7 @@ impl store::Server<Handle> for Store {
         }
         self.buf.clear();
         self.buf.extend_from_slice(&id);
+        self.notify_watchers();
         Ok(store::CommitReply { id: &self.buf })
     }
 
@@ -720,6 +725,7 @@ impl store::Server<Handle> for Store {
             v.manifest = None;
         }
         println!("pkgstore: bundle {} removed", hex(&id));
+        self.notify_watchers();
         Ok(store::RemoveReply {})
     }
 
@@ -745,6 +751,30 @@ impl store::Server<Handle> for Store {
     fn trust(&mut self, id: &[u8]) -> Result<store::TrustReply, Error> {
         let id = self.known(id)?;
         Ok(store::TrustReply { system: self.system_index(&id).is_some() })
+    }
+
+    fn watch(&mut self, note: Handle) -> Result<store::WatchReply, Error> {
+        let slot = sys::inspect_slot(slots::SPACE, note.cap().0).ok().flatten();
+        if !slot.is_some_and(|s| s.ty == ObjectType::Notification && (s.rights.0 & Rights::WRITE.0) != 0) {
+            return Err(Error::Invalid);
+        }
+        let caller_id = self.caller & 0xFFFF_FFFF;
+        if let Some((_, existing)) = self.watchers.iter_mut().find(|(id, _)| *id == caller_id) {
+            *existing = note;
+        } else {
+            if self.watchers.len() >= 16 {
+                return Err(Error::NoSpace);
+            }
+            self.watchers.push((caller_id, note));
+        }
+        Ok(store::WatchReply {})
+    }
+}
+
+impl Store {
+    /// Signal all registered `Store::watch` listeners (dropping revoked/dead handles).
+    fn notify_watchers(&mut self) {
+        self.watchers.retain(|(_, h)| sys::signal(h.cap()).is_ok());
     }
 }
 
@@ -1020,9 +1050,12 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         import: None,
         at: None,
         at_file: None,
+        caller: 0,
+        watchers: Vec::new(),
         buf: Vec::new(),
     };
     serve(ENDPOINT, |badge, request, caps, reply, reply_caps| {
+        store.caller = badge;
         let ordinal = Header::decode(request).ok().filter(|h| !h.reply).map(|h| h.ordinal);
         if badge & OWN != 0 {
             // A bundle's directory: read, and nothing else.

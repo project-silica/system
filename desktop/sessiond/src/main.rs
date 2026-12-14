@@ -1,41 +1,48 @@
-//! Capability-scoped desktop session, login, and application supervisor (`sessiond`,
-//! `silica.session.Manager`).
+//! Capability-scoped desktop session, authentication, preferences, notifications,
+//! powerbox file picker, and application supervisor (`sessiond`).
 //!
 //! Responsibilities:
-//! - Serves `silica.session.Manager` with `dispatch_scoped` enforcing `observe` / `control`.
-//! - Presents the Login / first-boot setup card on a `SurfaceRole::Login` surface.
-//! - Seals local credentials with TPM 2.0 dictionary-attack lockout (`CRD3`) when a TPM
-//!   is present, or a memory-hard KDF (`CRD2`) otherwise — zero in-machine timers.
-//! - Creates `/home/<user>/{Documents,Downloads,Pictures,Trash}` on `fsd` and grants
-//!   apps only the capabilities declared in their `silica-app.toml` manifests (with
-//!   system capabilities gated strictly on `pkgstore.trust(bundle_id) == true`).
-//! - Spawns all desktop applications (system and user) through one unified `pkgstore`
-//!   path using canonical `silica_pkg::app::SLOT_*` grant offsets and dedicated
-//!   intermediate revocable CSpace gates for O(1) `revoke_grant`.
+//! - Serves `silica.session.Manager` v3 (`observe`, `control`, `launch`).
+//! - Serves `silica.ui.Notifications` v1 (`notify`, `shell`) with kernel-attested
+//!   sender identity from capability badges (apps cannot spoof sender names).
+//! - Serves `silica.session.Picker` v1 (`open`, `save`) presenting a trusted
+//!   powerbox overlay over `/home/<user>` and returning only the chosen file cap.
+//! - Seals local credentials with TPM 2.0 dictionary-attack lockout (`CRD3`) when
+//!   a TPM is present, or a memory-hard KDF (`CRD2`) otherwise.
+//! - Watches `silica.pkg.Store` (`pkgstore::watch`, M7a-05) for live bundle
+//!   installs/removals with zero polling, and signals `watch_preferences` listeners.
+//! - Persists typed `Preferences` atomically to `/home/<user>/.silica/preferences`
+//!   and `slots::KEEP`, propagating theme, accent, layout, and reduce-transparency
+//!   directly to the compositor.
+//! - Spawns all desktop applications from `pkgstore` in canonical `SLOT_*` grant
+//!   order with dedicated revocable CSpace gates for O(1) `revoke_grant`.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+mod picker;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sessiond::{
-    CREDENTIAL_SALT_LEN, CredentialRecord, HOME_SUBDIRS, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES, MAX_WORKSPACE_STATE_BYTES,
-    SessionCore, TelemetrySnapshot, TpmCheck, apply_audio_action, ct_eq_32, decode_state, derive_tpm_auth, hash_tpm_verify_token,
-    hid_usage_to_ascii, is_valid_username, keeps_crashing, parse_launch_spec, settings_tab_arg, wipe_bytes, wipe_string,
+    CREDENTIAL_SALT_LEN, CredentialRecord, HOME_SUBDIRS, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES, MAX_PREFERENCES_BYTES,
+    MAX_WORKSPACE_STATE_BYTES, PreferencesState, SessionCore, TpmCheck, WindowGeomRecord, ct_eq_32, decode_state, derive_tpm_auth,
+    hash_tpm_verify_token, is_valid_username, keeps_crashing, parse_launch_spec, settings_tab_arg, wipe_bytes,
 };
 use silica_formats::blake2s::Blake2s;
-use silica_idl_rt::{Array, Caller, CapList, Header, Status, refusal, status_reply};
+use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
-    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES,
-    SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
+    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR,
+    SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP,
+    SLOT_VOLUMES,
 };
 use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Program, Restarts, spawn};
-use silica_protocols::audio::mixer;
+use silica_protocols::app::activation as app_act;
 use silica_protocols::device::manager as dev_mgr;
 use silica_protocols::entropy::source as entropy_src;
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
@@ -45,29 +52,28 @@ use silica_protocols::net::tcp;
 use silica_protocols::pkg::store as pkg_store;
 use silica_protocols::scope;
 use silica_protocols::session::manager::{
-    self as session_mgr, AppInfo, CredentialStatusReply, Error, GrantRecord, LaunchReply, ListGrantsReply, ListGrantsRequest, LockReply,
-    LoginReply, RevokeGrantReply, SessionStatus, SetCredentialsReply, SetThemeReply, State, StatusReply, StatusRequest,
+    self as session_mgr, AppEntry, AppInfo, AppsReply, AppsRequest, CredentialStatusReply, Error, ForceQuitReply, GetPreferencesReply,
+    GetPreferencesRequest, GrantRecord, LaunchReply, LaunchWithArgsReply, ListGrantsReply, ListGrantsRequest, ListWindowGeometryReply,
+    ListWindowGeometryRequest, LockReply, LoginReply, OpenHomeReply, OpenNotificationsReply, OpenReply, PowerAction, PowerReply,
+    Preferences as WirePreferences, RevokeGrantReply, SessionStatus, SetCredentialsReply, SetPreferencesReply, SetThemeReply,
+    SetWindowGeometryReply, State, StatusReply, StatusRequest, WatchPreferencesReply, WindowGeometry as WireWindowGeometry,
 };
+use silica_protocols::session::picker as picker_proto;
+use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::tpm::device as tpm_dev;
-use silica_protocols::ui::a11y::Action as A11yAction;
-use silica_protocols::ui::compositor::{self, CapGrantInfo, InstalledAppInfo, SurfaceRole, Telemetry, Theme as WireTheme};
-use silica_protocols::ui::events::{CONFIGURE_DARK, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
+use silica_protocols::ui::compositor::{self, Theme as WireTheme};
+use silica_protocols::ui::notifications::{
+    self as notif_proto, ListReply as NotifListReply, ListRequest as NotifListRequest, NotificationItem,
+};
 use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
 use silica_rt::mem::{self, OwnedObject};
 use silica_rt::mmio::Mmio;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
-use silica_sdk::Surface;
-use silica_sdk::surface::SurfaceSpec;
-use silica_ui::a11y::A11yTree;
-use silica_ui::chrome::{LoginFocus, LoginHits, LoginInteraction, draw_login_card_v3, render_wallpaper};
-use silica_ui::font::GlyphAtlas;
-use silica_ui::tokens::{ThemeKind, theme};
 
 silica_rt::main!(main);
 
-/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=12 `needs` in order
-/// (matching `sessiond/Cargo.toml`).
+/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=12 `needs` in order.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -86,55 +92,62 @@ const NET_TCP_CONNECT: Cap = Cap(slots::FIRST_GRANT + 12);
 const DIR_RO_RIGHTS: u32 = 1 << 0;
 const DIR_RW_RIGHTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
 const FILE_RO_RIGHTS: u32 = 1 << 0;
-/// Inline `File::read` chunk size (`<= 4096` protocol limit).
 const FILE_READ_CHUNK: usize = 3584;
 
 /// Notification bits on `slots::EVENTS` (needs 0..=12 from `init`, plus local wakeups).
 const SIG_COMPOSITOR_RESTART: u64 = 1 << 0;
-const SIG_MIXER_RESTART: u64 = 1 << 1;
-const SIG_NET_RESTART: u64 = 1 << 2;
 const SIG_DEVMGR_RESTART: u64 = 1 << 3;
 const SIG_PKGSTORE_RESTART: u64 = 1 << 7;
 const SIG_FSD_RESTART: u64 = 1 << 8;
-const SIG_SHELL_ACTION: u64 = 1 << 16;
-const SIG_LOGIN_EVENTS: u64 = 1 << 17;
 const SIG_TPM_CHANGED: u64 = 1 << 18;
 const SIG_FS_CHANGED: u64 = 1 << 19;
+const SIG_PKGSTORE_CHANGED: u64 = 1 << 20;
 
-/// Byte offset and magic header in `slots::KEEP` for restart-surviving credential cache
-/// (authoritative persistent copy lives in `/system/session.cred` on `fsd`).
+/// Keep-page layout (`slots::KEEP`, 4096 bytes):
+/// - `0..528`: workspace state (`SES1`)
+/// - `528..1560`: cached credential record (`KCR1`)
+/// - `1600..3200`: cached typed preferences (`PRF1`)
+const KEEP_MAGIC: [u8; 4] = *b"SES1";
 const KEEP_CRED_OFFSET: usize = 528;
 const KEEP_CRED_MAGIC: [u8; 4] = *b"KCR1";
-/// Directory and file names for sealed operator credentials on `fsd`.
+const KEEP_PREFS_OFFSET: usize = 1600;
+const KEEP_PREFS_MAGIC: [u8; 4] = *b"PRF1";
+
 const CRED_DIR: &str = "system";
 const CRED_FILE: &str = "session.cred";
 const CRED_TMP_FILE: &str = ".session.cred.tmp";
+const PREFS_DIR: &str = ".silica";
+const PREFS_FILE: &str = "preferences";
+const PREFS_TMP_FILE: &str = ".preferences.tmp";
 
 /// Badge partitioning on `ENDPOINT`:
-/// - `1..BADGE_LOGIN_A11Y`: child app exit reports
 /// - `badge & FAULT_BADGE != 0`: kernel fault reports for spawned children
-/// - `BADGE_LOGIN_A11Y`: Login surface `silica.ui.A11y` requests from compositor
-/// - `>= CLIENTS`: `silica.session.Manager` RPCs from `init`-badged callers
-const BADGE_LOGIN_A11Y: u64 = 1 << 31;
+/// - `badge & CLIENTS != 0`: `silica.session.Manager` RPCs from `init`-badged callers or apps
+/// - `badge & BADGE_NOTIFY != 0`: `silica.ui.Notifications` RPCs (low 30 bits = `child_id`)
+/// - `badge & BADGE_PICKER != 0`: `silica.session.Picker` RPCs (low 30 bits = `child_id`)
+/// - otherwise (`1..BADGE_NOTIFY`): child app exit reports
+const BADGE_NOTIFY: u64 = 1 << 30;
+const BADGE_PICKER: u64 = 1 << 31;
 const CLIENTS: u64 = 1 << 32;
+const CHILD_ID_MASK: u64 = (1 << 30) - 1;
 
-/// Magic header in `slots::KEEP` for persisted workspace state.
-const KEEP_MAGIC: [u8; 4] = *b"SES1";
-
-/// IPC call timeout for peer desktop services so a hung peer never blocks `sessiond`.
+/// IPC call timeout for peer services so a hung peer never stalls `sessiond`.
 const SERVICE_CALL_LIMIT: u64 = 1_500_000_000;
 
 const _: () = {
     assert!(session_mgr::scope::OBSERVE == scope::SESSION_OBSERVE);
     assert!(session_mgr::scope::CONTROL == scope::SESSION_CONTROL);
+    assert!(session_mgr::scope::LAUNCH == scope::SESSION_LAUNCH);
+    assert!(notif_proto::scope::NOTIFY == scope::NOTIFICATIONS_NOTIFY);
+    assert!(notif_proto::scope::SHELL == scope::NOTIFICATIONS_SHELL);
+    assert!(picker_proto::scope::OPEN == scope::PICKER_OPEN);
+    assert!(picker_proto::scope::SAVE == scope::PICKER_SAVE);
 };
 
-/// Rights required to send IPC calls carrying capabilities.
 const fn call_rights() -> Rights {
     Rights(Rights::WRITE.0 | Rights::GRANT.0)
 }
 
-/// Derive a capability from `src` with `rights` and `badge` into a newly allocated slot.
 fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     let slot = free_slot()?;
     if sys::cap_derive(slots::SPACE, slot, src, rights, badge).is_err() {
@@ -144,29 +157,26 @@ fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
-/// Intermediate revocable CSpace slots backing one `GrantEntry`.
 struct LiveGrant {
     grant_id: u64,
     gates: Vec<Handle>,
 }
 
 impl LiveGrant {
-    /// Immediately revoke every derived capability held by the application in O(1).
     fn revoke_now(self) {
         for gate in &self.gates {
             let _ = gate.revoke();
         }
-        // Dropping `self.gates` deletes each intermediate slot and releases it.
     }
 }
 
-/// One live spawned desktop application and its revocable capability gates.
 struct RunningApp {
     app_id: String,
     child_id: u64,
     child: Child,
-    /// Notification mapped to the child's `slots::EVENTS` (bit 0 = compositor restarted).
     events: OwnedObject,
+    /// Optional `silica.app.Activation` endpoint (kept alive so `sessiond` can activate running single-instance apps).
+    activation: Option<OwnedObject>,
     grants: Vec<LiveGrant>,
 }
 
@@ -178,39 +188,13 @@ impl RunningApp {
     }
 }
 
-/// Active Login surface (`SurfaceRole::Login`) backed by `silica_sdk::Surface`.
-struct LoginSurface {
-    surface: Surface,
-    wallpaper_buf: Vec<u32>,
-    wallpaper_w: u32,
-    wallpaper_h: u32,
-    wallpaper_dark: bool,
-    atlas: GlyphAtlas,
-    a11y: A11yTree,
-    hits: LoginHits,
-    ui: LoginInteraction,
-    focus: LoginFocus,
-    armed_submit: bool,
-    armed_theme: bool,
-}
-
-/// Pending action returned from `LoginSurface` input or A11y dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LoginAction {
-    None,
-    Redraw,
-    Submit,
-    ToggleTheme,
-}
-
-/// `sessiond` service state.
 struct SessionService {
     parent: Parent,
     core: SessionCore,
     compositor: compositor::Client<Channel, Handle>,
-    mixer: mixer::Client<Channel, Handle>,
     net: tcp::Client<Channel, Handle>,
     devices: dev_mgr::Client<Channel, Handle>,
+    system: sys_mgr::Client<Channel, Handle>,
     volumes: volumes::Client<Channel, Handle>,
     pkgstore: pkg_store::Client<Channel, Handle>,
     fs_root: dir::Client<Channel, Handle>,
@@ -220,12 +204,14 @@ struct SessionService {
     running: Vec<RunningApp>,
     app_restarts: Vec<(String, Restarts)>,
     next_child_id: u64,
-    login_surface: Option<LoginSurface>,
-    pass_buf: String,
-    login_error: Option<&'static str>,
-    last_telemetry: Option<TelemetrySnapshot>,
-    last_grants_sig: Vec<(u64, bool)>,
-    net_driver_label: &'static str,
+    /// Watchers registered via `SessionManager::watch_preferences` (signaled on prefs/state/apps/grants change).
+    pref_watchers: Vec<(u64, Handle)>,
+    /// Watchers registered via `Notifications::watch` (signaled on post/dismiss/respond/dnd).
+    notif_watchers: Vec<(u64, Handle)>,
+    /// Revocable gates for read-only `/home/<user>` handles handed out via `open_home` (revoked on lock).
+    home_gates: Vec<(Handle, Handle)>,
+    /// Current caller badge (used during Notifications / Picker dispatch).
+    active_badge: u64,
     listed_grants: Vec<GrantRecord<'static>>,
 }
 
@@ -236,14 +222,15 @@ impl SessionService {
         if let Some(ref k) = keep {
             load_workspace_state(k, &mut core);
             load_kept_credential(k, &mut core);
+            load_kept_preferences(k, &mut core);
         }
         Self {
             parent,
             core,
             compositor: compositor::Client::from(Channel::within(COMPOSITOR, SERVICE_CALL_LIMIT)),
-            mixer: mixer::Client::from(Channel::within(MIXER, SERVICE_CALL_LIMIT)),
             net: tcp::Client::from(Channel::within(NET_TCP, SERVICE_CALL_LIMIT)),
             devices: dev_mgr::Client::from(Channel::within(DEVICES, SERVICE_CALL_LIMIT)),
+            system: sys_mgr::Client::from(Channel::within(SYSTEM, SERVICE_CALL_LIMIT)),
             volumes: volumes::Client::from(Channel::within(VOLUMES, SERVICE_CALL_LIMIT)),
             pkgstore: pkg_store::Client::from(Channel::within(PKG_STORE, SERVICE_CALL_LIMIT)),
             fs_root: dir::Client::from(Channel::within(FS_ROOT, SERVICE_CALL_LIMIT)),
@@ -253,22 +240,38 @@ impl SessionService {
             running: Vec::new(),
             app_restarts: Vec::new(),
             next_child_id: 1,
-            login_surface: None,
-            pass_buf: String::new(),
-            login_error: None,
-            last_telemetry: None,
-            last_grants_sig: Vec::new(),
-            net_driver_label: "1G",
+            pref_watchers: Vec::new(),
+            notif_watchers: Vec::new(),
+            home_gates: Vec::new(),
+            active_badge: 0,
             listed_grants: Vec::new(),
         }
     }
 
-    /// Discover all installed desktop applications (system and user bundles) from
-    /// `silica.pkg.Store`, querying `pkgstore.trust(bundle_id)` for cryptographic
-    /// system-bundle provenance before parsing `silica-app.toml`.
-    ///
-    /// Fail-closed: any manifest that fails syntax, memory-bound, path, or
-    /// policy validation is logged and skipped cleanly.
+    fn notify_pref_watchers(&mut self) {
+        self.pref_watchers.retain(|(_, h)| sys::signal(h.cap()).is_ok());
+    }
+
+    fn notify_notif_watchers(&mut self) {
+        self.notif_watchers.retain(|(_, h)| sys::signal(h.cap()).is_ok());
+    }
+
+    fn revoke_home_gates(&mut self) {
+        for (gate, _backing) in self.home_gates.drain(..) {
+            let _ = gate.revoke();
+        }
+    }
+
+    /// Push all compositor-visible preferences (theme, accent, keyboard layout, reduce transparency).
+    fn sync_prefs_to_compositor(&mut self) {
+        let prefs = self.core.prefs().clone();
+        let wire_theme = if prefs.dark_theme { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
+        let _ = self.compositor.set_theme(wire_theme);
+        let _ = self.compositor.set_accent(u32::from(prefs.accent));
+        let _ = self.compositor.set_keyboard_layout(prefs.keyboard_layout.as_str());
+        let _ = self.compositor.set_reduce_transparency(prefs.reduce_transparency);
+    }
+
     fn discover_pkg_apps(&mut self) {
         if !matches!(sys::inspect_slot(slots::SPACE, PKG_STORE.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
             return;
@@ -294,7 +297,6 @@ impl SessionService {
             let Ok(opened) = self.pkgstore.open(&bundle_id) else { continue };
             let mut root = dir::Client::<Channel, Handle>::from(Channel::owned_within(opened.root, SERVICE_CALL_LIMIT));
             let Ok(file_rep) = root.open_file(MANIFEST_FILE, FILE_RO_RIGHTS) else {
-                // Non-app bundle (library/assets); skip quietly.
                 continue;
             };
             let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(file_rep.file, SERVICE_CALL_LIMIT));
@@ -303,35 +305,24 @@ impl SessionService {
                 continue;
             };
             match AppManifest::parse_bytes_with_policy(&raw, system) {
-                Ok(manifest) => {
-                    discovered.push((bundle_id, manifest, system));
-                }
-                Err(e) => {
-                    println!("sessiond: skipping bundle '{}': invalid {}: {}", bundle_name, MANIFEST_FILE, e);
-                }
+                Ok(manifest) => discovered.push((bundle_id, manifest, system)),
+                Err(e) => println!("sessiond: skipping bundle '{}': invalid {}: {}", bundle_name, MANIFEST_FILE, e),
             }
         }
         self.core.sync_apps(discovered);
-        self.push_installed_apps();
+        self.notify_pref_watchers();
     }
 
-    /// Push all currently discovered desktop applications to the compositor so
-    /// the Dock and Command Prism stay in sync.
-    fn push_installed_apps(&mut self) {
-        let wire_apps: Vec<InstalledAppInfo<'_>> = self
-            .core
-            .apps()
-            .iter()
-            .map(|p| InstalledAppInfo {
-                app_id: p.manifest.id.as_str(),
-                name: p.manifest.name.as_str(),
-                version: p.manifest.version.as_str(),
-            })
-            .collect();
-        let _ = self.compositor.set_installed_apps(Array::new(&wire_apps));
+    /// Register `pkgstore.watch` so bundle installs/removals immediately refresh the app catalog (M7a-05).
+    fn watch_pkgstore(&mut self) {
+        if !matches!(sys::inspect_slot(slots::SPACE, PKG_STORE.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
+            return;
+        }
+        if let Some(note) = derive_handle(slots::EVENTS, Rights::WRITE, SIG_PKGSTORE_CHANGED) {
+            let _ = self.pkgstore.watch(note);
+        }
     }
 
-    /// Watch `fsd`'s root directory so late volume mounts wake `sessiond` cleanly (zero polling).
     fn watch_fs(&mut self) {
         if !matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
             return;
@@ -341,24 +332,21 @@ impl SessionService {
         }
     }
 
-    /// Load `/system/session.cred` from the sealed `fsd` volume if present.
-    ///
-    /// Returns `true` if a valid `CRD1` record was loaded and mirrored to `slots::KEEP`.
+    fn watch_tpm(&mut self) {
+        if let Some(note) = derive_handle(slots::EVENTS, Rights::WRITE, SIG_TPM_CHANGED) {
+            let _ = self.devices.watch(dev_mgr::Class::Tpm, note);
+        }
+    }
+
     fn try_load_credential(&mut self) -> bool {
         if !matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
             return false;
         }
-        let Ok(sys_rep) = self.fs_root.open_dir(CRED_DIR, DIR_RO_RIGHTS) else {
-            return false;
-        };
+        let Ok(sys_rep) = self.fs_root.open_dir(CRED_DIR, DIR_RO_RIGHTS) else { return false };
         let mut sys_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(sys_rep.dir, SERVICE_CALL_LIMIT));
-        let Ok(file_rep) = sys_dir.open_file(CRED_FILE, FILE_RO_RIGHTS) else {
-            return false;
-        };
+        let Ok(file_rep) = sys_dir.open_file(CRED_FILE, FILE_RO_RIGHTS) else { return false };
         let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(file_rep.file, SERVICE_CALL_LIMIT));
-        let Some(raw) = read_file_bounded(&mut f, MAX_CREDENTIAL_RECORD_BYTES) else {
-            return false;
-        };
+        let Some(raw) = read_file_bounded(&mut f, MAX_CREDENTIAL_RECORD_BYTES) else { return false };
         if self.core.load_credential(&raw) {
             self.save_kept_credential(&raw);
             return true;
@@ -366,7 +354,6 @@ impl SessionService {
         false
     }
 
-    /// Persist `CRD1` bytes atomically to `/system/session.cred` on `fsd` (and mirror to `slots::KEEP`).
     fn save_credential(&mut self, bytes: &[u8]) {
         self.save_kept_credential(bytes);
         if !matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
@@ -381,26 +368,18 @@ impl SessionService {
             Err(_) => return,
         };
         let mut sys_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(sys_handle, SERVICE_CALL_LIMIT));
-        // Clean up any stale temp file before creating a fresh one.
         let _ = sys_dir.unlink(CRED_TMP_FILE);
-        let Ok(created) = sys_dir.create_file(CRED_TMP_FILE) else {
-            println!("sessiond: warning: could not create /system/{} on sealed volume", CRED_TMP_FILE);
-            return;
-        };
+        let Ok(created) = sys_dir.create_file(CRED_TMP_FILE) else { return };
         let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(created.file, SERVICE_CALL_LIMIT));
         if f.write(0, bytes).is_err() || f.sync().is_err() {
-            println!("sessiond: warning: failed writing /system/{}", CRED_TMP_FILE);
             let _ = sys_dir.unlink(CRED_TMP_FILE);
             return;
         }
         drop(f);
-        if sys_dir.rename(CRED_TMP_FILE, CRED_FILE).is_err() || sys_dir.sync().is_err() {
-            println!("sessiond: warning: failed atomically sealing /system/{}", CRED_FILE);
-        }
+        let _ = sys_dir.rename(CRED_TMP_FILE, CRED_FILE);
+        let _ = sys_dir.sync();
     }
 
-    /// Mirror encoded `CRD1` credential bytes into `slots::KEEP` so `sessiond` restarts
-    /// preserve credentials even on diskless boots.
     fn save_kept_credential(&self, bytes: &[u8]) {
         let Some(ref k) = self.keep else { return };
         let len = bytes.len().min(MAX_CREDENTIAL_RECORD_BYTES);
@@ -409,8 +388,55 @@ impl SessionService {
         k.write_bytes(KEEP_CRED_OFFSET + 6, &bytes[..len]);
     }
 
-    /// Obtain 16 random salt bytes from `silica.entropy.Source` (falling back to keyed
-    /// BLAKE2s of monotonic/wall clocks + counter only if entropy is not yet seeded).
+    /// Persist typed preferences to `slots::KEEP` and atomically to `/home/<user>/.silica/preferences`.
+    fn save_preferences(&mut self) {
+        let encoded = self.core.prefs().encode();
+        let bytes = encoded.as_bytes();
+        if let Some(ref k) = self.keep {
+            let len = bytes.len().min(MAX_PREFERENCES_BYTES);
+            k.write_bytes(KEEP_PREFS_OFFSET, &KEEP_PREFS_MAGIC);
+            k.write_bytes(KEEP_PREFS_OFFSET + 4, &(len as u16).to_le_bytes());
+            k.write_bytes(KEEP_PREFS_OFFSET + 6, &bytes[..len]);
+        }
+        self.save_workspace_state();
+
+        let Some(home_h) = self.open_user_home(true) else { return };
+        let mut home = dir::Client::<Channel, Handle>::from(Channel::owned_within(home_h, SERVICE_CALL_LIMIT));
+        let cfg_h = match home.open_dir(PREFS_DIR, DIR_RW_RIGHTS) {
+            Ok(r) => r.dir,
+            Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => match home.create_dir(PREFS_DIR) {
+                Ok(r) => r.dir,
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        let mut cfg = dir::Client::<Channel, Handle>::from(Channel::owned_within(cfg_h, SERVICE_CALL_LIMIT));
+        let _ = cfg.unlink(PREFS_TMP_FILE);
+        let Ok(created) = cfg.create_file(PREFS_TMP_FILE) else { return };
+        let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(created.file, SERVICE_CALL_LIMIT));
+        if f.write(0, bytes).is_err() || f.sync().is_err() {
+            let _ = cfg.unlink(PREFS_TMP_FILE);
+            return;
+        }
+        drop(f);
+        let _ = cfg.rename(PREFS_TMP_FILE, PREFS_FILE);
+        let _ = cfg.sync();
+    }
+
+    fn try_load_preferences_from_home(&mut self) {
+        let Some(home_h) = self.open_user_home(false) else { return };
+        let mut home = dir::Client::<Channel, Handle>::from(Channel::owned_within(home_h, SERVICE_CALL_LIMIT));
+        let Ok(cfg_rep) = home.open_dir(PREFS_DIR, DIR_RO_RIGHTS) else { return };
+        let mut cfg = dir::Client::<Channel, Handle>::from(Channel::owned_within(cfg_rep.dir, SERVICE_CALL_LIMIT));
+        let Ok(file_rep) = cfg.open_file(PREFS_FILE, FILE_RO_RIGHTS) else { return };
+        let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(file_rep.file, SERVICE_CALL_LIMIT));
+        if let Some(raw) = read_file_bounded(&mut f, MAX_PREFERENCES_BYTES)
+            && let Ok(text) = core::str::from_utf8(&raw)
+        {
+            self.core.set_prefs(PreferencesState::decode(text));
+        }
+    }
+
     fn generate_salt(&mut self) -> [u8; CREDENTIAL_SALT_LEN] {
         let mut salt = [0u8; CREDENTIAL_SALT_LEN];
         if matches!(sys::inspect_slot(slots::SPACE, ENTROPY.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint)
@@ -434,14 +460,12 @@ impl SessionService {
         salt
     }
 
-    /// Open the machine's TPM 2.0 device (`silica.tpm.Device`) if present.
     fn open_tpm(&mut self) -> Option<tpm_dev::Client<Channel, Handle>> {
         let dev_id = self.devices.list(dev_mgr::Class::Tpm, 0).ok()?.devices.iter().next()?.id;
         let opened = self.devices.open(dev_id, None).ok()?;
         Some(tpm_dev::Client::from(Channel::owned_within(opened.driver, 12_000_000_000)))
     }
 
-    /// Generate 32 random bytes from `silica.entropy.Source` (for TPM verification tokens).
     fn generate_random_32(&mut self) -> [u8; 32] {
         let mut out = [0u8; 32];
         if matches!(sys::inspect_slot(slots::SPACE, ENTROPY.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint)
@@ -458,14 +482,11 @@ impl SessionService {
         out
     }
 
-    /// Verify a TPM DA-sealed credential blob via `silica.tpm.Device::unseal_auth`.
     fn check_tpm_blob_on(devices: &mut dev_mgr::Client<Channel, Handle>, blob: &[u8], auth: &[u8; 32], verify_hash: &[u8; 32]) -> TpmCheck {
         let Some(dev_id) = devices.list(dev_mgr::Class::Tpm, 0).ok().and_then(|r| r.devices.iter().next().map(|d| d.id)) else {
             return TpmCheck::HardwareError;
         };
-        let Ok(opened) = devices.open(dev_id, None) else {
-            return TpmCheck::HardwareError;
-        };
+        let Ok(opened) = devices.open(dev_id, None) else { return TpmCheck::HardwareError };
         let mut tpm = tpm_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, 12_000_000_000));
         match tpm.unseal_auth(blob, auth) {
             Ok(rep) => {
@@ -484,7 +505,6 @@ impl SessionService {
         }
     }
 
-    /// Ensure `/home/<user>` and `{Documents, Downloads, Pictures, Trash}` exist on `fsd`.
     fn ensure_user_home(&mut self, user: &str) {
         if !is_valid_username(user) {
             return;
@@ -529,8 +549,6 @@ impl SessionService {
         }
     }
 
-    /// Open `/home/<user>` on `fsd` restricted to `DIR_RW_RIGHTS` or `DIR_RO_RIGHTS`.
-    /// Never falls back to `/` or `silica.fs.Volumes`.
     fn open_user_home(&mut self, write: bool) -> Option<Handle> {
         let user = String::from(self.core.user());
         if !is_valid_username(&user) {
@@ -548,9 +566,6 @@ impl SessionService {
         Some(user_dir.restrict(target_rights).ok()?.dir)
     }
 
-    /// Provision or rotate the sealed local operator credential.
-    /// Uses TPM 2.0 DA-protected sealing (`CRD3`) when a TPM is present (Move 6),
-    /// or memory-hard KDF (`CRD2`) otherwise (Move 3).
     fn set_credentials_inner(&mut self, user: &str, current_passphrase: &str, new_passphrase: &str) -> Result<(), Error> {
         if !self.core.is_configured() {
             let _ = self.try_load_credential();
@@ -588,18 +603,11 @@ impl SessionService {
         let encoded = rec.encode();
         self.save_credential(&encoded);
         self.ensure_user_home(user);
-        if self.core.state() == State::Locked {
-            self.login_error = None;
-            self.render_login_surface();
-        }
+        self.notify_pref_watchers();
         println!("sessiond: sealed local credentials for '{}'", self.core.credential_user());
         Ok(())
     }
 
-    /// Open (creating if missing) `/apps/<app_id>/<dir_name>` on the primary writable
-    /// data volume (`FS_ROOT`, falling back to `silica.fs.Volumes`) and return a
-    /// capability-scoped `silica.fs.Directory` handle restricted to read-only (`!write`)
-    /// or read-write (`write`). Never grants root!
     fn open_app_sandbox_dir(&mut self, app_id: &str, dir_name: &str, write: bool) -> Option<Handle> {
         let mut cur = if matches!(sys::inspect_slot(slots::SPACE, FS_ROOT.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
             let apps_handle = match self.fs_root.open_dir("apps", DIR_RW_RIGHTS) {
@@ -634,8 +642,7 @@ impl SessionService {
             cur = dir::Client::<Channel, Handle>::from(Channel::owned_within(next_handle, SERVICE_CALL_LIMIT));
         }
         let target_rights = if write { DIR_RW_RIGHTS } else { DIR_RO_RIGHTS };
-        let scoped = cur.restrict(target_rights).ok()?.dir;
-        Some(scoped)
+        Some(cur.restrict(target_rights).ok()?.dir)
     }
 
     fn app_restart_entry(&mut self, app_id: &str) -> &mut Restarts {
@@ -646,7 +653,6 @@ impl SessionService {
         &mut self.app_restarts.last_mut().expect("pushed").1
     }
 
-    /// Persist `theme` and active `apps` into `slots::KEEP`.
     fn save_workspace_state(&self) {
         let Some(ref k) = self.keep else { return };
         let encoded = self.core.encode_state();
@@ -657,558 +663,39 @@ impl SessionService {
         k.write_bytes(6, &bytes[..len]);
     }
 
-    /// Query `silica.device.Manager` truthfully for TPM2 and network interface speed.
     fn refresh_hardware_facts(&mut self) {
         let tpm_present = self.devices.list(dev_mgr::Class::Tpm, 0).is_ok_and(|r| !r.devices.is_empty());
         self.core.set_tpm_verified(tpm_present);
-
-        if let Ok(net_devs) = self.devices.list(dev_mgr::Class::Network, 0) {
-            self.net_driver_label = if net_devs.devices.iter().any(|d| d.driver.contains("i225")) {
-                "2.5G"
-            } else if !net_devs.devices.is_empty() {
-                "1G"
-            } else {
-                "Offline"
-            };
-        }
     }
 
-    /// Register `devmgr.watch(Class::Tpm, ...)` so late-starting TPM drivers update attestation.
-    fn watch_tpm(&mut self) {
-        if let Some(note) = derive_handle(slots::EVENTS, Rights::WRITE, SIG_TPM_CHANGED) {
-            let _ = self.devices.watch(dev_mgr::Class::Tpm, note);
-        }
-    }
-
-    /// Arm zero-poll shell actions with `compositor.poll_shell_action(Some(note))`,
-    /// poll pending Audio popover changes via `compositor.poll_audio_action()`, and
-    /// dispatch all queued FIFO actions immediately.
-    fn drain_shell_actions(&mut self) {
-        // 1. Poll live Audio popover volume/mute updates immediately (zero 60-second lag!).
-        if let Ok(audio_rep) = self.compositor.poll_audio_action() {
-            let (cur_vol, cur_muted) =
-                self.last_telemetry.as_ref().map(|t| (t.audio_pct, t.audio_muted)).unwrap_or_else(|| match self.mixer.list_outputs() {
-                    Ok(rep) => (rep.master_volume_pct.min(100), rep.muted),
-                    Err(_) => (65, false),
-                });
-            if let Some((next_vol, next_muted)) = apply_audio_action(cur_vol, cur_muted, audio_rep.volume_pct, audio_rep.mute_action) {
-                let _ = self.mixer.set_master_volume(next_vol, next_muted);
-                self.push_telemetry(true);
-            }
-        }
-
-        // 2. Drain all FIFO shell actions (re-arming wakeup notification on the final call).
-        for _ in 0..32 {
-            let note = derive_handle(slots::EVENTS, Rights::WRITE, SIG_SHELL_ACTION);
-            let Ok(rep) = self.compositor.poll_shell_action(note) else { break };
-            let launch_app = String::from(rep.launch_app);
-            let revoke_id = rep.revoke_grant_id;
-            let lock_req = rep.lock_requested;
-            let toggle_theme = rep.toggle_theme;
-            let had_any = !launch_app.is_empty() || revoke_id != 0 || lock_req || toggle_theme;
-
-            if toggle_theme {
-                let next_dark = !self.core.dark_theme();
-                self.apply_theme(next_dark);
-            }
-            if lock_req {
-                self.enter_locked_state();
-            }
-            if revoke_id != 0 {
-                let _ = self.revoke_grant_inner(revoke_id);
-            }
-            if !launch_app.is_empty() {
-                let _ = self.launch_inner(&launch_app);
-            }
-            if !had_any {
-                break;
-            }
-        }
-    }
-
-    /// Sync theme to compositor, persist to `slots::KEEP`, and redraw Login screen if visible.
     fn apply_theme(&mut self, dark: bool) {
         self.core.set_dark_theme(dark);
         let wire = if dark { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
         let _ = self.compositor.set_theme(wire);
-        self.save_workspace_state();
-        if self.core.state() == State::Locked {
-            self.render_login_surface();
-        }
+        self.save_preferences();
+        self.notify_pref_watchers();
     }
 
-    /// Collect truthful live telemetry from wall clock, audio mixer, network stack, and grants.
-    fn sample_telemetry(&mut self) -> TelemetrySnapshot {
-        let wall_secs = silica_rt::time::now().map(|w| w.ns / 1_000_000_000);
-        let uptime_secs = silica_rt::clock().now() / 1_000_000_000;
-
-        let (audio_pct, audio_muted) = match self.mixer.list_outputs() {
-            Ok(rep) => (rep.master_volume_pct.min(100), rep.muted),
-            Err(_) => (0, true),
-        };
-
-        let net_up = self.net.inspect().is_ok_and(|rep| rep.ipv4 != 0);
-        let speed_label = if net_up { self.net_driver_label } else { "Offline" };
-
-        self.core.format_telemetry(wall_secs, uptime_secs, net_up, speed_label, audio_pct, audio_muted)
-    }
-
-    /// Push live telemetry and active grants to the compositor only when state changed (or forced).
-    fn push_telemetry(&mut self, force: bool) {
-        self.push_telemetry_inner(force, true);
-    }
-
-    fn push_telemetry_inner(&mut self, force: bool, allow_login_redraw: bool) {
-        let snap = self.sample_telemetry();
-        let grants_sig: Vec<(u64, bool)> = self.core.active_grants().map(|g| (g.grant_id, g.revocable)).collect();
-        let changed = force || self.last_telemetry.as_ref() != Some(&snap) || self.last_grants_sig != grants_sig;
-        if !changed {
-            return;
-        }
-        let clock_changed =
-            self.last_telemetry.as_ref().is_none_or(|prev| prev.clock_hm != snap.clock_hm || prev.date_short != snap.date_short);
-        self.last_telemetry = Some(snap.clone());
-        self.last_grants_sig = grants_sig;
-
-        let wire_tel = Telemetry {
-            clock_hm: snap.clock_hm.as_str(),
-            date_short: snap.date_short.as_str(),
-            net_label: snap.net_label.as_str(),
-            net_up: snap.net_up,
-            audio_pct: snap.audio_pct,
-            audio_muted: snap.audio_muted,
-            active_grants: snap.active_grants,
-        };
-        let wire_grants: Vec<CapGrantInfo<'_>> = self
-            .core
-            .active_grants()
-            .map(|g| CapGrantInfo {
-                grant_id: g.grant_id,
-                app_name: g.app_name.as_str(),
-                scope_label: g.scope_label.as_str(),
-                revocable: g.revocable,
-            })
-            .collect();
-        let _ = self.compositor.set_telemetry(wire_tel, Array::new(&wire_grants));
-
-        if allow_login_redraw && clock_changed && self.core.state() == State::Locked {
-            self.render_login_surface();
-        }
-    }
-
-    /// Choose a Login surface resolution that fits display geometry and current free memory.
-    fn pick_login_dimensions(&mut self) -> (u32, u32) {
-        let (disp_w, disp_h) = match self.compositor.displays() {
-            Ok(rep) => rep
-                .displays
-                .iter()
-                .find(|d| d.primary)
-                .or_else(|| rep.displays.iter().next())
-                .map_or((1280, 800), |d| (d.width.max(480), d.height.max(460))),
-            Err(_) => (1280, 800),
-        };
-        let avail = mem::available();
-        if avail >= (16 << 20) {
-            (disp_w.min(1920), disp_h.min(1080))
-        } else if avail >= (12 << 20) {
-            (disp_w.min(1280), disp_h.min(800))
-        } else if avail >= (5 << 20) {
-            (disp_w.min(640), disp_h.min(480))
-        } else {
-            (480, 460)
-        }
-    }
-
-    /// Create and attach the `SurfaceRole::Login` surface if not already present.
-    fn ensure_login_surface(&mut self) {
-        if self.login_surface.is_some() {
-            return;
-        }
-        let (w, h) = self.pick_login_dimensions();
-        let spec = SurfaceSpec {
-            title: String::from("Session Login"),
-            role: SurfaceRole::Login,
-            min_width: 480,
-            min_height: 460,
-            glass_height: 0,
-        };
-        // sessiond is more trusted than the compositor it supervises, so both the
-        // compositor channel and the created surface channel keep a call time limit.
-        fn login_surface_channel(handle: Handle) -> Channel {
-            Channel::owned_within(handle, SERVICE_CALL_LIMIT)
-        }
-        let mut surface = Surface::with_channel_factory(
-            compositor::Client::from(Channel::within(COMPOSITOR, SERVICE_CALL_LIMIT)),
-            login_surface_channel,
-            spec,
-            w,
-            h,
-        );
-        surface.set_event_signal(SIG_LOGIN_EVENTS);
-        if !surface.connect() {
-            return;
-        }
-
-        let (sw, sh) = (surface.width(), surface.height());
-        let dark = self.core.dark_theme();
-        let px_count = (sw as usize) * (sh as usize);
-        let mut wallpaper_buf = vec![0u32; px_count];
-        render_wallpaper(&mut wallpaper_buf, sw, sh, if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
-
-        self.login_surface = Some(LoginSurface {
-            surface,
-            wallpaper_buf,
-            wallpaper_w: sw,
-            wallpaper_h: sh,
-            wallpaper_dark: dark,
-            atlas: GlyphAtlas::new(),
-            a11y: A11yTree::new(),
-            hits: LoginHits::default(),
-            ui: LoginInteraction::default(),
-            focus: LoginFocus::Passphrase,
-            armed_submit: false,
-            armed_theme: false,
-        });
-        self.render_login_surface();
-    }
-
-    /// Render the 12 px Prism Login / first-boot setup card straight into the lent Login surface.
-    fn render_login_surface(&mut self) {
-        let snap = self.last_telemetry.clone().unwrap_or_else(|| self.sample_telemetry());
-        let dark = self.core.dark_theme();
-        let setup_mode = !self.core.is_configured();
-        let user = String::from(self.core.user());
-        let pass_len = self.pass_buf.chars().count();
-        let tpm_verified = self.core.tpm_verified();
-        let err = self.login_error;
-
-        let Some(ls) = self.login_surface.as_mut() else { return };
-        let (w, h) = (ls.surface.width(), ls.surface.height());
-        if ls.wallpaper_dark != dark || ls.wallpaper_w != w || ls.wallpaper_h != h {
-            ls.wallpaper_buf.resize((w as usize) * (h as usize), 0);
-            render_wallpaper(&mut ls.wallpaper_buf, w, h, if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
-            ls.wallpaper_w = w;
-            ls.wallpaper_h = h;
-            ls.wallpaper_dark = dark;
-        }
-        ls.a11y.clear();
-
-        let th = theme(if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz });
-        let Some(mut canvas) = ls.surface.canvas() else { return };
-        canvas.pixels.copy_from_slice(&ls.wallpaper_buf);
-        ls.hits = draw_login_card_v3(
-            &mut canvas,
-            &mut ls.atlas,
-            th,
-            w,
-            h,
-            &snap.clock_hm,
-            &snap.date_long,
-            &user,
-            pass_len,
-            tpm_verified,
-            err,
-            dark,
-            ls.ui,
-            ls.focus,
-            setup_mode,
-            &mut ls.a11y,
-        );
-        let _ = ls.surface.push_a11y_tree(&ls.a11y);
-        ls.surface.present(&[]);
-    }
-
-    /// Drain all pending input/configure events from the Login surface ring and act on them.
-    fn handle_login_events(&mut self) {
-        let mut pending = Vec::new();
-        if let Some(ls) = self.login_surface.as_mut() {
-            ls.surface.poll_events(&mut pending);
-        }
-
-        let mut action = LoginAction::None;
-        let mut theme_override: Option<bool> = None;
-
-        if let Some(ls) = self.login_surface.as_mut() {
-            for ev in pending {
-                match ev {
-                    UiEvent::Key { usage, pressed: true, mods, ch, .. } => {
-                        let non_text_mod = (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0;
-                        if usage == 0x28 || usage == 0x58 || ch == b'\r' as u32 || ch == b'\n' as u32 {
-                            action = match ls.focus {
-                                LoginFocus::ThemeToggle => LoginAction::ToggleTheme,
-                                LoginFocus::Passphrase | LoginFocus::Submit => LoginAction::Submit,
-                            };
-                            break;
-                        } else if usage == 0x2C && ls.focus != LoginFocus::Passphrase {
-                            action = match ls.focus {
-                                LoginFocus::ThemeToggle => LoginAction::ToggleTheme,
-                                LoginFocus::Submit => LoginAction::Submit,
-                                LoginFocus::Passphrase => LoginAction::None,
-                            };
-                            break;
-                        } else if usage == 0x2A || ch == 0x08 || ch == 0x7F {
-                            ls.focus = LoginFocus::Passphrase;
-                            if self.pass_buf.pop().is_some() {
-                                self.login_error = None;
-                                action = LoginAction::Redraw;
-                            }
-                        } else if usage == 0x29 {
-                            ls.focus = LoginFocus::Passphrase;
-                            wipe_string(&mut self.pass_buf);
-                            self.login_error = None;
-                            action = LoginAction::Redraw;
-                        } else if usage == 0x2B {
-                            ls.focus = if (mods & MOD_SHIFT) != 0 {
-                                match ls.focus {
-                                    LoginFocus::Passphrase => LoginFocus::ThemeToggle,
-                                    LoginFocus::Submit => LoginFocus::Passphrase,
-                                    LoginFocus::ThemeToggle => LoginFocus::Submit,
-                                }
-                            } else {
-                                match ls.focus {
-                                    LoginFocus::Passphrase => LoginFocus::Submit,
-                                    LoginFocus::Submit => LoginFocus::ThemeToggle,
-                                    LoginFocus::ThemeToggle => LoginFocus::Passphrase,
-                                }
-                            };
-                            action = LoginAction::Redraw;
-                        } else if !non_text_mod {
-                            let scalar = if ch >= 0x20 && ch != 0x7F {
-                                char::from_u32(ch)
-                            } else {
-                                hid_usage_to_ascii(usage, (mods & MOD_SHIFT) != 0)
-                            };
-                            if let Some(c) = scalar
-                                && self.pass_buf.len() + c.len_utf8() <= MAX_PASSPHRASE_BYTES
-                            {
-                                ls.focus = LoginFocus::Passphrase;
-                                self.pass_buf.push(c);
-                                self.login_error = None;
-                                action = LoginAction::Redraw;
-                            }
-                        }
-                    }
-                    UiEvent::PointerMove { x, y, .. } => {
-                        let hov_sub = ls.hits.submit_btn.contains(x, y);
-                        let hov_thm = ls.hits.theme_toggle.contains(x, y);
-                        let next = LoginInteraction {
-                            hovered_submit: hov_sub,
-                            pressed_submit: ls.armed_submit && hov_sub,
-                            hovered_theme: hov_thm,
-                            hovered_input: ls.hits.pass_input.contains(x, y),
-                        };
-                        if next != ls.ui {
-                            ls.ui = next;
-                            if action == LoginAction::None {
-                                action = LoginAction::Redraw;
-                            }
-                        }
-                    }
-                    UiEvent::PointerLeave => {
-                        let next =
-                            LoginInteraction { hovered_submit: false, pressed_submit: false, hovered_theme: false, hovered_input: false };
-                        if next != ls.ui {
-                            ls.ui = next;
-                            if action == LoginAction::None {
-                                action = LoginAction::Redraw;
-                            }
-                        }
-                    }
-                    UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => {
-                        if ls.hits.submit_btn.contains(x, y) {
-                            ls.armed_submit = true;
-                            ls.armed_theme = false;
-                            ls.ui.hovered_submit = true;
-                            ls.ui.pressed_submit = true;
-                            ls.focus = LoginFocus::Submit;
-                            if action == LoginAction::None {
-                                action = LoginAction::Redraw;
-                            }
-                        } else if ls.hits.theme_toggle.contains(x, y) {
-                            ls.armed_theme = true;
-                            ls.armed_submit = false;
-                            ls.ui.hovered_theme = true;
-                            ls.focus = LoginFocus::ThemeToggle;
-                            if action == LoginAction::None {
-                                action = LoginAction::Redraw;
-                            }
-                        } else if ls.hits.pass_input.contains(x, y) {
-                            ls.armed_submit = false;
-                            ls.armed_theme = false;
-                            ls.focus = LoginFocus::Passphrase;
-                            if action == LoginAction::None {
-                                action = LoginAction::Redraw;
-                            }
-                        }
-                    }
-                    UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => {
-                        let was_sub = core::mem::take(&mut ls.armed_submit);
-                        let was_thm = core::mem::take(&mut ls.armed_theme);
-                        let hov_sub = ls.hits.submit_btn.contains(x, y);
-                        let hov_thm = ls.hits.theme_toggle.contains(x, y);
-                        ls.ui.pressed_submit = false;
-                        ls.ui.hovered_submit = hov_sub;
-                        ls.ui.hovered_theme = hov_thm;
-                        if was_sub && hov_sub {
-                            action = LoginAction::Submit;
-                            break;
-                        } else if was_thm && hov_thm {
-                            action = LoginAction::ToggleTheme;
-                            break;
-                        } else if (was_sub || was_thm) && action == LoginAction::None {
-                            action = LoginAction::Redraw;
-                        }
-                    }
-                    UiEvent::Text { .. } => {
-                        if let Some(s) = ev.text_str() {
-                            for c in s.chars() {
-                                if !c.is_control() && self.pass_buf.len() + c.len_utf8() <= MAX_PASSPHRASE_BYTES {
-                                    ls.focus = LoginFocus::Passphrase;
-                                    self.pass_buf.push(c);
-                                    self.login_error = None;
-                                    action = LoginAction::Redraw;
-                                }
-                            }
-                        }
-                    }
-                    UiEvent::Configure { flags, .. } => {
-                        theme_override = Some(flags & CONFIGURE_DARK != 0);
-                        if action == LoginAction::None {
-                            action = LoginAction::Redraw;
-                        }
-                    }
-                    UiEvent::A11yPerform { node_id, action: raw_act } => {
-                        if let Some(name) = ls.a11y.find(node_id).map(|n| n.name.clone()) {
-                            match A11yAction::from_raw(raw_act) {
-                                A11yAction::Focus => {
-                                    ls.a11y.set_focus(Some(node_id));
-                                    if name == "Theme Toggle" {
-                                        ls.focus = LoginFocus::ThemeToggle;
-                                    } else if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
-                                        ls.focus = LoginFocus::Submit;
-                                    } else if name == "Passphrase" {
-                                        ls.focus = LoginFocus::Passphrase;
-                                    }
-                                    action = LoginAction::Redraw;
-                                }
-                                A11yAction::Activate => {
-                                    if name == "Unlock Session" || name == "Set Passphrase & Unlock" {
-                                        action = LoginAction::Submit;
-                                        break;
-                                    } else if name == "Theme Toggle" {
-                                        action = LoginAction::ToggleTheme;
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let mut theme_applied = false;
-        if let Some(dark) = theme_override
-            && dark != self.core.dark_theme()
-        {
-            self.apply_theme(dark);
-            theme_applied = true;
-        }
-
-        match action {
-            LoginAction::None => {}
-            LoginAction::Redraw => {
-                if !theme_applied {
-                    self.render_login_surface();
-                }
-            }
-            LoginAction::ToggleTheme => {
-                let next = !self.core.dark_theme();
-                self.apply_theme(next);
-            }
-            LoginAction::Submit => self.submit_login_from_ui(),
-        }
-    }
-
-    /// Submit the typed passphrase from the Login / first-boot setup card UI, always wiping `pass_buf`.
-    fn submit_login_from_ui(&mut self) {
-        let user = String::from(self.core.user());
-        let mut pass = core::mem::take(&mut self.pass_buf);
-        let setup_mode = !self.core.is_configured();
-        let res = if setup_mode {
-            self.set_credentials_inner(&user, "", &pass).and_then(|()| self.login_inner(&user, &pass))
-        } else {
-            self.login_inner(&user, &pass)
-        };
-        wipe_string(&mut pass);
-        if res.is_err() {
-            self.login_error = Some(if setup_mode { "Enter a valid passphrase" } else { "Incorrect passphrase" });
-            if let Some(ls) = self.login_surface.as_mut() {
-                ls.focus = LoginFocus::Passphrase;
-            }
-            self.render_login_surface();
-        }
-    }
-
-    /// Enter `Locked` state: wipe sensitive input buffer, notify compositor, present Login card
-    /// with strictly one full render (zero redundant double/triple redraws).
     fn enter_locked_state(&mut self) {
-        wipe_string(&mut self.pass_buf);
-        self.login_error = None;
         let _ = self.core.lock();
+        self.revoke_home_gates();
         let _ = self.compositor.set_locked(true);
-        self.push_telemetry_inner(true, false);
-        if self.login_surface.is_none() {
-            self.ensure_login_surface();
-        } else {
-            self.render_login_surface();
-        }
+        self.notify_pref_watchers();
     }
 
-    /// Authenticate and unlock the desktop session, reclaiming Login surface memory before
-    /// restoring any persisted workspace apps.
     fn login_inner(&mut self, user: &str, passphrase: &str) -> Result<(), Error> {
         if !self.core.is_configured() {
             let _ = self.try_load_credential();
         }
-        let mut tpm_lockout = false;
         let to_restore = {
-            let mut check_result = TpmCheck::WrongPassphrase;
             let devices = &mut self.devices;
-            let res = self.core.login_with_tpm(user, passphrase, |blob, auth, vh| {
-                let r = Self::check_tpm_blob_on(devices, blob, auth, vh);
-                check_result = r;
-                r
-            });
-            if check_result == TpmCheck::Lockout {
-                tpm_lockout = true;
-            }
-            res
+            self.core.login_with_tpm(user, passphrase, |blob, auth, vh| Self::check_tpm_blob_on(devices, blob, auth, vh))?
         };
-        let to_restore = match to_restore {
-            Ok(list) => list,
-            Err(e) => {
-                if tpm_lockout {
-                    self.login_error = Some("TPM lockout active");
-                }
-                return Err(e);
-            }
-        };
-        wipe_string(&mut self.pass_buf);
-        self.login_error = None;
-
-        // Release Login surface frames and trim heap before spawning apps so full 24+ MiB is free.
-        self.login_surface = None;
-        let _ = mem::trim();
-
         self.ensure_user_home(user);
+        self.try_load_preferences_from_home();
         let _ = self.compositor.set_locked(false);
-        let wire = if self.core.dark_theme() { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
-        let _ = self.compositor.set_theme(wire);
+        self.sync_prefs_to_compositor();
 
-        // Discover current bundles (system + user) before restoring apps.
         self.discover_pkg_apps();
         let mut restore_list = to_restore;
         for id in self.core.apps_to_restore() {
@@ -1217,16 +704,14 @@ impl SessionService {
             }
         }
         for app_id in restore_list {
-            let _ = self.spawn_app(&app_id, 0);
+            let _ = self.spawn_app(&app_id, 0, &[]);
         }
-        self.push_telemetry(true);
+        self.notify_pref_watchers();
         println!("sessiond: unlocked desktop session for {}", self.core.user());
         Ok(())
     }
 
-    /// Launch or focus any installed `pkgstore` application (system or user bundle,
-    /// including optional sub-targets like `"settings:audio"`).
-    fn launch_inner(&mut self, app_name: &str) -> Result<(), Error> {
+    fn launch_inner(&mut self, app_name: &str, extra_args: &[&str]) -> Result<(), Error> {
         let (_base_name, sub_arg) = parse_launch_spec(app_name);
         let resolved = match self.core.launch_target(app_name) {
             Ok(res) => res,
@@ -1238,29 +723,100 @@ impl SessionService {
         };
         let (app_id, needs_spawn) = resolved;
         if !needs_spawn {
+            if !extra_args.is_empty()
+                && let Some(act_cap) = self.running.iter().find(|r| r.app_id == app_id).and_then(|r| r.activation.as_ref().map(|o| o.cap()))
+            {
+                let mut client = app_act::Client::<Channel, Handle>::from(Channel::within(act_cap, SERVICE_CALL_LIMIT));
+                let empty_names: [&str; 0] = [];
+                let _ = client.activate(Array::new(extra_args), None, None, None, None, Array::new(&empty_names));
+            }
             return Ok(());
         }
         let initial_tab = if app_id == "settings" { settings_tab_arg(sub_arg) } else { 0 };
-        self.spawn_app(&app_id, initial_tab)?;
+        self.spawn_app(&app_id, initial_tab, extra_args)?;
         self.save_workspace_state();
-        self.push_telemetry(true);
+        self.notify_pref_watchers();
         Ok(())
     }
 
-    /// A `Compositor` capability for `app_id`, minted by the compositor so
-    /// that every window created through it belongs to `app_id` (whatever
-    /// the application calls itself), and the revocable gate the child gets
-    /// derived from it: `(gate, minted)`.
+    fn open_document_inner(&mut self, file: Handle, name: &str, mime_type: &str) -> Result<(), Error> {
+        if self.core.state() != State::Active {
+            return Err(Error::Locked);
+        }
+        let app_id = match self.core.find_handler(mime_type) {
+            Some(rec) => rec.manifest.id.clone(),
+            None => {
+                self.discover_pkg_apps();
+                self.core.find_handler(mime_type).ok_or(Error::UnknownApp)?.manifest.id.clone()
+            }
+        };
+        if !self.running.iter().any(|r| r.app_id == app_id) {
+            self.spawn_app(&app_id, 0, &[])?;
+            self.save_workspace_state();
+            self.notify_pref_watchers();
+        }
+        if let Some(act_cap) = self.running.iter().find(|r| r.app_id == app_id).and_then(|r| r.activation.as_ref().map(|o| o.cap())) {
+            let mut client = app_act::Client::<Channel, Handle>::from(Channel::within(act_cap, SERVICE_CALL_LIMIT));
+            let args: [&str; 0] = [];
+            let names = [name];
+            let _ = client.activate(Array::new(&args), Some(file), None, None, None, Array::new(&names));
+        }
+        Ok(())
+    }
+
+    fn force_quit_inner(&mut self, app_id: &str) -> Result<(), Error> {
+        let pos = self.running.iter().position(|r| r.app_id == app_id).ok_or(Error::UnknownApp)?;
+        let mut app = self.running.swap_remove(pos);
+        app.revoke_all_grants();
+        let _ = app.child.destroy();
+        let _ = mem::trim();
+        let _ = self.core.on_app_exited(app_id, false);
+        self.app_restart_entry(app_id).cancel();
+        self.save_workspace_state();
+        self.notify_pref_watchers();
+        println!("sessiond: force-quit '{}'", app_id);
+        Ok(())
+    }
+
+    fn power_inner(&mut self, action: PowerAction) -> Result<(), Error> {
+        match action {
+            PowerAction::Lock => {
+                self.enter_locked_state();
+                Ok(())
+            }
+            PowerAction::LogOut => {
+                for mut app in self.running.drain(..) {
+                    let id = app.app_id.clone();
+                    app.revoke_all_grants();
+                    let _ = app.child.destroy();
+                    let _ = self.core.on_app_exited(&id, false);
+                }
+                let _ = mem::trim();
+                self.save_workspace_state();
+                self.enter_locked_state();
+                Ok(())
+            }
+            PowerAction::Restart | PowerAction::ShutDown => {
+                self.save_preferences();
+                for mut app in self.running.drain(..) {
+                    app.revoke_all_grants();
+                    let _ = app.child.destroy();
+                }
+                let reboot = action == PowerAction::Restart;
+                self.system.shutdown(reboot).map_err(|_| Error::SpawnFailed)?;
+                Ok(())
+            }
+            PowerAction::Unknown(_) => Err(Error::BadCredentials),
+        }
+    }
+
     fn app_compositor(&mut self, app_id: &str, rights: Rights) -> Result<(Handle, Handle), Error> {
         let minted = self.compositor.app_grant(app_id).map_err(|_| Error::SpawnFailed)?.compositor;
         let gate = derive_handle(minted.cap(), rights, 0).ok_or(Error::SpawnFailed)?;
         Ok((gate, minted))
     }
 
-    /// Spawn any discovered `pkgstore` application (system or user bundle) from its
-    /// immutable bundle directory, bounded by `manifest.memory_bits`, with dedicated
-    /// intermediate revocable CSpace gates in canonical SDK slot order.
-    fn spawn_app(&mut self, app_id: &str, initial_tab: u64) -> Result<(), Error> {
+    fn spawn_app(&mut self, app_id: &str, initial_tab: u64, extra_args: &[&str]) -> Result<(), Error> {
         if self.running.iter().any(|r| r.app_id == app_id) {
             return Ok(());
         }
@@ -1271,13 +827,10 @@ impl SessionService {
         let is_system = rec.system;
         let manifest = rec.manifest.clone();
 
-        // Defense in depth: never grant any system capability unless `pkgstore`
-        // cryptographically verified this bundle under `system.keys`.
         if !is_system && manifest.caps.iter().any(|c| c.is_system()) {
             return Err(Error::SpawnFailed);
         }
 
-        // Open the binary file read-only from the immutable `pkgstore` bundle directory.
         let opened = self.pkgstore.open(&bundle_id).map_err(|_| Error::SpawnFailed)?;
         let mut cur_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(opened.root, SERVICE_CALL_LIMIT));
         let comps: Vec<&str> = manifest.bin.split('/').collect();
@@ -1300,9 +853,19 @@ impl SessionService {
             return Err(Error::SpawnFailed);
         };
 
+        let child_id = self.next_child_id;
+        self.next_child_id = self.next_child_id.wrapping_add(1).max(1);
+        if self.next_child_id >= BADGE_NOTIFY {
+            self.next_child_id = 1;
+        }
+
         let rights = call_rights();
-        let observe_badge = CLIENTS | (scope::SESSION_OBSERVE << scope::SHIFT);
-        let control_badge = CLIENTS | ((scope::SESSION_OBSERVE | scope::SESSION_CONTROL) << scope::SHIFT);
+        let observe_badge = CLIENTS | child_id | (scope::SESSION_OBSERVE << scope::SHIFT);
+        let launch_badge = CLIENTS | child_id | ((scope::SESSION_OBSERVE | scope::SESSION_LAUNCH) << scope::SHIFT);
+        let control_badge =
+            CLIENTS | child_id | ((scope::SESSION_OBSERVE | scope::SESSION_CONTROL | scope::SESSION_LAUNCH) << scope::SHIFT);
+        let notify_badge = BADGE_NOTIFY | child_id | (scope::NOTIFICATIONS_NOTIFY << scope::SHIFT);
+        let picker_badge = BADGE_PICKER | child_id | ((scope::PICKER_OPEN | scope::PICKER_SAVE) << scope::SHIFT);
 
         let dir_count = manifest.dir_caps().count();
         let mut child_grants = vec![Grant::none(); (SLOT_FIRST_DIR as usize) + dir_count];
@@ -1310,6 +873,11 @@ impl SessionService {
         let mut template_gates: Vec<Vec<Handle>> = Vec::new();
         let mut dir_names: Vec<String> = Vec::new();
         let mut next_dir_idx = 0usize;
+
+        let activation = if manifest.single_instance { OwnedObject::new(ObjectType::Endpoint, 0).ok() } else { None };
+        if let Some(ref act) = activation {
+            child_grants[SLOT_ACTIVATION as usize] = Grant::lend(act.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0));
+        }
 
         for cap in &manifest.caps {
             match cap {
@@ -1322,6 +890,12 @@ impl SessionService {
                 AppCap::SessionObserve => {
                     let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
                     child_grants[SLOT_SESSION as usize] = Grant::badged(g.cap(), rights, observe_badge);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
+                AppCap::SessionLaunch => {
+                    let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_SESSION as usize] = Grant::badged(g.cap(), rights, launch_badge);
                     scope_labels.push(cap.scope_label());
                     template_gates.push(vec![g]);
                 }
@@ -1359,7 +933,7 @@ impl SessionService {
                         template_gates.push(vec![g]);
                     }
                 }
-                AppCap::NetObserve if is_system => {
+                AppCap::NetObserve | AppCap::NetControl if is_system => {
                     let g = derive_handle(NET_TCP, rights, 0).ok_or(Error::SpawnFailed)?;
                     child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
                     scope_labels.push(cap.scope_label());
@@ -1407,6 +981,18 @@ impl SessionService {
                     scope_labels.push(cap.scope_label());
                     template_gates.push(vec![g]);
                 }
+                AppCap::Notify => {
+                    let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_NOTIFY as usize] = Grant::badged(g.cap(), rights, notify_badge);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
+                AppCap::Picker => {
+                    let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
+                    child_grants[SLOT_PICKER as usize] = Grant::badged(g.cap(), rights, picker_badge);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
                 AppCap::Dir { name, write } => {
                     let slot_idx = (SLOT_FIRST_DIR as usize) + next_dir_idx;
                     next_dir_idx += 1;
@@ -1423,12 +1009,6 @@ impl SessionService {
             }
         }
 
-        let child_id = self.next_child_id;
-        self.next_child_id = self.next_child_id.wrapping_add(1).max(1);
-        if self.next_child_id >= BADGE_LOGIN_A11Y {
-            self.next_child_id = 1;
-        }
-
         let mut args = [0u64; 8];
         args[0] = u64::from(self.core.dark_theme());
         args[1] = initial_tab;
@@ -1441,6 +1021,10 @@ impl SessionService {
                 }
                 options.push_str(name);
             }
+        }
+        if !extra_args.is_empty() {
+            options.push_str(" arg=");
+            options.push_str(extra_args[0]);
         }
 
         let aspace_bits = if manifest.memory_bits >= 30 {
@@ -1473,10 +1057,6 @@ impl SessionService {
             Ok(c) => Ok(c),
             Err(silica_proc::SpawnError::Kernel(sys::Error::NoMemory)) if prog.mem_bits > MIN_MEMORY_BITS => {
                 prog.mem_bits = prog.mem_bits.saturating_sub(1).max(MIN_MEMORY_BITS);
-                println!(
-                    "sessiond: no room for app '{}' to have 2^{} bytes; it starts with 2^{}",
-                    manifest.id, manifest.memory_bits, prog.mem_bits
-                );
                 spawn(&self.parent, &prog)
             }
             Err(e) => Err(e),
@@ -1500,12 +1080,12 @@ impl SessionService {
 
         let now = silica_rt::clock().now();
         self.app_restart_entry(&manifest.id).started(now);
-        self.running.push(RunningApp { app_id: manifest.id.clone(), child_id, child, events, grants: live_grants });
+        self.running.push(RunningApp { app_id: manifest.id.clone(), child_id, child, events, activation, grants: live_grants });
         println!("sessiond: launched '{}' v{} (child {})", manifest.id, manifest.version, child_id);
+        self.notify_pref_watchers();
         Ok(())
     }
 
-    /// Revoke `grant_id` in O(1) via `Handle::revoke` (`sys::cap_revoke`) + slot deletion.
     fn revoke_grant_inner(&mut self, grant_id: u64) -> Result<(), Error> {
         let entry = self.core.revoke_grant(grant_id)?;
         for app in &mut self.running {
@@ -1516,42 +1096,24 @@ impl SessionService {
             }
         }
         println!("sessiond: revoked grant {} ({} / {})", entry.grant_id, entry.app_name, entry.scope_label);
-        self.push_telemetry(true);
+        self.notify_pref_watchers();
         Ok(())
     }
 
-    /// Handle a compositor restart (bit 0 of `slots::EVENTS`): re-sync lock/theme/telemetry,
-    /// recreate Login surface if locked, re-arm shell actions, and notify running apps.
     fn handle_compositor_restarted(&mut self) {
-        let _running_builtins = self.core.on_compositor_restarted();
+        let _ = self.core.on_compositor_restarted();
         println!("sessiond: compositor restarted (#{}); re-syncing desktop state", self.core.compositor_restarts());
-
         let locked = self.core.state() == State::Locked;
-        let wire = if self.core.dark_theme() { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
-        let _ = self.compositor.set_theme(wire);
+        self.sync_prefs_to_compositor();
         let _ = self.compositor.set_locked(locked);
-        self.push_installed_apps();
-
-        if locked {
-            self.login_surface = None;
-            let _ = mem::trim();
-            self.push_telemetry_inner(true, false);
-            self.ensure_login_surface();
-        } else {
-            self.push_telemetry(true);
-        }
-
-        // Notify every running desktop app (built-in and pkgstore) on bit 0 of `slots::EVENTS`.
         for app in &self.running {
             if let Some(sig_cap) = derive_handle(app.events.cap(), Rights::WRITE, SIG_COMPOSITOR_RESTART) {
                 let _ = sys::signal(sig_cap.cap());
             }
         }
-
-        self.drain_shell_actions();
+        self.notify_pref_watchers();
     }
 
-    /// Handle a child exit message or kernel fault report arriving on `ENDPOINT`.
     fn handle_child_report(&mut self, msg: &sys::Message) {
         let child_id = msg.badge & !FAULT_BADGE;
         let Some(pos) = self.running.iter().position(|r| r.child_id == child_id) else {
@@ -1575,9 +1137,7 @@ impl SessionService {
         let mut app = self.running.swap_remove(pos);
         let app_id = app.app_id.clone();
         app.revoke_all_grants();
-        if app.child.destroy().is_err() {
-            println!("sessiond: warning: '{}' memory did not reclaim cleanly", app_id);
-        }
+        let _ = app.child.destroy();
         let _ = mem::trim();
 
         let should_restart = self.core.on_app_exited(&app_id, crashed);
@@ -1588,20 +1148,18 @@ impl SessionService {
             let streak = restarts.streak;
             if keeps_crashing(streak) {
                 restarts.cancel();
-                println!("sessiond: app '{app_id}' crashed {streak} times in a row soon after starting; it stays closed until launched");
                 self.core.give_up_app(&app_id);
                 self.save_workspace_state();
             } else if due <= now {
-                let _ = self.spawn_app(&app_id, 0);
+                let _ = self.spawn_app(&app_id, 0, &[]);
             }
         } else {
             self.app_restart_entry(&app_id).cancel();
             self.save_workspace_state();
         }
-        self.push_telemetry(true);
+        self.notify_pref_watchers();
     }
 
-    /// Spawn any crashed app whose `Restarts` backoff deadline has elapsed.
     fn run_due_restarts(&mut self) {
         if self.core.state() != State::Active {
             return;
@@ -1614,24 +1172,16 @@ impl SessionService {
             .map(|(id, _)| id.clone())
             .collect();
         for app_id in due_apps {
-            if self.spawn_app(&app_id, 0).is_err() {
+            if self.spawn_app(&app_id, 0, &[]).is_err() {
                 let _ = self.app_restart_entry(&app_id).failed(now);
             }
-            self.push_telemetry(true);
+            self.notify_pref_watchers();
         }
     }
 
-    /// Compute the next exact wakeup deadline (earliest pending restart backoff or next
-    /// clock minute boundary — never busy polling!).
+    /// Zero idle wakeups when no app restart backoff is pending (`Wait::Forever`).
     fn next_wait(&self) -> Wait {
-        let now = silica_rt::clock().now();
-        let sec_in_min = match silica_rt::time::now() {
-            Some(w) => (w.ns / 1_000_000_000) % 60,
-            None => (now / 1_000_000_000) % 60,
-        };
-        let to_next_min = (60 - sec_in_min).max(1).saturating_mul(1_000_000_000);
-        let mut deadline = now.saturating_add(to_next_min);
-
+        let mut deadline = u64::MAX;
         if self.core.state() == State::Active {
             for (_, r) in &self.app_restarts {
                 if r.due != 0 {
@@ -1639,21 +1189,27 @@ impl SessionService {
                 }
             }
         }
-        Wait::Until(deadline)
+        if deadline == u64::MAX { Wait::Forever } else { Wait::Until(deadline) }
     }
 
-    /// Dispatch a `silica.session.Manager` request with full scope enforcement,
-    /// handling `status` (ordinal 1) and `list_grants` (ordinal 5) directly so
-    /// dynamically discovered `pkgstore` apps and their revocable grants borrow
-    /// straight from `self.core`.
+    fn caller_app_id(&self, badge: u64) -> String {
+        let cid = badge & CHILD_ID_MASK;
+        if cid == 0 {
+            return String::from("system");
+        }
+        self.running.iter().find(|r| r.child_id == cid).map_or_else(|| String::from("system"), |r| r.app_id.clone())
+    }
+
     fn answer_session_rpc(
         &mut self,
+        badge: u64,
         caller: Caller,
         request: &[u8],
         caps: CapList<Handle>,
         reply: &mut [u8],
         reply_caps: &mut CapList<Handle>,
     ) -> usize {
+        self.active_badge = badge;
         if let Ok(hdr) = Header::decode(request)
             && !hdr.reply
             && hdr.version == session_mgr::VERSION
@@ -1714,13 +1270,365 @@ impl SessionService {
                         status_reply(reply, reply_caps, ListGrantsRequest::ORDINAL, session_mgr::VERSION, Status::ReplyTooLarge)
                     });
                 }
+                GetPreferencesRequest::ORDINAL => {
+                    if !(caller.has(scope::SESSION_OBSERVE) || caller.has(scope::SESSION_CONTROL)) {
+                        return status_reply(
+                            reply,
+                            reply_caps,
+                            GetPreferencesRequest::ORDINAL,
+                            session_mgr::VERSION,
+                            Status::PermissionDenied,
+                        );
+                    }
+                    if let Err(e) = GetPreferencesRequest::decode_message(request, caps) {
+                        return status_reply(reply, reply_caps, GetPreferencesRequest::ORDINAL, session_mgr::VERSION, refusal(e));
+                    }
+                    let p = self.core.prefs();
+                    let pins: Vec<&str> = p.dock_pins.iter().map(String::as_str).collect();
+                    let rep = GetPreferencesReply {
+                        prefs: WirePreferences {
+                            dark_theme: p.dark_theme,
+                            accent: p.accent,
+                            wallpaper: p.wallpaper.as_str(),
+                            dock_pins: Array::new(&pins),
+                            dock_size: p.dock_size,
+                            dock_magnify: p.dock_magnify,
+                            dock_autohide: p.dock_autohide,
+                            scale_pct: p.scale_pct,
+                            timezone: p.timezone.as_str(),
+                            locale: p.locale.as_str(),
+                            keyboard_layout: p.keyboard_layout.as_str(),
+                            key_repeat_delay_ms: p.key_repeat_delay_ms,
+                            key_repeat_rate_hz: p.key_repeat_rate_hz,
+                            pointer_speed: p.pointer_speed,
+                            natural_scroll: p.natural_scroll,
+                            reduce_transparency: p.reduce_transparency,
+                            reduce_motion: p.reduce_motion,
+                            increase_contrast: p.increase_contrast,
+                            text_scale_pct: p.text_scale_pct,
+                            dnd: p.dnd,
+                        },
+                    };
+                    return rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
+                        status_reply(reply, reply_caps, GetPreferencesRequest::ORDINAL, session_mgr::VERSION, Status::ReplyTooLarge)
+                    });
+                }
+                AppsRequest::ORDINAL => {
+                    if !(caller.has(scope::SESSION_OBSERVE) || caller.has(scope::SESSION_CONTROL) || caller.has(scope::SESSION_LAUNCH)) {
+                        return status_reply(reply, reply_caps, AppsRequest::ORDINAL, session_mgr::VERSION, Status::PermissionDenied);
+                    }
+                    if let Err(e) = AppsRequest::decode_message(request, caps) {
+                        return status_reply(reply, reply_caps, AppsRequest::ORDINAL, session_mgr::VERSION, refusal(e));
+                    }
+                    let cat_vecs: Vec<Vec<&str>> =
+                        self.core.apps().iter().map(|r| r.manifest.categories.iter().map(String::as_str).collect()).collect();
+                    let hnd_vecs: Vec<Vec<&str>> =
+                        self.core.apps().iter().map(|r| r.manifest.handles.iter().map(String::as_str).collect()).collect();
+                    let entries: Vec<AppEntry<'_>> = self
+                        .core
+                        .apps()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, rec)| AppEntry {
+                            app_id: rec.manifest.id.as_str(),
+                            name: rec.manifest.name.as_str(),
+                            description: rec.manifest.description.as_str(),
+                            version: rec.manifest.version.as_str(),
+                            icon_path: rec.manifest.icon.as_deref().unwrap_or(""),
+                            categories: Array::new(&cat_vecs[i]),
+                            handles: Array::new(&hnd_vecs[i]),
+                            single_instance: rec.manifest.single_instance,
+                            default_width: rec.manifest.default_size.map_or(0, |s| s.0),
+                            default_height: rec.manifest.default_size.map_or(0, |s| s.1),
+                            running: rec.running,
+                            restarts: rec.restarts,
+                        })
+                        .collect();
+                    let rep = AppsReply { apps: Array::new(&entries) };
+                    return rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
+                        status_reply(reply, reply_caps, AppsRequest::ORDINAL, session_mgr::VERSION, Status::ReplyTooLarge)
+                    });
+                }
+                ListWindowGeometryRequest::ORDINAL => {
+                    if !(caller.has(scope::SESSION_OBSERVE) || caller.has(scope::SESSION_CONTROL)) {
+                        return status_reply(
+                            reply,
+                            reply_caps,
+                            ListWindowGeometryRequest::ORDINAL,
+                            session_mgr::VERSION,
+                            Status::PermissionDenied,
+                        );
+                    }
+                    if let Err(e) = ListWindowGeometryRequest::decode_message(request, caps) {
+                        return status_reply(reply, reply_caps, ListWindowGeometryRequest::ORDINAL, session_mgr::VERSION, refusal(e));
+                    }
+                    let geoms: Vec<WireWindowGeometry<'_>> = self
+                        .core
+                        .window_geometries()
+                        .iter()
+                        .map(|g| WireWindowGeometry {
+                            app_id: g.app_id.as_str(),
+                            x: g.x,
+                            y: g.y,
+                            width: g.width,
+                            height: g.height,
+                            tile: g.tile,
+                        })
+                        .collect();
+                    let rep = ListWindowGeometryReply { geoms: Array::new(&geoms) };
+                    return rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
+                        status_reply(reply, reply_caps, ListWindowGeometryRequest::ORDINAL, session_mgr::VERSION, Status::ReplyTooLarge)
+                    });
+                }
                 _ => {}
             }
         }
         session_mgr::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
     }
 
-    /// Handle signals arriving on `slots::EVENTS`.
+    fn answer_notifications_rpc(
+        &mut self,
+        badge: u64,
+        caller: Caller,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut [u8],
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        self.active_badge = badge;
+        if let Ok(hdr) = Header::decode(request)
+            && !hdr.reply
+            && hdr.version == notif_proto::VERSION
+            && hdr.ordinal == NotifListRequest::ORDINAL
+        {
+            if !caller.has(scope::NOTIFICATIONS_SHELL) {
+                return status_reply(reply, reply_caps, NotifListRequest::ORDINAL, notif_proto::VERSION, Status::PermissionDenied);
+            }
+            if let Err(e) = NotifListRequest::decode_message(request, caps) {
+                return status_reply(reply, reply_caps, NotifListRequest::ORDINAL, notif_proto::VERSION, refusal(e));
+            }
+            let act_vecs: Vec<Vec<&str>> =
+                self.core.notifications().iter().map(|n| n.actions.iter().map(String::as_str).collect()).collect();
+            let items: Vec<NotificationItem<'_>> = self
+                .core
+                .notifications()
+                .iter()
+                .enumerate()
+                .map(|(i, n)| NotificationItem {
+                    id: n.id,
+                    app_id: n.app_id.as_str(),
+                    title: n.title.as_str(),
+                    body: n.body.as_str(),
+                    actions: Array::new(&act_vecs[i]),
+                    icon: n.icon.as_str(),
+                    timestamp_s: n.timestamp_s,
+                    read: n.read,
+                })
+                .collect();
+            let rep = NotifListReply { items: Array::new(&items), dnd: self.core.prefs().dnd };
+            return rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
+                status_reply(reply, reply_caps, NotifListRequest::ORDINAL, notif_proto::VERSION, Status::ReplyTooLarge)
+            });
+        }
+        notif_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
+    }
+
+    fn answer_picker_rpc(
+        &mut self,
+        badge: u64,
+        caller: Caller,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut [u8],
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        self.active_badge = badge;
+        if let Ok(hdr) = Header::decode(request)
+            && !hdr.reply
+            && hdr.version == picker_proto::VERSION
+        {
+            match hdr.ordinal {
+                picker_proto::OpenFileRequest::ORDINAL => {
+                    if !caller.has(scope::PICKER_OPEN) {
+                        return status_reply(
+                            reply,
+                            reply_caps,
+                            picker_proto::OpenFileRequest::ORDINAL,
+                            picker_proto::VERSION,
+                            Status::PermissionDenied,
+                        );
+                    }
+                    let req = match picker_proto::OpenFileRequest::decode_message(request, caps) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return status_reply(
+                                reply,
+                                reply_caps,
+                                picker_proto::OpenFileRequest::ORDINAL,
+                                picker_proto::VERSION,
+                                refusal(e),
+                            );
+                        }
+                    };
+                    let filters: Vec<String> = req.mime_types.iter().map(String::from).collect();
+                    let res = self.run_picker(picker::PickerMode::OpenSingle { mime_types: filters }, false);
+                    return match res {
+                        Ok(mut picked) => {
+                            if let Some((file, name)) = picked.files.drain(..).next() {
+                                let rep = picker_proto::OpenFileReply { file, name: name.as_str() };
+                                rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
+                                    status_reply(
+                                        reply,
+                                        reply_caps,
+                                        picker_proto::OpenFileRequest::ORDINAL,
+                                        picker_proto::VERSION,
+                                        Status::ReplyTooLarge,
+                                    )
+                                })
+                            } else {
+                                encode_error_reply(
+                                    reply,
+                                    reply_caps,
+                                    picker_proto::OpenFileRequest::ORDINAL,
+                                    picker_proto::VERSION,
+                                    &picker_proto::Error::Cancelled,
+                                )
+                                .unwrap_or(0)
+                            }
+                        }
+                        Err(e) => encode_error_reply(reply, reply_caps, picker_proto::OpenFileRequest::ORDINAL, picker_proto::VERSION, &e)
+                            .unwrap_or(0),
+                    };
+                }
+                picker_proto::SaveFileRequest::ORDINAL => {
+                    if !caller.has(scope::PICKER_SAVE) {
+                        return status_reply(
+                            reply,
+                            reply_caps,
+                            picker_proto::SaveFileRequest::ORDINAL,
+                            picker_proto::VERSION,
+                            Status::PermissionDenied,
+                        );
+                    }
+                    let req = match picker_proto::SaveFileRequest::decode_message(request, caps) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return status_reply(
+                                reply,
+                                reply_caps,
+                                picker_proto::SaveFileRequest::ORDINAL,
+                                picker_proto::VERSION,
+                                refusal(e),
+                            );
+                        }
+                    };
+                    let suggested = String::from(req.suggested_name);
+                    let res = self.run_picker(picker::PickerMode::Save { suggested_name: suggested }, true);
+                    return match res {
+                        Ok(mut picked) => {
+                            if let Some((file, name)) = picked.files.drain(..).next() {
+                                let rep = picker_proto::SaveFileReply { file, name: name.as_str() };
+                                rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
+                                    status_reply(
+                                        reply,
+                                        reply_caps,
+                                        picker_proto::SaveFileRequest::ORDINAL,
+                                        picker_proto::VERSION,
+                                        Status::ReplyTooLarge,
+                                    )
+                                })
+                            } else {
+                                encode_error_reply(
+                                    reply,
+                                    reply_caps,
+                                    picker_proto::SaveFileRequest::ORDINAL,
+                                    picker_proto::VERSION,
+                                    &picker_proto::Error::Cancelled,
+                                )
+                                .unwrap_or(0)
+                            }
+                        }
+                        Err(e) => encode_error_reply(reply, reply_caps, picker_proto::SaveFileRequest::ORDINAL, picker_proto::VERSION, &e)
+                            .unwrap_or(0),
+                    };
+                }
+                picker_proto::OpenFilesRequest::ORDINAL => {
+                    if !caller.has(scope::PICKER_OPEN) {
+                        return status_reply(
+                            reply,
+                            reply_caps,
+                            picker_proto::OpenFilesRequest::ORDINAL,
+                            picker_proto::VERSION,
+                            Status::PermissionDenied,
+                        );
+                    }
+                    let req = match picker_proto::OpenFilesRequest::decode_message(request, caps) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return status_reply(
+                                reply,
+                                reply_caps,
+                                picker_proto::OpenFilesRequest::ORDINAL,
+                                picker_proto::VERSION,
+                                refusal(e),
+                            );
+                        }
+                    };
+                    let filters: Vec<String> = req.mime_types.iter().map(String::from).collect();
+                    let res = self.run_picker(picker::PickerMode::OpenMulti { mime_types: filters }, false);
+                    return match res {
+                        Ok(picked) => {
+                            let mut handles: Vec<Handle> = Vec::new();
+                            let mut owned_names: Vec<String> = Vec::new();
+                            for (h, n) in picked.files {
+                                handles.push(h);
+                                owned_names.push(n);
+                            }
+                            let mut h_iter = handles.into_iter();
+                            let name_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+                            let rep = picker_proto::OpenFilesReply {
+                                file0: h_iter.next(),
+                                file1: h_iter.next(),
+                                file2: h_iter.next(),
+                                file3: h_iter.next(),
+                                names: Array::new(&name_refs),
+                            };
+                            rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
+                                status_reply(
+                                    reply,
+                                    reply_caps,
+                                    picker_proto::OpenFilesRequest::ORDINAL,
+                                    picker_proto::VERSION,
+                                    Status::ReplyTooLarge,
+                                )
+                            })
+                        }
+                        Err(e) => encode_error_reply(reply, reply_caps, picker_proto::OpenFilesRequest::ORDINAL, picker_proto::VERSION, &e)
+                            .unwrap_or(0),
+                    };
+                }
+                _ => {}
+            }
+        }
+        picker_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
+    }
+
+    fn run_picker(&mut self, mode: picker::PickerMode, write: bool) -> Result<picker::PickedFiles, picker_proto::Error> {
+        if self.core.state() != State::Active {
+            return Err(picker_proto::Error::Unavailable);
+        }
+        let home = self.open_user_home(write).ok_or(picker_proto::Error::Unavailable)?;
+        picker::run_picker_modal(
+            COMPOSITOR,
+            home,
+            mode,
+            self.core.prefs().dark_theme,
+            self.core.prefs().accent,
+            SERVICE_CALL_LIMIT,
+            SIG_COMPOSITOR_RESTART,
+        )
+    }
+
     fn handle_signals(&mut self, bits: u64) {
         if bits & silica_rt::END != 0 {
             self.shutdown();
@@ -1731,45 +1639,33 @@ impl SessionService {
         if bits & SIG_DEVMGR_RESTART != 0 {
             self.watch_tpm();
             self.refresh_hardware_facts();
-            self.push_telemetry_inner(false, false);
-            if self.core.state() == State::Locked {
-                self.render_login_surface();
-            }
+            self.notify_pref_watchers();
         }
         if bits & SIG_TPM_CHANGED != 0 {
             self.refresh_hardware_facts();
-            if self.core.state() == State::Locked {
-                self.render_login_surface();
-            }
-        }
-        if bits & (SIG_MIXER_RESTART | SIG_NET_RESTART) != 0 {
-            self.push_telemetry(false);
+            self.notify_pref_watchers();
         }
         if bits & SIG_PKGSTORE_RESTART != 0 {
+            self.watch_pkgstore();
+            self.discover_pkg_apps();
+        }
+        if bits & SIG_PKGSTORE_CHANGED != 0 {
             self.discover_pkg_apps();
         }
         if bits & SIG_FSD_RESTART != 0 {
             self.watch_fs();
-            if !self.core.is_configured() && self.try_load_credential() && self.core.state() == State::Locked {
-                self.render_login_surface();
+            if !self.core.is_configured() && self.try_load_credential() {
+                self.notify_pref_watchers();
             }
         }
-        if bits & SIG_FS_CHANGED != 0 && !self.core.is_configured() && self.try_load_credential() && self.core.state() == State::Locked {
-            self.render_login_surface();
-        }
-        if bits & SIG_SHELL_ACTION != 0 {
-            self.drain_shell_actions();
-        }
-        if bits & SIG_LOGIN_EVENTS != 0 {
-            self.handle_login_events();
+        if bits & SIG_FS_CHANGED != 0 && !self.core.is_configured() && self.try_load_credential() {
+            self.notify_pref_watchers();
         }
     }
 
-    /// Clean shutdown on `silica_rt::END`: wipe passphrases, persist workspace, stop apps, exit 0.
     fn shutdown(&mut self) -> ! {
-        wipe_string(&mut self.pass_buf);
-        self.save_workspace_state();
-        self.login_surface = None;
+        self.save_preferences();
+        self.revoke_home_gates();
         for mut app in self.running.drain(..) {
             app.revoke_all_grants();
             let _ = app.child.destroy();
@@ -1803,7 +1699,7 @@ impl session_mgr::Server<Handle> for SessionService {
     }
 
     fn launch<'a>(&'a mut self, app_id: &'a str) -> Result<LaunchReply, Error> {
-        self.launch_inner(app_id)?;
+        self.launch_inner(app_id, &[])?;
         Ok(LaunchReply {})
     }
 
@@ -1838,9 +1734,230 @@ impl session_mgr::Server<Handle> for SessionService {
         self.set_credentials_inner(user, current_passphrase, new_passphrase)?;
         Ok(SetCredentialsReply {})
     }
+
+    fn get_preferences<'a>(&'a mut self) -> GetPreferencesReply<'a> {
+        // Handled directly in `answer_session_rpc` for borrowed `dock_pins`.
+        GetPreferencesReply {
+            prefs: WirePreferences {
+                dark_theme: self.core.prefs().dark_theme,
+                accent: self.core.prefs().accent,
+                wallpaper: "",
+                dock_pins: Array::new(&[]),
+                dock_size: self.core.prefs().dock_size,
+                dock_magnify: self.core.prefs().dock_magnify,
+                dock_autohide: self.core.prefs().dock_autohide,
+                scale_pct: self.core.prefs().scale_pct,
+                timezone: "UTC",
+                locale: "en-US",
+                keyboard_layout: "us",
+                key_repeat_delay_ms: self.core.prefs().key_repeat_delay_ms,
+                key_repeat_rate_hz: self.core.prefs().key_repeat_rate_hz,
+                pointer_speed: self.core.prefs().pointer_speed,
+                natural_scroll: self.core.prefs().natural_scroll,
+                reduce_transparency: self.core.prefs().reduce_transparency,
+                reduce_motion: self.core.prefs().reduce_motion,
+                increase_contrast: self.core.prefs().increase_contrast,
+                text_scale_pct: self.core.prefs().text_scale_pct,
+                dnd: self.core.prefs().dnd,
+            },
+        }
+    }
+
+    fn set_preferences<'a>(&'a mut self, prefs: WirePreferences<'a>) -> Result<SetPreferencesReply, Error> {
+        let owned = PreferencesState {
+            dark_theme: prefs.dark_theme,
+            accent: prefs.accent,
+            wallpaper: String::from(prefs.wallpaper),
+            dock_pins: prefs.dock_pins.iter().map(String::from).collect(),
+            dock_size: prefs.dock_size,
+            dock_magnify: prefs.dock_magnify,
+            dock_autohide: prefs.dock_autohide,
+            scale_pct: prefs.scale_pct,
+            timezone: String::from(prefs.timezone),
+            locale: String::from(prefs.locale),
+            keyboard_layout: String::from(prefs.keyboard_layout),
+            key_repeat_delay_ms: prefs.key_repeat_delay_ms,
+            key_repeat_rate_hz: prefs.key_repeat_rate_hz,
+            pointer_speed: prefs.pointer_speed,
+            natural_scroll: prefs.natural_scroll,
+            reduce_transparency: prefs.reduce_transparency,
+            reduce_motion: prefs.reduce_motion,
+            increase_contrast: prefs.increase_contrast,
+            text_scale_pct: prefs.text_scale_pct,
+            dnd: prefs.dnd,
+        };
+        self.core.set_prefs(owned);
+        self.sync_prefs_to_compositor();
+        self.save_preferences();
+        self.notify_pref_watchers();
+        Ok(SetPreferencesReply {})
+    }
+
+    fn watch_preferences(&mut self, note: Handle) -> Result<WatchPreferencesReply, Error> {
+        let info = sys::inspect_slot(slots::SPACE, note.cap().0).ok().flatten();
+        if !info.is_some_and(|s| s.ty == ObjectType::Notification && (s.rights.0 & Rights::WRITE.0) != 0) {
+            return Err(Error::BadCredentials);
+        }
+        let caller_key = self.active_badge & 0xFFFF_FFFF;
+        if let Some((_, existing)) = self.pref_watchers.iter_mut().find(|(k, _)| *k == caller_key) {
+            *existing = note;
+        } else {
+            if self.pref_watchers.len() >= 16 {
+                self.pref_watchers.remove(0);
+            }
+            self.pref_watchers.push((caller_key, note));
+        }
+        Ok(WatchPreferencesReply {})
+    }
+
+    fn power(&mut self, action: PowerAction) -> Result<PowerReply, Error> {
+        self.power_inner(action)?;
+        Ok(PowerReply {})
+    }
+
+    fn apps<'a>(&'a mut self) -> AppsReply<'a> {
+        AppsReply { apps: Array::new(&[]) }
+    }
+
+    fn launch_with_args<'a>(&'a mut self, app_id: &'a str, args: Array<'a, &'a str>) -> Result<LaunchWithArgsReply, Error> {
+        let slice: Vec<&str> = args.iter().collect();
+        self.launch_inner(app_id, &slice)?;
+        Ok(LaunchWithArgsReply {})
+    }
+
+    fn open<'a>(&'a mut self, file: Handle, name: &'a str, mime_type: &'a str) -> Result<OpenReply, Error> {
+        self.open_document_inner(file, name, mime_type)?;
+        Ok(OpenReply {})
+    }
+
+    fn force_quit<'a>(&'a mut self, app_id: &'a str) -> Result<ForceQuitReply, Error> {
+        self.force_quit_inner(app_id)?;
+        Ok(ForceQuitReply {})
+    }
+
+    fn set_window_geometry<'a>(&'a mut self, geom: WireWindowGeometry<'a>) -> Result<SetWindowGeometryReply, Error> {
+        let rec = WindowGeomRecord {
+            app_id: String::from(geom.app_id),
+            x: geom.x,
+            y: geom.y,
+            width: geom.width,
+            height: geom.height,
+            tile: geom.tile,
+        };
+        if !self.core.set_window_geometry(rec) {
+            return Err(Error::UnknownApp);
+        }
+        Ok(SetWindowGeometryReply {})
+    }
+
+    fn list_window_geometry<'a>(&'a mut self) -> ListWindowGeometryReply<'a> {
+        ListWindowGeometryReply { geoms: Array::new(&[]) }
+    }
+
+    fn open_notifications(&mut self) -> Result<OpenNotificationsReply<Handle>, Error> {
+        let badge = BADGE_NOTIFY | (scope::NOTIFICATIONS_SHELL << scope::SHIFT);
+        let h = derive_handle(ENDPOINT, call_rights(), badge).ok_or(Error::SpawnFailed)?;
+        Ok(OpenNotificationsReply { notifications: h })
+    }
+
+    fn open_home(&mut self) -> Result<OpenHomeReply<Handle>, Error> {
+        if self.core.state() != State::Active {
+            return Err(Error::Locked);
+        }
+        let home_h = self.open_user_home(false).ok_or(Error::SpawnFailed)?;
+        let gate = derive_handle(home_h.cap(), call_rights(), 0).ok_or(Error::SpawnFailed)?;
+        let lent = derive_handle(gate.cap(), call_rights(), 0).ok_or(Error::SpawnFailed)?;
+        self.home_gates.push((gate, home_h));
+        Ok(OpenHomeReply { home: lent })
+    }
 }
 
-/// Read up to `max_bytes` from an open `silica.fs.File`, rejecting empty or oversized files.
+impl notif_proto::Server<Handle> for SessionService {
+    fn post<'a>(
+        &'a mut self,
+        title: &'a str,
+        body: &'a str,
+        actions: Array<'a, &'a str>,
+        icon: &'a str,
+    ) -> Result<notif_proto::PostReply, notif_proto::Error> {
+        let app_id = self.caller_app_id(self.active_badge);
+        let acts: Vec<String> = actions.iter().map(String::from).collect();
+        let ts = silica_rt::time::now().map_or(silica_rt::clock().now() / 1_000_000_000, |w| w.ns / 1_000_000_000);
+        let id = self.core.post_notification(&app_id, title, body, acts, icon, ts).map_err(|_| notif_proto::Error::Invalid)?;
+        self.notify_notif_watchers();
+        Ok(notif_proto::PostReply { id })
+    }
+
+    fn dismiss(&mut self, id: u64) -> Result<notif_proto::DismissReply, notif_proto::Error> {
+        let is_shell = scope::has(self.active_badge, scope::NOTIFICATIONS_SHELL);
+        let only_app = (!is_shell).then(|| self.caller_app_id(self.active_badge));
+        if !self.core.dismiss_notification(id, only_app.as_deref()) {
+            return Err(notif_proto::Error::UnknownId);
+        }
+        self.notify_notif_watchers();
+        Ok(notif_proto::DismissReply {})
+    }
+
+    fn list<'a>(&'a mut self) -> NotifListReply<'a> {
+        NotifListReply { items: Array::new(&[]), dnd: self.core.prefs().dnd }
+    }
+
+    fn watch(&mut self, note: Handle) -> Result<notif_proto::WatchReply, notif_proto::Error> {
+        let info = sys::inspect_slot(slots::SPACE, note.cap().0).ok().flatten();
+        if !info.is_some_and(|s| s.ty == ObjectType::Notification && (s.rights.0 & Rights::WRITE.0) != 0) {
+            return Err(notif_proto::Error::Invalid);
+        }
+        let caller_key = self.active_badge & 0xFFFF_FFFF;
+        if let Some((_, existing)) = self.notif_watchers.iter_mut().find(|(k, _)| *k == caller_key) {
+            *existing = note;
+        } else {
+            if self.notif_watchers.len() >= 8 {
+                return Err(notif_proto::Error::TooMany);
+            }
+            self.notif_watchers.push((caller_key, note));
+        }
+        Ok(notif_proto::WatchReply {})
+    }
+
+    fn respond(&mut self, id: u64, action_index: u32) -> Result<notif_proto::RespondReply, notif_proto::Error> {
+        let _item = self.core.respond_notification(id, action_index).ok_or(notif_proto::Error::UnknownId)?;
+        self.notify_notif_watchers();
+        Ok(notif_proto::RespondReply {})
+    }
+
+    fn set_dnd(&mut self, enabled: bool) -> notif_proto::SetDndReply {
+        self.core.set_dnd(enabled);
+        self.save_preferences();
+        self.notify_notif_watchers();
+        self.notify_pref_watchers();
+        notif_proto::SetDndReply {}
+    }
+}
+
+impl picker_proto::Server<Handle> for SessionService {
+    fn open_file<'a>(
+        &'a mut self,
+        _mime_types: Array<'a, &'a str>,
+    ) -> Result<picker_proto::OpenFileReply<'a, Handle>, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
+
+    fn save_file<'a>(
+        &'a mut self,
+        _suggested_name: &'a str,
+        _mime_type: &'a str,
+    ) -> Result<picker_proto::SaveFileReply<'a, Handle>, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
+
+    fn open_files<'a>(
+        &'a mut self,
+        _mime_types: Array<'a, &'a str>,
+    ) -> Result<picker_proto::OpenFilesReply<'a, Handle>, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
+}
+
 fn read_file_bounded(f: &mut file::Client<Channel, Handle>, max_bytes: usize) -> Option<Vec<u8>> {
     let size = f.stat().ok()?.stat.size as usize;
     if size == 0 || size > max_bytes {
@@ -1858,7 +1975,6 @@ fn read_file_bounded(f: &mut file::Client<Channel, Handle>, max_bytes: usize) ->
     (out.len() == size).then_some(out)
 }
 
-/// Load persisted workspace state from `slots::KEEP` if the magic header and length are valid.
 fn load_workspace_state(keep: &Mmio, core: &mut SessionCore) {
     let mut header = [0u8; 6];
     keep.read_bytes(0, &mut header);
@@ -1877,7 +1993,6 @@ fn load_workspace_state(keep: &Mmio, core: &mut SessionCore) {
     }
 }
 
-/// Load restart-cached `CRD1` credential from `slots::KEEP` if present.
 fn load_kept_credential(keep: &Mmio, core: &mut SessionCore) {
     let mut header = [0u8; 6];
     keep.read_bytes(KEEP_CRED_OFFSET, &mut header);
@@ -1893,6 +2008,23 @@ fn load_kept_credential(keep: &Mmio, core: &mut SessionCore) {
     let _ = core.load_credential(&buf);
 }
 
+fn load_kept_preferences(keep: &Mmio, core: &mut SessionCore) {
+    let mut header = [0u8; 6];
+    keep.read_bytes(KEEP_PREFS_OFFSET, &mut header);
+    if header[0..4] != KEEP_PREFS_MAGIC {
+        return;
+    }
+    let len = u16::from_le_bytes([header[4], header[5]]) as usize;
+    if len == 0 || len > MAX_PREFERENCES_BYTES {
+        return;
+    }
+    let mut buf = vec![0u8; len];
+    keep.read_bytes(KEEP_PREFS_OFFSET + 6, &mut buf);
+    if let Ok(text) = core::str::from_utf8(&buf) {
+        core.set_prefs(PreferencesState::decode(text));
+    }
+}
+
 fn main(info: &'static ProcessInfo) -> i64 {
     let Some(scratch) = mem::reserve(1 << 20, 1 << 21) else {
         println!("ERROR: sessiond: no address space for child spawning");
@@ -1901,21 +2033,16 @@ fn main(info: &'static ProcessInfo) -> i64 {
     let parent = Parent { fault: ENDPOINT, ..Parent::of(info, ENDPOINT, scratch) };
     let mut service = SessionService::new(parent);
 
-    // Load sealed credentials (watching fsd for late volume mounts), probe hardware facts,
-    // and discover + publish installed pkgstore apps to the compositor.
     service.watch_fs();
     let _ = service.try_load_credential();
     service.watch_tpm();
     service.refresh_hardware_facts();
+    service.watch_pkgstore();
     service.discover_pkg_apps();
 
-    // Sync initial theme, lock state, shell-action wakeups, telemetry, and Login screen.
-    let wire_theme = if service.core.dark_theme() { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
-    let _ = service.compositor.set_theme(wire_theme);
+    service.sync_prefs_to_compositor();
     let _ = service.compositor.set_locked(true);
-    service.drain_shell_actions();
-    service.push_telemetry(true);
-    service.ensure_login_surface();
+    silica_rt::serving();
 
     println!(
         "sessiond: ready (configured={}, tpm_verified={}, theme={})",
@@ -1934,16 +2061,27 @@ fn main(info: &'static ProcessInfo) -> i64 {
                     continue;
                 }
                 let badge = msg.badge;
-                if badge & FAULT_BADGE != 0 || badge < BADGE_LOGIN_A11Y {
+                if badge & FAULT_BADGE != 0 || (badge & (CLIENTS | BADGE_NOTIFY | BADGE_PICKER) == 0) {
                     service.handle_child_report(&msg);
                 } else {
                     let caller = Caller::new(scope::of(badge));
-                    listener.answer(&msg, |req, caps, reply, reply_caps| service.answer_session_rpc(caller, req, caps, reply, reply_caps));
+                    if badge & CLIENTS != 0 {
+                        listener.answer(&msg, |req, caps, reply, reply_caps| {
+                            service.answer_session_rpc(badge, caller, req, caps, reply, reply_caps)
+                        });
+                    } else if badge & BADGE_NOTIFY != 0 {
+                        listener.answer(&msg, |req, caps, reply, reply_caps| {
+                            service.answer_notifications_rpc(badge, caller, req, caps, reply, reply_caps)
+                        });
+                    } else {
+                        listener.answer(&msg, |req, caps, reply, reply_caps| {
+                            service.answer_picker_rpc(badge, caller, req, caps, reply, reply_caps)
+                        });
+                    }
                 }
             }
             Err(sys::Error::Timeout) => {
                 service.run_due_restarts();
-                service.push_telemetry(false);
             }
             Err(_) => {
                 println!("ERROR: sessiond: service endpoint lost");

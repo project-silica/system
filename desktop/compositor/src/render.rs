@@ -60,6 +60,7 @@ pub fn composite_window<F>(
     dirty: Rect,
     theme: &Theme,
     is_dragging: bool,
+    reduce_transparency: bool,
     read_surface_row: &mut F,
 ) where
     F: FnMut(u32, u32, u32, &mut [u32]) -> bool,
@@ -110,7 +111,7 @@ pub fn composite_window<F>(
         }
         if has_alpha {
             let mut g_canvas = canvas.with_clip(g_clip);
-            materials.render_region(&mut g_canvas, surf_local, mat, theme);
+            materials.render_region(&mut g_canvas, surf_local, mat, theme, reduce_transparency);
         }
     }
 

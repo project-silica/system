@@ -22,14 +22,14 @@ use alloc::vec::Vec;
 use silica_idl_rt::{CallError, TransportError};
 use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS};
 pub use silica_pkg::app::{
-    SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM,
-    SLOT_TCP, SLOT_VOLUMES,
+    SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_NOTIFY, SLOT_PICKER,
+    SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_protocols::audio::mixer;
 use silica_protocols::fs::directory;
 use silica_protocols::net::{dns, tcp};
-use silica_protocols::session::manager as session_mgr;
-use silica_protocols::ui::compositor;
+use silica_protocols::session::{manager as session_mgr, picker};
+use silica_protocols::ui::{compositor, notifications};
 use silica_rt::ipc::{Channel, Handle};
 use silica_rt::sys::{self, Cap, ObjectType};
 use silica_rt::{ProcessInfo, slots};
@@ -54,6 +54,9 @@ pub struct Grants {
     dns: Option<Cap>,
     tcp: Option<Cap>,
     bundle: Option<Cap>,
+    notify: Option<Cap>,
+    picker: Option<Cap>,
+    activation: Option<Cap>,
     dirs: Vec<(String, Option<Cap>)>,
 }
 
@@ -78,17 +81,23 @@ impl Grants {
     pub fn from_manifest(manifest: &AppManifest) -> Self {
         let slot_cap = |offset: u64| Cap(slots::FIRST_GRANT + offset);
         let compositor = manifest.has_cap(&AppCap::Ui).then_some(slot_cap(SLOT_COMPOSITOR));
-        let session =
-            (manifest.has_cap(&AppCap::SessionObserve) || manifest.has_cap(&AppCap::SessionControl)).then_some(slot_cap(SLOT_SESSION));
+        let session = (manifest.has_cap(&AppCap::SessionObserve)
+            || manifest.has_cap(&AppCap::SessionControl)
+            || manifest.has_cap(&AppCap::SessionLaunch))
+        .then_some(slot_cap(SLOT_SESSION));
         let audio = (manifest.has_cap(&AppCap::AudioPlay) || manifest.has_cap(&AppCap::AudioControl)).then_some(slot_cap(SLOT_AUDIO));
         let dns = manifest.has_cap(&AppCap::NetDns).then_some(slot_cap(SLOT_DNS));
-        let tcp = (manifest.has_cap(&AppCap::NetTcp) || manifest.has_cap(&AppCap::NetObserve)).then_some(slot_cap(SLOT_TCP));
+        let tcp = (manifest.has_cap(&AppCap::NetTcp) || manifest.has_cap(&AppCap::NetObserve) || manifest.has_cap(&AppCap::NetControl))
+            .then_some(slot_cap(SLOT_TCP));
         let bundle = manifest.has_cap(&AppCap::BundleRo).then_some(slot_cap(SLOT_BUNDLE));
+        let notify = manifest.has_cap(&AppCap::Notify).then_some(slot_cap(SLOT_NOTIFY));
+        let picker = manifest.has_cap(&AppCap::Picker).then_some(slot_cap(SLOT_PICKER));
+        let activation = manifest.single_instance.then_some(slot_cap(SLOT_ACTIVATION));
         let mut dirs = Vec::new();
         for (i, (name, _write)) in manifest.dir_caps().enumerate() {
             dirs.push((String::from(name), Some(slot_cap(SLOT_FIRST_DIR + i as u64))));
         }
-        Self { compositor, session, audio, dns, tcp, bundle, dirs }
+        Self { compositor, session, audio, dns, tcp, bundle, notify, picker, activation, dirs }
     }
 
     fn discover(max_dirs: usize, dir_names_opt: Option<&str>) -> Self {
@@ -102,6 +111,9 @@ impl Grants {
         let dns = probe(SLOT_DNS);
         let tcp = probe(SLOT_TCP);
         let bundle = probe(SLOT_BUNDLE);
+        let notify = probe(SLOT_NOTIFY);
+        let picker = probe(SLOT_PICKER);
+        let activation = probe(SLOT_ACTIVATION);
 
         let mut dirs = Vec::new();
         if let Some(names) = dir_names_opt
@@ -120,7 +132,7 @@ impl Grants {
             }
         }
 
-        Self { compositor, session, audio, dns, tcp, bundle, dirs }
+        Self { compositor, session, audio, dns, tcp, bundle, notify, picker, activation, dirs }
     }
 
     /// Capability slot for `silica.ui.Compositor:surface` (`ui`), if granted.
@@ -151,6 +163,21 @@ impl Grants {
     /// Capability slot for `bundle:ro` (immutable `pkgstore` bundle root `Directory`), if granted.
     pub const fn bundle(&self) -> Option<Cap> {
         self.bundle
+    }
+
+    /// Capability slot for `silica.ui.Notifications:notify` (`notify`), if granted.
+    pub const fn notifications(&self) -> Option<Cap> {
+        self.notify
+    }
+
+    /// Capability slot for `silica.session.Picker:open+save` (`picker`), if granted.
+    pub const fn picker(&self) -> Option<Cap> {
+        self.picker
+    }
+
+    /// Server endpoint slot for `silica.app.Activation` (`single_instance`), if provided.
+    pub const fn activation(&self) -> Option<Cap> {
+        self.activation
     }
 
     /// Capability slot for the `index`-th sandboxed `dir:<name>:r|rw`
@@ -202,6 +229,16 @@ impl Grants {
     /// Wrap the `bundle:ro` capability in a typed read-only `silica.fs.Directory` client.
     pub fn bundle_client(&self) -> Option<directory::Client<Channel, Handle>> {
         self.bundle.map(|cap| directory::Client::from(Channel::new(cap)))
+    }
+
+    /// Wrap the `notify` capability in a typed `silica.ui.Notifications` client.
+    pub fn notifications_client(&self) -> Option<notifications::Client<Channel, Handle>> {
+        self.notify.map(|cap| notifications::Client::from(Channel::new(cap)))
+    }
+
+    /// Wrap the `picker` capability in a typed `silica.session.Picker` client.
+    pub fn picker_client(&self) -> Option<picker::Client<Channel, Handle>> {
+        self.picker.map(|cap| picker::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the `index`-th `dir:<name>` capability in a typed `silica.fs.Directory` client.
