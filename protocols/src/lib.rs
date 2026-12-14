@@ -31,11 +31,12 @@ pub mod audio {
     include!(concat!(env!("OUT_DIR"), "/silica_audio_mixer.rs"));
 }
 
-/// `silica.ui.A11y`, `silica.ui.Surface`, `silica.ui.Compositor`, and shared UI event ring records.
+/// `silica.ui.A11y`, `silica.ui.Surface`, `silica.ui.Compositor`, `silica.ui.Notifications`, and shared UI event ring records.
 pub mod ui {
     include!(concat!(env!("OUT_DIR"), "/silica_ui_a11y.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_ui_surface.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_ui_compositor.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_ui_notifications.rs"));
     pub mod events;
 
     /// Largest surface width or height the compositor configures or accepts
@@ -59,9 +60,15 @@ pub mod ui {
     }
 }
 
-/// `silica.session.Manager`.
+/// `silica.app.Activation`.
+pub mod app {
+    include!(concat!(env!("OUT_DIR"), "/silica_app_activation.rs"));
+}
+
+/// `silica.session.Manager` and `silica.session.Picker`.
 pub mod session {
     include!(concat!(env!("OUT_DIR"), "/silica_session_manager.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_session_picker.rs"));
 }
 
 /// `silica.device.Manager`.
@@ -302,6 +309,8 @@ pub mod scope {
     pub const TCP_UDP: u64 = 1 << 19;
     /// `silica.net.Tcp`: `open_dns`, minting a capability-scoped `silica.net.Dns` resolver.
     pub const TCP_DNS: u64 = 1 << 20;
+    /// `silica.net.Tcp`: `set_config` persistent IPv4/DNS configuration.
+    pub const TCP_CONTROL: u64 = 1 << 21;
     /// `silica.net.Dns`: hostname `query`, `poll`, and `cancel`.
     pub const DNS_LOOKUP: u64 = 1 << 0;
 
@@ -311,6 +320,11 @@ pub mod scope {
     pub const COMPOSITOR_SHELL: u64 = 1 << 1;
     /// `silica.ui.Compositor`: read and invoke actions on the desktop accessibility tree.
     pub const COMPOSITOR_A11Y: u64 = 1 << 2;
+
+    /// `silica.ui.Notifications`: post and dismiss own notifications.
+    pub const NOTIFICATIONS_NOTIFY: u64 = 1 << 0;
+    /// `silica.ui.Notifications`: list, watch, respond, dismiss any, toggle DND.
+    pub const NOTIFICATIONS_SHELL: u64 = 1 << 1;
 
     /// `silica.audio.Mixer`: playback streams.
     pub const MIXER_PLAY: u64 = 1 << 0;
@@ -323,6 +337,13 @@ pub mod scope {
     pub const SESSION_OBSERVE: u64 = 1 << 0;
     /// `silica.session.Manager`: login, lock, launch, theme, and grant revocation.
     pub const SESSION_CONTROL: u64 = 1 << 1;
+    /// `silica.session.Manager`: launch apps and open documents without session control.
+    pub const SESSION_LAUNCH: u64 = 1 << 2;
+
+    /// `silica.session.Picker`: trusted Open File dialog.
+    pub const PICKER_OPEN: u64 = 1 << 0;
+    /// `silica.session.Picker`: trusted Save File dialog.
+    pub const PICKER_SAVE: u64 = 1 << 1;
 
     /// The port `badge`'s `silica.net.Tcp` capability names, whichever use.
     pub const fn tcp_port(badge: u64) -> Option<u16> {
@@ -381,11 +402,15 @@ pub mod scope {
             "silica.fs.Seal" => &[("seal", SEAL)],
             "silica.pkg.Store" => &[("read", PKG_READ), ("import", PKG_IMPORT), ("remove", PKG_REMOVE)],
             "silica.system.Slots" => &[("read", SLOTS_READ), ("update", SLOTS_UPDATE), ("install", SLOTS_INSTALL)],
-            "silica.net.Tcp" => &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE), ("udp", TCP_UDP), ("dns", TCP_DNS)],
+            "silica.net.Tcp" => {
+                &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE), ("udp", TCP_UDP), ("dns", TCP_DNS), ("control", TCP_CONTROL)]
+            }
             "silica.net.Dns" => &[("lookup", DNS_LOOKUP)],
             "silica.ui.Compositor" => &[("surface", COMPOSITOR_SURFACE), ("shell", COMPOSITOR_SHELL), ("a11y", COMPOSITOR_A11Y)],
+            "silica.ui.Notifications" => &[("notify", NOTIFICATIONS_NOTIFY), ("shell", NOTIFICATIONS_SHELL)],
             "silica.audio.Mixer" => &[("play", MIXER_PLAY), ("capture", MIXER_CAPTURE), ("control", MIXER_CONTROL)],
-            "silica.session.Manager" => &[("observe", SESSION_OBSERVE), ("control", SESSION_CONTROL)],
+            "silica.session.Manager" => &[("observe", SESSION_OBSERVE), ("control", SESSION_CONTROL), ("launch", SESSION_LAUNCH)],
+            "silica.session.Picker" => &[("open", PICKER_OPEN), ("save", PICKER_SAVE)],
             _ => return None,
         })
     }

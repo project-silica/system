@@ -478,13 +478,235 @@ pub struct WorkspaceState {
     pub apps: Vec<String>,
 }
 
-/// Pure session, authentication, grant-ledger, and workspace state machine.
+/// Maximum serialized preferences bytes persisted in `/home/<user>/.silica/preferences` and `slots::KEEP`.
+pub const MAX_PREFERENCES_BYTES: usize = 1536;
+/// Maximum persisted per-app window geometry records.
+pub const MAX_WINDOW_GEOMETRIES: usize = 32;
+/// Maximum stored notifications in the in-memory notification history.
+pub const MAX_NOTIFICATIONS: usize = 32;
+
+/// Owned typed desktop preferences matching `silica.session.Manager::Preferences`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreferencesState {
+    pub dark_theme: bool,
+    pub accent: u8,
+    pub wallpaper: String,
+    pub dock_pins: Vec<String>,
+    pub dock_size: u32,
+    pub dock_magnify: bool,
+    pub dock_autohide: bool,
+    pub scale_pct: u32,
+    pub timezone: String,
+    pub locale: String,
+    pub keyboard_layout: String,
+    pub key_repeat_delay_ms: u32,
+    pub key_repeat_rate_hz: u32,
+    pub pointer_speed: u32,
+    pub natural_scroll: bool,
+    pub reduce_transparency: bool,
+    pub reduce_motion: bool,
+    pub increase_contrast: bool,
+    pub text_scale_pct: u32,
+    pub dnd: bool,
+}
+
+impl Default for PreferencesState {
+    fn default() -> Self {
+        Self {
+            dark_theme: false,
+            accent: 0,
+            wallpaper: String::new(),
+            dock_pins: vec![String::from("files"), String::from("settings"), String::from("terminal"), String::from("browser")],
+            dock_size: 48,
+            dock_magnify: false,
+            dock_autohide: false,
+            scale_pct: 100,
+            timezone: String::from("UTC"),
+            locale: String::from("en-US"),
+            keyboard_layout: String::from("us"),
+            key_repeat_delay_ms: 400,
+            key_repeat_rate_hz: 25,
+            pointer_speed: 100,
+            natural_scroll: false,
+            reduce_transparency: false,
+            reduce_motion: false,
+            increase_contrast: false,
+            text_scale_pct: 100,
+            dnd: false,
+        }
+    }
+}
+
+impl PreferencesState {
+    /// Sanitize all numeric ranges, IANA timezone, keyboard layout, and dock pins.
+    pub fn sanitize(&mut self) {
+        self.accent = self.accent.min(7);
+        if self.wallpaper.len() > 128 || self.wallpaper.contains('\n') || self.wallpaper.contains('\r') {
+            self.wallpaper.clear();
+        }
+        let mut pins = Vec::new();
+        for p in self.dock_pins.drain(..) {
+            if silica_protocols::ui::valid_app_id(&p) && !pins.contains(&p) && pins.len() < 24 {
+                pins.push(p);
+            }
+        }
+        self.dock_pins = pins;
+        self.dock_size = self.dock_size.clamp(32, 72);
+        self.scale_pct = if self.scale_pct >= 175 {
+            200
+        } else if self.scale_pct >= 125 {
+            150
+        } else {
+            100
+        };
+        self.timezone = String::from(silica_ui::tz::find_zone(&self.timezone).id);
+        if self.locale.is_empty() || self.locale.len() > 16 || self.locale.contains('\n') {
+            self.locale = String::from("en-US");
+        }
+        self.keyboard_layout = String::from(silica_ui::keymap::KeymapId::from_id(&self.keyboard_layout).id());
+        self.key_repeat_delay_ms = self.key_repeat_delay_ms.clamp(150, 1000);
+        self.key_repeat_rate_hz = self.key_repeat_rate_hz.clamp(5, 60);
+        self.pointer_speed = self.pointer_speed.clamp(25, 250);
+        self.text_scale_pct = self.text_scale_pct.clamp(80, 150);
+    }
+
+    pub fn encode(&self) -> String {
+        let mut pins = String::new();
+        for (i, p) in self.dock_pins.iter().enumerate() {
+            if i > 0 {
+                pins.push(',');
+            }
+            pins.push_str(p);
+        }
+        format!(
+            "dark_theme={}\naccent={}\nwallpaper={}\ndock_pins={}\ndock_size={}\ndock_magnify={}\ndock_autohide={}\nscale_pct={}\ntimezone={}\nlocale={}\nkeyboard_layout={}\nkey_repeat_delay_ms={}\nkey_repeat_rate_hz={}\npointer_speed={}\nnatural_scroll={}\nreduce_transparency={}\nreduce_motion={}\nincrease_contrast={}\ntext_scale_pct={}\ndnd={}\n",
+            u8::from(self.dark_theme),
+            self.accent,
+            self.wallpaper,
+            pins,
+            self.dock_size,
+            u8::from(self.dock_magnify),
+            u8::from(self.dock_autohide),
+            self.scale_pct,
+            self.timezone,
+            self.locale,
+            self.keyboard_layout,
+            self.key_repeat_delay_ms,
+            self.key_repeat_rate_hz,
+            self.pointer_speed,
+            u8::from(self.natural_scroll),
+            u8::from(self.reduce_transparency),
+            u8::from(self.reduce_motion),
+            u8::from(self.increase_contrast),
+            self.text_scale_pct,
+            u8::from(self.dnd),
+        )
+    }
+
+    pub fn decode(input: &str) -> Self {
+        let mut p = Self::default();
+        let bounded = input.get(..MAX_PREFERENCES_BYTES).unwrap_or(input);
+        let parse_bool = |v: &str| matches!(v, "1" | "true");
+        for line in bounded.lines().take(64) {
+            let Some((k, v)) = line.trim().split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "dark_theme" => p.dark_theme = parse_bool(v),
+                "accent" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        p.accent = n;
+                    }
+                }
+                "wallpaper" => p.wallpaper = String::from(v),
+                "dock_pins" => {
+                    p.dock_pins.clear();
+                    for tok in v.split(',').take(24) {
+                        let id = tok.trim();
+                        if !id.is_empty() {
+                            p.dock_pins.push(String::from(id));
+                        }
+                    }
+                }
+                "dock_size" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        p.dock_size = n;
+                    }
+                }
+                "dock_magnify" => p.dock_magnify = parse_bool(v),
+                "dock_autohide" => p.dock_autohide = parse_bool(v),
+                "scale_pct" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        p.scale_pct = n;
+                    }
+                }
+                "timezone" => p.timezone = String::from(v),
+                "locale" => p.locale = String::from(v),
+                "keyboard_layout" => p.keyboard_layout = String::from(v),
+                "key_repeat_delay_ms" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        p.key_repeat_delay_ms = n;
+                    }
+                }
+                "key_repeat_rate_hz" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        p.key_repeat_rate_hz = n;
+                    }
+                }
+                "pointer_speed" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        p.pointer_speed = n;
+                    }
+                }
+                "natural_scroll" => p.natural_scroll = parse_bool(v),
+                "reduce_transparency" => p.reduce_transparency = parse_bool(v),
+                "reduce_motion" => p.reduce_motion = parse_bool(v),
+                "increase_contrast" => p.increase_contrast = parse_bool(v),
+                "text_scale_pct" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        p.text_scale_pct = n;
+                    }
+                }
+                "dnd" => p.dnd = parse_bool(v),
+                _ => {}
+            }
+        }
+        p.sanitize();
+        p
+    }
+}
+
+/// Persisted per-app window geometry record for compositor restart restore.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowGeomRecord {
+    pub app_id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub tile: u32,
+}
+
+/// One stored notification entry in the session notification broker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationEntry {
+    pub id: u64,
+    pub app_id: String,
+    pub title: String,
+    pub body: String,
+    pub actions: Vec<String>,
+    pub icon: String,
+    pub timestamp_s: u64,
+    pub read: bool,
+    pub response: Option<u32>,
+}
+
+/// Pure session, authentication, grant-ledger, preferences, notifications, and workspace state machine.
 #[derive(Clone, Debug)]
 pub struct SessionCore {
     state: State,
     user: String,
     credential: Option<CredentialRecord>,
-    dark_theme: bool,
+    prefs: PreferencesState,
     tpm_verified: bool,
     compositor_restarts: u32,
     apps: Vec<AppRecord>,
@@ -492,6 +714,9 @@ pub struct SessionCore {
     pending_restore: Vec<String>,
     grants: Vec<GrantEntry>,
     next_grant_id: u64,
+    window_geoms: Vec<WindowGeomRecord>,
+    notifications: Vec<NotificationEntry>,
+    next_notification_id: u64,
 }
 
 impl Default for SessionCore {
@@ -507,13 +732,16 @@ impl SessionCore {
             state: State::Locked,
             user: String::from(DEFAULT_USER),
             credential: None,
-            dark_theme: false,
+            prefs: PreferencesState::default(),
             tpm_verified: false,
             compositor_restarts: 0,
             apps: Vec::new(),
             pending_restore: Vec::new(),
             grants: Vec::new(),
             next_grant_id: 1,
+            window_geoms: Vec::new(),
+            notifications: Vec::new(),
+            next_notification_id: 1,
         }
     }
 
@@ -574,11 +802,103 @@ impl SessionCore {
     }
 
     pub fn dark_theme(&self) -> bool {
-        self.dark_theme
+        self.prefs.dark_theme
     }
 
     pub fn set_dark_theme(&mut self, dark: bool) {
-        self.dark_theme = dark;
+        self.prefs.dark_theme = dark;
+    }
+
+    pub fn prefs(&self) -> &PreferencesState {
+        &self.prefs
+    }
+
+    pub fn set_prefs(&mut self, mut next: PreferencesState) {
+        next.sanitize();
+        self.prefs = next;
+    }
+
+    pub fn set_dnd(&mut self, enabled: bool) {
+        self.prefs.dnd = enabled;
+    }
+
+    /// Find the first installed application whose `handles` list matches `mime_type`.
+    pub fn find_handler(&self, mime_type: &str) -> Option<&AppRecord> {
+        self.apps.iter().find(|a| a.manifest.handles_mime(mime_type))
+    }
+
+    /// Persist floating/tiled window geometry for `app_id`.
+    pub fn set_window_geometry(&mut self, rec: WindowGeomRecord) -> bool {
+        if !silica_protocols::ui::valid_app_id(&rec.app_id) || rec.width < 120 || rec.height < 80 {
+            return false;
+        }
+        if let Some(existing) = self.window_geoms.iter_mut().find(|g| g.app_id == rec.app_id) {
+            *existing = rec;
+            return true;
+        }
+        if self.window_geoms.len() >= MAX_WINDOW_GEOMETRIES {
+            self.window_geoms.remove(0);
+        }
+        self.window_geoms.push(rec);
+        true
+    }
+
+    pub fn window_geometries(&self) -> &[WindowGeomRecord] {
+        &self.window_geoms
+    }
+
+    /// Append a notification attributed to kernel-attested `app_id`.
+    pub fn post_notification(
+        &mut self,
+        app_id: &str,
+        title: &str,
+        body: &str,
+        actions: Vec<String>,
+        icon: &str,
+        timestamp_s: u64,
+    ) -> Result<u64, &'static str> {
+        if title.is_empty() || title.len() > 128 || body.len() > 512 || actions.len() > 4 {
+            return Err("invalid");
+        }
+        let id = self.next_notification_id;
+        self.next_notification_id = self.next_notification_id.saturating_add(1);
+        if self.notifications.len() >= MAX_NOTIFICATIONS {
+            self.notifications.remove(0);
+        }
+        self.notifications.push(NotificationEntry {
+            id,
+            app_id: String::from(app_id),
+            title: String::from(title),
+            body: String::from(body),
+            actions,
+            icon: String::from(icon),
+            timestamp_s,
+            read: false,
+            response: None,
+        });
+        Ok(id)
+    }
+
+    /// Dismiss notification `id`; when `only_app` is `Some(id)`, callers may only dismiss their own.
+    pub fn dismiss_notification(&mut self, id: u64, only_app: Option<&str>) -> bool {
+        let Some(pos) = self.notifications.iter().position(|n| n.id == id && only_app.is_none_or(|a| n.app_id == a)) else {
+            return false;
+        };
+        self.notifications.remove(pos);
+        true
+    }
+
+    /// Record action `action_index` on notification `id` and dismiss it.
+    pub fn respond_notification(&mut self, id: u64, action_index: u32) -> Option<NotificationEntry> {
+        let pos = self.notifications.iter().position(|n| n.id == id)?;
+        let mut item = self.notifications.remove(pos);
+        item.read = true;
+        item.response = Some(action_index);
+        Some(item)
+    }
+
+    pub fn notifications(&self) -> &[NotificationEntry] {
+        &self.notifications
     }
 
     pub fn tpm_verified(&self) -> bool {
@@ -829,7 +1149,7 @@ impl SessionCore {
     /// Snapshot current workspace preferences (`theme` and active `should_run` apps).
     pub fn workspace_state(&self) -> WorkspaceState {
         WorkspaceState {
-            dark_theme: self.dark_theme,
+            dark_theme: self.prefs.dark_theme,
             apps: self.apps.iter().filter(|a| a.should_run).map(|a| a.manifest.id.clone()).collect(),
         }
     }
@@ -840,7 +1160,7 @@ impl SessionCore {
 
     /// Apply a decoded [`WorkspaceState`] onto this session.
     pub fn apply_workspace_state(&mut self, ws: &WorkspaceState) {
-        self.dark_theme = ws.dark_theme;
+        self.prefs.dark_theme = ws.dark_theme;
         self.pending_restore = ws.apps.clone();
         for rec in &mut self.apps {
             rec.should_run = ws.apps.iter().any(|id| id == &rec.manifest.id);
@@ -1113,5 +1433,41 @@ mod tests {
         let dirty = decode_state("theme=garbage\napps=../etc,terminal,terminal,files");
         assert!(!dirty.dark_theme);
         assert_eq!(dirty.apps, vec![String::from("terminal"), String::from("files")]);
+    }
+
+    #[test]
+    fn preferences_notifications_handlers_and_window_geometry() {
+        let p = PreferencesState {
+            dark_theme: true,
+            accent: 3,
+            dock_pins: vec![String::from("files"), String::from("../evil"), String::from("terminal")],
+            dock_size: 999,
+            timezone: String::from("America/New_York"),
+            keyboard_layout: String::from("de"),
+            reduce_transparency: true,
+            dnd: true,
+            ..PreferencesState::default()
+        };
+        let encoded = p.encode();
+        let decoded = PreferencesState::decode(&encoded);
+        assert!(decoded.dark_theme);
+        assert_eq!(decoded.accent, 3);
+        assert_eq!(decoded.dock_pins, vec!["files", "terminal"]);
+        assert_eq!(decoded.dock_size, 72);
+        assert_eq!(decoded.timezone, "America/New_York");
+        assert_eq!(decoded.keyboard_layout, "de");
+        assert!(decoded.reduce_transparency);
+        assert!(decoded.dnd);
+
+        let mut core = configured_core_with_system_apps();
+        let id1 = core.post_notification("files", "Copy finished", "3 files copied", vec![String::from("Open")], "folder", 1000).unwrap();
+        assert_eq!(core.notifications().len(), 1);
+        assert!(!core.dismiss_notification(id1, Some("terminal")), "other app cannot dismiss files' notification");
+        assert!(core.dismiss_notification(id1, Some("files")));
+        assert!(core.notifications().is_empty());
+
+        let geom = WindowGeomRecord { app_id: String::from("files"), x: 120, y: 80, width: 840, height: 560, tile: 0 };
+        assert!(core.set_window_geometry(geom.clone()));
+        assert_eq!(core.window_geometries(), &[geom]);
     }
 }

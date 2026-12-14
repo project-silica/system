@@ -1,0 +1,42 @@
+[package]
+name = "shelld"
+description = "Restartable capability-scoped desktop shell service (Dock, popovers, Command Prism, notifications, app switcher, and Lock/Login UI)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.silica.service]
+needs = [
+    "silica.ui.Compositor:surface+shell",
+    "silica.session.Manager:observe+control+launch",
+    "silica.audio.Mixer:control",
+    "silica.net.Tcp:observe",
+]
+memory = 25
+start = "desktop"
+restart = "always"
+ends = true
+
+[lib]
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "shelld"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-sdk = { workspace = true }
+silica-ui = { workspace = true }
+
+[dev-dependencies]
+silica-png = { workspace = true }
+
+[lints]
+workspace = true

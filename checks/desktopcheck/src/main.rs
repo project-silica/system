@@ -29,8 +29,9 @@ use silica_protocols::device::manager as device_mgr;
 use silica_protocols::session::manager::{self as session_mgr, Error as SessionError, State as SessionState};
 use silica_protocols::system::manager as sys_mgr;
 use silica_protocols::ui::a11y::{self, Role};
-use silica_protocols::ui::compositor::{self, InstalledAppInfo, Theme};
+use silica_protocols::ui::compositor::{self, Theme};
 use silica_protocols::ui::events::{self as surface_events, EVENT_RING_VERSION, RECORD_SIZE};
+use silica_protocols::ui::notifications as notif_proto;
 use silica_protocols::ui::surface::{self, Error as SurfError, Rect as SurfRect, Tile};
 use silica_rt::alloc::format;
 use silica_rt::alloc::string::String;
@@ -359,6 +360,9 @@ fn run() -> Result<(), String> {
     check_identity(&mut comp, &mut app)?;
     println!("TEST desktop.identity PASS");
 
+    check_shell_protocols(&mut session, &mut comp, &mut app)?;
+    println!("TEST desktop.shell_protocols PASS");
+
     // -----------------------------------------------------------------------
     // Sub-suite 5: desktop.audio
     // -----------------------------------------------------------------------
@@ -406,7 +410,20 @@ fn check_login(
         sleep_ns(timer, 100 * MILLI);
     };
 
+    // Wait for `shelld` to present the full-screen Login surface before capturing the first-boot golden.
     {
+        let login_deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
+        loop {
+            if let Ok((nodes, _)) = collect_a11y_tree(comp)
+                && nodes.iter().any(|n| n.name == "Set Passphrase & Unlock" || n.name == "Unlock Session")
+            {
+                break;
+            }
+            if silica_rt::clock().now() >= login_deadline {
+                return Err(String::from("timed out waiting for shelld Login surface in A11y tree"));
+            }
+            sleep_ns(timer, 100 * MILLI);
+        }
         let primary = primary_display(&displays)?;
         let bits = scanout_bits(primary.width, primary.height)?;
         let frame = SharedMemory::new(bits).map_err(|e| format!("capture frame alloc(bits={bits}): {e:?}"))?;
@@ -453,27 +470,58 @@ fn check_login(
 }
 
 fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
+    // Wait for `shelld` to transition from Login to the bottom Dock panel after unlock.
+    let dock_deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
+    loop {
+        if let Ok((nodes, _)) = collect_a11y_tree(comp)
+            && nodes.iter().any(|n| n.role == Role::Dock || n.name == "Telemetry Rail")
+        {
+            break;
+        }
+        if silica_rt::clock().now() >= dock_deadline {
+            return Err(String::from("timed out waiting for shelld Dock panel after unlock"));
+        }
+        sleep_ns(timer, 50 * MILLI);
+    }
+
     const REQUIRED: [&str; 3] = ["terminal", "files", "settings"];
-    // Launch each app and wait for its window to map before starting the next so
+    // Launch each app and wait for its window to appear in `compositor.windows()` so
     // cascade placement and Z-order are deterministic even under slow TCG emulation.
-    for (idx, &app_id) in REQUIRED.iter().enumerate() {
+    for &app_id in &REQUIRED {
         session.launch(app_id).map_err(|e| format!("session.launch({app_id}): {e:?}"))?;
-        let want_surfaces = (idx + 1) as u32;
         let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
         loop {
             let running = session.status().is_ok_and(|rep| rep.status.apps.iter().any(|a| a.app_id == app_id && a.running));
-            let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
-            if running && open_surfaces >= want_surfaces {
+            let has_window = comp.windows().is_ok_and(|rep| rep.windows.iter().any(|w| w.app_id == app_id));
+            if running && has_window {
                 break;
             }
             if silica_rt::clock().now() >= deadline {
+                let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
                 return Err(format!(
-                    "timed out waiting for '{app_id}' surface (running={running}, open_surfaces={open_surfaces}/{want_surfaces})"
+                    "timed out waiting for '{app_id}' window (running={running}, has_window={has_window}, open_surfaces={open_surfaces})"
                 ));
             }
             sleep_ns(timer, 50 * MILLI);
         }
     }
+    // Wait for `shelld`'s Dock to reflect all 3 apps' active grants and focused Settings window
+    // before capturing desktop goldens (Move #2: wait on real A11y state, never race).
+    let dock_sync_deadline = silica_rt::clock().now().saturating_add(5 * SECOND);
+    loop {
+        if let Ok((nodes, _)) = collect_a11y_tree(comp) {
+            let has_grants = nodes.iter().any(|n| n.name == "Active Capabilities" && !n.value.starts_with('0'));
+            let settings_sel = nodes.iter().any(|n| n.name == "Settings" && (n.state_flags & silica_ui::a11y::STATE_SELECTED) != 0);
+            if has_grants && settings_sel {
+                break;
+            }
+        }
+        if silica_rt::clock().now() >= dock_sync_deadline {
+            return Err(String::from("timed out waiting for shelld Dock to reflect active grants & focused Settings"));
+        }
+        sleep_ns(timer, 50 * MILLI);
+    }
+
     let open_surfaces = comp.stats().map(|r| r.stats.open_surfaces).unwrap_or(0);
     println!("desktopcheck: all 3 desktop apps running (open_surfaces={open_surfaces})");
     Ok(())
@@ -550,14 +598,10 @@ fn check_a11y(comp: &mut CompositorClient, bounds: Rect, timer: &OwnedObject) ->
         return Err(String::from("A11y tree missing application Window nodes"));
     }
 
-    // Verify dynamic `set_installed_apps` updates Dock + A11y without any hardcoded app slots.
-    let demo = [InstalledAppInfo { app_id: "demo-app", name: "Demo App", version: "0.1.0" }];
-    comp.set_installed_apps(Array::new(&demo)).map_err(|e| format!("comp.set_installed_apps: {e:?}"))?;
-    let (dyn_nodes, _) = collect_a11y_tree(comp)?;
-    let has_demo = dyn_nodes.iter().any(|n| n.role == Role::Button && n.name == "Demo App");
-    comp.set_installed_apps(Array::new(&[])).map_err(|e| format!("comp.set_installed_apps(clear): {e:?}"))?;
-    if !has_demo {
-        return Err(String::from("A11y tree missing dynamic installed app 'Demo App' after set_installed_apps"));
+    // Verify `compositor.windows()` reports all open app windows with real identities.
+    let win_list = comp.windows().map_err(|e| format!("comp.windows: {e:?}"))?;
+    if win_list.windows.len() < 3 {
+        return Err(format!("expected >= 3 open app windows in compositor.windows(), got {}", win_list.windows.len()));
     }
 
     let min_x = bounds.x;
@@ -938,6 +982,32 @@ fn check_faults(
     system: &mut SystemClient,
     timer: &OwnedObject,
 ) -> Result<(), String> {
+    // 1. Kill & restart `shelld` while apps are running: Dock + A11y must recover
+    // cleanly with ZERO disruption to running app windows.
+    let windows_before = comp.windows().map_err(|e| format!("comp.windows before shelld restart: {e:?}"))?.windows.len();
+    let t_shell = silica_rt::clock().now();
+    system.restart("shelld").map_err(|e| format!("system.restart(shelld): {e:?}"))?;
+    let shell_deadline = silica_rt::clock().now().saturating_add(8 * SECOND);
+    loop {
+        if let Ok((nodes, _)) = collect_a11y_tree(comp)
+            && nodes.iter().any(|n| n.role == Role::Dock || n.name == "Telemetry Rail")
+            && nodes.iter().any(|n| n.name == "Clock")
+        {
+            break;
+        }
+        if silica_rt::clock().now() >= shell_deadline {
+            return Err(String::from("timed out waiting for shelld Dock recovery after restart"));
+        }
+        sleep_ns(timer, 100 * MILLI);
+    }
+    let windows_after = comp.windows().map_err(|e| format!("comp.windows after shelld restart: {e:?}"))?.windows.len();
+    if windows_after < windows_before {
+        return Err(format!("shelld restart disrupted app windows ({windows_before} -> {windows_after})"));
+    }
+    let shell_ms = (silica_rt::clock().now() - t_shell) / MILLI;
+    println!("desktopcheck: shelld restarted & recovered Dock in {shell_ms} ms ({windows_after} app windows preserved)");
+
+    // 2. Kill & restart `compositor`: session, shelld, and apps must reconnect.
     let restarts_before = session.status().map_err(|e| format!("session.status before restart: {e:?}"))?.status.compositor_restarts;
 
     let t0 = silica_rt::clock().now();
@@ -1105,7 +1175,7 @@ fn open_window(app: &mut CompositorClient, title: &str) -> Result<Window, String
 
 /// A shown window: the client side a test holds until it lets the window go.
 struct ShownWindow {
-    _window: Window,
+    window: Window,
     _frame: SharedMemory,
 }
 
@@ -1118,7 +1188,7 @@ fn show_window(mut w: Window, px: u32) -> Result<ShownWindow, String> {
     w.surf.attach(lend(frame.frame(), Rights::READ, 0)?, w.width, w.height, w.width).map_err(|e| format!("attach: {e:?}"))?;
     let all = [SurfRect { x: 0, y: 0, width: w.width, height: w.height }];
     w.surf.present(Array::new(&all), None, 0, w.serial).map_err(|e| format!("present: {e:?}"))?;
-    Ok(ShownWindow { _window: w, _frame: frame })
+    Ok(ShownWindow { window: w, _frame: frame })
 }
 
 /// A window's application is the one the capability it was created through
@@ -1161,5 +1231,176 @@ fn check_identity(comp: &mut CompositorClient, app: &mut CompositorClient) -> Re
         return Err(String::from("an application's capability minted an application identity"));
     }
     println!("desktopcheck: windows belong to the application their capability names");
+    Ok(())
+}
+
+/// Verify Phase 5 shell & session protocols end-to-end:
+/// - `SessionManager` v3 `apps`, `get_preferences`, `watch_preferences`, `set_preferences`
+/// - `Notifications` v1 `open_notifications` -> `post` -> `list` -> `set_dnd` -> `dismiss`
+/// - `Compositor` v8 `set_keyboard_layout`, `set_reduce_transparency`
+/// - `Surface` v8 typed focus-gated clipboard (`clipboard_offer` / `clipboard_types` / `clipboard_read`)
+fn check_shell_protocols(session: &mut SessionClient, comp: &mut CompositorClient, app: &mut CompositorClient) -> Result<(), String> {
+    // 1. SessionManager::apps v3 catalog metadata.
+    let app_list = session.apps().map_err(|e| format!("session.apps: {e:?}"))?;
+    if app_list.apps.len() < 3 {
+        return Err(format!("session.apps returned only {} entries (expected >= 3)", app_list.apps.len()));
+    }
+
+    // 2. Preferences + zero-poll watch_preferences signal.
+    let note = new_note()?;
+    session.watch_preferences(lend(note.cap(), Rights::WRITE, 1)?).map_err(|e| format!("session.watch_preferences: {e:?}"))?;
+    let (
+        dark_theme,
+        orig_accent,
+        wp,
+        pin_strs,
+        dock_size,
+        dock_magnify,
+        dock_autohide,
+        scale_pct,
+        tz,
+        loc,
+        kb,
+        key_repeat_delay_ms,
+        key_repeat_rate_hz,
+        pointer_speed,
+        natural_scroll,
+        reduce_transparency,
+        reduce_motion,
+        increase_contrast,
+        text_scale_pct,
+        dnd,
+    ) = {
+        let cur = session.get_preferences().map_err(|e| format!("session.get_preferences: {e:?}"))?.prefs;
+        (
+            cur.dark_theme,
+            cur.accent,
+            String::from(cur.wallpaper),
+            cur.dock_pins.iter().map(String::from).collect::<Vec<String>>(),
+            cur.dock_size,
+            cur.dock_magnify,
+            cur.dock_autohide,
+            cur.scale_pct,
+            String::from(cur.timezone),
+            String::from(cur.locale),
+            String::from(cur.keyboard_layout),
+            cur.key_repeat_delay_ms,
+            cur.key_repeat_rate_hz,
+            cur.pointer_speed,
+            cur.natural_scroll,
+            cur.reduce_transparency,
+            cur.reduce_motion,
+            cur.increase_contrast,
+            cur.text_scale_pct,
+            cur.dnd,
+        )
+    };
+    let pin_refs: Vec<&str> = pin_strs.iter().map(String::as_str).collect();
+    let updated = session_mgr::Preferences {
+        dark_theme,
+        accent: (orig_accent + 1) % 8,
+        wallpaper: wp.as_str(),
+        dock_pins: Array::new(&pin_refs),
+        dock_size,
+        dock_magnify,
+        dock_autohide,
+        scale_pct,
+        timezone: tz.as_str(),
+        locale: loc.as_str(),
+        keyboard_layout: kb.as_str(),
+        key_repeat_delay_ms,
+        key_repeat_rate_hz,
+        pointer_speed,
+        natural_scroll,
+        reduce_transparency,
+        reduce_motion,
+        increase_contrast,
+        text_scale_pct,
+        dnd,
+    };
+    session.set_preferences(updated).map_err(|e| format!("session.set_preferences: {e:?}"))?;
+    let deadline = silica_rt::clock().now().saturating_add(2 * SECOND);
+    if !sys::recv(note.cap(), Wait::Until(deadline)).is_ok_and(|m| m.badge != 0) {
+        return Err(String::from("watch_preferences did not fire after set_preferences"));
+    }
+    // Restore original accent.
+    let restored = session_mgr::Preferences {
+        dark_theme,
+        accent: orig_accent,
+        wallpaper: wp.as_str(),
+        dock_pins: Array::new(&pin_refs),
+        dock_size,
+        dock_magnify,
+        dock_autohide,
+        scale_pct,
+        timezone: tz.as_str(),
+        locale: loc.as_str(),
+        keyboard_layout: kb.as_str(),
+        key_repeat_delay_ms,
+        key_repeat_rate_hz,
+        pointer_speed,
+        natural_scroll,
+        reduce_transparency,
+        reduce_motion,
+        increase_contrast,
+        text_scale_pct,
+        dnd,
+    };
+    session.set_preferences(restored).map_err(|e| format!("session.set_preferences(restore): {e:?}"))?;
+
+    // 3. Notifications v1 (open_notifications -> post -> list -> set_dnd -> dismiss).
+    let nep = session.open_notifications().map_err(|e| format!("session.open_notifications: {e:?}"))?.notifications;
+    let mut notifs = notif_proto::Client::from(Channel::owned_within(nep, RPC_LIMIT));
+    let acts = ["Inspect"];
+    let nid = notifs
+        .post("Phase 5 Check", "Notification delivery verified.", Array::new(&acts), "bell")
+        .map_err(|e| format!("notifications.post: {e:?}"))?
+        .id;
+    notifs.set_dnd(true).map_err(|e| format!("notifications.set_dnd(true): {e:?}"))?;
+    let listed = notifs.list().map_err(|e| format!("notifications.list: {e:?}"))?;
+    if !listed.dnd || !listed.items.iter().any(|n| n.id == nid && n.title == "Phase 5 Check") {
+        return Err(format!("notifications.list missing posted id={nid} or dnd={}", listed.dnd));
+    }
+    notifs.dismiss(nid).map_err(|e| format!("notifications.dismiss: {e:?}"))?;
+    notifs.set_dnd(false).map_err(|e| format!("notifications.set_dnd(false): {e:?}"))?;
+
+    // 4. Compositor v8 keyboard layout & reduce_transparency toggles.
+    comp.set_keyboard_layout("de").map_err(|e| format!("comp.set_keyboard_layout(de): {e:?}"))?;
+    comp.set_keyboard_layout("us").map_err(|e| format!("comp.set_keyboard_layout(us): {e:?}"))?;
+    comp.set_reduce_transparency(true).map_err(|e| format!("comp.set_reduce_transparency(true): {e:?}"))?;
+    comp.set_reduce_transparency(false).map_err(|e| format!("comp.set_reduce_transparency(false): {e:?}"))?;
+
+    // 5. Surface v8 focus-gated typed clipboard (holder-lent frame, Move #3).
+    // Both windows must be mapped (`show_window`); `w2` maps last and holds keyboard focus.
+    let mut w1 = show_window(open_window(app, "Clipboard Owner")?, RED)?;
+    let mut w2 = show_window(open_window(app, "Clipboard Focused")?, BLUE)?;
+    let payload = b"<b>Silica</b>";
+    let src_frame = SharedMemory::new(12).map_err(|e| format!("clip src frame: {e:?}"))?;
+    src_frame.shared().write_bytes(0, payload);
+    let dst_frame = SharedMemory::new(12).map_err(|e| format!("clip dst frame: {e:?}"))?;
+    let mimes = ["text/plain", "text/html"];
+    // w2 is now focused; offering & reading on w2 succeeds, while unfocused w1 must be refused.
+    w2.window
+        .surf
+        .clipboard_offer(Array::new(&mimes), lend(src_frame.frame(), Rights::READ, 0)?, payload.len() as u32)
+        .map_err(|e| format!("w2.clipboard_offer: {e:?}"))?;
+    let types = w2.window.surf.clipboard_types().map_err(|e| format!("w2.clipboard_types: {e:?}"))?;
+    if !types.mime_types.iter().any(|m| m == "text/html") {
+        return Err(String::from("clipboard_types missing offered text/html MIME"));
+    }
+    let read_ok =
+        w2.window.surf.clipboard_read("text/html", lend(dst_frame.frame(), RW, 0)?).map_err(|e| format!("w2.clipboard_read: {e:?}"))?;
+    let mut got = [0u8; 13];
+    dst_frame.shared().read_bytes(0, &mut got);
+    if read_ok.len as usize != payload.len() || &got != payload {
+        return Err(format!("clipboard_read payload mismatch (len={})", read_ok.len));
+    }
+    if w1.window.surf.clipboard_read("text/html", lend(dst_frame.frame(), RW, 0)?).is_ok() {
+        return Err(String::from("unfocused surface read clipboard (must be focus-gated)"));
+    }
+    drop(w2);
+    drop(w1);
+
+    println!("desktopcheck: Phase 5 shell, preferences, notifications, and typed clipboard verified");
     Ok(())
 }

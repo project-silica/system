@@ -307,7 +307,7 @@ pub fn step(core: &mut CompositorCore, fb: &mut Vec<u32>, op: DstOp, step_idx: u
             core.handle_pointer_move(x as i32, y as i32, true);
         }
         DstOp::PointerButton { button, pressed } => {
-            let _ = core.handle_pointer_button(button as u16, pressed, step_idx * 16_000_000);
+            core.handle_pointer_button(button as u16, pressed, step_idx * 16_000_000);
         }
         DstOp::Key { key_idx, pressed } => {
             let usage = match key_idx {

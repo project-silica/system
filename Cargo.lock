@@ -495,6 +495,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shelld"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-png",
+ "silica-protocols",
+ "silica-rt",
+ "silica-sdk",
+ "silica-ui",
+]
+
+[[package]]
 name = "silica-abi"
 version = "0.0.0"
 

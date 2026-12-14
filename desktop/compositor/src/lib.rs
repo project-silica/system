@@ -13,30 +13,20 @@
 
 extern crate alloc;
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use silica_input::BTN_LEFT;
 use silica_protocols::ui::MAX_SURFACE_DIM;
-use silica_protocols::ui::compositor::{Anchor, SurfaceRole, Theme as WireTheme};
+use silica_protocols::ui::compositor::{Anchor, Error as CompError, ShellHotkey, SurfaceRole, Theme as WireTheme, WindowAction};
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, SurfaceState, UiEvent};
 use silica_protocols::ui::surface::{Cursor, Error as SurfaceError, Tile};
-use silica_ui::a11y::{
-    A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED, STATE_LIVE,
-    STATE_SELECTED,
-};
-use silica_ui::chrome::{
-    AudioPopoverHits, CapGrantView, ClockPopoverHits, DockAppView, DockHover, DockLayout, DockState, MAX_DOCK_EXTRA_APPS,
-    NetworkPopoverHits, PopoverHits, PrismHits, PrismItem, WINDOW_HEADER_H as CHROME_WINDOW_HEADER_H, draw_audio_popover,
-    draw_cap_popover_scrollable, draw_clock_popover, draw_command_prism_hits, draw_dock, draw_network_popover, layout_dock,
-    render_wallpaper,
-};
+use silica_ui::a11y::{A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED};
+use silica_ui::chrome::{WINDOW_HEADER_H as CHROME_WINDOW_HEADER_H, render_wallpaper};
 use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
-use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
+use silica_ui::keymap::KeymapId;
 use silica_ui::tokens::{Color, Elevation, MaterialKind, Radii, ThemeKind, theme};
-use silica_ui::widgets::{ButtonState, ScrollbarEvent, ScrollbarState, SliderEvent, SliderState};
 
 pub mod buffers;
 pub mod dst;
@@ -51,7 +41,7 @@ pub use layout::{DamageTracker, MAX_DAMAGE_RECTS, OutputGeometry, ResizeEdge, de
 pub use material::MaterialService;
 pub use window::{
     AppIdentities, CONFIGURE_HISTORY, Configure, GrantError, MAX_CLIENT_REGIONS, MaterialRegionSpec, PanelConfig, PopupConfig,
-    WindowChromeRects, WindowPhase, WindowRegions, WindowState, wire_to_material_kind,
+    TextInputState, WindowChromeRects, WindowPhase, WindowRegions, WindowState, wire_to_material_kind,
 };
 
 /// Maximum concurrent client surfaces accepted by the compositor.
@@ -60,32 +50,20 @@ pub const MAX_SURFACES: usize = 16;
 pub const MAX_OUTPUTS: usize = 4;
 /// Maximum glass backdrop regions accepted per surface.
 pub const MAX_GLASS_REGIONS: usize = MAX_CLIENT_REGIONS;
-/// Maximum dynamic `pkgstore` applications displayed in Command Prism and the Dock.
-pub const MAX_INSTALLED_APPS: usize = 32;
-
-/// Owned descriptor for one installed `pkgstore` GUI application sent by `sessiond`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnedInstalledApp {
-    pub app_id: String,
-    pub name: String,
-    pub version: String,
-}
 /// Number of 16-byte `UiEvent` records per 4 KiB client event ring (`64 + 128 * 16 = 2112 <= 4096`).
 pub const EVENT_RING_CAPACITY: u32 = 128;
-/// Vertical pixels reserved at the bottom of the primary output for the Telemetry Rail.
-pub const DOCK_RESERVE_H: u32 = 80;
 /// Top window header strip height (in pixels) matching `silica_ui::chrome::WINDOW_HEADER_H`.
 pub const WINDOW_HEADER_H: i32 = CHROME_WINDOW_HEADER_H as i32;
 /// Minimum floating window width during interactive resize.
 pub const MIN_WIN_W: u32 = 280;
 /// Minimum floating window height during interactive resize.
 pub const MIN_WIN_H: u32 = 200;
-/// Maximum UTF-8 byte length stored in the focus-gated system clipboard.
+/// Maximum UTF-8 byte length stored in legacy `clipboard_set` / `clipboard_get`.
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
+/// Maximum byte length stored in a typed `clipboard_offer` or `start_drag` payload (1 MiB).
+pub const MAX_CLIPBOARD_OFFER_BYTES: usize = 1 << 20;
 /// Outer corner radius (in pixels) applied to Silica Glass windows.
 const WINDOW_CORNER_RADIUS: u32 = Radii::WINDOW;
-/// Extra vertical band above the Telemetry Rail reserved for floating hover tooltip pills.
-const DOCK_TOOLTIP_PAD: u32 = 42;
 /// Magnetic edge alignment threshold (in pixels) when gliding a window near screen borders.
 const EDGE_MAGNET_PX: i32 = 8;
 /// Double-click interval (in nanoseconds) on a window header to toggle Maximize/Restore.
@@ -100,10 +78,8 @@ const TILED_DRAG_HYSTERESIS_PX: i32 = 6;
 pub const ANIMATION_DURATION_NS: u64 = 140_000_000;
 /// Nominal 60 Hz frame pacing interval while an animation is in flight (~16.67 ms).
 pub const FRAME_INTERVAL_NS: u64 = 16_666_667;
-/// Maximum queued shell actions preserved in FIFO order before dropping overflow.
-const MAX_PENDING_SHELL_ACTIONS: usize = 32;
-/// Scroll wheel step (in pixels) inside the Capability Shield popover list.
-const CAP_SCROLL_STEP_PX: u32 = 46;
+/// Maximum queued global shell hotkeys preserved in FIFO order.
+const MAX_PENDING_HOTKEYS: usize = 16;
 /// Maximum remembered floating window geometries cached per `app_id`.
 const MAX_REMEMBERED_GEOMETRY: usize = 32;
 
@@ -151,110 +127,6 @@ const fn role_layer(role: SurfaceRole) -> u8 {
     }
 }
 
-/// Owned live telemetry values shown in the bottom Telemetry Rail.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnedTelemetry {
-    pub clock_hm: String,
-    pub date_short: String,
-    pub net_label: String,
-    pub net_up: bool,
-    pub audio_pct: u32,
-    pub audio_muted: bool,
-    pub active_grants: u32,
-}
-
-impl Default for OwnedTelemetry {
-    fn default() -> Self {
-        Self {
-            clock_hm: String::from("00:00"),
-            date_short: String::from("JAN 1"),
-            net_label: String::from("Offline"),
-            net_up: false,
-            audio_pct: 65,
-            audio_muted: false,
-            active_grants: 0,
-        }
-    }
-}
-
-impl OwnedTelemetry {
-    /// Split `date_short` (e.g. `"DEC 9"`) into `(month, day)` for the stacked Clock Chip.
-    pub fn date_parts(&self) -> (&str, &str) {
-        let mut parts = self.date_short.split_ascii_whitespace();
-        let mo = parts.next().unwrap_or("JAN");
-        let day = parts.next().unwrap_or("1");
-        (mo, day)
-    }
-}
-
-/// Owned active capability grant displayed in the Capability Shield popover.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnedGrant {
-    pub grant_id: u64,
-    pub app_name: String,
-    pub scope_label: String,
-    pub revocable: bool,
-}
-
-/// Active interactive popover anchored to the bottom Telemetry Rail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ActivePopover {
-    Audio,
-    Clock,
-    Network,
-    CapShield,
-}
-
-/// Shell action triggered by compositor chrome or global keyboard shortcuts,
-/// returned to `sessiond` via `poll_shell_action`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ShellAction {
-    pub launch_app: Option<String>,
-    pub revoke_grant_id: Option<u64>,
-    pub lock_requested: bool,
-    pub toggle_theme: bool,
-}
-
-impl ShellAction {
-    /// Whether no shell action is pending.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.launch_app.is_none() && self.revoke_grant_id.is_none() && !self.lock_requested && !self.toggle_theme
-    }
-
-    /// Merge `other` into `self` ONLY when non-conflicting (returns `false` if either
-    /// `launch_app` or `revoke_grant_id` would be overwritten so callers queue instead).
-    pub fn try_merge(&mut self, other: &ShellAction) -> bool {
-        if self.launch_app.is_some() && other.launch_app.is_some() {
-            return false;
-        }
-        if self.revoke_grant_id.is_some() && other.revoke_grant_id.is_some() {
-            return false;
-        }
-        if self.launch_app.is_none() && other.launch_app.is_some() {
-            self.launch_app = other.launch_app.clone();
-        }
-        if self.revoke_grant_id.is_none() && other.revoke_grant_id.is_some() {
-            self.revoke_grant_id = other.revoke_grant_id;
-        }
-        self.lock_requested |= other.lock_requested;
-        self.toggle_theme |= other.toggle_theme;
-        true
-    }
-
-    /// Merge `other` into `self` (latest launch/revoke wins when both are present).
-    pub fn merge(&mut self, other: ShellAction) {
-        if other.launch_app.is_some() {
-            self.launch_app = other.launch_app;
-        }
-        if other.revoke_grant_id.is_some() {
-            self.revoke_grant_id = other.revoke_grant_id;
-        }
-        self.lock_requested |= other.lock_requested;
-        self.toggle_theme |= other.toggle_theme;
-    }
-}
-
 /// Compositor performance and idle-wakeup counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompositorStats {
@@ -264,86 +136,13 @@ pub struct CompositorStats {
     pub damage_pixels: u64,
 }
 
-/// Resolved Command Prism action (built-in catalog or dynamic installed `pkgstore` app).
+/// Active drag-and-drop offer created by `Surface::start_drag @20`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum ResolvedPrismAction {
-    Launch(String),
-    OpenShield,
-    ToggleTheme,
-    LockSession,
+pub struct DragOffer {
+    pub source_surface: u32,
+    pub mime_types: Vec<String>,
+    pub payload: Vec<u8>,
 }
-
-#[derive(Clone, Debug)]
-struct ResolvedPrismEntry {
-    category: &'static str,
-    title: String,
-    subtitle: String,
-    icon: Icon,
-    action: ResolvedPrismAction,
-}
-
-/// Internal Command Prism catalog action.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PrismAction {
-    Launch(&'static str),
-    OpenShield,
-    ToggleTheme,
-    LockSession,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PrismEntry {
-    category: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    icon: Icon,
-    action: PrismAction,
-}
-
-const PRISM_CATALOG: [PrismEntry; 6] = [
-    PrismEntry {
-        category: "Applications",
-        title: "Terminal",
-        subtitle: "Capability-scoped local shell",
-        icon: Icon::Terminal,
-        action: PrismAction::Launch("terminal"),
-    },
-    PrismEntry {
-        category: "Applications",
-        title: "Files",
-        subtitle: "Encrypted volume browser",
-        icon: Icon::Files,
-        action: PrismAction::Launch("files"),
-    },
-    PrismEntry {
-        category: "Applications",
-        title: "Settings",
-        subtitle: "Displays, audio, theme & updates",
-        icon: Icon::Settings,
-        action: PrismAction::Launch("settings"),
-    },
-    PrismEntry {
-        category: "Capabilities",
-        title: "Open Capability Shield",
-        subtitle: "Inspect & revoke active grants",
-        icon: Icon::Shield,
-        action: PrismAction::OpenShield,
-    },
-    PrismEntry {
-        category: "System",
-        title: "Switch Theme",
-        subtitle: "Toggle Daylight Quartz / Dark Prism",
-        icon: Icon::Sun,
-        action: PrismAction::ToggleTheme,
-    },
-    PrismEntry {
-        category: "System",
-        title: "Lock Session",
-        subtitle: "Lock desktop behind Login screen",
-        icon: Icon::Lock,
-        action: PrismAction::LockSession,
-    },
-];
 
 /// USB HID keyboard modifier state and US-ASCII translation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -524,35 +323,15 @@ impl KeyboardState {
         false
     }
 
-    /// Translate USB HID usage to an ASCII character respecting Shift and Caps Lock.
-    pub const fn translate_char(&self, usage: u16) -> Option<char> {
+    /// Translate USB HID usage using `layout`, Shift, AltGr (Right-Alt), and Caps Lock.
+    pub fn translate_char_with(&self, usage: u16, layout: KeymapId) -> Option<char> {
         let shift = self.left_shift || self.right_shift;
-        match usage {
-            hid::KEY_A..=hid::KEY_Z => {
-                let base = b'a' + (usage - hid::KEY_A) as u8;
-                let ch = if shift != self.caps_lock { base - 32 } else { base };
-                Some(ch as char)
-            }
-            hid::KEY_1..=hid::KEY_0 => {
-                const DIGITS: &[u8; 10] = b"1234567890";
-                const SHIFTED: &[u8; 10] = b"!@#$%^&*()";
-                let i = (usage - hid::KEY_1) as usize;
-                Some((if shift { SHIFTED[i] } else { DIGITS[i] }) as char)
-            }
-            hid::KEY_SPACE => Some(' '),
-            0x2D => Some(if shift { '_' } else { '-' }),
-            0x2E => Some(if shift { '+' } else { '=' }),
-            0x2F => Some(if shift { '{' } else { '[' }),
-            0x30 => Some(if shift { '}' } else { ']' }),
-            0x31 => Some(if shift { '|' } else { '\\' }),
-            0x33 => Some(if shift { ':' } else { ';' }),
-            0x34 => Some(if shift { '"' } else { '\'' }),
-            0x35 => Some(if shift { '~' } else { '`' }),
-            0x36 => Some(if shift { '<' } else { ',' }),
-            0x37 => Some(if shift { '>' } else { '.' }),
-            hid::KEY_SLASH => Some(if shift { '?' } else { '/' }),
-            _ => None,
-        }
+        layout.translate(usage, shift, self.right_alt, self.caps_lock)
+    }
+
+    /// Translate USB HID usage under the default US layout (backward-compatible helper).
+    pub fn translate_char(&self, usage: u16) -> Option<char> {
+        self.translate_char_with(usage, KeymapId::Us)
     }
 }
 
@@ -585,32 +364,19 @@ struct AnimationState {
 /// Target binding for a compositor-owned or client-pushed A11y node so `perform_a11y_action` dispatches semantically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum A11yTarget {
-    DockApp(usize),
-    DockExtraApp(usize),
-    DockClock,
-    DockNetwork,
-    DockAudio,
-    DockShield,
-    RevokeGrant(u64),
-    AudioMute,
-    AudioSettings,
-    ClockTheme,
-    NetworkSettings,
-    PrismDialog,
-    PrismItem(usize),
-    Popover,
     Window(u32),
     /// Non-blocking client-pushed a11y node `(window_id, client_node_id)` dispatched via `UiEvent::A11yPerform`.
     ClientNode(u32, u32),
 }
 
-/// Pure `#![no_std]` compositor core holding windows, chrome, cached wallpaper,
-/// damage trackers, unified `Grab` input state, clipboard, popovers, material service, and root A11y tree.
+/// Pure `#![no_std]` compositor core holding windows, cached wallpaper, damage trackers,
+/// unified `Grab` input state, keymap, typed clipboard/DnD, material service, and root A11y tree.
 pub struct CompositorCore {
     outputs: Vec<OutputGeometry>,
     damage: Vec<DamageTracker>,
     theme: ThemeKind,
     accent: u8,
+    reduce_transparency: bool,
     locked: bool,
     wallpaper: Vec<u32>,
     wallpaper_w: u32,
@@ -620,39 +386,7 @@ pub struct CompositorCore {
     windows: Vec<WindowState>,
     remembered_geometry: Vec<(String, Rect)>,
     next_surface_id: u32,
-    // Command Prism state
-    prism_open: bool,
-    prism_query: String,
-    prism_selected: usize,
-    last_prism_hits: PrismHits,
-    hovered_prism_esc: bool,
-    pressed_prism_esc: bool,
-    pressed_prism_row: Option<usize>,
-    // Interactive Dock Popovers (mutually exclusive with each other and Command Prism)
-    active_popover: Option<ActivePopover>,
-    last_popover_rect: Rect,
-    // Capability Shield popover state
-    hovered_revoke: Option<usize>,
-    pressed_revoke: Option<u64>,
-    cap_scrollbar: ScrollbarState,
-    last_popover_hits: PopoverHits,
-    // Audio popover state
-    audio_slider: SliderState,
-    audio_mute_btn: ButtonState,
-    audio_settings_btn: ButtonState,
-    last_audio_hits: AudioPopoverHits,
-    pending_audio_volume: Option<u32>,
-    pending_mute_action: u32,
-    // Clock popover state
-    clock_theme_btn: ButtonState,
-    last_clock_hits: ClockPopoverHits,
-    uptime_secs: u64,
-    // Network popover state
-    net_settings_btn: ButtonState,
-    last_net_hits: NetworkPopoverHits,
-    // Dock & Window chrome interaction state
-    hovered_dock: Option<DockHover>,
-    pressed_dock: Option<DockHover>,
+    // Window chrome interaction state
     hovered_win_ctrl: Option<(u32, WindowCtrl)>,
     pressed_win_ctrl: Option<(u32, WindowCtrl)>,
     hovered_resize_edge: Option<(u32, ResizeEdge)>,
@@ -662,34 +396,33 @@ pub struct CompositorCore {
     dismiss_swallow_buttons: u8,
     hovered_surface: Option<u32>,
     active_cursor: Cursor,
-    // Telemetry, grants, & dynamically discovered pkgstore apps
-    telemetry: OwnedTelemetry,
-    grants: Vec<OwnedGrant>,
-    installed_apps: Vec<OwnedInstalledApp>,
-    // Pointer, keyboard, focus-gated clipboard
+    // Pointer, keyboard, international layout, focus-gated typed clipboard & DnD
     cursor_x: i32,
     cursor_y: i32,
     cursor_visible: bool,
     tab_cycle: Option<TabCycleState>,
     keyboard: KeyboardState,
+    keymap: KeymapId,
     held_key: Option<HeldKey>,
     clipboard: String,
+    clipboard_types: Vec<String>,
+    clipboard_bytes: Vec<u8>,
+    drag_offer: Option<DragOffer>,
     // Optional explicit animation state (0 idle wakeups when settled)
     animation: Option<AnimationState>,
     stats: CompositorStats,
-    atlas: GlyphAtlas,
     materials: MaterialService,
     /// What a repaint puts back around its damage after recomposing out to
     /// the glass halo (see `compose_output_rects`): at most one output.
     ring_scratch: Vec<u32>,
     // Cached A11y tree (rebuilt only on structural state changes)
     a11y: A11yTree,
-    a11y_scratch: A11yTree,
     a11y_dirty: bool,
     a11y_targets: Vec<(u32, A11yTarget)>,
     window_a11y_ids: Vec<(u32, u32)>,
-    // FIFO shell actions & client UI events
-    pending_shell_actions: Vec<ShellAction>,
+    // Shell hotkey queue, window-watch dirty bit, & client UI events
+    pending_hotkeys: Vec<ShellHotkey>,
+    windows_changed: bool,
     outgoing_events: Vec<(u32, UiEvent)>,
     row_scratch: Vec<u32>,
 }
@@ -708,6 +441,7 @@ impl CompositorCore {
             damage: Vec::new(),
             theme: ThemeKind::DaylightQuartz,
             accent: 0,
+            reduce_transparency: false,
             locked: false,
             wallpaper: Vec::new(),
             wallpaper_w: 0,
@@ -717,32 +451,6 @@ impl CompositorCore {
             windows: Vec::new(),
             remembered_geometry: Vec::new(),
             next_surface_id: 1,
-            prism_open: false,
-            prism_query: String::new(),
-            prism_selected: 0,
-            last_prism_hits: PrismHits::default(),
-            hovered_prism_esc: false,
-            pressed_prism_esc: false,
-            pressed_prism_row: None,
-            active_popover: None,
-            last_popover_rect: Rect::EMPTY,
-            hovered_revoke: None,
-            pressed_revoke: None,
-            cap_scrollbar: ScrollbarState::new(0, 0),
-            last_popover_hits: PopoverHits::default(),
-            audio_slider: SliderState::new(0, 100, 65),
-            audio_mute_btn: ButtonState::new(),
-            audio_settings_btn: ButtonState::new(),
-            last_audio_hits: AudioPopoverHits::default(),
-            pending_audio_volume: None,
-            pending_mute_action: 0,
-            clock_theme_btn: ButtonState::new(),
-            last_clock_hits: ClockPopoverHits::default(),
-            uptime_secs: 0,
-            net_settings_btn: ButtonState::new(),
-            last_net_hits: NetworkPopoverHits::default(),
-            hovered_dock: None,
-            pressed_dock: None,
             hovered_win_ctrl: None,
             pressed_win_ctrl: None,
             hovered_resize_edge: None,
@@ -751,27 +459,27 @@ impl CompositorCore {
             dismiss_swallow_buttons: 0,
             hovered_surface: None,
             active_cursor: Cursor::Default,
-            telemetry: OwnedTelemetry::default(),
-            grants: Vec::new(),
-            installed_apps: Vec::new(),
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: false,
             tab_cycle: None,
             keyboard: KeyboardState::default(),
+            keymap: KeymapId::Us,
             held_key: None,
             clipboard: String::new(),
+            clipboard_types: Vec::new(),
+            clipboard_bytes: Vec::new(),
+            drag_offer: None,
             animation: None,
             stats: CompositorStats::default(),
-            atlas: GlyphAtlas::new(),
             materials: MaterialService::new(),
             ring_scratch: Vec::new(),
             a11y: A11yTree::new(),
-            a11y_scratch: A11yTree::new(),
             a11y_dirty: true,
             a11y_targets: Vec::new(),
             window_a11y_ids: Vec::new(),
-            pending_shell_actions: Vec::new(),
+            pending_hotkeys: Vec::new(),
+            windows_changed: false,
             outgoing_events: Vec::new(),
             row_scratch: Vec::new(),
         }
@@ -881,11 +589,10 @@ impl CompositorCore {
         self.windows.iter().filter_map(|w| if !w.phase.is_dead() { w.panel } else { None }).collect()
     }
 
-    /// Usable tiling work area for a specific output (subtracts shell `Panel` exclusive zones,
-    /// falling back to the legacy bottom dock reserve on primary when no bottom panel is registered).
+    /// Usable tiling work area for a specific output (subtracts shell `Panel` exclusive zones).
     fn work_area_for_output(&self, o: OutputGeometry) -> Rect {
         let panels = self.active_panels();
-        let w = layout::work_area_with_panels(o, &panels, DOCK_RESERVE_H);
+        let w = layout::work_area_with_panels(o, &panels, 0);
         let min_h = 120.min(o.height.max(1));
         Rect::new(w.x, w.y, w.w, w.h.max(min_h).min(o.height.max(1)))
     }
@@ -894,7 +601,7 @@ impl CompositorCore {
     pub fn work_area(&self) -> Rect {
         match self.primary_output() {
             Some(p) => self.work_area_for_output(p),
-            None => Rect::new(0, 0, 1280, 720u32.saturating_sub(DOCK_RESERVE_H)),
+            None => Rect::new(0, 0, 1280, 720),
         }
     }
 
@@ -937,6 +644,7 @@ impl CompositorCore {
         self.theme = kind;
         self.wallpaper_theme = None;
         self.a11y_dirty = true;
+        self.windows_changed = true;
         self.mark_all_outputs_dirty();
         let dark = kind.is_dark();
         for i in 0..self.windows.len() {
@@ -964,6 +672,7 @@ impl CompositorCore {
             return;
         }
         self.accent = clamped;
+        self.windows_changed = true;
         self.mark_all_outputs_dirty();
         let dark = self.theme.is_dark();
         for i in 0..self.windows.len() {
@@ -990,15 +699,30 @@ impl CompositorCore {
         self.configure_for(id).map(Configure::to_surface_state)
     }
 
-    /// Update monotonic uptime seconds displayed in the Clock popover.
+    /// Whether accessibility "Reduce Transparency" is enabled (opaque glass fallback).
     #[inline]
-    pub fn set_uptime_secs(&mut self, secs: u64) {
-        if secs != self.uptime_secs {
-            self.uptime_secs = secs;
-            if self.active_popover == Some(ActivePopover::Clock) {
-                self.damage_active_popover();
-            }
+    pub const fn reduce_transparency(&self) -> bool {
+        self.reduce_transparency
+    }
+
+    /// Toggle accessibility "Reduce Transparency" across all compositor glass regions.
+    pub fn set_reduce_transparency(&mut self, enabled: bool) {
+        if self.reduce_transparency != enabled {
+            self.reduce_transparency = enabled;
+            self.mark_all_outputs_dirty();
         }
+    }
+
+    /// Active international keyboard layout table.
+    #[inline]
+    pub const fn keyboard_layout(&self) -> KeymapId {
+        self.keymap
+    }
+
+    /// Switch the active international keyboard layout table by ID (`"us"`, `"uk"`, `"de"`, `"fr"`, `"es"`, `"jp"`, `"ar"`).
+    pub fn set_keyboard_layout(&mut self, layout_id: &str) {
+        self.keymap = KeymapId::from_id(layout_id);
+        self.keyboard.pending_dead = None;
     }
 
     /// Whether the session is currently locked (hides all non-Login user windows).
@@ -1007,7 +731,7 @@ impl CompositorCore {
         self.locked
     }
 
-    /// Set lock state; locking dismisses overlays/drag/resize/capture, hides user windows,
+    /// Set lock state; locking dismisses popups/drag/resize/capture, hides user windows,
     /// and focuses Login surface.
     pub fn set_locked(&mut self, locked: bool) {
         if self.locked == locked {
@@ -1017,120 +741,33 @@ impl CompositorCore {
         self.held_key = None;
         self.keyboard.pending_dead = None;
         self.grab.clear();
+        self.drag_offer = None;
         self.tab_cycle = None;
         self.dismiss_swallow_buttons = 0;
         self.set_hovered_surface(None);
-        self.hovered_dock = None;
-        self.pressed_dock = None;
         self.hovered_win_ctrl = None;
         self.pressed_win_ctrl = None;
         self.hovered_resize_edge = None;
         self.last_header_click = None;
         self.a11y_dirty = true;
+        self.windows_changed = true;
         if locked {
-            // Dismiss all popups strictly before lock screen takes over.
             let popup_ids: Vec<u32> = self.windows.iter().filter(|w| w.role == SurfaceRole::Popup).map(|w| w.id).collect();
             for pid in popup_ids {
                 self.remove_surface(pid);
             }
-            self.prism_open = false;
-            self.prism_query.clear();
-            self.prism_selected = 0;
-            self.pressed_prism_esc = false;
-            self.pressed_prism_row = None;
-            self.active_popover = None;
-            self.hovered_revoke = None;
-            self.pressed_revoke = None;
-            self.audio_slider.dragging = false;
-            self.cap_scrollbar.dragging = false;
             let login_id = self.windows.iter().rev().find(|w| w.visible && w.role == SurfaceRole::Login).map(|w| w.id);
             self.apply_focus(login_id);
         } else {
-            let top_id =
-                self.windows.iter().rev().find(|w| w.visible && w.tile != Tile::Minimized && w.role != SurfaceRole::Login).map(|w| w.id);
+            let top_id = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.visible && w.tile != Tile::Minimized && !matches!(w.role, SurfaceRole::Login | SurfaceRole::Panel))
+                .map(|w| w.id);
             self.apply_focus(top_id);
         }
         self.mark_all_outputs_dirty();
-    }
-
-    /// Replace the dynamic list of installed `pkgstore` GUI applications shown
-    /// in Command Prism and the bottom Telemetry Rail Dock (bounded to
-    /// [`MAX_INSTALLED_APPS`], ignoring empty, reserved, or duplicate IDs).
-    pub fn set_installed_apps(&mut self, apps: Vec<OwnedInstalledApp>) {
-        let mut clean: Vec<OwnedInstalledApp> = Vec::new();
-        for app in apps {
-            if clean.len() >= MAX_INSTALLED_APPS {
-                break;
-            }
-            let id = app.app_id.trim();
-            let name = app.name.trim();
-            if id.is_empty()
-                || id.len() > 32
-                || name.is_empty()
-                || dock_slot_for_app(id).is_some()
-                || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            {
-                continue;
-            }
-            if clean.iter().any(|existing| existing.app_id.eq_ignore_ascii_case(id)) {
-                continue;
-            }
-            let clean_name: String = name.chars().filter(|&c| (0x20..=0x7E).contains(&(c as u32))).take(48).collect();
-            if clean_name.is_empty() {
-                continue;
-            }
-            let clean_ver: String = app.version.trim().chars().filter(|c| c.is_ascii_graphic()).take(16).collect();
-            clean.push(OwnedInstalledApp { app_id: String::from(id), name: clean_name, version: clean_ver });
-        }
-        if self.installed_apps == clean {
-            return;
-        }
-        let old_dock = self.dock_damage_rect();
-        self.installed_apps = clean;
-        self.a11y_dirty = true;
-        if let Some(r) = old_dock {
-            self.mark_desktop_damage(r);
-        }
-        if let Some(r) = self.dock_damage_rect() {
-            self.mark_desktop_damage(r);
-        }
-        if self.prism_open {
-            let dmg = self.prism_damage_rect();
-            self.mark_desktop_damage(dmg);
-        }
-    }
-
-    /// Currently registered dynamic `pkgstore` GUI applications.
-    pub fn installed_apps(&self) -> &[OwnedInstalledApp] {
-        &self.installed_apps
-    }
-
-    /// Update bottom Telemetry Rail values and Capability Shield grant entries.
-    pub fn set_telemetry(&mut self, telemetry: OwnedTelemetry, grants: Vec<OwnedGrant>) {
-        self.telemetry = telemetry;
-        self.grants = grants;
-        if !self.audio_slider.dragging {
-            self.audio_slider.set_value(self.telemetry.audio_pct.min(100));
-        }
-        self.a11y_dirty = true;
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
-        if self.active_popover.is_some() {
-            self.damage_active_popover();
-        }
-    }
-
-    /// Read current live telemetry.
-    #[inline]
-    pub fn telemetry(&self) -> &OwnedTelemetry {
-        &self.telemetry
-    }
-
-    /// Read active grants displayed in the Capability Shield popover.
-    #[inline]
-    pub fn grants(&self) -> &[OwnedGrant] {
-        &self.grants
     }
 
     /// Read current z-ordered windows (back-to-front, layered by [`SurfaceRole`]).
@@ -1149,28 +786,47 @@ impl CompositorCore {
         self.windows.iter().find(|w| w.focused).map(|w| w.id)
     }
 
-    /// Whether the Command Prism overlay is open.
-    #[inline]
-    pub const fn is_prism_open(&self) -> bool {
-        self.prism_open
+    /// Return and clear whether the window list, focus, titles, tiles, theme, or lock state changed.
+    pub fn take_windows_changed(&mut self) -> bool {
+        core::mem::take(&mut self.windows_changed)
     }
 
-    /// Current Command Prism search query string.
-    #[inline]
-    pub fn prism_query(&self) -> &str {
-        &self.prism_query
-    }
-
-    /// Currently open Dock popover, if any.
-    #[inline]
-    pub const fn active_popover(&self) -> Option<ActivePopover> {
-        self.active_popover
-    }
-
-    /// Whether the Capability Shield popover is open.
-    #[inline]
-    pub const fn is_cap_popover_open(&self) -> bool {
-        matches!(self.active_popover, Some(ActivePopover::CapShield))
+    /// Execute a shell-initiated window management action (`Compositor::control_window @22`).
+    pub fn control_window(&mut self, surface_id: u32, action: WindowAction, now_ns: u64) -> Result<(), CompError> {
+        let exists = self.windows.iter().any(|w| w.id == surface_id && !w.phase.is_dead());
+        if !exists {
+            return Err(CompError::UnknownSurface);
+        }
+        match action {
+            WindowAction::Focus | WindowAction::Restore => {
+                if !self.focus_window(surface_id) {
+                    return Err(CompError::UnknownSurface);
+                }
+                if action == WindowAction::Restore && self.window(surface_id).is_some_and(|w| w.tile != Tile::Floating) {
+                    let _ = self.tile_window(surface_id, Tile::Floating, now_ns);
+                }
+            }
+            WindowAction::Minimize => {
+                let _ = self.tile_window(surface_id, Tile::Minimized, now_ns);
+            }
+            WindowAction::Close => {
+                if let Some(w) = self.windows.iter_mut().find(|w| w.id == surface_id) {
+                    w.pending_close = true;
+                }
+                self.push_surface_event(surface_id, UiEvent::Close);
+            }
+            WindowAction::TileLeft => {
+                let _ = self.tile_window(surface_id, Tile::Left, now_ns);
+            }
+            WindowAction::TileRight => {
+                let _ = self.tile_window(surface_id, Tile::Right, now_ns);
+            }
+            WindowAction::Maximize => {
+                let _ = self.tile_window(surface_id, Tile::Maximized, now_ns);
+            }
+            WindowAction::Unknown(_) => return Err(CompError::Unsupported),
+        }
+        Ok(())
     }
 
     /// Current pointer coordinates in virtual desktop space and visibility flag.
@@ -1187,35 +843,14 @@ impl CompositorCore {
             Grab::Move { moved: true, .. } => return Cursor::Grabbing,
             _ => {}
         }
-        if self.audio_slider.dragging || self.cap_scrollbar.dragging {
+        if self.drag_offer.is_some() {
             return Cursor::Grabbing;
         }
         if let Some((_, edge)) = self.hovered_resize_edge {
             return edge.cursor();
         }
-        if !self.locked {
-            if self.prism_open {
-                let over_row = self.last_prism_hits.rows.iter().any(|r| r.contains(self.cursor_x, self.cursor_y));
-                if self.hovered_prism_esc || over_row {
-                    return Cursor::Pointer;
-                }
-                return Cursor::Default;
-            }
-            if let Some(pop) = self.active_popover {
-                let over_btn = match pop {
-                    ActivePopover::Audio => self.audio_mute_btn.hovered || self.audio_settings_btn.hovered || self.audio_slider.hovered,
-                    ActivePopover::Clock => self.clock_theme_btn.hovered,
-                    ActivePopover::Network => self.net_settings_btn.hovered,
-                    ActivePopover::CapShield => self.hovered_revoke.is_some() || self.cap_scrollbar.hovered,
-                };
-                return if over_btn { Cursor::Pointer } else { Cursor::Default };
-            }
-            if self.hovered_dock.is_some() || self.pressed_dock.is_some() {
-                return Cursor::Pointer;
-            }
-            if self.hovered_win_ctrl.is_some() || self.pressed_win_ctrl.is_some() {
-                return Cursor::Pointer;
-            }
+        if !self.locked && (self.hovered_win_ctrl.is_some() || self.pressed_win_ctrl.is_some()) {
+            return Cursor::Pointer;
         }
         if let Grab::Implicit { window_id, .. } = self.grab
             && let Some(w) = self.window(window_id)
@@ -1256,6 +891,10 @@ impl CompositorCore {
         }
         self.clipboard.clear();
         self.clipboard.push_str(text);
+        self.clipboard_types.clear();
+        self.clipboard_types.push(String::from("text/plain"));
+        self.clipboard_bytes.clear();
+        self.clipboard_bytes.extend_from_slice(text.as_bytes());
         Ok(())
     }
 
@@ -1268,18 +907,83 @@ impl CompositorCore {
         Ok(&self.clipboard)
     }
 
-    /// Poll pending audio control changes from the Audio popover (`volume_pct` `0..=100` or
-    /// `0xFFFF_FFFF` when unchanged; `mute_action`: `0` unchanged, `1` unmute, `2` mute).
-    pub fn take_audio_action(&mut self) -> (u32, u32) {
-        let vol = self.pending_audio_volume.take().unwrap_or(0xFFFF_FFFF);
-        let mute = core::mem::replace(&mut self.pending_mute_action, 0);
-        (vol, mute)
+    /// Focus-gated typed clipboard offer (`Surface::clipboard_offer @17`).
+    pub fn clipboard_offer(&mut self, surface_id: u32, mime_types: Vec<String>, payload: Vec<u8>) -> Result<(), SurfaceError> {
+        if self.focused_window_id() != Some(surface_id) {
+            return Err(SurfaceError::Denied);
+        }
+        if mime_types.is_empty() || mime_types.len() > 8 || payload.len() > MAX_CLIPBOARD_OFFER_BYTES {
+            return Err(SurfaceError::InvalidSize);
+        }
+        if mime_types.iter().any(|t| t == "text/plain" || t.starts_with("text/plain;"))
+            && payload.len() <= MAX_CLIPBOARD_BYTES
+            && let Ok(s) = core::str::from_utf8(&payload)
+        {
+            self.clipboard.clear();
+            self.clipboard.push_str(s);
+        } else {
+            self.clipboard.clear();
+        }
+        self.clipboard_types = mime_types;
+        self.clipboard_bytes = payload;
+        Ok(())
     }
 
-    /// Whether an audio popover change is waiting to be polled by `sessiond`.
+    /// Query MIME types currently offered by the clipboard (`Surface::clipboard_types @18`).
+    pub fn clipboard_types(&self, surface_id: u32) -> Result<&[String], SurfaceError> {
+        if self.focused_window_id() != Some(surface_id) {
+            return Err(SurfaceError::Denied);
+        }
+        Ok(&self.clipboard_types)
+    }
+
+    /// Focus-gated typed clipboard read (`Surface::clipboard_read @19`).
+    pub fn clipboard_read(&self, surface_id: u32, mime_type: &str) -> Result<&[u8], SurfaceError> {
+        if self.focused_window_id() != Some(surface_id) {
+            return Err(SurfaceError::Denied);
+        }
+        if !self.clipboard_types.iter().any(|t| t == mime_type) {
+            return Err(SurfaceError::Denied);
+        }
+        Ok(&self.clipboard_bytes)
+    }
+
+    /// Start a drag-and-drop session carrying typed payload (`Surface::start_drag @20`).
+    /// Requires an active implicit pointer grab on `surface_id`.
+    pub fn start_drag(&mut self, surface_id: u32, mime_types: Vec<String>, payload: Vec<u8>) -> Result<(), SurfaceError> {
+        let has_grab = matches!(self.grab, Grab::Implicit { window_id, buttons } if window_id == surface_id && buttons != 0);
+        if !has_grab {
+            return Err(SurfaceError::Denied);
+        }
+        if mime_types.is_empty() || mime_types.len() > 8 || payload.len() > MAX_CLIPBOARD_OFFER_BYTES {
+            return Err(SurfaceError::InvalidSize);
+        }
+        self.drag_offer = Some(DragOffer { source_surface: surface_id, mime_types, payload });
+        Ok(())
+    }
+
+    /// Active drag-and-drop offer, if any.
     #[inline]
-    pub const fn has_pending_audio_action(&self) -> bool {
-        self.pending_audio_volume.is_some() || self.pending_mute_action != 0
+    pub fn active_drag(&self) -> Option<&DragOffer> {
+        self.drag_offer.as_ref()
+    }
+
+    /// Update IME text-input cursor anchor and surrounding context (`Surface::set_text_input @21`).
+    pub fn set_text_input(
+        &mut self,
+        surface_id: u32,
+        enabled: bool,
+        cursor_x: i32,
+        cursor_y: i32,
+        cursor_h: u32,
+        surrounding: &str,
+    ) -> Result<(), SurfaceError> {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == surface_id) else {
+            return Err(SurfaceError::Closed);
+        };
+        let clean: String = surrounding.chars().take(256).collect();
+        win.text_input = TextInputState { enabled, cursor_x, cursor_y, cursor_h, surrounding: clean };
+        Ok(())
     }
 
     /// Current compositor stats.
@@ -1438,30 +1142,25 @@ impl CompositorCore {
         }
     }
 
-    /// Queue a [`ShellAction`] in FIFO order without overwriting earlier launches or revocations.
-    fn queue_shell_action(&mut self, act: ShellAction) {
-        if act.is_empty() {
+    /// Queue a global [`ShellHotkey`] in FIFO order for delivery via `Compositor::poll_hotkey @24`.
+    fn queue_hotkey(&mut self, hk: ShellHotkey) {
+        if hk == ShellHotkey::None {
             return;
         }
-        if let Some(last) = self.pending_shell_actions.last_mut()
-            && last.try_merge(&act)
-        {
-            return;
-        }
-        if self.pending_shell_actions.len() < MAX_PENDING_SHELL_ACTIONS {
-            self.pending_shell_actions.push(act);
+        if self.pending_hotkeys.len() < MAX_PENDING_HOTKEYS {
+            self.pending_hotkeys.push(hk);
         }
     }
 
-    /// Take and remove the next pending [`ShellAction`] in FIFO order (for `poll_shell_action`).
-    pub fn take_shell_action(&mut self) -> ShellAction {
-        if self.pending_shell_actions.is_empty() { ShellAction::default() } else { self.pending_shell_actions.remove(0) }
+    /// Take and remove the next pending [`ShellHotkey`] in FIFO order (`poll_hotkey @24`).
+    pub fn take_hotkey(&mut self) -> ShellHotkey {
+        if self.pending_hotkeys.is_empty() { ShellHotkey::None } else { self.pending_hotkeys.remove(0) }
     }
 
-    /// Whether a non-empty [`ShellAction`] or audio popover action is currently queued.
+    /// Whether a global shell hotkey is waiting to be polled by the shell process.
     #[inline]
-    pub fn has_pending_shell_action(&self) -> bool {
-        !self.pending_shell_actions.is_empty() || self.has_pending_audio_action()
+    pub fn has_pending_hotkey(&self) -> bool {
+        !self.pending_hotkeys.is_empty()
     }
 
     /// Push a [`UiEvent`] to `sid`, coalescing consecutive `PointerMove` or `Configure` records
@@ -1682,32 +1381,10 @@ impl CompositorCore {
         if !matches!(elev, Elevation::Level0) { win.rect.inset(-render::WINDOW_SHADOW_OUTSET) } else { win.rect }
     }
 
-    /// Damage rectangle covering the bottom Telemetry Rail plus any floating hover tooltip pill.
-    fn dock_damage_rect(&self) -> Option<Rect> {
-        let p = self.primary_output()?;
-        let total_h = (DOCK_RESERVE_H + DOCK_TOOLTIP_PAD).min(p.height);
-        Some(Rect::new(p.x, p.y + (p.height as i32) - (total_h as i32), p.width, total_h))
-    }
-
-    /// Damage rectangle covering the Command Prism card + ambient elevation shadow.
-    fn prism_damage_rect(&self) -> Rect {
-        let mut r = if !self.last_prism_hits.card.is_empty() { self.last_prism_hits.card.inset(-24) } else { Rect::EMPTY };
-        if let Some(p) = self.primary_output() {
-            let card_w = 560u32.min(p.width.saturating_sub(32));
-            let max_h = 460u32.min(p.height.saturating_sub(96));
-            let card_x = p.x + ((p.width as i32) - (card_w as i32)) / 2;
-            let card_y = p.y + ((p.height as i32) / 5).min(((p.height as i32) - (max_h as i32) - 80).max(16));
-            let est = Rect::new(card_x, card_y, card_w, max_h).inset(-24);
-            r = r.union(est);
-        }
-        r
-    }
-
     /// Output-local areas where this frame draws glass on `out`: window glass
-    /// regions (with the corner the glass is extended under), the snap
-    /// preview, and the shell's Dock strip, popover and Command Prism.
+    /// regions (with the corner the glass is extended under) and the snap preview.
     /// In compositing order, bottom first: the glass helpers rely on it.
-    fn glass_areas(&self, out: &OutputGeometry, snap: Option<(u32, Rect)>, dock_local: Rect) -> Vec<Rect> {
+    fn glass_areas(&self, out: &OutputGeometry, snap: Option<(u32, Rect)>) -> Vec<Rect> {
         let mut areas = Vec::new();
         for win in &self.windows {
             if !win.visible || win.tile == Tile::Minimized || (self.locked && win.role != SurfaceRole::Login) {
@@ -1730,58 +1407,8 @@ impl CompositorCore {
                 }
             }
         }
-        if !dock_local.is_empty() {
-            areas.push(dock_local);
-        }
-        let to_local = |r: Rect| Rect::new(r.x.saturating_sub(out.x), r.y.saturating_sub(out.y), r.w, r.h);
-        if out.primary && !self.locked {
-            if self.active_popover.is_some() {
-                areas.push(to_local(self.active_popover_rect()));
-            }
-            if self.prism_open {
-                areas.push(to_local(self.prism_damage_rect()));
-            }
-        }
         areas.retain(|r| !r.is_empty());
         areas
-    }
-
-    /// Damage the active (or just-closed) popover.
-    fn damage_active_popover(&mut self) {
-        let r = self.active_popover_rect();
-        self.mark_desktop_damage(r);
-    }
-
-    /// Rectangle covering the active (or just-closed) popover + ambient elevation shadow.
-    fn active_popover_rect(&self) -> Rect {
-        let mut r = if !self.last_popover_rect.is_empty() { self.last_popover_rect.inset(-24) } else { Rect::EMPTY };
-        if let Some(p) = self.primary_output()
-            && let Some(pop) = self.active_popover
-        {
-            let (w, h) = match pop {
-                ActivePopover::CapShield => (344u32.min(p.width.saturating_sub(32)), 330u32.min(p.height)),
-                ActivePopover::Audio => (276u32.min(p.width.saturating_sub(32)), 136),
-                ActivePopover::Clock => (248u32.min(p.width.saturating_sub(32)), 152),
-                ActivePopover::Network => (256u32.min(p.width.saturating_sub(32)), 128),
-            };
-            if let Some(dl) = self.primary_dock_layout() {
-                let anchor_x = match pop {
-                    ActivePopover::CapShield => dl.shield.x,
-                    ActivePopover::Audio => dl.audio.x + (dl.audio.w as i32) / 2,
-                    ActivePopover::Clock => dl.clock.x + (dl.clock.w as i32) / 2,
-                    ActivePopover::Network => dl.network.x + (dl.network.w as i32) / 2,
-                };
-                let max_x = p.x + (p.width as i32) - (w as i32) - 16;
-                let pop_x = if pop == ActivePopover::CapShield {
-                    (anchor_x - (w as i32) + 32).clamp(p.x + 16, max_x.max(p.x + 16))
-                } else {
-                    (anchor_x - (w as i32) / 2).clamp(p.x + 16, max_x.max(p.x + 16))
-                };
-                let pop_y = (dl.dock.y - 8 - (h as i32)).max(p.y + 16);
-                r = r.union(Rect::new(pop_x, pop_y, w, h).inset(-24));
-            }
-        }
-        r
     }
 
     /// Target tile geometry for an active edge-snap preview on the output containing `(px, py)`.
@@ -1799,43 +1426,9 @@ impl CompositorCore {
         target.inset(8)
     }
 
-    /// Hit-test which Telemetry Rail item (if any) contains `(px, py)`.
-    fn dock_item_at(&self, px: i32, py: i32) -> Option<DockHover> {
-        let dl = self.primary_dock_layout()?;
-        if !dl.dock.contains(px, py) {
-            return None;
-        }
-        for (i, r) in dl.apps.iter().enumerate() {
-            if r.contains(px, py) {
-                return Some(DockHover::App(i));
-            }
-        }
-        for (i, rect) in dl.extra_apps.iter().enumerate().take(dl.extra_count) {
-            if !rect.is_empty() && rect.contains(px, py) {
-                return Some(DockHover::ExtraApp(i));
-            }
-        }
-        if dl.clock.contains(px, py) {
-            return Some(DockHover::Clock);
-        }
-        if dl.network.contains(px, py) {
-            return Some(DockHover::Network);
-        }
-        if dl.audio.contains(px, py) {
-            return Some(DockHover::Audio);
-        }
-        if dl.shield.contains(px, py) {
-            return Some(DockHover::Shield);
-        }
-        None
-    }
-
     /// Hit-test which window header control (if any) contains `(px, py)` on the topmost window.
     fn win_ctrl_at(&self, px: i32, py: i32) -> Option<(u32, WindowCtrl)> {
-        if self.locked || self.prism_open || self.active_popover.is_some() {
-            return None;
-        }
-        if self.primary_dock_layout().is_some_and(|dl| dl.dock.contains(px, py)) {
+        if self.locked {
             return None;
         }
         let win = self.window_at(px, py)?;
@@ -1862,10 +1455,7 @@ impl CompositorCore {
     /// Hit-test a 6 px resize band around floating windows (2 px outside / 4 px inside edges,
     /// 10 px at corners; excluding top-right titlebar buttons and occluded windows).
     fn resize_edge_at(&self, px: i32, py: i32) -> Option<(u32, ResizeEdge)> {
-        if self.locked || self.prism_open || self.active_popover.is_some() {
-            return None;
-        }
-        if self.primary_dock_layout().is_some_and(|dl| dl.dock.contains(px, py)) {
+        if self.locked {
             return None;
         }
         for win in self.windows.iter().rev() {
@@ -2042,13 +1632,15 @@ impl CompositorCore {
         }
 
         if removed.focused {
-            let next_focus =
-                self.windows.iter().rev().find(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login)).map(|w| w.id);
+            let next_focus = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login) && w.role != SurfaceRole::Panel)
+                .map(|w| w.id);
             self.apply_focus(next_focus);
         }
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
+        self.windows_changed = true;
         true
     }
 
@@ -2180,9 +1772,7 @@ impl CompositorCore {
             if !is_minimized {
                 self.mark_desktop_damage(dmg_full);
             }
-            if let Some(dock_rect) = self.dock_damage_rect() {
-                self.mark_desktop_damage(dock_rect);
-            }
+            self.windows_changed = true;
         } else if !is_minimized {
             if damage_rects.is_empty() {
                 self.mark_desktop_damage(dmg_full);
@@ -2210,9 +1800,7 @@ impl CompositorCore {
         if !minimized {
             self.mark_desktop_damage(rect);
         }
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
+        self.windows_changed = true;
         true
     }
 
@@ -2346,10 +1934,8 @@ impl CompositorCore {
         self.insert_window_in_layer(win);
         self.apply_focus(Some(id));
         self.a11y_dirty = true;
+        self.windows_changed = true;
         self.mark_desktop_damage(dmg);
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
         true
     }
 
@@ -2427,13 +2013,15 @@ impl CompositorCore {
             self.a11y_dirty = true;
             self.mark_desktop_damage(old_dmg);
             if was_focused {
-                let next_focus =
-                    self.windows.iter().rev().find(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login)).map(|w| w.id);
+                let next_focus = self
+                    .windows
+                    .iter()
+                    .rev()
+                    .find(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login) && w.role != SurfaceRole::Panel)
+                    .map(|w| w.id);
                 self.apply_focus(next_focus);
             }
-            if let Some(dock_rect) = self.dock_damage_rect() {
-                self.mark_desktop_damage(dock_rect);
-            }
+            self.windows_changed = true;
             return true;
         }
 
@@ -2488,13 +2076,11 @@ impl CompositorCore {
             self.mark_desktop_damage(old_dmg);
         }
         self.mark_desktop_damage(new_dmg);
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
+        self.windows_changed = true;
         true
     }
 
-    /// Cycle focus in MRU order across all visible, non-minimized, non-login windows
+    /// Cycle focus in MRU order across all visible, non-minimized, non-login/panel windows
     /// (`Alt+Tab` / `Super+Tab`, and `Shift` for reverse).
     fn cycle_focus_mru(&mut self, reverse: bool, mod_mask: u8) {
         if let Some(ref mut tc) = self.tab_cycle {
@@ -2507,12 +2093,13 @@ impl CompositorCore {
             self.focus_window(target_id);
             return;
         }
-        // Snapshot eligible windows in MRU order (front-to-back = reverse of `self.windows`).
         let order: Vec<u32> = self
             .windows
             .iter()
             .rev()
-            .filter(|w| w.visible && w.tile != Tile::Minimized && w.role != SurfaceRole::Login)
+            .filter(|w| {
+                w.visible && w.tile != Tile::Minimized && !matches!(w.role, SurfaceRole::Login | SurfaceRole::Panel | SurfaceRole::Popup)
+            })
             .map(|w| w.id)
             .collect();
         if order.len() < 2 {
@@ -2527,231 +2114,9 @@ impl CompositorCore {
         self.focus_window(target_id);
     }
 
-    /// Focus (and restore if minimized) an existing window matching `app_id`, or queue launch.
-    fn focus_or_launch_app(&mut self, app_id: &str) -> ShellAction {
-        if let Some(id) =
-            self.windows.iter().rev().find(|w| w.role != SurfaceRole::Login && w.app_id.eq_ignore_ascii_case(app_id)).map(|w| w.id)
-        {
-            self.focus_window(id);
-            ShellAction::default()
-        } else {
-            let act = ShellAction { launch_app: Some(String::from(app_id)), ..Default::default() };
-            self.queue_shell_action(act.clone());
-            act
-        }
-    }
-
-    /// Dock app icon click semantics:
-    /// - Focused visible window -> minimize it.
-    /// - Minimized or unfocused window -> restore & focus it.
-    /// - Not running -> launch it.
-    fn dock_toggle_or_launch_app(&mut self, app_id: &str, now_ns: u64) -> ShellAction {
-        if let Some((wid, is_minimized, is_focused)) = self
-            .windows
-            .iter()
-            .rev()
-            .find(|w| w.role != SurfaceRole::Login && w.app_id.eq_ignore_ascii_case(app_id))
-            .map(|w| (w.id, w.tile == Tile::Minimized, w.focused))
-        {
-            if !is_minimized && is_focused {
-                self.tile_window(wid, Tile::Minimized, now_ns);
-            } else {
-                self.focus_window(wid);
-            }
-            ShellAction::default()
-        } else {
-            let act = ShellAction { launch_app: Some(String::from(app_id)), ..Default::default() };
-            self.queue_shell_action(act.clone());
-            act
-        }
-    }
-
-    /// Launch a specific Settings sub-tab (`"settings:audio"` / `"settings:network"`), focusing an
-    /// existing Settings window if open and always emitting the launch spec to `sessiond`.
-    fn launch_settings_sub(&mut self, spec: &str) -> ShellAction {
-        if let Some(id) =
-            self.windows.iter().rev().find(|w| w.role != SurfaceRole::Login && w.app_id.eq_ignore_ascii_case("settings")).map(|w| w.id)
-        {
-            self.focus_window(id);
-        }
-        let act = ShellAction { launch_app: Some(String::from(spec)), ..Default::default() };
-        self.queue_shell_action(act.clone());
-        act
-    }
-
-    /// Return filtered Command Prism entries (built-in catalog + installed `pkgstore` apps)
-    /// matching `self.prism_query`, ranking title matches ahead of subtitle/category matches.
-    fn filtered_prism_entries(&self) -> Vec<ResolvedPrismEntry> {
-        let mut all = Vec::with_capacity(PRISM_CATALOG.len() + self.installed_apps.len());
-        for &e in &PRISM_CATALOG {
-            let action = match e.action {
-                PrismAction::Launch(id) => ResolvedPrismAction::Launch(String::from(id)),
-                PrismAction::OpenShield => ResolvedPrismAction::OpenShield,
-                PrismAction::ToggleTheme => ResolvedPrismAction::ToggleTheme,
-                PrismAction::LockSession => ResolvedPrismAction::LockSession,
-            };
-            all.push(ResolvedPrismEntry {
-                category: e.category,
-                title: String::from(e.title),
-                subtitle: String::from(e.subtitle),
-                icon: e.icon,
-                action,
-            });
-        }
-        for app in &self.installed_apps {
-            let subtitle = if app.version.is_empty() {
-                String::from("Installed package application")
-            } else {
-                format!("Installed app · v{}", app.version)
-            };
-            all.push(ResolvedPrismEntry {
-                category: "Applications",
-                title: app.name.clone(),
-                subtitle,
-                icon: Icon::Prism,
-                action: ResolvedPrismAction::Launch(app.app_id.clone()),
-            });
-        }
-
-        let q = self.prism_query.trim();
-        if q.is_empty() {
-            return all;
-        }
-        let mut title_hits = Vec::new();
-        let mut other_hits = Vec::new();
-        for e in all {
-            if contains_ascii_ci(&e.title, q) || matches!(&e.action, ResolvedPrismAction::Launch(id) if contains_ascii_ci(id, q)) {
-                title_hits.push(e);
-            } else if contains_ascii_ci(&e.subtitle, q) || contains_ascii_ci(e.category, q) {
-                other_hits.push(e);
-            }
-        }
-        title_hits.extend(other_hits);
-        title_hits
-    }
-
-    /// Close Command Prism cleanly and damage only its bounding region + dock.
-    fn close_prism(&mut self) {
-        if !self.prism_open {
-            return;
-        }
-        let dmg = self.prism_damage_rect();
-        self.prism_open = false;
-        self.prism_query.clear();
-        self.prism_selected = 0;
-        self.hovered_prism_esc = false;
-        self.pressed_prism_esc = false;
-        self.pressed_prism_row = None;
-        self.last_prism_hits = PrismHits::default();
-        self.a11y_dirty = true;
-        self.mark_desktop_damage(dmg);
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
-    }
-
-    /// Close any open Dock popover cleanly and damage only its bounding region + dock.
-    fn close_popover(&mut self) {
-        if self.active_popover.is_none() {
-            return;
-        }
-        self.damage_active_popover();
-        self.active_popover = None;
-        self.hovered_revoke = None;
-        self.pressed_revoke = None;
-        self.audio_slider.dragging = false;
-        self.audio_slider.hovered = false;
-        self.audio_mute_btn = ButtonState::new();
-        self.audio_settings_btn = ButtonState::new();
-        self.clock_theme_btn = ButtonState::new();
-        self.net_settings_btn = ButtonState::new();
-        self.cap_scrollbar.dragging = false;
-        self.cap_scrollbar.hovered = false;
-        self.last_popover_rect = Rect::EMPTY;
-        self.last_popover_hits = PopoverHits::default();
-        self.last_audio_hits = AudioPopoverHits::default();
-        self.last_clock_hits = ClockPopoverHits::default();
-        self.last_net_hits = NetworkPopoverHits::default();
-        self.a11y_dirty = true;
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
-    }
-
-    /// Toggle `pop`: if already open, closes it; otherwise closes Prism / other popover and opens `pop`.
-    fn toggle_popover(&mut self, pop: ActivePopover) {
-        if self.active_popover == Some(pop) {
-            self.close_popover();
-            return;
-        }
-        self.close_prism();
-        self.close_popover();
-        self.set_hovered_surface(None);
-        self.active_popover = Some(pop);
-        if pop == ActivePopover::Audio {
-            self.audio_slider.set_value(self.telemetry.audio_pct.min(100));
-        }
-        self.a11y_dirty = true;
-        self.damage_active_popover();
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
-    }
-
-    /// Execute the selected Command Prism entry and close the overlay.
-    fn execute_prism_selection(&mut self, _now_ns: u64) -> ShellAction {
-        let matches = self.filtered_prism_entries();
-        let entry = matches.get(self.prism_selected).or_else(|| matches.first()).cloned();
-        self.close_prism();
-        let Some(entry) = entry else {
-            return ShellAction::default();
-        };
-        match entry.action {
-            ResolvedPrismAction::Launch(app) => self.focus_or_launch_app(&app),
-            ResolvedPrismAction::OpenShield => {
-                self.toggle_popover(ActivePopover::CapShield);
-                ShellAction::default()
-            }
-            ResolvedPrismAction::ToggleTheme => {
-                self.toggle_theme();
-                let act = ShellAction { toggle_theme: true, ..Default::default() };
-                self.queue_shell_action(act.clone());
-                act
-            }
-            ResolvedPrismAction::LockSession => {
-                let act = ShellAction { lock_requested: true, ..Default::default() };
-                self.queue_shell_action(act.clone());
-                act
-            }
-        }
-    }
-
-    /// Toggle Command Prism overlay.
-    fn toggle_prism(&mut self, _now_ns: u64) {
-        if self.prism_open {
-            self.close_prism();
-            return;
-        }
-        self.close_popover();
-        self.set_hovered_surface(None);
-        self.prism_open = true;
-        self.prism_query.clear();
-        self.prism_selected = 0;
-        self.hovered_prism_esc = false;
-        self.pressed_prism_esc = false;
-        self.pressed_prism_row = None;
-        self.a11y_dirty = true;
-        let dmg = self.prism_damage_rect();
-        self.mark_desktop_damage(dmg);
-        if let Some(dock_rect) = self.dock_damage_rect() {
-            self.mark_desktop_damage(dock_rect);
-        }
-    }
-
     /// Handle a USB HID keyboard key event (`usage`, `down`) at monotonic `now_ns`.
-    /// Returns any immediate [`ShellAction`] produced (also queued for `poll_shell_action`).
-    pub fn handle_key(&mut self, usage: u16, down: bool, now_ns: u64) -> ShellAction {
-        self.set_uptime_secs(self.uptime_secs.max(now_ns / 1_000_000_000));
+    /// Returns any immediate [`ShellHotkey`] produced (also queued for `poll_hotkey @24`).
+    pub fn handle_key(&mut self, usage: u16, down: bool, now_ns: u64) -> ShellHotkey {
         let super_tapped = self.keyboard.update_modifiers(usage, down);
         let mods = self.keyboard.mods();
 
@@ -2763,37 +2128,41 @@ impl CompositorCore {
             self.tab_cycle = None;
         }
 
-        // Standalone Super tap toggles Command Prism (only when unlocked).
+        // Standalone Super tap toggles Command Prism in the shell process (only when unlocked).
         if super_tapped && !self.locked {
-            self.toggle_prism(now_ns);
-            return ShellAction::default();
+            self.queue_hotkey(ShellHotkey::CommandPrism);
+            return ShellHotkey::CommandPrism;
         }
 
-        // Global compositor shortcuts (only when unlocked).
+        // Global compositor & shell shortcuts (only when unlocked).
         if !self.locked && down {
-            // Alt+Space: toggle Command Prism.
-            if usage == hid::KEY_SPACE && (mods & MOD_ALT) != 0 && (mods & (MOD_CTRL | MOD_SUPER)) == 0 {
-                self.toggle_prism(now_ns);
-                return ShellAction::default();
+            // Alt+Space or Super+Space: toggle Command Prism in the shell process.
+            if usage == hid::KEY_SPACE
+                && (((mods & MOD_ALT) != 0 && (mods & (MOD_CTRL | MOD_SUPER)) == 0)
+                    || ((mods & MOD_SUPER) != 0 && (mods & (MOD_CTRL | MOD_ALT)) == 0))
+            {
+                self.queue_hotkey(ShellHotkey::CommandPrism);
+                return ShellHotkey::CommandPrism;
             }
-            // Super+L: request session lock.
+            // Super+L: request session lock via shell process.
             if usage == hid::KEY_L && (mods & MOD_SUPER) != 0 {
-                let act = ShellAction { lock_requested: true, ..Default::default() };
-                self.queue_shell_action(act.clone());
-                return act;
+                self.queue_hotkey(ShellHotkey::Lock);
+                return ShellHotkey::Lock;
             }
-            // Super+S: toggle Capability Shield popover.
-            if usage == hid::KEY_S && (mods & MOD_SUPER) != 0 {
-                self.toggle_popover(ActivePopover::CapShield);
-                return ShellAction::default();
+            // Super+Shift+T: toggle Light/Dark theme via shell process.
+            if usage == hid::KEY_T && (mods & MOD_SUPER) != 0 && (mods & MOD_SHIFT) != 0 {
+                self.queue_hotkey(ShellHotkey::ToggleTheme);
+                return ShellHotkey::ToggleTheme;
             }
-            // Super+Tab or Alt+Tab (+ Shift reverse): MRU window cycling across 3+ windows.
+            // Super+Tab: notify shell App Switcher; Alt+Tab (+ Shift): direct MRU focus cycle.
             if usage == hid::KEY_TAB && (mods & (MOD_SUPER | MOD_ALT)) != 0 {
-                self.close_prism();
-                self.close_popover();
                 let mod_mask = if (mods & MOD_ALT) != 0 { MOD_ALT } else { MOD_SUPER };
                 self.cycle_focus_mru((mods & MOD_SHIFT) != 0, mod_mask);
-                return ShellAction::default();
+                if (mods & MOD_SUPER) != 0 {
+                    self.queue_hotkey(ShellHotkey::AppSwitcher);
+                    return ShellHotkey::AppSwitcher;
+                }
+                return ShellHotkey::None;
             }
             // Super+Left/Right/Up/Down: tile focused window.
             if (mods & MOD_SUPER) != 0 {
@@ -2808,82 +2177,9 @@ impl CompositorCore {
                     if let Some(wid) = self.focused_window_id() {
                         self.tile_window(wid, tile, now_ns);
                     }
-                    return ShellAction::default();
-                }
-                // Super+1..5: Dock slot launcher / switcher (dismisses Prism & popovers on 2..5).
-                match usage {
-                    hid::KEY_1 => {
-                        self.toggle_prism(now_ns);
-                        return ShellAction::default();
-                    }
-                    hid::KEY_2 => {
-                        self.close_prism();
-                        self.close_popover();
-                        return self.focus_or_launch_app("terminal");
-                    }
-                    hid::KEY_3 => {
-                        self.close_prism();
-                        self.close_popover();
-                        return self.focus_or_launch_app("files");
-                    }
-                    hid::KEY_4 => {
-                        self.close_prism();
-                        self.close_popover();
-                        return self.focus_or_launch_app("settings");
-                    }
-                    _ => {}
+                    return ShellHotkey::None;
                 }
             }
-        }
-
-        // Command Prism modal keyboard navigation.
-        if !self.locked && self.prism_open {
-            if !down {
-                return ShellAction::default();
-            }
-            match usage {
-                hid::KEY_ESC => self.close_prism(),
-                hid::KEY_UP => {
-                    let count = self.filtered_prism_entries().len();
-                    if count > 0 {
-                        self.prism_selected = if self.prism_selected == 0 { count - 1 } else { self.prism_selected - 1 };
-                        self.a11y_dirty = true;
-                        let dmg = self.prism_damage_rect();
-                        self.mark_desktop_damage(dmg);
-                    }
-                }
-                hid::KEY_DOWN => {
-                    let count = self.filtered_prism_entries().len();
-                    if count > 0 {
-                        self.prism_selected = (self.prism_selected + 1) % count;
-                        self.a11y_dirty = true;
-                        let dmg = self.prism_damage_rect();
-                        self.mark_desktop_damage(dmg);
-                    }
-                }
-                hid::KEY_ENTER | hid::KEY_KP_ENTER => return self.execute_prism_selection(now_ns),
-                hid::KEY_BACKSPACE => {
-                    if self.prism_query.pop().is_some() {
-                        self.prism_selected = 0;
-                        self.a11y_dirty = true;
-                        let dmg = self.prism_damage_rect();
-                        self.mark_desktop_damage(dmg);
-                    }
-                }
-                _ => {
-                    if (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0
-                        && let Some(c) = self.keyboard.translate_char(usage)
-                        && self.prism_query.len() < 64
-                    {
-                        self.prism_query.push(c);
-                        self.prism_selected = 0;
-                        self.a11y_dirty = true;
-                        let dmg = self.prism_damage_rect();
-                        self.mark_desktop_damage(dmg);
-                    }
-                }
-            }
-            return ShellAction::default();
         }
 
         // Esc dismisses active popup grab stack (topmost first).
@@ -2894,13 +2190,7 @@ impl CompositorCore {
         {
             self.push_surface_event(pid, UiEvent::Close);
             self.remove_surface(pid);
-            return ShellAction::default();
-        }
-
-        // Esc dismisses any active Dock popover.
-        if !self.locked && self.active_popover.is_some() && down && usage == hid::KEY_ESC {
-            self.close_popover();
-            return ShellAction::default();
+            return ShellHotkey::None;
         }
 
         // Forward key event to focused visible non-minimized surface (strictly Login-only when locked).
@@ -2920,10 +2210,9 @@ impl CompositorCore {
         }
 
         if let Some(wid) = target_id {
-            // Right-Alt (AltGr) + accent key arms a dead-key compose sequence; the next
-            // base character emits a UTF-8 `UiEvent::Text` commit (e.g. `é`, `ñ`, `ü`).
-            if down && self.keyboard.right_alt && (mods & (MOD_CTRL | MOD_SUPER)) == 0 {
-                let dead = match self.keyboard.translate_char(usage) {
+            // Right-Alt (AltGr) + accent key arms a dead-key compose sequence on US layout.
+            if down && self.keymap == KeymapId::Us && self.keyboard.right_alt && (mods & (MOD_CTRL | MOD_SUPER)) == 0 {
+                let dead = match self.keyboard.translate_char_with(usage, self.keymap) {
                     Some('\'') => Some(b'\''),
                     Some('`') => Some(b'`'),
                     Some('^') => Some(b'^'),
@@ -2934,26 +2223,27 @@ impl CompositorCore {
                 if let Some(accent) = dead {
                     self.keyboard.pending_dead = Some(accent);
                     self.held_key = None;
-                    return ShellAction::default();
+                    return ShellHotkey::None;
                 }
             }
             if down
                 && let Some(accent) = self.keyboard.pending_dead.take()
                 && !is_modifier_usage(usage)
                 && (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0
-                && let Some(base) = self.keyboard.translate_char(usage)
+                && let Some(base) = self.keyboard.translate_char_with(usage, self.keymap)
                 && let Some(composed) = compose_dead_char(accent, base)
             {
                 let mut buf = [0u8; 4];
                 let s = composed.encode_utf8(&mut buf);
                 if let Some(ev) = UiEvent::text(s) {
                     self.push_surface_event(wid, ev);
-                    return ShellAction::default();
+                    return ShellHotkey::None;
                 }
             }
 
-            let ch = if (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 {
-                self.keyboard.translate_char(usage).map_or(0, |c| c as u32)
+            let allow_altgr = self.keyboard.right_alt && !self.keyboard.left_alt;
+            let ch = if (mods & (MOD_CTRL | MOD_SUPER)) == 0 && ((mods & MOD_ALT) == 0 || allow_altgr) {
+                self.keyboard.translate_char_with(usage, self.keymap).map_or(0, |c| c as u32)
             } else {
                 0
             };
@@ -2962,7 +2252,7 @@ impl CompositorCore {
                 self.held_key = Some(HeldKey { usage, window_id: wid, next_repeat_ns: now_ns.saturating_add(KEY_REPEAT_DELAY_NS) });
             }
         }
-        ShellAction::default()
+        ShellHotkey::None
     }
 
     /// Commit UTF-8 text (IME / compose / automation) as one or more `UiEvent::Text` records
@@ -3191,19 +2481,8 @@ impl CompositorCore {
             }
         }
 
-        // 4. Armed chrome press capture (dock icon, window header control, or post-dismiss swallow).
+        // 4. Armed chrome press capture (window header control or post-dismiss swallow).
         if self.dismiss_swallow_buttons != 0 {
-            self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
-            return;
-        }
-        if !self.locked && self.pressed_dock.is_some() {
-            let next_dock_hov = self.dock_item_at(nx, ny);
-            if next_dock_hov != self.hovered_dock {
-                self.hovered_dock = next_dock_hov;
-                if let Some(dock_rect) = self.dock_damage_rect() {
-                    self.mark_desktop_damage(dock_rect);
-                }
-            }
             self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
             return;
         }
@@ -3228,117 +2507,7 @@ impl CompositorCore {
             return;
         }
 
-        // 5. Command Prism modal overlay: strict isolation (never leaks to windows underneath).
-        if !self.locked && self.prism_open {
-            self.set_hovered_surface(None);
-            self.hovered_resize_edge = None;
-            let esc_hov = self.last_prism_hits.esc_rect.contains(nx, ny);
-            let mut prism_dirty = esc_hov != self.hovered_prism_esc;
-            self.hovered_prism_esc = esc_hov;
-            if let Some(row_idx) = self.last_prism_hits.rows.iter().position(|r| r.contains(nx, ny))
-                && row_idx != self.prism_selected
-            {
-                self.prism_selected = row_idx;
-                prism_dirty = true;
-            }
-            if prism_dirty {
-                let dmg = self.prism_damage_rect();
-                self.mark_desktop_damage(dmg);
-            }
-            self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
-            return;
-        }
-
-        // 6. Active Dock Popover: strict isolation (handles slider/scrollbar drags & hover, never leaks).
-        if !self.locked
-            && let Some(pop) = self.active_popover
-        {
-            self.set_hovered_surface(None);
-            self.hovered_resize_edge = None;
-            match pop {
-                ActivePopover::Audio => {
-                    let prev_hov = self.audio_slider.hovered;
-                    let ev = self.audio_slider.pointer_move(nx, ny, self.last_audio_hits.slider_rect);
-                    let mut pop_dirty = prev_hov != self.audio_slider.hovered;
-                    if let SliderEvent::Changed(v) = ev {
-                        self.telemetry.audio_pct = v;
-                        self.pending_audio_volume = Some(v);
-                        self.a11y_dirty = true;
-                        pop_dirty = true;
-                        if let Some(dock_rect) = self.dock_damage_rect() {
-                            self.mark_desktop_damage(dock_rect);
-                        }
-                    }
-                    if !self.audio_slider.dragging {
-                        pop_dirty |= self.audio_mute_btn.pointer_move(nx, ny, self.last_audio_hits.mute_rect);
-                        pop_dirty |= self.audio_settings_btn.pointer_move(nx, ny, self.last_audio_hits.settings_rect);
-                    }
-                    if pop_dirty {
-                        self.damage_active_popover();
-                    }
-                }
-                ActivePopover::Clock => {
-                    if self.clock_theme_btn.pointer_move(nx, ny, self.last_clock_hits.theme_rect) {
-                        self.damage_active_popover();
-                    }
-                }
-                ActivePopover::Network => {
-                    if self.net_settings_btn.pointer_move(nx, ny, self.last_net_hits.settings_rect) {
-                        self.damage_active_popover();
-                    }
-                }
-                ActivePopover::CapShield => {
-                    let prev_sb_hov = self.cap_scrollbar.hovered;
-                    let mut pop_dirty = false;
-                    if !self.last_popover_hits.scrollbar_rect.is_empty() {
-                        if let ScrollbarEvent::Scrolled(_) = self.cap_scrollbar.pointer_move(nx, ny, self.last_popover_hits.scrollbar_rect)
-                        {
-                            self.a11y_dirty = true;
-                            pop_dirty = true;
-                        }
-                        pop_dirty |= prev_sb_hov != self.cap_scrollbar.hovered;
-                    }
-                    if !self.cap_scrollbar.dragging {
-                        let hovered = self.last_popover_hits.revoke_buttons.iter().position(|(_, r)| r.contains(nx, ny));
-                        if hovered != self.hovered_revoke {
-                            self.hovered_revoke = hovered;
-                            pop_dirty = true;
-                        }
-                    }
-                    if pop_dirty {
-                        self.damage_active_popover();
-                    }
-                }
-            }
-            self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
-            return;
-        }
-
-        // 7. Bottom Telemetry Rail hover & isolation.
-        let over_dock = !self.locked && self.primary_dock_layout().is_some_and(|dl| dl.dock.contains(nx, ny));
-        if !self.locked {
-            let next_dock_hov = if over_dock { self.dock_item_at(nx, ny) } else { None };
-            if next_dock_hov != self.hovered_dock {
-                self.hovered_dock = next_dock_hov;
-                if let Some(dock_rect) = self.dock_damage_rect() {
-                    self.mark_desktop_damage(dock_rect);
-                }
-            }
-        }
-        if over_dock {
-            self.set_hovered_surface(None);
-            self.hovered_resize_edge = None;
-            if let Some((old_wid, _)) = self.hovered_win_ctrl.take()
-                && let Some(w) = self.window(old_wid)
-            {
-                let hr = w.chrome_rects().header;
-                self.mark_desktop_damage(hr);
-            }
-            self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
-            return;
-        }
-
-        // 8. Window header controls & 8-edge resize band hover.
+        // 5. Window header controls & 8-edge resize band hover.
         let next_ctrl_hov = self.win_ctrl_at(nx, ny);
         if next_ctrl_hov != self.hovered_win_ctrl {
             if let Some((old_wid, _)) = self.hovered_win_ctrl
@@ -3394,16 +2563,15 @@ impl CompositorCore {
     }
 
     /// Handle pointer button press or release (`button`: `BTN_LEFT = 1`, `BTN_RIGHT = 2`, ...).
-    pub fn handle_pointer_button(&mut self, button: u16, pressed: bool, now_ns: u64) -> ShellAction {
-        self.set_uptime_secs(self.uptime_secs.max(now_ns / 1_000_000_000));
+    pub fn handle_pointer_button(&mut self, button: u16, pressed: bool, now_ns: u64) {
         let (px, py) = (self.cursor_x, self.cursor_y);
         let mods = self.keyboard.mods();
         let old_cursor_rect = cursor_damage_rect(px, py, self.active_cursor);
 
-        // 0. Swallow matching release for any button that dismissed an overlay or hit chrome padding.
+        // 0. Swallow matching release for any button that dismissed a popup grab.
         if !pressed && (self.dismiss_swallow_buttons & button_bit(button)) != 0 {
             self.dismiss_swallow_buttons &= !button_bit(button);
-            return ShellAction::default();
+            return;
         }
 
         // 1. Active window resize release/consumption.
@@ -3416,7 +2584,7 @@ impl CompositorCore {
                 }
                 self.sync_cursor_shape(true, old_cursor_rect, false);
             }
-            return ShellAction::default();
+            return;
         }
 
         // 2. Active window drag release/consumption.
@@ -3433,7 +2601,7 @@ impl CompositorCore {
                 }
                 self.sync_cursor_shape(true, old_cursor_rect, false);
             }
-            return ShellAction::default();
+            return;
         }
 
         // 2b. Active popup grab stack: click outside every popup in the stack dismisses all popups.
@@ -3454,7 +2622,7 @@ impl CompositorCore {
             {
                 self.push_surface_event(pid, UiEvent::PointerButton { button, pressed: false, x: px - prect.x, y: py - prect.y, mods });
             }
-            return ShellAction::default();
+            return;
         }
 
         // 3. Active pointer capture on a client surface (delivers ALL presses/releases until all buttons up).
@@ -3472,8 +2640,15 @@ impl CompositorCore {
                     self.push_surface_event(wid, UiEvent::PointerButton { button, pressed: false, x: px - rect.x, y: py - rect.y, mods });
                     if buttons == 0 {
                         self.grab.clear();
-                        let over_dock = !self.locked && self.primary_dock_layout().is_some_and(|dl| dl.dock.contains(px, py));
-                        let under = if over_dock { None } else { self.window_at(px, py).map(|w| w.id) };
+                        let under = self.window_at(px, py).map(|w| w.id);
+                        // Complete active drag-and-drop onto target surface under cursor.
+                        if let Some(offer) = self.drag_offer.take()
+                            && let Some(dst_id) = under
+                            && dst_id != offer.source_surface
+                        {
+                            self.focus_window(dst_id);
+                            let _ = self.clipboard_offer(dst_id, offer.mime_types, offer.payload);
+                        }
                         if under != Some(wid) {
                             self.push_surface_event(wid, UiEvent::PointerLeave);
                         }
@@ -3482,9 +2657,10 @@ impl CompositorCore {
                         self.grab = Grab::Implicit { window_id: wid, buttons };
                     }
                 }
-                return ShellAction::default();
+                return;
             } else {
                 self.grab.clear();
+                self.drag_offer = None;
             }
         }
 
@@ -3524,247 +2700,10 @@ impl CompositorCore {
                     }
                 }
             }
-            return ShellAction::default();
+            return;
         }
 
-        // 5. Armed chrome press-capture-release-inside: Bottom Telemetry Rail icons.
-        if let Some(item) = self.pressed_dock {
-            if button == BTN_LEFT && !pressed {
-                self.pressed_dock = None;
-                if let Some(dock_rect) = self.dock_damage_rect() {
-                    self.mark_desktop_damage(dock_rect);
-                }
-                if !self.locked && self.dock_item_at(px, py) == Some(item) {
-                    match item {
-                        DockHover::App(0) => self.toggle_prism(now_ns),
-                        DockHover::App(1) => return self.dock_toggle_or_launch_app("terminal", now_ns),
-                        DockHover::App(2) => return self.dock_toggle_or_launch_app("files", now_ns),
-                        DockHover::App(3) => return self.dock_toggle_or_launch_app("settings", now_ns),
-                        DockHover::ExtraApp(idx) => {
-                            let extra = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
-                            if let Some((app_id, _, _, _)) = extra.get(idx) {
-                                return self.dock_toggle_or_launch_app(app_id, now_ns);
-                            }
-                        }
-                        DockHover::Clock => self.toggle_popover(ActivePopover::Clock),
-                        DockHover::Network => self.toggle_popover(ActivePopover::Network),
-                        DockHover::Audio => self.toggle_popover(ActivePopover::Audio),
-                        DockHover::Shield => self.toggle_popover(ActivePopover::CapShield),
-                        _ => {}
-                    }
-                }
-            }
-            return ShellAction::default();
-        }
-
-        // 6. Command Prism modal overlay: consumes ALL buttons; click-outside closes & consumes.
-        if !self.locked && self.prism_open {
-            if pressed {
-                if !self.last_prism_hits.card.contains(px, py) {
-                    self.dismiss_swallow_buttons |= button_bit(button);
-                    self.close_prism();
-                    return ShellAction::default();
-                }
-                if button == BTN_LEFT {
-                    if self.last_prism_hits.esc_rect.contains(px, py) {
-                        self.pressed_prism_esc = true;
-                        let dmg = self.prism_damage_rect();
-                        self.mark_desktop_damage(dmg);
-                    } else if let Some(row_idx) = self.last_prism_hits.rows.iter().position(|r| r.contains(px, py)) {
-                        self.pressed_prism_row = Some(row_idx);
-                        self.prism_selected = row_idx;
-                        let dmg = self.prism_damage_rect();
-                        self.mark_desktop_damage(dmg);
-                    }
-                }
-            } else if button == BTN_LEFT {
-                let was_esc = core::mem::take(&mut self.pressed_prism_esc);
-                let was_row = self.pressed_prism_row.take();
-                if was_esc && self.last_prism_hits.esc_rect.contains(px, py) {
-                    self.close_prism();
-                } else if let Some(idx) = was_row
-                    && self.last_prism_hits.rows.get(idx).is_some_and(|r| r.contains(px, py))
-                {
-                    self.prism_selected = idx;
-                    return self.execute_prism_selection(now_ns);
-                } else {
-                    let dmg = self.prism_damage_rect();
-                    self.mark_desktop_damage(dmg);
-                }
-            }
-            return ShellAction::default();
-        }
-
-        // 7. Active Dock Popover: consumes ALL buttons; clicking another Dock popover tile
-        //    switches cleanly in one click, while clicking anywhere else outside closes & consumes.
-        if !self.locked
-            && let Some(pop) = self.active_popover
-        {
-            if button == BTN_LEFT
-                && pressed
-                && let Some(dock_item) = self.dock_item_at(px, py)
-                && matches!(dock_item, DockHover::Clock | DockHover::Network | DockHover::Audio | DockHover::Shield)
-            {
-                self.pressed_dock = Some(dock_item);
-                if let Some(dock_rect) = self.dock_damage_rect() {
-                    self.mark_desktop_damage(dock_rect);
-                }
-                return ShellAction::default();
-            }
-            match pop {
-                ActivePopover::Audio => {
-                    if button == BTN_LEFT && pressed {
-                        if self.last_audio_hits.slider_rect.contains(px, py) {
-                            if self.telemetry.audio_muted {
-                                self.telemetry.audio_muted = false;
-                                self.pending_mute_action = 1;
-                            }
-                            if let SliderEvent::Changed(v) = self.audio_slider.pointer_down(px, py, self.last_audio_hits.slider_rect) {
-                                self.telemetry.audio_pct = v;
-                                self.pending_audio_volume = Some(v);
-                                self.a11y_dirty = true;
-                            }
-                            self.damage_active_popover();
-                            if let Some(dock_rect) = self.dock_damage_rect() {
-                                self.mark_desktop_damage(dock_rect);
-                            }
-                        } else if self.audio_mute_btn.pointer_down(px, py, self.last_audio_hits.mute_rect)
-                            || self.audio_settings_btn.pointer_down(px, py, self.last_audio_hits.settings_rect)
-                        {
-                            self.damage_active_popover();
-                        } else if !self.last_audio_hits.panel.contains(px, py) {
-                            self.dismiss_swallow_buttons |= button_bit(button);
-                            self.close_popover();
-                        }
-                    } else if button == BTN_LEFT && !pressed {
-                        if self.audio_slider.dragging {
-                            if let SliderEvent::Committed(v) = self.audio_slider.pointer_up(px, py, self.last_audio_hits.slider_rect) {
-                                self.telemetry.audio_pct = v;
-                                self.pending_audio_volume = Some(v);
-                                self.a11y_dirty = true;
-                            }
-                            self.damage_active_popover();
-                            if let Some(dock_rect) = self.dock_damage_rect() {
-                                self.mark_desktop_damage(dock_rect);
-                            }
-                        }
-                        if self.audio_mute_btn.pointer_up(px, py, self.last_audio_hits.mute_rect) {
-                            self.telemetry.audio_muted = !self.telemetry.audio_muted;
-                            self.pending_mute_action = if self.telemetry.audio_muted { 2 } else { 1 };
-                            self.a11y_dirty = true;
-                            self.damage_active_popover();
-                            if let Some(dock_rect) = self.dock_damage_rect() {
-                                self.mark_desktop_damage(dock_rect);
-                            }
-                        } else if self.audio_settings_btn.pointer_up(px, py, self.last_audio_hits.settings_rect) {
-                            self.close_popover();
-                            return self.launch_settings_sub("settings:audio");
-                        } else {
-                            self.damage_active_popover();
-                        }
-                    } else if pressed && !self.last_audio_hits.panel.contains(px, py) {
-                        self.dismiss_swallow_buttons |= button_bit(button);
-                        self.close_popover();
-                    }
-                }
-                ActivePopover::Clock => {
-                    if button == BTN_LEFT && pressed {
-                        if self.clock_theme_btn.pointer_down(px, py, self.last_clock_hits.theme_rect) {
-                            self.damage_active_popover();
-                        } else if !self.last_clock_hits.panel.contains(px, py) {
-                            self.dismiss_swallow_buttons |= button_bit(button);
-                            self.close_popover();
-                        }
-                    } else if button == BTN_LEFT && !pressed {
-                        if self.clock_theme_btn.pointer_up(px, py, self.last_clock_hits.theme_rect) {
-                            self.toggle_theme();
-                            let act = ShellAction { toggle_theme: true, ..Default::default() };
-                            self.queue_shell_action(act.clone());
-                            return act;
-                        }
-                        self.damage_active_popover();
-                    } else if pressed && !self.last_clock_hits.panel.contains(px, py) {
-                        self.dismiss_swallow_buttons |= button_bit(button);
-                        self.close_popover();
-                    }
-                }
-                ActivePopover::Network => {
-                    if button == BTN_LEFT && pressed {
-                        if self.net_settings_btn.pointer_down(px, py, self.last_net_hits.settings_rect) {
-                            self.damage_active_popover();
-                        } else if !self.last_net_hits.panel.contains(px, py) {
-                            self.dismiss_swallow_buttons |= button_bit(button);
-                            self.close_popover();
-                        }
-                    } else if button == BTN_LEFT && !pressed {
-                        if self.net_settings_btn.pointer_up(px, py, self.last_net_hits.settings_rect) {
-                            self.close_popover();
-                            return self.launch_settings_sub("settings:network");
-                        }
-                        self.damage_active_popover();
-                    } else if pressed && !self.last_net_hits.panel.contains(px, py) {
-                        self.dismiss_swallow_buttons |= button_bit(button);
-                        self.close_popover();
-                    }
-                }
-                ActivePopover::CapShield => {
-                    if button == BTN_LEFT && pressed {
-                        if !self.last_popover_hits.scrollbar_rect.is_empty() && self.last_popover_hits.scrollbar_rect.contains(px, py) {
-                            if let ScrollbarEvent::Scrolled(_) =
-                                self.cap_scrollbar.pointer_down(px, py, self.last_popover_hits.scrollbar_rect)
-                            {
-                                self.a11y_dirty = true;
-                            }
-                            self.damage_active_popover();
-                        } else if let Some(&(gid, _)) = self.last_popover_hits.revoke_buttons.iter().find(|(_, r)| r.contains(px, py)) {
-                            self.pressed_revoke = Some(gid);
-                            self.damage_active_popover();
-                        } else if !self.last_popover_hits.bounds.contains(px, py) {
-                            self.dismiss_swallow_buttons |= button_bit(button);
-                            self.close_popover();
-                        }
-                    } else if button == BTN_LEFT && !pressed {
-                        if self.cap_scrollbar.dragging {
-                            self.cap_scrollbar.pointer_up(px, py, self.last_popover_hits.scrollbar_rect);
-                            self.damage_active_popover();
-                        }
-                        if let Some(gid) = self.pressed_revoke.take() {
-                            self.damage_active_popover();
-                            if self.last_popover_hits.revoke_buttons.iter().any(|(id, r)| *id == gid && r.contains(px, py)) {
-                                let act = ShellAction { revoke_grant_id: Some(gid), ..Default::default() };
-                                self.queue_shell_action(act.clone());
-                                return act;
-                            }
-                        }
-                    } else if pressed && !self.last_popover_hits.bounds.contains(px, py) {
-                        self.dismiss_swallow_buttons |= button_bit(button);
-                        self.close_popover();
-                    }
-                }
-            }
-            return ShellAction::default();
-        }
-
-        // 8. Bottom Telemetry Rail hit-testing: consumes ALL buttons (left/right/middle, press/release).
-        if !self.locked
-            && let Some(dl) = self.primary_dock_layout()
-            && dl.dock.contains(px, py)
-        {
-            if button == BTN_LEFT && pressed {
-                self.pressed_dock = self.dock_item_at(px, py);
-                if self.pressed_dock.is_none() {
-                    self.dismiss_swallow_buttons |= button_bit(button);
-                }
-                if let Some(dock_rect) = self.dock_damage_rect() {
-                    self.mark_desktop_damage(dock_rect);
-                }
-            } else if pressed {
-                self.dismiss_swallow_buttons |= button_bit(button);
-            }
-            return ShellAction::default();
-        }
-
-        // 9. Unlocked left-click: 8-edge resize, window header controls (press-capture), header drag, or body click.
+        // 5. Unlocked left-click: 8-edge resize, window header controls (press-capture), header drag, or body click.
         if !self.locked && button == BTN_LEFT && pressed {
             self.tab_cycle = None;
             if let Some((wid, edge)) = self.resize_edge_at(px, py) {
@@ -3773,7 +2712,7 @@ impl CompositorCore {
                     self.grab = Grab::Resize { window_id: wid, edge, start_px: px, start_py: py, orig_rect: rect };
                     self.set_hovered_surface(None);
                 }
-                return ShellAction::default();
+                return;
             }
 
             if let Some((wid, role, rect, tile, chrome, has_declared, in_controls, in_drag)) = self.window_at(px, py).map(|w| {
@@ -3793,7 +2732,6 @@ impl CompositorCore {
                 if role != SurfaceRole::Panel {
                     self.focus_window(wid);
                 }
-                // Client-declared controls take priority over drag and legacy header chrome.
                 if role != SurfaceRole::Panel && role != SurfaceRole::Popup && role != SurfaceRole::Login && !in_controls {
                     if !has_declared && chrome.header.contains(px, py) {
                         let ctrl = if chrome.close.contains(px, py) {
@@ -3811,11 +2749,10 @@ impl CompositorCore {
                             self.pressed_win_ctrl = Some((wid, c));
                             self.hovered_win_ctrl = Some((wid, c));
                             self.mark_desktop_damage(chrome.header);
-                            return ShellAction::default();
+                            return;
                         }
                     }
                     if in_drag {
-                        // Double-clicking drag region (with <= 6 px spatial drift) toggles Maximize / Restore.
                         if let Some((prev_wid, prev_ns, prev_x, prev_y)) = self.last_header_click
                             && prev_wid == wid
                             && now_ns.saturating_sub(prev_ns) <= HEADER_DBLCLICK_NS
@@ -3825,7 +2762,7 @@ impl CompositorCore {
                             self.last_header_click = None;
                             let next_tile = if tile == Tile::Maximized { Tile::Floating } else { Tile::Maximized };
                             self.tile_window(wid, next_tile, now_ns);
-                            return ShellAction::default();
+                            return;
                         }
                         self.last_header_click = Some((wid, now_ns, px, py));
                         self.grab = Grab::Move {
@@ -3838,20 +2775,19 @@ impl CompositorCore {
                             moved: false,
                             snap_preview: None,
                         };
-                        return ShellAction::default();
+                        return;
                     }
                 }
 
-                // Client surface body (or client-declared control) click: start implicit pointer capture!
                 self.grab = Grab::Implicit { window_id: wid, buttons: button_bit(button) };
                 self.hovered_surface = Some(wid);
                 self.push_surface_event(wid, UiEvent::PointerButton { button, pressed: true, x: px - rect.x, y: py - rect.y, mods });
-                return ShellAction::default();
+                return;
             }
-            return ShellAction::default();
+            return;
         }
 
-        // 10. Non-left buttons (right/middle) or locked-mode login clicks.
+        // 6. Non-left buttons (right/middle) or locked-mode login clicks.
         if let Some((wid, role, rect)) = self.window_at(px, py).map(|w| (w.id, w.role, w.rect)) {
             if pressed {
                 if role != SurfaceRole::Panel {
@@ -3862,7 +2798,6 @@ impl CompositorCore {
             }
             self.push_surface_event(wid, UiEvent::PointerButton { button, pressed, x: px - rect.x, y: py - rect.y, mods });
         }
-        ShellAction::default()
     }
 
     /// Handle pointer scroll wheel deltas `(dx, dy)` in discrete detents (`1` detent = `120`).
@@ -3889,48 +2824,14 @@ impl CompositorCore {
         if dx == 0 && dy == 0 && dx_120 == 0 && dy_120 == 0 {
             return;
         }
-        // Strict overlay & dock isolation: never leak scroll wheel through Prism, popovers, or Dock!
-        if !self.locked {
-            if self.prism_open {
-                return;
-            }
-            if let Some(pop) = self.active_popover {
-                match pop {
-                    ActivePopover::CapShield => {
-                        if let ScrollbarEvent::Scrolled(_) = self.cap_scrollbar.wheel(dy, CAP_SCROLL_STEP_PX) {
-                            self.hovered_revoke = None;
-                            self.a11y_dirty = true;
-                            self.damage_active_popover();
-                        }
-                    }
-                    ActivePopover::Audio => {
-                        if let SliderEvent::Changed(v) = self.audio_slider.wheel(dy) {
-                            self.telemetry.audio_pct = v;
-                            self.pending_audio_volume = Some(v);
-                            self.a11y_dirty = true;
-                            self.damage_active_popover();
-                            if let Some(dock_rect) = self.dock_damage_rect() {
-                                self.mark_desktop_damage(dock_rect);
-                            }
-                        }
-                    }
-                    ActivePopover::Clock | ActivePopover::Network => {}
-                }
-                return;
-            }
-            if self.primary_dock_layout().is_some_and(|dl| dl.dock.contains(self.cursor_x, self.cursor_y)) {
-                return;
-            }
-        }
-
         let mods = self.keyboard.mods();
         if let Some(wid) = self.window_at(self.cursor_x, self.cursor_y).map(|w| w.id) {
             self.push_surface_event(wid, UiEvent::PointerWheel { dx, dy, dx_120, dy_120, mods });
         }
     }
 
-    /// Perform a semantic `silica.ui.A11y` action on a compositor-owned node ID.
-    pub fn perform_a11y_action(&mut self, node_id: u32, action: A11yAction, now_ns: u64) -> Result<ShellAction, A11yError> {
+    /// Perform a semantic `silica.ui.A11y` action on a compositor-owned or client-pushed node ID.
+    pub fn perform_a11y_action(&mut self, node_id: u32, action: A11yAction, _now_ns: u64) -> Result<(), A11yError> {
         if self.a11y_dirty {
             self.rebuild_a11y();
         }
@@ -3938,93 +2839,16 @@ impl CompositorCore {
             return Err(A11yError::UnknownNode);
         };
         match (target, action) {
-            (A11yTarget::DockApp(0), A11yAction::Activate) => {
-                self.toggle_prism(now_ns);
-                Ok(ShellAction::default())
-            }
-            (A11yTarget::DockApp(1), A11yAction::Activate) => Ok(self.dock_toggle_or_launch_app("terminal", now_ns)),
-            (A11yTarget::DockApp(2), A11yAction::Activate) => Ok(self.dock_toggle_or_launch_app("files", now_ns)),
-            (A11yTarget::DockApp(3), A11yAction::Activate) => Ok(self.dock_toggle_or_launch_app("settings", now_ns)),
-            (A11yTarget::DockExtraApp(idx), A11yAction::Activate) => {
-                let extra = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
-                if let Some((app_id, _, _, _)) = extra.get(idx) {
-                    Ok(self.dock_toggle_or_launch_app(app_id, now_ns))
-                } else {
-                    Ok(ShellAction::default())
-                }
-            }
-            (A11yTarget::DockClock, A11yAction::Activate) => {
-                self.toggle_popover(ActivePopover::Clock);
-                Ok(ShellAction::default())
-            }
-            (A11yTarget::DockNetwork, A11yAction::Activate) => {
-                self.toggle_popover(ActivePopover::Network);
-                Ok(ShellAction::default())
-            }
-            (A11yTarget::DockAudio, A11yAction::Activate) => {
-                self.toggle_popover(ActivePopover::Audio);
-                Ok(ShellAction::default())
-            }
-            (A11yTarget::DockShield, A11yAction::Activate) => {
-                self.toggle_popover(ActivePopover::CapShield);
-                Ok(ShellAction::default())
-            }
-            (A11yTarget::RevokeGrant(grant_id), A11yAction::Activate) => {
-                let act = ShellAction { revoke_grant_id: Some(grant_id), ..Default::default() };
-                self.queue_shell_action(act.clone());
-                self.damage_active_popover();
-                Ok(act)
-            }
-            (A11yTarget::AudioMute, A11yAction::Activate) => {
-                self.telemetry.audio_muted = !self.telemetry.audio_muted;
-                self.pending_mute_action = if self.telemetry.audio_muted { 2 } else { 1 };
-                self.a11y_dirty = true;
-                self.damage_active_popover();
-                if let Some(dock_rect) = self.dock_damage_rect() {
-                    self.mark_desktop_damage(dock_rect);
-                }
-                Ok(ShellAction::default())
-            }
-            (A11yTarget::AudioSettings, A11yAction::Activate) => {
-                self.close_popover();
-                Ok(self.launch_settings_sub("settings:audio"))
-            }
-            (A11yTarget::ClockTheme, A11yAction::Activate) => {
-                self.toggle_theme();
-                let act = ShellAction { toggle_theme: true, ..Default::default() };
-                self.queue_shell_action(act.clone());
-                Ok(act)
-            }
-            (A11yTarget::NetworkSettings, A11yAction::Activate) => {
-                self.close_popover();
-                Ok(self.launch_settings_sub("settings:network"))
-            }
-            (A11yTarget::PrismDialog, A11yAction::Dismiss) => {
-                self.close_prism();
-                Ok(ShellAction::default())
-            }
-            (A11yTarget::PrismItem(idx), A11yAction::Activate) => {
-                self.prism_selected = idx;
-                Ok(self.execute_prism_selection(now_ns))
-            }
-            (A11yTarget::Popover, A11yAction::Dismiss) => {
-                self.close_popover();
-                Ok(ShellAction::default())
-            }
             (A11yTarget::Window(wid), A11yAction::Focus | A11yAction::Activate) => {
                 self.focus_window(wid);
-                Ok(ShellAction::default())
+                Ok(())
             }
             (A11yTarget::ClientNode(wid, client_nid), act) => {
                 if self.queue_a11y_perform(wid, client_nid, act) {
-                    Ok(ShellAction::default())
+                    Ok(())
                 } else {
                     Err(A11yError::UnknownNode)
                 }
-            }
-            (_, A11yAction::Focus) => {
-                self.a11y.set_focus(Some(node_id));
-                Ok(ShellAction::default())
             }
             _ => Err(A11yError::UnsupportedAction),
         }
@@ -4075,20 +2899,7 @@ impl CompositorCore {
         let cursor_shape = self.effective_cursor();
         self.active_cursor = cursor_shape;
 
-        let dock_local_damage = if out.primary && !self.locked {
-            let total_h = (DOCK_RESERVE_H + DOCK_TOOLTIP_PAD).min(out.height);
-            Rect::new(0, (out.height as i32) - (total_h as i32), out.width, total_h)
-        } else {
-            Rect::EMPTY
-        };
-
-        // Glass shows a blur of what lies within a halo beneath it. So a
-        // change there changes the glass too: each damage rect first grows
-        // into the glass it reaches. And a repaint of glass must sample only
-        // layers composed beneath it in this pass, never what an earlier
-        // frame left in `fb`: each damage rect is recomposed out to where the
-        // halo reaches, and the ring outside the damage is put back after.
-        let glass = self.glass_areas(&out, drag_snap_rect, dock_local_damage);
+        let glass = self.glass_areas(&out, drag_snap_rect);
         let mut halo = MaterialService::max_halo(&[], self.theme);
         for win in &self.windows {
             if win.phase.is_mapped() {
@@ -4170,6 +2981,7 @@ impl CompositorCore {
                         dirty,
                         th,
                         is_dragging,
+                        self.reduce_transparency,
                         &mut read_surface_row,
                     );
 
@@ -4216,150 +3028,7 @@ impl CompositorCore {
                     }
                 }
 
-                // 4. Unlocked desktop chrome on primary output: Telemetry Rail, Active Popover, Command Prism.
-                if out.primary && !self.locked {
-                    let (date_month, date_day) = self.telemetry.date_parts();
-                    let vis_pressed_dock = self.pressed_dock.filter(|p| self.hovered_dock == Some(*p));
-                    let extra_owned = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
-                    let extra_views: Vec<DockAppView<'_>> = extra_owned
-                        .iter()
-                        .map(|(_, name, running, focused)| DockAppView { name: name.as_str(), running: *running, focused: *focused })
-                        .collect();
-                    let dock_state = build_dock_state_from(
-                        &self.windows,
-                        &self.telemetry,
-                        self.grants.len(),
-                        self.prism_open,
-                        self.active_popover == Some(ActivePopover::CapShield),
-                        self.hovered_dock,
-                        vis_pressed_dock,
-                        date_month,
-                        date_day,
-                        &extra_views,
-                    );
-                    let dock_layout = layout_dock(out.width, out.height, &dock_state);
-
-                    if !dock_local_damage.intersect(dirty).is_empty() {
-                        self.a11y_scratch.clear();
-                        draw_dock(&mut canvas, &mut self.atlas, th, &dock_layout, &dock_state, &mut self.a11y_scratch);
-                    }
-
-                    // Active Dock Popover (translated to virtual desktop coordinates on hit storage!).
-                    if let Some(pop) = self.active_popover {
-                        self.a11y_scratch.clear();
-                        match pop {
-                            ActivePopover::CapShield => {
-                                let grant_views: Vec<CapGrantView<'_>> = self
-                                    .grants
-                                    .iter()
-                                    .map(|g| CapGrantView {
-                                        grant_id: g.grant_id,
-                                        app_name: g.app_name.as_str(),
-                                        scope_label: g.scope_label.as_str(),
-                                        revocable: g.revocable,
-                                    })
-                                    .collect();
-                                let mut hits = draw_cap_popover_scrollable(
-                                    &mut canvas,
-                                    &mut self.atlas,
-                                    th,
-                                    dock_layout.shield.x,
-                                    dock_layout.dock.y,
-                                    &grant_views,
-                                    self.hovered_revoke,
-                                    &mut self.cap_scrollbar,
-                                    &mut self.a11y_scratch,
-                                );
-                                translate_popover_hits(&mut hits, out.x, out.y);
-                                self.last_popover_rect = hits.bounds;
-                                self.last_popover_hits = hits;
-                            }
-                            ActivePopover::Audio => {
-                                let mut hits = draw_audio_popover(
-                                    &mut canvas,
-                                    &mut self.atlas,
-                                    th,
-                                    dock_layout.audio.x + (dock_layout.audio.w as i32) / 2,
-                                    dock_layout.dock.y,
-                                    &self.audio_slider,
-                                    self.telemetry.audio_muted,
-                                    &self.audio_mute_btn,
-                                    &self.audio_settings_btn,
-                                    &mut self.a11y_scratch,
-                                );
-                                translate_audio_hits(&mut hits, out.x, out.y);
-                                self.last_popover_rect = hits.panel;
-                                self.last_audio_hits = hits;
-                            }
-                            ActivePopover::Clock => {
-                                let uptime_str = format_uptime_label(self.uptime_secs);
-                                let mut hits = draw_clock_popover(
-                                    &mut canvas,
-                                    &mut self.atlas,
-                                    th,
-                                    dock_layout.clock.x + (dock_layout.clock.w as i32) / 2,
-                                    dock_layout.dock.y,
-                                    &self.telemetry.clock_hm,
-                                    &self.telemetry.date_short,
-                                    &uptime_str,
-                                    self.theme.is_dark(),
-                                    &self.clock_theme_btn,
-                                    &mut self.a11y_scratch,
-                                );
-                                translate_clock_hits(&mut hits, out.x, out.y);
-                                self.last_popover_rect = hits.panel;
-                                self.last_clock_hits = hits;
-                            }
-                            ActivePopover::Network => {
-                                let mut hits = draw_network_popover(
-                                    &mut canvas,
-                                    &mut self.atlas,
-                                    th,
-                                    dock_layout.network.x + (dock_layout.network.w as i32) / 2,
-                                    dock_layout.dock.y,
-                                    &self.telemetry.net_label,
-                                    self.telemetry.net_up,
-                                    &self.net_settings_btn,
-                                    &mut self.a11y_scratch,
-                                );
-                                translate_network_hits(&mut hits, out.x, out.y);
-                                self.last_popover_rect = hits.panel;
-                                self.last_net_hits = hits;
-                            }
-                        }
-                    }
-
-                    // Command Prism overlay (translated to virtual desktop coordinates!).
-                    if self.prism_open {
-                        let entries = self.filtered_prism_entries();
-                        let items: Vec<PrismItem<'_>> = entries
-                            .iter()
-                            .map(|e| PrismItem {
-                                category: e.category,
-                                title: e.title.as_str(),
-                                subtitle: e.subtitle.as_str(),
-                                icon: e.icon,
-                            })
-                            .collect();
-                        let sel = if items.is_empty() { 0 } else { self.prism_selected.min(items.len() - 1) };
-                        self.a11y_scratch.clear();
-                        let mut prism_hits = draw_command_prism_hits(
-                            &mut canvas,
-                            &mut self.atlas,
-                            th,
-                            out.width,
-                            out.height,
-                            &self.prism_query,
-                            &items,
-                            sel,
-                            &mut self.a11y_scratch,
-                        );
-                        translate_prism_hits(&mut prism_hits, out.x, out.y);
-                        self.last_prism_hits = prism_hits;
-                    }
-                }
-
-                // 5. Software pointer cursor when hardware cursor plane is unavailable.
+                // 4. Software pointer cursor when hardware cursor plane is unavailable.
                 if !hw_cursor && self.cursor_visible {
                     let cx = self.cursor_x - out.x;
                     let cy = self.cursor_y - out.y;
@@ -4465,260 +3134,6 @@ impl CompositorCore {
                 }
             }
         }
-
-        if self.locked {
-            return;
-        }
-
-        // 2. Bottom Telemetry Rail Dock.
-        let (date_month, date_day) = self.telemetry.date_parts();
-        let extra_owned = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
-        let extra_views: Vec<DockAppView<'_>> = extra_owned
-            .iter()
-            .map(|(_, name, running, focused)| DockAppView { name: name.as_str(), running: *running, focused: *focused })
-            .collect();
-        let dock_state = build_dock_state_from(
-            &self.windows,
-            &self.telemetry,
-            self.grants.len(),
-            self.prism_open,
-            self.active_popover == Some(ActivePopover::CapShield),
-            None,
-            None,
-            date_month,
-            date_day,
-            &extra_views,
-        );
-        let dl = layout_dock(out.width, out.height, &dock_state);
-        if !dl.dock.is_empty() {
-            let dock_id = self.a11y.push(A11yNode::new(0, Role::Dock, "Telemetry Rail", "", dl.dock));
-            const APP_NAMES: [&str; 4] = ["Command Prism", "Terminal", "Files", "Settings"];
-            for (i, &name) in APP_NAMES.iter().enumerate() {
-                let r = dl.apps[i];
-                if r.is_empty() {
-                    continue;
-                }
-                let is_focused = dock_state.focused_app == Some(i);
-                let is_running = dock_state.running[i];
-                let val = if is_focused {
-                    "Focused"
-                } else if is_running {
-                    "Running"
-                } else {
-                    "Pinned"
-                };
-                let nid = self.a11y.push(
-                    A11yNode::new(dock_id, Role::Button, name, val, r)
-                        .with_state(if is_focused { STATE_SELECTED } else { 0 })
-                        .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-                );
-                self.a11y_targets.push((nid, A11yTarget::DockApp(i)));
-            }
-            for i in 0..dl.extra_count.min(extra_views.len()) {
-                let r = dl.extra_apps[i];
-                if r.is_empty() {
-                    continue;
-                }
-                let app = extra_views[i];
-                let val = if app.focused {
-                    "Focused"
-                } else if app.running {
-                    "Running"
-                } else {
-                    "Installed"
-                };
-                let nid = self.a11y.push(
-                    A11yNode::new(dock_id, Role::Button, app.name, val, r)
-                        .with_state(if app.focused { STATE_SELECTED } else { 0 })
-                        .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-                );
-                self.a11y_targets.push((nid, A11yTarget::DockExtraApp(i)));
-            }
-            if !dl.clock.is_empty() {
-                let nid = self.a11y.push(
-                    A11yNode::new(
-                        dock_id,
-                        Role::Button,
-                        "Clock",
-                        format!("{} {} {}", dock_state.clock_hm, dock_state.date_month, dock_state.date_day),
-                        dl.clock,
-                    )
-                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS)
-                    .with_state(STATE_LIVE),
-                );
-                self.a11y_targets.push((nid, A11yTarget::DockClock));
-            }
-            if !dl.network.is_empty() {
-                let nid = self.a11y.push(
-                    A11yNode::new(
-                        dock_id,
-                        Role::Button,
-                        "Network",
-                        if dock_state.net_up { format!("{} connected", dock_state.net_label) } else { String::from("Offline") },
-                        dl.network,
-                    )
-                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-                );
-                self.a11y_targets.push((nid, A11yTarget::DockNetwork));
-            }
-            if !dl.audio.is_empty() {
-                let nid = self.a11y.push(
-                    A11yNode::new(
-                        dock_id,
-                        Role::Button,
-                        "Audio",
-                        if dock_state.audio_muted { String::from("Muted") } else { format!("{}%", dock_state.audio_pct.min(100)) },
-                        dl.audio,
-                    )
-                    .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-                );
-                self.a11y_targets.push((nid, A11yTarget::DockAudio));
-            }
-            if !dl.shield.is_empty() {
-                let nid = self.a11y.push(
-                    A11yNode::new(dock_id, Role::Button, "Active Capabilities", format!("{} grants", dock_state.active_grants), dl.shield)
-                        .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-                );
-                self.a11y_targets.push((nid, A11yTarget::DockShield));
-            }
-        }
-
-        // 3. Active Dock Popover.
-        if let Some(pop) = self.active_popover {
-            let local_rect = |r: Rect| Rect::new(r.x - out.x, r.y - out.y, r.w, r.h).intersect(out_bounds);
-            match pop {
-                ActivePopover::CapShield => {
-                    let b = local_rect(self.last_popover_hits.bounds);
-                    if !b.is_empty() {
-                        let pid = self.a11y.push(
-                            A11yNode::new(0, Role::Popover, "Active Capabilities", format!("{} grants", self.grants.len()), b)
-                                .with_actions(ACTION_DISMISS),
-                        );
-                        self.a11y_targets.push((pid, A11yTarget::Popover));
-                        for &(gid, r) in &self.last_popover_hits.revoke_buttons {
-                            let lr = local_rect(r);
-                            if lr.is_empty() {
-                                continue;
-                            }
-                            let label = self
-                                .grants
-                                .iter()
-                                .find(|g| g.grant_id == gid)
-                                .map(|g| (format!("Revoke {}", g.app_name), g.scope_label.clone()))
-                                .unwrap_or_else(|| (String::from("Revoke"), String::new()));
-                            let nid = self
-                                .a11y
-                                .push(A11yNode::new(pid, Role::Button, label.0, label.1, lr).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
-                            self.a11y_targets.push((nid, A11yTarget::RevokeGrant(gid)));
-                        }
-                    }
-                }
-                ActivePopover::Audio => {
-                    let b = local_rect(self.last_audio_hits.panel);
-                    if !b.is_empty() {
-                        let val = if self.telemetry.audio_muted {
-                            String::from("Muted")
-                        } else {
-                            format!("{}%", self.audio_slider.value.min(100))
-                        };
-                        let pid = self.a11y.push(A11yNode::new(0, Role::Popover, "Audio Output", &val, b).with_actions(ACTION_DISMISS));
-                        self.a11y_targets.push((pid, A11yTarget::Popover));
-                        let sr = local_rect(self.last_audio_hits.slider_rect);
-                        if !sr.is_empty() {
-                            self.a11y.push(A11yNode::new(pid, Role::Slider, "Master Volume", &val, sr).with_actions(ACTION_FOCUS));
-                        }
-                        let mr = local_rect(self.last_audio_hits.mute_rect);
-                        if !mr.is_empty() {
-                            let label = if self.telemetry.audio_muted { "Unmute" } else { "Mute" };
-                            let nid = self
-                                .a11y
-                                .push(A11yNode::new(pid, Role::Button, label, "", mr).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
-                            self.a11y_targets.push((nid, A11yTarget::AudioMute));
-                        }
-                        let setr = local_rect(self.last_audio_hits.settings_rect);
-                        if !setr.is_empty() {
-                            let nid = self.a11y.push(
-                                A11yNode::new(pid, Role::Button, "Sound Settings", "", setr).with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-                            );
-                            self.a11y_targets.push((nid, A11yTarget::AudioSettings));
-                        }
-                    }
-                }
-                ActivePopover::Clock => {
-                    let b = local_rect(self.last_clock_hits.panel);
-                    if !b.is_empty() {
-                        let pid = self.a11y.push(
-                            A11yNode::new(
-                                0,
-                                Role::Popover,
-                                "Clock & Appearance",
-                                format!("{} · {}", self.telemetry.clock_hm, self.telemetry.date_short),
-                                b,
-                            )
-                            .with_actions(ACTION_DISMISS),
-                        );
-                        self.a11y_targets.push((pid, A11yTarget::Popover));
-                        let tr = local_rect(self.last_clock_hits.theme_rect);
-                        if !tr.is_empty() {
-                            let label = if self.theme.is_dark() { "Daylight Quartz" } else { "Dark Prism" };
-                            let nid = self
-                                .a11y
-                                .push(A11yNode::new(pid, Role::Button, label, "", tr).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
-                            self.a11y_targets.push((nid, A11yTarget::ClockTheme));
-                        }
-                    }
-                }
-                ActivePopover::Network => {
-                    let b = local_rect(self.last_net_hits.panel);
-                    if !b.is_empty() {
-                        let status = if self.telemetry.net_up { "Connected" } else { "Offline" };
-                        let pid = self.a11y.push(A11yNode::new(0, Role::Popover, "Network", status, b).with_actions(ACTION_DISMISS));
-                        self.a11y_targets.push((pid, A11yTarget::Popover));
-                        let sr = local_rect(self.last_net_hits.settings_rect);
-                        if !sr.is_empty() {
-                            let nid = self.a11y.push(
-                                A11yNode::new(pid, Role::Button, "Network Settings", "", sr).with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-                            );
-                            self.a11y_targets.push((nid, A11yTarget::NetworkSettings));
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Command Prism overlay.
-        if self.prism_open {
-            let card = Rect::new(
-                self.last_prism_hits.card.x - out.x,
-                self.last_prism_hits.card.y - out.y,
-                self.last_prism_hits.card.w,
-                self.last_prism_hits.card.h,
-            )
-            .intersect(out_bounds);
-            if !card.is_empty() {
-                let dlg_id = self
-                    .a11y
-                    .push(A11yNode::new(0, Role::Dialog, "Command Prism", self.prism_query.clone(), card).with_actions(ACTION_DISMISS));
-                self.a11y_targets.push((dlg_id, A11yTarget::PrismDialog));
-                let entries = self.filtered_prism_entries();
-                let sel = if entries.is_empty() { 0 } else { self.prism_selected.min(entries.len() - 1) };
-                for (idx, r) in self.last_prism_hits.rows.iter().enumerate() {
-                    let lr = Rect::new(r.x - out.x, r.y - out.y, r.w, r.h).intersect(out_bounds);
-                    if lr.is_empty() {
-                        continue;
-                    }
-                    let Some(e) = entries.get(idx) else {
-                        break;
-                    };
-                    let nid = self.a11y.push(
-                        A11yNode::new(dlg_id, Role::ListItem, e.title.as_str(), e.subtitle.as_str(), lr)
-                            .with_state(if idx == sel { STATE_SELECTED } else { 0 })
-                            .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-                    );
-                    self.a11y_targets.push((nid, A11yTarget::PrismItem(idx)));
-                }
-            }
-        }
     }
 
     fn ensure_wallpaper(&mut self, w: u32, h: u32) {
@@ -4744,52 +3159,6 @@ impl CompositorCore {
         self.wallpaper_h = h;
         self.wallpaper_theme = Some(self.theme);
         self.wallpaper_builds = self.wallpaper_builds.saturating_add(1);
-    }
-
-    fn primary_dock_layout(&self) -> Option<DockLayout> {
-        let p = self.primary_output()?;
-        let (mo, day) = self.telemetry.date_parts();
-        let extra_owned = collect_dock_extra_apps(&self.windows, &self.installed_apps, self.prism_open);
-        let extra_views: Vec<DockAppView<'_>> = extra_owned
-            .iter()
-            .map(|(_, name, running, focused)| DockAppView { name: name.as_str(), running: *running, focused: *focused })
-            .collect();
-        let state = build_dock_state_from(
-            &self.windows,
-            &self.telemetry,
-            self.grants.len(),
-            self.prism_open,
-            self.active_popover == Some(ActivePopover::CapShield),
-            self.hovered_dock,
-            self.pressed_dock.filter(|pr| self.hovered_dock == Some(*pr)),
-            mo,
-            day,
-            &extra_views,
-        );
-        let mut dl = layout_dock(p.width, p.height, &state);
-        if p.x != 0 || p.y != 0 {
-            dl.dock.x += p.x;
-            dl.dock.y += p.y;
-            for r in &mut dl.apps {
-                r.x += p.x;
-                r.y += p.y;
-            }
-            for r in dl.extra_apps.iter_mut().take(dl.extra_count) {
-                r.x += p.x;
-                r.y += p.y;
-            }
-            dl.separator.x += p.x;
-            dl.separator.y += p.y;
-            dl.clock.x += p.x;
-            dl.clock.y += p.y;
-            dl.network.x += p.x;
-            dl.network.y += p.y;
-            dl.audio.x += p.x;
-            dl.audio.y += p.y;
-            dl.shield.x += p.x;
-            dl.shield.y += p.y;
-        }
-        Some(dl)
     }
 
     fn window_at(&self, px: i32, py: i32) -> Option<&WindowState> {
@@ -4882,188 +3251,6 @@ fn restore_ring(fb: &mut [u32], stride: u32, area: Rect, keep: Rect, saved: &[u3
             dst.copy_from_slice(src);
         }
     }
-}
-
-fn translate_rect(r: &mut Rect, ox: i32, oy: i32) {
-    if !r.is_empty() {
-        r.x = r.x.saturating_add(ox);
-        r.y = r.y.saturating_add(oy);
-    }
-}
-
-fn translate_popover_hits(hits: &mut PopoverHits, ox: i32, oy: i32) {
-    if ox == 0 && oy == 0 {
-        return;
-    }
-    translate_rect(&mut hits.bounds, ox, oy);
-    translate_rect(&mut hits.scrollbar_rect, ox, oy);
-    for (_, r) in &mut hits.revoke_buttons {
-        translate_rect(r, ox, oy);
-    }
-}
-
-fn translate_audio_hits(hits: &mut AudioPopoverHits, ox: i32, oy: i32) {
-    if ox == 0 && oy == 0 {
-        return;
-    }
-    translate_rect(&mut hits.panel, ox, oy);
-    translate_rect(&mut hits.slider_rect, ox, oy);
-    translate_rect(&mut hits.mute_rect, ox, oy);
-    translate_rect(&mut hits.settings_rect, ox, oy);
-}
-
-fn translate_clock_hits(hits: &mut ClockPopoverHits, ox: i32, oy: i32) {
-    if ox == 0 && oy == 0 {
-        return;
-    }
-    translate_rect(&mut hits.panel, ox, oy);
-    translate_rect(&mut hits.theme_rect, ox, oy);
-}
-
-fn translate_network_hits(hits: &mut NetworkPopoverHits, ox: i32, oy: i32) {
-    if ox == 0 && oy == 0 {
-        return;
-    }
-    translate_rect(&mut hits.panel, ox, oy);
-    translate_rect(&mut hits.settings_rect, ox, oy);
-}
-
-fn translate_prism_hits(hits: &mut PrismHits, ox: i32, oy: i32) {
-    if ox == 0 && oy == 0 {
-        return;
-    }
-    translate_rect(&mut hits.card, ox, oy);
-    translate_rect(&mut hits.esc_rect, ox, oy);
-    for r in &mut hits.rows {
-        translate_rect(r, ox, oy);
-    }
-}
-
-fn format_uptime_label(uptime_secs: u64) -> String {
-    let days = uptime_secs / 86_400;
-    let hours = (uptime_secs / 3600) % 24;
-    let mins = (uptime_secs / 60) % 60;
-    let secs = uptime_secs % 60;
-    if days > 0 {
-        format!("{days}d {hours:02}h {mins:02}m")
-    } else if hours > 0 {
-        format!("{hours}h {mins:02}m")
-    } else {
-        format!("{mins}m {secs:02}s")
-    }
-}
-
-/// Collect up to [`MAX_DOCK_EXTRA_APPS`] dynamic installed or running non-builtin
-/// applications as `(app_id, display_name, running, focused)`.
-fn collect_dock_extra_apps(
-    windows: &[WindowState],
-    installed: &[OwnedInstalledApp],
-    prism_open: bool,
-) -> Vec<(String, String, bool, bool)> {
-    let mut out: Vec<(String, String, bool, bool)> = Vec::new();
-    for app in installed {
-        if out.len() >= MAX_DOCK_EXTRA_APPS {
-            break;
-        }
-        let mut running = false;
-        let mut focused = false;
-        for w in windows {
-            if !w.visible || w.role == SurfaceRole::Login {
-                continue;
-            }
-            if w.app_id.eq_ignore_ascii_case(&app.app_id) {
-                running = true;
-                if w.focused && w.tile != Tile::Minimized && !prism_open {
-                    focused = true;
-                }
-            }
-        }
-        out.push((app.app_id.clone(), app.name.clone(), running, focused));
-    }
-    for w in windows {
-        if out.len() >= MAX_DOCK_EXTRA_APPS {
-            break;
-        }
-        if !w.visible || w.role == SurfaceRole::Login || w.app_id.is_empty() || dock_slot_for_app(&w.app_id).is_some() {
-            continue;
-        }
-        if out.iter().any(|(id, _, _, _)| id.eq_ignore_ascii_case(&w.app_id)) {
-            continue;
-        }
-        let focused = w.focused && w.tile != Tile::Minimized && !prism_open;
-        let name = if w.title.is_empty() { w.app_id.clone() } else { w.title.clone() };
-        out.push((w.app_id.clone(), name, true, focused));
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_dock_state_from<'a>(
-    windows: &[WindowState],
-    telemetry: &'a OwnedTelemetry,
-    grants_len: usize,
-    prism_open: bool,
-    cap_popover_open: bool,
-    hovered: Option<DockHover>,
-    pressed: Option<DockHover>,
-    date_month: &'a str,
-    date_day: &'a str,
-    extra_apps: &'a [DockAppView<'a>],
-) -> DockState<'a> {
-    let mut running = [prism_open, false, false, false];
-    let mut focused_app = if prism_open { Some(0) } else { None };
-    for w in windows {
-        if !w.visible || w.role == SurfaceRole::Login {
-            continue;
-        }
-        let is_vis_focused = w.focused && w.tile != Tile::Minimized && !prism_open;
-        if let Some(idx) = dock_slot_for_app(&w.app_id) {
-            running[idx] = true;
-            if is_vis_focused {
-                focused_app = Some(idx);
-            }
-        }
-    }
-    DockState {
-        running,
-        focused_app,
-        hovered,
-        pressed,
-        clock_hm: telemetry.clock_hm.as_str(),
-        date_month,
-        date_day,
-        net_label: telemetry.net_label.as_str(),
-        net_up: telemetry.net_up,
-        audio_pct: telemetry.audio_pct,
-        audio_muted: telemetry.audio_muted,
-        active_grants: telemetry.active_grants.max(grants_len as u32),
-        shield_open: cap_popover_open,
-        extra_apps,
-    }
-}
-
-fn dock_slot_for_app(app_id: &str) -> Option<usize> {
-    if app_id.eq_ignore_ascii_case("terminal") {
-        Some(1)
-    } else if app_id.eq_ignore_ascii_case("files") {
-        Some(2)
-    } else if app_id.eq_ignore_ascii_case("settings") {
-        Some(3)
-    } else {
-        None
-    }
-}
-
-fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    if n.len() > h.len() {
-        return false;
-    }
-    h.windows(n.len()).any(|w| w.iter().zip(n.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)))
 }
 
 // ============================================================================
@@ -5346,7 +3533,6 @@ mod tests {
 
     use super::*;
     use alloc::vec;
-    use silica_input::BTN_RIGHT;
     use silica_ui::png::fnv1a_bgra;
 
     /// What a client does on each configure: acknowledge the latest one and
@@ -5369,39 +3555,13 @@ mod tests {
             primary: true,
             scale_pct: 100,
         }]);
-        c.set_telemetry(
-            OwnedTelemetry {
-                clock_hm: String::from("3:45"),
-                date_short: String::from("DEC 9"),
-                net_label: String::from("2.5G"),
-                net_up: true,
-                audio_pct: 65,
-                audio_muted: false,
-                active_grants: 2,
-            },
-            vec![
-                OwnedGrant {
-                    grant_id: 42,
-                    app_name: String::from("Files"),
-                    scope_label: String::from("fs.Directory:read+write"),
-                    revocable: true,
-                },
-                OwnedGrant {
-                    grant_id: 99,
-                    app_name: String::from("Terminal"),
-                    scope_label: String::from("console.Terminal:local"),
-                    revocable: true,
-                },
-            ],
-        );
         c
     }
 
-    fn click_left(c: &mut CompositorCore, x: i32, y: i32, now_ns: u64) -> ShellAction {
+    fn click_left(c: &mut CompositorCore, x: i32, y: i32, now_ns: u64) {
         c.handle_pointer_move(x, y, true);
-        let a1 = c.handle_pointer_button(BTN_LEFT, true, now_ns);
-        let a2 = c.handle_pointer_button(BTN_LEFT, false, now_ns + 10_000);
-        if !a2.is_empty() { a2 } else { a1 }
+        c.handle_pointer_button(BTN_LEFT, true, now_ns);
+        c.handle_pointer_button(BTN_LEFT, false, now_ns + 10_000);
     }
 
     #[test]
@@ -5693,47 +3853,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_and_dock_strict_isolation_consumes_all_buttons_and_wheel() {
-        let mut c = test_core();
-        let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 1200, 700).unwrap();
-        attach_configured(&mut c, w1);
-        c.show_surface(w1, &[]);
-        c.tile_window(w1, Tile::Maximized, 100);
-        let mut fb = vec![0u32; 1280 * 800];
-        let _ = c.compose_output(0, &mut fb, 1280, true, |_, _, _, _| false);
-        let _ = c.drain_surface_events();
-
-        // Right-click & wheel on Dock never leak to window underneath.
-        let dl = c.primary_dock_layout().unwrap();
-        c.handle_pointer_move(dl.dock.x + 20, dl.dock.y + 20, true);
-        c.handle_pointer_button(BTN_RIGHT, true, 1_000);
-        c.handle_pointer_button(BTN_RIGHT, false, 1_100);
-        c.handle_pointer_wheel(0, -5);
-        let evs = c.drain_surface_events();
-        assert!(!evs.iter().any(|(_, e)| matches!(e, UiEvent::PointerButton { .. } | UiEvent::PointerWheel { .. })));
-
-        // Open Command Prism -> right-click, wheel, and click-outside NEVER leak to w1 underneath!
-        c.handle_key(hid::KEY_LSUPER, true, 2_000);
-        c.handle_key(hid::KEY_LSUPER, false, 2_100);
-        assert!(c.is_prism_open());
-        let _ = c.compose_output(0, &mut fb, 1280, true, |_, _, _, _| false);
-        let _ = c.drain_surface_events();
-
-        c.handle_pointer_move(20, 20, true);
-        c.handle_pointer_wheel(0, 3);
-        // Click outside closes Prism AND consumes click!
-        c.handle_pointer_button(BTN_LEFT, true, 3_000);
-        c.handle_pointer_button(BTN_LEFT, false, 3_100);
-        assert!(!c.is_prism_open());
-        let evs = c.drain_surface_events();
-        assert!(
-            !evs.iter().any(|(_, e)| matches!(e, UiEvent::PointerButton { .. } | UiEvent::PointerWheel { .. })),
-            "click-outside dismiss must never punch through to underlying window"
-        );
-    }
-
-    #[test]
-    fn eight_edge_resize_and_minimize_restore_from_dock() {
+    fn eight_edge_resize_and_minimize_restore_via_control_window() {
         let mut c = test_core();
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 340).unwrap();
         attach_configured(&mut c, w1);
@@ -5767,53 +3887,13 @@ mod tests {
         assert_eq!(c.focused_window_id(), None);
         assert!(c.window_at(r1.x + 50, r1.y + 50).is_none());
 
-        // Clicking Terminal Dock icon restores & focuses it; clicking again minimizes it!
-        let dl = c.primary_dock_layout().unwrap();
-        let term_slot = dl.apps[1];
-        click_left(&mut c, term_slot.x + 10, term_slot.y + 10, 6_000);
+        // Shell restores & focuses via `control_window(Restore)`, then minimizes via `control_window(Minimize)`.
+        c.control_window(w1, WindowAction::Restore, 6_000).unwrap();
         assert_eq!(c.window(w1).unwrap().tile, Tile::Floating);
         assert_eq!(c.focused_window_id(), Some(w1));
 
-        click_left(&mut c, term_slot.x + 10, term_slot.y + 10, 7_000);
+        c.control_window(w1, WindowAction::Minimize, 7_000).unwrap();
         assert_eq!(c.window(w1).unwrap().tile, Tile::Minimized);
-    }
-
-    #[test]
-    fn audio_popover_slider_drag_queues_poll_audio_action() {
-        let mut c = test_core();
-        let mut fb = vec![0u32; 1280 * 800];
-        let _ = c.compose_output(0, &mut fb, 1280, true, |_, _, _, _| false);
-
-        // Click Audio tile in Dock to open Audio popover.
-        let dl = c.primary_dock_layout().unwrap();
-        click_left(&mut c, dl.audio.x + 10, dl.audio.y + 10, 1_000);
-        assert_eq!(c.active_popover(), Some(ActivePopover::Audio));
-        let _ = c.compose_output(0, &mut fb, 1280, true, |_, _, _, _| false);
-
-        // Drag slider to far right -> volume becomes 100 and signals pending shell/audio action.
-        let sr = c.last_audio_hits.slider_rect;
-        assert!(!sr.is_empty());
-        c.handle_pointer_move(sr.x + 12, sr.y + 10, true);
-        c.handle_pointer_button(BTN_LEFT, true, 2_000);
-        c.handle_pointer_move(sr.right() + 30, sr.y + 10, true);
-        c.handle_pointer_button(BTN_LEFT, false, 3_000);
-        assert!(c.has_pending_shell_action());
-        let (vol, mute) = c.take_audio_action();
-        assert_eq!(vol, 100);
-        assert_eq!(mute, 0);
-
-        // Click Mute button (press + release inside) -> mute_action = 2 (mute).
-        let mr = c.last_audio_hits.mute_rect;
-        click_left(&mut c, mr.x + 10, mr.y + 10, 4_000);
-        let (vol2, mute2) = c.take_audio_action();
-        assert_eq!(vol2, 0xFFFF_FFFF);
-        assert_eq!(mute2, 2);
-
-        // Click Settings button -> closes popover & queues "settings:audio".
-        let setr = c.last_audio_hits.settings_rect;
-        let act = click_left(&mut c, setr.x + 10, setr.y + 10, 5_000);
-        assert_eq!(c.active_popover(), None);
-        assert_eq!(act.launch_app.as_deref(), Some("settings:audio"));
     }
 
     #[test]
@@ -5867,18 +3947,21 @@ mod tests {
         assert!(c.window(w1).unwrap().pending_close);
         assert!(c.drain_surface_events().iter().any(|(id, e)| *id == w1 && *e == UiEvent::Close));
 
-        // Standalone Super tap toggles Command Prism.
-        assert!(!c.is_prism_open());
+        // Standalone Super tap queues ShellHotkey::CommandPrism for the separate shell process.
         c.handle_key(hid::KEY_LSUPER, true, 7_000);
-        c.handle_key(hid::KEY_LSUPER, false, 7_100);
-        assert!(c.is_prism_open());
-        c.handle_key(hid::KEY_ESC, true, 7_200);
-        assert!(!c.is_prism_open());
+        assert_eq!(c.handle_key(hid::KEY_LSUPER, false, 7_100), ShellHotkey::CommandPrism);
+        assert_eq!(c.take_hotkey(), ShellHotkey::CommandPrism);
+        assert_eq!(c.take_hotkey(), ShellHotkey::None);
     }
 
     #[test]
-    fn keyboard_shortcuts_tiling_prism_shield_lock_and_mru_focus_cycle() {
+    fn keyboard_shortcuts_tiling_hotkeys_and_mru_focus_cycle() {
         let mut c = test_core();
+        // Register a bottom panel reserving 80 px (matching the desktop Dock panel).
+        let panel = c.create_panel(Anchor::Bottom, 80, 960, 76).unwrap();
+        attach_configured(&mut c, panel);
+        c.show_surface(panel, &[]);
+
         let w1 = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 500, 360).unwrap();
         attach_configured(&mut c, w1);
         c.show_surface(w1, &[]);
@@ -5890,7 +3973,7 @@ mod tests {
         c.show_surface(w3, &[]);
         assert_eq!(c.focused_window_id(), Some(w3));
 
-        // Super+Left / Super+Right / Super+Up / Super+Down tile respecting dock reserve (800 - 80 = 720).
+        // Super+Left / Super+Right / Super+Up / Super+Down tile respecting panel exclusive zone (800 - 80 = 720).
         c.handle_key(hid::KEY_LSUPER, true, 1_000);
         c.handle_key(hid::KEY_LEFT, true, 1_000);
         assert_eq!(c.window(w3).unwrap().tile, Tile::Left);
@@ -5918,66 +4001,30 @@ mod tests {
         assert_eq!(c.focused_window_id(), Some(w1));
         c.handle_key(hid::KEY_TAB, true, 7_500);
         assert_eq!(c.focused_window_id(), Some(w3));
-        // Shift+Tab reverse -> w1
         c.handle_key(hid::KEY_LSHIFT, true, 7_800);
         c.handle_key(hid::KEY_TAB, true, 7_900);
         assert_eq!(c.focused_window_id(), Some(w1));
         c.handle_key(hid::KEY_LSHIFT, false, 7_950);
         c.handle_key(hid::KEY_LALT, false, 8_000);
 
-        // Alt+Space opens Command Prism; typing "set" filters to Settings; KP_ENTER launches it.
-        c.remove_surface(w3);
+        // Alt+Space -> CommandPrism, Super+L -> Lock, Super+Shift+T -> ToggleTheme, Super+Tab -> AppSwitcher.
         c.handle_key(hid::KEY_LALT, true, 9_000);
-        c.handle_key(hid::KEY_SPACE, true, 9_000);
+        assert_eq!(c.handle_key(hid::KEY_SPACE, true, 9_000), ShellHotkey::CommandPrism);
         c.handle_key(hid::KEY_LALT, false, 9_500);
-        assert!(c.is_prism_open());
-        c.handle_key(hid::KEY_A + 18, true, 10_000); // 's'
-        c.handle_key(hid::KEY_A + 4, true, 10_100); // 'e'
-        c.handle_key(hid::KEY_A + 19, true, 10_200); // 't'
-        assert_eq!(c.prism_query(), "set");
-        let act = c.handle_key(hid::KEY_KP_ENTER, true, 10_300);
-        assert!(!c.is_prism_open());
-        assert_eq!(act.launch_app.as_deref(), Some("settings"));
-        assert_eq!(c.take_shell_action().launch_app.as_deref(), Some("settings"));
 
-        // Super+S toggles Capability Shield popover; press+release Revoke emits revoke_grant_id.
-        c.handle_key(hid::KEY_LSUPER, true, 20_000);
-        c.handle_key(hid::KEY_S, true, 20_000);
-        c.handle_key(hid::KEY_LSUPER, false, 20_100);
-        assert!(c.is_cap_popover_open());
+        c.handle_key(hid::KEY_LSUPER, true, 10_000);
+        assert_eq!(c.handle_key(hid::KEY_L, true, 10_000), ShellHotkey::Lock);
+        c.handle_key(hid::KEY_LSHIFT, true, 10_500);
+        assert_eq!(c.handle_key(hid::KEY_T, true, 10_500), ShellHotkey::ToggleTheme);
+        c.handle_key(hid::KEY_LSHIFT, false, 10_600);
+        assert_eq!(c.handle_key(hid::KEY_TAB, true, 11_000), ShellHotkey::AppSwitcher);
+        c.handle_key(hid::KEY_LSUPER, false, 11_100);
 
-        let mut fb = vec![0u32; 1280 * 800];
-        let _ = c.compose_output(0, &mut fb, 1280, true, |_, _, _, _| false);
-        assert!(!c.last_popover_hits.revoke_buttons.is_empty());
-        let (gid, btn_rect) = c.last_popover_hits.revoke_buttons[0];
-        assert_eq!(gid, 42);
-        let rev_act = click_left(&mut c, btn_rect.x + 10, btn_rect.y + 10, 21_000);
-        assert_eq!(rev_act.revoke_grant_id, Some(42));
-        assert_eq!(c.take_shell_action().revoke_grant_id, Some(42));
-
-        // Super+L queues lock_requested.
-        c.handle_key(hid::KEY_LSUPER, true, 30_000);
-        c.handle_key(hid::KEY_L, true, 30_000);
-        c.handle_key(hid::KEY_LSUPER, false, 30_100);
-        assert!(c.take_shell_action().lock_requested);
-    }
-
-    #[test]
-    fn fifo_shell_action_queue_never_overwrites_rapid_actions() {
-        let mut c = test_core();
-        c.queue_shell_action(ShellAction { revoke_grant_id: Some(10), ..Default::default() });
-        c.queue_shell_action(ShellAction { revoke_grant_id: Some(20), ..Default::default() });
-        c.queue_shell_action(ShellAction { launch_app: Some(String::from("terminal")), ..Default::default() });
-        c.queue_shell_action(ShellAction { launch_app: Some(String::from("files")), ..Default::default() });
-
-        let a1 = c.take_shell_action();
-        let a2 = c.take_shell_action();
-        let a3 = c.take_shell_action();
-        assert_eq!(a1.revoke_grant_id, Some(10));
-        assert_eq!(a2.revoke_grant_id, Some(20));
-        assert_eq!(a2.launch_app.as_deref(), Some("terminal"));
-        assert_eq!(a3.launch_app.as_deref(), Some("files"));
-        assert!(c.take_shell_action().is_empty());
+        assert_eq!(c.take_hotkey(), ShellHotkey::CommandPrism);
+        assert_eq!(c.take_hotkey(), ShellHotkey::Lock);
+        assert_eq!(c.take_hotkey(), ShellHotkey::ToggleTheme);
+        assert_eq!(c.take_hotkey(), ShellHotkey::AppSwitcher);
+        assert_eq!(c.take_hotkey(), ShellHotkey::None);
     }
 
     #[test]
@@ -6083,11 +4130,6 @@ mod tests {
 
             let nodes = c.a11y_tree().nodes();
             assert!(nodes.iter().any(|n| n.role == Role::Window && n.name == "Terminal"));
-            assert!(nodes.iter().any(|n| n.role == Role::Dock && n.name == "Telemetry Rail"));
-            assert!(nodes.iter().any(|n| n.name == "Clock" && n.value.contains("3:45")));
-            assert!(nodes.iter().any(|n| n.name == "Network" && n.value.contains("2.5G")));
-            assert!(nodes.iter().any(|n| n.name == "Audio" && n.value == "65%"));
-            assert!(nodes.iter().any(|n| n.name == "Active Capabilities" && n.value.contains("2 grants")));
 
             fnv1a_bgra(&fb)
         };
@@ -6182,78 +4224,50 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_pkgstore_apps_appear_in_prism_dock_and_a11y_and_bound_untrusted_input() {
+    fn phase5_v8_keymap_typed_clipboard_dnd_ime_and_reduce_transparency() {
         let mut c = test_core();
+        let w1 = c.create_surface("App1", "app1", SurfaceRole::Normal, 500, 340).unwrap();
+        attach_configured(&mut c, w1);
+        c.show_surface(w1, &[]);
+        let w2 = c.create_surface("App2", "app2", SurfaceRole::Normal, 500, 340).unwrap();
+        attach_configured(&mut c, w2);
+        c.show_surface(w2, &[]);
+        assert_eq!(c.focused_window_id(), Some(w2));
+        assert!(c.take_windows_changed());
 
-        // Untrusted input validation: reserved IDs, invalid IDs, duplicates, and >MAX_INSTALLED_APPS
-        // entries are cleanly filtered/bounded without panic.
-        let mut batch = vec![
-            OwnedInstalledApp { app_id: String::from("terminal"), name: String::from("Fake Term"), version: String::from("9") },
-            OwnedInstalledApp { app_id: String::from("../evil"), name: String::from("Evil"), version: String::from("1") },
-            OwnedInstalledApp { app_id: String::from("notepad"), name: String::from("Silica Notepad"), version: String::from("0.2.0") },
-            OwnedInstalledApp { app_id: String::from("notepad"), name: String::from("Duplicate"), version: String::from("0.3.0") },
-            OwnedInstalledApp { app_id: String::from("servo"), name: String::from("Servo"), version: String::from("0.9.0") },
-        ];
-        for i in 0..40 {
-            batch.push(OwnedInstalledApp { app_id: format!("app-{i}"), name: format!("App {i}"), version: String::from("1.0") });
-        }
-        c.set_installed_apps(batch);
-        assert_eq!(c.installed_apps().len(), MAX_INSTALLED_APPS);
-        assert_eq!(c.installed_apps()[0].app_id, "notepad");
-        assert_eq!(c.installed_apps()[1].app_id, "servo");
-        assert!(!c.installed_apps().iter().any(|a| a.app_id == "terminal" || a.app_id == "../evil"));
+        // Keyboard layout switching (German QWERTZ swaps Y and Z).
+        c.set_keyboard_layout("de");
+        let _ = c.drain_surface_events();
+        c.handle_key(hid::KEY_Z, true, 1_000);
+        let evs = c.drain_surface_events();
+        assert!(evs.iter().any(|(id, e)| *id == w2 && matches!(e, UiEvent::Key { ch, .. } if *ch == 'y' as u32)));
 
-        // Trim to 2 installed apps and test Command Prism search + launch.
-        c.set_installed_apps(vec![
-            OwnedInstalledApp { app_id: String::from("notepad"), name: String::from("Silica Notepad"), version: String::from("0.2.0") },
-            OwnedInstalledApp { app_id: String::from("servo"), name: String::from("Servo"), version: String::from("0.9.0") },
-        ]);
-        c.handle_key(hid::KEY_LALT, true, 1_000);
-        c.handle_key(hid::KEY_SPACE, true, 1_000);
-        c.handle_key(hid::KEY_LALT, false, 1_100);
-        assert!(c.is_prism_open());
-        c.handle_key(hid::KEY_A + 13, true, 1_200); // 'n'
-        c.handle_key(hid::KEY_A + 14, true, 1_300); // 'o'
-        c.handle_key(hid::KEY_A + 19, true, 1_400); // 't'
-        assert_eq!(c.prism_query(), "not");
-        let act = c.handle_key(hid::KEY_ENTER, true, 1_500);
-        assert_eq!(act.launch_app.as_deref(), Some("notepad"));
+        // Focus-gated typed clipboard offer & read.
+        assert_eq!(c.clipboard_offer(w1, vec![String::from("text/plain")], b"hijack".to_vec()), Err(SurfaceError::Denied));
+        c.clipboard_offer(w2, vec![String::from("text/uri-list"), String::from("text/plain")], b"file:///home/a".to_vec()).unwrap();
+        assert_eq!(c.clipboard_types(w2).unwrap(), &["text/uri-list", "text/plain"]);
+        assert_eq!(c.clipboard_read(w2, "text/uri-list").unwrap(), b"file:///home/a");
+        assert_eq!(c.clipboard_read(w1, "text/uri-list"), Err(SurfaceError::Denied));
 
-        // Dock & A11y expose dynamic installed apps without any hardcoded browser slot.
-        let mut fb = vec![0u32; 1280 * 800];
-        let _ = c.compose_output(0, &mut fb, 1280, false, |_, _, _, _| false);
-        let nodes = c.a11y_tree().nodes();
-        let servo_node = nodes
-            .iter()
-            .find(|n| n.role == Role::Button && n.name == "Servo" && n.value == "Installed")
-            .expect("Servo dynamic dock button must be present in A11y tree");
-        let servo_id = servo_node.id;
-        let a11y_act = c.perform_a11y_action(servo_id, A11yAction::Activate, 2_000).unwrap();
-        assert_eq!(a11y_act.launch_app.as_deref(), Some("servo"));
+        // IME text-input state stored per window.
+        c.set_text_input(w2, true, 40, 80, 18, "hello").unwrap();
+        assert!(c.window(w2).unwrap().text_input.enabled);
+        assert_eq!(c.window(w2).unwrap().text_input.surrounding, "hello");
 
-        // Once running, clicking the Dock tile minimizes and restores the dynamic app window.
-        let ws = c.create_surface("Servo", "servo", SurfaceRole::Normal, 800, 560).unwrap();
-        attach_configured(&mut c, ws);
-        c.show_surface(ws, &[]);
-        assert_eq!(c.focused_window_id(), Some(ws));
-        let dl = c.primary_dock_layout().unwrap();
-        assert_eq!(dl.extra_count, 2);
-        let r = dl.extra_apps[1];
-        let _ = click_left(&mut c, r.x + (r.w as i32) / 2, r.y + (r.h as i32) / 2, 3_000);
-        assert_eq!(c.window(ws).unwrap().tile, Tile::Minimized);
-        let _ = click_left(&mut c, r.x + (r.w as i32) / 2, r.y + (r.h as i32) / 2, 4_000);
-        assert_eq!(c.window(ws).unwrap().tile, Tile::Floating);
-        assert_eq!(c.focused_window_id(), Some(ws));
+        // Reduce transparency toggles and marks outputs dirty.
+        c.set_reduce_transparency(true);
+        assert!(c.reduce_transparency());
+        assert!(c.any_dirty());
     }
 
     #[test]
-    fn set_installed_apps_rejects_surface_only_caller_at_dispatch_scoped() {
+    fn shell_scoped_v8_calls_reject_surface_only_caller_at_dispatch_scoped() {
         use silica_idl_rt::{Array, Caller, CapList, Header, NoCap, Status, encode_request};
         use silica_protocols::ui::compositor::{
-            self as comp_proto, AppGrantReply, CapGrantInfo, CaptureFrameReply, CreateWindowReply, DisplaysReply, Error as CompError,
-            InjectInputReply, InstalledAppInfo, OpenA11yReply, PollAudioActionReply, PollShellActionReply, SetInstalledAppsReply,
-            SetInstalledAppsRequest, SetLockedReply, SetTelemetryReply, SetThemeReply, SettledReply, SettledRequest, Stats as WireStats,
-            StatsReply, Telemetry as WireTelemetry, Theme as WireTheme, WatchSettledReply,
+            self as comp_proto, AppGrantReply, CaptureFrameReply, ControlWindowReply, ControlWindowRequest, CreateWindowReply,
+            DisplaysReply, Error as CompError, InjectInputReply, OpenA11yReply, PollHotkeyReply, SetKeyboardLayoutReply, SetLockedReply,
+            SetReduceTransparencyReply, SetThemeReply, SettledReply, SettledRequest, Stats as WireStats, StatsReply, Theme as WireTheme,
+            WatchSettledReply, WatchWindowsReply, WindowsReply,
         };
 
         struct DummyServer {
@@ -6284,13 +4298,6 @@ mod tests {
             fn set_theme(&mut self, _theme: WireTheme) -> Result<SetThemeReply, CompError> {
                 Ok(SetThemeReply {})
             }
-            fn set_telemetry<'a>(
-                &'a mut self,
-                _telemetry: WireTelemetry<'a>,
-                _grants: Array<'a, CapGrantInfo<'a>>,
-            ) -> Result<SetTelemetryReply, CompError> {
-                Ok(SetTelemetryReply {})
-            }
             fn set_locked(&mut self, _locked: bool) -> Result<SetLockedReply, CompError> {
                 Ok(SetLockedReply {})
             }
@@ -6313,18 +4320,8 @@ mod tests {
             fn open_a11y(&mut self) -> Result<OpenA11yReply<NoCap>, CompError> {
                 Err(CompError::Unsupported)
             }
-            fn poll_shell_action<'a>(&'a mut self, _events: Option<NoCap>) -> PollShellActionReply<'a> {
-                PollShellActionReply { launch_app: "", revoke_grant_id: 0, lock_requested: false, toggle_theme: false }
-            }
             fn inject_input(&mut self, _kind: u32, _code: u32, _a: i32, _b: i32) -> Result<InjectInputReply, CompError> {
                 Ok(InjectInputReply {})
-            }
-            fn poll_audio_action(&mut self) -> PollAudioActionReply {
-                PollAudioActionReply { volume_pct: u32::MAX, mute_action: 0 }
-            }
-            fn set_installed_apps<'a>(&'a mut self, _apps: Array<'a, InstalledAppInfo<'a>>) -> Result<SetInstalledAppsReply, CompError> {
-                self.called += 1;
-                Ok(SetInstalledAppsReply {})
             }
             fn settled(&mut self) -> SettledReply {
                 self.called += 1;
@@ -6362,19 +4359,36 @@ mod tests {
             fn set_accent(&mut self, _accent: u32) -> Result<comp_proto::SetAccentReply, CompError> {
                 Ok(comp_proto::SetAccentReply {})
             }
+            fn windows<'a>(&'a mut self) -> WindowsReply<'a> {
+                WindowsReply { windows: Array::new(&[]) }
+            }
+            fn watch_windows(&mut self, _note: NoCap) -> Result<WatchWindowsReply, CompError> {
+                Ok(WatchWindowsReply {})
+            }
+            fn control_window(&mut self, _surface_id: u32, _action: WindowAction) -> Result<ControlWindowReply, CompError> {
+                self.called += 1;
+                Ok(ControlWindowReply {})
+            }
+            fn set_keyboard_layout<'a>(&'a mut self, _layout_id: &'a str) -> Result<SetKeyboardLayoutReply, CompError> {
+                Ok(SetKeyboardLayoutReply {})
+            }
+            fn poll_hotkey(&mut self, _note: Option<NoCap>) -> PollHotkeyReply {
+                PollHotkeyReply { hotkey: ShellHotkey::None }
+            }
+            fn set_reduce_transparency(&mut self, _enabled: bool) -> Result<SetReduceTransparencyReply, CompError> {
+                Ok(SetReduceTransparencyReply {})
+            }
         }
 
-        // Encode a valid `SetInstalledAppsRequest` wire message.
-        let entry = InstalledAppInfo { app_id: "notepad", name: "Notepad", version: "0.2.0" };
-        let req = SetInstalledAppsRequest { apps: Array::new(core::slice::from_ref(&entry)) };
-        let mut req_buf = [0u8; 512];
+        let req = ControlWindowRequest { surface_id: 1, action: WindowAction::Close };
+        let mut req_buf = [0u8; 256];
         let mut req_caps = CapList::<NoCap>::new();
-        let req_len = encode_request(&mut req_buf, &mut req_caps, SetInstalledAppsRequest::ORDINAL, comp_proto::VERSION, req).unwrap();
+        let req_len = encode_request(&mut req_buf, &mut req_caps, ControlWindowRequest::ORDINAL, comp_proto::VERSION, req).unwrap();
 
         let mut srv = DummyServer { called: 0 };
         let mut reply_buf = [0u8; 256];
 
-        // Attack: a `surface`-only client attempts `set_installed_apps` -> must fail closed.
+        // Attack: a `surface`-only client attempts `control_window` -> must fail closed.
         let mut reply_caps = CapList::<NoCap>::new();
         let n = comp_proto::dispatch_scoped(
             &mut srv,
@@ -6384,11 +4398,10 @@ mod tests {
             &mut reply_buf[..],
             &mut reply_caps,
         );
-        let hdr = Header::decode(&reply_buf[..n]).expect("reply header");
-        assert_eq!(hdr.status, Status::PermissionDenied);
-        assert_eq!(srv.called, 0, "surface-only caller must never reach set_installed_apps");
+        assert_eq!(Header::decode(&reply_buf[..n]).expect("reply header").status, Status::PermissionDenied);
+        assert_eq!(srv.called, 0, "surface-only caller must never reach control_window");
 
-        // Authorized: a `shell`-scoped caller (sessiond) succeeds.
+        // Authorized: a `shell`-scoped caller succeeds.
         let mut reply_caps = CapList::<NoCap>::new();
         let n = comp_proto::dispatch_scoped(
             &mut srv,
@@ -6398,12 +4411,9 @@ mod tests {
             &mut reply_buf[..],
             &mut reply_caps,
         );
-        let hdr = Header::decode(&reply_buf[..n]).expect("reply header");
-        assert_eq!(hdr.status, Status::Ok);
+        assert_eq!(Header::decode(&reply_buf[..n]).expect("reply header").status, Status::Ok);
         assert_eq!(srv.called, 1);
 
-        // Whether the desktop has settled is the shell's to ask: a `surface`-only
-        // client cannot learn when other apps redraw.
         let req_len = encode_request(&mut req_buf, &mut req_caps, SettledRequest::ORDINAL, comp_proto::VERSION, SettledRequest {}).unwrap();
         let mut reply_caps = CapList::<NoCap>::new();
         let n = comp_proto::dispatch_scoped(

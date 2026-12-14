@@ -15,7 +15,7 @@ needs = [
     "silica.system.Manager:observe+control",
     "silica.device.Manager:port",
 ]
-controls = ["compositor", "audiod", "sessiond"]
+controls = ["compositor", "audiod", "sessiond", "shelld"]
 # 2^25 bytes (32 MiB): a golden shot of a 1080p output holds the captured
 # frame (8 MiB), its pixels (8 MiB) and the PNG rows being compressed (6 MiB).
 memory = 25

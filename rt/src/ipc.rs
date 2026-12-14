@@ -658,13 +658,19 @@ pub trait Events {
 /// ends (the program exits with status -3) only when the endpoint or the
 /// notification is taken away.
 pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events) -> ! {
+    serve_events_until(endpoint, notification, handler, |_| false);
+    crate::exit(-3)
+}
+
+/// Like [`serve_events`], but returns cleanly when `done(handler)` becomes
+/// `true` after handling a call, signal batch, or timer. Used by services that
+/// serve lightweight endpoints while waiting for a device or transition (such
+/// as `netd` answering `inspect`/`get_config`/`set_config` before a NIC arrives).
+pub fn serve_events_until<H: Events>(endpoint: Cap, notification: Cap, handler: &mut H, mut done: impl FnMut(&H) -> bool) {
     let buf = buffer();
     let mut request = [0u8; MAX_MESSAGE];
     let wait = |d: Option<u64>| d.map_or(Wait::Forever, Wait::Until);
     crate::serving();
-    // The wait, with the handler's wake-up of a peer given first. A peer
-    // that is gone (its notification with it) is not this loop's failure:
-    // the wait goes ahead without the wake-up.
     let wake_and_wait = |handler: &mut dyn FnMut() -> (Option<Cap>, Option<u64>)| {
         refill_accept(&buf);
         let (wake, deadline) = handler();
@@ -676,6 +682,9 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
             },
         }
     };
+    if done(handler) {
+        return;
+    }
     refill_accept(&buf);
     let mut next = sys::recv_listening(endpoint, notification, wait(handler.deadline()));
     loop {
@@ -683,6 +692,9 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
             Ok(m) => m,
             Err(Error::Timeout) => {
                 handler.timer();
+                if done(handler) {
+                    return;
+                }
                 next = wake_and_wait(&mut || (handler.take_wake(), handler.deadline()));
                 continue;
             }
@@ -690,6 +702,9 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
         };
         if let Some(signals) = m.signals() {
             handler.signals(signals);
+            if done(handler) {
+                return;
+            }
             next = wake_and_wait(&mut || (handler.take_wake(), handler.deadline()));
             continue;
         }
@@ -697,17 +712,17 @@ pub fn serve_events(endpoint: Cap, notification: Cap, handler: &mut impl Events)
         let n = dispatch(&buf, &m, &mut request, &mut InPlace(buf), &mut reply_caps, |req, caps, out, rc| {
             handler.call(m.badge, req, caps, out, rc)
         });
-        // The reply is in the buffer, and stays there through what is done
-        // before it is sent: a signal delivers no message, and the
-        // capabilities it names are in the buffer's capability area.
         let words = in_place(&buf, n);
         if let Some(w) = handler.take_wake() {
             let _ = sys::signal(w);
         }
         let (slots, sent) = give(&buf, &mut reply_caps);
+        if done(handler) {
+            let _ = sys::reply(info(n, sent), words);
+            given(&buf, slots, sent);
+            return;
+        }
         refill_accept(&buf);
-        // A receive with a deadline does not fit beside a reply in one
-        // system call: with a deadline pending, two.
         next = match handler.deadline() {
             None => sys::reply_recv_listening(endpoint, notification, info(n, sent), words),
             Some(t) => {

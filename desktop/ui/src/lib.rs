@@ -21,6 +21,7 @@ pub mod gamma;
 pub mod grapheme;
 pub mod icons;
 mod icons_data;
+pub mod keymap;
 pub mod keys;
 pub mod kit;
 pub mod l10n;
@@ -28,6 +29,8 @@ pub mod linebreak;
 mod math;
 pub use silica_png as png;
 pub mod tokens;
+pub mod tz;
+mod tzdata;
 pub mod widgets;
 
 #[cfg(test)]

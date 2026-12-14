@@ -15,7 +15,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_idl_rt::{Array, CallError, TransportError};
-use silica_protocols::ui::compositor::{self, SurfaceRole};
+use silica_protocols::ui::compositor::{self, Anchor, SurfaceRole};
 use silica_protocols::ui::events::{
     CONFIGURE_CLOSED, CONFIGURE_DARK, CONFIGURE_FOCUSED, EVENT_RING_VERSION, RECORD_SIZE, STATE_SLOT_OFFSET, STATE_SLOT_WORDS,
     SurfaceState, UiEvent, configure_tile,
@@ -273,12 +273,37 @@ struct Conn<P: Platform> {
     last_a11y_gen: u64,
 }
 
+/// Creation path for a [`Surface`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceKind {
+    /// Regular, overlay, or login window (`Compositor::create_window`).
+    Window,
+    /// Edge-anchored panel surface with an exclusive zone (`Compositor::create_panel`).
+    Panel {
+        /// Screen edge the panel is anchored to.
+        anchor: Anchor,
+        /// Logical pixel depth reserved from normal window work areas.
+        exclusive_zone: u32,
+    },
+    /// Transient popup anchored to a parent surface (`Compositor::create_popup`).
+    Popup {
+        /// Compositor-assigned surface id of the parent surface.
+        parent_surface_id: u32,
+        /// X offset in parent-local logical pixels.
+        anchor_x: i32,
+        /// Y offset in parent-local logical pixels.
+        anchor_y: i32,
+    },
+}
+
 /// One `silica.ui.Surface`, its lent frames, and the state the compositor
 /// last configured.
 pub struct Surface<P: Platform> {
     compositor: compositor::Client<P::Chan, P::Handle>,
     make_surface_channel: fn(P::Handle) -> P::Chan,
     event_signal: u64,
+    kind: SurfaceKind,
+    surface_id: u32,
     spec: SurfaceSpec,
     drag_regions: Vec<WireRect>,
     control_regions: Vec<WireRect>,
@@ -323,6 +348,8 @@ impl<P: Platform> Surface<P> {
             compositor,
             make_surface_channel,
             event_signal: SIG_SURFACE_EVENTS,
+            kind: SurfaceKind::Window,
+            surface_id: 0,
             spec,
             drag_regions: Vec::new(),
             control_regions: Vec::new(),
@@ -349,6 +376,17 @@ impl<P: Platform> Surface<P> {
     /// (default [`SIG_SURFACE_EVENTS`]). Must be set before [`Surface::connect`].
     pub const fn set_event_signal(&mut self, bit: u64) {
         self.event_signal = bit;
+    }
+
+    /// Configure this surface as a `SurfaceRole::Panel` (`Compositor::create_panel`)
+    /// or `SurfaceRole::Popup` (`Compositor::create_popup`) before calling [`Surface::connect`].
+    pub const fn set_kind(&mut self, kind: SurfaceKind) {
+        self.kind = kind;
+    }
+
+    /// Compositor-assigned surface id (`0` when disconnected or created via `create_window`).
+    pub const fn surface_id(&self) -> u32 {
+        self.surface_id
     }
 
     /// A surface on the compositor capability `cap` (no call time limit).
@@ -490,14 +528,40 @@ impl<P: Platform> Surface<P> {
         let Some(event_ring_mem) = P::shared(12) else { return false };
         let Some(ring_cap) = P::lend_shared(&event_ring_mem) else { return false };
         let Some(ev_note) = P::derive(P::events(), Grant::Signal, self.event_signal) else { return false };
-        let created = match self.compositor.create_window(title, role, w, h, min_w, min_h, ring_cap, ev_note, EVENT_RING_VERSION) {
-            Ok(c) => c,
-            Err(e) => {
-                self.lost = Some(if matches!(e, CallError::Transport(TransportError::Revoked)) { Lost::Revoked } else { Lost::PeerGone });
-                return false;
+        let (created_surface, created_id) = match self.kind {
+            SurfaceKind::Window => {
+                match self.compositor.create_window(title, role, w, h, min_w, min_h, ring_cap, ev_note, EVENT_RING_VERSION) {
+                    Ok(c) => (c.surface, c.surface_id),
+                    Err(e) => {
+                        self.lost =
+                            Some(if matches!(e, CallError::Transport(TransportError::Revoked)) { Lost::Revoked } else { Lost::PeerGone });
+                        return false;
+                    }
+                }
+            }
+            SurfaceKind::Panel { anchor, exclusive_zone } => {
+                match self.compositor.create_panel(anchor, exclusive_zone, w, h, ring_cap, ev_note, EVENT_RING_VERSION) {
+                    Ok(c) => (c.surface, c.surface_id),
+                    Err(e) => {
+                        self.lost =
+                            Some(if matches!(e, CallError::Transport(TransportError::Revoked)) { Lost::Revoked } else { Lost::PeerGone });
+                        return false;
+                    }
+                }
+            }
+            SurfaceKind::Popup { parent_surface_id, anchor_x, anchor_y } => {
+                match self.compositor.create_popup(parent_surface_id, anchor_x, anchor_y, w, h, ring_cap, ev_note, EVENT_RING_VERSION) {
+                    Ok(c) => (c.surface, c.surface_id),
+                    Err(e) => {
+                        self.lost =
+                            Some(if matches!(e, CallError::Transport(TransportError::Revoked)) { Lost::Revoked } else { Lost::PeerGone });
+                        return false;
+                    }
+                }
             }
         };
-        let mut surf = surface::Client::<P::Chan, P::Handle>::from((self.make_surface_channel)(created.surface));
+        self.surface_id = created_id;
+        let mut surf = surface::Client::<P::Chan, P::Handle>::from((self.make_surface_channel)(created_surface));
         let ring_region = P::region(&event_ring_mem);
         let Some(mut events) = ring::Consumer::<RECORD_SIZE>::new(ring_region, UI_EVENT_RING_CAP) else { return false };
         let Some(state_slot) = SeqSlotReader::<STATE_SLOT_WORDS>::new(ring_region, STATE_SLOT_OFFSET) else { return false };

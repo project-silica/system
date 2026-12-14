@@ -1,0 +1,325 @@
+//! Silica Glass Desktop Shell (`shelld`) — pure `#![no_std]` library modules.
+//!
+//! Renders the floating Dock (`SurfaceRole::Panel`), Dock popovers (`SurfaceRole::Popup`),
+//! Command Prism & `Super+Tab` Switcher (`SurfaceRole::Overlay`), Notification banners,
+//! and the Lock / Login screen (`SurfaceRole::Login`) completely outside the compositor.
+
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod dock;
+pub mod login;
+pub mod model;
+pub mod notifications;
+pub mod popovers;
+pub mod prism;
+pub mod switcher;
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec;
+    use std::path::PathBuf;
+
+    use silica_ui::font::GlyphAtlas;
+    use silica_ui::gamma::Canvas;
+    use silica_ui::kit::KitRuntime;
+    use silica_ui::tokens::{AccentColor, Theme, ThemeKind};
+
+    use crate::dock::{DOCK_SURFACE_H, DockView};
+    use crate::login::LoginView;
+    use crate::model::{
+        AudioOutput, AudioSnapshot, HomeFileEntry, NetSnapshot, OverlayKind, PopoverKind, ShellApp, ShellGrant, ShellModel, ShellNotif,
+        ShellWindow,
+    };
+    use crate::notifications::{BANNER_SIZE, build_banner_view};
+    use crate::popovers::{build_popover_view, popover_size};
+    use crate::prism::{PRISM_SIZE, build_prism_view};
+    use crate::switcher::{build_switcher_view, switcher_size};
+
+    fn sample_model(dark: bool) -> ShellModel {
+        let mut m = ShellModel::new();
+        m.locked = false;
+        m.configured = true;
+        m.user = String::from("ada");
+        m.tpm_verified = true;
+        m.prefs.dark_theme = dark;
+        m.prefs.accent = 0;
+        m.prefs.timezone = String::from("America/New_York");
+        m.wall_secs = Some(1_776_264_000); // 2026-04-15 14:40:00 UTC -> 10:40 EDT
+        m.apps = vec![
+            ShellApp {
+                app_id: String::from("files"),
+                name: String::from("Files"),
+                description: String::from("Browse folders and open documents"),
+                version: String::from("1.0.0"),
+                running: true,
+                restarts: 0,
+            },
+            ShellApp {
+                app_id: String::from("settings"),
+                name: String::from("Settings"),
+                description: String::from("Configure appearance, display, sound, and privacy"),
+                version: String::from("1.0.0"),
+                running: false,
+                restarts: 0,
+            },
+            ShellApp {
+                app_id: String::from("terminal"),
+                name: String::from("Terminal"),
+                description: String::from("Native command console"),
+                version: String::from("1.0.0"),
+                running: true,
+                restarts: 0,
+            },
+            ShellApp {
+                app_id: String::from("browser"),
+                name: String::from("Browser"),
+                description: String::from("Silica Servo web browser"),
+                version: String::from("1.0.0"),
+                running: false,
+                restarts: 0,
+            },
+            ShellApp {
+                app_id: String::from("text"),
+                name: String::from("Text"),
+                description: String::from("Plain-text notes and editor"),
+                version: String::from("1.0.0"),
+                running: false,
+                restarts: 0,
+            },
+        ];
+        m.windows = vec![
+            ShellWindow {
+                surface_id: 10,
+                app_id: String::from("files"),
+                title: String::from("Home — Files"),
+                focused: true,
+                minimized: false,
+            },
+            ShellWindow {
+                surface_id: 11,
+                app_id: String::from("terminal"),
+                title: String::from("Terminal"),
+                focused: false,
+                minimized: false,
+            },
+        ];
+        m.grants = vec![
+            ShellGrant {
+                grant_id: 1,
+                app_id: String::from("files"),
+                app_name: String::from("Files"),
+                scope_label: String::from("Home directory (read-write)"),
+            },
+            ShellGrant {
+                grant_id: 2,
+                app_id: String::from("browser"),
+                app_name: String::from("Browser"),
+                scope_label: String::from("Network (TCP + DNS)"),
+            },
+            ShellGrant {
+                grant_id: 3,
+                app_id: String::from("terminal"),
+                app_name: String::from("Terminal"),
+                scope_label: String::from("Console session"),
+            },
+        ];
+        m.notifications = vec![ShellNotif {
+            id: 1,
+            app_id: String::from("files"),
+            title: String::from("Archive Ready"),
+            body: String::from("Backup saved to Documents/backup.tar."),
+            actions: vec![String::from("Open")],
+            timestamp_s: 1_776_263_940,
+            read: false,
+        }];
+        m.audio = AudioSnapshot {
+            volume_pct: 72,
+            muted: false,
+            outputs: vec![
+                AudioOutput { id: 1, name: String::from("Built-in Speakers"), active: true },
+                AudioOutput { id: 2, name: String::from("HDMI Display Audio"), active: false },
+            ],
+        };
+        m.net = NetSnapshot {
+            ipv4: u32::from_be_bytes([10, 0, 2, 15]),
+            prefix: 24,
+            router: u32::from_be_bytes([10, 0, 2, 2]),
+            active_conns: 3,
+        };
+        m.home_files = vec![
+            HomeFileEntry { name: String::from("Notes.txt"), rel_path: String::from("Documents/Notes.txt"), is_dir: false },
+            HomeFileEntry { name: String::from("Wallpaper.png"), rel_path: String::from("Pictures/Wallpaper.png"), is_dir: false },
+        ];
+        m
+    }
+
+    fn theme_for(dark: bool) -> Theme {
+        let kind = if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
+        Theme::with_accent(kind, AccentColor::from_u8(0))
+    }
+
+    fn write_or_verify_golden(name: &str, w: u32, h: u32, bgra: &[u32]) {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("goldens");
+        std::fs::create_dir_all(&dir).expect("create goldens dir");
+        let path = dir.join(format!("{name}.png"));
+        let encoded = silica_png::encode_bgra_png(w, h, bgra);
+        let update = std::env::var("SILICA_UPDATE_GOLDENS").as_deref() == Ok("1");
+        if update || !path.exists() {
+            std::fs::write(&path, &encoded).expect("write golden");
+        } else {
+            let existing = std::fs::read(&path).expect("read golden");
+            assert_eq!(existing, encoded, "golden mismatch for {name} (re-run with SILICA_UPDATE_GOLDENS=1 to update)");
+        }
+    }
+
+    #[test]
+    fn dock_overflow_handles_twenty_apps_without_dropping() {
+        let mut m = sample_model(false);
+        for i in 0..15 {
+            m.apps.push(ShellApp {
+                app_id: format!("thirdparty-{i}"),
+                name: format!("App {i}"),
+                description: String::from("Installed package"),
+                version: String::from("1.0"),
+                running: i % 3 == 0,
+                restarts: 0,
+            });
+        }
+        let slots = m.dock_apps();
+        assert_eq!(slots.len(), 20, "all 20 apps must appear in the Dock with zero drops");
+
+        let mut dock = DockView::default();
+        let mut atlas = GlyphAtlas::new();
+        let th = theme_for(false);
+        let mut buf = vec![0u32; (1280 * DOCK_SURFACE_H) as usize];
+        let mut canvas = Canvas::new(&mut buf, 1280, DOCK_SURFACE_H, 1280);
+        dock.render(&mut canvas, &mut atlas, &th, &m, true);
+
+        assert_eq!(dock.layout.apps.len(), 20);
+        assert!(dock.layout.icon_size <= 40, "icons must shrink gracefully when 20 apps fill the dock (got {})", dock.layout.icon_size);
+        assert!(dock.layout.icon_size >= 32, "icons must not shrink below 32 px");
+        assert!(dock.layout.pill.w <= 1280 - 24, "dock pill must stay inside screen bounds");
+    }
+
+    #[test]
+    fn prism_deduplicates_apps_and_groups() {
+        let mut m = sample_model(false);
+        // Inject a duplicate app entry to verify strict deduplication.
+        let dup = m.apps[0].clone();
+        m.apps.push(dup);
+        let results = m.prism_results();
+        let files_count = results.iter().filter(|r| r.group == "Applications" && r.title == "Files").count();
+        assert_eq!(files_count, 1, "duplicate apps must never appear twice in Command Prism");
+
+        // Verify query matches across Settings and Files.
+        m.prism_query = String::from("notes");
+        let file_results = m.prism_results();
+        assert!(file_results.iter().any(|r| r.group == "Files" && r.title == "Notes.txt"));
+
+        m.prism_query = String::from("timezone");
+        let tz_results = m.prism_results();
+        assert!(tz_results.iter().any(|r| r.group == "Settings" && r.title == "Date & Time"));
+    }
+
+    #[test]
+    fn notification_banner_respects_dnd() {
+        let mut m = sample_model(false);
+        assert!(m.banner_notification().is_some());
+        m.prefs.dnd = true;
+        assert!(m.banner_notification().is_none(), "DND must suppress floating notification banners");
+    }
+
+    #[test]
+    fn render_and_verify_shell_goldens() {
+        let mut atlas = GlyphAtlas::new();
+        for (dark, suffix) in [(false, "light"), (true, "dark")] {
+            let m = sample_model(dark);
+            let th = theme_for(dark);
+            let bg = if dark { 0xFF14_1922 } else { 0xFFE6_ECF4 };
+
+            // 1. Floating Dock Panel
+            let mut dock = DockView::default();
+            let mut dock_buf = vec![bg; (1280 * DOCK_SURFACE_H) as usize];
+            {
+                let mut c = Canvas::new(&mut dock_buf, 1280, DOCK_SURFACE_H, 1280);
+                dock.render(&mut c, &mut atlas, &th, &m, true);
+            }
+            assert!(dock.a11y.nodes().iter().any(|n| n.name == "Telemetry Rail"));
+            write_or_verify_golden(&format!("shell-dock-{suffix}"), 1280, DOCK_SURFACE_H, &dock_buf);
+
+            // 2. Command Prism Overlay
+            let mut m_prism = m.clone();
+            m_prism.overlay = OverlayKind::Prism;
+            let results = m_prism.prism_results();
+            let tree = build_prism_view(&m_prism, &results);
+            let mut rt = KitRuntime::new();
+            rt.set_compositor_glass(false);
+            let (pw, ph) = PRISM_SIZE;
+            let mut pbuf = vec![bg; (pw * ph) as usize];
+            {
+                let mut c = Canvas::new(&mut pbuf, pw, ph, pw);
+                rt.render(&mut c, &mut atlas, &th, false, "Command Prism", true, &tree);
+            }
+            write_or_verify_golden(&format!("shell-prism-{suffix}"), pw, ph, &pbuf);
+
+            // 3. Control Center Popover
+            let (cw, ch) = popover_size(&PopoverKind::ControlCenter, &m);
+            let cc_tree = build_popover_view(&PopoverKind::ControlCenter, &m);
+            let mut cc_rt = KitRuntime::new();
+            cc_rt.set_compositor_glass(false);
+            let mut cbuf = vec![bg; (cw * ch) as usize];
+            {
+                let mut c = Canvas::new(&mut cbuf, cw, ch, cw);
+                cc_rt.render(&mut c, &mut atlas, &th, false, "Control Center", true, &cc_tree);
+            }
+            write_or_verify_golden(&format!("shell-control-center-{suffix}"), cw, ch, &cbuf);
+
+            // 4. Capability Shield Popover
+            let (sw, sh) = popover_size(&PopoverKind::Shield, &m);
+            let sh_tree = build_popover_view(&PopoverKind::Shield, &m);
+            let mut sh_rt = KitRuntime::new();
+            sh_rt.set_compositor_glass(false);
+            let mut sbuf = vec![bg; (sw * sh) as usize];
+            {
+                let mut c = Canvas::new(&mut sbuf, sw, sh, sw);
+                sh_rt.render(&mut c, &mut atlas, &th, false, "Capability Shield", true, &sh_tree);
+            }
+            write_or_verify_golden(&format!("shell-shield-{suffix}"), sw, sh, &sbuf);
+
+            // 5. Smoke-render Switcher, Notification Banner, and Login view (ensuring zero panics)
+            let (ww, wh) = switcher_size(&m);
+            let sw_tree = build_switcher_view(&m);
+            let mut sw_rt = KitRuntime::new();
+            sw_rt.set_compositor_glass(false);
+            let mut wbuf = vec![bg; (ww * wh) as usize];
+            {
+                let mut c = Canvas::new(&mut wbuf, ww, wh, ww);
+                sw_rt.render(&mut c, &mut atlas, &th, false, "Switch Window", true, &sw_tree);
+            }
+
+            let (bw, bh) = BANNER_SIZE;
+            let bn_tree = build_banner_view(&m.notifications[0]);
+            let mut bn_rt = KitRuntime::new();
+            bn_rt.set_compositor_glass(false);
+            let mut bbuf = vec![bg; (bw * bh) as usize];
+            {
+                let mut c = Canvas::new(&mut bbuf, bw, bh, bw);
+                bn_rt.render(&mut c, &mut atlas, &th, false, "Notification", true, &bn_tree);
+            }
+
+            let mut login = LoginView::new(&m.user);
+            let mut lbuf = vec![bg; (1280 * 720) as usize];
+            {
+                let mut c = Canvas::new(&mut lbuf, 1280, 720, 1280);
+                let (hm, _, dl) = m.formatted_clock();
+                login.render(&mut c, &mut atlas, &th, dark, true, true, &hm, &dl);
+            }
+            assert!(login.a11y.nodes().iter().any(|n| n.name == "Unlock Session"));
+        }
+    }
+}

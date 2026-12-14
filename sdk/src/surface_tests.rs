@@ -12,7 +12,7 @@ use alloc::vec;
 use core::cell::RefCell;
 use silica_idl_rt::CapList;
 use silica_idl_rt::{Capability, Inline, MAX_MESSAGE, Transport, TransportError};
-use silica_protocols::ui::compositor::{CapGrantInfo, DisplayInfo, Telemetry, Theme};
+use silica_protocols::ui::compositor::{DisplayInfo, Theme};
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::Tile;
 use silica_shm::mmio::Mmio;
@@ -287,6 +287,27 @@ impl surface::Server<MockCap> for World {
     fn clipboard_get<'a>(&'a mut self) -> Result<surface::ClipboardGetReply<'a>, surface::Error> {
         Err(surface::Error::Denied)
     }
+    fn clipboard_offer<'a>(
+        &'a mut self,
+        _: Array<'a, &'a str>,
+        _: MockCap,
+        _: u32,
+    ) -> Result<surface::ClipboardOfferReply, surface::Error> {
+        Ok(surface::ClipboardOfferReply {})
+    }
+    fn clipboard_types<'a>(&'a mut self) -> Result<surface::ClipboardTypesReply<'a>, surface::Error> {
+        const NONE: [&str; 0] = [];
+        Ok(surface::ClipboardTypesReply { mime_types: Array::new(&NONE) })
+    }
+    fn clipboard_read<'a>(&'a mut self, _: &'a str, _: MockCap) -> Result<surface::ClipboardReadReply, surface::Error> {
+        Err(surface::Error::Denied)
+    }
+    fn start_drag<'a>(&'a mut self, _: Array<'a, &'a str>, _: MockCap, _: u32) -> Result<surface::StartDragReply, surface::Error> {
+        Ok(surface::StartDragReply {})
+    }
+    fn set_text_input<'a>(&'a mut self, _: bool, _: i32, _: i32, _: u32, _: &'a str) -> Result<surface::SetTextInputReply, surface::Error> {
+        Ok(surface::SetTextInputReply {})
+    }
 }
 
 impl compositor::Server<MockCap> for World {
@@ -327,13 +348,6 @@ impl compositor::Server<MockCap> for World {
     fn set_theme(&mut self, _: Theme) -> Result<compositor::SetThemeReply, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }
-    fn set_telemetry<'a>(
-        &'a mut self,
-        _: Telemetry<'a>,
-        _: Array<'a, CapGrantInfo<'a>>,
-    ) -> Result<compositor::SetTelemetryReply, compositor::Error> {
-        Err(compositor::Error::Unsupported)
-    }
     fn set_locked(&mut self, _: bool) -> Result<compositor::SetLockedReply, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }
@@ -355,16 +369,7 @@ impl compositor::Server<MockCap> for World {
     fn open_a11y(&mut self) -> Result<compositor::OpenA11yReply<MockCap>, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }
-    fn poll_shell_action<'a>(&'a mut self, _: Option<MockCap>) -> compositor::PollShellActionReply<'a> {
-        compositor::PollShellActionReply { launch_app: "", revoke_grant_id: 0, lock_requested: false, toggle_theme: false }
-    }
     fn inject_input(&mut self, _: u32, _: u32, _: i32, _: i32) -> Result<compositor::InjectInputReply, compositor::Error> {
-        Err(compositor::Error::Unsupported)
-    }
-    fn set_installed_apps<'a>(
-        &'a mut self,
-        _: Array<'a, compositor::InstalledAppInfo<'a>>,
-    ) -> Result<compositor::SetInstalledAppsReply, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }
     fn settled(&mut self) -> compositor::SettledReply {
@@ -373,8 +378,24 @@ impl compositor::Server<MockCap> for World {
     fn watch_settled(&mut self, _: MockCap) -> Result<compositor::WatchSettledReply, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }
-    fn poll_audio_action(&mut self) -> compositor::PollAudioActionReply {
-        compositor::PollAudioActionReply { volume_pct: 0, mute_action: 0 }
+    fn windows<'a>(&'a mut self) -> compositor::WindowsReply<'a> {
+        const NONE: [compositor::WindowInfo<'static>; 0] = [];
+        compositor::WindowsReply { windows: Array::new(&NONE) }
+    }
+    fn watch_windows(&mut self, _: MockCap) -> Result<compositor::WatchWindowsReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn control_window(&mut self, _: u32, _: compositor::WindowAction) -> Result<compositor::ControlWindowReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn set_keyboard_layout<'a>(&'a mut self, _: &'a str) -> Result<compositor::SetKeyboardLayoutReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn poll_hotkey(&mut self, _: Option<MockCap>) -> compositor::PollHotkeyReply {
+        compositor::PollHotkeyReply { hotkey: compositor::ShellHotkey::None }
+    }
+    fn set_reduce_transparency(&mut self, _: bool) -> Result<compositor::SetReduceTransparencyReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
     }
     fn create_panel(
         &mut self,
