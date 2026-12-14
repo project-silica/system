@@ -8,23 +8,22 @@ use alloc::vec;
 use alloc::vec::Vec;
 use silica_ui::icons::SvgIcon;
 use silica_ui::kit::{
-    Align, ButtonVariant, Edges, Length, Node, TextColor, TextOverflow, button, button_with_icon, column, label_styled, row, spacer,
+    Align, ButtonVariant, Edges, Length, Node, TextColor, TextOverflow, button, column, icon_button, label_styled, row, spacer,
 };
 use silica_ui::tokens::{MaterialKind, Radii, TypeRamp};
 
 use crate::model::{ShellCommand, ShellNotif};
 
 /// Logical `(width, height)` of the notification toast banner.
-pub const BANNER_SIZE: (u32, u32) = (340, 112);
+pub const BANNER_SIZE: (u32, u32) = (360, 144);
 
 /// Build the declarative `Node<ShellCommand>` tree for one toast banner.
 pub fn build_banner_view(notif: &ShellNotif) -> Node<ShellCommand> {
     let header = row(
         "bn_hdr",
         vec![
-            label_styled("bn_app", notif.app_id.clone(), TypeRamp::CAPTION, TextColor::Secondary, TextOverflow::Ellipsis),
-            spacer("bn_sp"),
-            button_with_icon("bn_close", SvgIcon::Close, "Dismiss", ButtonVariant::Plain, Some(ShellCommand::DismissNotif(notif.id))),
+            label_styled("bn_app", notif.app_id.clone(), TypeRamp::FOOTNOTE, TextColor::Secondary, TextOverflow::Ellipsis).fill_width(),
+            icon_button("bn_close", SvgIcon::Close, "Dismiss", Some(ShellCommand::DismissNotif(notif.id))),
         ],
     )
     .width(Length::FILL)
@@ -34,7 +33,7 @@ pub fn build_banner_view(notif: &ShellNotif) -> Node<ShellCommand> {
     let body = column(
         "bn_txt",
         vec![
-            label_styled("bn_title", notif.title.clone(), TypeRamp::BODY_MEDIUM, TextColor::Primary, TextOverflow::Ellipsis),
+            label_styled("bn_title", notif.title.clone(), TypeRamp::TITLE_3, TextColor::Primary, TextOverflow::Ellipsis),
             label_styled("bn_body", notif.body.clone(), TypeRamp::FOOTNOTE, TextColor::Secondary, TextOverflow::Ellipsis),
         ],
     )
@@ -45,15 +44,20 @@ pub fn build_banner_view(notif: &ShellNotif) -> Node<ShellCommand> {
     if !notif.actions.is_empty() {
         let mut acts = Vec::new();
         for (idx, label) in notif.actions.iter().take(2).enumerate() {
-            acts.push(button(
-                format!("bn_act_{idx}").as_str(),
-                label.clone(),
-                if idx == 0 { ButtonVariant::Primary } else { ButtonVariant::Secondary },
-                Some(ShellCommand::RespondNotif(notif.id, idx as u32)),
-            ));
+            acts.push(
+                button(
+                    format!("bn_act_{idx}").as_str(),
+                    label.clone(),
+                    if idx == 0 { ButtonVariant::Primary } else { ButtonVariant::Soft },
+                    Some(ShellCommand::RespondNotif(notif.id, idx as u32)),
+                )
+                .max_width(152)
+                .radius(16),
+            );
         }
-        children.push(row("bn_acts", acts).gap(6));
+        acts.insert(0, spacer("bn_sp"));
+        children.push(row("bn_acts", acts).fill_width().gap(6));
     }
 
-    column("bn_root", children).fill().padding(Edges::all(12)).gap(6).radius(Radii::CARD).material(MaterialKind::Popover)
+    column("bn_root", children).fill().padding(Edges::symmetric(16, 12)).gap(6).radius(Radii::CARD).material(MaterialKind::Popover)
 }

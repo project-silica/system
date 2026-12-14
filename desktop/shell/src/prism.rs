@@ -16,7 +16,7 @@ use silica_ui::kit::{
     Align, ButtonVariant, Edges, Length, Node, TextColor, TextOverflow, button, button_with_icon, column, divider, empty_state,
     label_styled, row, scroll, search_field, spacer,
 };
-use silica_ui::tokens::{MaterialKind, Radii, TypeRamp};
+use silica_ui::tokens::{AccentColor, MaterialKind, Radii, Theme, ThemeKind, TypeRamp};
 
 use crate::model::{PrismResult, ShellCommand, ShellModel};
 
@@ -36,17 +36,20 @@ pub enum PrismMsg {
 pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<PrismMsg> {
     let selected = if results.is_empty() { 0 } else { model.prism_selected.min(results.len() - 1) };
 
+    let kind = if model.prefs.dark_theme { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
+    let th = Theme::with_accent(kind, AccentColor::from_u8(model.prefs.accent));
     let header = row(
         "prism_hdr",
         vec![
             search_field(
                 "prism_search",
-                "Search apps, settings, actions, and files...",
+                "Search apps, settings, actions and files",
                 model.prism_query.clone(),
                 Some(PrismMsg::QueryChanged),
                 Some(PrismMsg::Submit),
-            ),
-            button("prism_esc", "Esc", ButtonVariant::Plain, Some(PrismMsg::Close)),
+            )
+            .height(Length::Fixed(42)),
+            button("prism_esc", "Esc", ButtonVariant::Soft, Some(PrismMsg::Close)).size(50, 28).radius(10),
         ],
     )
     .width(Length::FILL)
@@ -60,15 +63,12 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
         let mut last_group: Option<&str> = None;
         for (idx, item) in results.iter().enumerate() {
             if last_group != Some(item.group) {
-                if last_group.is_some() {
-                    items.push(divider(format!("pg_div_{idx}").as_str()));
-                }
                 items.push(
                     label_styled(
                         format!("pg_hdr_{}", item.group).as_str(),
                         item.group,
-                        TypeRamp::CAPTION,
-                        TextColor::Muted,
+                        TypeRamp::BODY_MEDIUM,
+                        TextColor::Secondary,
                         TextOverflow::Clip,
                     )
                     .padding(Edges::symmetric(8, 2)),
@@ -79,6 +79,15 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
             let row_node = row(
                 format!("pr_row_{idx}").as_str(),
                 vec![
+                    button_with_icon(
+                        format!("pr_go_{idx}").as_str(),
+                        item.icon,
+                        format!("Open {}", item.title),
+                        ButtonVariant::Emblem,
+                        Some(PrismMsg::Activate(idx)),
+                    )
+                    .size(36, 36)
+                    .radius(10),
                     column(
                         format!("pr_txt_{idx}").as_str(),
                         vec![
@@ -86,13 +95,13 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
                                 format!("pr_t_{idx}").as_str(),
                                 item.title.clone(),
                                 TypeRamp::BODY_MEDIUM,
-                                if is_sel { TextColor::Accent } else { TextColor::Primary },
+                                TextColor::Primary,
                                 TextOverflow::Ellipsis,
                             ),
                             label_styled(
                                 format!("pr_s_{idx}").as_str(),
                                 item.subtitle.clone(),
-                                TypeRamp::CAPTION,
+                                TypeRamp::FOOTNOTE,
                                 TextColor::Secondary,
                                 TextOverflow::Ellipsis,
                             ),
@@ -100,12 +109,12 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
                     )
                     .gap(1)
                     .width(Length::FILL),
-                    button_with_icon(
-                        format!("pr_go_{idx}").as_str(),
-                        item.icon,
-                        if is_sel { "Open" } else { "" },
-                        if is_sel { ButtonVariant::Primary } else { ButtonVariant::Plain },
-                        Some(PrismMsg::Activate(idx)),
+                    label_styled(
+                        format!("pr_hint_{idx}").as_str(),
+                        if is_sel { "Enter" } else { "" },
+                        TypeRamp::FOOTNOTE,
+                        TextColor::Secondary,
+                        TextOverflow::Clip,
                     ),
                 ],
             )
@@ -113,9 +122,10 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
             .align(Align::Center)
             .gap(10)
             .padding(Edges::symmetric(10, 6))
-            .radius(Radii::CONTROL);
+            .radius(12);
 
-            let row_node = if is_sel { row_node.material(MaterialKind::Toolbar) } else { row_node };
+            let row_node =
+                if is_sel { row_node.background(th.accent_primary.with_alpha(if kind.is_dark() { 32 } else { 42 })) } else { row_node };
             items.push(row_node);
         }
         scroll("prism_scroll", column("prism_list", items).width(Length::FILL).gap(4))
@@ -124,7 +134,7 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
     let footer = row(
         "prism_ftr",
         vec![
-            label_styled("prism_hint_nav", "Up / Down to move", TypeRamp::CAPTION, TextColor::Muted, TextOverflow::Clip),
+            label_styled("prism_hint_nav", "Arrow keys to move", TypeRamp::CAPTION, TextColor::Muted, TextOverflow::Clip),
             spacer("prism_fsp"),
             label_styled("prism_hint_run", "Enter to open  ·  Esc to close", TypeRamp::CAPTION, TextColor::Muted, TextOverflow::Clip),
         ],
@@ -133,7 +143,7 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
     .align(Align::Center)
     .padding(Edges::symmetric(4, 2));
 
-    column("prism_root", vec![header, divider("prism_hdiv"), list_body, divider("prism_fdiv"), footer])
+    column("prism_root", vec![header, list_body, divider("prism_fdiv"), footer])
         .fill()
         .padding(Edges::all(14))
         .gap(10)

@@ -6,6 +6,7 @@
 //! compositor `set_regions` (drag / controls / glass materials), and a complete
 //! `silica.ui.A11y` tree with `UiEvent::A11yPerform` dispatch.
 
+pub mod glass;
 pub mod layout;
 pub mod node;
 pub mod paint;

@@ -10,11 +10,12 @@ use alloc::vec::Vec;
 use silica_protocols::ui::compositor::Anchor;
 use silica_protocols::ui::events::UiEvent;
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_FOCUS, Role, STATE_LIVE, STATE_SELECTED};
-use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
-use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text};
+use silica_ui::draw::{fill_circle, fill_rounded_rect, stroke_rounded_rect};
+use silica_ui::font::{FontFamily, GlyphAtlas, Weight};
 use silica_ui::gamma::{Canvas, Rect};
-use silica_ui::icons::{SvgIcon, draw_app_icon, draw_svg_icon};
-use silica_ui::tokens::{MaterialKind, Radii, Theme};
+use silica_ui::icons::{SvgIcon, draw_svg_icon};
+use silica_ui::kit::glass;
+use silica_ui::tokens::{Color, MaterialKind, Radii, Theme};
 
 use crate::model::{DockAppSlot, PopoverKind, ShellCommand, ShellModel, app_icon_for};
 
@@ -125,22 +126,23 @@ pub struct DockView {
 pub fn compute_dock_layout(surface_w: u32, surface_h: u32, model: &ShellModel) -> DockLayout {
     let apps = model.dock_apps();
     let base_icon = model.prefs.dock_size.clamp(36, 52);
-    let pad_x = 14i32;
-    let gap = 8i32;
-    let prism_w = 42u32;
+    let compact = surface_w < 560;
+    let pad_x = if compact { 8i32 } else { 12 };
+    let gap = if compact { 4i32 } else { 10 };
+    let prism_w = if compact { 36 } else { base_icon };
     let divider_w = 13u32;
 
     // Right status cluster widths (compact, legible, measured).
-    let net_w = 40u32;
-    let sound_w = 56u32;
-    let shield_w = 46u32;
-    let cc_w = 38u32;
-    let clock_w = 82u32;
+    let net_w = 30u32;
+    let sound_w = if compact { 30u32 } else { 62 };
+    let shield_w = if compact { 30u32 } else { 46 };
+    let cc_w = 32u32;
+    let clock_w = if compact { 54u32 } else { 78 };
     let status_w = net_w + sound_w + shield_w + cc_w + clock_w + (gap as u32) * 4;
 
-    let max_pill_w = surface_w.saturating_sub(24).max(320);
+    let max_pill_w = surface_w.saturating_sub(if compact { 8 } else { 24 });
     let fixed_w = (pad_x as u32) * 2 + prism_w + (gap as u32) + divider_w + (gap as u32) + status_w;
-    let avail_apps_w = max_pill_w.saturating_sub(fixed_w).max(48);
+    let avail_apps_w = max_pill_w.saturating_sub(fixed_w);
 
     // Shrink icons first before scrolling (never drop apps!).
     let mut icon_size = base_icon;
@@ -163,7 +165,7 @@ pub fn compute_dock_layout(surface_w: u32, surface_h: u32, model: &ShellModel) -
     let pill = Rect::new(pill_x, pill_y, pill_w, pill_h);
 
     let mut cur_x = pill.x + pad_x;
-    let prism_y = pill.y + ((pill.h as i32) - (prism_w as i32)) / 2;
+    let prism_y = pill.y + ((pill.h as i32) - (prism_w as i32)) / 2 - 2;
     let prism = Rect::new(cur_x, prism_y, prism_w, prism_w);
     cur_x += (prism_w as i32) + gap;
 
@@ -206,47 +208,49 @@ impl DockView {
     pub fn render(&mut self, canvas: &mut Canvas<'_>, atlas: &mut GlyphAtlas, th: &Theme, model: &ShellModel, standalone_glass: bool) {
         // Clear full surface transparent so pixels outside the floating pill show wallpaper/windows.
         canvas.pixels.fill(0);
-        self.layout = compute_dock_layout(canvas.width, canvas.height, model);
+        self.layout = compute_dock_layout(canvas.logical_width(), canvas.logical_height(), model);
         let dl = self.layout.clone();
         let apps = model.dock_apps();
 
-        // Dock glass capsule backdrop (compositor blurs behind `dl.pill`, or standalone tint in host goldens).
-        let pill_fill = if standalone_glass { th.glass_fill } else { th.glass_fill.with_alpha(if th.kind.is_dark() { 130 } else { 150 }) };
-        fill_rounded_rect(canvas, dl.pill, DOCK_RADIUS as f32, pill_fill);
-        stroke_rounded_rect(canvas, dl.pill, DOCK_RADIUS as f32, 1.0, th.glass_border);
-        let inner = dl.pill.inset(1);
-        if !inner.is_empty() {
-            stroke_rounded_rect(canvas, inner, (DOCK_RADIUS - 1) as f32, 1.0, th.glass_rim_top.with_alpha(96));
-        }
-
-        // 1. Command Prism button.
-        let prism_hov = self.hovered == Some(DockTarget::Prism);
+        let th = &glass::palette(th);
+        let tint = th.glass_fill;
+        let opacity = if standalone_glass { 192 } else { 72 };
+        glass::gradient(canvas, dl.pill, DOCK_RADIUS as f32, tint.with_alpha(opacity + 42), tint.with_alpha(opacity - 30));
+        stroke_rounded_rect(canvas, dl.pill, DOCK_RADIUS as f32, 1., th.glass_rim_top);
+        stroke_rounded_rect(canvas, dl.pill.inset(1), (DOCK_RADIUS - 1) as f32, 1., th.glass_border);
         let prism_active = model.overlay == crate::model::OverlayKind::Prism;
-        if prism_hov || prism_active {
-            let bg = if prism_active { th.accent_tint } else { th.surface_elevated.with_alpha(150) };
-            fill_rounded_rect(canvas, dl.prism, 12.0, bg);
+        let mut prism = dl.prism;
+        if self.pressed == Some(DockTarget::Prism) {
+            prism = prism.inset(2);
+        } else if self.hovered == Some(DockTarget::Prism) {
+            prism.y -= 3;
         }
-        draw_svg_icon(canvas, SvgIcon::Prism, dl.prism.inset(9), if prism_active { th.accent_primary } else { th.text_primary });
+        crate::artwork::tile(canvas, prism, None);
+        if prism_active {
+            stroke_rounded_rect(canvas, prism.inset(-2), 14., 1.5, th.accent_primary);
+        }
 
         // 2. Application squircle icons (clipped cleanly inside `dl.apps_clip`).
         {
-            let mut clipped = canvas.with_clip(dl.apps_clip);
+            let mut clipped = canvas.with_clip(if dl.max_scroll > 0 { dl.apps_clip } else { dl.apps_clip.inset(-4) });
             for (slot, (_, rect)) in apps.iter().zip(dl.apps.iter()) {
                 let is_hov = matches!(&self.hovered, Some(DockTarget::App(id)) if id == &slot.app_id);
                 let is_prs = matches!(&self.pressed, Some(DockTarget::App(id)) if id == &slot.app_id);
-                let icon_rect = if is_hov && model.prefs.dock_magnify {
+                let icon_rect = if is_hov && !is_prs && model.prefs.dock_magnify {
                     Rect::new(rect.x - 2, rect.y - 4, rect.w + 4, rect.h + 4)
                 } else if is_prs {
                     rect.inset(2)
                 } else {
                     *rect
                 };
-                if slot.focused {
-                    fill_rounded_rect(&mut clipped, rect.inset(-3), 12.0, th.accent_tint);
-                } else if is_hov {
-                    fill_rounded_rect(&mut clipped, rect.inset(-2), 11.0, th.surface_elevated.with_alpha(110));
+                if icon_rect.intersect(dl.apps_clip).is_empty() {
+                    continue;
                 }
-                draw_app_icon(&mut clipped, app_icon_for(&slot.app_id), icon_rect);
+                let mut icon = icon_rect;
+                if is_hov && !is_prs && !model.prefs.dock_magnify {
+                    icon.y -= 2;
+                }
+                crate::artwork::tile(&mut clipped, icon, Some(app_icon_for(&slot.app_id)));
                 if slot.running {
                     let dot_w = if slot.focused { 10 } else { 5 };
                     let dot_x = rect.x + ((rect.w as i32) - dot_w) / 2;
@@ -257,90 +261,89 @@ impl DockView {
             }
         }
 
-        // 3. Vertical hairline divider.
-        canvas.fill_rect(dl.divider, th.divider_hairline);
-
-        // 4. Right Status Cluster chips: Network, Sound, Capability Shield, Control Center, Clock.
-        self.draw_status_chip(
-            canvas,
-            dl.network,
-            th,
-            self.hovered == Some(DockTarget::Network),
-            model.popover == Some(PopoverKind::Network),
-        );
-        draw_svg_icon(
-            canvas,
-            SvgIcon::Network,
-            Rect::new(dl.network.x + 11, dl.network.y + 10, 18, 18),
-            if model.net.is_up() { th.accent_primary } else { th.text_muted },
-        );
-
-        // Sound chip (icon + volume %).
-        self.draw_status_chip(canvas, dl.sound, th, self.hovered == Some(DockTarget::Sound), model.popover == Some(PopoverKind::Sound));
-        draw_svg_icon(
-            canvas,
-            if model.audio.muted { SvgIcon::VolumeMuted } else { SvgIcon::Volume },
-            Rect::new(dl.sound.x + 7, dl.sound.y + 11, 16, 16),
-            if model.audio.muted { th.text_muted } else { th.text_primary },
-        );
+        canvas.blend_rect(dl.divider, th.text_secondary.with_alpha(70));
+        // Status glyphs share a baseline. Preserve counts in tooltips at compact widths.
+        let compact = dl.sound.w < 48;
         let vol_lbl = if model.audio.muted { String::from("Off") } else { format!("{}%", model.audio.volume_pct.min(100)) };
-        draw_text(canvas, atlas, dl.sound.x + 25, dl.sound.y + 13, FontFamily::Sans, 11, Weight::Medium, th.text_primary, &vol_lbl);
-
-        // Capability Shield chip (shield icon + grant count).
-        self.draw_status_chip(canvas, dl.shield, th, self.hovered == Some(DockTarget::Shield), model.popover == Some(PopoverKind::Shield));
-        draw_svg_icon(
-            canvas,
-            SvgIcon::Shield,
-            Rect::new(dl.shield.x + 7, dl.shield.y + 11, 16, 16),
-            if !model.grants.is_empty() { th.accent_primary } else { th.text_secondary },
-        );
-        let g_lbl = format!("{}", model.grants.len());
-        draw_text(canvas, atlas, dl.shield.x + 26, dl.shield.y + 13, FontFamily::Sans, 11, Weight::SemiBold, th.text_primary, &g_lbl);
-
-        // Control Center chip.
+        let count = format!("{}", model.grants.len());
+        for (r, target, pop, glyph, ink, value) in [
+            (
+                dl.network,
+                DockTarget::Network,
+                PopoverKind::Network,
+                SvgIcon::Network,
+                if model.net.is_up() { th.text_primary } else { th.text_muted },
+                "",
+            ),
+            (
+                dl.sound,
+                DockTarget::Sound,
+                PopoverKind::Sound,
+                if model.audio.muted { SvgIcon::VolumeMuted } else { SvgIcon::Volume },
+                th.text_primary,
+                vol_lbl.as_str(),
+            ),
+            (
+                dl.shield,
+                DockTarget::Shield,
+                PopoverKind::Shield,
+                SvgIcon::Shield,
+                if model.grants.is_empty() { th.text_secondary } else { th.accent_primary },
+                count.as_str(),
+            ),
+        ] {
+            self.draw_status_chip(canvas, r, th, self.hovered == Some(target), model.popover == Some(pop));
+            let labeled = !compact && !value.is_empty();
+            let x = r.x + if labeled { 2 } else { r.w as i32 / 2 - 10 };
+            draw_svg_icon(canvas, glyph, Rect::new(x, r.y + 9, 20, 20), ink);
+            if labeled {
+                glass::centered(canvas, atlas, Rect::new(x + 21, r.y, r.w - 24, r.h), 12, Weight::Medium, th.text_primary, value);
+            }
+        }
+        let cc = dl.control_center;
         self.draw_status_chip(
             canvas,
-            dl.control_center,
+            cc,
             th,
             self.hovered == Some(DockTarget::ControlCenter),
             model.popover == Some(PopoverKind::ControlCenter),
         );
-        draw_svg_icon(
-            canvas,
-            if model.prefs.dark_theme { SvgIcon::Moon } else { SvgIcon::Sun },
-            Rect::new(dl.control_center.x + 10, dl.control_center.y + 10, 18, 18),
-            if model.prefs.dnd { th.accent_primary } else { th.text_primary },
-        );
-
-        // Clock + Date chip (resolved via IANA timezone).
+        let ink = if model.prefs.dnd { th.accent_primary } else { th.text_primary };
+        for (dy, dx) in [(10, 4), (20, 16)] {
+            fill_rounded_rect(canvas, Rect::new(cc.x + 6, cc.y + dy, 20, 8), 4., ink);
+            fill_circle(
+                canvas,
+                (cc.x + 6 + dx) as f32,
+                (cc.y + dy + 4) as f32,
+                2.55,
+                if th.kind.is_dark() { Color::rgb(23, 31, 42) } else { Color::rgb(255, 255, 255) },
+            );
+        }
         self.draw_status_chip(canvas, dl.clock, th, self.hovered == Some(DockTarget::Clock), model.popover == Some(PopoverKind::Clock));
         let (hm, date_short, _) = model.formatted_clock();
-        let (hm_w, _) = atlas.measure_text(FontFamily::Sans, 13, Weight::SemiBold, &hm);
-        let (dt_w, _) = atlas.measure_text(FontFamily::Sans, 10, Weight::Medium, &date_short);
-        draw_text(
+        let clock = dl.clock;
+        glass::centered(
             canvas,
             atlas,
-            dl.clock.x + ((dl.clock.w as i32) - (hm_w as i32)) / 2,
-            dl.clock.y + 5,
-            FontFamily::Sans,
-            13,
+            Rect::new(clock.x, clock.y + if compact { 9 } else { 0 }, clock.w, 20),
+            15,
             Weight::SemiBold,
             th.text_primary,
             &hm,
         );
-        draw_text(
-            canvas,
-            atlas,
-            dl.clock.x + ((dl.clock.w as i32) - (dt_w as i32)) / 2,
-            dl.clock.y + 21,
-            FontFamily::Sans,
-            10,
-            Weight::Medium,
-            th.text_secondary,
-            &date_short,
-        );
+        if !compact {
+            glass::centered(
+                canvas,
+                atlas,
+                Rect::new(clock.x, clock.y + 20, clock.w, 17),
+                11,
+                Weight::Medium,
+                th.text_secondary,
+                &date_short,
+            );
+        }
         if !model.notifications.is_empty() && !model.prefs.dnd {
-            fill_rounded_rect(canvas, Rect::new(dl.clock.right() - 8, dl.clock.y + 5, 5, 5), 2.5, th.accent_primary);
+            fill_circle(canvas, (clock.right() - 6) as f32, (clock.y + 6) as f32, 2.7, th.accent_primary);
         }
 
         // 5. Floating glass hover tooltip pill above hovered item.
@@ -358,16 +361,16 @@ impl DockView {
                 DockTarget::ControlCenter => (String::from("Control Center"), dl.control_center),
                 DockTarget::Clock => (format!("{hm} · {date_short}"), dl.clock),
             };
-            let (tw, _) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, &tip_text);
-            let pill_tw = tw + 18;
+            let (tw, _) = atlas.measure_text(FontFamily::Sans, 12, Weight::Medium, &tip_text);
+            let pill_tw = (tw + 18).min(canvas.logical_width().saturating_sub(12));
             let pill_th = 24u32;
-            let tx =
-                (anchor_r.x + (anchor_r.w as i32) / 2 - (pill_tw as i32) / 2).clamp(6, (canvas.width as i32 - pill_tw as i32 - 6).max(6));
+            let tx = (anchor_r.x + (anchor_r.w as i32) / 2 - (pill_tw as i32) / 2)
+                .clamp(6, (canvas.logical_width() as i32 - pill_tw as i32 - 6).max(6));
             let ty = (dl.pill.y - (pill_th as i32) - 8).max(4);
             let tr = Rect::new(tx, ty, pill_tw, pill_th);
             fill_rounded_rect(canvas, tr, 12.0, th.surface_elevated);
             stroke_rounded_rect(canvas, tr, 12.0, 1.0, th.glass_border);
-            draw_text(canvas, atlas, tr.x + 9, tr.y + 6, FontFamily::Sans, 11, Weight::Medium, th.text_primary, &tip_text);
+            glass::centered(canvas, atlas, tr, 12, Weight::Medium, th.text_primary, &tip_text);
         }
 
         // 6. Rebuild Dock A11y tree (pushed via `Surface::push_a11y_tree`).

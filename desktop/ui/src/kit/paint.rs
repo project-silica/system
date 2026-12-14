@@ -126,7 +126,7 @@ fn draw_focus_ring(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, th: &Theme)
     stroke_rounded_rect(canvas, outer, radius + 2.0, Metrics::FOCUS_RING_W, th.focus_ring);
 }
 
-fn clear_transparent(canvas: &mut Canvas<'_>, rect: Rect) {
+pub(super) fn clear_transparent(canvas: &mut Canvas<'_>, rect: Rect) {
     let phys = canvas.to_phys_rect(rect).intersect(canvas.clip).intersect(canvas.bounds());
     if phys.is_empty() {
         return;
@@ -255,14 +255,17 @@ fn collect_node_meta<M>(
                 out.a11y.push(A11yNode::new(parent_a11y, Role::Label, custom_name.unwrap_or(text.as_str()), "", lb.rect));
             }
         }
-        Widget::Button { label, variant, disabled, .. } => {
+        Widget::Button { label, variant, icon, disabled, .. } => {
+            h = fnv_mix(h, icon.map_or(0, |ic| ic as u64 + 1));
             h = fnv_str(h, label);
             h = fnv_mix(h, (*variant as u64) | ((*disabled as u64) << 4));
             out.fingerprints.push(NodeFingerprint { id: node.id, rect: lb.rect, hash: h });
             if !*disabled {
                 out.focus_order.push(node.id);
             }
-            let flags = (if is_foc { STATE_FOCUSED } else { 0 }) | (if *disabled { STATE_DISABLED } else { 0 });
+            let flags = (if is_foc { STATE_FOCUSED } else { 0 })
+                | (if *disabled { STATE_DISABLED } else { 0 })
+                | (if *variant == ButtonVariant::SelectedSwatch { STATE_SELECTED } else { 0 });
             let actions = if *disabled { 0 } else { ACTION_ACTIVATE | ACTION_FOCUS };
             let aid = out.a11y.push(
                 A11yNode::new(parent_a11y, Role::Button, custom_name.unwrap_or(label.as_str()), "", lb.rect)
@@ -644,6 +647,13 @@ pub fn paint_tree<M>(
     state: &mut PaintState<'_>,
 ) {
     let mut cursor = 0usize;
+    let palette;
+    let th = if root.style.material == Some(MaterialKind::Popover) {
+        palette = super::glass::palette(th);
+        &palette
+    } else {
+        th
+    };
     paint_node(canvas, atlas, root, layout, &mut cursor, th, state);
 }
 
@@ -678,7 +688,12 @@ fn paint_node<M>(
         if node.style.material.is_some() {
             if state.compositor_glass {
                 clear_transparent(canvas, lb.rect);
-            } else {
+            }
+            if node.style.material == Some(MaterialKind::Popover) && matches!(node.widget, Widget::Container { .. }) {
+                let fill = th.glass_fill.with_alpha(if state.compositor_glass { 86 } else { 199 });
+                fill_rounded_rect(canvas, lb.rect, rad, fill);
+                stroke_rounded_rect(canvas, lb.rect, rad, 1., th.glass_rim_top);
+            } else if !state.compositor_glass {
                 fill_rounded_rect(canvas, lb.rect, rad, th.glass_fill);
             }
         }
@@ -751,6 +766,62 @@ fn paint_node<M>(
                 (th.disabled_fill, th.glass_border, th.disabled_text)
             } else {
                 match variant {
+                    ButtonVariant::Swatch | ButtonVariant::SelectedSwatch => {
+                        let selected = *variant == ButtonVariant::SelectedSwatch;
+                        let r = lb.rect;
+                        if selected || is_hov || is_press {
+                            stroke_rounded_rect(canvas, r.inset(-2), rad + 2., if selected { 2. } else { 1. }, th.text_primary);
+                        }
+                        if selected {
+                            draw_svg_icon(canvas, SvgIcon::Check, r.inset(4), th.text_on_accent);
+                        }
+                        if is_foc {
+                            draw_focus_ring(canvas, r.inset(-2), rad + 2., th);
+                        }
+                        return;
+                    }
+                    ButtonVariant::Emblem => {
+                        fill_rounded_rect(
+                            canvas,
+                            lb.rect,
+                            rad,
+                            if is_press {
+                                th.selection_bg
+                            } else if is_hov {
+                                th.accent_tint
+                            } else {
+                                th.surface_elevated.with_alpha(180)
+                            },
+                        );
+                        if let Some(ic) = icon {
+                            draw_svg_icon(canvas, *ic, lb.rect.inset(6), th.accent_primary);
+                        }
+                        if is_foc {
+                            draw_focus_ring(canvas, lb.rect, rad, th);
+                        }
+                        return;
+                    }
+                    ButtonVariant::Soft | ButtonVariant::Caution => {
+                        let warning = *variant == ButtonVariant::Caution;
+                        let hue = if warning { th.status_danger } else { th.accent_primary };
+                        let fill = if is_press {
+                            hue.with_alpha(60)
+                        } else if is_hov {
+                            hue.with_alpha(36)
+                        } else if warning {
+                            hue.with_alpha(18)
+                        } else {
+                            th.surface_elevated.with_alpha(183)
+                        };
+                        let ink = if !warning {
+                            th.text_primary
+                        } else if th.kind.is_dark() {
+                            Color::rgb(255, 165, 167)
+                        } else {
+                            Color::rgb(158, 32, 48)
+                        };
+                        (fill, Color::rgba(0, 0, 0, 0), ink)
+                    }
                     ButtonVariant::Primary => {
                         let fill = if is_press {
                             th.accent_pressed
@@ -807,7 +878,7 @@ fn paint_node<M>(
             let start_x = lb.rect.x + ((lb.rect.w.saturating_sub(total_w)) / 2) as i32;
             let ty = lb.rect.y + ((lb.rect.h as i32 - th_px as i32) / 2);
             if let Some(ic) = icon {
-                let ix = if state.rtl { start_x + (total_w - 16) as i32 } else { start_x };
+                let ix = if state.rtl { start_x + total_w.saturating_sub(16) as i32 } else { start_x };
                 let iy = lb.rect.y + ((lb.rect.h.saturating_sub(16)) / 2) as i32;
                 draw_svg_icon(canvas, *ic, Rect::new(ix, iy, 16, 16), fg);
                 let tx = if state.rtl { start_x } else { start_x + 22 };
@@ -872,7 +943,8 @@ fn paint_node<M>(
             let pill_w = 42u32;
             let pill_h = 24u32;
             let pill_y = lb.rect.y + ((lb.rect.h.saturating_sub(pill_h)) / 2) as i32;
-            let pill_x = if state.rtl { lb.rect.right() - pill_w as i32 } else { lb.rect.x };
+            let trailing = node.style.align == super::node::Align::End;
+            let pill_x = if state.rtl ^ trailing { lb.rect.right() - pill_w as i32 } else { lb.rect.x };
             let pill = Rect::new(pill_x, pill_y, pill_w, pill_h);
             let track_col = if *disabled {
                 th.disabled_fill
@@ -906,7 +978,12 @@ fn paint_node<M>(
                 let ty = lb.rect.y + ((lb.rect.h as i32 - th_px as i32) / 2);
                 let fg = if *disabled { th.disabled_text } else { th.text_primary };
                 let avail_w = lb.rect.w.saturating_sub(pill_w + 10);
-                let tx = if state.rtl { pill.x - 10 - (tw.min(avail_w) as i32) } else { pill.right() + 10 };
+                let tx = match (trailing, state.rtl) {
+                    (true, false) => lb.rect.x,
+                    (true, true) => lb.rect.right() - tw.min(avail_w) as i32,
+                    (false, true) => pill.x - 10 - tw.min(avail_w) as i32,
+                    (false, false) => pill.right() + 10,
+                };
                 draw_text_truncated(canvas, atlas, tx, ty, avail_w, ts.family, ts.size_px, ts.weight, fg, label);
             }
         }
@@ -982,7 +1059,11 @@ fn paint_node<M>(
                 return;
             }
             if let Some(sl) = state.sliders.get(&node.id) {
-                draw_slider(canvas, lb.rect, sl, th, !*disabled, is_foc && !*disabled);
+                if node.style.radius > 0 {
+                    super::glass::volume_slider(canvas, lb.rect, sl, th, !*disabled, is_foc);
+                } else {
+                    draw_slider(canvas, lb.rect, sl, th, !*disabled, is_foc && !*disabled);
+                }
             }
         }
         Widget::Stepper { value, min, max, disabled, .. } => {

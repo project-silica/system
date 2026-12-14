@@ -6,7 +6,7 @@
 //! injected `silica.system.Manager` & `silica.session.Manager` telemetry,
 //! real `silica-ui` widgets (`ScrollbarState`, `ButtonState`, `ContextMenuState`),
 //! click-and-drag text selection + focus-gated clipboard (`Ctrl+Shift+C`/`V`),
-//! frosted-glass single-row window chrome (`draw_window_header_v2`) + high-contrast
+//! frosted-glass single-row window chrome (`glass::header`) + high-contrast
 //! ink rendering, and full `silica.ui.A11y` tree publication.
 //!
 //! Strictly `#![no_std]` and `#![forbid(unsafe_code)]` with zero kernel
@@ -27,13 +27,13 @@ use silica_protocols::ui::events::{CONFIGURE_FOCUSED, MOD_ALT, MOD_CTRL, MOD_SHI
 use silica_protocols::ui::surface::Cursor;
 use silica_rt::text::printable;
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_FOCUS, ACTION_SCROLL_DOWN, ACTION_SCROLL_UP, Role, STATE_FOCUSED};
-use silica_ui::chrome::{
-    WINDOW_HEADER_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2, graft_header_a11y,
-};
+use silica_ui::chrome::{WINDOW_HEADER_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, graft_header_a11y};
 use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text, measure_text, x_for_char_index};
 use silica_ui::gamma::{Canvas, Rect};
-use silica_ui::tokens::{Color, DARK_PRISM, ThemeKind, theme};
+use silica_ui::icons::SvgIcon;
+use silica_ui::kit::glass;
+use silica_ui::tokens::{Color, DARK_PRISM, Theme, ThemeKind, theme};
 use silica_ui::widgets::{
     ButtonState, ContextMenuEvent, ContextMenuItem, ContextMenuLayout, ContextMenuState, ScrollbarEvent, ScrollbarState, draw_context_menu,
     draw_scrollbar,
@@ -46,9 +46,9 @@ pub const DEFAULT_HEIGHT: u32 = 420;
 /// Single-row frosted-glass header height in pixels (`36 px` matching compositor).
 pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_H;
 /// Horizontal inner padding inside the terminal ink pane (strict 4 px grid).
-pub const PANE_PAD_X: i32 = 16;
+pub const PANE_PAD_X: i32 = 20;
 /// Vertical inner padding inside the terminal ink pane (strict 4 px grid).
-pub const PANE_PAD_Y: i32 = 12;
+pub const PANE_PAD_Y: i32 = 16;
 /// Reserved right-side scrollbar gutter width so text and block cursor never clip.
 const SCROLLBAR_GUTTER_W: u32 = 16;
 /// Monospace font size in pixels (`NotoSansMono`, `13 px / 20 px`).
@@ -86,18 +86,26 @@ pub enum LineKind {
     Muted,
 }
 
+fn terminal_paper(th: &Theme) -> Color {
+    if th.kind.is_dark() { Color::rgb(14, 18, 28) } else { Color::rgb(253, 254, 255) }
+}
+
 impl LineKind {
     /// Foreground ink color guaranteed WCAG AA (`>= 4.5:1`) against `surface_terminal`
     /// in both Daylight Quartz (`#1E2022`) and Dark Prism (`#0E161E`).
     #[inline]
     pub const fn color(self) -> Color {
+        self.ink(&DARK_PRISM)
+    }
+
+    const fn ink(self, th: &Theme) -> Color {
         match self {
-            Self::Normal => DARK_PRISM.text_primary,
-            Self::Accent => DARK_PRISM.accent_primary,
-            Self::Ok => DARK_PRISM.status_ok,
-            Self::Warn => DARK_PRISM.status_warn,
-            Self::Danger => DARK_PRISM.status_danger,
-            Self::Muted => DARK_PRISM.text_secondary,
+            Self::Normal => th.text_primary,
+            Self::Accent => th.accent_primary,
+            Self::Ok => th.status_ok,
+            Self::Warn => th.status_warn,
+            Self::Danger => th.status_danger,
+            Self::Muted => th.text_secondary,
         }
     }
 }
@@ -518,7 +526,7 @@ impl TerminalState {
         let header_rect = Rect::new(0, 0, w, header_h);
         self.pane_rect = Rect::new(0, header_h as i32, w, h.saturating_sub(header_h));
 
-        // Exact header button geometry matching `draw_window_header_v2` (single-row 36 px)
+        // Exact header button geometry matching `glass::header` (single-row 36 px)
         let ctrl_size: u32 = 24;
         let ctrl_gap: i32 = 4;
         let ctrl_y = (header_h as i32 - ctrl_size as i32) / 2;
@@ -1538,7 +1546,8 @@ impl TerminalState {
         focused: bool,
         a11y: &mut A11yTree,
     ) -> WindowHeaderHits {
-        let th = theme(theme_kind);
+        let th = &glass::palette(theme(theme_kind));
+        let paper = terminal_paper(th);
         let bounds = canvas.bounds();
         a11y.clear();
         self.pill_rect = Rect::EMPTY;
@@ -1552,13 +1561,10 @@ impl TerminalState {
         let pane_rect = Rect::new(0, header_h as i32, bounds.w, bounds.h.saturating_sub(header_h));
         self.pane_rect = pane_rect;
 
-        // 1. Fill header backing rectangularly; outer 16 px corners and border rim are owned by the compositor.
-        canvas.fill_rect(header_rect, th.surface_elevated);
-
         // 2. Render single-row frosted-glass window header v2 (`36 px`, Minimize/Split/Expand-or-Restore/Close).
         let opts = WindowHeaderOpts {
             title: "Terminal",
-            badge: Some(("local", false)),
+            badge: Some(("Local session", true)),
             tabs: &[],
             active_tab: 0,
             hovered_tab: None,
@@ -1568,13 +1574,13 @@ impl TerminalState {
             pressed_btn: self.pressed_header_btn,
         };
         let mut hdr_a11y = A11yTree::new();
-        let mut hits = draw_window_header_v2(canvas, atlas, th, header_rect, &opts, &mut hdr_a11y);
+        let mut hits = glass::header(canvas, atlas, th, header_rect, &opts, &mut hdr_a11y, SvgIcon::Terminal);
         self.header_hits = hits.clone();
 
-        // 3. Render Tier-2 high-contrast ink terminal pane (`theme.surface_terminal` in BOTH themes).
+        // 3. Use opaque paper for predictable output contrast in either appearance.
         if !pane_rect.is_empty() {
             let mut pane_clip = canvas.with_clip(pane_rect);
-            pane_clip.fill_rect(pane_rect, th.surface_terminal);
+            pane_clip.fill_rect(pane_rect, paper);
 
             // Compute scrollbar & pill rects upfront so text reserves bottom margin cleanly when scrolled up!
             let max_off = self.max_scroll_offset();
@@ -1644,7 +1650,7 @@ impl TerminalState {
                                 &mut pane_clip,
                                 Rect::new(sx0, row_y, (sx1 - sx0) as u32, LINE_HEIGHT_PX.saturating_sub(2)),
                                 2.0,
-                                DARK_PRISM.selection_bg,
+                                th.selection_bg,
                             );
                         }
                     }
@@ -1655,6 +1661,8 @@ impl TerminalState {
                 }
 
                 if prefix_chars > 0 {
+                    // A quiet margin mark distinguishes prompts without moving text cells.
+                    fill_rounded_rect(&mut pane_clip, Rect::new(7, row_y + 4, 3, 12), 1.5, th.accent_primary);
                     let split = prefix_chars.min(trimmed_len);
                     let prefix_str: String = row_slice[..split].iter().collect();
                     let next_x = draw_text(
@@ -1665,7 +1673,7 @@ impl TerminalState {
                         FontFamily::Mono,
                         FONT_SIZE_PX,
                         Weight::Regular,
-                        DARK_PRISM.accent_primary,
+                        th.accent_primary,
                         &prefix_str,
                     );
                     if split < trimmed_len {
@@ -1678,7 +1686,7 @@ impl TerminalState {
                             FontFamily::Mono,
                             FONT_SIZE_PX,
                             Weight::Regular,
-                            kind.color(),
+                            kind.ink(th),
                             &rest_str,
                         );
                     }
@@ -1692,7 +1700,7 @@ impl TerminalState {
                         FontFamily::Mono,
                         FONT_SIZE_PX,
                         Weight::Regular,
-                        kind.color(),
+                        kind.ink(th),
                         &line_str,
                     );
                 }
@@ -1715,47 +1723,37 @@ impl TerminalState {
                     let cx = (text_x + (pre_w as i32)).min((right_limit - (cur_w as i32)).max(text_x));
                     let cur_rect = Rect::new(cx, cy + 1, cur_w, cur_h);
                     if focused {
-                        fill_rounded_rect(&mut pane_clip, cur_rect, 2.0, DARK_PRISM.accent_primary);
+                        fill_rounded_rect(&mut pane_clip, cur_rect, 2.0, th.accent_primary);
                         if cell_start + self.cursor_visual_col < cells.len() {
                             let under = cells[cell_start + self.cursor_visual_col];
                             if under != ' ' {
                                 let mut ch_buf = [0u8; 4];
                                 let s = under.encode_utf8(&mut ch_buf);
-                                draw_text(
-                                    &mut pane_clip,
-                                    atlas,
-                                    cx,
-                                    cy,
-                                    FontFamily::Mono,
-                                    FONT_SIZE_PX,
-                                    Weight::Regular,
-                                    th.surface_terminal,
-                                    s,
-                                );
+                                draw_text(&mut pane_clip, atlas, cx, cy, FontFamily::Mono, FONT_SIZE_PX, Weight::Regular, paper, s);
                             }
                         }
                     } else {
-                        stroke_rounded_rect(&mut pane_clip, cur_rect, 2.0, 1.0, DARK_PRISM.accent_primary);
+                        stroke_rounded_rect(&mut pane_clip, cur_rect, 2.0, 1.0, th.accent_primary);
                     }
                 }
             }
 
             // 5. Real draggable `ScrollbarState` & clickable `"+N lines"` scrollback pill.
             if !sb_track.is_empty() {
-                draw_scrollbar(&mut pane_clip, sb_track, &self.scrollbar, &DARK_PRISM);
+                draw_scrollbar(&mut pane_clip, sb_track, &self.scrollbar, th);
             }
             if !pill_r.is_empty() {
                 let is_pressed = self.pill_btn.pressed && self.pill_btn.hovered;
                 let is_hovered = self.pill_btn.hovered && !is_pressed;
                 let (bg, fg, border) = if is_pressed {
-                    (DARK_PRISM.accent_primary, DARK_PRISM.text_on_accent, DARK_PRISM.accent_primary)
+                    (th.accent_primary, th.text_on_accent, th.accent_primary)
                 } else if is_hovered {
-                    (DARK_PRISM.accent_tint, DARK_PRISM.accent_primary, DARK_PRISM.accent_hover)
+                    (th.accent_tint, th.accent_primary, th.accent_hover)
                 } else {
-                    (DARK_PRISM.surface_elevated, DARK_PRISM.accent_primary, DARK_PRISM.accent_primary)
+                    (th.surface_elevated, th.accent_primary, th.accent_primary)
                 };
-                fill_rounded_rect(&mut pane_clip, pill_r, 6.0, bg);
-                stroke_rounded_rect(&mut pane_clip, pill_r, 6.0, 1.0, border);
+                fill_rounded_rect(&mut pane_clip, pill_r, 11.0, bg);
+                stroke_rounded_rect(&mut pane_clip, pill_r, 11.0, 1.0, border);
                 let (_, lh) = measure_text(FontFamily::Sans, 11, Weight::Medium, &pill_label);
                 draw_text(
                     &mut pane_clip,
@@ -2206,6 +2204,8 @@ mod tests {
     fn render_both_themes_a11y_invariants_wcag_and_determinism() {
         for th in [&DAYLIGHT_QUARTZ, &DARK_PRISM] {
             for kind in [LineKind::Normal, LineKind::Accent, LineKind::Ok, LineKind::Warn, LineKind::Danger, LineKind::Muted] {
+                let ink_ratio = Color::contrast_ratio(kind.ink(th), terminal_paper(th));
+                assert!(ink_ratio >= 4.5, "{kind:?} ink on {:?} paper has contrast {ink_ratio:.2}", th.kind);
                 let ratio = Color::contrast_ratio(kind.color(), th.surface_terminal);
                 assert!(ratio >= 4.5, "terminal {:?} on {:?} contrast {ratio:.2} < 4.5", kind, th.kind);
             }

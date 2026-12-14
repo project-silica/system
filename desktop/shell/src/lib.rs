@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod artwork;
 pub mod dock;
 pub mod login;
 pub mod model;
@@ -207,6 +208,35 @@ mod tests {
     }
 
     #[test]
+    fn compact_and_hidpi_shell_geometry() {
+        use silica_ui::a11y::{verify_no_sibling_overlap, verify_within_bounds};
+        use silica_ui::gamma::Rect;
+        let mut atlas = GlyphAtlas::new();
+        let mut login = LoginView::new("ada");
+        let th = theme_for(true);
+        let model = sample_model(true);
+        for (w, h, scale) in [(640, 360, 100), (1280, 800, 200), (960, 720, 150)] {
+            let mut buf = vec![0; (w * h) as usize];
+            let mut c = Canvas::new_scaled(&mut buf, w, h, w, scale);
+            login.render(&mut c, &mut atlas, &th, true, false, false, "10:40", "Wednesday, April 15");
+            verify_within_bounds(&login.a11y, c.logical_bounds()).unwrap();
+            verify_no_sibling_overlap(&login.a11y, 0).unwrap();
+            for n in login.a11y.nodes() {
+                verify_no_sibling_overlap(&login.a11y, n.id).unwrap();
+            }
+            let ph = DOCK_SURFACE_H * u32::from(scale) / 100;
+            let mut panel = Canvas::new_scaled(&mut buf, w, ph, w, scale);
+            let mut dock = DockView::default();
+            dock.render(&mut panel, &mut atlas, &th, &model, false);
+            let viewport = Rect::new(0, 0, panel.logical_width(), DOCK_SURFACE_H);
+            verify_within_bounds(&dock.a11y, viewport).unwrap();
+            assert_eq!(dock.layout.pill.intersect(viewport), dock.layout.pill);
+            let px = panel.get_pixel(w as i32 / 2, panel.to_phys_i32(dock.layout.pill.y + 3)).unwrap();
+            assert!((1..255).contains(&(px >> 24)), "Dock must let the backdrop through");
+        }
+    }
+
+    #[test]
     fn prism_deduplicates_apps_and_groups() {
         let mut m = sample_model(false);
         // Inject a duplicate app entry to verify strict deduplication.
@@ -291,7 +321,22 @@ mod tests {
             }
             write_or_verify_golden(&format!("shell-shield-{suffix}"), sw, sh, &sbuf);
 
-            // 5. Smoke-render Switcher, Notification Banner, and Login view (ensuring zero panics)
+            for (kind, name) in [
+                (PopoverKind::Clock, "clock"),
+                (PopoverKind::Network, "network"),
+                (PopoverKind::Sound, "sound"),
+                (PopoverKind::AppMenu(String::from("files")), "app-menu"),
+                (PopoverKind::AppMenu(String::from("browser")), "app-menu-idle"),
+            ] {
+                let (w, h) = popover_size(&kind, &m);
+                let mut buf = vec![bg; (w * h) as usize];
+                let mut rt = KitRuntime::new();
+                rt.set_compositor_glass(false);
+                rt.render(&mut Canvas::new(&mut buf, w, h, w), &mut atlas, &th, false, name, true, &build_popover_view(&kind, &m));
+                write_or_verify_golden(&format!("shell-{name}-{suffix}"), w, h, &buf);
+            }
+
+            // Switcher, notification and lock surfaces.
             let (ww, wh) = switcher_size(&m);
             let sw_tree = build_switcher_view(&m);
             let mut sw_rt = KitRuntime::new();
@@ -302,6 +347,7 @@ mod tests {
                 sw_rt.render(&mut c, &mut atlas, &th, false, "Switch Window", true, &sw_tree);
             }
 
+            write_or_verify_golden(&format!("shell-switcher-{suffix}"), ww, wh, &wbuf);
             let (bw, bh) = BANNER_SIZE;
             let bn_tree = build_banner_view(&m.notifications[0]);
             let mut bn_rt = KitRuntime::new();
@@ -312,6 +358,7 @@ mod tests {
                 bn_rt.render(&mut c, &mut atlas, &th, false, "Notification", true, &bn_tree);
             }
 
+            write_or_verify_golden(&format!("shell-banner-{suffix}"), bw, bh, &bbuf);
             let mut login = LoginView::new(&m.user);
             let mut lbuf = vec![bg; (1280 * 720) as usize];
             {
@@ -320,6 +367,7 @@ mod tests {
                 login.render(&mut c, &mut atlas, &th, dark, true, true, &hm, &dl);
             }
             assert!(login.a11y.nodes().iter().any(|n| n.name == "Unlock Session"));
+            write_or_verify_golden(&format!("shell-lock-{suffix}"), 1280, 720, &lbuf);
         }
     }
 }
