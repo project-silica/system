@@ -1,4 +1,4 @@
-//! Silica OS desktop chrome: mineral-caustic wallpapers, bottom Telemetry Rail dock,
+//! Silica OS desktop chrome: Silica Glass wallpapers, bottom Telemetry Rail dock,
 //! frosted-glass window headers, Command Prism overlay, Capability Shield popover,
 //! and 8 px Prism Login card.
 
@@ -10,9 +10,9 @@ use crate::a11y::{A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FO
 use crate::blur::draw_glass_panel;
 use crate::draw::{Icon, draw_icon, draw_pill, fill_circle, fill_rounded_rect, fill_rounded_rect_bordered, stroke_rounded_rect};
 use crate::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
-use crate::gamma::{Canvas, Rect, dither_bgra};
-use crate::math::{cos_f32, sin_f32};
-use crate::tokens::{Color, Theme, ThemeKind, theme};
+use crate::gamma::{Canvas, Rect};
+
+use crate::tokens::{Theme, ThemeKind};
 use crate::widgets::{ButtonState, ButtonStyle, ScrollbarState, SliderState, draw_button, draw_scrollbar, draw_slider};
 
 /// Unified single-row frosted-glass window header height (logical pixels).
@@ -21,71 +21,10 @@ pub const WINDOW_HEADER_H: u32 = 36;
 /// Unified tabbed two-row frosted-glass window header height (logical pixels).
 pub const WINDOW_HEADER_TABBED_H: u32 = 68;
 
-/// Render the static Tier-0 mineral-caustic architectural wallpaper for `kind` into `buf`
-/// (`BGRA8888`, `width * height` pixels), with 1-LSB ordered Bayer dithering (zero banding).
+/// The desktop, login surface and previews share one resolution-independent sheet.
 pub fn render_wallpaper(buf: &mut [u32], width: u32, height: u32, kind: ThemeKind) {
-    let w = width as usize;
-    let h = height as usize;
-    if w == 0 || h == 0 || buf.len() < w * h {
-        return;
-    }
-    let th = theme(kind);
-    let top = th.canvas_bg_top;
-    let mid = th.canvas_bg_mid;
-    let acc = th.canvas_bg_accent;
-    let inv_w = 1.0 / (w.max(1) as f32);
-    let inv_h = 1.0 / (h.max(1) as f32);
-
-    // Precompute trig rows/columns so wallpaper generation is fast even at 2560x1440.
-    let mut sin_x = Vec::with_capacity(w);
-    let mut cos_x = Vec::with_capacity(w);
-    for x in 0..w {
-        let u = (x as f32) * inv_w;
-        sin_x.push(sin_f32(u * 4.4 + 0.3));
-        cos_x.push(cos_f32(u * 2.9 - 0.6));
-    }
-
-    for y in 0..h {
-        let v = (y as f32) * inv_h;
-        let row = y * w;
-        let sv = sin_f32(v * 3.6 + 0.4);
-        let cv = cos_f32(v * 2.4 + 0.9);
-        for x in 0..w {
-            let u = (x as f32) * inv_w;
-            // Base vertical + subtle diagonal gradient between top and mid.
-            let grad = (v * 0.72 + u * 0.28).clamp(0.0, 1.0);
-            let mut r = (top.r as f32) + ((mid.r as f32) - (top.r as f32)) * grad;
-            let mut g = (top.g as f32) + ((mid.g as f32) - (top.g as f32)) * grad;
-            let mut b = (top.b as f32) + ((mid.b as f32) - (top.b as f32)) * grad;
-
-            // Architectural mineral-caustic prism light shafts.
-            let diag1 = u * 0.85 - v * 0.55;
-            let diag2 = u * 0.42 + v * 0.78;
-            let wave = 0.5 + 0.5 * (sin_x[x] * cv + cos_x[x] * sv) * 0.5;
-            let shaft1 = (1.0 - ((diag1 - 0.12).abs() * 3.1).min(1.0)).max(0.0);
-            let shaft2 = (1.0 - ((diag2 - 0.62).abs() * 2.4).min(1.0)).max(0.0);
-            let caustic = match kind {
-                ThemeKind::DaylightQuartz => (shaft1 * shaft1 * 0.46 + shaft2 * wave * 0.34).clamp(0.0, 0.85),
-                ThemeKind::DarkPrism => {
-                    // Faceted crystalline teal refraction beams over deep abyssal slate.
-                    let prism_beam = (1.0 - ((u * 0.72 - v * 0.48 - 0.08).abs() * 4.2).min(1.0)).max(0.0);
-                    (prism_beam * prism_beam * 0.58 + shaft1 * wave * 0.32 + shaft2 * 0.16).clamp(0.0, 0.92)
-                }
-            };
-
-            r += ((acc.r as f32) - r) * caustic;
-            g += ((acc.g as f32) - g) * caustic;
-            b += ((acc.b as f32) - b) * caustic;
-
-            // Subtle architectural vignette at outer edges for serene depth.
-            let dx = u - 0.5;
-            let dy = v - 0.5;
-            let vig = (dx * dx + dy * dy) * 0.22;
-            let dim = (1.0 - vig).clamp(0.84, 1.0);
-            let px = Color::rgb((r * dim).clamp(0.0, 255.0) as u8, (g * dim).clamp(0.0, 255.0) as u8, (b * dim).clamp(0.0, 255.0) as u8)
-                .to_bgra_u32();
-            buf[row + x] = dither_bgra(px, x as i32, y as i32);
-        }
+    if width != 0 && height != 0 && (width as usize).saturating_mul(height as usize) <= buf.len() {
+        crate::kit::glass::silk(&mut Canvas::new(buf, width, height, width), Rect::new(0, 0, width, height), kind.is_dark());
     }
 }
 
@@ -1470,7 +1409,7 @@ pub fn draw_clock_popover(
     );
 
     let theme_rect = Rect::new(panel.x + 14, panel.bottom() - 44, panel.w.saturating_sub(28), 30);
-    let btn_label = if dark_theme { "Daylight Quartz" } else { "Dark Prism" };
+    let btn_label = if dark_theme { "Light" } else { "Dark" };
     let btn_icon = if dark_theme { Icon::Sun } else { Icon::Moon };
     draw_button(canvas, atlas, theme_rect, btn_label, Some(btn_icon), ButtonStyle::Secondary, theme_btn, true, false, th);
     a11y.push(A11yNode::new(pop_id, Role::Button, btn_label, "", theme_rect).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
@@ -1599,7 +1538,7 @@ pub fn draw_login_card_v3(
     date_str: &str,
     user: &str,
     pass_len: usize,
-    tpm_verified: bool,
+    _tpm_verified: bool,
     error_msg: Option<&str>,
     dark: bool,
     ui: LoginInteraction,
@@ -1629,7 +1568,7 @@ pub fn draw_login_card_v3(
         if ui.hovered_theme || focused == LoginFocus::ThemeToggle { th.accent_primary } else { th.text_primary },
     );
     a11y.push(
-        A11yNode::new(0, Role::Toggle, "Theme Toggle", if dark { "Dark Prism" } else { "Daylight Quartz" }, theme_toggle)
+        A11yNode::new(0, Role::Toggle, "Theme Toggle", if dark { "Dark" } else { "Light" }, theme_toggle)
             .with_state(if focused == LoginFocus::ThemeToggle { STATE_FOCUSED } else { 0 })
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
@@ -1637,7 +1576,7 @@ pub fn draw_login_card_v3(
     // Reserve the 24 px error slot permanently so displaying an error never jumps the Submit button.
     const ERR_SLOT_H: u32 = 24;
     let card_w: u32 = 360.min(screen_w.saturating_sub(32));
-    let card_h: u32 = 256 + ERR_SLOT_H;
+    let card_h: u32 = 216 + ERR_SLOT_H;
     let clock_block_h: u32 = 96;
     let total_h = clock_block_h + 24 + card_h;
     let top_y = (((screen_h as i32) - (total_h as i32)) / 2).max(24);
@@ -1802,29 +1741,6 @@ pub fn draw_login_card_v3(
             .with_state(if focused == LoginFocus::Submit { STATE_FOCUSED } else { 0 })
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
-
-    // Measured Boot · TPM2 Verified status pill
-    let tpm_text = if tpm_verified { "Measured Boot · TPM2 Verified" } else { "Measured Boot · Unverified" };
-    let (tw, _) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, tpm_text);
-    let pill_w = (tw + 28).min(card.w.saturating_sub(32));
-    let pill_rect = Rect::new(card.x + ((card.w as i32 - pill_w as i32) / 2), submit_btn.bottom() + 18, pill_w, 24);
-    let (p_fill, p_fg) = if tpm_verified { (th.status_ok_tint, th.status_ok) } else { (th.surface_elevated, th.status_warn) };
-    draw_pill(canvas, pill_rect, p_fill, None, None);
-    fill_circle(canvas, (pill_rect.x + 11) as f32, (pill_rect.y as f32) + 12.0, 3.0, p_fg);
-    let (_, th_p) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, tpm_text);
-    draw_text_truncated(
-        canvas,
-        atlas,
-        pill_rect.x + 20,
-        pill_rect.y + ((pill_rect.h as i32 - th_p as i32) / 2),
-        pill_rect.w.saturating_sub(26),
-        FontFamily::Sans,
-        11,
-        Weight::Medium,
-        p_fg,
-        tpm_text,
-    );
-    a11y.push(A11yNode::new(dlg_id, Role::Badge, "Boot Attestation", tpm_text, pill_rect));
 
     LoginHits { card, pass_input, submit_btn, theme_toggle }
 }

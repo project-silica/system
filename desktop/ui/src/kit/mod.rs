@@ -24,3 +24,4 @@ pub use node::{
 };
 pub use paint::{A11yTarget, CollectedMaterial, CollectedRegions, NodeFingerprint, PaintOutput, PaintState, collect_metadata, paint_tree};
 pub use runtime::{KitOutcome, KitRuntime};
+pub mod preferences;

@@ -119,13 +119,19 @@ pub struct DockView {
     pub pressed: Option<DockTarget>,
     pub a11y: A11yTree,
     a11y_targets: Vec<(u32, DockTarget)>,
+    origin: (i32, i32),
+    drag: Option<(i32, i32)>,
+    pub revealed: bool,
+    bounce: Option<(String, u64)>,
+    lift: i32,
+    pub icons: Vec<(String, silica_png::Image)>,
 }
 
 /// Compute adaptive Dock layout: shrinks app icons cleanly from preferred size down to 32 px
 /// before enabling horizontal scroll so apps are never dropped.
 pub fn compute_dock_layout(surface_w: u32, surface_h: u32, model: &ShellModel) -> DockLayout {
     let apps = model.dock_apps();
-    let base_icon = model.prefs.dock_size.clamp(36, 52);
+    let base_icon = model.prefs.dock_size.clamp(32, 64);
     let compact = surface_w < 560;
     let pad_x = if compact { 8i32 } else { 12 };
     let gap = if compact { 4i32 } else { 10 };
@@ -159,7 +165,7 @@ pub fn compute_dock_layout(surface_w: u32, surface_h: u32, model: &ShellModel) -
     let scroll = model.dock_scroll.clamp(0, max_scroll);
 
     let pill_w = (fixed_w + shown_apps_w).min(max_pill_w);
-    let pill_h = DOCK_PILL_H.min(surface_h);
+    let pill_h = (base_icon + 16).max(52).min(surface_h);
     let pill_x = ((surface_w as i32) - (pill_w as i32)) / 2;
     let pill_y = (surface_h as i32) - (pill_h as i32) - DOCK_BOTTOM_MARGIN;
     let pill = Rect::new(pill_x, pill_y, pill_w, pill_h);
@@ -203,11 +209,39 @@ pub fn dock_material_rect(layout: &DockLayout) -> (Rect, u32, MaterialKind) {
 }
 
 impl DockView {
+    pub fn launch(&mut self, id: &str, now: u64) {
+        self.bounce = Some((String::from(id), now));
+    }
+    pub fn animating(&self) -> bool {
+        self.bounce.is_some()
+    }
+    pub fn advance(&mut self, now: u64) -> bool {
+        let Some((_, start)) = &self.bounce else { return false };
+        let t = now.saturating_sub(*start) as f32 / 360_000_000.;
+        if t >= 1. {
+            self.bounce = None;
+            self.lift = 0;
+        } else {
+            self.lift = (64. * t * (1. - t)) as i32;
+        }
+        true
+    }
+    fn drop_index(&self, x: i32, id: &str, model: &ShellModel) -> usize {
+        self.layout.apps.iter().filter(|(other, r)| other != id && model.is_pinned(other) && x > r.x + r.w as i32 / 2).count()
+    }
     /// Render the floating Silica Glass Dock onto a transparent surface canvas,
     /// rebuilding the Dock A11y tree and hover tooltip capsule.
     pub fn render(&mut self, canvas: &mut Canvas<'_>, atlas: &mut GlyphAtlas, th: &Theme, model: &ShellModel, standalone_glass: bool) {
         // Clear full surface transparent so pixels outside the floating pill show wallpaper/windows.
         canvas.pixels.fill(0);
+        if canvas.logical_height() <= 6 {
+            self.layout = DockLayout::default();
+            self.a11y.clear();
+            self.a11y_targets.clear();
+            let indicator = Rect::new(canvas.logical_width() as i32 / 2 - 46, 0, 92, 4);
+            fill_rounded_rect(canvas, indicator, 2., th.text_secondary.with_alpha(148));
+            return;
+        }
         self.layout = compute_dock_layout(canvas.logical_width(), canvas.logical_height(), model);
         let dl = self.layout.clone();
         let apps = model.dock_apps();
@@ -232,12 +266,15 @@ impl DockView {
 
         // 2. Application squircle icons (clipped cleanly inside `dl.apps_clip`).
         {
-            let mut clipped = canvas.with_clip(if dl.max_scroll > 0 { dl.apps_clip } else { dl.apps_clip.inset(-4) });
+            let mut clip = if dl.max_scroll > 0 { dl.apps_clip } else { dl.apps_clip.inset(-5) };
+            clip.y -= 22;
+            clip.h += 22;
+            let mut clipped = canvas.with_clip(clip);
             for (slot, (_, rect)) in apps.iter().zip(dl.apps.iter()) {
                 let is_hov = matches!(&self.hovered, Some(DockTarget::App(id)) if id == &slot.app_id);
                 let is_prs = matches!(&self.pressed, Some(DockTarget::App(id)) if id == &slot.app_id);
                 let icon_rect = if is_hov && !is_prs && model.prefs.dock_magnify {
-                    Rect::new(rect.x - 2, rect.y - 4, rect.w + 4, rect.h + 4)
+                    Rect::new(rect.x - 5, rect.y - 10, rect.w + 10, rect.h + 10)
                 } else if is_prs {
                     rect.inset(2)
                 } else {
@@ -250,7 +287,18 @@ impl DockView {
                 if is_hov && !is_prs && !model.prefs.dock_magnify {
                     icon.y -= 2;
                 }
-                crate::artwork::tile(&mut clipped, icon, Some(app_icon_for(&slot.app_id)));
+                if self.bounce.as_ref().is_some_and(|(id, _)| id == &slot.app_id) && !model.prefs.reduce_motion {
+                    icon.y -= self.lift;
+                }
+                if is_prs && self.drag.is_some() {
+                    icon = icon.inset(6);
+                }
+                self.draw_app(&mut clipped, icon, &slot.app_id);
+                if slot.minimized_only {
+                    let badge = Rect::new(icon.right() - 14, icon.bottom() - 14, 16, 16);
+                    fill_rounded_rect(&mut clipped, badge, 8., th.surface_elevated);
+                    draw_svg_icon(&mut clipped, SvgIcon::Minus, badge.inset(1), th.text_primary);
+                }
                 if slot.running {
                     let dot_w = if slot.focused { 10 } else { 5 };
                     let dot_x = rect.x + ((rect.w as i32) - dot_w) / 2;
@@ -261,6 +309,24 @@ impl DockView {
             }
         }
 
+        if let (Some((x, y)), Some(DockTarget::App(id))) = (self.drag, &self.pressed) {
+            let size = dl.icon_size;
+            let ghost = Rect::new(x - size as i32 / 2, (y - size as i32 / 2).max(0), size, size);
+            if y < dl.pill.y && model.is_pinned(id) {
+                fill_rounded_rect(canvas, ghost, 12., th.status_danger);
+                draw_svg_icon(canvas, SvgIcon::Minus, ghost.inset(6), th.text_on_accent);
+            } else {
+                self.draw_app(canvas, ghost, id);
+                let index = self.drop_index(x, id, model);
+                let edge = dl
+                    .apps
+                    .iter()
+                    .filter(|(other, _)| other != id && model.is_pinned(other))
+                    .nth(index)
+                    .map_or(dl.apps_clip.right(), |(_, r)| r.x - 5);
+                fill_rounded_rect(canvas, Rect::new(edge - 1, dl.pill.y + 8, 3, dl.pill.h - 16), 1.5, th.accent_primary);
+            }
+        }
         canvas.blend_rect(dl.divider, th.text_secondary.with_alpha(70));
         // Status glyphs share a baseline. Preserve counts in tooltips at compact widths.
         let compact = dl.sound.w < 48;
@@ -449,6 +515,14 @@ impl DockView {
     pub fn handle_event(&mut self, ev: &UiEvent, model: &mut ShellModel) -> (bool, Option<ShellCommand>) {
         match *ev {
             UiEvent::PointerMove { x, y, .. } => {
+                self.revealed = true;
+                if matches!(self.pressed, Some(DockTarget::App(_)))
+                    && (self.drag.is_some() || x.abs_diff(self.origin.0) > 5 || y.abs_diff(self.origin.1) > 5)
+                {
+                    self.drag = Some((x, y));
+                    self.hovered = None;
+                    return (true, None);
+                }
                 let next = self.layout.hit_test(x, y);
                 if next != self.hovered {
                     self.hovered = next;
@@ -457,6 +531,8 @@ impl DockView {
                 (false, None)
             }
             UiEvent::PointerLeave => {
+                self.revealed = false;
+                self.drag = None;
                 if self.hovered.is_some() || self.pressed.is_some() {
                     self.hovered = None;
                     self.pressed = None;
@@ -465,11 +541,23 @@ impl DockView {
                 (false, None)
             }
             UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => {
+                self.origin = (x, y);
+                self.drag = None;
                 self.pressed = self.layout.hit_test(x, y);
                 (self.pressed.is_some(), None)
             }
             UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => {
                 let was = self.pressed.take();
+                if self.drag.take().is_some()
+                    && let Some(DockTarget::App(id)) = &was
+                {
+                    let cmd = if y < self.layout.pill.y {
+                        model.is_pinned(id).then(|| ShellCommand::TogglePinApp(id.clone()))
+                    } else {
+                        Some(ShellCommand::MovePin(id.clone(), self.drop_index(x, id, model)))
+                    };
+                    return (true, cmd);
+                }
                 let hit = self.layout.hit_test(x, y);
                 if let Some(target) = was
                     && hit.as_ref() == Some(&target)
@@ -505,6 +593,13 @@ impl DockView {
         }
     }
 
+    fn draw_app(&self, c: &mut Canvas<'_>, r: Rect, id: &str) {
+        if let Some((_, img)) = self.icons.iter().find(|(name, _)| name == id) {
+            silica_ui::kit::glass::bitmap(c, r, &img.pixels, img.width, img.height, false);
+        } else {
+            crate::artwork::tile(c, r, Some(app_icon_for(id)));
+        }
+    }
     fn activate_target(&self, target: &DockTarget, model: &ShellModel) -> ShellCommand {
         match target {
             DockTarget::Prism => ShellCommand::OpenPrism,

@@ -123,6 +123,7 @@ pub struct ShellPrefs {
     pub dock_pins: Vec<String>,
     pub dock_size: u32,
     pub dock_magnify: bool,
+    pub reduce_motion: bool,
     pub dock_autohide: bool,
     pub timezone: String,
     pub dnd: bool,
@@ -136,6 +137,7 @@ impl Default for ShellPrefs {
             dock_pins: vec![String::from("files"), String::from("settings"), String::from("terminal"), String::from("browser")],
             dock_size: 48,
             dock_magnify: false,
+            reduce_motion: false,
             dock_autohide: false,
             timezone: String::from("UTC"),
             dnd: false,
@@ -194,6 +196,7 @@ pub enum ShellCommand {
     CloseWindow(u32),
     ForceQuitApp(String),
     TogglePinApp(String),
+    MovePin(String, usize),
     SetTheme(bool),
     SetAccent(u8),
     SetDnd(bool),
@@ -222,7 +225,7 @@ pub fn app_icon_for(app_id: &str) -> AppIcon {
 }
 
 /// Settings categories searchable directly from Command Prism.
-pub const SETTINGS_PAGES: [(&str, &str, &str); 14] = [
+pub const SETTINGS_PAGES: [(&str, &str, &str); 15] = [
     ("Appearance", "Theme, accent color, and wallpaper", "settings:appearance"),
     ("Dock", "Pin order, icon size, magnification, auto-hide", "settings:dock"),
     ("Accessibility", "Reduce transparency, contrast, text size", "settings:accessibility"),
@@ -236,6 +239,7 @@ pub const SETTINGS_PAGES: [(&str, &str, &str); 14] = [
     ("Privacy & Permissions", "Inspect and revoke app capabilities", "settings:privacy"),
     ("Notifications", "Do Not Disturb and per-app alerts", "settings:notifications"),
     ("Software Update", "System slots, updates, and rollback", "settings:updates"),
+    ("Storage", "Home and external volumes", "settings:storage"),
     ("About This Machine", "Hardware, storage, startup security", "settings:system"),
 ];
 
@@ -314,7 +318,7 @@ impl ShellModel {
 
     /// Build the ordered list of Dock application slots:
     /// 1. Pinned apps (in `prefs.dock_pins` order, filtered to installed apps).
-    /// 2. Running or installed unpinned apps (never dropped, no 4-slot cap!).
+    /// 2. Running unpinned apps. The full library remains searchable in Prism.
     pub fn dock_apps(&self) -> Vec<DockAppSlot> {
         let mut out = Vec::new();
         let make_slot = |app_id: &str, name: &str, pinned: bool, running_flag: bool| -> DockAppSlot {
@@ -341,16 +345,9 @@ impl ShellModel {
                 out.push(make_slot(&app.app_id, &app.name, true, app.running));
             }
         }
-        // 2. Remaining installed apps (running first, then installed unpinned).
-        for want_running in [true, false] {
-            for app in &self.apps {
-                if out.iter().any(|s| s.app_id == app.app_id) {
-                    continue;
-                }
-                let is_run = app.running || self.windows.iter().any(|w| w.app_id == app.app_id);
-                if is_run == want_running {
-                    out.push(make_slot(&app.app_id, &app.name, false, app.running));
-                }
+        for app in &self.apps {
+            if app.running && !out.iter().any(|s| s.app_id == app.app_id) {
+                out.push(make_slot(&app.app_id, &app.name, false, true));
             }
         }
         // 3. Any running window whose app_id was not in `self.apps` yet.
@@ -442,7 +439,7 @@ impl ShellModel {
         let actions: [(&str, &str, SvgIcon, ShellCommand); 5] = [
             (
                 if self.prefs.dark_theme { "Switch to Light Theme" } else { "Switch to Dark Theme" },
-                "Toggle Daylight Quartz / Dark Prism",
+                "Toggle Light / Dark",
                 if self.prefs.dark_theme { SvgIcon::Sun } else { SvgIcon::Moon },
                 ShellCommand::SetTheme(!self.prefs.dark_theme),
             ),
@@ -496,6 +493,21 @@ impl ShellModel {
             return None;
         }
         self.notifications.iter().rev().find(|n| !n.read)
+    }
+
+    /// Insert before the visible pinned slot at the drop position. Hidden
+    /// pins for unavailable bundles keep their relative order.
+    pub fn move_pin(&mut self, app_id: String, index: usize) {
+        self.prefs.dock_pins.retain(|id| id != &app_id);
+        let pos = self
+            .prefs
+            .dock_pins
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| self.apps.iter().any(|a| &a.app_id == *id))
+            .nth(index)
+            .map_or(self.prefs.dock_pins.len(), |(pos, _)| pos);
+        self.prefs.dock_pins.insert(pos, app_id);
     }
 
     /// Whether `app_id` is currently pinned in the Dock.

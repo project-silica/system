@@ -179,6 +179,30 @@ mod tests {
     }
 
     #[test]
+    fn dock_drag_reorders_or_unpins_without_launching() {
+        use crate::model::ShellCommand;
+        use silica_protocols::ui::events::UiEvent;
+        let mut m = sample_model(false);
+        m.prefs.dock_pins = vec!["files".into(), "settings".into(), "terminal".into()];
+        let mut dock = DockView::default();
+        dock.layout = crate::dock::compute_dock_layout(1280, DOCK_SURFACE_H, &m);
+        let start = dock.layout.apps[0].1;
+        let end = dock.layout.apps[2].1;
+        let mut drag = |x, y| {
+            let pointer = |x, y, pressed| UiEvent::PointerButton { x, y, button: 1, pressed, mods: 0 };
+            dock.handle_event(&pointer(start.x + 4, start.y + 4, true), &mut m);
+            dock.handle_event(&UiEvent::PointerMove { x, y, mods: 0 }, &mut m);
+            dock.handle_event(&pointer(x, y, false), &mut m).1
+        };
+        assert!(matches!(drag(end.right(),end.y+10),Some(ShellCommand::MovePin(id,2))if id=="files"));
+        assert!(matches!(drag(start.x,0),Some(ShellCommand::TogglePinApp(id))if id=="files"));
+        dock.launch("files", 1);
+        assert!(dock.advance(180_000_001));
+        assert!(dock.animating());
+        dock.advance(360_000_001);
+        assert!(!dock.animating());
+    }
+    #[test]
     fn dock_overflow_handles_twenty_apps_without_dropping() {
         let mut m = sample_model(false);
         for i in 0..15 {
@@ -191,6 +215,7 @@ mod tests {
                 restarts: 0,
             });
         }
+        m.prefs.dock_pins = m.apps.iter().map(|a| a.app_id.clone()).collect();
         let slots = m.dock_apps();
         assert_eq!(slots.len(), 20, "all 20 apps must appear in the Dock with zero drops");
 

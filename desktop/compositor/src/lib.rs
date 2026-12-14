@@ -6,7 +6,7 @@
 //! true pointer capture & `PointerLeave` semantics, multi-shape cursors,
 //! focus-gated system clipboard, interactive Dock popovers (`Audio`, `Clock`,
 //! `Network`, scrollable `Capability Shield`), Command Prism, cached
-//! mineral-caustic wallpaper, reusable `BlurScratch`, and cached root
+//! Silica Glass wallpaper, reusable `BlurScratch`, and cached root
 //! `silica.ui.A11y` tree construction and dispatch.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -1198,8 +1198,18 @@ impl CompositorCore {
     /// Insert `win` at the top of its [`SurfaceRole`] z-layer (keeping `Dialog` and `Overlay`
     /// strictly above `Normal`, and `Login` topmost).
     fn insert_window_in_layer(&mut self, win: WindowState) {
+        // An unanchored, non-reserving shell panel is the user's desktop picture.
+        // It remains below normal windows, including newly focused ones.
+        if win.panel.is_some_and(|p| p.anchor == Anchor::None && p.exclusive_zone == 0) {
+            self.windows.insert(0, win);
+            return;
+        }
         let layer = role_layer(win.role);
-        let pos = self.windows.iter().position(|w| role_layer(w.role) > layer).unwrap_or(self.windows.len());
+        let pos = self
+            .windows
+            .iter()
+            .position(|w| !w.panel.is_some_and(|p| p.anchor == Anchor::None && p.exclusive_zone == 0) && role_layer(w.role) > layer)
+            .unwrap_or(self.windows.len());
         self.windows.insert(pos, win);
     }
 
@@ -4533,6 +4543,19 @@ mod tests {
         for seed in 0..32u64 {
             crate::dst::run_seeded_sequence(seed, 200);
         }
+    }
+
+    #[test]
+    fn desktop_picture_stays_behind_apps_and_preserves_work_area() {
+        let mut c = test_core();
+        let dock = c.create_panel(Anchor::Bottom, 70, 1280, 96).unwrap();
+        let a = c.create_window("Files", "files", SurfaceRole::Normal, 500, 340, 0, 0).unwrap();
+        let work = c.work_area();
+        let bg = c.create_panel(Anchor::None, 0, 1280, 800).unwrap();
+        let b = c.create_window("Text", "text", SurfaceRole::Normal, 460, 340, 0, 0).unwrap();
+        c.focus_window(a);
+        assert_eq!(c.work_area(), work);
+        assert_eq!(c.windows.iter().map(|w| w.id).collect::<Vec<_>>(), vec![bg, b, a, dock]);
     }
 
     #[test]

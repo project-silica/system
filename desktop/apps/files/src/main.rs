@@ -1,20 +1,4 @@
-//! Silica OS M6 desktop **Files** application (`files`).
-//!
-//! Capability-scoped file browser and lightweight durable CoW document editor:
-//! - Horizontal scope tabs (`Home Vault`, `Documents`, `USB Drive`) in a 68 px
-//!   frosted-glass window header strip (`set_glass_regions([0, 0, w, 68])`).
-//! - Live `silica.fs.Volumes` -> `silica.fs.Directory` -> `silica.fs.File`
-//!   browsing, folder creation/deletion, and atomic save with explicit
-//!   `File::sync()` + `Directory::sync()`.
-//! - Focus-gated system clipboard (`clipboard_set` / `clipboard_get`), cursor
-//!   shape sync (`set_cursor`), graceful mid-run capability revocation,
-//!   full `silica.ui.A11y` endpoint, compositor restart reconnection, and
-//!   strictly zero idle wakeups (`Wait::Forever`).
-//!
-//! Grants received from `sessiond` (`silica_rt::slots::FIRST_GRANT + n`):
-//! - `0`: `silica.ui.Compositor` (`surface`)
-//! - `1`: `silica.fs.Volumes` (`list+read+write`, gated via revocable `"Home Vault (RW)"` & `"Volumes"`)
-//! - `2`: `silica.session.Manager` (`observe`), unused: the theme arrives with configure
+//! Files runtime. The browser retains directory authority and sends one file per activation.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -28,7 +12,7 @@ use alloc::vec::Vec;
 use files::{DEFAULT_HEIGHT, DEFAULT_WIDTH, FileEntry, FilesCommand, FilesState, HEADER_HEIGHT, MAX_DOC_BYTES};
 use silica_idl_rt::{CallError, TransportError};
 use silica_protocols::fs::directory::{self as dir, EntryKind, Error as DirError};
-use silica_protocols::fs::file::{self, Error as FileError};
+use silica_protocols::fs::file;
 use silica_protocols::fs::volumes::{self, Format, State as VolState};
 use silica_protocols::ui::a11y::Action as A11yAction;
 use silica_protocols::ui::compositor::SurfaceRole;
@@ -62,7 +46,6 @@ const DIR_RW_RIGHTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
 
 /// File rights bitmasks (`silica.fs.File` scopes: read=0, write=1).
 const FILE_RO_RIGHTS: u32 = 1 << 0;
-const FILE_RW_RIGHTS: u32 = (1 << 0) | (1 << 1);
 
 /// Chunk size for inline `File::read` / `File::write` calls (`<= 4096` protocol limit).
 const FILE_CHUNK_BYTES: usize = 3584;
@@ -96,6 +79,7 @@ fn format_is_readonly(fmt: Format) -> bool {
 
 /// Live Files desktop application runtime.
 struct FilesApp {
+    transfer: Option<(DirClient, String, bool)>,
     volumes: VolumesClient,
     surface: Surface,
     dir_stack: Vec<DirClient>,
@@ -119,6 +103,7 @@ impl FilesApp {
         let mut surface = Surface::on(COMPOSITOR, spec, DEFAULT_WIDTH, DEFAULT_HEIGHT);
         surface.set_initial_dark_theme(initial_dark);
         Self {
+            transfer: None,
             volumes: VolumesClient::from(Channel::new(VOLUMES)),
             surface,
             dir_stack: Vec::new(),
@@ -166,8 +151,8 @@ impl FilesApp {
     }
 
     /// Open the backing directory for `tab_idx`:
-    /// - `0` (Home) and `1` (Documents): strictly through `HOME_DIR` (`/home/<user>`).
-    /// - `2` (External drives): strictly through `VOLUMES` (removable/foreign volumes).
+    /// - Home and favorites are strictly scoped to HOME_DIR.
+    /// - `5` (External drives): strictly through `VOLUMES` (removable/foreign volumes).
     fn mount_tab_volume(&mut self, tab_idx: usize) {
         self.dir_stack.clear();
         self.state.clear_path();
@@ -175,7 +160,7 @@ impl FilesApp {
             return;
         }
 
-        if tab_idx == 0 || tab_idx == 1 {
+        if tab_idx < 5 {
             let home_present = matches!(sys::inspect_slot(slots::SPACE, HOME_DIR.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint);
             if !home_present {
                 self.dir_read_only = true;
@@ -217,19 +202,19 @@ impl FilesApp {
             let mut root_dir = DirClient::from(Channel::owned(root_handle));
             self.dir_read_only = read_only;
             self.dir_volume_label = String::from(if read_only { "Your files · RO" } else { "Your files · RW" });
-            if tab_idx == 1 {
+            if tab_idx != 0 {
+                let location = files::SCOPE_TABS[tab_idx];
                 let sub_rights = if read_only { DIR_RO_RIGHTS } else { DIR_RW_RIGHTS };
-                match root_dir.open_dir("Documents", sub_rights) {
+                match root_dir.open_dir(location, sub_rights) {
                     Ok(rep) => {
-                        self.dir_stack.push(root_dir);
                         self.dir_stack.push(DirClient::from(Channel::owned(rep.dir)));
-                        self.state.push_dir("Documents");
+
                         self.refresh_active_dir();
                     }
                     Err(CallError::Transport(TransportError::Revoked)) => self.on_revoked(),
                     Err(_) => {
                         self.state.set_entries(Vec::new(), true, read_only, self.dir_volume_label.clone());
-                        self.state.set_notice(Some(String::from("No Documents folder found")));
+                        self.state.set_notice(Some(format!("No {location} folder found")));
                     }
                 }
                 return;
@@ -248,7 +233,7 @@ impl FilesApp {
             Err(_) => {
                 self.dir_read_only = true;
                 self.dir_volume_label =
-                    if tab_idx == 2 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
+                    if tab_idx == 5 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
                 self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
                 return;
             }
@@ -260,7 +245,7 @@ impl FilesApp {
         if candidates.is_empty() {
             self.dir_read_only = true;
             self.dir_volume_label =
-                if tab_idx == 2 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
+                if tab_idx == 5 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
             self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
             return;
         }
@@ -268,7 +253,7 @@ impl FilesApp {
         let chosen = match tab_idx {
             // USB Drive tab: ONLY match removable FAT/exFAT or a secondary mounted volume.
             // NEVER silently fall back to candidates.first() (Home Vault)!
-            2 => candidates.iter().find(|(_, _, _, fmt)| matches!(fmt, Format::Fat | Format::Exfat)).or_else(|| candidates.get(1)).copied(),
+            5 => candidates.iter().find(|(_, _, _, fmt)| matches!(fmt, Format::Fat | Format::Exfat)).or_else(|| candidates.get(1)).copied(),
             // Home Vault & Documents tabs: prefer primary writable volume.
             _ => candidates.iter().find(|(_, _, _, fmt)| !format_is_readonly(*fmt)).or_else(|| candidates.first()).copied(),
         };
@@ -276,7 +261,7 @@ impl FilesApp {
         let Some((device, whole, _, fmt)) = chosen else {
             self.dir_read_only = true;
             self.dir_volume_label =
-                if tab_idx == 2 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
+                if tab_idx == 5 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
             self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
             return;
         };
@@ -310,43 +295,9 @@ impl FilesApp {
             return;
         };
 
-        let mut root_dir = DirClient::from(Channel::owned(root_handle));
+        let root_dir = DirClient::from(Channel::owned(root_handle));
         self.dir_read_only = read_only;
         self.dir_volume_label = String::from(format_label(fmt, read_only));
-
-        // On the "Documents" tab, enter `Documents` / `documents` and sync `path_segments` with `dir_stack`.
-        // If missing, do NOT silently duplicate Home Vault entries under the Documents tab!
-        if tab_idx == 1 {
-            let sub_rights = if read_only { DIR_RO_RIGHTS } else { DIR_RW_RIGHTS };
-            let sub = match root_dir.open_dir("Documents", sub_rights) {
-                Ok(rep) => Ok(("Documents", rep.dir)),
-                Err(CallError::Transport(TransportError::Revoked)) => {
-                    self.on_revoked();
-                    return;
-                }
-                Err(_) => match root_dir.open_dir("documents", sub_rights) {
-                    Ok(rep) => Ok(("documents", rep.dir)),
-                    Err(CallError::Transport(TransportError::Revoked)) => {
-                        self.on_revoked();
-                        return;
-                    }
-                    Err(_) => Err(()),
-                },
-            };
-            match sub {
-                Ok((sub_name, sub_ep)) => {
-                    self.dir_stack.push(root_dir);
-                    self.dir_stack.push(DirClient::from(Channel::owned(sub_ep)));
-                    self.state.push_dir(sub_name);
-                    self.refresh_active_dir();
-                }
-                Err(()) => {
-                    self.state.set_entries(Vec::new(), true, read_only, self.dir_volume_label.clone());
-                    self.state.set_notice(Some(String::from("No Documents folder found on volume")));
-                }
-            }
-            return;
-        }
 
         self.dir_stack.push(root_dir);
         self.refresh_active_dir();
@@ -461,44 +412,82 @@ impl FilesApp {
         }
     }
 
-    /// Remove a file or empty directory `name` and durably sync the parent directory.
-    fn delete_entry(&mut self, name: &str) {
-        if self.state.is_revoked() {
-            return;
-        }
-        let Some(active_dir) = self.dir_stack.last_mut() else {
-            self.state.set_notice(Some(String::from("No mounted data volume")));
-            return;
-        };
-        if self.dir_read_only {
-            self.state.set_notice(Some(String::from("Volume is read-only")));
-            return;
-        }
-        match active_dir.unlink(name) {
-            Ok(_) => {
-                let _ = active_dir.sync();
-                self.refresh_active_dir();
-            }
-            Err(CallError::Transport(TransportError::Revoked)) => self.on_revoked(),
-            Err(CallError::Error(DirError::NotEmpty)) => {
-                self.state.set_notice(Some(format!("Cannot delete '{name}': folder is not empty")));
-            }
-            Err(CallError::Error(DirError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => {
-                self.dir_read_only = true;
-                self.state.set_notice(Some(String::from("Volume is read-only")));
-            }
-            Err(_) => self.state.set_notice(Some(format!("Could not delete '{name}'"))),
-        }
+    fn session() -> silica_protocols::session::manager::Client<Channel, Handle> {
+        silica_protocols::session::manager::Client::from(Channel::new(Cap(slots::FIRST_GRANT + silica_sdk::SLOT_SESSION)))
     }
 
-    /// Load a text file from the active directory into the built-in lightweight document editor.
-    /// Files exceeding `MAX_DOC_BYTES` or containing NUL bytes open read-only to prevent silent corruption.
+    fn open(&mut self, name: &str, text: bool) {
+        let Some(dir) = self.dir_stack.last_mut() else { return };
+        let mime = if text {
+            "text/plain"
+        } else {
+            match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
+                "png" => "image/png",
+                "htm" | "html" => "text/html",
+                "md" => "text/markdown",
+                "jpg" | "jpeg" => "image/jpeg",
+                "pdf" => "application/pdf",
+                "txt" | "rs" | "toml" | "log" | "csv" | "css" | "json" | "xml" | "sh" => "text/plain",
+                _ => "application/octet-stream",
+            }
+        };
+        // Edits are saved through Picker. Opening delegates read access only.
+        let rights = FILE_RO_RIGHTS;
+        if let Ok(rep) = dir.open_file(name, rights)
+            && Self::session().open(rep.file, name, mime).is_ok()
+        {
+            return;
+        }
+        self.load_file(name)
+    }
+
+    fn transfer(&mut self, cmd: FilesCommand) -> Result<(), &'static str> {
+        const DENIED: &str = "This location is unavailable or read-only";
+        let dest = self.dir_stack.last_mut().ok_or(DENIED)?;
+        match cmd {
+            FilesCommand::Transfer(name, cut) => {
+                let source = dest.restrict(if cut { DIR_RW_RIGHTS } else { DIR_RO_RIGHTS }).map_err(|_| DENIED)?;
+                self.state.set_notice(Some(format!("Paste elsewhere to {} {name}", if cut { "move" } else { "copy" })));
+                self.transfer = Some((DirClient::from(Channel::owned(source.dir)), name, cut));
+                return Ok(());
+            }
+            FilesCommand::Paste => {
+                let (src, name, cut) = self.transfer.as_mut().ok_or("Copy or cut a file first")?;
+                if *cut {
+                    move_entry(src, dest, name)?;
+                    self.transfer = None;
+                } else {
+                    copy_file(src, dest, name)?;
+                }
+            }
+            FilesCommand::Rename(old, new) => {
+                vacant(dest, &new)?;
+                dest.rename(&old, &new).map_err(|_| "Could not rename item")?;
+                dest.sync().map_err(|_| "Rename has not synced")?;
+            }
+            FilesCommand::DeleteEntry(name) => {
+                let mut home = DirClient::from(Channel::new(HOME_DIR));
+                if self.state.active_tab() == 4 {
+                    move_entry(dest, &mut home, &name)?;
+                } else {
+                    let trash = home.open_dir("Trash", DIR_RW_RIGHTS).map_err(|_| "Trash is unavailable")?;
+                    move_entry(dest, &mut DirClient::from(Channel::owned(trash.dir)), &name)?;
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.state.set_notice(None);
+        self.refresh_active_dir();
+        Ok(())
+    }
+
+    /// Read a bounded preview without giving the viewer write access.
     fn load_file(&mut self, name: &str) {
         if self.state.is_revoked() {
             return;
         }
         let Some(active_dir) = self.dir_stack.last_mut() else {
-            self.state.open_editor(name, "");
+            self.state.set_notice(Some("No folder selected".into()));
             return;
         };
 
@@ -514,10 +503,12 @@ impl FilesApp {
             }
         };
 
+        let picture = name.to_ascii_lowercase().ends_with(".png");
+        let max = if picture { 1024 * 1024 } else { MAX_DOC_BYTES };
         let (file_size, mut truncated) = match f.stat() {
             Ok(rep) => {
                 let sz = rep.stat.size;
-                (usize::try_from(sz).unwrap_or(MAX_DOC_BYTES).min(MAX_DOC_BYTES), sz > MAX_DOC_BYTES as u64)
+                (usize::try_from(sz).unwrap_or(max).min(max), sz > max as u64)
             }
             Err(CallError::Transport(TransportError::Revoked)) => {
                 self.on_revoked();
@@ -547,6 +538,14 @@ impl FilesApp {
             }
         }
 
+        if picture {
+            if !truncated && let Ok(img) = silica_png::decode(&bytes, 1024 * 1024) {
+                self.state.preview_png(name, img);
+            } else {
+                self.state.set_notice(Some("PNG unavailable or too large to preview".into()));
+            }
+            return;
+        }
         // If `stat()` was unavailable and we filled MAX_DOC_BYTES, probe 1 extra byte to catch truncation.
         if !truncated
             && bytes.len() == MAX_DOC_BYTES
@@ -572,56 +571,10 @@ impl FilesApp {
             self.state.open_editor_read_only(name, text, "Read-only: mounted volume is read-only");
         } else {
             let text = String::from_utf8_lossy(&bytes).into_owned();
-            self.state.open_editor(name, text);
+            self.state.open_editor_read_only(name, text, "Quick Preview");
         }
     }
 
-    /// Write `content` atomically to `name` in the active mounted `Directory`, explicitly calling
-    /// **`File::sync()`** AND **`Directory::sync()`** so every byte survives forced power-off.
-    fn save_document(&mut self, name: &str, content: &str) {
-        if self.state.is_revoked() {
-            return;
-        }
-        let Some(active_dir) = self.dir_stack.last_mut() else {
-            self.state.set_notice(Some(String::from("No mounted data volume — draft kept in memory")));
-            return;
-        };
-        if self.dir_read_only {
-            self.state.set_notice(Some(String::from("Volume is read-only")));
-            return;
-        }
-
-        let data = content.as_bytes();
-
-        // Preferred crash-safe CoW path: write temp file -> File::sync() -> Directory::rename() -> Directory::sync().
-        let atomic_res = save_via_atomic_rename(active_dir, name, data);
-        let final_res = match atomic_res {
-            SaveOutcome::Synced => SaveOutcome::Synced,
-            SaveOutcome::Revoked => SaveOutcome::Revoked,
-            SaveOutcome::ReadOnly => SaveOutcome::ReadOnly,
-            SaveOutcome::RetryDirect => save_direct_and_sync(active_dir, name, data),
-            SaveOutcome::Failed(msg) => SaveOutcome::Failed(msg),
-        };
-
-        match final_res {
-            SaveOutcome::Synced => {
-                self.state.mark_saved();
-                self.refresh_active_dir();
-            }
-            SaveOutcome::Revoked => {
-                self.on_revoked();
-            }
-            SaveOutcome::ReadOnly => {
-                self.dir_read_only = true;
-                self.state.set_notice(Some(String::from("Volume is read-only")));
-            }
-            SaveOutcome::RetryDirect | SaveOutcome::Failed(_) => {
-                self.state.set_notice(Some(String::from("Save failed (storage I/O error)")));
-            }
-        }
-    }
-
-    /// Execute one command produced by `FilesState` input or A11y dispatch.
     fn execute_command(&mut self, cmd: FilesCommand) {
         match cmd {
             FilesCommand::None => {}
@@ -634,17 +587,22 @@ impl FilesApp {
             FilesCommand::NavigateUp => {
                 self.navigate_up();
             }
-            FilesCommand::LoadFile(name) => {
-                self.load_file(&name);
+            FilesCommand::LoadFile(name) => self.open(&name, false),
+            FilesCommand::OpenText(name) => self.open(&name, true),
+            FilesCommand::Preview(name) => self.load_file(&name),
+            FilesCommand::NewText => {
+                if Self::session().launch_with_args("text", silica_idl_rt::Array::new(&["new"])).is_err() {
+                    self.state.set_notice(Some("Text could not open".into()));
+                }
             }
-            FilesCommand::SaveDocument { name, content } => {
-                self.save_document(&name, &content);
-            }
+            FilesCommand::SaveDocument { .. } | FilesCommand::SaveAs | FilesCommand::ResetDocument | FilesCommand::Pick => {}
             FilesCommand::CreateDir(name) => {
                 self.create_subdir(&name);
             }
-            FilesCommand::DeleteEntry(name) => {
-                self.delete_entry(&name);
+            FilesCommand::Rename(..) | FilesCommand::Transfer(..) | FilesCommand::Paste | FilesCommand::DeleteEntry(_) => {
+                if let Err(msg) = self.transfer(cmd) {
+                    self.state.set_notice(Some(msg.into()));
+                }
             }
             FilesCommand::ClipboardSet(text) => {
                 // Over the clipboard limit nothing is copied (never a cut copy).
@@ -737,121 +695,44 @@ impl FilesApp {
     }
 }
 
-enum SaveOutcome {
-    Synced,
-    Revoked,
-    ReadOnly,
-    RetryDirect,
-    Failed(&'static str),
-}
-
-fn write_all_and_sync(f: &mut FileClient, data: &[u8]) -> SaveOutcome {
-    let mut off = 0usize;
-    while off < data.len() {
-        let end = (off + FILE_CHUNK_BYTES).min(data.len());
-        match f.write(off as u64, &data[off..end]) {
-            Ok(rep) => {
-                let wrote = rep.written as usize;
-                if wrote == 0 {
-                    return SaveOutcome::Failed("file write made no progress");
-                }
-                off = off.saturating_add(wrote);
-            }
-            Err(CallError::Transport(TransportError::Revoked)) => return SaveOutcome::Revoked,
-            Err(CallError::Error(FileError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => {
-                return SaveOutcome::ReadOnly;
-            }
-            Err(_) => return SaveOutcome::Failed("file write failed"),
-        }
-    }
-    match f.sync() {
-        Ok(_) => SaveOutcome::Synced,
-        Err(CallError::Transport(TransportError::Revoked)) => SaveOutcome::Revoked,
-        Err(CallError::Error(FileError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => SaveOutcome::ReadOnly,
-        Err(_) => SaveOutcome::Failed("file sync failed"),
+fn vacant(dir: &mut DirClient, name: &str) -> Result<(), &'static str> {
+    if matches!(dir.open_file(name, FILE_RO_RIGHTS), Err(CallError::Error(DirError::NotFound)))
+        && matches!(dir.open_dir(name, DIR_RO_RIGHTS), Err(CallError::Error(DirError::NotFound)))
+    {
+        Ok(())
+    } else {
+        Err("Choose a different name. The destination already exists or is unavailable.")
     }
 }
-
-fn save_via_atomic_rename(dir: &mut DirClient, name: &str, data: &[u8]) -> SaveOutcome {
-    let tmp_name = format!(".{name}.tmp");
-    if tmp_name.len() > 255 {
-        return SaveOutcome::RetryDirect;
-    }
-    match dir.unlink(&tmp_name) {
-        Ok(_) | Err(CallError::Error(DirError::NotFound)) => {}
-        Err(CallError::Transport(TransportError::Revoked)) => return SaveOutcome::Revoked,
-        Err(CallError::Error(DirError::ReadOnly)) => return SaveOutcome::ReadOnly,
-        Err(_) => return SaveOutcome::RetryDirect,
-    }
-    let mut tmp_file = match dir.create_file(&tmp_name) {
-        Ok(rep) => FileClient::from(Channel::owned(rep.file)),
-        Err(CallError::Transport(TransportError::Revoked)) => return SaveOutcome::Revoked,
-        Err(CallError::Error(DirError::ReadOnly)) => return SaveOutcome::ReadOnly,
-        Err(_) => return SaveOutcome::RetryDirect,
-    };
-    match write_all_and_sync(&mut tmp_file, data) {
-        SaveOutcome::Synced => {}
-        other => {
-            let _ = dir.unlink(&tmp_name);
-            return other;
-        }
-    }
-    drop(tmp_file);
-    match dir.rename(&tmp_name, name) {
-        Ok(_) => {}
-        Err(CallError::Transport(TransportError::Revoked)) => return SaveOutcome::Revoked,
-        Err(CallError::Error(DirError::ReadOnly)) => return SaveOutcome::ReadOnly,
-        Err(_) => {
-            let _ = dir.unlink(&tmp_name);
-            return SaveOutcome::RetryDirect;
-        }
-    }
-    match dir.sync() {
-        Ok(_) => SaveOutcome::Synced,
-        Err(CallError::Transport(TransportError::Revoked)) => SaveOutcome::Revoked,
-        Err(CallError::Error(DirError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => SaveOutcome::ReadOnly,
-        Err(_) => SaveOutcome::Failed("directory sync failed"),
-    }
+fn move_entry(src: &mut DirClient, dest: &mut DirClient, name: &str) -> Result<(), &'static str> {
+    vacant(dest, name)?;
+    let target = dest.restrict(DIR_RW_RIGHTS).map_err(|_| "Destination is read-only")?;
+    src.rename_to(name, target.dir, name).map_err(|_| "Cannot move here. Use Copy across drives.")?;
+    dest.sync().map_err(|_| "Move has not synced")?;
+    Ok(())
 }
 
-fn save_direct_and_sync(dir: &mut DirClient, name: &str, data: &[u8]) -> SaveOutcome {
-    let mut f = match dir.open_file(name, FILE_RW_RIGHTS) {
-        Ok(rep) => FileClient::from(Channel::owned(rep.file)),
-        Err(CallError::Error(DirError::NotFound)) => match dir.create_file(name) {
-            Ok(rep) => FileClient::from(Channel::owned(rep.file)),
-            Err(CallError::Transport(TransportError::Revoked)) => return SaveOutcome::Revoked,
-            Err(CallError::Error(DirError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => {
-                return SaveOutcome::ReadOnly;
-            }
-            Err(_) => return SaveOutcome::Failed("create_file failed"),
-        },
-        Err(CallError::Transport(TransportError::Revoked)) => return SaveOutcome::Revoked,
-        Err(CallError::Error(DirError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => {
-            return SaveOutcome::ReadOnly;
+fn copy_file(src: &mut DirClient, dest: &mut DirClient, name: &str) -> Result<(), &'static str> {
+    let mut input = FileClient::from(Channel::owned(src.open_file(name, FILE_RO_RIGHTS).map_err(|_| "Source unavailable")?.file));
+    let len = input.stat().map_err(|_| "Cannot read source")?.stat.size;
+    let file = dest.create_file(name).map_err(|_| "Cannot create copy. Check the name and permissions.")?;
+    let mut output = FileClient::from(Channel::owned(file.file));
+    let mut offset = 0;
+    const FAIL: &str = "Incomplete copy. The source is unchanged.";
+    while offset < len {
+        let block = input.read(offset, (len - offset).min(FILE_CHUNK_BYTES as u64) as u32).map_err(|_| FAIL)?;
+        if block.data.is_empty() {
+            return Err(FAIL);
         }
-        Err(_) => return SaveOutcome::Failed("open_file failed"),
-    };
-
-    if let Err(e) = f.truncate(0) {
-        return match e {
-            CallError::Transport(TransportError::Revoked) => SaveOutcome::Revoked,
-            CallError::Error(FileError::ReadOnly) | CallError::Transport(TransportError::PermissionDenied) => SaveOutcome::ReadOnly,
-            _ => SaveOutcome::Failed("truncate failed"),
-        };
+        let written = output.write(offset, block.data).map_err(|_| FAIL)?.written;
+        if written == 0 {
+            return Err(FAIL);
+        }
+        offset += u64::from(written);
     }
-
-    match write_all_and_sync(&mut f, data) {
-        SaveOutcome::Synced => {}
-        other => return other,
-    }
-    drop(f);
-
-    match dir.sync() {
-        Ok(_) => SaveOutcome::Synced,
-        Err(CallError::Transport(TransportError::Revoked)) => SaveOutcome::Revoked,
-        Err(CallError::Error(DirError::ReadOnly)) | Err(CallError::Transport(TransportError::PermissionDenied)) => SaveOutcome::ReadOnly,
-        Err(_) => SaveOutcome::Failed("directory sync failed"),
-    }
+    output.sync().map_err(|_| FAIL)?;
+    dest.sync().map_err(|_| FAIL)?;
+    Ok(())
 }
 
 fn main(info: &'static ProcessInfo) -> i64 {

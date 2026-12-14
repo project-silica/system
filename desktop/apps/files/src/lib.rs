@@ -1,5 +1,5 @@
 //! Pure `#![no_std]` Files browser, full-featured monospace document editor,
-//! CoW atomic-save state machine, real `silica-ui` widgets (`ScrollbarState`,
+//! scoped document state, real `silica-ui` widgets (`ScrollbarState`,
 //! `ButtonState`, `ContextMenuState`), software renderer, and `silica.ui.A11y`
 //! tree builder.
 //!
@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+mod browser;
+use browser::*;
 
 use alloc::format;
 use alloc::string::String;
@@ -37,13 +39,13 @@ use silica_ui::widgets::{
 pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
 
 /// Default window width in logical pixels.
-pub const DEFAULT_WIDTH: u32 = 640;
+pub const DEFAULT_WIDTH: u32 = 860;
 
 /// Default window height in logical pixels.
-pub const DEFAULT_HEIGHT: u32 = 480;
+pub const DEFAULT_HEIGHT: u32 = 560;
 
-/// Horizontal scope tabs rendered in the frosted-glass header strip (zero left sidebar).
-pub const SCOPE_TABS: [&str; 3] = ["Home Vault", "Documents", "USB Drive"];
+/// Favorites and drive shortcuts in navigation order.
+pub const SCOPE_TABS: [&str; 6] = ["Home", "Documents", "Downloads", "Pictures", "Trash", "External drives"];
 
 /// Default document filename created on `Ctrl+N` / New button when unused.
 pub const DEFAULT_NEW_DOC_NAME: &str = "notes.txt";
@@ -118,8 +120,20 @@ pub enum FilesCommand {
     NavigateUp,
     /// Load file `name` from the active directory into the built-in editor.
     LoadFile(String),
-    /// Atomically write and durably `sync` (`File::sync` + `Directory::sync`) the active document.
-    SaveDocument { name: String, content: String },
+    OpenText(String),
+    NewText,
+    Preview(String),
+    Rename(String, String),
+    Transfer(String, bool),
+    Paste,
+    Pick,
+    SaveAs,
+    ResetDocument,
+    /// Write and sync a Text document via the selected file capability.
+    SaveDocument {
+        name: String,
+        content: String,
+    },
     /// Create a new subdirectory in the active directory and sync.
     CreateDir(String),
     /// Delete a file or empty directory in the active directory and sync.
@@ -548,10 +562,10 @@ impl EditorState {
         self.cursor = end;
     }
 
-    /// Record that the active buffer has been atomically written and durably synced.
+    /// Record that the active buffer has been written and synced.
     pub fn mark_saved(&mut self) {
         self.dirty = false;
-        self.save_note = Some(String::from("Saved & synced durably"));
+        self.save_note = Some(String::from("Saved"));
     }
 
     fn clamped_byte(&self, idx: usize) -> usize {
@@ -598,6 +612,7 @@ pub struct FilesHits {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum A11yTarget {
+    Tool(u32),
     WindowMinimize,
     WindowTile,
     WindowExpand,
@@ -615,6 +630,9 @@ enum A11yTarget {
 /// Complete `#![no_std]` Files application state machine, hit-tester, renderer, and A11y publisher.
 #[derive(Clone, Debug)]
 pub struct FilesState {
+    browser: Browser,
+    image: Option<silica_png::Image>,
+    standalone: bool,
     active_tab: usize,
     mode: ViewMode,
     maximized_or_tiled: bool,
@@ -664,7 +682,7 @@ impl Default for FilesState {
 }
 
 impl FilesState {
-    /// Create a fresh `FilesState` positioned on the `"Home Vault"` tab in table mode.
+    /// Create a fresh `FilesState` positioned on the `"Home"` tab in table mode.
     pub fn new() -> Self {
         Self {
             active_tab: 0,
@@ -690,6 +708,9 @@ impl FilesState {
             volume_read_only: true,
             volume_label: String::from("No mounted data volume"),
             status_notice: None,
+            browser: Browser::default(),
+            image: None,
+            standalone: false,
             hovered_tab: None,
             hovered_row: None,
             hovered_editor: false,
@@ -716,7 +737,7 @@ impl FilesState {
         self.active_tab
     }
 
-    /// Active horizontal scope tab label (`"Home Vault"`, `"Documents"`, or `"USB Drive"`).
+    /// Active horizontal scope tab label (`"Home"`, `"Documents"`, or `"Downloads"`).
     #[inline]
     pub const fn active_tab_name(&self) -> &'static str {
         SCOPE_TABS[self.active_tab]
@@ -875,15 +896,30 @@ impl FilesState {
             ("Read-only", false)
         } else if matches!(self.mode, ViewMode::Editor) && self.editor.dirty {
             ("Modified · Ctrl+S", false)
+        } else if self.standalone {
+            ("Plain text", true)
         } else if self.volume_read_only {
             ("Read-only", false)
         } else {
-            ("Encrypted · Synced", true)
+            ("Connected", true)
         }
+    }
+
+    /// Standalone editor. Open and Save As go through the desktop picker.
+    pub fn text() -> Self {
+        let mut s = Self::new();
+        s.volume_mounted = true;
+        s.volume_read_only = false;
+        s.standalone = true;
+        s.open_new_document(DEFAULT_NEW_DOC_NAME);
+        s
     }
 
     /// Human-readable breadcrumb path for the toolbar.
     pub fn breadcrumb(&self) -> String {
+        if self.standalone {
+            return self.editor.filename.clone();
+        }
         let mut out = String::from(self.active_tab_name());
         for seg in &self.path_segments {
             out.push_str(" / ");
@@ -937,7 +973,12 @@ impl FilesState {
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        self.entries = entries;
+        let previous = self.selected_row;
+        let scroll = self.scroll_row;
+        self.browser.all = entries;
+        self.filter();
+        self.selected_row = previous;
+        self.scroll_row = scroll;
         self.volume_mounted = mounted;
         self.volume_read_only = read_only;
         self.volume_label = volume_label.into();
@@ -952,6 +993,7 @@ impl FilesState {
 
     /// Record entering a subdirectory `name`.
     pub fn push_dir(&mut self, name: impl Into<String>) {
+        self.reset_search();
         self.path_segments.push(name.into());
         self.selected_row = 0;
         self.scroll_row = 0;
@@ -962,6 +1004,7 @@ impl FilesState {
 
     /// Record leaving the current subdirectory back to its parent.
     pub fn pop_dir(&mut self) -> bool {
+        self.reset_search();
         let popped = self.path_segments.pop().is_some();
         if popped {
             self.selected_row = 0;
@@ -1034,8 +1077,15 @@ impl FilesState {
         self.status_notice = None;
     }
 
+    /// A preview has no save path. Release the pixels on dismissal.
+    pub fn preview_png(&mut self, name: &str, image: silica_png::Image) {
+        self.open_editor_read_only(name, "", format!("Quick Preview · {} × {}", image.width, image.height));
+        self.image = Some(image);
+    }
+
     /// Return from the document editor to the file table view.
     pub fn close_editor(&mut self) {
+        self.image = None;
         self.mode = ViewMode::Table;
         self.editor_dragging = false;
         self.pending_discard = None;
@@ -1057,11 +1107,14 @@ impl FilesState {
     }
 
     /// Confirm that the active editor document was durably written and synced to storage,
-    /// resetting the header status pill back to `("Encrypted · Synced", true)`.
+    /// resetting the header status pill back to `("Connected", true)`.
     pub fn mark_saved(&mut self) {
         self.editor.mark_saved();
         self.pending_discard = None;
         self.status_notice = None;
+        if self.standalone {
+            return;
+        }
         let name = self.editor.filename.clone();
         let size = self.editor.content.len() as u64;
         if !name.is_empty() {
@@ -1090,6 +1143,8 @@ impl FilesState {
             self.close_editor();
             return FilesCommand::None;
         }
+        self.reset_search();
+        self.image = None;
         self.active_tab = clamped;
         self.mode = ViewMode::Table;
         self.editor_dragging = false;
@@ -1119,13 +1174,19 @@ impl FilesState {
     fn execute_discard(&mut self, action: PendingDiscard) -> (bool, FilesCommand) {
         match action {
             PendingDiscard::CloseEditor => {
+                if self.standalone {
+                    return (true, FilesCommand::Pick);
+                }
                 self.close_editor();
                 (true, FilesCommand::None)
             }
             PendingDiscard::NewDocument => {
+                if self.mode == ViewMode::Table || !self.standalone {
+                    return (true, FilesCommand::NewText);
+                }
                 let name = self.next_available_doc_name();
                 self.open_new_document(name);
-                (true, FilesCommand::None)
+                (true, FilesCommand::ResetDocument)
             }
             PendingDiscard::SwitchTab(idx) => {
                 let cmd = self.select_tab(idx);
@@ -1167,6 +1228,7 @@ impl FilesState {
         match self.mode {
             ViewMode::Table => {
                 let has_row = self.selected_row < self.entries.len();
+                let file = self.entries.get(self.selected_row).is_some_and(|e| !e.is_dir);
                 let can_write = !self.revoked && self.volume_mounted && !self.volume_read_only;
                 alloc::vec![
                     ContextMenuItem {
@@ -1176,9 +1238,22 @@ impl FilesState {
                         enabled: has_row && !self.revoked,
                         separator_after: false
                     },
+                    ContextMenuItem { id: TEXT, label: "Open with Text", shortcut: "", enabled: file, separator_after: false },
+                    ContextMenuItem { id: PREVIEW, label: "Quick Preview", shortcut: "Space", enabled: file, separator_after: false },
+                    ContextMenuItem { id: INFO, label: "Get Info", shortcut: "Ctrl+I", enabled: has_row, separator_after: true },
+                    ContextMenuItem { id: RENAME, label: "Rename", shortcut: "F2", enabled: has_row && can_write, separator_after: false },
+                    ContextMenuItem { id: CTX_COPY, label: "Copy", shortcut: "Ctrl+C", enabled: file, separator_after: false },
+                    ContextMenuItem {
+                        id: CTX_CUT,
+                        label: "Cut",
+                        shortcut: "Ctrl+X",
+                        enabled: has_row && can_write,
+                        separator_after: false
+                    },
+                    ContextMenuItem { id: CTX_PASTE, label: "Paste", shortcut: "Ctrl+V", enabled: can_write, separator_after: true },
                     ContextMenuItem {
                         id: CTX_NEW_FILE,
-                        label: "New File",
+                        label: "New Text Document",
                         shortcut: "Ctrl+N",
                         enabled: !self.revoked,
                         separator_after: false
@@ -1186,7 +1261,7 @@ impl FilesState {
                     ContextMenuItem { id: CTX_NEW_FOLDER, label: "New Folder", shortcut: "", enabled: can_write, separator_after: true },
                     ContextMenuItem {
                         id: CTX_DELETE,
-                        label: "Delete",
+                        label: if self.active_tab == 4 { "Move to Home" } else { "Move to Trash" },
                         shortcut: "Del",
                         enabled: has_row && can_write,
                         separator_after: false
@@ -1213,6 +1288,9 @@ impl FilesState {
     }
 
     fn execute_context_menu_action(&mut self, id: u32) -> (bool, FilesCommand) {
+        if self.mode == ViewMode::Table && id >= CTX_CUT {
+            return self.browser_action(id);
+        }
         match id {
             CTX_OPEN => self.activate_selected_row(),
             CTX_NEW_FILE => self.request_or_confirm_discard(PendingDiscard::NewDocument),
@@ -1376,6 +1454,23 @@ impl FilesState {
         let shift = (mods & MOD_SHIFT) != 0;
         let alt_or_super = (mods & (MOD_ALT | MOD_SUPER)) != 0;
 
+        if self.mode == ViewMode::Table
+            && !alt_or_super
+            && let Some(result) = self.browser_key(usage, ch, ctrl)
+        {
+            return result;
+        }
+        if self.standalone {
+            if ctrl && usage == KEY_TAB || usage == KEY_ESC {
+                return (false, FilesCommand::None);
+            }
+            if ctrl && usage == 0x12 {
+                return self.request_or_confirm_discard(PendingDiscard::CloseEditor);
+            }
+            if ctrl && shift && usage == KEY_S {
+                return (true, FilesCommand::SaveAs);
+            }
+        }
         // Global Ctrl shortcuts.
         if ctrl && !alt_or_super {
             if usage == KEY_TAB {
@@ -1773,6 +1868,12 @@ impl FilesState {
             }
         }
 
+        if let Some(&(_, id)) = self.browser.tools.iter().find(|(r, _)| r.contains(x, y)) {
+            return self.browser_action(id);
+        }
+        self.browser.focus = false;
+        self.browser.rename = None;
+        self.status_notice = None;
         // Window header buttons (press-capture-release-inside)
         if let Some(btn) = self.header_btn_at(x, y) {
             self.pressed_header_btn = Some(btn);
@@ -2029,6 +2130,7 @@ impl FilesState {
             return Err(A11yError::UnsupportedAction);
         };
         match (target, action) {
+            (A11yTarget::Tool(id), Action::Activate) => Ok(self.browser_action(id)),
             (A11yTarget::WindowMinimize, Action::Activate) => Ok((false, FilesCommand::WindowMinimize)),
             (A11yTarget::WindowTile, Action::Activate) => Ok((false, FilesCommand::WindowTile)),
             (A11yTarget::WindowExpand, Action::Activate) => Ok((false, FilesCommand::WindowExpand)),
@@ -2058,6 +2160,7 @@ impl FilesState {
         let w = canvas.width;
         let h = canvas.height;
         self.hits = FilesHits::default();
+        self.browser.tools.clear();
         self.a11y_targets.clear();
         a11y.clear();
         if w == 0 || h == 0 {
@@ -2072,19 +2175,22 @@ impl FilesState {
         canvas.fill_rect(full, if self.mode == ViewMode::Table && !th.kind.is_dark() { th.surface_elevated } else { th.surface_primary });
 
         let (pill_text, pill_ok) = self.status_pill();
+        let title = if self.standalone { "Text" } else { "Files" };
         let win_id = a11y.push(
-            A11yNode::new(0, Role::Window, "Files", pill_text, full)
+            A11yNode::new(0, Role::Window, title, pill_text, full)
                 .with_state(if focused { STATE_FOCUSED } else { 0 })
                 .with_actions(ACTION_FOCUS | ACTION_DISMISS),
         );
 
-        // 1. Frosted-glass tabbed window header strip (68 px, v2 with Minimize & Restore).
-        let hdr_h = HEADER_HEIGHT.min(h);
-        let hdr_rect = Rect::new(0, 0, w, hdr_h);
+        let table = self.mode == ViewMode::Table;
+        let rail = if table && w >= 590 && h >= 320 { 184 } else { 0 };
+        let compact = table && rail == 0;
+        let hdr_h = if compact { HEADER_HEIGHT } else { 44 }.min(h);
+        let hdr_rect = Rect::new(rail as i32, 0, w - rail, hdr_h);
         let opts = WindowHeaderOpts {
-            title: "Files",
+            title,
             badge: Some((pill_text, pill_ok)),
-            tabs: &SCOPE_TABS,
+            tabs: if compact { &["Home", "Docs", "Down", "Pics", "Trash", "Drives"] } else { &[] },
             active_tab: self.active_tab,
             hovered_tab: self.hovered_tab,
             focused,
@@ -2093,16 +2199,20 @@ impl FilesState {
             pressed_btn: self.pressed_header_btn,
         };
         let mut hdr_a11y = A11yTree::new();
-        let hdr_hits = glass::header(canvas, atlas, th, hdr_rect, &opts, &mut hdr_a11y, SvgIcon::Files);
+        let hdr_hits =
+            glass::header(canvas, atlas, th, hdr_rect, &opts, &mut hdr_a11y, if self.standalone { SvgIcon::Text } else { SvgIcon::Files });
         let controls = hdr_hits.a11y;
         self.hits.header = hdr_hits;
+        if rail > 0 {
+            self.favorites(canvas, atlas, th, Rect::new(0, 0, rail, h), &mut hdr_a11y)
+        }
         self.merge_header_a11y(a11y, win_id, &hdr_a11y, controls);
 
         // 2. Crisp Tier-2 workspace body below the header.
         if h <= hdr_h + 8 {
             return;
         }
-        let body_rect = Rect::new(0, hdr_h as i32, w, h - hdr_h);
+        let body_rect = Rect::new(rail as i32, hdr_h as i32, w - rail, h - hdr_h);
         let crumb = self.breadcrumb();
         let body_id = a11y.push(A11yNode::new(win_id, Role::Panel, "Workspace", crumb.as_str(), body_rect));
 
@@ -2112,6 +2222,31 @@ impl FilesState {
         self.render_toolbar(canvas, atlas, th, toolbar_rect, &crumb, body_id, a11y);
 
         let mut cur_y = toolbar_rect.bottom();
+        if table && body_rect.bottom() - cur_y >= 90 {
+            self.tools(canvas, atlas, th, Rect::new(body_rect.x, cur_y, body_rect.w, 40), body_id, a11y);
+            cur_y += 40;
+        }
+        if let Some(msg) = &self.status_notice
+            && !self.revoked
+            && body_rect.bottom() - cur_y >= 60
+        {
+            let r = Rect::new(body_rect.x + 12, cur_y, body_rect.w.saturating_sub(24), 30);
+            fill_rounded_rect(canvas, r, 9., th.accent_tint);
+            draw_text_truncated(
+                canvas,
+                atlas,
+                r.x + 10,
+                r.y + 7,
+                r.w.saturating_sub(20),
+                FontFamily::Sans,
+                12,
+                Weight::Medium,
+                th.text_primary,
+                msg,
+            );
+            a11y.push(A11yNode::new(body_id, Role::Label, msg.clone(), "", r));
+            cur_y += 34;
+        }
 
         // 2b. Capability revocation banner (graceful non-panicking state when revoked mid-run).
         if self.revoked && body_rect.bottom() - cur_y >= 56 {
@@ -2134,7 +2269,14 @@ impl FilesState {
             let content_rect = Rect::new(body_rect.x, cur_y, body_rect.w, rem_h);
             match self.mode {
                 ViewMode::Table => self.render_table(canvas, atlas, th, content_rect, focused, body_id, a11y),
-                ViewMode::Editor => self.render_editor(canvas, atlas, th, content_rect, focused, body_id, a11y),
+                ViewMode::Editor => {
+                    if let Some(image) = &self.image {
+                        glass::bitmap(canvas, content_rect.inset(12), &image.pixels, image.width, image.height, false);
+                        a11y.push(A11yNode::new(body_id, Role::Label, self.editor.filename.clone(), "PNG", content_rect));
+                    } else {
+                        self.render_editor(canvas, atlas, th, content_rect, focused, body_id, a11y)
+                    }
+                }
             }
         }
 
@@ -2196,14 +2338,14 @@ impl FilesState {
 
         match self.mode {
             ViewMode::Table => {
-                let ref_w = 94u32;
+                let ref_w = 34u32;
                 if right_x - (ref_w as i32) > rect.x + 120 {
                     let r = Rect::new(right_x - (ref_w as i32), btn_y, ref_w, btn_h);
                     glass::action(
                         canvas,
                         atlas,
                         r,
-                        "Refresh",
+                        "",
                         Some(Icon::Refresh),
                         ButtonStyle::Secondary,
                         &self.refresh_btn_state,
@@ -2247,7 +2389,7 @@ impl FilesState {
             ViewMode::Editor => {
                 let save_enabled = !self.revoked && self.editor.is_writable();
                 let save_w = 80u32;
-                if right_x - (save_w as i32) > rect.x + 120 {
+                if self.editor.is_writable() && right_x - (save_w as i32) > rect.x + 120 {
                     let r = Rect::new(right_x - (save_w as i32), btn_y, save_w, btn_h);
                     glass::action(canvas, atlas, r, "Save", None, ButtonStyle::Primary, &self.save_btn_state, save_enabled, false, th);
                     self.hits.save_btn = r;
@@ -2261,14 +2403,15 @@ impl FilesState {
                 }
 
                 let back_w = 90u32;
+                let back = if self.standalone { "Open…" } else { "Back" };
                 if right_x - (back_w as i32) > rect.x + 100 {
                     let r = Rect::new(right_x - (back_w as i32), btn_y, back_w, btn_h);
                     glass::action(
                         canvas,
                         atlas,
                         r,
-                        "Back",
-                        Some(Icon::Back),
+                        back,
+                        if self.standalone { Some(Icon::Folder) } else { Some(Icon::Back) },
                         ButtonStyle::Secondary,
                         &self.back_btn_state,
                         true,
@@ -2277,7 +2420,8 @@ impl FilesState {
                     );
                     self.hits.back_btn = r;
                     let id = a11y.push(
-                        A11yNode::new(tb_id, Role::Button, "Back", "Esc", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS | ACTION_DISMISS),
+                        A11yNode::new(tb_id, Role::Button, back, if self.standalone { "Ctrl+O" } else { "Esc" }, r)
+                            .with_actions(ACTION_ACTIVATE | ACTION_FOCUS | ACTION_DISMISS),
                     );
                     self.a11y_targets.push((id, A11yTarget::BtnBack));
                     right_x = r.x - 8;
@@ -2437,11 +2581,13 @@ impl FilesState {
         let table_id = a11y.push(A11yNode::new(parent_id, Role::Table, self.active_tab_name(), table_val, rect));
 
         // Column header strip (28 px).
-        let col_hdr_h = 28u32.min(rect.h);
+        let grid = self.browser.grid;
+        let col_hdr_h = if grid { 0 } else { 28u32.min(rect.h) };
         let rows_top = rect.y + (col_hdr_h as i32) + 4;
         let rows_avail_h = (rect.bottom() - rows_top - 8).max(0) as u32;
-        let row_h = 36u32;
-        let visible_cap = (rows_avail_h / row_h).max(1) as usize;
+        let cols = if grid { (rect.w / 116).max(1) as usize } else { 1 };
+        let row_h = if grid { 88 } else { 36 };
+        let visible_cap = (rows_avail_h / row_h).max(1) as usize * cols;
 
         // Update vertical scrollbar metrics (NEVER snap back unless ensure_selection_visible is true!).
         self.table_scrollbar.set_metrics(self.entries.len() as u32, visible_cap as u32);
@@ -2454,17 +2600,18 @@ impl FilesState {
         let size_col_x = mod_col_x - 12 - size_col_w;
         let name_col_x = rect.x + 54;
 
-        draw_text(canvas, atlas, name_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Name");
-        draw_text(canvas, atlas, size_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Size");
-        draw_text(canvas, atlas, mod_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Modified");
-        canvas.blend_rect(Rect::new(rect.x + 12, rect.y + (col_hdr_h as i32) - 1, rect.w.saturating_sub(24), 1), th.divider_hairline);
-
+        if !grid {
+            draw_text(canvas, atlas, name_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Name");
+            draw_text(canvas, atlas, size_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Size");
+            draw_text(canvas, atlas, mod_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Status");
+            canvas.blend_rect(Rect::new(rect.x + 12, rect.y + (col_hdr_h as i32) - 1, rect.w.saturating_sub(24), 1), th.divider_hairline);
+        }
         if self.entries.is_empty() {
             let empty_rect = Rect::new(rect.x + 16, rows_top, rect.w.saturating_sub(32).max(1), rows_avail_h.max(1));
             let (headline, subline) = if self.revoked {
                 ("Access Revoked", "Directory listing unavailable after capability revocation.")
             } else if !self.volume_mounted {
-                if self.active_tab == 2 {
+                if self.active_tab == 5 {
                     ("No USB drive connected", "Attach a FAT or exFAT removable drive and click Refresh.")
                 } else {
                     ("No mounted data volume", "Press Ctrl+N to draft notes.txt or attach a data volume.")
@@ -2531,15 +2678,16 @@ impl FilesState {
 
         for (vis_idx, idx) in (self.scroll_row..end_idx).enumerate() {
             let entry = &self.entries[idx];
-            let ry = rows_top + (vis_idx as i32) * (row_h as i32);
+            let ry = rows_top + ((vis_idx / cols) as i32) * (row_h as i32);
             if ry + (row_h as i32) > rect.bottom() {
                 break;
             }
-            let rr = Rect::new(rect.x + 8, ry, row_w, row_h);
+            let cell = row_w / cols as u32;
+            let rr = Rect::new(rect.x + 8 + (vis_idx % cols) as i32 * cell as i32, ry, cell, row_h);
             let is_sel = idx == self.selected_row;
             let is_hov = self.hovered_row == Some(idx);
 
-            if is_sel || is_hov || vis_idx % 2 == 1 {
+            if is_sel || is_hov || (!grid && vis_idx % 2 == 1) {
                 let fill = if is_sel {
                     th.accent_primary.with_alpha(if th.kind.is_dark() { 45 } else { 56 })
                 } else if is_hov {
@@ -2549,61 +2697,81 @@ impl FilesState {
                 };
                 fill_rounded_rect(canvas, rr.inset(1), 9., fill);
             }
-            let x = rr.x + 12;
-            let y = rr.y + 8;
-            if entry.is_dir {
-                let blue = Color::rgb(36, 126, 234);
-                fill_rounded_rect(canvas, Rect::new(x, y + 1, 11, 8), 2.5, blue);
-                fill_rounded_rect(canvas, Rect::new(x, y + 4, 23, 15), 3., blue);
-                glass::gradient(canvas, Rect::new(x, y + 6, 23, 14), 3., Color::rgb(109, 212, 255), blue);
-                canvas.blend_rect(Rect::new(x + 2, y + 6, 19, 1), Color::rgba(255, 255, 255, 150));
-            } else {
-                let page = Rect::new(x + 3, y, 16, 20);
-                fill_rounded_rect(canvas, page, 3., th.surface_elevated);
-                stroke_rounded_rect(canvas, page, 3., 1., th.text_secondary.with_alpha(115));
-                for (dy, w) in [(5, 9), (9, 9), (13, 6)] {
-                    canvas.blend_rect(Rect::new(x + 7, y + dy, w, 1), if dy == 5 { th.accent_primary } else { th.text_muted });
-                }
-            }
-
             let size_str = format_entry_size(entry.size, entry.is_dir);
-            draw_text_truncated(
-                canvas,
-                atlas,
-                name_col_x,
-                rr.y + 9,
-                name_max_w,
-                FontFamily::Sans,
-                14,
-                Weight::Medium,
-                th.text_primary,
-                &entry.name,
-            );
-            draw_text_truncated(
-                canvas,
-                atlas,
-                size_col_x,
-                rr.y + 10,
-                size_col_w.max(24) as u32,
-                FontFamily::Sans,
-                12,
-                Weight::Regular,
-                th.text_secondary,
-                &size_str,
-            );
-            draw_text_truncated(
-                canvas,
-                atlas,
-                mod_col_x,
-                rr.y + 10,
-                mod_col_w.max(24) as u32,
-                FontFamily::Sans,
-                12,
-                Weight::Regular,
-                th.text_muted,
-                &entry.modified,
-            );
+            if grid {
+                let icon = Rect::new(rr.x + rr.w as i32 / 2 - 23, rr.y + 9, 46, 46);
+                if entry.is_dir {
+                    let blue = Color::rgb(31, 129, 238);
+                    fill_rounded_rect(canvas, Rect::new(icon.x, icon.y + 6, 23, 13), 5., blue);
+                    fill_rounded_rect(canvas, Rect::new(icon.x, icon.y + 10, 46, 30), 6., blue);
+                    glass::gradient(canvas, Rect::new(icon.x, icon.y + 14, 46, 28), 5., Color::rgb(110, 214, 255), blue);
+                } else {
+                    silica_ui::icons::draw_svg_icon(canvas, SvgIcon::Text, icon, th.accent_primary);
+                }
+                glass::centered(
+                    canvas,
+                    atlas,
+                    Rect::new(rr.x + 4, rr.y + 54, rr.w.saturating_sub(8), 25),
+                    12,
+                    Weight::Medium,
+                    th.text_primary,
+                    &entry.name,
+                );
+            } else {
+                let x = rr.x + 12;
+                let y = rr.y + 8;
+                if entry.is_dir {
+                    let blue = Color::rgb(36, 126, 234);
+                    fill_rounded_rect(canvas, Rect::new(x, y + 1, 11, 8), 2.5, blue);
+                    fill_rounded_rect(canvas, Rect::new(x, y + 4, 23, 15), 3., blue);
+                    glass::gradient(canvas, Rect::new(x, y + 6, 23, 14), 3., Color::rgb(109, 212, 255), blue);
+                    canvas.blend_rect(Rect::new(x + 2, y + 6, 19, 1), Color::rgba(255, 255, 255, 150));
+                } else {
+                    let page = Rect::new(x + 3, y, 16, 20);
+                    fill_rounded_rect(canvas, page, 3., th.surface_elevated);
+                    stroke_rounded_rect(canvas, page, 3., 1., th.text_secondary.with_alpha(115));
+                    for (dy, w) in [(5, 9), (9, 9), (13, 6)] {
+                        canvas.blend_rect(Rect::new(x + 7, y + dy, w, 1), if dy == 5 { th.accent_primary } else { th.text_muted });
+                    }
+                }
 
+                draw_text_truncated(
+                    canvas,
+                    atlas,
+                    name_col_x,
+                    rr.y + 9,
+                    name_max_w,
+                    FontFamily::Sans,
+                    14,
+                    Weight::Medium,
+                    th.text_primary,
+                    &entry.name,
+                );
+                draw_text_truncated(
+                    canvas,
+                    atlas,
+                    size_col_x,
+                    rr.y + 10,
+                    size_col_w.max(24) as u32,
+                    FontFamily::Sans,
+                    12,
+                    Weight::Regular,
+                    th.text_secondary,
+                    &size_str,
+                );
+                draw_text_truncated(
+                    canvas,
+                    atlas,
+                    mod_col_x,
+                    rr.y + 10,
+                    mod_col_w.max(24) as u32,
+                    FontFamily::Sans,
+                    12,
+                    Weight::Regular,
+                    th.text_muted,
+                    &entry.modified,
+                );
+            }
             self.hits.rows.push((idx, rr));
 
             let mut flags = 0;
@@ -2788,9 +2956,9 @@ impl FilesState {
             let note = self.editor.save_note.as_deref().unwrap_or(if !self.editor.is_writable() {
                 "Read-only preview · Copy allowed"
             } else if self.editor.dirty {
-                "Unsaved changes · Ctrl+S atomic write & sync"
+                "Edited · Ctrl+S to save"
             } else {
-                "Synced · Ctrl+S to commit"
+                "UTF-8 · Ctrl+Shift+S to save a copy"
             });
             let status_line = format!("Ln {}, Col {} · {} B · {}", cur_line + 1, cur_col + 1, self.editor.content.len(), note);
             draw_text_truncated(
@@ -2895,10 +3063,35 @@ mod tests {
     }
 
     #[test]
+    fn filtering_and_rename_preserve_the_real_entry_name() {
+        let mut s = FilesState::new();
+        s.set_entries(sample_entries(), true, false, "Home");
+        s.browser_action(SEARCH);
+        for ch in "NOTES".chars() {
+            s.handle_key(0, 0, ch as u32);
+        }
+        s.handle_key(KEY_ENTER, 0, 0);
+        assert_eq!(s.entries.len(), 1);
+        assert_eq!(s.browser_action(PREVIEW).1, FilesCommand::Preview("notes.txt".into()));
+        s.browser_action(RENAME);
+        s.handle_key(KEY_A, MOD_CTRL, 0);
+        for ch in "résumé.txt".chars() {
+            s.handle_key(0, 0, ch as u32);
+        }
+        assert_eq!(s.handle_key(KEY_ENTER, 0, 0).1, FilesCommand::Rename("notes.txt".into(), "résumé.txt".into()));
+        s.handle_key(KEY_ESC, 0, 0);
+        assert_eq!(s.entries.len(), 4);
+        let mut text = FilesState::text();
+        assert_eq!(text.handle_key(0x12, MOD_CTRL, 0).1, FilesCommand::Pick);
+        assert_eq!(text.handle_key(KEY_S, MOD_CTRL | MOD_SHIFT, 0).1, FilesCommand::SaveAs);
+        assert!(!text.is_read_only());
+    }
+
+    #[test]
     fn tab_switching_via_ctrl_tab_and_pointer_click() {
         let mut state = FilesState::new();
         assert_eq!(state.active_tab(), 0);
-        assert_eq!(state.active_tab_name(), "Home Vault");
+        assert_eq!(state.active_tab_name(), "Home");
         // Unmounted volume NEVER shows green Synced pill
         assert_eq!(state.status_pill(), ("No Volume", false));
 
@@ -2911,7 +3104,7 @@ mod tests {
         let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::SwitchTab(2));
-        assert_eq!(state.active_tab_name(), "USB Drive");
+        assert_eq!(state.active_tab_name(), "Downloads");
 
         // Ctrl+Shift+Tab cycles backward.
         let (dirty, cmd) =
@@ -2925,7 +3118,7 @@ mod tests {
         let mut atlas = GlyphAtlas::new();
         let mut a11y = A11yTree::new();
         state.render(&mut canvas, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
-        assert_eq!(state.hits().header.tabs.len(), 3);
+        assert_eq!(state.hits().header.tabs.len(), 6);
 
         // Clicking already-active tab 1 is a no-op!
         let tab1 = state.hits().header.tabs[1];
@@ -2933,7 +3126,7 @@ mod tests {
         assert!(!dirty);
         assert_eq!(cmd, FilesCommand::None);
 
-        // Pointer click on tab 0 ("Home Vault") switches cleanly back to tab 0.
+        // Pointer click on tab 0 ("Home") switches cleanly back to tab 0.
         let tab0 = state.hits().header.tabs[0];
         let (dirty, cmd) = state.handle_event(UiEvent::PointerButton { button: 1, pressed: true, x: tab0.x + 4, y: tab0.y + 4, mods: 0 });
         assert!(dirty);
@@ -3086,10 +3279,11 @@ mod tests {
         assert!(dirty);
         assert_eq!(state.mode(), ViewMode::Table);
 
-        // Ctrl+N picks free name "notes-2.txt" because "notes.txt" already exists!
-        let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_N, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
+        // Files delegates new documents to Text.
+        let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_N, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
-        assert_eq!(state.editor().filename, "notes-2.txt");
+        assert_eq!(cmd, FilesCommand::NewText);
+        assert_eq!(state.next_available_doc_name(), "notes-2.txt");
 
         // Read-only binary / truncated file blocks edits & saves
         state.open_editor_read_only("big.bin", "preview", "Read-only: binary file contains NUL bytes");
@@ -3105,7 +3299,7 @@ mod tests {
     fn row_navigation_editor_typing_dirty_flag_and_save_sync_confirmation() {
         let mut state = FilesState::new();
         state.set_entries(sample_entries(), true, false, "Silica CoW");
-        assert_eq!(state.status_pill(), ("Encrypted · Synced", true));
+        assert_eq!(state.status_pill(), ("Connected", true));
         assert_eq!(state.selected_row(), 0);
         assert!(state.entries()[0].is_dir);
 
@@ -3124,7 +3318,7 @@ mod tests {
         state.open_editor("notes.txt", "Hello");
         assert_eq!(state.mode(), ViewMode::Editor);
         assert!(!state.editor().dirty);
-        assert_eq!(state.status_pill(), ("Encrypted · Synced", true));
+        assert_eq!(state.status_pill(), ("Connected", true));
 
         for c in " Silica!".chars() {
             let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: 0, pressed: true, repeat: false, mods: 0, ch: c as u32 });
@@ -3146,7 +3340,7 @@ mod tests {
 
         state.mark_saved();
         assert!(!state.editor().dirty);
-        assert_eq!(state.status_pill(), ("Encrypted · Synced", true));
+        assert_eq!(state.status_pill(), ("Connected", true));
 
         // Esc returns cleanly to Table view when clean.
         state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, repeat: false, mods: 0, ch: 0 });
@@ -3214,27 +3408,27 @@ mod tests {
 
         let (light_tbl_a, a11y_tbl) = render_scene(ThemeKind::DaylightQuartz, false);
         let (light_tbl_b, _) = render_scene(ThemeKind::DaylightQuartz, false);
-        assert_eq!(light_tbl_a, light_tbl_b, "Daylight Quartz table render must be deterministic");
+        assert_eq!(light_tbl_a, light_tbl_b, "Light table render must be deterministic");
 
         let (dark_tbl_a, _) = render_scene(ThemeKind::DarkPrism, false);
         let (dark_tbl_b, _) = render_scene(ThemeKind::DarkPrism, false);
-        assert_eq!(dark_tbl_a, dark_tbl_b, "Dark Prism table render must be deterministic");
+        assert_eq!(dark_tbl_a, dark_tbl_b, "Dark table render must be deterministic");
         assert_ne!(light_tbl_a, dark_tbl_a, "Light and dark themes must produce distinct pixels");
 
         assert!(a11y_tbl.nodes().iter().any(|n| n.role == Role::Window && n.name == "Files"));
         assert!(a11y_tbl.nodes().iter().any(|n| n.role == Role::TabList));
-        assert_eq!(a11y_tbl.nodes().iter().filter(|n| n.role == Role::Tab).count(), 3);
+        assert_eq!(a11y_tbl.nodes().iter().filter(|n| n.role == Role::Tab).count(), 6);
         assert!(a11y_tbl.nodes().iter().any(|n| n.role == Role::Table));
         assert_eq!(a11y_tbl.nodes().iter().filter(|n| n.role == Role::Row).count(), 4);
         assert!(a11y_tbl.nodes().iter().any(|n| n.role == Role::Button && n.name == "New Document"));
 
         let (light_ed_a, a11y_ed) = render_scene(ThemeKind::DaylightQuartz, true);
         let (light_ed_b, _) = render_scene(ThemeKind::DaylightQuartz, true);
-        assert_eq!(light_ed_a, light_ed_b, "Daylight Quartz editor render must be deterministic");
+        assert_eq!(light_ed_a, light_ed_b, "Light editor render must be deterministic");
 
         let (dark_ed_a, _) = render_scene(ThemeKind::DarkPrism, true);
         let (dark_ed_b, _) = render_scene(ThemeKind::DarkPrism, true);
-        assert_eq!(dark_ed_a, dark_ed_b, "Dark Prism editor render must be deterministic");
+        assert_eq!(dark_ed_a, dark_ed_b, "Dark editor render must be deterministic");
         assert_ne!(light_ed_a, dark_ed_a);
         assert_ne!(light_tbl_a, light_ed_a);
 
@@ -3262,9 +3456,9 @@ mod tests {
         let new_id = a11y.nodes().iter().find(|n| n.role == Role::Button && n.name == "New Document").expect("New button").id;
         let (redraw, cmd) = state.perform_a11y_action(&mut a11y, new_id, Action::Activate).expect("activate New");
         assert!(redraw);
-        assert_eq!(cmd, FilesCommand::None);
-        assert_eq!(state.mode(), ViewMode::Editor);
-        assert_eq!(state.editor().filename, DEFAULT_NEW_DOC_NAME);
+        assert_eq!(cmd, FilesCommand::NewText);
+        assert_eq!(state.mode(), ViewMode::Table);
+        state.open_editor_read_only("preview.txt", "Hello", "Preview");
 
         {
             let mut canvas = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);

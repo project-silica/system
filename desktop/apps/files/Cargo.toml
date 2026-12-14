@@ -21,6 +21,7 @@ silica-rt = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
 silica-sdk = { workspace = true }
+silica-png = { workspace = true }
 silica-ui = { workspace = true }
 
 [lints]

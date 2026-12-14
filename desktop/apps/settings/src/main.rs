@@ -24,9 +24,11 @@ use settings::{
     AudioOutputItem, AudioSnapshot, DEFAULT_ETH_MTU, DEFAULT_HEIGHT, DEFAULT_WIDTH, DeviceItem, DeviceKind, DisplayItem, HEADER_HEIGHT,
     SettingsAction, SettingsApp, SettingsSnapshot, SettingsTab, SlotEntry, SlotsState,
 };
-use silica_idl_rt::{CallError, TransportError};
+use silica_idl_rt::{Array, CallError, CapList, ReplyBuf, TransportError};
+use silica_protocols::app::activation;
 use silica_protocols::audio::mixer;
 use silica_protocols::device::manager as dev_mgr;
+use silica_protocols::fs::directory;
 use silica_protocols::net::tcp;
 use silica_protocols::session::manager as session_mgr;
 use silica_protocols::system::manager as sys_mgr;
@@ -35,10 +37,12 @@ use silica_protocols::ui::compositor::{SurfaceRole, Theme as WireTheme};
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::Tile;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
-use silica_rt::sys::{self, Cap, Rights, Wait};
-use silica_rt::{ProcessInfo, println, slots};
+use silica_rt::ipc::{Events, serve_events_until};
+use silica_rt::sys::{self, Cap, Rights};
+use silica_rt::{ProcessInfo, slots};
 use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, app_signal_bit};
 use silica_sdk::{HeaderControl, SLOT_AUDIO, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, Surface};
+use silica_ui::kit::preferences::OwnedPrefs;
 
 const SIG_DEVICES_CHANGED: u64 = match app_signal_bit(0) {
     Some(b) => b,
@@ -200,7 +204,6 @@ impl SettingsRuntime {
         let (tpm_ok, tpm_devs) = list_devices_by_class(&mut self.devices, dev_mgr::Class::Tpm, DeviceKind::Tpm);
         dev_any_ok |= tpm_ok;
         if let Some(first) = tpm_devs.first() {
-            snap.system.tpm_verified = true;
             snap.system.tpm_driver = Some(first.driver.clone());
         }
         snap.devices_available = dev_any_ok;
@@ -292,10 +295,81 @@ impl SettingsRuntime {
             let st = rep.status;
             snap.system.session_user = String::from(st.user);
             snap.system.compositor_restarts = st.compositor_restarts;
-            snap.system.tpm_verified |= st.tpm_verified;
+            snap.system.tpm_verified = st.tpm_verified;
             self.ui.set_dark_theme(st.dark_theme);
         }
 
+        let page = self.ui.tab();
+        let x = &mut self.ui.extra;
+        if let Ok(r) = self.session.get_preferences() {
+            x.prefs = OwnedPrefs::from_wire(&r.prefs);
+        }
+        match page {
+            SettingsTab::Appearance | SettingsTab::Storage => {
+                x.storage.clear();
+                x.pictures.clear();
+                if let Ok(r) = self.session.open_home() {
+                    let mut home = directory::Client::<Channel, Handle>::from(Channel::owned(r.home));
+                    if let Ok(st) = home.stats() {
+                        for (label, n) in [
+                            ("Capacity", st.total_blocks),
+                            ("Used", st.total_blocks.saturating_sub(st.free_blocks)),
+                            ("Available", st.free_blocks),
+                        ] {
+                            x.storage.push((label.into(), alloc::format!("{} MiB", n / 256)));
+                        }
+                    }
+                    if let Ok(r) = home.open_dir("Pictures", 1) {
+                        let mut dir = directory::Client::<Channel, Handle>::from(Channel::owned(r.dir));
+                        let mut cursor = 0;
+                        while let Ok(page) = dir.entries(cursor) {
+                            for e in page.entries.iter() {
+                                if e.kind == directory::EntryKind::File
+                                    && e.name.len() <= 119
+                                    && e.name.to_ascii_lowercase().ends_with(".png")
+                                {
+                                    x.pictures.push(alloc::format!("Pictures/{}", e.name));
+                                }
+                            }
+                            if page.next <= cursor || x.pictures.len() >= 128 {
+                                break;
+                            }
+                            cursor = page.next;
+                        }
+                        x.pictures.sort();
+                    }
+                }
+            }
+            SettingsTab::Dock => {
+                x.apps.clear();
+                if let Ok(r) = self.session.apps() {
+                    x.apps = r.apps.iter().map(|a| (a.app_id.into(), a.name.into())).collect();
+                }
+            }
+            SettingsTab::Network => {
+                x.network.available = false;
+                if let Ok(r) = self.net.get_config() {
+                    x.network.load(r.config);
+                }
+            }
+            SettingsTab::Privacy => {
+                x.grants.clear();
+                if let Ok(r) = self.session.list_grants() {
+                    x.grants =
+                        r.grants.iter().filter(|g| g.active).map(|g| (g.grant_id, g.app_name.into(), g.scope_label.into())).collect();
+                }
+            }
+            SettingsTab::Notifications => {
+                x.notifications.clear();
+                if let Ok(r) = self.session.open_notifications() {
+                    let mut nc = silica_protocols::ui::notifications::Client::<Channel, Handle>::from(Channel::owned(r.notifications));
+                    if let Ok(r) = nc.list() {
+                        x.notifications = r.items.iter().map(|n| (n.id, n.app_id.into(), n.title.into())).collect();
+                    }
+                }
+            }
+            _ => {}
+        }
         self.ui.update_snapshot(snap);
     }
 
@@ -312,6 +386,44 @@ impl SettingsRuntime {
     /// Execute a semantic [`SettingsAction`] with truthful rollback on IPC error or revocation.
     fn execute_action(&mut self, action: SettingsAction) {
         match action {
+            SettingsAction::SavePreferences => {
+                let ok = self.ui.extra.prefs.with_wire(|p| self.session.set_preferences(p).is_ok());
+                if !ok {
+                    self.ui.set_status_note(Some("Couldn’t save preferences.".into()));
+                }
+                self.refresh_snapshot();
+            }
+            SettingsAction::SaveNetwork => {
+                if let Some(config) = self.ui.extra.network.config() {
+                    if self.net.set_config(config).is_ok() {
+                        self.ui.extra.network.dirty = false;
+                        self.refresh_snapshot();
+                    } else {
+                        self.ui.set_status_note(Some("The network service declined this configuration.".into()));
+                    }
+                } else {
+                    self.ui.set_status_note(Some("Check the IPv4 addresses and prefix length.".into()));
+                }
+            }
+            SettingsAction::ChangePassphrase => {
+                let [old, new, _] = &self.ui.extra.passwords;
+                let ok = self.session.set_credentials(&self.ui.snapshot().system.session_user, old, new).is_ok();
+                self.ui.extra.cancel_entry();
+                self.ui.set_status_note(Some(if ok { "Passphrase updated." } else { "Couldn’t change the passphrase." }.into()));
+            }
+            SettingsAction::Revoke(id) => {
+                if self.session.revoke_grant(id).is_err() {
+                    self.ui.set_status_note(Some("Couldn’t revoke this permission.".into()));
+                }
+                self.refresh_snapshot();
+            }
+            SettingsAction::Dismiss(id) => {
+                if let Ok(r) = self.session.open_notifications() {
+                    let mut nc = silica_protocols::ui::notifications::Client::<Channel, Handle>::from(Channel::owned(r.notifications));
+                    let _ = nc.dismiss(id);
+                }
+                self.refresh_snapshot();
+            }
             SettingsAction::SetTheme(dark) => match self.session.set_theme(dark) {
                 Ok(_) => {
                     self.ui.set_theme_control_available(true);
@@ -502,13 +614,14 @@ fn list_devices_by_class(
 
 fn main(info: &'static ProcessInfo) -> i64 {
     let initial_dark = info.args[0] != 0;
-    let initial_tab = silica_rt::option("tab").and_then(SettingsTab::from_name).or_else(|| match info.args[1] {
-        1 => Some(SettingsTab::Audio),
-        2 => Some(SettingsTab::Input),
-        3 => Some(SettingsTab::Network),
-        4 => Some(SettingsTab::System),
-        _ => None,
-    });
+    let initial_tab =
+        silica_rt::option("arg").or_else(|| silica_rt::option("tab")).and_then(SettingsTab::from_name).or_else(|| match info.args[1] {
+            1 => Some(SettingsTab::Audio),
+            2 => Some(SettingsTab::Input),
+            3 => Some(SettingsTab::Network),
+            4 => Some(SettingsTab::System),
+            _ => None,
+        });
     let mut rt = SettingsRuntime::new(initial_dark, initial_tab);
 
     // Register live event watches BEFORE the initial snapshot so changes between
@@ -520,16 +633,34 @@ fn main(info: &'static ProcessInfo) -> i64 {
         rt.render_and_present();
     }
 
-    loop {
-        if rt.should_exit {
-            return 0;
-        }
-        match sys::recv(slots::EVENTS, Wait::Forever) {
-            Ok(msg) => rt.handle_signals(msg.badge),
-            Err(_) => {
-                println!("ERROR: settings: events notification closed");
-                return 1;
+    serve_events_until(Cap(slots::FIRST_GRANT + silica_sdk::SLOT_ACTIVATION), slots::EVENTS, &mut rt, |s| s.should_exit);
+    0
+}
+
+impl activation::Server<Handle> for SettingsRuntime {
+    fn activate<'a>(
+        &'a mut self,
+        args: Array<'a, &'a str>,
+        _: Option<Handle>,
+        _: Option<Handle>,
+        _: Option<Handle>,
+        _: Option<Handle>,
+        _: Array<'a, &'a str>,
+    ) -> Result<activation::ActivateReply, activation::Error> {
+        if let Some(tab) = args.iter().next().and_then(SettingsTab::from_name) {
+            self.ui.set_tab(tab);
+            if let Some(note) = Self::derive_event_note(SIG_DEVICES_CHANGED) {
+                let _ = sys::signal(note.cap());
             }
         }
+        Ok(activation::ActivateReply {})
+    }
+}
+impl Events for SettingsRuntime {
+    fn call(&mut self, _: u64, request: &[u8], caps: CapList<Handle>, reply: &mut dyn ReplyBuf, reply_caps: &mut CapList<Handle>) -> usize {
+        activation::dispatch(self, request, caps, reply, reply_caps)
+    }
+    fn signals(&mut self, bits: u64) {
+        self.handle_signals(bits)
     }
 }

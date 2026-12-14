@@ -415,7 +415,7 @@ fn check_login(
         let login_deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
         loop {
             if let Ok((nodes, _)) = collect_a11y_tree(comp)
-                && nodes.iter().any(|n| n.name == "Set Passphrase & Unlock" || n.name == "Unlock Session")
+                && nodes.iter().any(|n| n.name == "Continue setup" || n.name == "Set Passphrase & Unlock" || n.name == "Unlock Session")
             {
                 break;
             }

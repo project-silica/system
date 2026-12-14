@@ -1,0 +1,12 @@
+[app]
+id = "text"
+name = "Text"
+version = "0.1.0"
+bin = "bin/text"
+description = "Write and edit plain text"
+categories = ["Utilities"]
+handles = ["text/*"]
+single_instance = true
+default_size = [720, 500]
+memory_bits = 24
+caps = ["ui", "picker"]

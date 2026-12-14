@@ -1,6 +1,6 @@
 //! Silica OS M6 desktop **Settings** UI engine (`#![no_std]`, `#![forbid(unsafe_code)]`).
 //!
-//! Pure, deterministic, host-testable settings state machine, adaptive five-pane
+//! Pure, deterministic, host-testable settings state machine, adaptive
 //! frosted-glass layout (`Displays`, `Audio`, `Input`, `Network`, `System`),
 //! real `silica-ui` widgets (`SliderState`, `ScrollbarState`, `ButtonState`,
 //! `ToggleState`), scaled multi-display diagram, live theme/volume/output controls
@@ -27,16 +27,16 @@ use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_trunc
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::icons::{SvgIcon, draw_svg_icon};
 use silica_ui::kit::glass;
-use silica_ui::tokens::{Color, Theme, ThemeKind, theme};
+use silica_ui::tokens::{Color, Theme, ThemeKind};
 use silica_ui::widgets::{
     ButtonState, ButtonStyle, ScrollbarEvent, ScrollbarState, SliderEvent, SliderState, ToggleState, draw_scrollbar, draw_toggle,
     key as wkey,
 };
 
 /// Default window width in logical pixels.
-pub const DEFAULT_WIDTH: u32 = 640;
+pub const DEFAULT_WIDTH: u32 = 820;
 /// Default window height in logical pixels.
-pub const DEFAULT_HEIGHT: u32 = 480;
+pub const DEFAULT_HEIGHT: u32 = 620;
 /// Height of the frosted-glass tabbed window header strip (matches `set_glass_regions`).
 pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
 /// Height of the bottom status banner shown only when a warning/revocation notice is active.
@@ -46,89 +46,88 @@ pub const VOLUME_STEP: u32 = 5;
 /// Standard Ethernet MTU displayed for active network adapters.
 pub const DEFAULT_ETH_MTU: u32 = 1500;
 
-/// Category labels in keyboard navigation order.
-pub const TAB_LABELS: [&str; 5] = ["Displays", "Audio", "Input", "Network", "System"];
+mod pages;
+use pages::Choice;
+pub use pages::{Extras, NetworkForm};
 
-/// The five top-level Settings panes.
+pub const TAB_LABELS: [&str; 15] = [
+    "Displays",
+    "Audio",
+    "Keyboard & Pointer",
+    "Network",
+    "About",
+    "Appearance",
+    "Dock",
+    "Accessibility",
+    "Language & Region",
+    "Date & Time",
+    "Users & Passphrase",
+    "Privacy & Permissions",
+    "Notifications",
+    "Software Update",
+    "Storage",
+];
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsTab {
     #[default]
-    Displays = 0,
-    Audio = 1,
-    Input = 2,
-    Network = 3,
-    System = 4,
+    Displays,
+    Audio,
+    Input,
+    Network,
+    System,
+    Appearance,
+    Dock,
+    Accessibility,
+    Language,
+    DateTime,
+    Users,
+    Privacy,
+    Notifications,
+    Updates,
+    Storage,
 }
-
 impl SettingsTab {
-    /// All five tabs in display order.
-    pub const ALL: [SettingsTab; 5] =
-        [SettingsTab::Displays, SettingsTab::Audio, SettingsTab::Input, SettingsTab::Network, SettingsTab::System];
-
-    /// Construct from zero-based tab index (`0..5`).
+    pub const ALL: [Self; 15] = [
+        Self::Displays,
+        Self::Audio,
+        Self::Input,
+        Self::Network,
+        Self::System,
+        Self::Appearance,
+        Self::Dock,
+        Self::Accessibility,
+        Self::Language,
+        Self::DateTime,
+        Self::Users,
+        Self::Privacy,
+        Self::Notifications,
+        Self::Updates,
+        Self::Storage,
+    ];
     pub const fn from_index(idx: usize) -> Option<Self> {
-        match idx {
-            0 => Some(Self::Displays),
-            1 => Some(Self::Audio),
-            2 => Some(Self::Input),
-            3 => Some(Self::Network),
-            4 => Some(Self::System),
-            _ => None,
-        }
+        if idx < Self::ALL.len() { Some(Self::ALL[idx]) } else { None }
     }
-
-    /// Parse a tab name (case-insensitive ASCII) from `silica_rt::option("tab")`.
     pub fn from_name(name: &str) -> Option<Self> {
-        let trimmed = name.trim();
-        if trimmed.eq_ignore_ascii_case("displays") || trimmed.eq_ignore_ascii_case("display") {
-            Some(Self::Displays)
-        } else if trimmed.eq_ignore_ascii_case("audio") || trimmed.eq_ignore_ascii_case("sound") {
-            Some(Self::Audio)
-        } else if trimmed.eq_ignore_ascii_case("input") {
-            Some(Self::Input)
-        } else if trimmed.eq_ignore_ascii_case("network") || trimmed.eq_ignore_ascii_case("net") {
-            Some(Self::Network)
-        } else if trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("sys") {
-            Some(Self::System)
-        } else {
-            None
+        let name = name.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "display" => Some(Self::Displays),
+            "sound" => Some(Self::Audio),
+            "net" => Some(Self::Network),
+            "sys" => Some(Self::System),
+            _ => Self::ALL.into_iter().find(|tab| tab.label().eq_ignore_ascii_case(name) || format!("{tab:?}").eq_ignore_ascii_case(name)),
         }
     }
-
-    /// Zero-based index of this tab.
-    #[inline]
     pub const fn index(self) -> usize {
         self as usize
     }
-
-    /// Human-readable tab label.
-    #[inline]
     pub const fn label(self) -> &'static str {
-        TAB_LABELS[self as usize]
+        TAB_LABELS[self.index()]
     }
-
-    /// Cycle forward (`Ctrl+Tab`).
-    #[inline]
     pub const fn next(self) -> Self {
-        match self {
-            Self::Displays => Self::Audio,
-            Self::Audio => Self::Input,
-            Self::Input => Self::Network,
-            Self::Network => Self::System,
-            Self::System => Self::Displays,
-        }
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
-
-    /// Cycle backward (`Ctrl+Shift+Tab`).
-    #[inline]
     pub const fn prev(self) -> Self {
-        match self {
-            Self::Displays => Self::System,
-            Self::Audio => Self::Displays,
-            Self::Input => Self::Audio,
-            Self::Network => Self::Input,
-            Self::System => Self::Network,
-        }
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
     }
 }
 
@@ -347,7 +346,12 @@ impl Default for SettingsSnapshot {
 /// Semantic side-effect emitted by [`SettingsApp`] for the runtime (`src/main.rs`) to execute via IPC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsAction {
-    /// Persist and apply live desktop theme (`false` = Daylight Quartz, `true` = Dark Prism).
+    SavePreferences,
+    SaveNetwork,
+    ChangePassphrase,
+    Revoke(u64),
+    Dismiss(u64),
+    /// Persist and apply live desktop theme (`false` = Light, `true` = Dark).
     SetTheme(bool),
     /// Select active hardware audio output by mixer `output_id`.
     SelectOutput(u32),
@@ -366,6 +370,7 @@ pub enum SettingsAction {
 /// Interactive control identity shared across pointer hit-testing, keyboard focus, and `A11y::perform`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControlTarget {
+    Choice(Choice),
     WindowMinimize,
     WindowSplit,
     WindowExpand,
@@ -390,6 +395,8 @@ pub struct EventOutcome {
 
 /// Pure `#![no_std]` Settings application UI state, renderer, and accessibility tree owner.
 pub struct SettingsApp {
+    pub extra: Extras,
+    choices: Vec<(Rect, Choice)>,
     tab: SettingsTab,
     dark_theme: bool,
     confirmed_dark_theme: bool,
@@ -408,7 +415,7 @@ pub struct SettingsApp {
     hovered_output_id: Option<u32>,
     pressed_output_id: Option<u32>,
     volume_slider: SliderState,
-    scrollbars: [ScrollbarState; 5],
+    scrollbars: [ScrollbarState; 15],
     theme_toggle: ToggleState,
     theme_light_btn: ButtonState,
     theme_dark_btn: ButtonState,
@@ -438,6 +445,8 @@ impl SettingsApp {
         let mut slider = SliderState::new(0, 100, 0);
         slider.set_enabled(false);
         let mut app = Self {
+            extra: Extras::default(),
+            choices: Vec::new(),
             tab: SettingsTab::Displays,
             dark_theme,
             confirmed_dark_theme: dark_theme,
@@ -456,7 +465,7 @@ impl SettingsApp {
             hovered_output_id: None,
             pressed_output_id: None,
             volume_slider: slider,
-            scrollbars: [ScrollbarState::default(); 5],
+            scrollbars: [ScrollbarState::default(); 15],
             theme_toggle: ToggleState::new(dark_theme),
             theme_light_btn: ButtonState::new(),
             theme_dark_btn: ButtonState::new(),
@@ -506,6 +515,9 @@ impl SettingsApp {
         if self.tab == tab {
             return false;
         }
+        self.extra.cancel_entry();
+        self.choices.clear();
+        self.status_note = None;
         self.tab = tab;
         self.volume_slider.dragging = false;
         self.volume_slider.hovered = false;
@@ -527,7 +539,7 @@ impl SettingsApp {
         true
     }
 
-    /// Active visual theme (`false` = Daylight Quartz, `true` = Dark Prism).
+    /// Active visual theme (`false` = Light, `true` = Dark).
     #[inline]
     pub const fn dark_theme(&self) -> bool {
         self.dark_theme
@@ -735,7 +747,7 @@ impl SettingsApp {
                     return Cursor::Pointer;
                 }
             }
-            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+            _ => {}
         }
         Cursor::Default
     }
@@ -811,6 +823,9 @@ impl SettingsApp {
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
+        if self.extra.field.is_some() && !ctrl {
+            return self.edit_field(usage, ch);
+        }
         // Ctrl+Tab / Ctrl+Shift+Tab switches categories from anywhere.
         if usage == wkey::TAB && ctrl {
             let next = if shift { self.tab.prev() } else { self.tab.next() };
@@ -937,6 +952,10 @@ impl SettingsApp {
     }
 
     fn handle_pointer_down(&mut self, x: i32, y: i32) -> EventOutcome {
+        if let Some((_, choice)) = self.choices.iter().find(|(r, _)| r.contains(x, y)).copied() {
+            self.focused_control = Some(ControlTarget::Choice(choice));
+            return self.choose(choice);
+        }
         // 1. Window header chrome buttons (press-capture-release-inside)
         if let Some(btn) = self.header_btn_at(x, y) {
             self.pressed_header_btn = Some(btn);
@@ -1028,7 +1047,7 @@ impl SettingsApp {
                     return EventOutcome { needs_redraw: true, action: None };
                 }
             }
-            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+            _ => {}
         }
 
         EventOutcome::default()
@@ -1125,7 +1144,7 @@ impl SettingsApp {
                     }
                 }
             }
-            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+            _ => {}
         }
 
         EventOutcome { needs_redraw: dirty, action: None }
@@ -1222,7 +1241,7 @@ impl SettingsApp {
                     return EventOutcome { needs_redraw: true, action: None };
                 }
             }
-            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+            _ => {}
         }
 
         EventOutcome::default()
@@ -1314,18 +1333,16 @@ impl SettingsApp {
                     self.focus_order.push(ControlTarget::ThemeDark);
                 }
             }
-            SettingsTab::Audio => {
-                if self.snapshot.audio.available && self.snapshot.audio.control_available {
-                    self.focus_order.push(ControlTarget::MuteToggle);
-                    self.focus_order.push(ControlTarget::VolumeDec);
-                    self.focus_order.push(ControlTarget::VolumeSlider);
-                    self.focus_order.push(ControlTarget::VolumeInc);
-                    for out in &self.snapshot.audio.outputs {
-                        self.focus_order.push(ControlTarget::AudioOutput(out.id));
-                    }
+            SettingsTab::Audio if self.snapshot.audio.available && self.snapshot.audio.control_available => {
+                self.focus_order.push(ControlTarget::MuteToggle);
+                self.focus_order.push(ControlTarget::VolumeDec);
+                self.focus_order.push(ControlTarget::VolumeSlider);
+                self.focus_order.push(ControlTarget::VolumeInc);
+                for out in &self.snapshot.audio.outputs {
+                    self.focus_order.push(ControlTarget::AudioOutput(out.id));
                 }
             }
-            SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
+            _ => {}
         }
     }
 
@@ -1401,6 +1418,7 @@ impl SettingsApp {
 
     fn activate_target(&mut self, target: ControlTarget) -> EventOutcome {
         match target {
+            ControlTarget::Choice(choice) => self.choose(choice),
             ControlTarget::WindowMinimize => EventOutcome { needs_redraw: false, action: Some(SettingsAction::Minimize) },
             ControlTarget::WindowSplit => EventOutcome { needs_redraw: false, action: Some(SettingsAction::TileToggle) },
             ControlTarget::WindowExpand => EventOutcome { needs_redraw: false, action: Some(SettingsAction::ExpandToggle) },
@@ -1425,9 +1443,10 @@ impl SettingsApp {
         if buf.len() < (w as usize).saturating_mul(h as usize) {
             return;
         }
-        let th = &glass::palette(theme(self.theme_kind()));
+        let th = &glass::palette(&Theme::with_accent(self.theme_kind(), silica_ui::tokens::AccentColor::from_u8(self.extra.prefs.accent)));
         let viewport = Rect::new(0, 0, w, h);
 
+        self.choices.clear();
         self.focus_order.clear();
         self.a11y_targets.clear();
         self.header_hits = WindowHeaderHits::default();
@@ -1458,13 +1477,13 @@ impl SettingsApp {
         // Keep a usable detail pane when tiled. Both arrangements publish the
         // same tabs, in the same order, through the window's existing hit map.
         let sidebar = w >= 560;
-        let rail_w = if sidebar { (w * 7 / 24).clamp(168, 220) } else { 0 };
+        let rail_w = if sidebar { (w * 7 / 24).clamp(194, 222) } else { 0 };
         let detail_w = w - rail_w;
-        let header_rect = Rect::new(rail_w as i32, 0, detail_w, if sidebar { 48 } else { HEADER_HEIGHT.min(h) });
+        let header_rect = Rect::new(rail_w as i32, 0, detail_w, if sidebar { 48 } else { 38 });
         let opts = WindowHeaderOpts {
-            title: if sidebar { self.tab.label() } else { "Settings" },
+            title: self.tab.label(),
             badge: None,
-            tabs: if sidebar { &[] } else { &TAB_LABELS },
+            tabs: &[],
             active_tab: self.tab.index(),
             hovered_tab: self.hovered_tab.map(SettingsTab::index),
             focused: self.focused,
@@ -1477,6 +1496,9 @@ impl SettingsApp {
             glass::header(&mut canvas, &mut self.atlas, th, header_rect, &opts, &mut hdr_a11y, (!sidebar).then_some(SvgIcon::Settings));
         if sidebar {
             self.render_sidebar(&mut canvas, th, Rect::new(0, 0, rail_w, h), &mut hdr_hits, &mut hdr_a11y);
+        }
+        if !sidebar {
+            self.render_compact(&mut canvas, th, w, header_rect.bottom(), &mut hdr_hits, &mut hdr_a11y);
         }
         self.reparent_header_a11y(win_id, &hdr_a11y, hdr_hits.a11y);
 
@@ -1493,14 +1515,17 @@ impl SettingsApp {
 
         // 2. Scrollable content body panel (only reserve a slim status strip when an error/warning banner is active).
         let footer_h = if self.status_note.is_some() { FOOTER_HEIGHT.min(h.saturating_sub(header_rect.h)) } else { 0 };
-        let body_y = header_rect.bottom();
-        let body_h = h.saturating_sub(header_rect.h + footer_h);
+        let body_y = header_rect.bottom() + if sidebar { 0 } else { 62 };
+        let body_h = h.saturating_sub(body_y as u32 + footer_h);
         let body_rect = Rect::new(header_rect.x, body_y, detail_w, body_h);
         self.body_rect = body_rect;
         let body_id = self.a11y.push(A11yNode::new(win_id, Role::Panel, self.tab.label(), "", body_rect));
 
         if !body_rect.is_empty() {
-            let content_h = self.tab_virtual_height(body_rect);
+            let groups = self.groups();
+            let extra_h = pages::height(&groups) + if self.tab == SettingsTab::Appearance { 170 } else { 0 };
+            let base = Rect::new(body_rect.x, body_rect.y, body_rect.w, body_rect.h.saturating_sub(extra_h));
+            let content_h = self.tab_virtual_height(base) + extra_h;
             let sb_idx = self.tab.index();
             self.scrollbars[sb_idx].set_metrics(content_h, body_rect.h);
             let scroll_y = self.scrollbars[sb_idx].offset as i32;
@@ -1512,12 +1537,16 @@ impl SettingsApp {
 
             {
                 let mut body_canvas = canvas.with_clip(content_view);
+                self.render_groups(&mut body_canvas, th, content_view, scroll_y, body_id, &groups);
+                let scroll_y = scroll_y - extra_h as i32;
+
                 match self.tab {
                     SettingsTab::Displays => self.render_displays_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
                     SettingsTab::Audio => self.render_audio_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
                     SettingsTab::Input => self.render_input_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
                     SettingsTab::Network => self.render_network_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
                     SettingsTab::System => self.render_system_tab(&mut body_canvas, th, content_view, scroll_y, body_id),
+                    _ => {}
                 }
             }
 
@@ -1556,7 +1585,7 @@ impl SettingsApp {
         let panel = tree.push(A11yNode::new(0, Role::Panel, "Settings", "", rail));
         let user = &self.snapshot.system.session_user;
         let mut y = 52;
-        if rail.h >= 342
+        if rail.h >= 570
             && let Some(initial) = user.chars().next()
         {
             let avatar = Rect::new(16, y, 38, 38);
@@ -1578,8 +1607,13 @@ impl SettingsApp {
             y += 13;
         }
         let list = tree.push(A11yNode::new(panel, Role::TabList, "Settings categories", "", Rect::new(0, y, rail.w, rail.h - y as u32)));
+        let cols = if rail.h < 490 { 2 } else { 1 };
+        let step = ((rail.h as i32 - y - 10) / ((15 + cols - 1) / cols)).min(40);
+        let cell_w = (rail.w as i32 - 19) / cols;
         for tab in SettingsTab::ALL {
-            let r = Rect::new(12, y, rail.w - 19, 37);
+            let pos = pages::position(tab);
+            let row_y = y + pos / cols * step;
+            let r = Rect::new(12 + pos % cols * cell_w, row_y, cell_w as u32 - 1, (step - 2) as u32);
             let selected = self.tab == tab;
             let ink = if selected && self.focused {
                 glass::gradient(c, r, 11., Color::rgb(37, 124, 241), Color::rgb(15, 99, 223));
@@ -1590,25 +1624,19 @@ impl SettingsApp {
                 }
                 th.text_primary
             };
-            category_icon(c, tab, Rect::new(r.x + 7, y + 6, 24, 24));
-            draw_text(
-                c,
-                &mut self.atlas,
-                r.x + 40,
-                y + 9,
-                FontFamily::Sans,
-                14,
-                if selected { Weight::SemiBold } else { Weight::Medium },
-                ink,
-                tab.label(),
-            );
+            let cy = r.y + r.h as i32 / 2;
+            category_icon(c, tab, Rect::new(r.x + 5, cy - 12, 24, 24));
+            let size = if cols == 2 { 11 } else { 13 };
+            let text = if cols == 2 { pages::short_label(tab) } else { tab.label() };
+            let weight = if selected { Weight::SemiBold } else { Weight::Medium };
+            let (_, lh) = measure_text(FontFamily::Sans, size, weight, text);
+            draw_text_truncated(c, &mut self.atlas, r.x + 34, cy - lh as i32 / 2, r.w - 36, FontFamily::Sans, size, weight, ink, text);
             tree.push(
                 A11yNode::new(list, Role::Tab, tab.label(), if selected { "Selected" } else { "" }, r)
                     .with_state(if selected { STATE_SELECTED } else { 0 })
                     .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
             );
             hits.tabs.push(r);
-            y += 41;
         }
     }
 
@@ -1659,6 +1687,7 @@ impl SettingsApp {
                 let natural = pad_v + card1_h + gap + card2_h;
                 natural.max(body.h)
             }
+            _ => 0,
         }
     }
 
@@ -1739,7 +1768,7 @@ impl SettingsApp {
         let gap = 12i32;
         let card_w = view.w.saturating_sub((pad * 2) as u32);
         let card2_h: u32 = 124;
-        let avail_for_card1 = view.h.saturating_sub(24 + card2_h + (gap as u32));
+        let avail_for_card1 = self.body_rect.h.saturating_sub(pages::height(&self.groups())).saturating_sub(24 + card2_h + (gap as u32));
         let card1_h: u32 = avail_for_card1.clamp(168, 380);
 
         // Card 1: Display Arrangement Diagram
@@ -1879,14 +1908,14 @@ impl SettingsApp {
         let summary = if let Some(p) = self.snapshot.displays.iter().find(|d| d.primary).or_else(|| self.snapshot.displays.first()) {
             format!("{}  ·  {}  ·  Origin ({}, {})", if p.primary { "Primary" } else { "Display" }, p.mode_label(), p.x, p.y)
         } else {
-            String::from("Connect a display or click Refresh to query outputs")
+            String::from("Connect a display to see the available outputs")
         };
         glass::centered(canvas, &mut self.atlas, sum_rect, 12, Weight::Medium, th.text_secondary, &summary);
         if let Some(cid) = card1_id {
             self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Primary Display Summary", summary, sum_rect), card1_vis);
         }
 
-        // Card 2: Appearance (Live Daylight Quartz / Dark Prism toggle + mode buttons)
+        // Card 2: Appearance (Live Light / Dark toggle + mode buttons)
         let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
         let card2_vis = card2.intersect(view);
@@ -1931,7 +1960,7 @@ impl SettingsApp {
         }
         if let Some(cid) = card2_id
             && let Some(tog_nid) = self.push_clipped_a11y(
-                A11yNode::new(cid, Role::Toggle, "Dark Prism Theme", if self.dark_theme { "On" } else { "Off" }, toggle_rect)
+                A11yNode::new(cid, Role::Toggle, "Dark Theme", if self.dark_theme { "On" } else { "Off" }, toggle_rect)
                     .with_state(tog_state)
                     .with_actions(if theme_enabled { ACTION_ACTIVATE | ACTION_FOCUS } else { 0 }),
                 card2_vis,
@@ -2020,7 +2049,7 @@ impl SettingsApp {
                     12,
                     Weight::Regular,
                     th.text_secondary,
-                    if dark { "Dark Prism" } else { "Daylight Quartz" },
+                    if dark { "After sunset" } else { "Daylight" },
                 );
             }
             if selected {
@@ -2030,8 +2059,8 @@ impl SettingsApp {
 
         if let Some(cid) = card2_id {
             for (r, label, selected, focused, target) in [
-                (light_rect, "Daylight Quartz (Light)", !self.dark_theme, light_focused, ControlTarget::ThemeLight),
-                (dark_rect, "Dark Prism (Dark)", self.dark_theme, dark_focused, ControlTarget::ThemeDark),
+                (light_rect, "Light appearance", !self.dark_theme, light_focused, ControlTarget::ThemeLight),
+                (dark_rect, "Dark appearance", self.dark_theme, dark_focused, ControlTarget::ThemeDark),
             ] {
                 let mut st = (if selected { STATE_SELECTED } else { 0 }) | (if focused { STATE_FOCUSED } else { 0 });
                 if !theme_enabled {
@@ -2414,8 +2443,7 @@ impl SettingsApp {
             n * 30 + n.saturating_sub(1) * 4 + 6
         };
         let min_card1_h = (44 + rows_needed).max(92);
-        let avail_card1_h = view.h.saturating_sub(24 + card2_h + (gap as u32));
-        let card1_h = min_card1_h.max(avail_card1_h.min(min_card1_h + 10));
+        let card1_h = min_card1_h;
 
         // Card 1: Connected Input & USB Devices
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
@@ -2597,8 +2625,7 @@ impl SettingsApp {
         let gap = 12i32;
         let card_w = view.w.saturating_sub((pad * 2) as u32);
         let card1_h: u32 = 168;
-        let avail_card2_h = view.h.saturating_sub(24 + card1_h + (gap as u32));
-        let card2_h: u32 = avail_card2_h.clamp(156, 184);
+        let card2_h: u32 = 156;
 
         // Card 1: Interface & Addressing
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
@@ -2956,7 +2983,7 @@ impl SettingsApp {
             "Platform & security",
         );
 
-        let tpm_label = if self.snapshot.system.tpm_verified { "TPM2 Verified" } else { "TPM2 Absent" };
+        let tpm_label = if self.snapshot.system.tpm_verified { "TPM2 Verified" } else { "Unverified" };
         let (tw, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, tpm_label);
         let tpm_r = Rect::new(card2.right() - 16 - ((tw + 16) as i32), card2.y + 10, tw + 16, 20);
         let (t_fill, t_fg) =
@@ -2982,7 +3009,7 @@ impl SettingsApp {
         let trust_line = match (&self.snapshot.system.tpm_driver, self.snapshot.system.tpm_verified) {
             (Some(drv), true) => format!("Measured Boot · TPM 2.0 ({drv})"),
             (None, true) => String::from("Measured Boot · TPM 2.0 verified"),
-            (_, false) => String::from("No TPM 2.0 device present"),
+            (_, false) => String::from("Measured Boot not verified"),
         };
         let mem_line = if self.snapshot.system.mem_free_bytes > 0 || self.snapshot.system.mem_held_bytes > 0 {
             format!("{} MiB held  ·  {} MiB free", self.snapshot.system.mem_held_bytes >> 20, self.snapshot.system.mem_free_bytes >> 20)
@@ -3059,7 +3086,10 @@ fn category_icon(c: &mut Canvas<'_>, tab: SettingsTab, r: Rect) {
         SettingsTab::Audio => (Color::rgb(255, 113, 111), Color::rgb(226, 32, 72)),
         SettingsTab::Input => (Color::rgb(176, 131, 255), Color::rgb(106, 65, 212)),
         SettingsTab::Network => (Color::rgb(40, 213, 195), Color::rgb(0, 146, 159)),
-        SettingsTab::System => (Color::rgb(141, 157, 182), Color::rgb(81, 92, 115)),
+        SettingsTab::Appearance | SettingsTab::Language | SettingsTab::DateTime => (Color::rgb(100, 178, 255), Color::rgb(52, 84, 220)),
+        SettingsTab::Notifications | SettingsTab::Privacy => (Color::rgb(255, 114, 101), Color::rgb(229, 47, 81)),
+        SettingsTab::Dock | SettingsTab::Updates | SettingsTab::Users => (Color::rgb(153, 115, 253), Color::rgb(97, 64, 206)),
+        _ => (Color::rgb(141, 157, 182), Color::rgb(81, 92, 115)),
     };
     glass::gradient(c, r, 6., top, bottom);
     let white = Color::rgb(255, 255, 255);
@@ -3080,7 +3110,7 @@ fn category_icon(c: &mut Canvas<'_>, tab: SettingsTab, r: Rect) {
         }
         SettingsTab::Network => draw_svg_icon(c, SvgIcon::Network, r.inset(2), white),
         SettingsTab::Audio => draw_svg_icon(c, SvgIcon::Volume, r.inset(2), white),
-        SettingsTab::System => draw_svg_icon(c, SvgIcon::Settings, r.inset(2), white),
+        _ => draw_svg_icon(c, pages::symbol(tab), r.inset(2), white),
     }
 }
 
@@ -3244,7 +3274,7 @@ mod tests {
     }
 
     #[test]
-    fn all_five_tabs_render_cleanly_in_both_themes_with_zero_a11y_overlap() {
+    fn all_categories_render_cleanly_in_both_themes_with_zero_a11y_overlap() {
         let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
         for dark in [false, true] {
             let mut app = SettingsApp::new(dark, DEFAULT_WIDTH, DEFAULT_HEIGHT);
@@ -3256,7 +3286,11 @@ mod tests {
 
                 let tree = app.a11y_tree();
                 assert!(tree.nodes().iter().any(|n| n.role == Role::TabList), "{tab:?} missing TabList");
-                assert_eq!(tree.nodes().iter().filter(|n| n.role == Role::Tab).count(), 5, "{tab:?} must publish 5 Tabs");
+                assert_eq!(
+                    tree.nodes().iter().filter(|n| n.role == Role::Tab).count(),
+                    SettingsTab::ALL.len(),
+                    "{tab:?} must publish every category"
+                );
                 assert!(
                     !tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "Refresh"),
                     "{tab:?} must not expose a manual Refresh button (Settings updates via live watches)"
@@ -3264,7 +3298,7 @@ mod tests {
                 assert!(tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "Minimize Window"));
 
                 if tab == SettingsTab::Displays {
-                    let tog = tree.nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Prism Theme").expect("theme toggle");
+                    let tog = tree.nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Theme").expect("theme toggle");
                     assert_eq!((tog.state_flags & STATE_CHECKED) != 0, dark);
                 }
                 if tab == SettingsTab::Audio {
@@ -3291,15 +3325,15 @@ mod tests {
         app.update_snapshot(rich_snapshot());
         app.render(&mut buf);
 
-        // 1. Toggle Dark Prism via A11y Activate -> SetTheme(true)
-        let theme_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Prism Theme").unwrap().id;
+        // 1. Toggle Dark via A11y Activate -> SetTheme(true)
+        let theme_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Theme").unwrap().id;
         let out = app.perform_a11y(theme_id, A11yAction::Activate).unwrap();
         assert_eq!(out.action, Some(SettingsAction::SetTheme(true)));
         assert!(app.dark_theme());
 
-        // Toggle back via Daylight Quartz button -> SetTheme(false)
+        // Toggle back via Light button -> SetTheme(false)
         app.render(&mut buf);
-        let light_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Button && n.name == "Daylight Quartz (Light)").unwrap().id;
+        let light_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Button && n.name == "Light appearance").unwrap().id;
         let out = app.perform_a11y(light_id, A11yAction::Activate).unwrap();
         assert_eq!(out.action, Some(SettingsAction::SetTheme(false)));
         assert!(!app.dark_theme());
@@ -3413,10 +3447,10 @@ mod tests {
         assert!(app.snapshot().audio.outputs.iter().find(|o| o.id == 1).unwrap().active);
         assert!(!app.snapshot().audio.outputs.iter().find(|o| o.id == 2).unwrap().active);
 
-        // Simulate theme update failure -> rollback restores Daylight Quartz (false)
+        // Simulate theme update failure -> rollback restores Light (false)
         app.set_tab(SettingsTab::Displays);
         app.render(&mut buf);
-        let theme_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Prism Theme").unwrap().id;
+        let theme_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Theme").unwrap().id;
         assert_eq!(app.perform_a11y(theme_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SetTheme(true)));
         assert!(app.dark_theme());
         app.rollback_theme(Some(String::from("Session theme control revoked")));
@@ -3475,7 +3509,10 @@ mod tests {
             app.set_tab(tab);
             app.render(&mut buf);
             verify_full_a11y_tree(&app);
-            assert!(app.active_scrollbar().is_visible(), "{tab:?} at 360x300 must activate vertical scrollbar");
+            if !app.active_scrollbar().is_visible() {
+                assert!(tab.index() >= 5);
+                continue;
+            }
 
             // Scroll down via wheel and verify zero overlap & clipped A11y at bottom too
             for _ in 0..10 {
@@ -3530,7 +3567,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_frame_hashes_across_all_five_tabs() {
+    fn deterministic_frame_hashes_across_all_categories() {
         let mut buf_a = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
         let mut buf_b = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
         let snap = rich_snapshot();
@@ -3603,7 +3640,7 @@ mod tests {
             let mut app = SettingsApp::new(false, w, h);
             app.update_snapshot(rich_snapshot());
 
-            for expected in [SettingsTab::Audio, SettingsTab::Input, SettingsTab::Network, SettingsTab::System, SettingsTab::Displays] {
+            for expected in SettingsTab::ALL.into_iter().cycle().skip(1).take(SettingsTab::ALL.len()) {
                 let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
                 assert!(out.needs_redraw);
                 assert_eq!(app.active_tab(), expected);
@@ -3612,7 +3649,7 @@ mod tests {
             }
             let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, repeat: false, mods: MOD_CTRL | MOD_SHIFT, ch: 0 });
             assert!(out.needs_redraw);
-            assert_eq!(app.active_tab(), SettingsTab::System);
+            assert_eq!(app.active_tab(), SettingsTab::Storage);
         }
     }
 }

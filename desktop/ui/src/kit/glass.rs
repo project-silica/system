@@ -35,6 +35,35 @@ pub fn palette(base: &Theme) -> Theme {
     }
 }
 
+/// Draw a BGRA image, preserving aspect ratio. Cover is for wallpaper, contain for icons.
+pub fn bitmap(c: &mut Canvas<'_>, rect: Rect, pixels: &[u32], width: u32, height: u32, cover: bool) {
+    use crate::gamma::blend_pixel_linear;
+    let r = c.to_phys_rect(rect);
+    if r.is_empty() || width == 0 || height == 0 || (width as usize).saturating_mul(height as usize) > pixels.len() {
+        return;
+    }
+    let (sx, sy) = (r.w as f32 / width as f32, r.h as f32 / height as f32);
+    let scale = if cover { sx.max(sy) } else { sx.min(sy) };
+    let left = r.x as f32 + (r.w as f32 - width as f32 * scale) * 0.5;
+    let top = r.y as f32 + (r.h as f32 - height as f32 * scale) * 0.5;
+    let clip = r.intersect(c.clip).intersect(c.bounds());
+    for y in clip.y..clip.bottom() {
+        let v = (y as f32 + 0.5 - top) / scale;
+        if v < 0. || v >= height as f32 {
+            continue;
+        }
+        for x in clip.x..clip.right() {
+            let u = (x as f32 + 0.5 - left) / scale;
+            if u < 0. || u >= width as f32 {
+                continue;
+            }
+            let pixel = pixels[v as usize * width as usize + u as usize];
+            let dst = &mut c.pixels[y as usize * c.stride as usize + x as usize];
+            *dst = blend_pixel_linear(*dst, Color::from_bgra_u32(pixel), 255);
+        }
+    }
+}
+
 /// A vertical wash clipped to a rounded silhouette. Sample at physical resolution.
 pub fn gradient(c: &mut Canvas<'_>, r: Rect, radius: f32, top: Color, bottom: Color) {
     let phys = c.to_phys_rect(r);

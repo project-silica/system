@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 
 use ::terminal::{
     DEFAULT_HEIGHT, DEFAULT_WIDTH, GrantRow, HEADER_HEIGHT, ServiceRow, SessionSnapshot, TelemetryError, TelemetryProvider, TerminalAction,
-    TerminalState,
+    TerminalWindow,
 };
 use silica_idl_rt::{CallError, TransportError};
 use silica_protocols::session::manager as session_mgr;
@@ -156,7 +156,7 @@ impl TelemetryProvider for LiveTelemetry {
 /// Complete runtime state of the `terminal` application process.
 struct TerminalApp {
     telemetry: LiveTelemetry,
-    terminal: TerminalState,
+    terminal: TerminalWindow,
     surface: Surface,
     /// Size the terminal grid was last laid out for.
     laid_out: (u32, u32),
@@ -169,7 +169,7 @@ struct TerminalApp {
 impl TerminalApp {
     fn new(initial_dark: bool) -> Self {
         let mut telemetry = LiveTelemetry::new();
-        let mut terminal = TerminalState::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        let mut terminal = TerminalWindow::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
         if let Ok(st) = telemetry.session_status() {
             terminal.set_user(&st.user);
         }
