@@ -39,8 +39,8 @@ pub const DEFAULT_WIDTH: u32 = 640;
 pub const DEFAULT_HEIGHT: u32 = 480;
 /// Height of the frosted-glass tabbed window header strip (matches `set_glass_regions`).
 pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
-/// Height of the bottom status & Refresh action bar.
-pub const FOOTER_HEIGHT: u32 = 40;
+/// Height of the bottom status banner shown only when a warning/revocation notice is active.
+pub const FOOTER_HEIGHT: u32 = 34;
 /// Volume step size for `-` / `+` buttons, arrow keys, and A11y increment/decrement.
 pub const VOLUME_STEP: u32 = 5;
 /// Standard Ethernet MTU displayed for active network adapters.
@@ -353,8 +353,6 @@ pub enum SettingsAction {
     SelectOutput(u32),
     /// Update master mixer volume (`0..=100`) and mute state.
     SetVolume(u32, bool),
-    /// Re-query all live IPC snapshots.
-    Refresh,
     /// Request window minimize from compositor.
     Minimize,
     /// Request window close from compositor.
@@ -381,7 +379,6 @@ enum ControlTarget {
     VolumeSlider,
     VolumeInc,
     AudioOutput(u32),
-    Refresh,
 }
 
 /// Result of processing a [`UiEvent`] in [`SettingsApp`].
@@ -418,7 +415,6 @@ pub struct SettingsApp {
     mute_btn: ButtonState,
     vol_dec_btn: ButtonState,
     vol_inc_btn: ButtonState,
-    refresh_btn: ButtonState,
     focus_order: Vec<ControlTarget>,
     header_hits: WindowHeaderHits,
     body_rect: Rect,
@@ -430,7 +426,6 @@ pub struct SettingsApp {
     vol_dec_rect: Rect,
     vol_inc_rect: Rect,
     slider_track_rect: Rect,
-    refresh_rect: Rect,
     audio_output_rects: Vec<(u32, Rect)>,
     a11y: A11yTree,
     a11y_targets: Vec<(u32, ControlTarget)>,
@@ -468,7 +463,6 @@ impl SettingsApp {
             mute_btn: ButtonState::new(),
             vol_dec_btn: ButtonState::new(),
             vol_inc_btn: ButtonState::new(),
-            refresh_btn: ButtonState::new(),
             focus_order: Vec::new(),
             header_hits: WindowHeaderHits::default(),
             body_rect: Rect::EMPTY,
@@ -480,7 +474,6 @@ impl SettingsApp {
             vol_dec_rect: Rect::EMPTY,
             vol_inc_rect: Rect::EMPTY,
             slider_track_rect: Rect::EMPTY,
-            refresh_rect: Rect::EMPTY,
             audio_output_rects: Vec::new(),
             a11y: A11yTree::new(),
             a11y_targets: Vec::new(),
@@ -526,7 +519,7 @@ impl SettingsApp {
         self.vol_dec_btn.cancel();
         self.vol_inc_btn.cancel();
         if let Some(fc) = self.focused_control
-            && !matches!(fc, ControlTarget::Tab(_) | ControlTarget::Refresh)
+            && !matches!(fc, ControlTarget::Tab(_))
         {
             self.focused_control = Some(ControlTarget::Tab(tab));
         }
@@ -538,6 +531,18 @@ impl SettingsApp {
     #[inline]
     pub const fn dark_theme(&self) -> bool {
         self.dark_theme
+    }
+
+    /// Currently active Settings category tab.
+    #[inline]
+    pub const fn tab(&self) -> SettingsTab {
+        self.tab
+    }
+
+    /// Whether the Settings window currently holds keyboard focus.
+    #[inline]
+    pub const fn focused(&self) -> bool {
+        self.focused
     }
 
     /// Active semantic [`ThemeKind`].
@@ -707,11 +712,7 @@ impl SettingsApp {
         if self.volume_slider.dragging || self.scrollbars[self.tab.index()].dragging {
             return Cursor::Grabbing;
         }
-        if self.hovered_header_btn.is_some()
-            || self.hovered_tab.is_some()
-            || self.refresh_btn.hovered
-            || self.scrollbars[self.tab.index()].hovered
-        {
+        if self.hovered_header_btn.is_some() || self.hovered_tab.is_some() || self.scrollbars[self.tab.index()].hovered {
             return Cursor::Pointer;
         }
         match self.tab {
@@ -816,11 +817,7 @@ impl SettingsApp {
             self.set_tab(next);
             return EventOutcome { needs_redraw: true, action: None };
         }
-
-        // Ctrl+R or F5 triggers live Refresh.
-        if usage == 0x3E || (ctrl && (usage == 0x15 || ch == b'r' as u32 || ch == b'R' as u32)) {
-            return EventOutcome { needs_redraw: true, action: Some(SettingsAction::Refresh) };
-        }
+        let _ = ch;
 
         // Tab / Shift+Tab moves keyboard focus across interactive controls.
         if usage == wkey::TAB {
@@ -954,13 +951,7 @@ impl SettingsApp {
             return EventOutcome { needs_redraw: changed, action: None };
         }
 
-        // 3. Footer Refresh button
-        if self.refresh_btn.pointer_down(x, y, self.refresh_rect) {
-            self.focused_control = Some(ControlTarget::Refresh);
-            return EventOutcome { needs_redraw: true, action: None };
-        }
-
-        // 4. Vertical content scrollbar
+        // 3. Vertical content scrollbar
         let sb_idx = self.tab.index();
         if self.scrollbars[sb_idx].is_visible() && self.scrollbar_track_rect.contains(x, y) {
             let _ = self.scrollbars[sb_idx].pointer_down(x, y, self.scrollbar_track_rect);
@@ -1084,8 +1075,6 @@ impl SettingsApp {
             dirty = true;
         }
 
-        dirty |= self.refresh_btn.pointer_move(x, y, self.refresh_rect);
-
         if self.scrollbars[sb_idx].is_visible() {
             let prev_sb_hov = self.scrollbars[sb_idx].hovered;
             let _ = self.scrollbars[sb_idx].pointer_move(x, y, self.scrollbar_track_rect);
@@ -1173,16 +1162,6 @@ impl SettingsApp {
                 };
                 return EventOutcome { needs_redraw: true, action: Some(action) };
             }
-            return EventOutcome { needs_redraw: true, action: None };
-        }
-
-        // 4. Footer Refresh button release-inside activation
-        let ref_was_pressed = self.refresh_btn.pressed;
-        if self.refresh_btn.pointer_up(x, y, self.refresh_rect) {
-            self.status_note = None;
-            return EventOutcome { needs_redraw: true, action: Some(SettingsAction::Refresh) };
-        }
-        if ref_was_pressed {
             return EventOutcome { needs_redraw: true, action: None };
         }
 
@@ -1299,7 +1278,6 @@ impl SettingsApp {
         dirty |= self.mute_btn.pointer_leave();
         dirty |= self.vol_dec_btn.pointer_leave();
         dirty |= self.vol_inc_btn.pointer_leave();
-        dirty |= self.refresh_btn.pointer_leave();
         dirty
     }
 
@@ -1319,7 +1297,7 @@ impl SettingsApp {
         match self.tab {
             SettingsTab::Displays => Some(ControlTarget::ThemeToggle),
             SettingsTab::Audio => Some(ControlTarget::MuteToggle),
-            _ => Some(ControlTarget::Refresh),
+            _ => Some(ControlTarget::Tab(self.tab)),
         }
     }
 
@@ -1349,7 +1327,6 @@ impl SettingsApp {
             }
             SettingsTab::Input | SettingsTab::Network | SettingsTab::System => {}
         }
-        self.focus_order.push(ControlTarget::Refresh);
     }
 
     fn step_focus(&mut self, delta: i32) {
@@ -1437,10 +1414,6 @@ impl SettingsApp {
             ControlTarget::VolumeInc => self.adjust_volume(VOLUME_STEP as i32),
             ControlTarget::VolumeSlider => self.adjust_volume(VOLUME_STEP as i32),
             ControlTarget::AudioOutput(id) => self.select_output_local(id),
-            ControlTarget::Refresh => {
-                self.status_note = None;
-                EventOutcome { needs_redraw: true, action: Some(SettingsAction::Refresh) }
-            }
         }
     }
 
@@ -1467,7 +1440,6 @@ impl SettingsApp {
         self.vol_dec_rect = Rect::EMPTY;
         self.vol_inc_rect = Rect::EMPTY;
         self.slider_track_rect = Rect::EMPTY;
-        self.refresh_rect = Rect::EMPTY;
         self.audio_output_rects.clear();
         self.a11y.clear();
 
@@ -1519,8 +1491,8 @@ impl SettingsApp {
         }
         self.header_hits = hdr_hits;
 
-        // 2. Scrollable content body panel (strictly below header, strictly above footer).
-        let footer_h = FOOTER_HEIGHT.min(h.saturating_sub(header_rect.h));
+        // 2. Scrollable content body panel (only reserve a slim status strip when an error/warning banner is active).
+        let footer_h = if self.status_note.is_some() { FOOTER_HEIGHT.min(h.saturating_sub(header_rect.h)) } else { 0 };
         let body_y = header_rect.bottom();
         let body_h = h.saturating_sub(header_rect.h + footer_h);
         let body_rect = Rect::new(header_rect.x, body_y, detail_w, body_h);
@@ -1730,21 +1702,11 @@ impl SettingsApp {
     }
 
     fn render_footer(&mut self, canvas: &mut Canvas<'_>, th: &Theme, rect: Rect, win_id: u32) {
+        let Some(note_text) = self.status_note.clone() else { return };
         canvas.blend_rect(Rect::new(rect.x + 1, rect.y, rect.w.saturating_sub(2), 1), th.divider_hairline);
-        let footer_id = self.a11y.push(A11yNode::new(win_id, Role::Panel, "Actions", "", rect));
-
-        let btn_w: u32 = 92;
-        let btn_h: u32 = 26;
-        let btn_rect = Rect::new(rect.right() - 16 - (btn_w as i32), rect.y + ((rect.h as i32 - btn_h as i32) / 2), btn_w, btn_h);
-        let note_w = (btn_rect.x - rect.x - 28).max(40) as u32;
-        let note_rect = Rect::new(rect.x + 16, rect.y + 8, note_w, rect.h.saturating_sub(16).max(12));
-
-        let (note_text, note_col) = match &self.status_note {
-            Some(msg) => (msg.as_str(), th.status_warn),
-            None if rect.w < 510 => ("Ctrl+Tab to switch panes", th.text_muted),
-            None => ("Ctrl+Tab to switch panes   ·   Tab to move focus", th.text_muted),
-        };
-        let (_, nh) = measure_text(FontFamily::Sans, 12, Weight::Regular, note_text);
+        let footer_id = self.a11y.push(A11yNode::new(win_id, Role::Panel, "Status", "", rect));
+        let note_rect = Rect::new(rect.x + 16, rect.y + 6, rect.w.saturating_sub(32).max(40), rect.h.saturating_sub(12).max(12));
+        let (_, nh) = measure_text(FontFamily::Sans, 12, Weight::Regular, &note_text);
         draw_text_truncated(
             canvas,
             &mut self.atlas,
@@ -1754,33 +1716,10 @@ impl SettingsApp {
             FontFamily::Sans,
             12,
             Weight::Regular,
-            note_col,
-            note_text,
+            th.status_warn,
+            &note_text,
         );
         self.a11y.push(A11yNode::new(footer_id, Role::Label, "Status", note_text, note_rect));
-
-        let focused = self.focused_control == Some(ControlTarget::Refresh);
-        glass::action(
-            canvas,
-            &mut self.atlas,
-            btn_rect,
-            "Refresh",
-            Some(Icon::Refresh),
-            ButtonStyle::Secondary,
-            &self.refresh_btn,
-            true,
-            focused,
-            th,
-        );
-
-        let nid = self.a11y.push(
-            A11yNode::new(footer_id, Role::Button, "Refresh", "", btn_rect)
-                .with_state(if focused { STATE_FOCUSED } else { 0 })
-                .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
-        );
-        self.a11y_targets.push((nid, ControlTarget::Refresh));
-        self.refresh_rect = btn_rect;
-        self.focus_order.push(ControlTarget::Refresh);
     }
 
     /// Push a clipped A11y node strictly inside `clip`, skipping completely scrolled-out items.
@@ -3318,7 +3257,10 @@ mod tests {
                 let tree = app.a11y_tree();
                 assert!(tree.nodes().iter().any(|n| n.role == Role::TabList), "{tab:?} missing TabList");
                 assert_eq!(tree.nodes().iter().filter(|n| n.role == Role::Tab).count(), 5, "{tab:?} must publish 5 Tabs");
-                assert!(tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "Refresh"), "{tab:?} missing Refresh button");
+                assert!(
+                    !tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "Refresh"),
+                    "{tab:?} must not expose a manual Refresh button (Settings updates via live watches)"
+                );
                 assert!(tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "Minimize Window"));
 
                 if tab == SettingsTab::Displays {
@@ -3413,10 +3355,12 @@ mod tests {
         assert_eq!(app.perform_a11y(out2_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SelectOutput(2)));
         assert!(app.snapshot().audio.outputs.iter().find(|o| o.id == 2).unwrap().active);
 
-        // 6. Refresh button -> Refresh
+        // 6. No manual Refresh button — Settings updates live via event watches.
         app.render(&mut buf);
-        let ref_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Button && n.name == "Refresh").unwrap().id;
-        assert_eq!(app.perform_a11y(ref_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::Refresh));
+        assert!(
+            !app.a11y_tree().nodes().iter().any(|n| n.role == Role::Button && n.name == "Refresh"),
+            "Settings must not show a manual Refresh button"
+        );
     }
 
     #[test]

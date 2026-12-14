@@ -34,11 +34,20 @@ use silica_protocols::system::slots as sys_slots;
 use silica_protocols::ui::compositor::{SurfaceRole, Theme as WireTheme};
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::Tile;
-use silica_rt::ipc::{Channel, Handle};
-use silica_rt::sys::{self, Cap, Wait};
+use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
+use silica_rt::sys::{self, Cap, Rights, Wait};
 use silica_rt::{ProcessInfo, println, slots};
-use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
+use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec, app_signal_bit};
 use silica_sdk::{HeaderControl, SLOT_AUDIO, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, Surface};
+
+const SIG_DEVICES_CHANGED: u64 = match app_signal_bit(0) {
+    Some(b) => b,
+    None => unreachable!(),
+};
+const SIG_SESSION_CHANGED: u64 = match app_signal_bit(1) {
+    Some(b) => b,
+    None => unreachable!(),
+};
 
 silica_rt::main!(main);
 
@@ -99,6 +108,41 @@ impl SettingsRuntime {
             slots_client: sys_slots::Client::from(Channel::new(SLOTS)),
             session: session_mgr::Client::from(Channel::new(SESSION)),
             should_exit: false,
+        }
+    }
+
+    fn derive_event_note(bit: u64) -> Option<Handle> {
+        let slot = free_slot()?;
+        if sys::cap_derive(slots::SPACE, slot, slots::EVENTS, Rights::WRITE, bit).is_ok() {
+            Some(Handle::new(Cap(slot)))
+        } else {
+            release_slot(slot);
+            None
+        }
+    }
+
+    /// Register persistent event-driven device-class watches (`silica.device.Manager::watch`)
+    /// so hot-plugging USB/input/display/audio/network hardware updates Settings live with 0 polling.
+    fn register_device_watches(&mut self) {
+        for class in [
+            dev_mgr::Class::Display,
+            dev_mgr::Class::Input,
+            dev_mgr::Class::Usb,
+            dev_mgr::Class::Network,
+            dev_mgr::Class::Audio,
+            dev_mgr::Class::Tpm,
+        ] {
+            if let Some(note) = Self::derive_event_note(SIG_DEVICES_CHANGED) {
+                let _ = self.devices.watch(class, note);
+            }
+        }
+    }
+
+    /// Arm one-shot session preference/state watch (`silica.session.Manager::watch_preferences`)
+    /// so theme, accent, grants, and compositor restarts update Settings live with 0 polling.
+    fn register_session_watch(&mut self) {
+        if let Some(note) = Self::derive_event_note(SIG_SESSION_CHANGED) {
+            let _ = self.session.watch_preferences(note);
         }
     }
 
@@ -308,9 +352,6 @@ impl SettingsRuntime {
                     self.ui.rollback_volume(Some(String::from("Audio volume update failed")));
                 }
             },
-            SettingsAction::Refresh => {
-                self.refresh_snapshot();
-            }
             SettingsAction::Minimize => {
                 self.surface.activate(HeaderControl::Minimize);
             }
@@ -338,30 +379,21 @@ impl SettingsRuntime {
 
         // Every configure (size, focus, theme, tile, scale) is drawn and presented.
         let mut needs_redraw = self.surface.behind();
+        let mut needs_refresh = false;
         let mut pending_volume: Option<(u32, bool)> = None;
+        let prev_tab = self.ui.tab();
+        let was_focused = self.ui.focused();
 
         for ev in events {
             if let UiEvent::Configure { .. } = ev {
                 // The surface already re-lent its buffers; the event carries the attached size.
                 let prev_size = self.ui.size();
                 self.ui.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
-                if let UiEvent::A11yPerform { node_id, action } = ev {
-                    let act = silica_sdk::A11yAction::from_raw(action);
-                    if let Ok(outcome) = self.ui.perform_a11y(node_id, act) {
-                        needs_redraw |= outcome.needs_redraw;
-                        if let Some(a) = outcome.action {
-                            self.execute_action(a);
-                            needs_redraw = true;
-                            if self.should_exit {
-                                return;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
                 let outcome = self.ui.handle_event(ev);
                 needs_redraw |= outcome.needs_redraw || self.ui.size() != prev_size;
+                if !was_focused && self.surface.focused() {
+                    needs_refresh = true;
+                }
                 continue;
             }
 
@@ -407,6 +439,11 @@ impl SettingsRuntime {
             needs_redraw = true;
         }
 
+        if self.ui.tab() != prev_tab || needs_refresh {
+            self.refresh_snapshot();
+            needs_redraw = true;
+        }
+
         self.sync_cursor();
 
         if needs_redraw {
@@ -420,6 +457,13 @@ impl SettingsRuntime {
             silica_rt::exit(0);
         }
         if bits & SIG_COMPOSITOR_RESTART != 0 && self.connect_surface() {
+            self.refresh_snapshot();
+            self.render_and_present();
+        }
+        if bits & (SIG_DEVICES_CHANGED | SIG_SESSION_CHANGED) != 0 {
+            if bits & SIG_SESSION_CHANGED != 0 {
+                self.register_session_watch();
+            }
             self.refresh_snapshot();
             self.render_and_present();
         }
@@ -467,6 +511,10 @@ fn main(info: &'static ProcessInfo) -> i64 {
     });
     let mut rt = SettingsRuntime::new(initial_dark, initial_tab);
 
+    // Register live event watches BEFORE the initial snapshot so changes between
+    // watch registration and initial list/status are never missed (Move #2).
+    rt.register_device_watches();
+    rt.register_session_watch();
     rt.refresh_snapshot();
     if rt.connect_surface() {
         rt.render_and_present();
