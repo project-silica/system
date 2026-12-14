@@ -8,17 +8,17 @@ use silica_protocols::ui::events::UiEvent;
 use silica_ui::icons::SvgIcon;
 use silica_ui::keys::{KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_RIGHT, KEY_TAB, KEY_UP};
 use silica_ui::kit::{
-    Align, ButtonVariant, Edges, Length, Node, TextColor, TextOverflow, button, button_with_icon, card, column, divider, empty_state,
+    Align, ButtonVariant, Edges, Length, Node, TextColor, TextOverflow, button, button_with_icon, column, divider, empty_state,
     label_styled, row, spacer,
 };
-use silica_ui::tokens::{MaterialKind, Radii, TypeRamp};
+use silica_ui::tokens::{AccentColor, MaterialKind, Radii, ThemeKind, TypeRamp, accent_palette};
 
 use crate::model::{ShellCommand, ShellModel};
 
 /// Logical `(width, height)` of the Switcher overlay.
 pub fn switcher_size(model: &ShellModel) -> (u32, u32) {
     let rows = model.windows.len().clamp(1, 6) as u32;
-    (460, 112 + rows * 60)
+    (460, if model.windows.is_empty() { 296 } else { 112 + rows * 57 })
 }
 
 /// Build the declarative `Node<ShellCommand>` tree for the MRU window switcher.
@@ -26,9 +26,9 @@ pub fn build_switcher_view(model: &ShellModel) -> Node<ShellCommand> {
     let header = row(
         "sw_hdr",
         vec![
-            label_styled("sw_title", "Switch Window", TypeRamp::TITLE_3, TextColor::Primary, TextOverflow::Clip),
+            label_styled("sw_title", "Switch Window", TypeRamp::TITLE_2, TextColor::Primary, TextOverflow::Clip),
             spacer("sw_sp"),
-            label_styled("sw_count", format!("{} open", model.windows.len()), TypeRamp::CAPTION, TextColor::Muted, TextOverflow::Clip),
+            label_styled("sw_count", format!("{} open", model.windows.len()), TypeRamp::FOOTNOTE, TextColor::Muted, TextOverflow::Clip),
         ],
     )
     .width(Length::FILL)
@@ -67,7 +67,7 @@ pub fn build_switcher_view(model: &ShellModel) -> Node<ShellCommand> {
                                 format!("sw_tt_{}", w.surface_id).as_str(),
                                 if w.title.is_empty() { w.app_id.clone() } else { w.title.clone() },
                                 TypeRamp::BODY_MEDIUM,
-                                if is_sel { TextColor::Accent } else { TextColor::Primary },
+                                TextColor::Primary,
                                 TextOverflow::Ellipsis,
                             ),
                             label_styled(
@@ -85,19 +85,22 @@ pub fn build_switcher_view(model: &ShellModel) -> Node<ShellCommand> {
                         format!("sw_go_{}", w.surface_id).as_str(),
                         app_ico,
                         if is_sel { "Select" } else { "Focus" },
-                        if is_sel { ButtonVariant::Primary } else { ButtonVariant::Secondary },
+                        if is_sel { ButtonVariant::Primary } else { ButtonVariant::Soft },
                         Some(cmd),
-                    ),
+                    )
+                    .radius(16),
                 ],
             )
             .width(Length::FILL)
             .align(Align::Center)
             .gap(10);
 
+            let r = r.padding(Edges::symmetric(12, 8)).radius(12);
             rows.push(if is_sel {
-                card(format!("sw_c_{}", w.surface_id).as_str(), None, vec![r]).material(MaterialKind::Toolbar)
+                let kind = if model.prefs.dark_theme { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
+                r.background(accent_palette(kind, AccentColor::from_u8(model.prefs.accent)).tint)
             } else {
-                card(format!("sw_c_{}", w.surface_id).as_str(), None, vec![r])
+                r
             });
         }
         column("sw_list", rows).width(Length::FILL).gap(6)

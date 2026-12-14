@@ -21,16 +21,16 @@ use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DISMISS, ACTION_FOCUS, Action, Role, STATE_DISABLED, STATE_FOCUSED,
     STATE_SELECTED,
 };
-use silica_ui::chrome::{
-    WINDOW_HEADER_TABBED_H, WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2,
-};
+use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts};
 use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text, draw_text_truncated, measure_text, x_for_char_index};
 use silica_ui::gamma::{Canvas, Rect};
-use silica_ui::tokens::{Theme, ThemeKind, theme};
+use silica_ui::icons::SvgIcon;
+use silica_ui::kit::glass;
+use silica_ui::tokens::{Color, Theme, ThemeKind, theme};
 use silica_ui::widgets::{
     ButtonState, ButtonStyle, ContextMenuEvent, ContextMenuItem, ContextMenuLayout, ContextMenuState, ScrollbarEvent, ScrollbarState,
-    draw_button, draw_context_menu, draw_scrollbar,
+    draw_context_menu, draw_scrollbar,
 };
 
 /// Height of the tabbed frosted-glass window header strip (`34 px` title + `34 px` tabs).
@@ -2064,12 +2064,12 @@ impl FilesState {
             return;
         }
 
-        let th = theme(theme_kind);
+        let th = &glass::palette(theme(theme_kind));
         let full = Rect::new(0, 0, w, h);
         self.viewport_rect = full;
 
         // Fill rectangular reading surface; outer 16 px corners and border rim are owned by the compositor.
-        canvas.fill_rect(full, th.surface_primary);
+        canvas.fill_rect(full, if self.mode == ViewMode::Table && !th.kind.is_dark() { th.surface_elevated } else { th.surface_primary });
 
         let (pill_text, pill_ok) = self.status_pill();
         let win_id = a11y.push(
@@ -2093,7 +2093,7 @@ impl FilesState {
             pressed_btn: self.pressed_header_btn,
         };
         let mut hdr_a11y = A11yTree::new();
-        let hdr_hits = draw_window_header_v2(canvas, atlas, th, hdr_rect, &opts, &mut hdr_a11y);
+        let hdr_hits = glass::header(canvas, atlas, th, hdr_rect, &opts, &mut hdr_a11y, SvgIcon::Files);
         let controls = hdr_hits.a11y;
         self.hits.header = hdr_hits;
         self.merge_header_a11y(a11y, win_id, &hdr_a11y, controls);
@@ -2106,8 +2106,8 @@ impl FilesState {
         let crumb = self.breadcrumb();
         let body_id = a11y.push(A11yNode::new(win_id, Role::Panel, "Workspace", crumb.as_str(), body_rect));
 
-        // 2a. Action & breadcrumb toolbar strip (40 px).
-        let toolbar_h = 40u32.min(body_rect.h);
+        // 2a. Action & breadcrumb toolbar strip (48 px).
+        let toolbar_h = 48u32.min(body_rect.h);
         let toolbar_rect = Rect::new(body_rect.x, body_rect.y, body_rect.w, toolbar_h);
         self.render_toolbar(canvas, atlas, th, toolbar_rect, &crumb, body_id, a11y);
 
@@ -2190,16 +2190,27 @@ impl FilesState {
         canvas.blend_rect(Rect::new(rect.x + 1, rect.bottom() - 1, rect.w.saturating_sub(2), 1), th.divider_hairline);
         let tb_id = a11y.push(A11yNode::new(parent_id, Role::Panel, "Toolbar", "", rect));
 
-        let btn_h = 26u32.min(rect.h.saturating_sub(6)).max(16);
+        let btn_h = 30u32.min(rect.h.saturating_sub(6)).max(16);
         let btn_y = rect.y + ((rect.h as i32 - btn_h as i32) / 2);
         let mut right_x = rect.right() - 12;
 
         match self.mode {
             ViewMode::Table => {
-                let ref_w = 76u32;
+                let ref_w = 94u32;
                 if right_x - (ref_w as i32) > rect.x + 120 {
                     let r = Rect::new(right_x - (ref_w as i32), btn_y, ref_w, btn_h);
-                    draw_button(canvas, atlas, r, "Refresh", None, ButtonStyle::Secondary, &self.refresh_btn_state, true, false, th);
+                    glass::action(
+                        canvas,
+                        atlas,
+                        r,
+                        "Refresh",
+                        Some(Icon::Refresh),
+                        ButtonStyle::Secondary,
+                        &self.refresh_btn_state,
+                        true,
+                        false,
+                        th,
+                    );
                     self.hits.refresh_btn = r;
                     let id =
                         a11y.push(A11yNode::new(tb_id, Role::Button, "Refresh", "Ctrl+R", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
@@ -2207,10 +2218,10 @@ impl FilesState {
                     right_x = r.x - 8;
                 }
 
-                let new_w = 108u32;
+                let new_w = 82u32;
                 if right_x - (new_w as i32) > rect.x + 100 {
                     let r = Rect::new(right_x - (new_w as i32), btn_y, new_w, btn_h);
-                    draw_button(canvas, atlas, r, "New (Ctrl+N)", None, ButtonStyle::Primary, &self.new_btn_state, true, false, th);
+                    glass::action(canvas, atlas, r, "New", Some(Icon::Plus), ButtonStyle::Primary, &self.new_btn_state, true, false, th);
                     self.hits.new_btn = r;
                     let id = a11y
                         .push(A11yNode::new(tb_id, Role::Button, "New Document", "Ctrl+N", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
@@ -2222,7 +2233,7 @@ impl FilesState {
                     let up_w = 48u32;
                     if right_x - (up_w as i32) > rect.x + 80 {
                         let r = Rect::new(right_x - (up_w as i32), btn_y, up_w, btn_h);
-                        draw_button(canvas, atlas, r, "Up", None, ButtonStyle::Secondary, &self.up_btn_state, true, false, th);
+                        glass::action(canvas, atlas, r, "Up", None, ButtonStyle::Secondary, &self.up_btn_state, true, false, th);
                         self.hits.up_btn = r;
                         let id = a11y.push(
                             A11yNode::new(tb_id, Role::Button, "Parent Directory", "Backspace", r)
@@ -2235,21 +2246,10 @@ impl FilesState {
             }
             ViewMode::Editor => {
                 let save_enabled = !self.revoked && self.editor.is_writable();
-                let save_w = 110u32;
+                let save_w = 80u32;
                 if right_x - (save_w as i32) > rect.x + 120 {
                     let r = Rect::new(right_x - (save_w as i32), btn_y, save_w, btn_h);
-                    draw_button(
-                        canvas,
-                        atlas,
-                        r,
-                        "Save (Ctrl+S)",
-                        None,
-                        ButtonStyle::Primary,
-                        &self.save_btn_state,
-                        save_enabled,
-                        false,
-                        th,
-                    );
+                    glass::action(canvas, atlas, r, "Save", None, ButtonStyle::Primary, &self.save_btn_state, save_enabled, false, th);
                     self.hits.save_btn = r;
                     let mut node = A11yNode::new(tb_id, Role::Button, "Save", "Ctrl+S", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS);
                     if !save_enabled {
@@ -2263,7 +2263,18 @@ impl FilesState {
                 let back_w = 90u32;
                 if right_x - (back_w as i32) > rect.x + 100 {
                     let r = Rect::new(right_x - (back_w as i32), btn_y, back_w, btn_h);
-                    draw_button(canvas, atlas, r, "Back (Esc)", None, ButtonStyle::Secondary, &self.back_btn_state, true, false, th);
+                    glass::action(
+                        canvas,
+                        atlas,
+                        r,
+                        "Back",
+                        Some(Icon::Back),
+                        ButtonStyle::Secondary,
+                        &self.back_btn_state,
+                        true,
+                        false,
+                        th,
+                    );
                     self.hits.back_btn = r;
                     let id = a11y.push(
                         A11yNode::new(tb_id, Role::Button, "Back", "Esc", r).with_actions(ACTION_ACTIVATE | ACTION_FOCUS | ACTION_DISMISS),
@@ -2275,11 +2286,17 @@ impl FilesState {
         }
 
         // Left-aligned breadcrumb strictly disjoint from right-aligned buttons.
-        let crumb_x = rect.x + 16;
+        let crumb_x = rect.x + 46;
+        draw_icon(
+            canvas,
+            if self.mode == ViewMode::Editor { Icon::File } else { Icon::Folder },
+            Rect::new(rect.x + 18, rect.y + rect.h as i32 / 2 - 10, 20, 20),
+            th.accent_primary,
+        );
         let crumb_max_w = (right_x - crumb_x - 4).max(24) as u32;
-        let (_, lh) = measure_text(FontFamily::Sans, 12, Weight::Medium, crumb);
+        let (_, lh) = measure_text(FontFamily::Sans, 14, Weight::Medium, crumb);
         let crumb_y = rect.y + ((rect.h as i32 - lh as i32) / 2);
-        draw_text_truncated(canvas, atlas, crumb_x, crumb_y, crumb_max_w, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, crumb);
+        draw_text_truncated(canvas, atlas, crumb_x, crumb_y, crumb_max_w, FontFamily::Sans, 14, Weight::Medium, th.text_primary, crumb);
         let crumb_rect = Rect::new(crumb_x, rect.y + 4, crumb_max_w, rect.h.saturating_sub(8).max(1));
         a11y.push(A11yNode::new(tb_id, Role::Label, "Location", crumb, crumb_rect));
     }
@@ -2349,8 +2366,8 @@ impl FilesState {
         self.hits.banner_discard_btn = disc_r;
         self.hits.banner_save_btn = save_r;
 
-        draw_button(canvas, atlas, save_r, "Save", None, ButtonStyle::Primary, &self.banner_save_btn_state, true, false, th);
-        draw_button(canvas, atlas, disc_r, "Discard", None, ButtonStyle::Danger, &self.banner_discard_btn_state, true, false, th);
+        glass::action(canvas, atlas, save_r, "Save", None, ButtonStyle::Primary, &self.banner_save_btn_state, true, false, th);
+        glass::action(canvas, atlas, disc_r, "Discard", None, ButtonStyle::Danger, &self.banner_discard_btn_state, true, false, th);
 
         let msg = "Unsaved changes — press again or click Discard / Save";
         let max_w = (save_r.x - (rect.x + 12) - 8).max(40) as u32;
@@ -2431,15 +2448,15 @@ impl FilesState {
         let sb_visible = self.table_scrollbar.is_visible();
         let right_gutter: i32 = if sb_visible { 14 } else { 0 };
 
-        let mod_col_w = 104i32.min((rect.w as i32) / 4);
+        let mod_col_w = 128i32.min((rect.w as i32) / 4);
         let size_col_w = 88i32.min((rect.w as i32) / 5);
         let mod_col_x = rect.right() - 16 - right_gutter - mod_col_w;
         let size_col_x = mod_col_x - 12 - size_col_w;
-        let name_col_x = rect.x + 48;
+        let name_col_x = rect.x + 54;
 
-        draw_text(canvas, atlas, name_col_x, rect.y + 7, FontFamily::Sans, 11, Weight::SemiBold, th.text_muted, "NAME");
-        draw_text(canvas, atlas, size_col_x, rect.y + 7, FontFamily::Sans, 11, Weight::SemiBold, th.text_muted, "SIZE");
-        draw_text(canvas, atlas, mod_col_x, rect.y + 7, FontFamily::Sans, 11, Weight::SemiBold, th.text_muted, "MODIFIED");
+        draw_text(canvas, atlas, name_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Name");
+        draw_text(canvas, atlas, size_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Size");
+        draw_text(canvas, atlas, mod_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Modified");
         canvas.blend_rect(Rect::new(rect.x + 12, rect.y + (col_hdr_h as i32) - 1, rect.w.saturating_sub(24), 1), th.divider_hairline);
 
         if self.entries.is_empty() {
@@ -2457,7 +2474,12 @@ impl FilesState {
             } else {
                 ("Directory is empty", "Press Ctrl+N to create a new document or right-click to add a folder.")
             };
-            let cy = rows_top + (rows_avail_h as i32 / 3).max(12);
+            let cy = rows_top + (rows_avail_h as i32 / 2).max(12);
+            if rows_avail_h > 130 {
+                let r = Rect::new(rect.x + rect.w as i32 / 2 - 28, cy - 68, 56, 56);
+                fill_rounded_rect(canvas, r, 28., th.accent_tint);
+                draw_icon(canvas, if self.revoked { Icon::Lock } else { Icon::Folder }, r.inset(12), th.accent_primary);
+            }
             let (hw, _) = measure_text(FontFamily::Sans, 14, Weight::SemiBold, headline);
             let hx = rect.x + ((rect.w as i32 - hw as i32) / 2).max(16);
             draw_text_truncated(
@@ -2517,19 +2539,32 @@ impl FilesState {
             let is_sel = idx == self.selected_row;
             let is_hov = self.hovered_row == Some(idx);
 
-            if vis_idx > 0 {
-                canvas.blend_rect(Rect::new(rr.x + 8, rr.y, rr.w.saturating_sub(16), 1), th.divider_hairline);
+            if is_sel || is_hov || vis_idx % 2 == 1 {
+                let fill = if is_sel {
+                    th.accent_primary.with_alpha(if th.kind.is_dark() { 45 } else { 56 })
+                } else if is_hov {
+                    th.accent_tint
+                } else {
+                    th.divider_hairline.with_alpha(if th.kind.is_dark() { 6 } else { 11 })
+                };
+                fill_rounded_rect(canvas, rr.inset(1), 9., fill);
             }
-            if is_sel {
-                fill_rounded_rect(canvas, Rect::new(rr.x, rr.y + 2, rr.w, rr.h.saturating_sub(4)), 6.0, th.accent_tint);
-                fill_rounded_rect(canvas, Rect::new(rr.x + 2, rr.y + 6, 3, rr.h.saturating_sub(12)), 1.5, th.accent_primary);
-            } else if is_hov {
-                fill_rounded_rect(canvas, Rect::new(rr.x, rr.y + 2, rr.w, rr.h.saturating_sub(4)), 6.0, th.surface_elevated);
+            let x = rr.x + 12;
+            let y = rr.y + 8;
+            if entry.is_dir {
+                let blue = Color::rgb(36, 126, 234);
+                fill_rounded_rect(canvas, Rect::new(x, y + 1, 11, 8), 2.5, blue);
+                fill_rounded_rect(canvas, Rect::new(x, y + 4, 23, 15), 3., blue);
+                glass::gradient(canvas, Rect::new(x, y + 6, 23, 14), 3., Color::rgb(109, 212, 255), blue);
+                canvas.blend_rect(Rect::new(x + 2, y + 6, 19, 1), Color::rgba(255, 255, 255, 150));
+            } else {
+                let page = Rect::new(x + 3, y, 16, 20);
+                fill_rounded_rect(canvas, page, 3., th.surface_elevated);
+                stroke_rounded_rect(canvas, page, 3., 1., th.text_secondary.with_alpha(115));
+                for (dy, w) in [(5, 9), (9, 9), (13, 6)] {
+                    canvas.blend_rect(Rect::new(x + 7, y + dy, w, 1), if dy == 5 { th.accent_primary } else { th.text_muted });
+                }
             }
-
-            let icon = if entry.is_dir { Icon::Folder } else { Icon::File };
-            let icon_col = if entry.is_dir || is_sel { th.accent_primary } else { th.text_secondary };
-            draw_icon(canvas, icon, Rect::new(rr.x + 12, rr.y + 9, 18, 18), icon_col);
 
             let size_str = format_entry_size(entry.size, entry.is_dir);
             draw_text_truncated(
@@ -2539,7 +2574,7 @@ impl FilesState {
                 rr.y + 9,
                 name_max_w,
                 FontFamily::Sans,
-                13,
+                14,
                 Weight::Medium,
                 th.text_primary,
                 &entry.name,
@@ -2612,9 +2647,8 @@ impl FilesState {
         let ed_rect = Rect::new(rect.x + 12, rect.y + pad_top, rect.w.saturating_sub(24).max(20), ed_h);
         self.hits.editor_area = ed_rect;
 
-        fill_rounded_rect(canvas, ed_rect, 4.0, th.surface_elevated);
-        let border_col = if focused { th.accent_primary } else { th.divider_hairline };
-        stroke_rounded_rect(canvas, ed_rect, 4.0, if focused { 1.5 } else { 1.0 }, border_col);
+        fill_rounded_rect(canvas, ed_rect, 13., th.surface_elevated);
+        stroke_rounded_rect(canvas, ed_rect, 13., 1., if focused { th.accent_tint } else { th.divider_hairline });
 
         let ed_id = a11y.push(
             A11yNode::new(parent_id, Role::TextInput, self.editor.filename.clone(), self.editor.content.clone(), ed_rect)
@@ -2623,7 +2657,7 @@ impl FilesState {
         );
         self.a11y_targets.push((ed_id, A11yTarget::Editor));
 
-        let inner = ed_rect.inset(8);
+        let inner = ed_rect.inset(12);
         let line_ranges = self.editor.line_byte_ranges();
         let total_lines = line_ranges.len().max(1);
         let vis_lines = ((inner.h as i32) / EDITOR_LINE_H).max(1) as usize;

@@ -162,6 +162,15 @@ pub enum ButtonVariant {
     Secondary,
     Plain,
     Destructive,
+    /// Translucent secondary action on a material surface.
+    Soft,
+    /// Destructive action with a low-emphasis tint.
+    Caution,
+    /// Circular accent sample. The label remains available to assistive technology.
+    Swatch,
+    SelectedSwatch,
+    /// Symbol-only launcher with a full accessible label.
+    Emblem,
 }
 
 /// Standard Silica window control buttons rendered inside [`Widget::TitleBar`].

@@ -21,16 +21,16 @@ use silica_ui::a11y::{
     A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_DECREMENT, ACTION_FOCUS, ACTION_INCREMENT, Action as A11yAction, Role,
     STATE_CHECKED, STATE_DISABLED, STATE_FOCUSED, STATE_SELECTED,
 };
-use silica_ui::chrome::{
-    WINDOW_HEADER_TABBED_H, WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2,
-};
+use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts};
 use silica_ui::draw::{Icon, draw_icon, draw_pill, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text, draw_text_truncated, measure_text};
 use silica_ui::gamma::{Canvas, Rect};
-use silica_ui::tokens::{Theme, ThemeKind, theme};
+use silica_ui::icons::SvgIcon;
+use silica_ui::kit::glass;
+use silica_ui::tokens::{Color, Theme, ThemeKind, theme};
 use silica_ui::widgets::{
-    ButtonState, ButtonStyle, ScrollbarEvent, ScrollbarState, SliderEvent, SliderState, ToggleState, draw_button, draw_scrollbar,
-    draw_slider, draw_toggle, key as wkey,
+    ButtonState, ButtonStyle, ScrollbarEvent, ScrollbarState, SliderEvent, SliderState, ToggleState, draw_scrollbar, draw_toggle,
+    key as wkey,
 };
 
 /// Default window width in logical pixels.
@@ -1452,7 +1452,7 @@ impl SettingsApp {
         if buf.len() < (w as usize).saturating_mul(h as usize) {
             return;
         }
-        let th = theme(self.theme_kind());
+        let th = &glass::palette(theme(self.theme_kind()));
         let viewport = Rect::new(0, 0, w, h);
 
         self.focus_order.clear();
@@ -1485,10 +1485,9 @@ impl SettingsApp {
 
         // 1. Frosted-glass tabbed window header (68 px, 5 horizontal tabs, v2 with Minimize & Restore).
         let header_rect = Rect::new(0, 0, w, HEADER_HEIGHT.min(h));
-        let theme_badge = if self.dark_theme { "Dark Prism" } else { "Daylight" };
         let opts = WindowHeaderOpts {
             title: "Settings",
-            badge: Some((theme_badge, false)),
+            badge: None,
             tabs: &TAB_LABELS,
             active_tab: self.tab.index(),
             hovered_tab: self.hovered_tab.map(SettingsTab::index),
@@ -1498,7 +1497,7 @@ impl SettingsApp {
             pressed_btn: self.pressed_header_btn,
         };
         let mut hdr_a11y = A11yTree::new();
-        let hdr_hits = draw_window_header_v2(&mut canvas, &mut self.atlas, th, header_rect, &opts, &mut hdr_a11y);
+        let hdr_hits = glass::header(&mut canvas, &mut self.atlas, th, header_rect, &opts, &mut hdr_a11y, SvgIcon::Settings);
         self.reparent_header_a11y(win_id, &hdr_a11y, hdr_hits.a11y);
 
         for (idx, &tr) in hdr_hits.tabs.iter().enumerate() {
@@ -1528,7 +1527,8 @@ impl SettingsApp {
             let sb_visible = self.scrollbars[sb_idx].is_visible();
 
             let content_w = if sb_visible { body_rect.w.saturating_sub(14) } else { body_rect.w };
-            let content_view = Rect::new(body_rect.x, body_rect.y, content_w, body_rect.h);
+            let gutter = content_w.saturating_sub(880) / 2;
+            let content_view = Rect::new(body_rect.x + gutter as i32, body_rect.y, content_w - 2 * gutter, body_rect.h);
 
             {
                 let mut body_canvas = canvas.with_clip(content_view);
@@ -1612,7 +1612,7 @@ impl SettingsApp {
         }
     }
 
-    /// Re-parent nodes emitted by `draw_window_header_v2` under `win_id` and register A11y targets.
+    /// Re-parent nodes emitted by `glass::header` under `win_id` and register A11y targets.
     /// Window controls are recognised by the IDs the header drew them with, never by name.
     fn reparent_header_a11y(&mut self, win_id: u32, hdr_tree: &A11yTree, controls: WindowHeaderA11yIds) {
         let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(hdr_tree.nodes().len());
@@ -1663,9 +1663,10 @@ impl SettingsApp {
 
         let (note_text, note_col) = match &self.status_note {
             Some(msg) => (msg.as_str(), th.status_warn),
-            None => ("Ctrl+Tab tabs  ·  Tab focus  ·  Arrows adjust", th.text_muted),
+            None if rect.w < 460 => ("Ctrl+Tab to switch panes", th.text_muted),
+            None => ("Ctrl+Tab to switch panes   ·   Tab to move focus", th.text_muted),
         };
-        let (_, nh) = measure_text(FontFamily::Sans, 11, Weight::Regular, note_text);
+        let (_, nh) = measure_text(FontFamily::Sans, 12, Weight::Regular, note_text);
         draw_text_truncated(
             canvas,
             &mut self.atlas,
@@ -1673,7 +1674,7 @@ impl SettingsApp {
             note_rect.y + ((note_rect.h as i32 - nh as i32) / 2),
             note_rect.w,
             FontFamily::Sans,
-            11,
+            12,
             Weight::Regular,
             note_col,
             note_text,
@@ -1681,7 +1682,7 @@ impl SettingsApp {
         self.a11y.push(A11yNode::new(footer_id, Role::Label, "Status", note_text, note_rect));
 
         let focused = self.focused_control == Some(ControlTarget::Refresh);
-        draw_button(
+        glass::action(
             canvas,
             &mut self.atlas,
             btn_rect,
@@ -1722,7 +1723,7 @@ impl SettingsApp {
         let card_w = view.w.saturating_sub((pad * 2) as u32);
         let card2_h: u32 = 124;
         let avail_for_card1 = view.h.saturating_sub(24 + card2_h + (gap as u32));
-        let card1_h: u32 = avail_for_card1.max(168);
+        let card1_h: u32 = avail_for_card1.clamp(168, 380);
 
         // Card 1: Display Arrangement Diagram
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
@@ -1737,10 +1738,10 @@ impl SettingsApp {
             hdr_rect.x,
             hdr_rect.y + 2,
             FontFamily::Sans,
-            11,
+            15,
             Weight::SemiBold,
-            th.text_muted,
-            "DISPLAY ARRANGEMENT",
+            th.text_primary,
+            "Display arrangement",
         );
 
         let count_label = if !self.snapshot.displays_available {
@@ -1750,7 +1751,7 @@ impl SettingsApp {
         } else {
             format!("{} outputs", self.snapshot.displays.len())
         };
-        let (cw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &count_label);
+        let (cw, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, &count_label);
         let pill_w = (cw + 16).min(112);
         let pill_r = Rect::new(card1.right() - 16 - (pill_w as i32), card1.y + 10, pill_w, 20);
         let (p_fill, p_fg) = if self.snapshot.displays_available && !self.snapshot.displays.is_empty() {
@@ -1767,8 +1768,6 @@ impl SettingsApp {
         let stage_top = card1.y + 38;
         let stage_h = card1.h.saturating_sub(74).max(60);
         let stage = Rect::new(card1.x + 16, stage_top, card1.w.saturating_sub(32), stage_h);
-        fill_rounded_rect(canvas, stage, 8.0, th.surface_primary);
-        stroke_rounded_rect(canvas, stage, 8.0, 1.0, th.divider_hairline);
 
         if self.snapshot.displays.is_empty() {
             let msg = if self.snapshot.displays_available {
@@ -1794,7 +1793,9 @@ impl SettingsApp {
             }
         } else {
             let displays = self.snapshot.displays.clone();
-            let tiles = layout_display_diagram(&displays, stage.inset(12));
+            let single = displays.len() == 1;
+            let plot = if single { Rect::new(stage.x, stage.y, stage.w, stage.h.saturating_sub(16)) } else { stage };
+            let tiles = layout_display_diagram(&displays, plot.inset(if single { 6 } else { 10 }));
             let stage_vis = stage.intersect(card1_vis);
             let diagram_id = card1_id
                 .and_then(|cid| self.push_clipped_a11y(A11yNode::new(cid, Role::Panel, "Display Layout Diagram", "", stage), card1_vis));
@@ -1802,47 +1803,48 @@ impl SettingsApp {
                 if tile.is_empty() {
                     continue;
                 }
-                let fill = if disp.primary { th.accent_tint } else { th.surface_elevated };
-                let border = if disp.primary { th.accent_primary } else { th.divider_hairline };
-                let stroke_w = if disp.primary { 2.0 } else { 1.0 };
-                fill_rounded_rect(canvas, *tile, 6.0, fill);
-                stroke_rounded_rect(canvas, *tile, 6.0, stroke_w, border);
-
+                let rim = if single {
+                    Color::rgb(30, 39, 57)
+                } else if disp.primary {
+                    th.accent_primary
+                } else {
+                    th.text_muted
+                };
+                if single {
+                    let center = tile.x + tile.w as i32 / 2;
+                    glass::gradient(canvas, Rect::new(center - 12, tile.bottom(), 24, 12), 0., th.text_muted, th.text_secondary);
+                    fill_rounded_rect(canvas, Rect::new(center - 26, tile.bottom() + 10, 52, 4), 2., th.text_secondary);
+                }
+                let mut screen = canvas.with_clip(*tile);
+                fill_rounded_rect(&mut screen, *tile, 8., rim);
+                glass::silk(&mut screen, tile.inset(3), !single || self.dark_theme);
                 let name = if disp.primary { format!("Display {} · Primary", idx + 1) } else { format!("Display {}", idx + 1) };
                 let mode = disp.mode_label();
-
-                let (nw, nh) = measure_text(FontFamily::Sans, 12, Weight::SemiBold, &name);
-                let (mw, mh) = measure_text(FontFamily::Mono, 11, Weight::Regular, &mode);
-                let total_th = (nh + mh + 4) as i32;
-                let ty = tile.y + ((tile.h as i32 - total_th) / 2).max(4);
-                let max_tw = tile.w.saturating_sub(12).max(20);
-
-                let nx = tile.x + ((tile.w as i32 - (nw.min(max_tw) as i32)) / 2);
-                draw_text_truncated(
-                    canvas,
-                    &mut self.atlas,
-                    nx,
-                    ty,
-                    max_tw,
-                    FontFamily::Sans,
-                    12,
-                    Weight::SemiBold,
-                    if disp.primary { th.accent_primary } else { th.text_primary },
-                    &name,
-                );
-                let mx = tile.x + ((tile.w as i32 - (mw.min(max_tw) as i32)) / 2);
-                draw_text_truncated(
-                    canvas,
-                    &mut self.atlas,
-                    mx,
-                    ty + (nh as i32) + 4,
-                    max_tw,
-                    FontFamily::Mono,
-                    11,
-                    Weight::Regular,
-                    th.text_secondary,
-                    &mode,
-                );
+                if !single {
+                    let width = tile.w.saturating_sub(10);
+                    let title = if width >= 116 { name.clone() } else { format!("{}", idx + 1) };
+                    let detail = tile.h >= 62 && width >= 105;
+                    let y = tile.y + tile.h as i32 / 2 - if detail { 20 } else { 10 };
+                    fill_rounded_rect(
+                        &mut screen,
+                        Rect::new(tile.x + 4, y - 2, tile.w.saturating_sub(8), if detail { 42 } else { 24 }),
+                        8.,
+                        Color::rgba(12, 18, 54, 150),
+                    );
+                    let ink = Color::rgb(255, 255, 255);
+                    glass::centered(&mut screen, &mut self.atlas, Rect::new(tile.x + 5, y, width, 20), 12, Weight::SemiBold, ink, &title);
+                    if detail {
+                        glass::centered(
+                            &mut screen,
+                            &mut self.atlas,
+                            Rect::new(tile.x + 5, y + 20, width, 18),
+                            11,
+                            Weight::Medium,
+                            ink,
+                            &mode,
+                        );
+                    }
+                }
 
                 if let Some(did) = diagram_id {
                     self.push_clipped_a11y(
@@ -1858,22 +1860,11 @@ impl SettingsApp {
         let sum_h = (card1.bottom() - sum_y - 6).max(12) as u32;
         let sum_rect = Rect::new(card1.x + 16, sum_y, card1.w.saturating_sub(32), sum_h);
         let summary = if let Some(p) = self.snapshot.displays.iter().find(|d| d.primary).or_else(|| self.snapshot.displays.first()) {
-            format!("Primary #{}: {}  ·  Origin ({}, {})", p.id, p.mode_label(), p.x, p.y)
+            format!("{}  ·  {}  ·  Origin ({}, {})", if p.primary { "Primary" } else { "Display" }, p.mode_label(), p.x, p.y)
         } else {
             String::from("Connect a display or click Refresh to query outputs")
         };
-        draw_text_truncated(
-            canvas,
-            &mut self.atlas,
-            sum_rect.x,
-            sum_rect.y,
-            sum_rect.w,
-            FontFamily::Sans,
-            11,
-            Weight::Regular,
-            th.text_secondary,
-            &summary,
-        );
+        glass::centered(canvas, &mut self.atlas, sum_rect, 12, Weight::Medium, th.text_secondary, &summary);
         if let Some(cid) = card1_id {
             self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Primary Display Summary", summary, sum_rect), card1_vis);
         }
@@ -1884,72 +1875,31 @@ impl SettingsApp {
         let card2_vis = card2.intersect(view);
         let card2_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Appearance", "", card2), view);
 
-        draw_text(canvas, &mut self.atlas, card2.x + 16, card2.y + 10, FontFamily::Sans, 11, Weight::SemiBold, th.text_muted, "APPEARANCE");
+        draw_text(
+            canvas,
+            &mut self.atlas,
+            card2.x + 16,
+            card2.y + 10,
+            FontFamily::Sans,
+            15,
+            Weight::SemiBold,
+            th.text_primary,
+            "Appearance",
+        );
         let theme_enabled = self.snapshot.theme_control_available;
-        if !theme_enabled {
-            let warn = "Session control revoked";
-            let (ww, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, warn);
-            draw_text(
-                canvas,
-                &mut self.atlas,
-                card2.right() - 16 - (ww as i32),
-                card2.y + 10,
-                FontFamily::Sans,
-                11,
-                Weight::Medium,
-                th.status_warn,
-                warn,
-            );
-        }
-
-        // Entire "Dark Prism Theme" row is clickable with hover highlight
-        let row_rect = Rect::new(card2.x + 12, card2.y + 28, card2.w.saturating_sub(24), 40);
+        let row_rect = Rect::new(card2.right() - 158, card2.y + 4, 146, 36);
         self.theme_row_rect = row_rect.intersect(view);
         self.theme_toggle.on = self.dark_theme;
-        if theme_enabled && self.theme_toggle.hovered {
-            fill_rounded_rect(canvas, row_rect, 8.0, th.surface_primary.with_alpha(180));
-        }
-
-        let toggle_w: u32 = 42;
-        let toggle_h: u32 = 24;
-        let toggle_rect = Rect::new(
-            row_rect.right() - 6 - (toggle_w as i32),
-            row_rect.y + ((row_rect.h as i32 - toggle_h as i32) / 2),
-            toggle_w,
-            toggle_h,
-        );
-        let label_rect = Rect::new(row_rect.x + 6, row_rect.y + 2, (toggle_rect.x - row_rect.x - 16).max(60) as u32, row_rect.h - 4);
-
-        let icon = if self.dark_theme { Icon::Moon } else { Icon::Sun };
-        draw_icon(
-            canvas,
-            icon,
-            Rect::new(label_rect.x, label_rect.y + 9, 18, 18),
-            if theme_enabled { th.accent_primary } else { th.disabled_text },
-        );
-        draw_text_truncated(
+        let toggle_rect = Rect::new(row_rect.right() - 46, row_rect.y + 6, 42, 24);
+        let label_rect = Rect::new(row_rect.x, row_rect.y, row_rect.w - 50, row_rect.h);
+        let theme_sub = if theme_enabled { "Dark mode" } else { "Control revoked" };
+        glass::centered(
             canvas,
             &mut self.atlas,
-            label_rect.x + 26,
-            label_rect.y + 2,
-            label_rect.w.saturating_sub(26),
-            FontFamily::Sans,
-            13,
+            label_rect,
+            if theme_enabled { 13 } else { 11 },
             Weight::Medium,
-            if theme_enabled { th.text_primary } else { th.disabled_text },
-            "Dark Prism Theme",
-        );
-        let theme_sub = if self.dark_theme { "Dark Prism (Dark) active" } else { "Daylight Quartz (Light) active" };
-        draw_text_truncated(
-            canvas,
-            &mut self.atlas,
-            label_rect.x + 26,
-            label_rect.y + 19,
-            label_rect.w.saturating_sub(26),
-            FontFamily::Sans,
-            11,
-            Weight::Regular,
-            th.text_secondary,
+            if theme_enabled { th.text_secondary } else { th.status_warn },
             theme_sub,
         );
         if let Some(cid) = card2_id {
@@ -1976,9 +1926,9 @@ impl SettingsApp {
             self.focus_order.push(ControlTarget::ThemeToggle);
         }
 
-        // Two explicit theme mode buttons below toggle row (using ButtonState + draw_button)
-        let btn_y = row_rect.bottom() + 8;
-        let btn_h = 32u32;
+        // Two explicit theme mode buttons below toggle row (using the shared action style)
+        let btn_y = row_rect.bottom() + 5;
+        let btn_h = 62u32;
         let half_w = (card2.w.saturating_sub(44)) / 2;
         let light_rect = Rect::new(card2.x + 16, btn_y, half_w, btn_h);
         let dark_rect = Rect::new(light_rect.right() + 12, btn_y, card2.w.saturating_sub(32 + half_w + 12), btn_h);
@@ -1988,33 +1938,67 @@ impl SettingsApp {
 
         let light_focused = self.focused_control == Some(ControlTarget::ThemeLight);
         let dark_focused = self.focused_control == Some(ControlTarget::ThemeDark);
-        let light_style = if !self.dark_theme { ButtonStyle::Primary } else { ButtonStyle::Secondary };
-        let dark_style = if self.dark_theme { ButtonStyle::Primary } else { ButtonStyle::Secondary };
-
-        draw_button(
-            canvas,
-            &mut self.atlas,
-            light_rect,
-            "Daylight Quartz (Light)",
-            Some(Icon::Sun),
-            light_style,
-            &self.theme_light_btn,
-            theme_enabled,
-            light_focused,
-            th,
-        );
-        draw_button(
-            canvas,
-            &mut self.atlas,
-            dark_rect,
-            "Dark Prism (Dark)",
-            Some(Icon::Moon),
-            dark_style,
-            &self.theme_dark_btn,
-            theme_enabled,
-            dark_focused,
-            th,
-        );
+        for (r, dark, label, state, focused) in [
+            (light_rect, false, "Light", &self.theme_light_btn, light_focused),
+            (dark_rect, true, "Dark", &self.theme_dark_btn, dark_focused),
+        ] {
+            let selected = self.dark_theme == dark;
+            let ink = if !theme_enabled {
+                th.disabled_text
+            } else if selected {
+                th.accent_primary
+            } else {
+                th.text_primary
+            };
+            fill_rounded_rect(canvas, r, 11., if state.pressed || state.hovered || selected { th.accent_tint } else { th.surface_primary });
+            if selected {
+                stroke_rounded_rect(canvas, r, 11., 1., ink);
+            }
+            if focused {
+                draw_focus_ring(canvas, r, th);
+            }
+            let compact = r.w < 200;
+            let preview = Rect::new(r.x + 10, r.y + 10, if compact { 48 } else { 72 }, 42);
+            glass::silk(canvas, preview, dark);
+            let window = Rect::new(preview.x + 8, preview.y + 7, preview.w - 16, 28);
+            let paper = if dark { Color::rgb(26, 31, 44) } else { Color::rgb(254, 254, 255) };
+            fill_rounded_rect(canvas, window, 4., paper.with_alpha(240));
+            let line = if dark { Color::rgba(216, 228, 255, 52) } else { Color::rgba(42, 61, 90, 52) };
+            for dy in [8, 14, 20] {
+                fill_rounded_rect(canvas, Rect::new(window.x + 5, window.y + dy, window.w - 10, 2), 1., line);
+            }
+            let x = preview.right() + if compact { 6 } else { 14 };
+            let width = (r.right() - x - 20).max(0) as u32;
+            draw_text_truncated(
+                canvas,
+                &mut self.atlas,
+                x,
+                r.y + if compact { 21 } else { 11 },
+                width,
+                FontFamily::Sans,
+                14,
+                Weight::SemiBold,
+                ink,
+                label,
+            );
+            if !compact {
+                draw_text_truncated(
+                    canvas,
+                    &mut self.atlas,
+                    x,
+                    r.y + 32,
+                    width,
+                    FontFamily::Sans,
+                    12,
+                    Weight::Regular,
+                    th.text_secondary,
+                    if dark { "Dark Prism" } else { "Daylight Quartz" },
+                );
+            }
+            if selected {
+                draw_icon(canvas, Icon::Check, Rect::new(r.right() - if compact { 20 } else { 30 }, r.y + 23, 16, 16), ink);
+            }
+        }
 
         if let Some(cid) = card2_id {
             for (r, label, selected, focused, target) in [
@@ -2063,26 +2047,16 @@ impl SettingsApp {
         let card1_id = self.push_clipped_a11y(A11yNode::new(body_id, Role::Panel, "Master Audio", "", card1), view);
 
         let title_r = Rect::new(card1.x + 16, card1.y + 10, 128, 20);
-        draw_text(
-            canvas,
-            &mut self.atlas,
-            title_r.x,
-            title_r.y + 2,
-            FontFamily::Sans,
-            11,
-            Weight::SemiBold,
-            th.text_muted,
-            "MASTER VOLUME",
-        );
+        draw_text(canvas, &mut self.atlas, title_r.x, title_r.y + 2, FontFamily::Sans, 15, Weight::SemiBold, th.text_primary, "Volume");
 
-        // Mute toggle button (top-right of Card 1) using ButtonState + draw_button
+        // Mute toggle button (top-right of Card 1) using the shared action style
         let mute_w: u32 = 76;
         let mute_h: u32 = 24;
         let mute_rect = Rect::new(card1.right() - 16 - (mute_w as i32), card1.y + 8, mute_w, mute_h);
         self.mute_rect = mute_rect.intersect(view);
         let mute_focused = self.focused_control == Some(ControlTarget::MuteToggle);
         let mute_style = if muted { ButtonStyle::Danger } else { ButtonStyle::Secondary };
-        draw_button(
+        glass::action(
             canvas,
             &mut self.atlas,
             mute_rect,
@@ -2150,7 +2124,7 @@ impl SettingsApp {
         self.slider_track_rect = slider_rect;
 
         let dec_focused = self.focused_control == Some(ControlTarget::VolumeDec);
-        draw_button(canvas, &mut self.atlas, dec_rect, "-", None, ButtonStyle::Secondary, &self.vol_dec_btn, ctrl_avail, dec_focused, th);
+        glass::action(canvas, &mut self.atlas, dec_rect, "-", None, ButtonStyle::Secondary, &self.vol_dec_btn, ctrl_avail, dec_focused, th);
         if let Some(cid) = card1_id {
             let mut st = if dec_focused { STATE_FOCUSED } else { 0 };
             if !ctrl_avail {
@@ -2173,7 +2147,7 @@ impl SettingsApp {
 
         // Real draggable silica-ui Slider
         let slider_focused = self.focused_control == Some(ControlTarget::VolumeSlider);
-        draw_slider(canvas, slider_rect, &self.volume_slider, th, ctrl_avail, slider_focused);
+        glass::volume_slider(canvas, slider_rect, &self.volume_slider, th, ctrl_avail, slider_focused);
 
         let mut slider_state = if slider_focused { STATE_FOCUSED } else { 0 };
         if !ctrl_avail {
@@ -2194,7 +2168,7 @@ impl SettingsApp {
         }
 
         let inc_focused = self.focused_control == Some(ControlTarget::VolumeInc);
-        draw_button(canvas, &mut self.atlas, inc_rect, "+", None, ButtonStyle::Secondary, &self.vol_inc_btn, ctrl_avail, inc_focused, th);
+        glass::action(canvas, &mut self.atlas, inc_rect, "+", None, ButtonStyle::Secondary, &self.vol_inc_btn, ctrl_avail, inc_focused, th);
         if let Some(cid) = card1_id {
             let mut st = if inc_focused { STATE_FOCUSED } else { 0 };
             if !ctrl_avail {
@@ -2235,8 +2209,8 @@ impl SettingsApp {
             tel_rect.x,
             tel_rect.y,
             tel_rect.w,
-            FontFamily::Mono,
-            11,
+            FontFamily::Sans,
+            12,
             Weight::Regular,
             tel_col,
             &tel_text,
@@ -2253,8 +2227,7 @@ impl SettingsApp {
             n * 38 + n.saturating_sub(1) * 6 + 6
         };
         let min_card2_h = (44 + rows_needed).max(96);
-        let avail_card2_h = view.h.saturating_sub(24 + card1_h + (gap as u32));
-        let card2_h = min_card2_h.max(avail_card2_h);
+        let card2_h = min_card2_h;
 
         let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
@@ -2267,13 +2240,13 @@ impl SettingsApp {
             card2.x + 16,
             card2.y + 10,
             FontFamily::Sans,
-            11,
+            15,
             Weight::SemiBold,
-            th.text_muted,
-            "HARDWARE OUTPUTS",
+            th.text_primary,
+            "Sound output",
         );
         let out_count = if audio_avail { format!("{} devices", self.snapshot.audio.outputs.len()) } else { String::from("Unavailable") };
-        let (ocw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &out_count);
+        let (ocw, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, &out_count);
         let oc_r = Rect::new(card2.right() - 16 - ((ocw + 16) as i32), card2.y + 10, ocw + 16, 20);
         draw_pill(canvas, oc_r, th.surface_primary, Some(th.divider_hairline), Some((&mut self.atlas, &out_count, th.text_secondary)));
 
@@ -2320,15 +2293,10 @@ impl SettingsApp {
                 } else {
                     th.surface_primary
                 };
-                let border = if !ctrl_avail {
-                    th.divider_hairline
-                } else if out.active || focused || hovered {
-                    th.accent_primary
-                } else {
-                    th.divider_hairline
-                };
-                fill_rounded_rect(canvas, rr, 8.0, fill);
-                stroke_rounded_rect(canvas, rr, 8.0, if out.active { 1.5 } else { 1.0 }, border);
+                fill_rounded_rect(canvas, rr, 10., fill);
+                if focused || hovered {
+                    stroke_rounded_rect(canvas, rr, 10., 1., th.accent_primary);
+                }
 
                 draw_icon(
                     canvas,
@@ -2436,17 +2404,17 @@ impl SettingsApp {
             card1.x + 16,
             card1.y + 10,
             FontFamily::Sans,
-            11,
+            15,
             Weight::SemiBold,
-            th.text_muted,
-            "CONNECTED INPUT & USB DEVICES",
+            th.text_primary,
+            "Input & USB devices",
         );
         let badge = if !self.snapshot.devices_available {
             String::from("Unavailable")
         } else {
             format!("{} active", self.snapshot.input_devices.len())
         };
-        let (bw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &badge);
+        let (bw, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, &badge);
         let pill_r = Rect::new(card1.right() - 16 - ((bw + 16) as i32), card1.y + 10, bw + 16, 20);
         let (p_fill, p_fg) = if self.snapshot.devices_available && !self.snapshot.input_devices.is_empty() {
             (th.status_ok_tint, th.status_ok)
@@ -2487,8 +2455,6 @@ impl SettingsApp {
             let devices = self.snapshot.input_devices.clone();
             for dev in &devices {
                 let rr = Rect::new(list_rect.x, ry, list_rect.w, row_h);
-                fill_rounded_rect(canvas, rr, 4.0, th.surface_primary);
-                stroke_rounded_rect(canvas, rr, 4.0, 1.0, th.divider_hairline);
 
                 let kind_r = Rect::new(rr.x + 8, rr.y + 5, 52, 20);
                 draw_pill(canvas, kind_r, th.accent_tint, None, Some((&mut self.atlas, dev.kind.badge_label(), th.accent_primary)));
@@ -2544,10 +2510,10 @@ impl SettingsApp {
             card2.x + 16,
             card2.y + 10,
             FontFamily::Sans,
-            11,
+            15,
             Weight::SemiBold,
-            th.text_muted,
-            "DESKTOP KEYBOARD SHORTCUTS",
+            th.text_primary,
+            "Keyboard shortcuts",
         );
 
         const SHORTCUTS: [(&str, &str); 4] = [
@@ -2562,8 +2528,8 @@ impl SettingsApp {
             let rr = Rect::new(card2.x + 16, sy, card2.w.saturating_sub(32), row_h);
             let cap_w: u32 = 124.min(rr.w / 2);
             let cap_r = Rect::new(rr.x, rr.y + 1, cap_w, 22);
-            fill_rounded_rect(canvas, cap_r, 4.0, th.surface_primary);
-            stroke_rounded_rect(canvas, cap_r, 4.0, 1.0, th.divider_hairline);
+            fill_rounded_rect(canvas, cap_r, 7.0, th.surface_primary);
+            stroke_rounded_rect(canvas, cap_r, 7.0, 1.0, th.divider_hairline);
             let (kw, kh) = measure_text(FontFamily::Mono, 11, Weight::Medium, keys);
             draw_text_truncated(
                 canvas,
@@ -2618,10 +2584,10 @@ impl SettingsApp {
             card1.x + 16,
             card1.y + 10,
             FontFamily::Sans,
-            11,
+            15,
             Weight::SemiBold,
-            th.text_muted,
-            "NETWORK INTERFACE",
+            th.text_primary,
+            "Network interface",
         );
 
         let (link_badge, p_fill, p_fg) = if !self.snapshot.network.available {
@@ -2634,7 +2600,7 @@ impl SettingsApp {
         } else {
             (String::from("Link Down"), th.surface_primary, th.text_secondary)
         };
-        let (lw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &link_badge);
+        let (lw, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, &link_badge);
         let pill_w = (lw + 16).min(card1.w.saturating_sub(150).max(60));
         let pill_r = Rect::new(card1.right() - 16 - (pill_w as i32), card1.y + 10, pill_w, 20);
         draw_pill(canvas, pill_r, p_fill, None, Some((&mut self.atlas, &link_badge, p_fg)));
@@ -2728,10 +2694,10 @@ impl SettingsApp {
             card2.x + 16,
             card2.y + 10,
             FontFamily::Sans,
-            11,
+            15,
             Weight::SemiBold,
-            th.text_muted,
-            "TCP STACK TELEMETRY",
+            th.text_primary,
+            "TCP activity",
         );
 
         let grid = Rect::new(card2.x + 16, card2.y + 34, card2.w.saturating_sub(32), card2.h.saturating_sub(44).max(32));
@@ -2772,8 +2738,7 @@ impl SettingsApp {
                 if tr.is_empty() {
                     continue;
                 }
-                fill_rounded_rect(canvas, tr, 4.0, th.surface_primary);
-                stroke_rounded_rect(canvas, tr, 4.0, 1.0, th.divider_hairline);
+                fill_rounded_rect(canvas, tr, 11.0, th.surface_primary);
                 draw_text_truncated(
                     canvas,
                     &mut self.atlas,
@@ -2792,8 +2757,8 @@ impl SettingsApp {
                     tr.x + 12,
                     tr.y + 24,
                     tr.w.saturating_sub(24),
-                    FontFamily::Mono,
-                    15,
+                    FontFamily::Sans,
+                    18,
                     Weight::SemiBold,
                     *val_col,
                     val,
@@ -2826,10 +2791,10 @@ impl SettingsApp {
             card1.x + 16,
             card1.y + 10,
             FontFamily::Sans,
-            11,
+            15,
             Weight::SemiBold,
-            th.text_muted,
-            "A/B SYSTEM SLOTS",
+            th.text_primary,
+            "System slots",
         );
 
         let (slot_badge, s_fill, s_fg) = match &self.snapshot.system.slots {
@@ -2838,7 +2803,7 @@ impl SettingsApp {
             SlotsState::Live => (String::from("Live Image"), th.surface_primary, th.text_secondary),
             SlotsState::Unavailable => (String::from("Unavailable"), th.surface_primary, th.status_warn),
         };
-        let (sbw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, &slot_badge);
+        let (sbw, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, &slot_badge);
         let sp_r = Rect::new(card1.right() - 16 - ((sbw + 16) as i32), card1.y + 10, sbw + 16, 20);
         draw_pill(canvas, sp_r, s_fill, None, Some((&mut self.atlas, &slot_badge, s_fg)));
         if let Some(cid) = card1_id {
@@ -2859,14 +2824,10 @@ impl SettingsApp {
                     let is_active = (active as usize) == idx;
                     let slot_name = if idx == 0 { "Slot A" } else { "Slot B" };
 
-                    fill_rounded_rect(canvas, tr, 4.0, if is_running { th.accent_tint } else { th.surface_primary });
-                    stroke_rounded_rect(
-                        canvas,
-                        tr,
-                        4.0,
-                        if is_running { 1.5 } else { 1.0 },
-                        if is_running { th.accent_primary } else { th.divider_hairline },
-                    );
+                    fill_rounded_rect(canvas, tr, 12., if is_running { th.accent_tint } else { th.surface_primary });
+                    if is_running {
+                        draw_icon(canvas, Icon::Check, Rect::new(tr.right() - 32, tr.y + 12, 18, 18), th.accent_primary);
+                    }
 
                     draw_text(
                         canvas,
@@ -2914,18 +2875,20 @@ impl SettingsApp {
                         Some(se) => format!("Empty slot  ·  {} MiB", se.size >> 20),
                         None => String::from("No slot metadata"),
                     };
-                    draw_text_truncated(
-                        canvas,
-                        &mut self.atlas,
-                        tr.x + 12,
-                        tr.y + 52,
-                        tr.w.saturating_sub(24),
-                        FontFamily::Mono,
-                        11,
-                        Weight::Regular,
-                        th.text_secondary,
-                        &detail,
-                    );
+                    for (line, part) in detail.split("  ·  ").enumerate() {
+                        draw_text_truncated(
+                            canvas,
+                            &mut self.atlas,
+                            tr.x + 12,
+                            tr.y + 52 + line as i32 * 18,
+                            tr.w.saturating_sub(24),
+                            FontFamily::Sans,
+                            12,
+                            Weight::Regular,
+                            th.text_secondary,
+                            part,
+                        );
+                    }
 
                     if let Some(cid) = card1_id {
                         self.push_clipped_a11y(
@@ -3006,14 +2969,14 @@ impl SettingsApp {
             card2.x + 16,
             card2.y + 10,
             FontFamily::Sans,
-            11,
+            15,
             Weight::SemiBold,
-            th.text_muted,
-            "PLATFORM & SECURITY",
+            th.text_primary,
+            "Platform & security",
         );
 
         let tpm_label = if self.snapshot.system.tpm_verified { "TPM2 Verified" } else { "TPM2 Absent" };
-        let (tw, _) = measure_text(FontFamily::Sans, 11, Weight::Medium, tpm_label);
+        let (tw, _) = measure_text(FontFamily::Sans, 12, Weight::Medium, tpm_label);
         let tpm_r = Rect::new(card2.right() - 16 - ((tw + 16) as i32), card2.y + 10, tw + 16, 20);
         let (t_fill, t_fg) =
             if self.snapshot.system.tpm_verified { (th.status_ok_tint, th.status_ok) } else { (th.surface_primary, th.text_secondary) };
@@ -3067,8 +3030,8 @@ impl SettingsApp {
                 rr.x + label_w,
                 rr.y + 4,
                 rr.w.saturating_sub((label_w + 4) as u32),
-                FontFamily::Mono,
-                11,
+                FontFamily::Sans,
+                13,
                 Weight::Medium,
                 th.text_primary,
                 v,
@@ -3081,10 +3044,10 @@ impl SettingsApp {
     }
 }
 
-/// Draw a standard Tier-2 elevated Settings card (`8 px` radius, 1 px hairline border).
+/// Group related settings on a single raised surface.
 fn draw_card_frame(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
-    fill_rounded_rect(canvas, rect, 8.0, th.surface_elevated);
-    stroke_rounded_rect(canvas, rect, 8.0, 1.0, th.divider_hairline);
+    fill_rounded_rect(canvas, Rect::new(rect.x, rect.y + 1, rect.w, rect.h), 16., th.shadow_ambient.with_alpha(15));
+    fill_rounded_rect(canvas, rect, 16., th.surface_elevated);
 }
 
 /// Draw a `2 px` `focus_ring` keyboard focus outline around `rect`.

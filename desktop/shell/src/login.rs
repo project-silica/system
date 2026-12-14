@@ -1,23 +1,25 @@
 //! Lock screen and First-run Setup / Login view rendered by `shelld` on a
 //! full-screen `SurfaceRole::Login` surface.
 //!
-//! Renders over the deterministic Silica Glass wallpaper using `silica_ui::chrome`,
+//! Renders over the deterministic Silica Glass wallpaper with a cached silk backdrop,
 //! handles keyboard & pointer input for passphrase entry (zeroing local buffers on
 //! submit/lock), live theme toggle, and real Restart / Shut Down buttons backed by
 //! `SessionManager::power`.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_protocols::session::manager::PowerAction;
 use silica_protocols::ui::events::UiEvent;
-use silica_ui::a11y::{A11yNode, A11yTree, ACTION_ACTIVATE, Role};
-use silica_ui::chrome::{LoginFocus, LoginHits, LoginInteraction, draw_login_card_v3, render_wallpaper};
-use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
-use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text};
+use silica_ui::a11y::{A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_FOCUS, Role, STATE_FOCUSED, STATE_LIVE};
+use silica_ui::chrome::{LoginFocus, LoginHits, LoginInteraction};
+use silica_ui::draw::{fill_circle, fill_rounded_rect, stroke_rounded_rect};
+use silica_ui::font::{FontFamily, GlyphAtlas, Weight, draw_text_truncated};
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::icons::{SvgIcon, draw_svg_icon};
 use silica_ui::keys::{KEY_BACKSPACE, KEY_ENTER, KEY_TAB};
-use silica_ui::tokens::{Radii, Theme, ThemeKind};
+use silica_ui::kit::glass;
+use silica_ui::tokens::{Color, Theme};
 
 /// Action returned by [`LoginView::handle_event`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,8 +104,7 @@ impl LoginView {
         let key = (w, h, dark);
         if self.wallpaper_key != key || self.wallpaper_cache.len() != (w as usize) * (h as usize) {
             self.wallpaper_cache.resize((w as usize) * (h as usize), 0);
-            let kind = if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
-            render_wallpaper(&mut self.wallpaper_cache, w, h, kind);
+            glass::silk(&mut Canvas::new(&mut self.wallpaper_cache, w, h, w), Rect::new(0, 0, w, h), dark);
             self.wallpaper_key = key;
         }
         let stride = canvas.stride as usize;
@@ -115,67 +116,168 @@ impl LoginView {
         }
 
         self.a11y.clear();
-        let err = if self.status.is_empty() { None } else { Some(self.status.as_str()) };
-        self.hits = draw_login_card_v3(
-            canvas,
-            atlas,
-            theme,
-            w,
-            h,
-            clock_hm,
-            date_long,
-            &self.user,
-            self.passphrase.chars().count(),
-            tpm_verified,
-            err,
-            dark,
-            self.ui,
-            self.focus,
-            !configured,
-            &mut self.a11y,
+        let th = &glass::palette(theme);
+        let w = canvas.logical_width();
+        let h = canvas.logical_height() as i32;
+        let cx = w as i32 / 2;
+        let compact = h < 560;
+        let focus = |target| if self.focus == target { STATE_FOCUSED } else { 0 };
+        let surface = th.glass_fill.with_alpha(if dark { 182 } else { 170 });
+        let rim = th.glass_rim_top;
+        let ink = th.text_primary;
+
+        let theme_toggle = Rect::new(w as i32 - 56, 16, 40, 40);
+        fill_rounded_rect(canvas, theme_toggle, 20., if self.ui.hovered_theme { th.surface_elevated } else { surface });
+        stroke_rounded_rect(canvas, theme_toggle, 20., 1., rim);
+        if self.focus == LoginFocus::ThemeToggle {
+            stroke_rounded_rect(canvas, theme_toggle.inset(-3), 23., 2., th.focus_ring);
+        }
+        draw_svg_icon(canvas, if dark { SvgIcon::Sun } else { SvgIcon::Moon }, theme_toggle.inset(10), ink);
+        self.a11y.push(
+            A11yNode::new(0, Role::Toggle, "Theme Toggle", th.kind.label(), theme_toggle)
+                .with_actions(ACTION_ACTIVATE | ACTION_FOCUS)
+                .with_state(focus(LoginFocus::ThemeToggle)),
         );
 
-        // Bottom-centered Restart / Shut Down buttons backed by `SessionManager::power`.
-        let btn_h = 34u32;
-        let btn_w = 116u32;
-        let gap = 10i32;
-        let total_w = (btn_w as i32) * 2 + gap;
-        let bx = (w as i32 - total_w) / 2;
-        let by = (h as i32 - btn_h as i32 - 22).max(self.hits.card.bottom() + 14);
-        self.restart_rect = Rect::new(bx, by, btn_w, btn_h);
-        self.shutdown_rect = Rect::new(bx + btn_w as i32 + gap, by, btn_w, btn_h);
+        let trust = if tpm_verified { "Measured Boot · TPM2 Verified" } else { "Measured Boot · Unverified" };
+        let badge = Rect::new(16, 19, 224.min(w.saturating_sub(84)), 34);
+        fill_rounded_rect(canvas, badge, 17., surface);
+        let trust_ink = if tpm_verified { th.status_ok } else { th.status_warn };
+        draw_svg_icon(canvas, SvgIcon::Shield, Rect::new(27, 27, 18, 18), trust_ink);
+        glass::centered(canvas, atlas, Rect::new(45, 19, badge.w.saturating_sub(38), 34), 12, Weight::Medium, ink, trust);
+        self.a11y.push(A11yNode::new(0, Role::Badge, "Boot Attestation", trust, badge));
 
-        self.draw_power_btn(canvas, atlas, theme, self.restart_rect, PowerAction::Restart);
-        self.draw_power_btn(canvas, atlas, theme, self.shutdown_rect, PowerAction::ShutDown);
-
-        self.a11y.push(A11yNode::new(0, Role::Button, "Restart", "", self.restart_rect).with_actions(ACTION_ACTIVATE));
-        self.a11y.push(A11yNode::new(0, Role::Button, "Shut Down", "", self.shutdown_rect).with_actions(ACTION_ACTIVATE));
-    }
-
-    fn draw_power_btn(&self, canvas: &mut Canvas<'_>, atlas: &mut GlyphAtlas, theme: &Theme, r: Rect, action: PowerAction) {
-        let (ico, label) = match action {
-            PowerAction::Restart => (SvgIcon::Reload, "Restart"),
-            _ => (SvgIcon::Power, "Shut Down"),
+        let time_size = if h < 420 {
+            36
+        } else if compact {
+            52
+        } else if h < 700 {
+            76
+        } else {
+            96
         };
-        let hovered = self.hovered_power == Some(action);
-        let fill = if hovered { theme.surface_elevated } else { theme.surface_primary };
-        fill_rounded_rect(canvas, r, Radii::CONTROL as f32, fill);
-        stroke_rounded_rect(canvas, r, Radii::CONTROL as f32, 1.0, theme.glass_border);
-        let (lw, lh) = atlas.measure_text(FontFamily::Sans, 13, Weight::Medium, label);
-        let content_w = 16 + 6 + lw as i32;
-        let cx = r.x + ((r.w as i32) - content_w) / 2;
-        draw_svg_icon(canvas, ico, Rect::new(cx, r.y + (r.h as i32 - 16) / 2, 16, 16), theme.text_primary);
-        draw_text(
-            canvas,
-            atlas,
-            cx + 22,
-            r.y + (r.h as i32 - lh as i32) / 2,
-            FontFamily::Sans,
-            13,
-            Weight::Medium,
-            theme.text_primary,
-            label,
+        let date_y = (h / 9).max(60);
+        let clock_width = w.min(440);
+        let date = Rect::new(cx - clock_width as i32 / 2, date_y, clock_width, 28);
+        let time = Rect::new(date.x, date.bottom() - 5, clock_width, time_size as u32 * 4 / 3);
+        glass::centered(canvas, atlas, date, 18, Weight::Medium, ink, date_long);
+        glass::centered(canvas, atlas, time, time_size, Weight::SemiBold, ink, clock_hm);
+        self.a11y
+            .push(A11yNode::new(0, Role::Label, "Clock", format!("{clock_hm} · {date_long}"), date.union(time)).with_state(STATE_LIVE));
+
+        let diameter = if h < 420 {
+            0
+        } else if compact {
+            52
+        } else {
+            80
+        };
+        let field_w = w.saturating_sub(36).min(308);
+        let field_y = (h * 60 / 100).max(time.bottom() + diameter + 56).min(h - if compact { 150 } else { 170 });
+        let field = Rect::new(cx - field_w as i32 / 2, field_y, field_w, 48);
+        let avatar = Rect::new(cx - diameter / 2, field_y - 50 - diameter, diameter as u32, diameter as u32);
+        glass::gradient(canvas, avatar, diameter as f32 / 2., Color::rgb(108, 191, 254), Color::rgb(80, 62, 191));
+        stroke_rounded_rect(canvas, avatar, diameter as f32 / 2., 2., Color::rgba(255, 255, 255, 175));
+        let initial = self.user.chars().next().unwrap_or('?').to_uppercase().collect::<String>();
+        glass::centered(canvas, atlas, avatar, if compact { 24 } else { 36 }, Weight::SemiBold, Color::rgb(255, 255, 255), &initial);
+        let name = Rect::new(field.x, avatar.bottom() + 5, field.w, 36);
+        glass::centered(canvas, atlas, name, 22, Weight::SemiBold, ink, &self.user);
+
+        let card = Rect::new(field.x, avatar.y, field.w, (field.bottom() + 40 - avatar.y) as u32);
+        let dialog = self.a11y.push(A11yNode::new(
+            0,
+            Role::Dialog,
+            if configured { "Session Login" } else { "First-Boot Setup" },
+            self.user.as_str(),
+            card,
+        ));
+        let pass_input = Rect::new(field.x, field.y, field.w.saturating_sub(48), field.h);
+        let submit_btn = Rect::new(field.right() - 44, field.y + 4, 40, 40);
+        self.hits = LoginHits { card, pass_input, submit_btn, theme_toggle };
+        fill_rounded_rect(canvas, field, 24., if self.ui.hovered_input { th.surface_elevated } else { th.glass_fill.with_alpha(219) });
+        stroke_rounded_rect(canvas, field, 24., 1., rim);
+        if !self.status.is_empty() || self.focus == LoginFocus::Passphrase {
+            let col = if self.status.is_empty() { th.focus_ring } else { th.status_danger };
+            stroke_rounded_rect(canvas, field.inset(-2), 26., 1.5, col);
+        }
+        draw_svg_icon(canvas, SvgIcon::Lock, Rect::new(field.x + 15, field.y + 14, 20, 20), th.text_secondary);
+        let count = self.passphrase.chars().count();
+        let x = field.x + 46;
+        let y = field.y + 24;
+        let visible = count.min((pass_input.w.saturating_sub(58) / 10) as usize);
+        if count == 0 {
+            draw_text_truncated(
+                canvas,
+                atlas,
+                x,
+                y - 10,
+                pass_input.w.saturating_sub(52),
+                FontFamily::Sans,
+                14,
+                Weight::Regular,
+                th.text_secondary,
+                if configured { "Enter passphrase" } else { "Choose a passphrase" },
+            );
+        } else {
+            for i in 0..visible {
+                fill_circle(
+                    canvas,
+                    (x + i as i32 * 10 + 4) as f32,
+                    y as f32,
+                    3.,
+                    if i == 0 && count > visible { th.text_muted } else { ink },
+                );
+            }
+        }
+        if self.focus == LoginFocus::Passphrase {
+            canvas.fill_rect(Rect::new(x - 2 + visible as i32 * 10, y - 9, 2, 18), th.accent_primary);
+        }
+        self.a11y.push(
+            A11yNode::new(dialog, Role::TextInput, "Passphrase", format!("{count} characters"), pass_input)
+                .with_state(focus(LoginFocus::Passphrase))
+                .with_actions(ACTION_FOCUS),
         );
+        let submit = if self.ui.pressed_submit {
+            th.accent_pressed
+        } else if self.ui.hovered_submit {
+            th.accent_hover
+        } else {
+            th.accent_primary
+        };
+        fill_rounded_rect(canvas, submit_btn, 20., submit);
+        draw_svg_icon(canvas, SvgIcon::Forward, submit_btn.inset(8), th.text_on_accent);
+        if self.focus == LoginFocus::Submit {
+            stroke_rounded_rect(canvas, submit_btn.inset(-2), 22., 2., th.focus_ring);
+        }
+        let action = if configured { "Unlock Session" } else { "Set Passphrase & Unlock" };
+        self.a11y.push(
+            A11yNode::new(dialog, Role::Button, action, "", submit_btn)
+                .with_state(focus(LoginFocus::Submit))
+                .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+        );
+
+        if !configured || !self.status.is_empty() {
+            let help = Rect::new(field.x, field.bottom() + 10, field.w, 28);
+            let msg = if self.status.is_empty() { "Use at least 4 characters to set up Silica" } else { &self.status };
+            fill_rounded_rect(canvas, help, 14., th.surface_elevated.with_alpha(if self.status.is_empty() { 160 } else { 241 }));
+            glass::centered(canvas, atlas, help, 12, Weight::Medium, if self.status.is_empty() { ink } else { th.status_danger }, msg);
+            self.a11y.push(A11yNode::new(dialog, Role::Label, "Status", msg, help).with_state(STATE_LIVE));
+        }
+
+        let by = h - if compact { 52 } else { 70 };
+        self.restart_rect = Rect::new(cx - 128, by, 116, 40);
+        self.shutdown_rect = Rect::new(cx + 4, by, 124, 40);
+        for (r, action, ico, label) in [
+            (self.restart_rect, PowerAction::Restart, SvgIcon::Reload, "Restart"),
+            (self.shutdown_rect, PowerAction::ShutDown, SvgIcon::Power, "Shut Down"),
+        ] {
+            let hot = self.hovered_power == Some(action);
+            fill_rounded_rect(canvas, r, 20., if hot { th.surface_elevated } else { surface });
+            stroke_rounded_rect(canvas, r, 20., 1., rim);
+            draw_svg_icon(canvas, ico, Rect::new(r.x + 15, r.y + 11, 18, 18), ink);
+            glass::centered(canvas, atlas, Rect::new(r.x + 30, r.y, r.w - 40, r.h), 13, Weight::Medium, ink, label);
+            self.a11y.push(A11yNode::new(0, Role::Button, label, "", r).with_actions(ACTION_ACTIVATE));
+        }
     }
 
     /// Process a `UiEvent` on the Login surface. Returns `(dirty, action)`.
