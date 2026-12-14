@@ -38,6 +38,7 @@ pub enum LoginAction {
 pub struct LoginView {
     pub user: String,
     passphrase: String,
+    confirmation: String,
     focus: LoginFocus,
     ui: LoginInteraction,
     hits: LoginHits,
@@ -61,6 +62,7 @@ impl LoginView {
         Self {
             user: String::from(user),
             passphrase: String::new(),
+            confirmation: String::new(),
             focus: LoginFocus::Passphrase,
             ui: LoginInteraction::default(),
             hits: LoginHits::default(),
@@ -74,15 +76,23 @@ impl LoginView {
         }
     }
 
-    /// Zeroize and clear local secret buffer (called on unlock, lock, or error reset).
+    /// Free the cached background when the session leaves Login.
+    pub fn release_wallpaper(&mut self) {
+        self.wallpaper_cache = Vec::new();
+    }
+
+    /// Clear both setup entries on cancel, error or unlock.
     pub fn clear_secrets(&mut self) {
-        let len = self.passphrase.len();
-        if len > 0 {
-            self.passphrase.clear();
-            for _ in 0..len {
-                self.passphrase.push('\0');
+        for secret in [&mut self.passphrase, &mut self.confirmation] {
+            let len = secret.len();
+            if len > 0 {
+                secret.clear();
+                for _ in 0..len {
+                    secret.push('\0');
+                }
+                core::hint::black_box(&secret);
+                secret.clear();
             }
-            self.passphrase.clear();
         }
     }
 
@@ -95,7 +105,7 @@ impl LoginView {
         theme: &Theme,
         dark: bool,
         configured: bool,
-        tpm_verified: bool,
+        _tpm_verified: bool,
         clock_hm: &str,
         date_long: &str,
     ) {
@@ -139,14 +149,6 @@ impl LoginView {
                 .with_state(focus(LoginFocus::ThemeToggle)),
         );
 
-        let trust = if tpm_verified { "Measured Boot · TPM2 Verified" } else { "Measured Boot · Unverified" };
-        let badge = Rect::new(16, 19, 224.min(w.saturating_sub(84)), 34);
-        fill_rounded_rect(canvas, badge, 17., surface);
-        let trust_ink = if tpm_verified { th.status_ok } else { th.status_warn };
-        draw_svg_icon(canvas, SvgIcon::Shield, Rect::new(27, 27, 18, 18), trust_ink);
-        glass::centered(canvas, atlas, Rect::new(45, 19, badge.w.saturating_sub(38), 34), 12, Weight::Medium, ink, trust);
-        self.a11y.push(A11yNode::new(0, Role::Badge, "Boot Attestation", trust, badge));
-
         let time_size = if h < 420 {
             36
         } else if compact {
@@ -160,6 +162,14 @@ impl LoginView {
         let clock_width = w.min(440);
         let date = Rect::new(cx - clock_width as i32 / 2, date_y, clock_width, 28);
         let time = Rect::new(date.x, date.bottom() - 5, clock_width, time_size as u32 * 4 / 3);
+        let confirming = !self.confirmation.is_empty();
+        let (date_long, clock_hm, time_size) = if configured {
+            (date_long, clock_hm, time_size)
+        } else if confirming {
+            ("Step 2 of 2", "Confirm passphrase", if w < 480 { 26 } else { 36 })
+        } else {
+            ("Step 1 of 2", "Welcome to Silica", if w < 480 { 28 } else { 42 })
+        };
         glass::centered(canvas, atlas, date, 18, Weight::Medium, ink, date_long);
         glass::centered(canvas, atlas, time, time_size, Weight::SemiBold, ink, clock_hm);
         self.a11y
@@ -216,7 +226,13 @@ impl LoginView {
                 14,
                 Weight::Regular,
                 th.text_secondary,
-                if configured { "Enter passphrase" } else { "Choose a passphrase" },
+                if configured {
+                    "Enter passphrase"
+                } else if confirming {
+                    "Repeat your passphrase"
+                } else {
+                    "Choose a passphrase"
+                },
             );
         } else {
             for i in 0..visible {
@@ -249,7 +265,13 @@ impl LoginView {
         if self.focus == LoginFocus::Submit {
             stroke_rounded_rect(canvas, submit_btn.inset(-2), 22., 2., th.focus_ring);
         }
-        let action = if configured { "Unlock Session" } else { "Set Passphrase & Unlock" };
+        let action = if configured {
+            "Unlock Session"
+        } else if confirming {
+            "Set Passphrase & Unlock"
+        } else {
+            "Continue setup"
+        };
         self.a11y.push(
             A11yNode::new(dialog, Role::Button, action, "", submit_btn)
                 .with_state(focus(LoginFocus::Submit))
@@ -258,7 +280,13 @@ impl LoginView {
 
         if !configured || !self.status.is_empty() {
             let help = Rect::new(field.x, field.bottom() + 10, field.w, 28);
-            let msg = if self.status.is_empty() { "Use at least 4 characters to set up Silica" } else { &self.status };
+            let msg = if !self.status.is_empty() {
+                &self.status
+            } else if confirming {
+                "Press Esc to start over"
+            } else {
+                "Use at least 4 characters"
+            };
             fill_rounded_rect(canvas, help, 14., th.surface_elevated.with_alpha(if self.status.is_empty() { 160 } else { 241 }));
             glass::centered(canvas, atlas, help, 12, Weight::Medium, if self.status.is_empty() { ink } else { th.status_danger }, msg);
             self.a11y.push(A11yNode::new(dialog, Role::Label, "Status", msg, help).with_state(STATE_LIVE));
@@ -348,6 +376,11 @@ impl LoginView {
                         LoginFocus::ThemeToggle => return (true, Some(LoginAction::ToggleTheme)),
                         LoginFocus::Passphrase | LoginFocus::Submit => return (true, self.try_submit(configured)),
                     },
+                    0x29 if !configured => {
+                        self.clear_secrets();
+                        self.focus = LoginFocus::Passphrase;
+                        return (true, None);
+                    }
                     KEY_BACKSPACE => {
                         self.focus = LoginFocus::Passphrase;
                         self.passphrase.pop();
@@ -372,7 +405,7 @@ impl LoginView {
                         "Theme Toggle" => return (true, Some(LoginAction::ToggleTheme)),
                         "Restart" => return (true, Some(LoginAction::Power(PowerAction::Restart))),
                         "Shut Down" => return (true, Some(LoginAction::Power(PowerAction::ShutDown))),
-                        "Unlock Session" | "Set Passphrase & Unlock" => return (true, self.try_submit(configured)),
+                        "Continue setup" | "Unlock Session" | "Set Passphrase & Unlock" => return (true, self.try_submit(configured)),
                         _ => {}
                     }
                 }
@@ -392,13 +425,43 @@ impl LoginView {
             self.clear_secrets();
             Some(act)
         } else {
-            if self.passphrase.len() < 4 {
+            if self.passphrase.chars().count() < 4 {
                 self.status = String::from("Passphrase must be at least 4 characters.");
+                return None;
+            }
+            if self.confirmation.is_empty() {
+                core::mem::swap(&mut self.confirmation, &mut self.passphrase);
+                self.focus = LoginFocus::Passphrase;
+                self.status.clear();
+                return None;
+            }
+            if self.confirmation != self.passphrase {
+                self.clear_secrets();
+                self.status = String::from("Passphrases didn’t match. Start again.");
                 return None;
             }
             let act = LoginAction::Setup(self.user.clone(), self.passphrase.clone());
             self.clear_secrets();
             Some(act)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn setup_requires_a_matching_second_entry() {
+        let mut view = LoginView::new("ada");
+        view.passphrase.push_str("first");
+        assert!(view.try_submit(false).is_none());
+        view.passphrase.push_str("other");
+        assert!(view.try_submit(false).is_none());
+        assert!(view.passphrase.is_empty() && view.confirmation.is_empty());
+        view.passphrase.push_str("first");
+        assert!(view.try_submit(false).is_none());
+        view.passphrase.push_str("first");
+        assert!(matches!(view.try_submit(false),Some(LoginAction::Setup(user,p)) if user=="ada" && p=="first"));
+        assert!(view.passphrase.is_empty() && view.confirmation.is_empty());
     }
 }

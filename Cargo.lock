@@ -188,6 +188,7 @@ name = "files"
 version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
+ "silica-png",
  "silica-protocols",
  "silica-rt",
  "silica-sdk",
@@ -499,6 +500,7 @@ name = "shelld"
 version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
+ "silica-pkg",
  "silica-png",
  "silica-protocols",
  "silica-rt",
@@ -798,6 +800,18 @@ name = "terminal"
 version = "0.0.0"
 dependencies = [
  "console-grid",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+ "silica-sdk",
+ "silica-ui",
+]
+
+[[package]]
+name = "text"
+version = "0.0.0"
+dependencies = [
+ "files",
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",

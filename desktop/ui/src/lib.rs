@@ -1,6 +1,6 @@
 //! Silica OS M6 visual design system and `#![no_std]` software UI renderer.
 //!
-//! Implements the **Daylight Quartz** (Light) and **Dark Prism** (Dark) semantic token
+//! Implements the **Light** (Light) and **Dark** (Dark) semantic token
 //! system, gamma-2.2 linear compositing, 2x separable Kawase optical glass panels,
 //! analytical SDF primitives & geometric vector icons, TrueType outline rasterization
 //! (`ttf-parser`), `silica.ui.A11y` tree management, desktop chrome widgets, and pure-Rust
@@ -196,7 +196,7 @@ mod tests {
                 subtitle: "Inspect & revoke live grants",
                 icon: Icon::Shield,
             },
-            PrismItem { category: "System", title: "Toggle Theme", subtitle: "Daylight Quartz / Dark Prism", icon: Icon::Sun },
+            PrismItem { category: "System", title: "Toggle Theme", subtitle: "Light / Dark", icon: Icon::Sun },
         ];
 
         let mut atlas = GlyphAtlas::new();
@@ -453,11 +453,11 @@ mod tests {
         let (w, h) = (1280u32, 800u32);
         let light_a = render_desktop_scene(ThemeKind::DaylightQuartz, false, false);
         let light_b = render_desktop_scene(ThemeKind::DaylightQuartz, false, false);
-        assert_eq!(fnv1a_bgra(&light_a), fnv1a_bgra(&light_b), "Daylight Quartz render must be bit-deterministic");
+        assert_eq!(fnv1a_bgra(&light_a), fnv1a_bgra(&light_b), "Light render must be bit-deterministic");
 
         let dark_a = render_desktop_scene(ThemeKind::DarkPrism, false, false);
         let dark_b = render_desktop_scene(ThemeKind::DarkPrism, false, false);
-        assert_eq!(fnv1a_bgra(&dark_a), fnv1a_bgra(&dark_b), "Dark Prism render must be bit-deterministic");
+        assert_eq!(fnv1a_bgra(&dark_a), fnv1a_bgra(&dark_b), "Dark render must be bit-deterministic");
         assert_ne!(fnv1a_bgra(&light_a), fnv1a_bgra(&dark_a));
 
         let prism = render_desktop_scene(ThemeKind::DarkPrism, true, false);

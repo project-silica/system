@@ -26,7 +26,8 @@ use silica_ui::kit::{
     Align, ButtonVariant, Edges, Justify, KitRuntime, Length, Node, TableColumn, TableRow, button, column, divider, empty_state, label,
     row, spacer, table, text_field,
 };
-use silica_ui::tokens::{AccentColor, Theme, ThemeKind};
+use silica_ui::kit::{TextColor, TextOverflow, glass, label_styled};
+use silica_ui::tokens::{AccentColor, Theme, ThemeKind, TypeRamp};
 
 /// Notification bit on `slots::EVENTS` for Picker surface events.
 pub const SIG_PICKER_EVENTS: u64 = 1 << 21;
@@ -216,16 +217,17 @@ pub fn run_picker_modal(
         |path: &[String], entries: &[EntryRow], selected: &[usize], filename_input: &str, status_msg: &str| -> Node<PickerMsg> {
             let mut path_str = String::from("Home");
             for seg in path {
-                path_str.push('/');
+                path_str.push_str("  /  ");
                 path_str.push_str(seg);
             }
 
             let header = row(
                 "picker_header",
                 vec![
-                    label("picker_title", title),
+                    label_styled("picker_title", title, TypeRamp::TITLE_3, TextColor::Primary, TextOverflow::Clip),
                     spacer("picker_hsp"),
-                    label("picker_path", path_str),
+                    label_styled("picker_path", path_str, TypeRamp::BODY_MEDIUM, TextColor::Secondary, TextOverflow::Ellipsis)
+                        .width(Length::Fixed(224)),
                     button("picker_up", "Up", ButtonVariant::Secondary, (!path.is_empty()).then_some(PickerMsg::Up)),
                 ],
             )
@@ -241,7 +243,7 @@ pub fn run_picker_modal(
                     .iter()
                     .enumerate()
                     .map(|(idx, r)| {
-                        let name_cell = if r.is_dir { format!("{}/", r.name) } else { r.name.clone() };
+                        let name_cell = r.name.clone();
                         let size_cell = if r.is_dir { String::from("Folder") } else { format_size(r.size) };
                         TableRow {
                             id: ((idx as u64) + 1).into(),
@@ -252,18 +254,15 @@ pub fn run_picker_modal(
                         }
                     })
                     .collect();
-                table("picker_table", cols, rows, selected.first().copied())
+                table("picker_table", cols, rows, selected.first().copied()).padding(Edges::symmetric(12, 4))
             };
 
             let mut footer_children: Vec<Node<PickerMsg>> = Vec::new();
             if is_save {
-                footer_children.push(text_field(
-                    "picker_name",
-                    "File name",
-                    filename_input,
-                    Some(PickerMsg::NameChanged),
-                    Some(|_| PickerMsg::Confirm),
-                ));
+                footer_children.push(
+                    text_field("picker_name", "File name", filename_input, Some(PickerMsg::NameChanged), Some(|_| PickerMsg::Confirm))
+                        .width(Length::FILL),
+                );
             } else if !status_msg.is_empty() {
                 footer_children.push(label("picker_status", status_msg).width(Length::FILL));
             } else {
@@ -293,13 +292,15 @@ pub fn run_picker_modal(
     let mut tick_ns = 0u64;
 
     loop {
-        let th = Theme::with_accent(if dark { ThemeKind::DARK } else { ThemeKind::LIGHT }, accent);
+        let th = glass::palette(&Theme::with_accent(if dark { ThemeKind::DARK } else { ThemeKind::LIGHT }, accent));
         let root = build_tree(&path, &entries, &selected, &filename_input, &status_msg);
         if dirty {
             if let Some(mut canvas) = surface.scaled_canvas() {
-                let _ = runtime.render(&mut canvas, &mut atlas, &th, false, title, true, &root);
-                let _ = surface.push_a11y_tree(runtime.a11y());
-                surface.present(&[]);
+                let damage = runtime.render(&mut canvas, &mut atlas, &th, false, title, true, &root);
+                if !damage.is_empty() {
+                    let _ = surface.push_a11y_tree(runtime.a11y());
+                    surface.present(&[]);
+                }
             }
             dirty = false;
         }
@@ -324,6 +325,8 @@ pub fn run_picker_modal(
         let mut do_confirm = false;
         for ev in pending_events.drain(..) {
             if let UiEvent::Configure { flags, .. } = ev {
+                // Configure can replace both buffers even when size and theme are unchanged.
+                runtime.invalidate();
                 dark = (flags & CONFIGURE_DARK) != 0;
                 dirty = true;
             }

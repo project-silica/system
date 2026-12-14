@@ -12,6 +12,7 @@ needs = [
     "silica.session.Manager:observe+control+launch",
     "silica.audio.Mixer:control",
     "silica.net.Tcp:observe",
+    "silica.pkg.Store:read",
 ]
 memory = 25
 start = "desktop"
@@ -35,7 +36,7 @@ silica-protocols = { workspace = true }
 silica-sdk = { workspace = true }
 silica-ui = { workspace = true }
 
-[dev-dependencies]
+silica-pkg = { workspace = true }
 silica-png = { workspace = true }
 
 [lints]

@@ -27,7 +27,7 @@ use silica_protocols::ui::events::{CONFIGURE_FOCUSED, MOD_ALT, MOD_CTRL, MOD_SHI
 use silica_protocols::ui::surface::Cursor;
 use silica_rt::text::printable;
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_FOCUS, ACTION_SCROLL_DOWN, ACTION_SCROLL_UP, Role, STATE_FOCUSED};
-use silica_ui::chrome::{WINDOW_HEADER_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, graft_header_a11y};
+use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, graft_header_a11y};
 use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text, measure_text, x_for_char_index};
 use silica_ui::gamma::{Canvas, Rect};
@@ -43,8 +43,8 @@ use silica_ui::widgets::{
 pub const DEFAULT_WIDTH: u32 = 640;
 /// Default logical window height in pixels.
 pub const DEFAULT_HEIGHT: u32 = 420;
-/// Single-row frosted-glass header height in pixels (`36 px` matching compositor).
-pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_H;
+/// Glass title and session strip.
+pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
 /// Horizontal inner padding inside the terminal ink pane (strict 4 px grid).
 pub const PANE_PAD_X: i32 = 20;
 /// Vertical inner padding inside the terminal ink pane (strict 4 px grid).
@@ -92,7 +92,7 @@ fn terminal_paper(th: &Theme) -> Color {
 
 impl LineKind {
     /// Foreground ink color guaranteed WCAG AA (`>= 4.5:1`) against `surface_terminal`
-    /// in both Daylight Quartz (`#1E2022`) and Dark Prism (`#0E161E`).
+    /// in both Light (`#1E2022`) and Dark (`#0E161E`).
     #[inline]
     pub const fn color(self) -> Color {
         self.ink(&DARK_PRISM)
@@ -237,6 +237,9 @@ pub fn sanitize_inline(raw: &str) -> String {
     out
 }
 
+mod tabs;
+pub use tabs::TerminalWindow;
+
 /// Complete `#![no_std]` state for the Silica M6 Terminal application.
 pub struct TerminalState {
     user: String,
@@ -271,6 +274,10 @@ pub struct TerminalState {
     sel_anchor: Option<(usize, usize)>,
     sel_cursor: Option<(usize, usize)>,
     selecting: bool,
+    search: Option<String>,
+    found: Option<usize>,
+    current_tab: usize,
+    tab_count: usize,
     context_menu: ContextMenuState,
     context_menu_layout: ContextMenuLayout,
 }
@@ -322,6 +329,10 @@ impl TerminalState {
             sel_anchor: None,
             sel_cursor: None,
             selecting: false,
+            search: None,
+            found: None,
+            current_tab: 0,
+            tab_count: 1,
             context_menu: ContextMenuState::new(),
             context_menu_layout: ContextMenuLayout::default(),
         };
@@ -474,6 +485,12 @@ impl TerminalState {
 
     /// Paste UTF-8 text received from `surface.clipboard_get()` at the input cursor.
     pub fn paste_text(&mut self, text: &str) -> bool {
+        if let Some(query) = &mut self.search {
+            query.extend(text.chars().filter(|c| !c.is_control()).take(128usize.saturating_sub(query.chars().count())));
+            self.found = None;
+            self.find(false);
+            return true;
+        }
         let clean = sanitize_inline(text);
         if clean.is_empty() {
             return false;
@@ -529,7 +546,7 @@ impl TerminalState {
         // Exact header button geometry matching `glass::header` (single-row 36 px)
         let ctrl_size: u32 = 24;
         let ctrl_gap: i32 = 4;
-        let ctrl_y = (header_h as i32 - ctrl_size as i32) / 2;
+        let ctrl_y = header_h.min(35) as i32 / 2 - ctrl_size as i32 / 2;
         let close_x = (w as i32) - 10 - (ctrl_size as i32);
         let expand_x = close_x - ctrl_gap - (ctrl_size as i32);
         let split_x = expand_x - ctrl_gap - (ctrl_size as i32);
@@ -956,6 +973,25 @@ impl TerminalState {
         }
     }
 
+    fn find(&mut self, reverse: bool) {
+        self.clear_selection();
+        let Some(query) = self.search.as_ref().filter(|s| !s.is_empty()) else {
+            self.found = None;
+            return;
+        };
+        let query = query.to_lowercase();
+        let (rows, _, _) = self.build_visual_rows();
+        let count = rows.len();
+        let start = self.found.unwrap_or(if reverse { 0 } else { count.saturating_sub(1) }).min(count.saturating_sub(1));
+        self.found = (1..=count)
+            .map(|i| if reverse { (start + count - i) % count } else { (start + i) % count })
+            .find(|i| rows[*i].text.to_lowercase().contains(&query));
+        if let Some(idx) = self.found {
+            self.scroll_offset = count.saturating_sub(idx + self.rows as usize / 2 + 1).min(self.max_scroll_offset());
+            self.sync_grid();
+        }
+    }
+
     /// Process a single key press event.
     pub fn handle_key(&mut self, usage: u16, mods: u8, ch: u32, provider: &mut impl TelemetryProvider) -> TerminalAction {
         if self.context_menu.open {
@@ -969,6 +1005,36 @@ impl TerminalState {
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
         let alt_or_super = (mods & (MOD_ALT | MOD_SUPER)) != 0;
+
+        if ctrl && usage == 0x09 {
+            self.search = Some(String::new());
+            self.found = None;
+            return TerminalAction::Redraw;
+        }
+        if let Some(query) = &mut self.search
+            && !ctrl
+        {
+            match usage {
+                0x29 => {
+                    self.search = None;
+                    self.found = None;
+                }
+                0x28 | 0x51 | 0x52 => self.find(shift || usage == 0x52),
+                _ => {
+                    if usage == 0x2a {
+                        query.pop();
+                    } else if let Some(c) = char::from_u32(ch)
+                        && !c.is_control()
+                        && query.len() < 128
+                    {
+                        query.push(c);
+                    }
+                    self.found = None;
+                    self.find(false);
+                }
+            }
+            return TerminalAction::Redraw;
+        }
 
         // Ctrl+Shift+C (copy selection WITHOUT cancelling command line!) & Ctrl+Shift+V (paste)
         if ctrl && shift && !alt_or_super {
@@ -1317,7 +1383,7 @@ impl TerminalState {
             Ok(st) => {
                 self.set_user(&st.user);
                 let tpm = if st.tpm_verified { "TPM2 Verified" } else { "Unverified (no TPM2)" };
-                let theme_name = if st.dark_theme { "Dark Prism" } else { "Daylight Quartz" };
+                let theme_name = if st.dark_theme { "Dark" } else { "Light" };
                 self.push_line(
                     &format!("  session      {} ({}) | theme {} | comp restarts {}", st.user, st.state, theme_name, st.compositor_restarts),
                     LineKind::Normal,
@@ -1561,12 +1627,29 @@ impl TerminalState {
         let pane_rect = Rect::new(0, header_h as i32, bounds.w, bounds.h.saturating_sub(header_h));
         self.pane_rect = pane_rect;
 
-        // 2. Render single-row frosted-glass window header v2 (`36 px`, Minimize/Split/Expand-or-Restore/Close).
+        let labels: Vec<_> = (1..=self.tab_count).map(|i| format!("Shell {i}")).collect();
+        let mut tabs: Vec<_> = labels.iter().map(String::as_str).collect();
+        tabs.extend(["+", if self.search.is_some() { "Done" } else { "Find" }]);
+        let title = if let Some(query) = &self.search {
+            format!(
+                "Find   {}▏{}",
+                query,
+                if query.is_empty() {
+                    "Enter text"
+                } else if self.found.is_none() {
+                    "   No matches"
+                } else {
+                    "   Enter for next"
+                }
+            )
+        } else {
+            String::from("Terminal")
+        };
         let opts = WindowHeaderOpts {
-            title: "Terminal",
-            badge: Some(("Local session", true)),
-            tabs: &[],
-            active_tab: 0,
+            title: &title,
+            badge: self.search.is_none().then_some(("Local session", true)),
+            tabs: &tabs,
+            active_tab: self.current_tab,
             hovered_tab: None,
             focused,
             maximized_or_tiled: self.maximized_or_tiled,
@@ -1621,6 +1704,14 @@ impl TerminalState {
 
             for (row_idx, &(kind, prefix_chars)) in self.visible_meta.iter().enumerate() {
                 let row_y = base_y + (row_idx as i32) * (LINE_HEIGHT_PX as i32);
+                if self.search.is_some() && self.found == Some(self.viewport_start_row + row_idx) {
+                    fill_rounded_rect(
+                        &mut pane_clip,
+                        Rect::new(10, row_y - 1, pane_rect.w.saturating_sub(28), LINE_HEIGHT_PX),
+                        6.,
+                        th.accent_tint,
+                    );
+                }
                 if row_y + (LINE_HEIGHT_PX as i32) > text_bottom_limit {
                     break;
                 }
@@ -2268,7 +2359,7 @@ mod tests {
                 verify_no_sibling_overlap(&a11y_a, n.id).expect("children non-overlapping");
             }
         }
-        assert_ne!(hashes[0], hashes[1], "Daylight Quartz and Dark Prism renders must differ");
+        assert_ne!(hashes[0], hashes[1], "Light and Dark renders must differ");
     }
 
     #[test]

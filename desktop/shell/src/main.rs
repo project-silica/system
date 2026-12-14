@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+mod pictures;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -22,7 +23,7 @@ use silica_idl_rt::{Array, CallError, TransportError};
 use silica_protocols::audio::mixer;
 use silica_protocols::fs::directory::{self, EntryKind};
 use silica_protocols::net::tcp;
-use silica_protocols::session::manager::{self, PowerAction, Preferences, State as SessionState};
+use silica_protocols::session::manager::{self, PowerAction, State as SessionState};
 use silica_protocols::ui::compositor::{self, Anchor, ShellHotkey, SurfaceRole, WindowAction};
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::notifications as notif_proto;
@@ -76,58 +77,7 @@ const DIR_RO_RIGHTS: u32 = 1 << 0;
 const HOME_WALK_LIMIT: usize = 160;
 const HOME_WALK_MAX_DEPTH: usize = 2;
 
-/// Owned mirror of `silica.session.Manager::Preferences` for round-trip updates
-/// (preserving all fields the shell itself does not edit).
-#[derive(Clone, Debug)]
-struct OwnedPrefs {
-    dark_theme: bool,
-    accent: u8,
-    wallpaper: String,
-    dock_pins: Vec<String>,
-    dock_size: u32,
-    dock_magnify: bool,
-    dock_autohide: bool,
-    scale_pct: u32,
-    timezone: String,
-    locale: String,
-    keyboard_layout: String,
-    key_repeat_delay_ms: u32,
-    key_repeat_rate_hz: u32,
-    pointer_speed: u32,
-    natural_scroll: bool,
-    reduce_transparency: bool,
-    reduce_motion: bool,
-    increase_contrast: bool,
-    text_scale_pct: u32,
-    dnd: bool,
-}
-
-impl OwnedPrefs {
-    fn from_wire(p: &Preferences<'_>) -> Self {
-        Self {
-            dark_theme: p.dark_theme,
-            accent: p.accent,
-            wallpaper: String::from(p.wallpaper),
-            dock_pins: p.dock_pins.iter().map(String::from).collect(),
-            dock_size: p.dock_size,
-            dock_magnify: p.dock_magnify,
-            dock_autohide: p.dock_autohide,
-            scale_pct: p.scale_pct,
-            timezone: String::from(p.timezone),
-            locale: String::from(p.locale),
-            keyboard_layout: String::from(p.keyboard_layout),
-            key_repeat_delay_ms: p.key_repeat_delay_ms,
-            key_repeat_rate_hz: p.key_repeat_rate_hz,
-            pointer_speed: p.pointer_speed,
-            natural_scroll: p.natural_scroll,
-            reduce_transparency: p.reduce_transparency,
-            reduce_motion: p.reduce_motion,
-            increase_contrast: p.increase_contrast,
-            text_scale_pct: p.text_scale_pct,
-            dnd: p.dnd,
-        }
-    }
-}
+use silica_ui::kit::preferences::OwnedPrefs;
 
 struct ShellAppState {
     comp: compositor::Client<Channel, Handle>,
@@ -150,6 +100,10 @@ struct ShellAppState {
     login_view: LoginView,
     dock_surf: Option<Surface>,
     dock_view: DockView,
+    icon_sources: Vec<(String, String, String)>,
+    picture: Option<Surface>,
+    picture_path: String,
+    dock_mode: Option<(bool, bool)>,
 
     popup_surf: Option<Surface>,
     popup_kind: Option<PopoverKind>,
@@ -190,6 +144,10 @@ impl ShellAppState {
             login_view: LoginView::default(),
             dock_surf: None,
             dock_view: DockView::default(),
+            icon_sources: Vec::new(),
+            picture: None,
+            picture_path: String::new(),
+            dock_mode: None,
             popup_surf: None,
             popup_kind: None,
             popup_rt: KitRuntime::new(),
@@ -300,12 +258,23 @@ impl ShellAppState {
             self.model.prefs.dock_pins = owned.dock_pins.clone();
             self.model.prefs.dock_size = owned.dock_size;
             self.model.prefs.dock_magnify = owned.dock_magnify;
+            self.model.prefs.reduce_motion = owned.reduce_motion;
             self.model.prefs.dock_autohide = owned.dock_autohide;
             self.model.prefs.timezone = owned.timezone.clone();
             self.model.prefs.dnd = owned.dnd;
             self.full_prefs = Some(owned);
         }
         if let Ok(a) = self.sess.apps() {
+            let sources: Vec<_> = a
+                .apps
+                .iter()
+                .filter(|e| !e.icon_path.is_empty())
+                .map(|e| (String::from(e.app_id), String::from(e.version), String::from(e.icon_path)))
+                .collect();
+            if self.icon_sources != sources {
+                self.dock_view.icons = pictures::icons(&sources);
+                self.icon_sources = sources;
+            }
             self.model.apps = a
                 .apps
                 .iter()
@@ -336,6 +305,7 @@ impl ShellAppState {
         if prev_locked != self.model.locked {
             self.sync_lock_surfaces();
         }
+        self.sync_picture();
         self.dirty_dock = true;
         self.dirty_login = true;
         self.dirty_popup = true;
@@ -438,6 +408,8 @@ impl ShellAppState {
     /// Tear down or spawn Login vs Dock surfaces whenever locked state flips.
     fn sync_lock_surfaces(&mut self) {
         if self.model.locked {
+            self.picture = None;
+            self.dock_view.revealed = false;
             self.dock_surf = None;
             self.popup_surf = None;
             self.popup_kind = None;
@@ -454,6 +426,7 @@ impl ShellAppState {
         } else {
             self.login_view.clear_secrets();
             self.login_surf = None;
+            self.login_view.release_wallpaper();
             self.ensure_dock_surface();
             self.refresh_home_index();
             self.sync_banner_surface();
@@ -487,6 +460,14 @@ impl ShellAppState {
         if self.model.locked {
             return;
         }
+        let hide = self.model.prefs.dock_autohide;
+        let collapsed = hide && !self.dock_view.revealed && self.popup_surf.is_none() && !self.dock_view.animating();
+        if self.dock_mode != Some((hide, collapsed)) {
+            self.dock_surf = None;
+            self.dock_mode = Some((hide, collapsed));
+            self.dirty_dock = true;
+        }
+        let height = if collapsed { 5 } else { DOCK_SURFACE_H };
         if self.dock_surf.as_ref().is_some_and(|s| s.is_connected() && s.lost().is_none()) {
             return;
         }
@@ -494,11 +475,11 @@ impl ShellAppState {
             title: String::from("Dock"),
             role: SurfaceRole::Panel,
             min_width: self.display_w,
-            min_height: DOCK_SURFACE_H,
+            min_height: height,
             glass_height: 0,
         };
-        let mut surf = Surface::on(SLOT_COMPOSITOR, spec, self.display_w, DOCK_SURFACE_H);
-        surf.set_kind(SurfaceKind::Panel { anchor: Anchor::Bottom, exclusive_zone: DOCK_EXCLUSIVE_ZONE });
+        let mut surf = Surface::on(SLOT_COMPOSITOR, spec, self.display_w, height);
+        surf.set_kind(SurfaceKind::Panel { anchor: Anchor::Bottom, exclusive_zone: if hide { 0 } else { DOCK_EXCLUSIVE_ZONE } });
         surf.set_event_signal(SIG_DOCK_EV);
         surf.set_initial_dark_theme(self.model.prefs.dark_theme);
         if surf.connect() {
@@ -668,6 +649,10 @@ impl ShellAppState {
             ShellCommand::LaunchApp(target) => {
                 self.close_overlay();
                 self.close_popover();
+                if !self.model.prefs.reduce_motion {
+                    self.dock_view.launch(target.split(':').next().unwrap_or(&target), silica_rt::clock().now());
+                    self.dirty_dock = true;
+                }
                 if let Some(page) = target.strip_prefix("settings:") {
                     let args = [page];
                     let _ = self.sess.launch_with_args("settings", Array::new(&args));
@@ -705,6 +690,11 @@ impl ShellAppState {
                 let _ = self.sess.force_quit(&app_id);
                 self.refresh_session();
                 self.refresh_windows();
+            }
+            ShellCommand::MovePin(app_id, index) => {
+                self.model.move_pin(app_id, index);
+                self.persist_prefs();
+                self.dirty_dock = true;
             }
             ShellCommand::TogglePinApp(app_id) => {
                 if let Some(pos) = self.model.prefs.dock_pins.iter().position(|p| p == &app_id) {
@@ -839,30 +829,7 @@ impl ShellAppState {
             pr.timezone = self.model.prefs.timezone.clone();
             pr.dnd = self.model.prefs.dnd;
 
-            let pin_refs: Vec<&str> = pr.dock_pins.iter().map(String::as_str).collect();
-            let wire = Preferences {
-                dark_theme: pr.dark_theme,
-                accent: pr.accent,
-                wallpaper: pr.wallpaper.as_str(),
-                dock_pins: Array::new(&pin_refs),
-                dock_size: pr.dock_size,
-                dock_magnify: pr.dock_magnify,
-                dock_autohide: pr.dock_autohide,
-                scale_pct: pr.scale_pct,
-                timezone: pr.timezone.as_str(),
-                locale: pr.locale.as_str(),
-                keyboard_layout: pr.keyboard_layout.as_str(),
-                key_repeat_delay_ms: pr.key_repeat_delay_ms,
-                key_repeat_rate_hz: pr.key_repeat_rate_hz,
-                pointer_speed: pr.pointer_speed,
-                natural_scroll: pr.natural_scroll,
-                reduce_transparency: pr.reduce_transparency,
-                reduce_motion: pr.reduce_motion,
-                increase_contrast: pr.increase_contrast,
-                text_scale_pct: pr.text_scale_pct,
-                dnd: pr.dnd,
-            };
-            let _ = self.sess.set_preferences(wire);
+            let _ = pr.with_wire(|prefs| self.sess.set_preferences(prefs));
         }
     }
 
@@ -962,6 +929,9 @@ impl ShellAppState {
             }
         }
 
+        if let Some(s) = &mut self.picture {
+            s.poll_events(&mut Vec::new());
+        }
         // 2. Dock surface events
         let mut dock_configured = false;
         if let Some(ref mut surf) = self.dock_surf {
@@ -1122,6 +1092,8 @@ impl ShellAppState {
             }
         }
 
+        self.dirty_dock |= self.dock_view.advance(silica_rt::clock().now());
+        self.ensure_dock_surface();
         // 2. Dock surface
         if self.dirty_dock
             && let Some(ref mut surf) = self.dock_surf
@@ -1131,7 +1103,7 @@ impl ShellAppState {
             let pill = self.dock_view.layout.pill;
             let mat =
                 [MaterialRegion { x: pill.x, y: pill.y, width: pill.w, height: pill.h, radius: DOCK_RADIUS, kind: MaterialKind::Dock }];
-            surf.set_regions(&[], &[], &mat);
+            surf.set_regions(&[], &[], if pill.is_empty() { &[] } else { &mat });
             let _ = surf.push_a11y_tree(&self.dock_view.a11y);
             let _ = surf.present(&[]);
             self.dirty_dock = false;
@@ -1214,12 +1186,17 @@ impl ShellAppState {
             self.refresh_displays();
             self.register_compositor_watches();
             self.sync_lock_surfaces();
+            self.picture = None;
+            self.sync_picture();
             self.refresh_windows();
         }
     }
 
     fn next_wait(&self) -> Wait {
         let now_ns = silica_rt::clock().now();
+        if self.dock_view.animating() {
+            return Wait::Until(now_ns.saturating_add(16_666_667));
+        }
         let secs_left = match self.model.wall_secs {
             Some(utc) => silica_ui::tz::resolve_local_time(utc as i64, &self.model.prefs.timezone).secs_until_next_minute().max(1),
             None => 60u64.saturating_sub(self.model.uptime_secs % 60).max(1),
@@ -1307,7 +1284,7 @@ fn shell_main(_info: &'static ProcessInfo) -> i64 {
         }
         app.refresh_clock();
 
-        if bits == 0 {
+        if bits == 0 && !app.dock_view.animating() {
             // Minute boundary crossed — update displayed clock.
             app.dirty_dock = true;
             app.dirty_login = true;
