@@ -17,3 +17,9 @@ silica-sdk = { workspace = true }
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "sdk-example-toolkit"
+path = "src/toolkit.rs"
+test = false
+bench = false

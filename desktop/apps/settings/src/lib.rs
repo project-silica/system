@@ -358,6 +358,7 @@ impl Default for SettingsSnapshot {
 /// Semantic side-effect emitted by [`SettingsApp`] for the runtime (`src/main.rs`) to execute via IPC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsAction {
+    SelectMode(u32, u32, u32),
     SavePreferences,
     SaveNetwork,
     ResetNetwork,

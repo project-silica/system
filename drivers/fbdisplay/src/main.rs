@@ -111,6 +111,14 @@ impl device::Server<Handle> for Display {
         Ok(PresentReply {})
     }
 
+    fn watch_modes(&mut self, _: u32, _: Handle, _: Handle) -> Result<device::WatchModesReply, Error> {
+        Err(Error::Outside)
+    }
+
+    fn select_mode(&mut self, _: u32, _: Handle, _: u32, _: u32) -> Result<device::SelectModeReply, Error> {
+        Err(Error::Outside)
+    }
+
     fn outputs<'a>(&'a mut self) -> OutputsReply<'a> {
         OutputsReply { outputs: Array::new(&self.output) }
     }

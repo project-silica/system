@@ -187,6 +187,12 @@ impl SettingsRuntime {
             self.ui.set_dark_theme(rep.theme == WireTheme::DarkPrism);
         }
 
+        self.ui.extra.variable_outputs = snap
+            .displays
+            .iter()
+            .filter_map(|d| self.surface.compositor().variable_mode(d.id).is_ok_and(|r| r.supported).then_some(d.id))
+            .collect();
+
         // 2. Device manager: Input, USB, Network, TPM2
         let mut dev_any_ok = false;
         for (class, kind) in [(dev_mgr::Class::Input, DeviceKind::Input), (dev_mgr::Class::Usb, DeviceKind::Usb)] {
@@ -384,6 +390,12 @@ impl SettingsRuntime {
     /// Execute a semantic [`SettingsAction`] with truthful rollback on IPC error or revocation.
     fn execute_action(&mut self, action: SettingsAction) {
         match action {
+            SettingsAction::SelectMode(id, width, height) => {
+                if self.session.select_mode(id, width, height).is_err() {
+                    self.ui.set_status_note(Some("This display couldn’t switch to that resolution.".into()));
+                }
+                self.refresh_snapshot();
+            }
             SettingsAction::SavePreferences => {
                 let ok = self.ui.extra.prefs.with_wire(|p| self.session.set_preferences(p).is_ok());
                 if !ok {
@@ -502,7 +514,7 @@ impl SettingsRuntime {
                 self.ui.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
                 let outcome = self.ui.handle_event(ev);
                 needs_redraw |= outcome.needs_redraw || self.ui.size() != prev_size;
-                if !was_focused && self.surface.focused() {
+                if self.ui.tab() == SettingsTab::Displays || (!was_focused && self.surface.focused()) {
                     needs_refresh = true;
                 }
                 continue;

@@ -20,6 +20,7 @@ test = false
 bench = false
 
 [dependencies]
+shell = { path = "../../shell" }
 silica-rt = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }

@@ -317,6 +317,31 @@ fn files(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     if three.read(0, 8).map_err(|e| format!("read: {e:?}"))?.data != b"one" {
         return Err(String::from("a file moved to another directory is not the file"));
     }
+    t.create_file("collision").map_err(|e| format!("create collision: {e:?}"))?;
+    let to = lend(b.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0))?;
+    expect("move must not overwrite a concurrent Trash entry", t.move_new("collision", to, "three"), DirError::AlreadyExists)?;
+    t.unlink("collision").map_err(|e| format!("collision source lost: {e:?}"))?;
+    let mut shell = shell::Shell::default();
+    let mut command = |line: &str| shell.submit(line, 80, 24, t.cap().0, Cap::NONE.0);
+    for (line, want) in [
+        ("cd a/b", ""),
+        ("ls", "three\n"),
+        ("cat three", "one"),
+        ("cp three 'a copy'", ""),
+        ("mv 'a copy' ~/moved", ""),
+        ("rm ~/moved", ""),
+        ("cat ~/Trash/moved", "one"),
+        ("cat ../../../small", "Outside home"),
+    ] {
+        let result = command(line);
+        if result != want {
+            return Err(format!("shell {line:?}: got {result:?}, wanted {want:?}"));
+        }
+    }
+    let mut trash = as_dir(t.open_dir("Trash", ALL).map_err(|e| format!("Trash: {e:?}"))?.dir);
+    trash.unlink("moved").map_err(|e| format!("Trash cleanup: {e:?}"))?;
+    t.unlink("Trash").map_err(|e| format!("Trash cleanup: {e:?}"))?;
+    println!("fscheck: native Terminal home commands verified");
     // The capability made before the renames is the file's still.
     if one.read(0, 8).map_err(|e| format!("read through a capability from before the renames: {e:?}"))?.data != b"one" {
         return Err(String::from("a capability to a file names another after its renames"));

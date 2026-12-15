@@ -340,6 +340,7 @@ impl NetworkForm {
 
 #[derive(Default)]
 pub struct Extras {
+    pub variable_outputs: Vec<u32>,
     pub prefs: OwnedPrefs,
     pub network: NetworkForm,
     pub pictures: Vec<String>,
@@ -394,6 +395,7 @@ const REGIONS: [(&str, &str); 8] = [
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Setting {
+    Resolution(u32),
     Layout,
     Locale,
     Size,
@@ -403,6 +405,7 @@ pub(super) enum Setting {
     Delay,
     Speed,
 }
+const MODES: &[(u32, u32)] = &[(800, 600), (1024, 768), (1280, 720), (1280, 800), (1600, 900), (1920, 1080)];
 impl Setting {
     fn numbers(self) -> (&'static [u32], &'static str) {
         match self {
@@ -468,11 +471,19 @@ impl SettingsApp {
             if let Some(setting) = x.expanded
                 && let Some(at) = rows.iter().position(|r| r.2 == Options(setting))
             {
-                let items = setting
-                    .entries(p)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (label, checked))| row(&label, if checked { "Selected" } else { "" }, Select(setting, index)));
+                let items = if let Setting::Resolution(id) = setting {
+                    MODES
+                        .iter()
+                        .map(|&(w, h)| {
+                            (format!("{w} × {h}"), self.snapshot.displays.iter().any(|d| d.id == id && (d.width, d.height) == (w, h)))
+                        })
+                        .collect()
+                } else {
+                    setting.entries(p)
+                }
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, checked))| row(&label, if checked { "Selected" } else { "" }, Select(setting, index)));
                 rows.splice(at + 1..at + 1, items);
             }
             groups.push(Group(title, rows));
@@ -533,20 +544,28 @@ impl SettingsApp {
                     row("Keyboard layout", KeymapId::from_id(&p.keyboard_layout).label(), Options(Layout)),
                 ],
             ),
-            T::Displays => group(
-                "Display settings",
-                vec![
-                    row(
-                        "Resolution",
-                        self.snapshot
-                            .displays
-                            .first()
-                            .map_or_else(|| String::from("No display"), |d| format!("{} × {} · Fixed", d.width, d.height)),
-                        Info,
-                    ),
-                    row("Preferred scale", format!("{}%", p.scale_pct), Options(Scale)),
-                ],
-            ),
+            T::Displays => {
+                let mut rows = Vec::new();
+                if self.snapshot.displays.is_empty() {
+                    rows.push(row("Resolution", "No display", Info));
+                }
+                for d in &self.snapshot.displays {
+                    let label = if self.snapshot.displays.len() == 1 {
+                        String::from("Resolution")
+                    } else {
+                        format!("Display {} · Resolution", d.id + 1)
+                    };
+                    let live = x.variable_outputs.contains(&d.id);
+                    let suffix = if live { "" } else { " · Fixed" };
+                    rows.push(row(
+                        &label,
+                        format!("{} × {}{suffix}", d.width, d.height),
+                        if live { Options(Resolution(d.id)) } else { Info },
+                    ));
+                }
+                rows.push(row("Preferred scale", format!("{}%", p.scale_pct), Options(Scale)));
+                group("Display settings", rows);
+            }
             T::Input => {
                 group(
                     "Keyboard",
@@ -695,6 +714,13 @@ impl SettingsApp {
                     x.expanded = Some(s);
                 }
                 action = None;
+            }
+            Select(Setting::Resolution(id), index) => {
+                let Some(&(w, h)) = MODES.get(index) else { return EventOutcome::default() };
+                if expanded != Some(Setting::Resolution(id)) || !x.variable_outputs.contains(&id) {
+                    return EventOutcome::default();
+                }
+                action = Some(SettingsAction::SelectMode(id, w, h));
             }
             Select(s, index) => {
                 if expanded != Some(s) || s.apply(index, p).is_none() {

@@ -59,6 +59,7 @@ const DEVICES: Cap = Cap(slots::FIRST_GRANT + 1);
 
 /// Notification bitmasks on `slots::EVENTS` (below `UP = 1 << 30`, `END = 1 << 31`).
 const SIG_DEVMGR_RESTART: u64 = 1 << 0;
+const SIG_MODES: u64 = 1 << 22;
 const SIG_DISPLAY_CHANGED: u64 = 1 << 16;
 const SIG_DISPLAY_GONE: u64 = 1 << 17;
 const SIG_INPUT_CHANGED: u64 = 1 << 18;
@@ -128,6 +129,7 @@ struct DisplayConn {
     driver_name: String,
     client: display_dev::Client<Channel, Handle>,
     v3: bool,
+    variable: bool,
     outputs: Vec<OutputBuffer>,
     cursor_shm: Option<SharedMemory>,
     cursor_shape: Cursor,
@@ -286,6 +288,7 @@ struct CompositorService {
     /// Reusable reply buffers borrowed by `Compositor::Server` methods.
     idl_displays: Vec<DisplayInfo>,
     /// Whether display recovery is in progress after a driver death notice.
+    scale_pct: u32,
     pending_display_recovery: bool,
     /// Badge of the `silica.ui.Compositor` call being dispatched.
     active_badge: u64,
@@ -315,6 +318,7 @@ impl CompositorService {
             hotkey_wake: None,
             window_watchers: Vec::new(),
             idl_displays: Vec::new(),
+            scale_pct: 0,
             pending_display_recovery: false,
             active_badge: 0,
             active_app: None,
@@ -387,24 +391,8 @@ impl CompositorService {
 
         for (dev_id, driver_name) in candidates {
             if let Some(conn) = self.try_open_display(dev_id, &driver_name) {
-                let geoms: Vec<OutputGeometry> = conn
-                    .outputs
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, o)| OutputGeometry {
-                        id: o.id,
-                        x: o.x,
-                        y: o.y,
-                        width: o.width,
-                        height: o.height,
-                        refresh_mhz: o.refresh_mhz,
-                        primary: idx == 0,
-                        scale_pct: 0,
-                    })
-                    .collect();
-                let count = geoms.len();
-                self.core.set_outputs(geoms);
-                self.display = Some(conn);
+                let count = conn.outputs.len();
+                self.install_outputs(conn);
                 if self.pending_display_recovery {
                     self.pending_display_recovery = false;
                     println!("compositor: recovered display {dev_id:#x} ({driver_name}, {count} output(s))");
@@ -417,11 +405,65 @@ impl CompositorService {
         }
     }
 
+    fn install_outputs(&mut self, conn: DisplayConn) {
+        let geoms: Vec<OutputGeometry> = conn
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(idx, o)| OutputGeometry {
+                id: o.id,
+                x: o.x,
+                y: o.y,
+                width: o.width,
+                height: o.height,
+                refresh_mhz: o.refresh_mhz,
+                primary: idx == 0,
+                scale_pct: self.scale_pct,
+            })
+            .collect();
+
+        self.core.set_outputs(geoms);
+        self.display = Some(conn);
+
+        self.flush_surface_events();
+    }
+
+    fn refresh_modes(&mut self) {
+        let Some(mut conn) = self.display.take() else { return };
+        // Coalesced signals are hints. Compare current facts, including
+        // position and connection count, before revoking any scanout.
+        let unchanged = conn.client.outputs().is_ok_and(|r| {
+            r.outputs
+                .iter()
+                .filter(|o| o.connected)
+                .map(|o| (o.id, o.x, o.y, o.mode.width, o.mode.height))
+                .eq(conn.outputs.iter().map(|o| (o.id, o.x, o.y, o.width, o.height)))
+        });
+        if unchanged {
+            self.display = Some(conn);
+            return;
+        }
+        let DisplayConn { device_id, driver_name, client, outputs, cursor_shm, .. } = conn;
+        drop(outputs);
+        drop(cursor_shm);
+        silica_rt::mem::trim();
+        if let Some(next) = Self::connect_outputs(device_id, &driver_name, client) {
+            self.install_outputs(next);
+            self.flush_outputs();
+        } else {
+            self.attach_display();
+        }
+    }
+
     fn try_open_display(&mut self, device_id: u32, driver_name: &str) -> Option<DisplayConn> {
         let gone = lend(slots::EVENTS, Rights::WRITE, SIG_DISPLAY_GONE)?;
         let opened = self.devices.open(device_id, Some(gone)).ok()?;
-        let mut client = display_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, DRIVER_CALL_LIMIT));
+        let client = display_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, DRIVER_CALL_LIMIT));
 
+        Self::connect_outputs(device_id, driver_name, client)
+    }
+
+    fn connect_outputs(device_id: u32, driver_name: &str, mut client: display_dev::Client<Channel, Handle>) -> Option<DisplayConn> {
         struct RawOutput {
             id: u32,
             width: u32,
@@ -472,7 +514,7 @@ impl CompositorService {
                 (false, list)
             }
         };
-        if raw_outputs.is_empty() {
+        if raw_outputs.is_empty() && !v3 {
             return None;
         }
 
@@ -484,6 +526,7 @@ impl CompositorService {
             shm.shared().write_bytes(0, &rgba);
         });
 
+        let had_heads = !raw_outputs.is_empty();
         let mut outputs = Vec::new();
         for (out_idx, RawOutput { id, width, height, format, x, y, refresh_mhz }) in raw_outputs.into_iter().enumerate() {
             let px_count = (width as usize).checked_mul(height as usize)?;
@@ -536,10 +579,16 @@ impl CompositorService {
                 hw_cursor_visible,
             });
         }
-        if outputs.is_empty() {
+        let variable = if let Some(out) = outputs.first() {
+            client.watch_modes(out.id, lend(out.shm.frame(), Rights::READ, 0)?, lend(slots::EVENTS, Rights::WRITE, SIG_MODES)?).is_ok()
+        } else if v3 && !had_heads {
+            // No connected heads. The existing mode watch stays armed.
+            true
+        } else {
             return None;
-        }
+        };
         Some(DisplayConn {
+            variable,
             device_id,
             driver_name: String::from(driver_name),
             client,
@@ -1436,6 +1485,39 @@ impl comp_proto::Server<Handle> for CompositorService {
         PollHotkeyReply { hotkey: self.core.take_hotkey() }
     }
 
+    fn variable_mode(&mut self, output: u32) -> comp_proto::VariableModeReply {
+        comp_proto::VariableModeReply {
+            supported: self.display.as_ref().is_some_and(|d| d.variable && d.outputs.iter().any(|o| o.id == output)),
+        }
+    }
+
+    fn select_mode(&mut self, output: u32, width: u32, height: u32) -> Result<comp_proto::SelectModeReply, CompError> {
+        let d = self.display.as_mut().ok_or(CompError::NoDisplay)?;
+        let o = d.outputs.iter().find(|o| o.id == output).ok_or(CompError::NoDisplay)?;
+        let pixels = lend(o.shm.frame(), Rights::READ, 0).ok_or(CompError::BadMemory)?;
+        d.client.select_mode(output, pixels, width, height).map_err(|_| CompError::Unsupported)?;
+        self.refresh_modes();
+        if !self.core.outputs().iter().any(|o| o.id == output && o.width == width && o.height == height) {
+            return Err(CompError::NoDisplay);
+        }
+        Ok(comp_proto::SelectModeReply {})
+    }
+
+    fn set_scale(&mut self, percent: u32) -> Result<comp_proto::SetScaleReply, CompError> {
+        if !(100..=400).contains(&percent) {
+            return Err(CompError::Unsupported);
+        }
+        self.scale_pct = percent;
+        if let Some(d) = &self.display {
+            for o in &d.outputs {
+                self.core.set_output_scale(o.id, percent);
+            }
+        }
+        self.flush_surface_events();
+        self.flush_outputs();
+        Ok(comp_proto::SetScaleReply {})
+    }
+
     fn set_reduce_transparency(&mut self, enabled: bool) -> Result<SetReduceTransparencyReply, CompError> {
         self.core.set_reduce_transparency(enabled);
         self.flush_outputs();
@@ -1834,6 +1916,9 @@ impl Events for CompositorService {
         }
         if bits & SIG_DISPLAY_GONE != 0 {
             self.handle_display_gone();
+        }
+        if bits & SIG_MODES != 0 {
+            self.refresh_modes();
         }
         if bits & SIG_DISPLAY_CHANGED != 0 {
             self.attach_display();

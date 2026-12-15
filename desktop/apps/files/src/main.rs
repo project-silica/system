@@ -716,7 +716,7 @@ fn vacant(dir: &mut DirClient, name: &str) -> Result<(), &'static str> {
 fn move_entry(src: &mut DirClient, dest: &mut DirClient, name: &str) -> Result<(), &'static str> {
     vacant(dest, name)?;
     let target = dest.restrict(DIR_RW_RIGHTS).map_err(|_| "Destination is read-only")?;
-    src.rename_to(name, target.dir, name).map_err(|_| "Cannot move here. Use Copy across drives.")?;
+    src.move_new(name, target.dir, name).map_err(|_| "Cannot move here. Use Copy across drives.")?;
     dest.sync().map_err(|_| "Move has not synced")?;
     Ok(())
 }

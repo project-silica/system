@@ -224,6 +224,33 @@ impl<H: Host> Server<H> {
         }
     }
 
+    fn move_entry(&mut self, name: &str, to: Handle, new_name: &str, replace: bool) -> Result<(), DirError> {
+        // What the caller passed must be one of this server's own
+        // capabilities, to a directory, that lets its holder add to it.
+        let slot = sys::inspect_slot(slots::SPACE, to.cap().0).ok().flatten().ok_or(DirError::Invalid)?;
+        if slot.ty != ObjectType::Endpoint || slot.object != self.object {
+            return Err(DirError::Invalid);
+        }
+        let target = Who::of(slot.badge);
+        if target.kind != Kind::Directory || target.scopes & dir::scope::CREATE == 0 {
+            return Err(DirError::Invalid);
+        }
+        let from = self.who.id;
+        // This server serializes mutations. No client can insert an entry
+        // between the lookup and rename in this single dispatch.
+        if !replace {
+            match self.host.volume()?.lookup(target.id, new_name).map_err(dir_error) {
+                Ok(_) => return Err(DirError::AlreadyExists),
+                Err(DirError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.host.volume()?.rename(from, name, target.id, new_name, now()).map_err(dir_error)?;
+        self.changed(from);
+        self.changed(target.id);
+        Ok(())
+    }
+
     fn file(&mut self) -> Result<&mut H::Volume, FileError> {
         self.host.volume().map_err(no_file)
     }
@@ -350,21 +377,13 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
     }
 
     fn rename_to(&mut self, name: &str, to: Handle, new_name: &str) -> Result<dir::RenameToReply, DirError> {
-        // What the caller passed must be one of this server's own
-        // capabilities, to a directory, that lets its holder add to it.
-        let slot = sys::inspect_slot(slots::SPACE, to.cap().0).ok().flatten().ok_or(DirError::Invalid)?;
-        if slot.ty != ObjectType::Endpoint || slot.object != self.object {
-            return Err(DirError::Invalid);
-        }
-        let target = Who::of(slot.badge);
-        if target.kind != Kind::Directory || target.scopes & dir::scope::CREATE == 0 {
-            return Err(DirError::Invalid);
-        }
-        let from = self.who.id;
-        self.host.volume()?.rename(from, name, target.id, new_name, now()).map_err(dir_error)?;
-        self.changed(from);
-        self.changed(target.id);
+        self.move_entry(name, to, new_name, true)?;
         Ok(dir::RenameToReply {})
+    }
+
+    fn move_new(&mut self, name: &str, to: Handle, new_name: &str) -> Result<dir::MoveNewReply, DirError> {
+        self.move_entry(name, to, new_name, false)?;
+        Ok(dir::MoveNewReply {})
     }
 
     fn restrict(&mut self, rights: u32) -> Result<dir::RestrictReply<Handle>, DirError> {
