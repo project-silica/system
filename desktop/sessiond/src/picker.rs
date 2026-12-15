@@ -202,6 +202,17 @@ pub fn run_picker_modal(
         return Err(PickerError::Unavailable);
     }
 
+    // Close the trusted modal on every exit, including cancellation and
+    // failed file opens. Releasing the endpoint alone can leave an unfocused
+    // glass surface covering the caller until its next input.
+    struct Modal(Surface);
+    impl Drop for Modal {
+        fn drop(&mut self) {
+            let _ = self.0.activate(silica_sdk::HeaderControl::Close);
+        }
+    }
+    let mut modal = Modal(surface);
+    let surface = &mut modal.0;
     let mut dark = dark_theme;
     let accent = AccentColor::from_u8(accent_idx);
     let mut atlas = GlyphAtlas::new();
@@ -330,7 +341,7 @@ pub fn run_picker_modal(
                 dark = (flags & CONFIGURE_DARK) != 0;
                 dirty = true;
             }
-            if let UiEvent::Key { usage: 0x29, pressed: true, .. } = ev {
+            if let UiEvent::Close | UiEvent::Key { usage: 0x29, pressed: true, .. } = ev {
                 return Err(PickerError::Cancelled);
             }
             if let UiEvent::Key { usage: 0x28, pressed: true, .. } = ev {

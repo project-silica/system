@@ -306,6 +306,18 @@ mod tests {
     }
 
     #[test]
+    fn region_and_zone_both_apply_to_the_desktop_clock() {
+        let mut model = sample_model(false);
+        model.wall_secs = Some(1_704_067_200);
+        model.prefs.locale = "pt-BR".into();
+        model.prefs.timezone = "America/Los_Angeles".into();
+        assert_eq!(model.formatted_clock().2, "31/12/2023");
+        model.prefs.locale = "ja-JP".into();
+        model.prefs.timezone = "UTC".into();
+        assert_eq!(model.formatted_clock().2, "2024/01/01");
+    }
+
+    #[test]
     fn notification_banner_respects_dnd() {
         let mut m = sample_model(false);
         assert!(m.banner_notification().is_some());

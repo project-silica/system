@@ -2,6 +2,7 @@
 use super::*;
 use alloc::vec;
 use silica_protocols::net::tcp::NetConfig;
+use silica_ui::keymap::KeymapId;
 use silica_ui::kit::preferences::OwnedPrefs;
 use silica_ui::tokens::{AccentColor, accent_palette};
 use silica_ui::tz::ZONES;
@@ -87,6 +88,7 @@ impl SettingsApp {
 
     pub(super) fn render_groups(&mut self, c: &mut Canvas<'_>, th: &Theme, view: Rect, scroll: i32, body: u32, groups: &[Group]) {
         let mut y = view.y - scroll + 10;
+        let font = (13 * self.extra.prefs.text_scale_pct.clamp(80, 150) / 100) as u16;
         if self.tab == SettingsTab::Appearance {
             let width = view.w.saturating_sub(44) / 2;
             for (index, dark, label) in [(0, false, "Light"), (1, true, "Dark")] {
@@ -168,17 +170,28 @@ impl SettingsApp {
                 } else {
                     r.w / 2
                 };
-                let max_label = if toggle || accent { r.w - right } else { (r.w / 2).max(110) };
+                let max_label = if matches!(action, Choice::Select(..)) {
+                    r.w.saturating_sub(34)
+                } else if toggle || accent {
+                    r.w - right
+                } else {
+                    (r.w / 2).max(110)
+                };
+                let inset = if matches!(action, Choice::Select(..)) { 18 } else { 2 };
                 draw_text_truncated(
                     c,
                     &mut self.atlas,
-                    r.x + 2,
-                    r.y + 12,
-                    max_label.saturating_sub(6),
+                    r.x + inset,
+                    r.y + (38 - font as i32) / 2,
+                    max_label.saturating_sub(inset as u32 + 4),
                     FontFamily::Sans,
-                    13,
+                    font,
                     Weight::Medium,
-                    if matches!(action, Choice::Apply | Choice::Password | Choice::Report) { th.accent_primary } else { th.text_primary },
+                    if selected || matches!(action, Choice::Apply | Choice::Password | Choice::Report) {
+                        th.accent_primary
+                    } else {
+                        th.text_primary
+                    },
                     label,
                 );
                 if accent {
@@ -213,32 +226,23 @@ impl SettingsApp {
                 } else if selected {
                     draw_svg_icon(c, SvgIcon::Check, Rect::new(r.right() - 22, r.y + 11, 20, 20), th.accent_primary);
                 } else {
-                    let arrow = matches!(
-                        action,
-                        Choice::Layout
-                            | Choice::Locale
-                            | Choice::Size
-                            | Choice::Rate
-                            | Choice::Delay
-                            | Choice::Scale
-                            | Choice::Speed
-                            | Choice::TextScale
-                            | Choice::Report
-                            | Choice::Revoke(_)
-                    );
+                    let arrow = matches!(action, Choice::Options(_) | Choice::Report | Choice::Revoke(_));
                     let end = r.right() - if arrow { 24 } else { 5 };
-                    let (width, _) = measure_text(FontFamily::Sans, 13, Weight::Regular, value);
+                    let (width, _) = measure_text(FontFamily::Sans, font, Weight::Regular, value);
                     let width = width.min((end - r.x - max_label as i32).max(0) as u32);
+                    if edit && self.extra.replace_input {
+                        fill_rounded_rect(c, Rect::new(end - width as i32 - 2, r.y + 8, width + 4, 26), 4., th.accent_tint);
+                    }
                     draw_text_truncated(
                         c,
                         &mut self.atlas,
                         end - width as i32,
-                        r.y + 12,
+                        r.y + (38 - font as i32) / 2,
                         width,
                         FontFamily::Sans,
-                        13,
+                        font,
                         Weight::Regular,
-                        if edit { th.accent_primary } else { th.text_secondary },
+                        if edit && !self.extra.replace_input { th.accent_primary } else { th.text_secondary },
                         value,
                     );
                     if arrow {
@@ -280,19 +284,13 @@ pub(super) enum Choice {
     Mode(bool),
     Accent(u8),
     Picture(usize),
-    Size,
+    Options(Setting),
+    Select(Setting, usize),
     Magnify,
     Hide,
     Motion,
     Transparency,
     Contrast,
-    TextScale,
-    Layout,
-    Locale,
-    Scale,
-    Delay,
-    Rate,
-    Speed,
     Natural,
     Zone(usize),
     Dnd,
@@ -300,6 +298,7 @@ pub(super) enum Choice {
     Edit(usize),
     Dhcp,
     Apply,
+    ResetNetwork,
     Password,
     Report,
     Pin(usize),
@@ -324,12 +323,17 @@ impl NetworkForm {
     pub fn config(&self) -> Option<NetConfig> {
         let ip = |s: &str| s.parse::<core::net::Ipv4Addr>().ok().map(u32::from);
         let [addr, prefix, router, dns] = &self.values;
+        let dns = if dns.is_empty() { 0 } else { ip(dns)? };
+        // A hidden, incomplete static draft must not prevent switching to DHCP.
+        if self.dhcp {
+            return Some(NetConfig { dhcp: true, ipv4: 0, prefix: 0, router: 0, dns });
+        }
         let prefix = prefix.parse::<u8>().ok()?;
         let ipv4 = ip(addr)?;
-        if !self.dhcp && (prefix == 0 || prefix > 32 || ipv4 == 0) {
+        if prefix == 0 || prefix > 32 || ipv4 == 0 {
             return None;
         }
-        Some(NetConfig { dhcp: self.dhcp, ipv4, prefix, router: ip(router)?, dns: if dns.is_empty() { 0 } else { ip(dns)? } })
+        Some(NetConfig { dhcp: self.dhcp, ipv4, prefix, router: if router.is_empty() { 0 } else { ip(router)? }, dns })
     }
 }
 
@@ -346,9 +350,12 @@ pub struct Extras {
     pub field: Option<usize>,
     pub report: bool,
     confirm: Option<u64>,
+    pub(super) expanded: Option<Setting>,
+    replace_input: bool,
 }
 impl Extras {
     pub fn cancel_entry(&mut self) {
+        self.expanded = None;
         self.field = None;
         self.confirm = None;
         for text in &mut self.passwords {
@@ -373,23 +380,102 @@ fn toggle(name: &str, on: bool, action: Choice) -> Row {
 pub(super) fn height(groups: &[Group]) -> u32 {
     groups.iter().map(|g| 55 + g.1.len() as u32 * 42).sum()
 }
-fn cycle(current: &mut String, options: &[&str]) {
-    let i = options.iter().position(|v| v == current).map_or(0, |i| (i + 1) % options.len());
-    *current = options[i].into();
+const REGIONS: [(&str, &str); 8] = [
+    ("en-US", "English (US)"),
+    ("en-GB", "English (UK)"),
+    ("de-DE", "German (Germany)"),
+    ("fr-FR", "French (France)"),
+    ("es-ES", "Spanish (Spain)"),
+    ("pt-BR", "Portuguese (Brazil)"),
+    ("ja-JP", "Japanese (Japan)"),
+    ("ar-SA", "Arabic (Saudi Arabia)"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Setting {
+    Layout,
+    Locale,
+    Size,
+    Scale,
+    TextScale,
+    Rate,
+    Delay,
+    Speed,
 }
-fn step(value: &mut u32, lo: u32, hi: u32, by: u32) {
-    *value = if *value >= hi { lo } else { (*value + by).clamp(lo, hi) };
+impl Setting {
+    fn numbers(self) -> (&'static [u32], &'static str) {
+        match self {
+            Self::Size => (&[32, 40, 48, 56, 64], " px"),
+            Self::Scale => (&[100, 150, 200], "%"),
+            Self::TextScale => (&[80, 90, 100, 110, 120, 130, 140, 150], "%"),
+            Self::Rate => (&[5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60], " Hz"),
+            Self::Delay => (&[200, 300, 400, 500, 600, 700, 800], " ms"),
+            Self::Speed => (&[25, 50, 75, 100, 125, 150, 175, 200, 225, 250], "%"),
+            _ => (&[], ""),
+        }
+    }
+    fn entries(self, p: &OwnedPrefs) -> Vec<(String, bool)> {
+        match self {
+            Self::Layout => KeymapId::ALL.iter().map(|l| (l.label().into(), l.id() == p.keyboard_layout)).collect(),
+            Self::Locale => REGIONS.iter().map(|&(id, name)| (name.into(), id == p.locale)).collect(),
+            _ => {
+                let (values, unit) = self.numbers();
+                let current = match self {
+                    Self::Size => p.dock_size,
+                    Self::Scale => p.scale_pct,
+                    Self::Rate => p.key_repeat_rate_hz,
+                    Self::Speed => p.pointer_speed,
+                    Self::TextScale => p.text_scale_pct,
+                    Self::Delay => p.key_repeat_delay_ms,
+                    _ => return Vec::new(),
+                };
+                values.iter().map(|v| (format!("{v}{unit}"), current == *v)).collect()
+            }
+        }
+    }
+    fn apply(self, index: usize, p: &mut OwnedPrefs) -> Option<()> {
+        match self {
+            Self::Locale => p.locale = REGIONS.get(index)?.0.into(),
+            Self::Layout => p.keyboard_layout = KeymapId::ALL.get(index)?.id().into(),
+            _ => {
+                let value = *self.numbers().0.get(index)?;
+                match self {
+                    Self::Size => p.dock_size = value,
+                    Self::Scale => p.scale_pct = value,
+                    Self::TextScale => p.text_scale_pct = value,
+                    Self::Rate => p.key_repeat_rate_hz = value,
+                    Self::Delay => p.key_repeat_delay_ms = value,
+                    Self::Speed => p.pointer_speed = value,
+                    _ => return None,
+                }
+            }
+        }
+        Some(())
+    }
 }
 
 impl SettingsApp {
     pub(super) fn groups(&self) -> Vec<Group> {
         use Choice::*;
+        use Setting::*;
         use SettingsTab as T;
         let x = &self.extra;
         let p = &x.prefs;
         let sys = &self.snapshot.system;
         let mut groups = Vec::new();
-        let mut group = |title, rows| groups.push(Group(title, rows));
+        let mut group = |title, mut rows: Vec<Row>| {
+            if let Some(setting) = x.expanded
+                && let Some(at) = rows.iter().position(|r| r.2 == Options(setting))
+            {
+                let items = setting
+                    .entries(p)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (label, checked))| row(&label, if checked { "Selected" } else { "" }, Select(setting, index)));
+                rows.splice(at + 1..at + 1, items);
+            }
+            groups.push(Group(title, rows));
+        };
         match self.tab {
             T::Appearance => {
                 group("Colors", vec![row("Accent color", AccentColor::from_u8(p.accent).label(), Accent(p.accent))]);
@@ -410,7 +496,7 @@ impl SettingsApp {
                 group(
                     "Dock",
                     vec![
-                        row("Icon size", format!("{} px", p.dock_size), Size),
+                        row("Icon size", format!("{} px", p.dock_size), Options(Size)),
                         toggle("Magnify on hover", p.dock_magnify, Magnify),
                         toggle("Automatically hide", p.dock_autohide, Hide),
                     ],
@@ -430,14 +516,21 @@ impl SettingsApp {
                     vec![
                         toggle("Reduce transparency", p.reduce_transparency, Transparency),
                         toggle("Increase contrast", p.increase_contrast, Contrast),
-                        row("Text size", format!("{}%", p.text_scale_pct), TextScale),
+                        row("Text size", format!("{}%", p.text_scale_pct), Options(TextScale)),
                     ],
                 );
                 group("Motion", vec![toggle("Reduce motion", p.reduce_motion, Motion)]);
             }
             T::Language => group(
                 "Language & Region",
-                vec![row("Language and region", &p.locale, Locale), row("Keyboard layout", p.keyboard_layout.to_ascii_uppercase(), Layout)],
+                vec![
+                    row(
+                        "Language and region",
+                        REGIONS.iter().find(|(id, _)| *id == p.locale).map_or(p.locale.as_str(), |r| r.1),
+                        Options(Locale),
+                    ),
+                    row("Keyboard layout", KeymapId::from_id(&p.keyboard_layout).label(), Options(Layout)),
+                ],
             ),
             T::Displays => group(
                 "Display settings",
@@ -450,22 +543,22 @@ impl SettingsApp {
                             .map_or_else(|| String::from("No display"), |d| format!("{} × {} · Fixed", d.width, d.height)),
                         Info,
                     ),
-                    row("Preferred scale", format!("{}%", p.scale_pct), Scale),
+                    row("Preferred scale", format!("{}%", p.scale_pct), Options(Scale)),
                 ],
             ),
             T::Input => {
                 group(
                     "Keyboard",
                     vec![
-                        row("Layout", p.keyboard_layout.to_ascii_uppercase(), Layout),
-                        row("Delay until repeat", format!("{} ms", p.key_repeat_delay_ms), Delay),
-                        row("Repeat rate", format!("{} Hz", p.key_repeat_rate_hz), Rate),
+                        row("Layout", KeymapId::from_id(&p.keyboard_layout).label(), Options(Layout)),
+                        row("Delay until repeat", format!("{} ms", p.key_repeat_delay_ms), Options(Delay)),
+                        row("Repeat rate", format!("{} Hz", p.key_repeat_rate_hz), Options(Rate)),
                     ],
                 );
                 group(
                     "Pointer",
                     vec![
-                        row("Tracking speed", format!("{}%", p.pointer_speed), Speed),
+                        row("Tracking speed", format!("{}%", p.pointer_speed), Options(Speed)),
                         toggle("Natural scrolling", p.natural_scroll, Natural),
                     ],
                 );
@@ -476,10 +569,15 @@ impl SettingsApp {
                     let mut rows = vec![toggle("Use DHCP", net.dhcp, Dhcp)];
                     for (i, name) in ["IPv4 address", "Prefix length", "Router", "DNS server"].into_iter().enumerate() {
                         if !net.dhcp || i == 3 {
-                            rows.push(row(name, &net.values[i], Edit(i)))
+                            let value = &net.values[i];
+                            let automatic = i == 3 && (value.is_empty() || value == "0.0.0.0") && x.field != Some(i);
+                            rows.push(row(name, if automatic { "Automatic" } else { value.as_str() }, Edit(i)))
                         }
                     }
-                    rows.push(row("Apply configuration", if net.dirty { "Unsaved" } else { "" }, Apply));
+                    if net.dirty {
+                        rows.push(row("Apply configuration", "Unsaved", Apply));
+                        rows.push(row("Discard changes", "", ResetNetwork));
+                    }
                     group("TCP/IP", rows);
                 }
             }
@@ -578,6 +676,7 @@ impl SettingsApp {
         self.status_note = None;
         let p = &mut x.prefs;
         let mut action = Some(SettingsAction::SavePreferences);
+        let expanded = x.expanded.take();
         match choice {
             Info => action = None,
             Mode(dark) => return self.emit_theme(dark),
@@ -590,19 +689,23 @@ impl SettingsApp {
                     path.clone()
                 }
             }
-            Size => step(&mut p.dock_size, 32, 64, 8),
+            Options(s) => {
+                if expanded != Some(s) {
+                    x.expanded = Some(s);
+                }
+                action = None;
+            }
+            Select(s, index) => {
+                if expanded != Some(s) || s.apply(index, p).is_none() {
+                    return EventOutcome::default();
+                }
+                self.focused_control = Some(ControlTarget::Choice(Options(s)));
+            }
             Magnify => p.dock_magnify = !p.dock_magnify,
             Hide => p.dock_autohide = !p.dock_autohide,
             Motion => p.reduce_motion = !p.reduce_motion,
             Transparency => p.reduce_transparency = !p.reduce_transparency,
             Contrast => p.increase_contrast = !p.increase_contrast,
-            TextScale => step(&mut p.text_scale_pct, 100, 150, 10),
-            Scale => step(&mut p.scale_pct, 100, 200, 50),
-            Layout => cycle(&mut p.keyboard_layout, &["us", "uk", "de", "fr", "es", "jp", "ar"]),
-            Locale => cycle(&mut p.locale, &["en-US", "en-GB", "de-DE", "fr-FR", "es-ES", "pt-BR", "ja-JP", "ar-SA"]),
-            Delay => step(&mut p.key_repeat_delay_ms, 200, 800, 100),
-            Rate => step(&mut p.key_repeat_rate_hz, 10, 50, 5),
-            Speed => step(&mut p.pointer_speed, 50, 200, 25),
             Natural => p.natural_scroll = !p.natural_scroll,
             Zone(i) => p.timezone = ZONES[i].id.into(),
             Dnd => p.dnd = !p.dnd,
@@ -612,9 +715,14 @@ impl SettingsApp {
             }
             Edit(i) => {
                 x.field = Some(i);
+                x.replace_input = i < 4;
                 action = None
             }
             Apply => action = Some(SettingsAction::SaveNetwork),
+            ResetNetwork => {
+                x.network.dirty = false;
+                action = Some(SettingsAction::ResetNetwork);
+            }
             Dhcp => {
                 x.network.dhcp = !x.network.dhcp;
                 x.network.dirty = true;
@@ -645,23 +753,31 @@ impl SettingsApp {
         }
         EventOutcome { needs_redraw: true, action }
     }
-    pub(super) fn edit_field(&mut self, usage: u16, ch: u32) -> EventOutcome {
+    pub(super) fn edit_field(&mut self, usage: u16, ch: u32, mods: u8) -> EventOutcome {
         let i = self.extra.field.unwrap();
         if matches!(usage, wkey::ENTER | wkey::TAB | 0x29) {
             self.extra.field = None;
             if usage == wkey::TAB {
-                self.step_focus(1);
+                self.step_focus(if mods & MOD_SHIFT != 0 { -1 } else { 1 });
                 if let Some(ControlTarget::Choice(Choice::Edit(j))) = self.focused_control {
+                    self.extra.replace_input = j < 4;
                     self.extra.field = Some(j)
                 }
             }
         } else {
+            if usage != 0x2a && (char::from_u32(ch).is_none_or(|c| c.is_control() || (i < 4 && !c.is_ascii_digit() && c != '.'))) {
+                return EventOutcome::default();
+            }
             let field = if i < 4 {
                 self.extra.network.dirty = true;
                 &mut self.extra.network.values[i]
             } else {
                 &mut self.extra.passwords[i - 4]
             };
+            if self.extra.replace_input {
+                field.clear();
+                self.extra.replace_input = false;
+            }
             if usage == 0x2a {
                 field.pop();
             } else if let Some(c) = char::from_u32(ch)
@@ -673,5 +789,39 @@ impl SettingsApp {
             }
         }
         EventOutcome { needs_redraw: true, action: None }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn picker_commits_only_a_selected_value() {
+        let mut app = SettingsApp::new(false, 820, 620);
+        app.set_tab(SettingsTab::Displays);
+        assert_eq!(app.choose(Choice::Options(Setting::Scale)).action, None);
+        assert_eq!(app.extra.prefs.scale_pct, 100);
+        assert_eq!(app.choose(Choice::Select(Setting::Scale, 1)).action, Some(SettingsAction::SavePreferences));
+        assert_eq!(app.extra.prefs.scale_pct, 150);
+        assert_eq!(app.choose(Choice::Select(Setting::Scale, 2)).action, None);
+        assert_eq!(app.extra.prefs.scale_pct, 150);
+        app.choose(Choice::Options(Setting::Layout));
+        app.set_tab(SettingsTab::Network);
+        assert!(app.extra.expanded.is_none());
+    }
+    #[test]
+    fn static_drafts_do_not_block_dhcp_and_dns_is_independent() {
+        let mut net = NetworkForm { values: ["10.1.2.3".into(), "24".into(), "".into(), "9.9.9.9".into()], ..Default::default() };
+        let cfg = net.config().unwrap();
+        assert_eq!(cfg.ipv4, 0x0a010203);
+        assert_eq!(cfg.router, 0);
+        net.values[0] = "10.".into();
+        assert!(net.config().is_none());
+        net.dhcp = true;
+        let cfg = net.config().unwrap();
+        assert_eq!(cfg.dns, 0x09090909);
+        assert!(cfg.dhcp);
+        net.values[3] = "1.1.1.256".into();
+        assert!(net.config().is_none());
     }
 }

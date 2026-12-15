@@ -360,6 +360,7 @@ impl Default for SettingsSnapshot {
 pub enum SettingsAction {
     SavePreferences,
     SaveNetwork,
+    ResetNetwork,
     ChangePassphrase,
     Revoke(u64),
     Dismiss(u64),
@@ -769,7 +770,7 @@ impl SettingsApp {
             UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y),
             UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => self.handle_pointer_down(x, y),
             UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => self.handle_pointer_up(x, y),
-            UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
+            UiEvent::PointerWheel { dy, .. } => self.handle_wheel(if self.extra.prefs.natural_scroll { dy.saturating_neg() } else { dy }),
             UiEvent::PointerLeave => self.handle_pointer_leave(),
             UiEvent::Configure { width, height, flags, .. } => {
                 let mut dirty = false;
@@ -833,8 +834,11 @@ impl SettingsApp {
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
+        if usage == 0x29 && self.extra.expanded.take().is_some() {
+            return EventOutcome { needs_redraw: true, action: None };
+        }
         if self.extra.field.is_some() && !ctrl {
-            return self.edit_field(usage, ch);
+            return self.edit_field(usage, ch, mods);
         }
         // Ctrl+Tab / Ctrl+Shift+Tab switches categories from anywhere.
         if usage == wkey::TAB && ctrl {
@@ -1453,7 +1457,15 @@ impl SettingsApp {
         if buf.len() < (w as usize).saturating_mul(h as usize) {
             return;
         }
-        let th = &glass::palette(&Theme::with_accent(self.theme_kind(), silica_ui::tokens::AccentColor::from_u8(self.extra.prefs.accent)));
+        let mut colors =
+            glass::palette(&Theme::with_accent(self.theme_kind(), silica_ui::tokens::AccentColor::from_u8(self.extra.prefs.accent)));
+        if self.extra.prefs.increase_contrast {
+            colors.text_secondary = colors.text_primary;
+            colors.text_muted = colors.text_primary;
+            colors.divider_hairline = colors.text_primary.with_alpha(75);
+            colors.glass_border = colors.text_primary.with_alpha(105);
+        }
+        let th = &colors;
         let viewport = Rect::new(0, 0, w, h);
 
         self.choices.clear();
