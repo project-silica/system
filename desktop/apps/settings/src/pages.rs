@@ -47,7 +47,8 @@ impl SettingsApp {
         let bar = Rect::new(0, y, w, 62);
         let list = tree.push(A11yNode::new(0, Role::TabList, "Settings categories", "", bar));
         let step = (w - 12) / 8;
-        for t in SettingsTab::ALL {
+        hits.tabs.resize(SettingsTab::ALL.len(), Rect::EMPTY);
+        for t in SettingsTab::SIDEBAR {
             let pos = position(t);
             let r = Rect::new(6 + (pos % 8) * step as i32, y + pos / 8 * 30, step, 30);
             let active = t == self.tab;
@@ -68,7 +69,7 @@ impl SettingsApp {
                     .with_state(if active { STATE_SELECTED } else { 0 })
                     .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
             );
-            hits.tabs.push(r);
+            hits.tabs[t.index()] = r;
         }
     }
 
