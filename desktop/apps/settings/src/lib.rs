@@ -360,6 +360,7 @@ impl Default for SettingsSnapshot {
 pub enum SettingsAction {
     SavePreferences,
     SaveNetwork,
+    ResetNetwork,
     ChangePassphrase,
     Revoke(u64),
     Dismiss(u64),
@@ -769,7 +770,7 @@ impl SettingsApp {
             UiEvent::PointerMove { x, y, .. } => self.handle_pointer_move(x, y),
             UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => self.handle_pointer_down(x, y),
             UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => self.handle_pointer_up(x, y),
-            UiEvent::PointerWheel { dy, .. } => self.handle_wheel(dy),
+            UiEvent::PointerWheel { dy, .. } => self.handle_wheel(if self.extra.prefs.natural_scroll { dy.saturating_neg() } else { dy }),
             UiEvent::PointerLeave => self.handle_pointer_leave(),
             UiEvent::Configure { width, height, flags, .. } => {
                 let mut dirty = false;
@@ -833,8 +834,11 @@ impl SettingsApp {
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
 
+        if usage == 0x29 && self.extra.expanded.take().is_some() {
+            return EventOutcome { needs_redraw: true, action: None };
+        }
         if self.extra.field.is_some() && !ctrl {
-            return self.edit_field(usage, ch);
+            return self.edit_field(usage, ch, mods);
         }
         // Ctrl+Tab / Ctrl+Shift+Tab switches categories from anywhere.
         if usage == wkey::TAB && ctrl {
@@ -1453,7 +1457,15 @@ impl SettingsApp {
         if buf.len() < (w as usize).saturating_mul(h as usize) {
             return;
         }
-        let th = &glass::palette(&Theme::with_accent(self.theme_kind(), silica_ui::tokens::AccentColor::from_u8(self.extra.prefs.accent)));
+        let mut colors =
+            glass::palette(&Theme::with_accent(self.theme_kind(), silica_ui::tokens::AccentColor::from_u8(self.extra.prefs.accent)));
+        if self.extra.prefs.increase_contrast {
+            colors.text_secondary = colors.text_primary;
+            colors.text_muted = colors.text_primary;
+            colors.divider_hairline = colors.text_primary.with_alpha(75);
+            colors.glass_border = colors.text_primary.with_alpha(105);
+        }
+        let th = &colors;
         let viewport = Rect::new(0, 0, w, h);
 
         self.choices.clear();
@@ -1512,13 +1524,11 @@ impl SettingsApp {
         }
         self.reparent_header_a11y(win_id, &hdr_a11y, hdr_hits.a11y);
 
-        for (idx, &tr) in hdr_hits.tabs.iter().enumerate() {
-            if let Some(tab) = SettingsTab::from_index(idx) {
-                let target = ControlTarget::Tab(tab);
-                self.focus_order.push(target);
-                if self.focused_control == Some(target) {
-                    draw_focus_ring(&mut canvas, tr, th);
-                }
+        for tab in SettingsTab::SIDEBAR {
+            let target = ControlTarget::Tab(tab);
+            self.focus_order.push(target);
+            if self.focused_control == Some(target) {
+                draw_focus_ring(&mut canvas, hdr_hits.tabs[tab.index()], th);
             }
         }
         self.header_hits = hdr_hits;
@@ -1620,7 +1630,9 @@ impl SettingsApp {
         let cols = if rail.h < 490 { 2 } else { 1 };
         let step = ((rail.h as i32 - y - 10) / ((15 + cols - 1) / cols)).min(40);
         let cell_w = (rail.w as i32 - 19) / cols;
-        for tab in SettingsTab::ALL {
+        // Hit rectangles retain stable category IDs. The tree follows the visible rows.
+        hits.tabs.resize(SettingsTab::ALL.len(), Rect::EMPTY);
+        for tab in SettingsTab::SIDEBAR {
             let pos = pages::position(tab);
             let row_y = y + pos / cols * step;
             let r = Rect::new(12 + pos % cols * cell_w, row_y, cell_w as u32 - 1, (step - 2) as u32);
@@ -1646,7 +1658,7 @@ impl SettingsApp {
                     .with_state(if selected { STATE_SELECTED } else { 0 })
                     .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
             );
-            hits.tabs.push(r);
+            hits.tabs[tab.index()] = r;
         }
     }
 
@@ -1718,7 +1730,7 @@ impl SettingsApp {
                 (Some(WindowHeaderButton::Expand), _) => Some(ControlTarget::WindowExpand),
                 (Some(WindowHeaderButton::Close), _) => Some(ControlTarget::WindowClose),
                 (None, Role::Tab) => {
-                    let t = SettingsTab::from_index(tab_idx).map(ControlTarget::Tab);
+                    let t = SettingsTab::SIDEBAR.get(tab_idx).copied().map(ControlTarget::Tab);
                     tab_idx += 1;
                     t
                 }
@@ -3481,6 +3493,11 @@ mod tests {
                 app.render(&mut buf);
                 verify_full_a11y_tree(&app);
                 assert_eq!(app.header_hits.tabs.len(), SettingsTab::ALL.len());
+                let mut tabs = app.a11y_tree().nodes().iter().filter(|n| n.role == Role::Tab);
+                for (i, category) in SettingsTab::SIDEBAR.into_iter().enumerate() {
+                    assert_eq!(app.focus_order[i], ControlTarget::Tab(category));
+                    assert_eq!(tabs.next().unwrap().name, category.label());
+                }
                 let r = app.header_hits.tabs[tab.index()];
                 if sidebar {
                     assert!(r.right() <= app.body_rect.x);

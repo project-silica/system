@@ -118,7 +118,8 @@ pub enum FilesCommand {
     OpenDir(String),
     /// Ascend to parent directory.
     NavigateUp,
-    /// Load file `name` from the active directory into the built-in editor.
+    Ancestor(usize),
+    /// Delegate a read grant to the registered document handler.
     LoadFile(String),
     OpenText(String),
     NewText,
@@ -136,7 +137,7 @@ pub enum FilesCommand {
     },
     /// Create a new subdirectory in the active directory and sync.
     CreateDir(String),
-    /// Delete a file or empty directory in the active directory and sync.
+    /// Move the selection to Trash or restore it to Home.
     DeleteEntry(String),
     /// Store UTF-8 text into the focus-gated desktop clipboard (`surface.clipboard_set`).
     ClipboardSet(String),
@@ -1028,6 +1029,7 @@ impl FilesState {
     pub fn set_revoked(&mut self, revoked: bool) {
         self.revoked = revoked;
         if revoked {
+            self.browser.sheet = None;
             self.volume_mounted = false;
             self.volume_read_only = true;
             self.volume_label = String::from("Access Revoked");
@@ -1095,6 +1097,13 @@ impl FilesState {
 
     /// Paste UTF-8 text received from `surface.clipboard_get()` into the editor.
     pub fn paste_text(&mut self, text: &str) -> bool {
+        if self.mode == ViewMode::Table && (self.browser.search.focused || self.browser.rename.is_some()) {
+            let changed = self.browser.input().insert_text(text);
+            if changed && self.browser.rename.is_none() {
+                self.filter();
+            }
+            return changed;
+        }
         if self.mode != ViewMode::Editor || !self.editor.is_writable() {
             return false;
         }
@@ -1238,11 +1247,17 @@ impl FilesState {
                         enabled: has_row && !self.revoked,
                         separator_after: false
                     },
-                    ContextMenuItem { id: TEXT, label: "Open with Text", shortcut: "", enabled: file, separator_after: false },
+                    ContextMenuItem { id: OPEN_WITH, label: "Open With…", shortcut: "Ctrl+O", enabled: file, separator_after: false },
                     ContextMenuItem { id: PREVIEW, label: "Quick Preview", shortcut: "Space", enabled: file, separator_after: false },
                     ContextMenuItem { id: INFO, label: "Get Info", shortcut: "Ctrl+I", enabled: has_row, separator_after: true },
                     ContextMenuItem { id: RENAME, label: "Rename", shortcut: "F2", enabled: has_row && can_write, separator_after: false },
-                    ContextMenuItem { id: CTX_COPY, label: "Copy", shortcut: "Ctrl+C", enabled: file, separator_after: false },
+                    ContextMenuItem {
+                        id: CTX_COPY,
+                        label: "Copy",
+                        shortcut: "Ctrl+C",
+                        enabled: has_row && !self.drives_root(),
+                        separator_after: false
+                    },
                     ContextMenuItem {
                         id: CTX_CUT,
                         label: "Cut",
@@ -1347,6 +1362,9 @@ impl FilesState {
 
     /// Handle one decoded [`UiEvent`] at monotonic timestamp `now_ns` (enables accurate 400 ms double-click).
     pub fn handle_event_at(&mut self, ev: UiEvent, now_ns: u64) -> (bool, FilesCommand) {
+        if self.browser.sheet.is_some() {
+            return self.sheet_event(ev);
+        }
         match ev {
             UiEvent::Key { usage, pressed: true, mods, ch, .. } => self.handle_key(usage, mods, ch),
             UiEvent::Text { .. } => {
@@ -1456,7 +1474,7 @@ impl FilesState {
 
         if self.mode == ViewMode::Table
             && !alt_or_super
-            && let Some(result) = self.browser_key(usage, ch, ctrl)
+            && let Some(result) = self.browser_key(usage, ch, mods)
         {
             return result;
         }
@@ -1869,9 +1887,21 @@ impl FilesState {
         }
 
         if let Some(&(_, id)) = self.browser.tools.iter().find(|(r, _)| r.contains(x, y)) {
+            if id == SEARCH || id == RENAME {
+                let inner = self.browser.input_rect;
+                let action = self.browser_action(id);
+                self.browser.input().pointer_down(
+                    x,
+                    y,
+                    Rect::new(inner.x - silica_ui::widgets::TextInputState::TEXT_PAD_X, inner.y, inner.w + 16, inner.h),
+                    now_ns,
+                    mods,
+                );
+                return action;
+            }
             return self.browser_action(id);
         }
-        self.browser.focus = false;
+        self.browser.search.focused = false;
         self.browser.rename = None;
         self.status_notice = None;
         // Window header buttons (press-capture-release-inside)
@@ -2280,6 +2310,9 @@ impl FilesState {
             }
         }
 
+        if self.browser.sheet.is_some() {
+            self.render_sheet(canvas, atlas, th, a11y);
+        }
         // 3. Context menu overlay on top of everything when open.
         if self.context_menu.open {
             let items = self.build_context_menu_items();
@@ -2438,6 +2471,10 @@ impl FilesState {
             th.accent_primary,
         );
         let crumb_max_w = (right_x - crumb_x - 4).max(24) as u32;
+        if self.mode == ViewMode::Table {
+            self.path_bar(canvas, atlas, th, Rect::new(crumb_x, rect.y + 4, crumb_max_w, rect.h.saturating_sub(8)), tb_id, a11y);
+            return;
+        }
         let (_, lh) = measure_text(FontFamily::Sans, 14, Weight::Medium, crumb);
         let crumb_y = rect.y + ((rect.h as i32 - lh as i32) / 2);
         draw_text_truncated(canvas, atlas, crumb_x, crumb_y, crumb_max_w, FontFamily::Sans, 14, Weight::Medium, th.text_primary, crumb);
@@ -3060,6 +3097,58 @@ mod tests {
         for p in parents {
             verify_no_sibling_overlap(tree, p).expect("zero sibling overlap for every parent");
         }
+    }
+
+    #[test]
+    fn sheets_are_modal_and_keep_the_chosen_name() {
+        for (w, h) in [(320, 240), (860, 560)] {
+            let mut s = FilesState::new();
+            s.set_entries(sample_entries(), true, false, "Home");
+            s.selected_row = 2;
+            let mut buf = vec![0; (w * h) as usize];
+            let mut atlas = GlyphAtlas::new();
+            let mut tree = A11yTree::new();
+            let key = |usage| UiEvent::Key { usage, mods: 0, pressed: true, ch: 0, repeat: false };
+            for id in [INFO, OPEN_WITH] {
+                s.browser_action(id);
+                s.render(&mut Canvas::new(&mut buf, w, h, w), &mut atlas, ThemeKind::DarkPrism, true, &mut tree);
+                verify_entire_a11y_tree(&tree, Rect::new(0, 0, w, h));
+                assert_eq!(tree.nodes()[0].value, "notes.txt");
+                assert_eq!(s.handle_event(key(KEY_DELETE)).1, FilesCommand::None);
+                if id == INFO {
+                    assert!(tree.nodes().iter().any(|n| n.name == "Size" && n.value == "128 bytes"));
+                    s.handle_event(key(KEY_ESC));
+                } else {
+                    s.handle_event(key(KEY_DOWN));
+                    assert_eq!(s.handle_event(key(KEY_ENTER)).1, FilesCommand::OpenText("notes.txt".into()));
+                }
+                assert!(s.browser.sheet.is_none());
+            }
+        }
+    }
+    #[test]
+    fn path_actions_and_copy_use_the_selected_entry() {
+        let mut s = FilesState::new();
+        s.push_dir("Projects");
+        s.push_dir("Drafts");
+        s.set_entries(sample_entries(), true, false, "Home");
+        assert_eq!(s.browser_action(CTX_COPY).1, FilesCommand::Transfer("architecture".into(), false));
+        let mut buf = vec![0; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        let mut tree = A11yTree::new();
+        s.render(
+            &mut Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH),
+            &mut GlyphAtlas::new(),
+            ThemeKind::DaylightQuartz,
+            true,
+            &mut tree,
+        );
+        verify_entire_a11y_tree(&tree, Rect::new(0, 0, DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        let id = tree.nodes().iter().find(|n| n.role == Role::Button && n.name == "Projects").unwrap().id;
+        assert_eq!(s.perform_a11y_action(&mut tree, id, Action::Activate).unwrap().1, FilesCommand::Ancestor(1));
+        s.selected_row = 2;
+        s.browser_action(RENAME);
+        s.paste_text("report");
+        assert_eq!(s.handle_key(KEY_ENTER, 0, 0).1, FilesCommand::Rename("notes.txt".into(), "report.txt".into()));
     }
 
     #[test]

@@ -202,6 +202,17 @@ pub fn run_picker_modal(
         return Err(PickerError::Unavailable);
     }
 
+    // Close the trusted modal on every exit, including cancellation and
+    // failed file opens. Releasing the endpoint alone can leave an unfocused
+    // glass surface covering the caller until its next input.
+    struct Modal(Surface);
+    impl Drop for Modal {
+        fn drop(&mut self) {
+            let _ = self.0.activate(silica_sdk::HeaderControl::Close);
+        }
+    }
+    let mut modal = Modal(surface);
+    let surface = &mut modal.0;
     let mut dark = dark_theme;
     let accent = AccentColor::from_u8(accent_idx);
     let mut atlas = GlyphAtlas::new();
@@ -210,6 +221,9 @@ pub fn run_picker_modal(
     let mut path: Vec<String> = Vec::new();
     let mut entries =
         open_subdir(home_handle.cap(), &path, false, call_limit).map(|h| list_entries(h, &filters, call_limit)).unwrap_or_default();
+    let table_id = "picker_table".into();
+    let name_id = "picker_name".into();
+    runtime.set_focused(Some(if is_save { name_id } else { table_id }));
     let mut selected: Vec<usize> = Vec::new();
     let mut status_msg = String::new();
 
@@ -250,7 +264,7 @@ pub fn run_picker_modal(
                             icon: Some(if r.is_dir { SvgIcon::Files } else { SvgIcon::Text }),
                             cells: vec![name_cell, size_cell],
                             on_select: Some(PickerMsg::SelectRow(idx)),
-                            on_activate: Some(PickerMsg::SelectRow(idx)),
+                            on_activate: Some(PickerMsg::Confirm),
                         }
                     })
                     .collect();
@@ -268,7 +282,10 @@ pub fn run_picker_modal(
             } else {
                 footer_children.push(spacer("picker_fsp"));
             }
-            let can_confirm = if is_save {
+            let folder = selected.first().and_then(|&i| entries.get(i)).is_some_and(|e| e.is_dir);
+            let can_confirm = if folder {
+                true
+            } else if is_save {
                 valid_filename(filename_input)
             } else {
                 !selected.is_empty() && selected.iter().all(|&i| entries.get(i).is_some_and(|e| !e.is_dir))
@@ -276,7 +293,7 @@ pub fn run_picker_modal(
             footer_children.push(button("picker_cancel", "Cancel", ButtonVariant::Secondary, Some(PickerMsg::Cancel)));
             footer_children.push(button(
                 "picker_confirm",
-                if is_save { "Save" } else { "Open" },
+                if is_save && !folder { "Save" } else { "Open" },
                 ButtonVariant::Primary,
                 can_confirm.then_some(PickerMsg::Confirm),
             ));
@@ -293,7 +310,7 @@ pub fn run_picker_modal(
 
     loop {
         let th = glass::palette(&Theme::with_accent(if dark { ThemeKind::DARK } else { ThemeKind::LIGHT }, accent));
-        let root = build_tree(&path, &entries, &selected, &filename_input, &status_msg);
+        let mut root = build_tree(&path, &entries, &selected, &filename_input, &status_msg);
         if dirty {
             if let Some(mut canvas) = surface.scaled_canvas() {
                 let damage = runtime.render(&mut canvas, &mut atlas, &th, false, title, true, &root);
@@ -330,11 +347,16 @@ pub fn run_picker_modal(
                 dark = (flags & CONFIGURE_DARK) != 0;
                 dirty = true;
             }
-            if let UiEvent::Key { usage: 0x29, pressed: true, .. } = ev {
+            if let UiEvent::Close | UiEvent::Key { usage: 0x29, pressed: true, .. } = ev {
                 return Err(PickerError::Cancelled);
             }
-            if let UiEvent::Key { usage: 0x28, pressed: true, .. } = ev {
-                do_confirm = true;
+            // Process a burst of keys against the latest selection.
+            if dirty {
+                root = build_tree(&path, &entries, &selected, &filename_input, &status_msg);
+            }
+            let navigating = matches!(ev, UiEvent::Key { usage: 0x51 | 0x52, pressed: true, .. });
+            if navigating && !entries.is_empty() {
+                runtime.set_focused(Some(table_id));
             }
             tick_ns = tick_ns.saturating_add(50_000_000);
             let out = runtime.handle_event(ev, &root, tick_ns, || None);
@@ -348,6 +370,7 @@ pub fn run_picker_modal(
                     PickerMsg::Up => {
                         if path.pop().is_some() {
                             selected.clear();
+                            runtime.set_scroll_offset(table_id, 0);
                             entries = open_subdir(home_handle.cap(), &path, false, call_limit)
                                 .map(|h| list_entries(h, &filters, call_limit))
                                 .unwrap_or_default();
@@ -355,24 +378,24 @@ pub fn run_picker_modal(
                         }
                     }
                     PickerMsg::NameChanged(text) => {
+                        selected.clear();
                         filename_input = text;
                         dirty = true;
                     }
                     PickerMsg::SelectRow(idx) => {
                         if let Some(row) = entries.get(idx).cloned() {
-                            if row.is_dir {
-                                path.push(row.name);
-                                selected.clear();
-                                entries = open_subdir(home_handle.cap(), &path, false, call_limit)
-                                    .map(|h| list_entries(h, &filters, call_limit))
-                                    .unwrap_or_default();
-                                dirty = true;
-                            } else if is_save {
+                            if navigating && let Some(layout) = runtime.layout().find(table_id) {
+                                // The table uses a 30 px header and 36 px rows.
+                                let height = layout.content_rect.h.saturating_sub(30);
+                                let top = idx as u32 * 36;
+                                let offset = runtime.scroll_offset(table_id).min(top).max((top + 36).saturating_sub(height));
+                                runtime.set_scroll_offset(table_id, offset);
+                            }
+                            if is_save && !row.is_dir {
                                 filename_input = row.name;
-                                selected.clear();
-                                selected.push(idx);
-                                dirty = true;
-                            } else if is_multi {
+                            }
+                            if is_multi && !navigating && !row.is_dir {
+                                selected.retain(|&i| !entries[i].is_dir);
                                 if let Some(pos) = selected.iter().position(|&s| s == idx) {
                                     selected.remove(pos);
                                 } else if selected.len() < 4 {
@@ -388,9 +411,23 @@ pub fn run_picker_modal(
                     }
                 }
             }
+            if do_confirm {
+                break;
+            }
         }
 
         if do_confirm {
+            if let Some(folder) = selected.first().and_then(|&i| entries.get(i)).filter(|e| e.is_dir) {
+                path.push(folder.name.clone());
+                selected.clear();
+                runtime.set_scroll_offset(table_id, 0);
+                entries = open_subdir(home_handle.cap(), &path, false, call_limit)
+                    .map(|h| list_entries(h, &filters, call_limit))
+                    .unwrap_or_default();
+                runtime.set_focused(Some(if is_save { name_id } else { table_id }));
+                dirty = true;
+                continue;
+            }
             if is_save {
                 if !valid_filename(&filename_input) {
                     status_msg = String::from("Enter a valid file name");

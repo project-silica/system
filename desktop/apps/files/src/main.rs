@@ -79,7 +79,9 @@ fn format_is_readonly(fmt: Format) -> bool {
 
 /// Live Files desktop application runtime.
 struct FilesApp {
-    transfer: Option<(DirClient, String, bool)>,
+    transfer: Option<Transfer>,
+    drives: Vec<(String, u32, bool, Format)>,
+    drive: Option<(u32, bool)>,
     volumes: VolumesClient,
     surface: Surface,
     dir_stack: Vec<DirClient>,
@@ -104,6 +106,8 @@ impl FilesApp {
         surface.set_initial_dark_theme(initial_dark);
         Self {
             transfer: None,
+            drives: Vec::new(),
+            drive: None,
             volumes: VolumesClient::from(Channel::new(VOLUMES)),
             surface,
             dir_stack: Vec::new(),
@@ -156,6 +160,8 @@ impl FilesApp {
     fn mount_tab_volume(&mut self, tab_idx: usize) {
         self.dir_stack.clear();
         self.state.clear_path();
+        self.drives.clear();
+        self.drive = None;
         if self.state.is_revoked() {
             return;
         }
@@ -224,48 +230,31 @@ impl FilesApp {
             return;
         }
 
-        let listed: Vec<(u32, bool, VolState, Format)> = match self.volumes.list() {
-            Ok(rep) => rep.volumes.iter().map(|v| (v.device, v.whole, v.state, v.format)).collect(),
-            Err(CallError::Transport(TransportError::Revoked)) => {
-                self.on_revoked();
-                return;
+        // Volumes lists foreign filesystems. Keep the UI at the picker until
+        // the user chooses a specific disk or partition.
+        self.dir_read_only = true;
+        self.dir_volume_label = "External drives".into();
+        let mut rows = Vec::new();
+        match self.volumes.list() {
+            Ok(rep) => {
+                for v in rep.volumes.iter().filter(|v| matches!(v.state, VolState::Mounted | VolState::Mounting)) {
+                    let kind = if v.whole { "Disk" } else { "Partition" };
+                    let name = format!("{kind} {}", v.device);
+                    let label =
+                        if v.state == VolState::Mounting { "Connecting…" } else { format_label(v.format, format_is_readonly(v.format)) };
+                    rows.push(FileEntry::new(&name, true, 0, label));
+                    self.drives.push((name, v.device, v.whole, v.format));
+                }
             }
             Err(_) => {
-                self.dir_read_only = true;
-                self.dir_volume_label =
-                    if tab_idx == 5 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
-                self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
-                return;
+                self.state.set_notice(Some("Unable to list external drives".into()));
             }
-        };
-
-        let candidates: Vec<(u32, bool, VolState, Format)> =
-            listed.into_iter().filter(|(_, _, st, _)| matches!(st, VolState::Mounted | VolState::Mounting)).collect();
-
-        if candidates.is_empty() {
-            self.dir_read_only = true;
-            self.dir_volume_label =
-                if tab_idx == 5 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
-            self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
-            return;
         }
+        self.state.set_entries(rows, !self.drives.is_empty(), true, self.dir_volume_label.clone());
+    }
 
-        let chosen = match tab_idx {
-            // USB Drive tab: ONLY match removable FAT/exFAT or a secondary mounted volume.
-            // NEVER silently fall back to candidates.first() (Home Vault)!
-            5 => candidates.iter().find(|(_, _, _, fmt)| matches!(fmt, Format::Fat | Format::Exfat)).or_else(|| candidates.get(1)).copied(),
-            // Home Vault & Documents tabs: prefer primary writable volume.
-            _ => candidates.iter().find(|(_, _, _, fmt)| !format_is_readonly(*fmt)).or_else(|| candidates.first()).copied(),
-        };
-
-        let Some((device, whole, _, fmt)) = chosen else {
-            self.dir_read_only = true;
-            self.dir_volume_label =
-                if tab_idx == 5 { String::from("No USB drive connected") } else { String::from("No mounted data volume") };
-            self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
-            return;
-        };
-
+    fn open_drive(&mut self, name: &str) {
+        let Some(&(_, device, whole, fmt)) = self.drives.iter().find(|(n, ..)| n == name) else { return };
         let mut read_only = format_is_readonly(fmt);
         let req_rights = if read_only { DIR_RO_RIGHTS } else { DIR_RW_RIGHTS };
         let opened = match self.volumes.open(device, whole, req_rights) {
@@ -289,12 +278,11 @@ impl FilesApp {
         };
 
         let Ok(root_handle) = opened else {
-            self.dir_read_only = true;
-            self.dir_volume_label = String::from("No mounted data volume");
-            self.state.set_entries(Vec::new(), false, true, self.dir_volume_label.clone());
+            self.state.set_notice(Some(format!("Could not open {name}")));
             return;
         };
-
+        self.drive = Some((device, whole));
+        self.state.push_dir(name);
         let root_dir = DirClient::from(Channel::owned(root_handle));
         self.dir_read_only = read_only;
         self.dir_volume_label = String::from(format_label(fmt, read_only));
@@ -354,6 +342,9 @@ impl FilesApp {
 
     /// Descend into subdirectory `name` on the active volume.
     fn open_subdir(&mut self, name: &str) {
+        if self.state.active_tab() == 5 && self.drive.is_none() && !self.state.is_revoked() {
+            return self.open_drive(name);
+        }
         if self.state.is_revoked() {
             return;
         }
@@ -377,12 +368,20 @@ impl FilesApp {
     }
 
     /// Return to the parent directory on the active volume.
-    fn navigate_up(&mut self) {
-        if self.dir_stack.len() > 1 {
-            self.dir_stack.pop();
-            self.state.pop_dir();
-            self.refresh_active_dir();
+    fn ancestor(&mut self, depth: usize) {
+        let current = self.state.path_segments().len();
+        if depth >= current {
+            return;
         }
+        for _ in depth..current {
+            self.state.pop_dir();
+        }
+        if self.state.active_tab() == 5 && depth == 0 {
+            self.mount_tab_volume(5);
+            return;
+        }
+        self.dir_stack.truncate(depth + usize::from(self.state.active_tab() != 5));
+        self.refresh_active_dir();
     }
 
     /// Create a new subdirectory `name` and durably sync the parent directory.
@@ -448,14 +447,18 @@ impl FilesApp {
             FilesCommand::Transfer(name, cut) => {
                 let source = dest.restrict(if cut { DIR_RW_RIGHTS } else { DIR_RO_RIGHTS }).map_err(|_| DENIED)?;
                 self.state.set_notice(Some(format!("Paste elsewhere to {} {name}", if cut { "move" } else { "copy" })));
-                self.transfer = Some((DirClient::from(Channel::owned(source.dir)), name, cut));
+                let folder = self.state.entries().iter().any(|e| e.name == name && e.is_dir);
+                self.transfer =
+                    Some(Transfer { source: DirClient::from(Channel::owned(source.dir)), name, cut, folder, drive: self.drive });
                 return Ok(());
             }
             FilesCommand::Paste => {
-                let (src, name, cut) = self.transfer.as_mut().ok_or("Copy or cut a file first")?;
+                let Transfer { source: src, name, cut, folder, drive } = self.transfer.as_mut().ok_or("Copy or cut a file first")?;
                 if *cut {
                     move_entry(src, dest, name)?;
                     self.transfer = None;
+                } else if *folder {
+                    copy_folder(src, dest, name, *drive == self.drive)?;
                 } else {
                     copy_file(src, dest, name)?;
                 }
@@ -467,9 +470,14 @@ impl FilesApp {
             }
             FilesCommand::DeleteEntry(name) => {
                 let mut home = DirClient::from(Channel::new(HOME_DIR));
-                if self.state.active_tab() == 4 {
+                if self.state.active_tab() == 4
+                    || self.state.active_tab() == 0 && self.state.path_segments().first().is_some_and(|p| p == "Trash")
+                {
                     move_entry(dest, &mut home, &name)?;
                 } else {
+                    if self.state.active_tab() == 0 && self.state.path_segments().is_empty() && name == "Trash" {
+                        return Err("The Trash folder cannot be moved into itself");
+                    }
                     let trash = home.open_dir("Trash", DIR_RW_RIGHTS).map_err(|_| "Trash is unavailable")?;
                     move_entry(dest, &mut DirClient::from(Channel::owned(trash.dir)), &name)?;
                 }
@@ -585,8 +593,9 @@ impl FilesApp {
                 self.open_subdir(&name);
             }
             FilesCommand::NavigateUp => {
-                self.navigate_up();
+                self.ancestor(self.state.path_segments().len().saturating_sub(1));
             }
+            FilesCommand::Ancestor(depth) => self.ancestor(depth),
             FilesCommand::LoadFile(name) => self.open(&name, false),
             FilesCommand::OpenText(name) => self.open(&name, true),
             FilesCommand::Preview(name) => self.load_file(&name),
@@ -761,4 +770,68 @@ fn main(info: &'static ProcessInfo) -> i64 {
             }
         }
     }
+}
+
+struct Transfer {
+    source: DirClient,
+    name: String,
+    cut: bool,
+    folder: bool,
+    drive: Option<(u32, bool)>,
+}
+
+// Walk a page at a time without recursive calls. Keep only the directories
+// on the current path and never traverse into the destination we just made.
+struct CopyLevel {
+    src: DirClient,
+    dest: DirClient,
+    cursor: Option<u64>,
+    pending: Vec<(String, bool)>,
+}
+fn copy_level(src: &mut DirClient, dest: &mut DirClient, name: &str, excluded: Option<u64>) -> Result<CopyLevel, &'static str> {
+    let mut from = DirClient::from(Channel::owned(src.open_dir(name, DIR_RO_RIGHTS).map_err(|_| "Cannot read source folder")?.dir));
+    if let Some(id) = excluded
+        && from.stat().map_err(|_| "Cannot inspect source folder")?.stat.id == id
+    {
+        return Err("Choose a destination outside the folder you’re copying");
+    }
+    let to =
+        DirClient::from(Channel::owned(dest.create_dir(name).map_err(|_| "Cannot create folder. Check the name and permissions.")?.dir));
+    Ok(CopyLevel { src: from, dest: to, cursor: Some(0), pending: Vec::new() })
+}
+fn copy_folder(src: &mut DirClient, dest: &mut DirClient, name: &str, same_volume: bool) -> Result<(), &'static str> {
+    const FAIL: &str = "Incomplete folder copy. The source is unchanged.";
+    let excluded = if same_volume { Some(dest.stat().map_err(|_| "Cannot inspect destination")?.stat.id) } else { None };
+    let mut stack = alloc::vec![copy_level(src, dest, name, excluded)?];
+    while let Some(level) = stack.last_mut() {
+        if let Some((child, folder)) = level.pending.pop() {
+            if folder {
+                let next = copy_level(&mut level.src, &mut level.dest, &child, excluded)?;
+                stack.push(next);
+            } else {
+                copy_file(&mut level.src, &mut level.dest, &child)?;
+            }
+        } else if let Some(cursor) = level.cursor.take() {
+            let page = level.src.entries(cursor).map_err(|_| FAIL)?;
+            if page.next != 0 {
+                if page.next == cursor || page.entries.is_empty() {
+                    return Err(FAIL);
+                }
+                level.cursor = Some(page.next);
+            }
+            for entry in page.entries.iter() {
+                let folder = match entry.kind {
+                    EntryKind::Directory => true,
+                    EntryKind::File => false,
+                    _ => return Err(FAIL),
+                };
+                level.pending.push((String::from(entry.name), folder));
+            }
+        } else {
+            level.dest.sync().map_err(|_| FAIL)?;
+            stack.pop();
+        }
+    }
+    dest.sync().map_err(|_| FAIL)?;
+    Ok(())
 }

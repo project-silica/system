@@ -126,6 +126,7 @@ pub struct ShellPrefs {
     pub reduce_motion: bool,
     pub dock_autohide: bool,
     pub timezone: String,
+    pub locale: String,
     pub dnd: bool,
 }
 
@@ -140,6 +141,7 @@ impl Default for ShellPrefs {
             reduce_motion: false,
             dock_autohide: false,
             timezone: String::from("UTC"),
+            locale: "en-US".into(),
             dnd: false,
         }
     }
@@ -305,7 +307,15 @@ impl ShellModel {
         match self.wall_secs {
             Some(utc) => {
                 let lt = silica_ui::tz::resolve_local_time(utc as i64, &self.prefs.timezone);
-                (lt.format_hm(), lt.format_date_short(), lt.format_date_long())
+                let (day, month, year) = (lt.day, lt.month, lt.year);
+                let (short, long) = match self.prefs.locale.as_str() {
+                    "en-GB" => (format!("{day} {}", lt.month_short()), format!("{day} {} {year}", lt.month_short())),
+                    "de-DE" => (format!("{day:02}.{month:02}."), format!("{day:02}.{month:02}.{year}")),
+                    "ja-JP" => (format!("{month:02}/{day:02}"), format!("{year}/{month:02}/{day:02}")),
+                    "es-ES" | "fr-FR" | "pt-BR" | "ar-SA" => (format!("{day:02}/{month:02}"), format!("{day:02}/{month:02}/{year}")),
+                    _ => (lt.format_date_short(), lt.format_date_long()),
+                };
+                (lt.format_hm(), short, long)
             }
             None => {
                 let days = self.uptime_secs / 86_400;

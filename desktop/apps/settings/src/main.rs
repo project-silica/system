@@ -391,6 +391,7 @@ impl SettingsRuntime {
                 }
                 self.refresh_snapshot();
             }
+            SettingsAction::ResetNetwork => self.refresh_snapshot(),
             SettingsAction::SaveNetwork => {
                 if let Some(config) = self.ui.extra.network.config() {
                     if self.net.set_config(config).is_ok() {

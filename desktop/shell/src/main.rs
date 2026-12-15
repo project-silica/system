@@ -261,6 +261,7 @@ impl ShellAppState {
             self.model.prefs.reduce_motion = owned.reduce_motion;
             self.model.prefs.dock_autohide = owned.dock_autohide;
             self.model.prefs.timezone = owned.timezone.clone();
+            self.model.prefs.locale = owned.locale.clone();
             self.model.prefs.dnd = owned.dnd;
             self.full_prefs = Some(owned);
         }
@@ -552,7 +553,9 @@ impl ShellAppState {
     }
 
     fn close_popover(&mut self) {
-        self.popup_surf = None;
+        if let Some(mut surface) = self.popup_surf.take() {
+            surface.activate(silica_sdk::HeaderControl::Close);
+        }
         self.popup_kind = None;
         self.model.popover = None;
         self.dirty_popup = false;
@@ -598,7 +601,10 @@ impl ShellAppState {
     }
 
     fn close_overlay(&mut self) {
-        self.overlay_surf = None;
+        // Explicitly remove the input grab before focusing the selected window.
+        if let Some(mut surface) = self.overlay_surf.take() {
+            surface.activate(silica_sdk::HeaderControl::Close);
+        }
         self.overlay_kind = OverlayKind::None;
         self.model.overlay = OverlayKind::None;
         self.dirty_overlay = false;
