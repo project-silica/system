@@ -1,6 +1,6 @@
 //! Virtio 1.2 §5.7 2D GPU driver (`pci 1af4:1050`).
 //!
-//! Provides `silica.display.Device` v3 with multi-output (`max_outputs=2+`)
+//! Provides `silica.display.Device` v4 with multi-output (`max_outputs=2+`)
 //! scanout discovery, zero-copy IOMMU client frame backing, dirty-rectangle host
 //! transfer/flush, pipelined async `done` notifications, and a 64x64 hardware
 //! cursor plane.
@@ -201,6 +201,10 @@ struct Gpu {
     _cursor_irq: Option<Interrupt>,
     _config_irq: Option<Interrupt>,
     config_shared: bool,
+    config_wake: Cap,
+    display_pending: bool,
+    num_scanouts: u32,
+    mode_notes: [Option<Handle>; virtio_gpu::MAX_OUTPUTS],
     /// Reusable 4 KiB DMA page for `controlq` command requests:
     /// `[0..1024)` holds 8 pipelined present batch slots; `[1024..4096)` holds sync admin commands.
     cmd_buf: DmaMemory,
@@ -246,13 +250,108 @@ impl Gpu {
         self.next_token
     }
 
-    fn clear_config_events(&self) {
+    // A queue wait can consume the config interrupt. Latch it here and
+    // defer admin commands until the outstanding transaction has retired.
+    fn clear_config_events(&mut self) {
         if let Some(cfg) = self.transport.device_config().filter(|c| c.len() >= CFG_MIN_LEN) {
             let events = cfg.read32(CFG_EVENTS_READ);
             if events != 0 {
                 cfg.write32(CFG_EVENTS_CLEAR, events);
+                self.display_pending |= events & virtio_gpu::EVENT_DISPLAY != 0;
             }
         }
+    }
+
+    fn holder(&self, output: u32, pixels: &Handle) -> Result<(), Error> {
+        let out = self.outputs.get(output as usize).ok_or(Error::NoSuchOutput)?;
+        let (frame, _) = out.attached.as_ref().ok_or(Error::NotAttached)?;
+        let object = |h: &Handle| {
+            sys::inspect_slot(slots::SPACE, h.cap().0)
+                .ok()
+                .flatten()
+                .filter(|s| s.ty == ObjectType::Frame)
+                .map(|s| s.object)
+                .ok_or(Error::BadMemory)
+        };
+        if !out.scanout_bound || out.attacher != self.caller || object(frame)? != object(pixels)? {
+            return Err(Error::InUse);
+        }
+        Ok(())
+    }
+
+    fn rebuild(&mut self, next: &[OutputDesc]) -> Result<(), DeviceError> {
+        if self.outputs.iter().map(|o| o.desc).eq(next.iter().copied()) {
+            return Ok(());
+        }
+        let limit = io_limit(CMD_TIMEOUT_NS);
+        for idx in 0..self.outputs.len() {
+            let desc = self.outputs[idx].desc;
+            if next.get(idx) == Some(&desc) {
+                continue;
+            }
+            // Keep the attachment as a reservation until its owner revokes
+            // the old frame. No other endpoint may win the gap between the
+            // mode notice and the compositor's next attach.
+            let reserved = self.outputs[idx].attached.take();
+            let holder = self.outputs[idx].attacher;
+            self.detach_output_backing(idx, limit)?;
+            self.outputs[idx].attached = reserved;
+            self.outputs[idx].attacher = holder;
+            if let Some(cursor) = self.outputs[idx].cursor.take() {
+                let hide = encode_update_cursor(CursorPos { scanout_id: desc.scanout_id, x: 0, y: 0 }, 0, 0, 0);
+                self.send_cursor(&hide, limit, "mode cursor hide")?;
+                self.control_nodata(&encode_resource_detach_backing(cursor.resource_id), limit, "mode cursor detach")?;
+                self.control_nodata(&encode_resource_unref(cursor.resource_id), limit, "mode cursor unref")?;
+            }
+            self.control_nodata(&encode_resource_unref(self.outputs[idx].resource_id), limit, "mode resource unref")?;
+        }
+        self.outputs.truncate(next.len());
+        self.idl_outputs.truncate(next.len());
+        for desc in next.iter().copied() {
+            let idx = desc.id as usize;
+            if idx < self.outputs.len() && self.outputs[idx].desc == desc {
+                continue;
+            }
+            let res_id = SCANOUT_RES_BASE + desc.id;
+            // The old resource was disabled before detach. Never blank a
+            // new head: the host can report its temporary fallback size
+            // as a mode change before we attach the first real buffer.
+            let create = encode_resource_create_2d(res_id, FORMAT_B8G8R8X8_UNORM, desc.width, desc.height);
+            self.control_nodata(&create, io_limit(CMD_TIMEOUT_NS), "RESOURCE_CREATE_2D")?;
+
+            let mut state = OutputState {
+                desc,
+                resource_id: res_id,
+                scanout_bound: false,
+                backing: OutputBacking::None,
+                attached: None,
+                frame_bytes: 0,
+                attacher: 0,
+                cursor: None,
+            };
+            let wire = Output {
+                id: desc.id,
+                mode: Mode { width: desc.width, height: desc.height, format: Format::Bgrx },
+                x: desc.x,
+                y: desc.y,
+                refresh_mhz: desc.refresh_mhz,
+                connected: desc.connected,
+            };
+            if idx == self.outputs.len() {
+                self.outputs.push(state);
+                self.idl_outputs.push(wire);
+            } else {
+                state.attached = self.outputs[idx].attached.take();
+                state.attacher = self.outputs[idx].attacher;
+                self.outputs[idx] = state;
+                self.idl_outputs[idx] = wire;
+            }
+        }
+
+        for note in self.mode_notes.iter().flatten() {
+            let _ = sys::signal(note.cap());
+        }
+        Ok(())
     }
 
     fn check_device_alive(&self) -> Result<(), DeviceError> {
@@ -331,7 +430,7 @@ impl Gpu {
                     if bits & silica_rt::END != 0 {
                         self.end_requested = true;
                     }
-                    let had_config = bits & CONFIG_IRQ != 0;
+                    let had_config = bits & CONFIG_IRQ != 0 || (self.config_shared && bits & CONTROL_IRQ != 0);
                     if had_config {
                         self.clear_config_events();
                     }
@@ -340,9 +439,6 @@ impl Gpu {
                         return Ok(written);
                     }
                     if had_config || !popped {
-                        if self.config_shared && bits & CONTROL_IRQ != 0 && !popped {
-                            self.clear_config_events();
-                        }
                         self.check_device_alive()?;
                     }
                 }
@@ -373,7 +469,7 @@ impl Gpu {
                     if bits & silica_rt::END != 0 {
                         self.end_requested = true;
                     }
-                    let had_config = bits & CONFIG_IRQ != 0;
+                    let had_config = bits & CONFIG_IRQ != 0 || (self.config_shared && bits & CONTROL_IRQ != 0);
                     if had_config {
                         self.clear_config_events();
                     }
@@ -382,9 +478,6 @@ impl Gpu {
                         return Ok(());
                     }
                     if had_config || !popped {
-                        if self.config_shared && bits & CONTROL_IRQ != 0 && !popped {
-                            self.clear_config_events();
-                        }
                         self.check_device_alive()?;
                     }
                 }
@@ -596,7 +689,7 @@ impl Gpu {
                     if bits & silica_rt::END != 0 {
                         self.end_requested = true;
                     }
-                    let had_config = bits & CONFIG_IRQ != 0;
+                    let had_config = bits & CONFIG_IRQ != 0 || (self.config_shared && bits & CONTROL_IRQ != 0);
                     if had_config {
                         self.clear_config_events();
                     }
@@ -608,9 +701,6 @@ impl Gpu {
                         None => {}
                     }
                     if had_config || !ctrl_popped {
-                        if self.config_shared && bits & CONTROL_IRQ != 0 && !ctrl_popped {
-                            self.clear_config_events();
-                        }
                         self.check_device_alive()?;
                     }
                 }
@@ -786,7 +876,7 @@ impl Gpu {
 
 impl device::Server<Handle> for Gpu {
     fn mode(&mut self) -> ModeReply {
-        ModeReply { mode: self.idl_outputs[0].mode.clone() }
+        ModeReply { mode: self.idl_outputs.first().map(|o| o.mode.clone()).unwrap_or(Mode { width: 0, height: 0, format: Format::Bgrx }) }
     }
 
     fn attach(&mut self, pixels: Handle) -> Result<AttachReply, Error> {
@@ -797,6 +887,41 @@ impl device::Server<Handle> for Gpu {
     fn present(&mut self, rect: Rect, offset: u64, stride: u32) -> Result<PresentReply, Error> {
         self.present_output(0, rect, offset, stride, None)?;
         Ok(PresentReply {})
+    }
+
+    fn watch_modes(&mut self, output: u32, pixels: Handle, changed: Handle) -> Result<device::WatchModesReply, Error> {
+        self.holder(output, &pixels)?;
+        let info = sys::inspect_slot(slots::SPACE, changed.cap().0).ok().flatten();
+        if !info.is_some_and(|s| s.ty == ObjectType::Notification && s.rights.0 & Rights::WRITE.0 != 0) {
+            return Err(Error::BadMemory);
+        }
+        self.mode_notes[output as usize] = Some(changed);
+        Ok(device::WatchModesReply {})
+    }
+
+    fn select_mode(&mut self, output: u32, pixels: Handle, width: u32, height: u32) -> Result<device::SelectModeReply, Error> {
+        self.holder(output, &pixels)?;
+        if !matches!((width, height), (800, 600) | (1024, 768) | (1280, 720) | (1280, 800) | (1600, 900) | (1920, 1080)) {
+            return Err(Error::Outside);
+        }
+        let mut next: Vec<_> = self.outputs.iter().map(|o| o.desc).collect();
+        let i = output as usize;
+        let old = next[i];
+        next[i].width = width;
+        next[i].height = height;
+        // Keep a horizontally synthesized desktop contiguous.
+        let mut edge = old.x.saturating_add(old.width as i32);
+        for o in &mut next[i + 1..] {
+            if o.x != edge || o.y != old.y {
+                break;
+            }
+            edge = edge.saturating_add(o.width as i32);
+            o.x = o.x.saturating_add(width as i32 - old.width as i32);
+        }
+        if let Err(e) = self.rebuild(&next) {
+            self.give_up(e)
+        }
+        Ok(device::SelectModeReply {})
     }
 
     fn outputs<'a>(&'a mut self) -> OutputsReply<'a> {
@@ -897,7 +1022,7 @@ impl device::Server<Handle> for Gpu {
         let Some(out) = self.outputs.get(idx) else {
             return Err(Error::NoSuchOutput);
         };
-        if out.attached.is_none() || self.caller != out.attacher {
+        if !out.scanout_bound || out.attached.is_none() || self.caller != out.attacher {
             return Err(Error::NotAttached);
         }
         if !out.is_attached_live() {
@@ -1086,16 +1211,38 @@ impl Events for Gpu {
             self.shutdown();
         }
         // Drain completed async present batches and signal their `done` notifications.
-        let popped = match self.drain_controlq() {
+        let _ = match self.drain_controlq() {
             Ok(p) => p,
             Err(e) => self.give_up(e),
         };
-        let check_config = bits & CONFIG_IRQ != 0 || (self.config_shared && bits & CONTROL_IRQ != 0 && !popped);
+        let check_config = bits & CONFIG_IRQ != 0 || (self.config_shared && bits & CONTROL_IRQ != 0);
         if check_config {
             if let Err(e) = self.check_device_alive() {
                 self.give_up(e);
             }
             self.clear_config_events();
+        }
+        if core::mem::take(&mut self.display_pending) {
+            let fresh = self.get_display_info().and_then(|mut info| {
+                // Host window sizes are suggestions. A transient 640x480
+                // placeholder at startup, or a window larger than our
+                // selectable scanouts, must not displace a usable mode.
+                for old in &self.outputs {
+                    let hint = &mut info.pmodes[old.desc.scanout_id as usize].rect;
+                    if hint.width < 800 || hint.height < 600 || u64::from(hint.width) * u64::from(hint.height) > 1920 * 1080 {
+                        hint.width = old.desc.width;
+                        hint.height = old.desc.height;
+                    }
+                }
+                match OutputTable::from_display_info(&info, self.num_scanouts) {
+                    Ok(table) => self.rebuild(&table.iter().copied().collect::<Vec<_>>()),
+                    Err(ProtoError::NoEnabledOutputs) => self.rebuild(&[]),
+                    Err(e) => Err(proto_to_device(e)),
+                }
+            });
+            if let Err(e) = fresh {
+                self.give_up(e);
+            }
         }
         // Drain any stray cursorq completions; protocol violations still reset.
         loop {
@@ -1128,7 +1275,7 @@ impl Events for Gpu {
     fn take_wake(&mut self) -> Option<Cap> {
         // If END arrived during an in-flight RPC wait, wake immediately after the reply
         // is sent so `signals` runs clean shutdown.
-        self.end_requested.then_some(self.end_wake)
+        self.end_requested.then_some(self.end_wake).or_else(|| self.display_pending.then_some(self.config_wake))
     }
 }
 
@@ -1158,6 +1305,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let num_scanouts = transport.read_config(|| cfg.read32(CFG_NUM_SCANOUTS))?;
 
     let signals = Signals::new()?;
+    let config_wake = signals.sender(CONFIG_IRQ)?;
     let end_wake = signals.sender(silica_rt::END)?;
 
     let available_lines = device.lines.end.saturating_sub(device.lines.start).min(u32::from(u16::MAX)) as u16;
@@ -1206,6 +1354,10 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         _cursor_irq: cursor_irq,
         _config_irq: config_irq,
         config_shared,
+        config_wake,
+        num_scanouts,
+        mode_notes: core::array::from_fn(|_| None),
+        display_pending: false,
         cmd_buf,
         resp_buf,
         cursor_cmd_buf,
@@ -1222,37 +1374,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     gpu.outputs.try_reserve_exact(table.len()).map_err(|_| sys::Error::NoMemory)?;
     gpu.idl_outputs.try_reserve_exact(table.len()).map_err(|_| sys::Error::NoMemory)?;
 
-    for desc in table.iter().copied() {
-        let res_id = SCANOUT_RES_BASE + desc.id;
-        // Create host 2D resource and ensure the scanout is disabled (`resource_id = 0`)
-        // without pre-allocating driver-side backing memory. Per Virtio 1.2 §5.7.6.8 and
-        // QEMU `virtio_gpu_set_scanout`, `SET_SCANOUT(res_id)` requires backing storage to
-        // be attached first, so scanout binding happens in `attach_output` strictly after
-        // `RESOURCE_ATTACH_BACKING` completes.
-        let create = encode_resource_create_2d(res_id, FORMAT_B8G8R8X8_UNORM, desc.width, desc.height);
-        gpu.control_nodata(&create, io_limit(CMD_TIMEOUT_NS), "RESOURCE_CREATE_2D")?;
-        let disable = encode_set_scanout(GpuRect::default(), desc.scanout_id, 0);
-        gpu.control_nodata(&disable, io_limit(CMD_TIMEOUT_NS), "initial SET_SCANOUT(0)")?;
-
-        gpu.outputs.push(OutputState {
-            desc,
-            resource_id: res_id,
-            scanout_bound: false,
-            backing: OutputBacking::None,
-            attached: None,
-            frame_bytes: 0,
-            attacher: 0,
-            cursor: None,
-        });
-        gpu.idl_outputs.push(Output {
-            id: desc.id,
-            mode: Mode { width: desc.width, height: desc.height, format: Format::Bgrx },
-            x: desc.x,
-            y: desc.y,
-            refresh_mhz: desc.refresh_mhz,
-            connected: desc.connected,
-        });
-    }
+    gpu.rebuild(&table.iter().copied().collect::<Vec<_>>())?;
 
     if gpu.end_requested {
         gpu.shutdown();

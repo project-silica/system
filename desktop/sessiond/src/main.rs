@@ -268,6 +268,7 @@ impl SessionService {
         let wire_theme = if prefs.dark_theme { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
         let _ = self.compositor.set_theme(wire_theme);
         let _ = self.compositor.set_accent(u32::from(prefs.accent));
+        let _ = self.compositor.set_scale(prefs.scale_pct);
         let _ = self.compositor.set_keyboard_layout(prefs.keyboard_layout.as_str());
         let _ = self.compositor.set_reduce_transparency(prefs.reduce_transparency);
     }
@@ -1860,6 +1861,13 @@ impl session_mgr::Server<Handle> for SessionService {
         Ok(OpenNotificationsReply { notifications: h })
     }
 
+    fn select_mode(&mut self, output: u32, width: u32, height: u32) -> Result<session_mgr::SelectModeReply, Error> {
+        if self.core.state() != State::Active {
+            return Err(Error::Locked);
+        }
+        self.compositor.select_mode(output, width, height).map_err(|_| Error::UnsupportedMode)?;
+        Ok(session_mgr::SelectModeReply {})
+    }
     fn open_home(&mut self) -> Result<OpenHomeReply<Handle>, Error> {
         if self.core.state() != State::Active {
             return Err(Error::Locked);

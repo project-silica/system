@@ -843,6 +843,9 @@ impl dir::Server<Handle> for Store {
     fn sync(&mut self) -> Result<dir::SyncReply, DirError> {
         Err(DirError::ReadOnly)
     }
+    fn move_new(&mut self, _name: &str, _to: Handle, _new_name: &str) -> Result<dir::MoveNewReply, DirError> {
+        Err(DirError::ReadOnly)
+    }
     fn rename_to(&mut self, _name: &str, _to: Handle, _new_name: &str) -> Result<dir::RenameToReply, DirError> {
         Err(DirError::ReadOnly)
     }

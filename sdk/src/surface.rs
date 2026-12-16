@@ -133,6 +133,26 @@ pub enum Lost {
     Revoked,
 }
 
+// Bound a software renderer's changes against the actual last presentation.
+// Whole-row equality is the common case, including on speculative repaints.
+fn changed_bounds(old: &[u32], new: &[u32], width: usize) -> Option<WireRect> {
+    let (mut left, mut top, mut right, mut bottom) = (width, usize::MAX, 0, 0);
+    for (y, (a, b)) in old.chunks_exact(width).zip(new.chunks_exact(width)).enumerate() {
+        if a == b {
+            continue;
+        }
+        top = top.min(y);
+        bottom = y + 1;
+        if let Some(x) = a[..left].iter().zip(&b[..left]).position(|(a, b)| a != b) {
+            left = x;
+        }
+        if let Some(x) = a[right..].iter().zip(&b[right..]).rposition(|(a, b)| a != b) {
+            right += x + 1;
+        }
+    }
+    (bottom > 0).then(|| WireRect { x: left as i32, y: top as i32, width: (right - left) as u32, height: (bottom - top) as u32 })
+}
+
 /// A surface's client-lent pixel buffers. Against a `silica.ui.Surface` v3
 /// compositor there are two and the client always draws into the one not
 /// shown, so a half-drawn frame never reaches the screen; against an older
@@ -861,6 +881,20 @@ impl<P: Platform> Surface<P> {
         conn.pixels.drawing_words().map(|words| (words, w, h))
     }
 
+    /// Compare a complete software repaint to the visible buffer without an
+    /// extra frame allocation. None means skip the present (an empty damage
+    /// list on the wire means full damage). Always present a new configure.
+    pub fn frame_damage(&mut self) -> Option<WireRect> {
+        let pixels = &mut self.conn.as_mut()?.pixels;
+        let (width, height) = (pixels.width, pixels.height);
+        if !pixels.double || self.presented == 0 || self.presented != self.drawing_for {
+            return Some(WireRect { x: 0, y: 0, width, height });
+        }
+        let [Some(a), Some(b)] = &mut pixels.bufs else { return None };
+        let len = width as usize * height as usize;
+        changed_bounds(&P::pixel_words(a)[..len], &P::pixel_words(b)[..len], width as usize)
+    }
+
     /// Show the frame drawn since the last present; `damage` empty means the
     /// whole surface. The compositor learns which configure it was drawn for.
     pub fn present(&mut self, damage: &[WireRect]) -> bool {
@@ -962,3 +996,16 @@ impl<P: Platform> Surface<P> {
 #[cfg(test)]
 #[path = "surface_tests.rs"]
 mod tests;
+
+#[test]
+fn software_damage_tracks_changes_in_either_buffer() {
+    let a = [0; 32];
+    let mut b = a;
+    assert!(changed_bounds(&a, &b, 8).is_none());
+    b[14] = 1;
+    b[25] = 1;
+    for d in [changed_bounds(&a, &b, 8), changed_bounds(&b, &a, 8)] {
+        let d = d.unwrap();
+        assert_eq!((d.x, d.y, d.width, d.height), (1, 1, 6, 3));
+    }
+}

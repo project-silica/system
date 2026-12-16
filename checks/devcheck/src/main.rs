@@ -706,6 +706,32 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
         .map_err(|e| format!("set_cursor(show): {e:?}"))?;
     client.set_cursor(outs[0].0, None, 24, 32, 0, 0).map_err(|e| format!("set_cursor(move): {e:?}"))?;
     client.set_cursor(outs[0].0, None, i32::MIN, i32::MIN, 0, 0).map_err(|e| format!("set_cursor(hide): {e:?}"))?;
+    let modes = new_note()?;
+    let id = outs[0].0;
+    client
+        .watch_modes(id, lend(fbs[0].frame(), Rights::READ, 0)?, lend(modes.cap(), Rights::WRITE, 1)?)
+        .map_err(|e| format!("watch modes: {e:?}"))?;
+    let (w, h) = if outs[0].1 == 800 { (1024, 768) } else { (800, 600) };
+    if client.select_mode(id, lend(cursor.frame(), Rights::READ, 0)?, w, h).is_ok() {
+        return Err(String::from("unrelated frame changed mode"));
+    }
+    if client.select_mode(id, lend(fbs[0].frame(), Rights::READ, 0)?, u32::MAX, 0).is_ok() {
+        return Err(String::from("invalid mode accepted"));
+    }
+    client.select_mode(id, lend(fbs[0].frame(), Rights::READ, 0)?, w, h).map_err(|e| format!("select mode: {e:?}"))?;
+    wait_bits(&modes, 1, 5 * SECOND)?;
+    let mode = client.mode().map_err(|e| format!("mode: {e:?}"))?.mode;
+    if (mode.width, mode.height) != (w, h) {
+        return Err(String::from("wrong mode after signal"));
+    }
+    if client.attach_output(id, lend(cursor.frame(), Rights::READ, 0)?).is_ok() {
+        return Err("a second frame took over before revocation".into());
+    }
+    drop(fbs.remove(0));
+    let resized = SharedMemory::new(scanout_bits(w, h)?).map_err(|e| format!("new frame: {e:?}"))?;
+    client.attach_output(id, lend(resized.frame(), Rights::READ, 0)?).map_err(|e| format!("new attach: {e:?}"))?;
+    client.present_output(id, r0.clone(), 0, w, None).map_err(|e| format!("new present: {e:?}"))?;
+    println!("devcheck: live mode {w}x{h} attached and presented");
     println!("TEST virtio_gpu.present PASS");
 
     // Restart virtio-gpu, verify gone fires, re-open, re-attach full scanout frame and present.

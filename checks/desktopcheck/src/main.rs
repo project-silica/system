@@ -361,6 +361,20 @@ fn run() -> Result<(), String> {
     println!("TEST desktop.identity PASS");
 
     check_shell_protocols(&mut session, &mut comp, &mut app)?;
+    if comp.variable_mode(primary.id).map_err(|e| format!("variable_mode: {e:?}"))?.supported {
+        if app.select_mode(primary.id, 800, 600).is_ok() {
+            return Err("surface-only client changed the display".into());
+        }
+        for (w, h) in [(1024, 768), (1600, 900), (800, 600), (1920, 1080), (primary.width, primary.height)] {
+            session.select_mode(primary.id, w, h).map_err(|e| format!("session mode {w}x{h}: {e:?}"))?;
+            wait_settled(&mut comp, "live display change")?;
+            let current = primary_display(&fetch_displays(&mut comp)?)?;
+            if (current.width, current.height) != (w, h) {
+                return Err("stale display geometry".into());
+            }
+        }
+        println!("desktopcheck: live mode selection and restoration verified");
+    }
     println!("TEST desktop.shell_protocols PASS");
 
     // -----------------------------------------------------------------------
@@ -1374,6 +1388,29 @@ fn check_shell_protocols(session: &mut SessionClient, comp: &mut CompositorClien
     // Both windows must be mapped (`show_window`); `w2` maps last and holds keyboard focus.
     let mut w1 = show_window(open_window(app, "Clipboard Owner")?, RED)?;
     let mut w2 = show_window(open_window(app, "Clipboard Focused")?, BLUE)?;
+    // A composed sequence may span several records. Verify exact UTF-8
+    // ordering and focus isolation on the same rings real toolkits consume.
+    for window in [&mut w1, &mut w2] {
+        window.window.surf.set_text_input(true, 12, 24, 18, "café").map_err(|e| format!("set_text_input: {e:?}"))?;
+    }
+    let composed = "e\u{301} 日本語 👩\u{200d}💻";
+    for ch in composed.chars() {
+        comp.inject_input(6, ch as u32, 0, 0).map_err(|e| format!("IME commit: {e:?}"))?;
+    }
+    for (window, expected) in [(&mut w1, ""), (&mut w2, composed)] {
+        let mut text = String::new();
+        while let Some(raw) = window.window.events.pop().map_err(|_| "IME event ring")? {
+            let ev = surface_events::UiEvent::decode(&raw).ok_or("invalid IME record")?;
+            if let Some(chunk) = ev.text_str() {
+                text.push_str(chunk);
+            }
+        }
+        if text != expected {
+            return Err(format!("IME commit {text:?}, expected {expected:?}"));
+        }
+        window.window.surf.set_text_input(false, 0, 0, 0, "").map_err(|e| format!("disable IME: {e:?}"))?;
+    }
+    println!("desktopcheck: focused IME composition verified");
     let payload = b"<b>Silica</b>";
     let src_frame = SharedMemory::new(12).map_err(|e| format!("clip src frame: {e:?}"))?;
     src_frame.shared().write_bytes(0, payload);

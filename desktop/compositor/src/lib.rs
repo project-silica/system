@@ -514,7 +514,52 @@ impl CompositorCore {
                 self.cursor_y = dy;
             }
         }
-        self.sync_window_scales();
+        self.wallpaper_theme = None;
+        if let Some(primary) = self.primary_output() {
+            // The client keeps its old buffer until it acknowledges this
+            // configure. Recompute geometry without remapping minimized tabs.
+            let dark = self.theme.is_dark();
+            for i in 0..self.windows.len() {
+                let w = &self.windows[i];
+                let old = w.rect;
+                let work = self.work_area_for_rect(old);
+                let output = self
+                    .outputs
+                    .iter()
+                    .find(|o| o.desktop_rect().contains(old.x.saturating_add((old.w / 2) as i32), old.y.saturating_add((old.h / 2) as i32)))
+                    .copied()
+                    .unwrap_or(primary);
+                let fit = |mut r: Rect| {
+                    r.w = r.w.min(work.w).max(1);
+                    r.h = r.h.min(work.h).max(1);
+                    r.x = r.x.clamp(work.x, (work.right() - r.w as i32).max(work.x));
+                    r.y = r.y.clamp(work.y, (work.bottom() - r.h as i32).max(work.y));
+                    r
+                };
+                let rect = if let Some(cfg) = w.panel {
+                    layout::panel_rect_on_output(primary, cfg, old.w, old.h)
+                } else if w.role == SurfaceRole::Login {
+                    primary.desktop_rect()
+                } else {
+                    match w.tile {
+                        Tile::Left => Rect::new(work.x, work.y, work.w / 2, work.h),
+                        Tile::Right => Rect::new(work.x + (work.w / 2) as i32, work.y, work.w - work.w / 2, work.h),
+                        Tile::Fullscreen => output.desktop_rect(),
+                        Tile::Maximized => work,
+                        _ => fit(old),
+                    }
+                };
+                let scale = self.scale_for_rect(rect);
+                let w = &mut self.windows[i];
+                w.restore_rect = fit(w.restore_rect);
+                w.rect = rect;
+                w.scale_pct = scale;
+                w.reconfigure();
+                let (id, event) = (w.id, w.configure_event(dark));
+                self.push_surface_event(id, event);
+            }
+            self.windows_changed = true;
+        }
     }
 
     /// Update the HiDPI scale percentage (`100..=400`) for output `output_id` and
@@ -4385,6 +4430,15 @@ mod tests {
             fn poll_hotkey(&mut self, _note: Option<NoCap>) -> PollHotkeyReply {
                 PollHotkeyReply { hotkey: ShellHotkey::None }
             }
+            fn variable_mode(&mut self, _: u32) -> comp_proto::VariableModeReply {
+                comp_proto::VariableModeReply { supported: false }
+            }
+            fn select_mode(&mut self, _: u32, _: u32, _: u32) -> Result<comp_proto::SelectModeReply, comp_proto::Error> {
+                Err(comp_proto::Error::Unsupported)
+            }
+            fn set_scale(&mut self, _: u32) -> Result<comp_proto::SetScaleReply, comp_proto::Error> {
+                Err(comp_proto::Error::Unsupported)
+            }
             fn set_reduce_transparency(&mut self, _enabled: bool) -> Result<SetReduceTransparencyReply, CompError> {
                 Ok(SetReduceTransparencyReply {})
             }
@@ -4464,6 +4518,22 @@ mod tests {
         assert_eq!(c.ack_configure(w, 2), Ok(()));
         assert_eq!(c.ack_configure(w, 1), Err(SurfaceError::Outside));
         assert_eq!(c.ack_configure(999, 1), Err(SurfaceError::Closed));
+    }
+
+    #[test]
+    fn live_resize_refits_surfaces_and_preserves_minimized_state() {
+        let mut c = test_core();
+        let w = c.create_surface("Test", "test", SurfaceRole::Normal, 910, 640).unwrap();
+        let hidden = c.create_surface("Hidden", "test", SurfaceRole::Normal, 640, 480).unwrap();
+        assert!(c.tile_window(w, Tile::Maximized, 0));
+        assert!(c.tile_window(hidden, Tile::Minimized, 0));
+        let old = c.configure_for(w).unwrap();
+        let primary = c.primary_output().unwrap();
+        c.set_outputs(vec![OutputGeometry { width: 800, height: 600, scale_pct: 150, ..primary }]);
+        let new = c.configure_for(w).unwrap();
+        assert!(new.serial > old.serial);
+        assert_eq!((new.width, new.height, new.scale_pct), (800, c.work_area().h, 150));
+        assert_eq!(c.windows.iter().find(|s| s.id == hidden).unwrap().tile, Tile::Minimized);
     }
 
     #[test]

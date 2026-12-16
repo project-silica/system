@@ -242,6 +242,7 @@ pub use tabs::TerminalWindow;
 
 /// Complete `#![no_std]` state for the Silica M6 Terminal application.
 pub struct TerminalState {
+    shell: shell::Shell,
     user: String,
     scrollback: Vec<TerminalLine>,
     history: Vec<String>,
@@ -297,6 +298,7 @@ impl TerminalState {
         let (cols, rows) = compute_grid_dims(w, h, cell_w);
         let grid = Grid::new(cols, rows).unwrap_or_else(|| Grid::new(1, 1).expect("1x1 grid fits"));
         let mut term = Self {
+            shell: shell::Shell::default(),
             user: String::from(DEFAULT_USER),
             scrollback: Vec::new(),
             history: Vec::new(),
@@ -369,7 +371,7 @@ impl TerminalState {
 
     /// Formatted prompt string (`"<user>@workstation:~$ "`).
     pub fn prompt(&self) -> String {
-        format!("{}@{}:~$ ", self.user, PROMPT_HOST)
+        format!("{}@{}:{}$ ", self.user, PROMPT_HOST, self.shell.path())
     }
 
     /// Current surface pixel dimensions `(width, height)`.
@@ -1322,7 +1324,17 @@ impl TerminalState {
         let arg1 = parts.next().unwrap_or("");
 
         match cmd {
+            "ls" | "cd" | "cat" | "cp" | "mv" | "rm" | "open" => {
+                let base = silica_rt::slots::FIRST_GRANT;
+                let output =
+                    self.shell.submit(trimmed, self.cols, self.rows, base + silica_sdk::SLOT_HOME, base + silica_sdk::SLOT_SESSION);
+                if !output.is_empty() {
+                    self.push_line(output.strip_suffix('\n').unwrap_or(&output), LineKind::Normal);
+                }
+            }
             "help" => {
+                self.push_line("  ls [folder] · cd [folder] · cat file · open file", LineKind::Normal);
+                self.push_line("  cp/mv source destination · rm file (move to Trash)", LineKind::Normal);
                 self.push_line("Built-in commands:", LineKind::Accent);
                 self.push_line("  help                     Show this command reference", LineKind::Normal);
                 self.push_line("  clear                    Clear terminal scrollback", LineKind::Normal);

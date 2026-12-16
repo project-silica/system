@@ -17,6 +17,7 @@ test = false
 bench = false
 
 [dependencies]
+shell = { path = "../../../shell" }
 console-grid = { path = "../../../console/grid" }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }

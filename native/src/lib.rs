@@ -162,6 +162,8 @@ mod ffi {
         pub fn __silica_sys_native_cap_revoke(slot: u64) -> i32;
         pub fn __silica_sys_native_obj_new(ty: u32, bits: u8, slot_out: *mut u64) -> u64;
         pub fn __silica_sys_native_obj_destroy(handle_id: u64) -> i32;
+        pub fn __silica_sys_native_watch_low(mark: u64, cap: u64);
+        pub fn __silica_sys_native_trim() -> u64;
         pub fn __silica_sys_native_notify_signal(cap: u64) -> i32;
         pub fn __silica_sys_native_notify_wait(cap: u64, wait_mode: u32, wait_ns: u64, badge_out: *mut u64) -> i32;
         pub fn __silica_sys_native_mem_alloc(bits: u8, cap_out: *mut u64, addr_out: *mut usize) -> u64;
@@ -424,6 +426,37 @@ impl Drop for OwnedObject {
             }
             self.id = 0;
         }
+    }
+}
+
+/// Own the program's single low-memory notification for its entire registration.
+#[cfg(target_os = "silica")]
+pub struct MemoryWatch {
+    _note: CapHandle,
+}
+
+#[cfg(target_os = "silica")]
+impl MemoryWatch {
+    /// Notify once on each downward crossing of the available Untyped mark.
+    pub fn new(mark: u64, badge: u64) -> Option<Self> {
+        let note = CapHandle::derive(slots::EVENTS, rights::WRITE, badge)?;
+        // SAFETY: the runtime borrows a live, owned notification slot.
+        unsafe { ffi::__silica_sys_native_watch_low(mark, note.slot()) }
+        Some(Self { _note: note })
+    }
+
+    /// Return free heap chunks to the process allocator after cache eviction.
+    pub fn trim(&self) -> u64 {
+        // SAFETY: no arguments, invokes the shared runtime's allocator.
+        unsafe { ffi::__silica_sys_native_trim() }
+    }
+}
+
+#[cfg(target_os = "silica")]
+impl Drop for MemoryWatch {
+    fn drop(&mut self) {
+        // SAFETY: clear the registration before releasing its slot.
+        unsafe { ffi::__silica_sys_native_watch_low(0, 0) }
     }
 }
 

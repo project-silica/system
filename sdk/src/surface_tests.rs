@@ -394,6 +394,15 @@ impl compositor::Server<MockCap> for World {
     fn poll_hotkey(&mut self, _: Option<MockCap>) -> compositor::PollHotkeyReply {
         compositor::PollHotkeyReply { hotkey: compositor::ShellHotkey::None }
     }
+    fn variable_mode(&mut self, _: u32) -> compositor::VariableModeReply {
+        compositor::VariableModeReply { supported: false }
+    }
+    fn select_mode(&mut self, _: u32, _: u32, _: u32) -> Result<compositor::SelectModeReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn set_scale(&mut self, _: u32) -> Result<compositor::SetScaleReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
     fn set_reduce_transparency(&mut self, _: bool) -> Result<compositor::SetReduceTransparencyReply, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }

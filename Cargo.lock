@@ -208,6 +208,7 @@ dependencies = [
 name = "fscheck"
 version = "0.0.0"
 dependencies = [
+ "shell",
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",
@@ -800,6 +801,7 @@ name = "terminal"
 version = "0.0.0"
 dependencies = [
  "console-grid",
+ "shell",
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",
