@@ -11,7 +11,7 @@ publish.workspace = true
 needs = [
     "silica.session.Manager:observe+control",
     "silica.ui.Compositor:surface+shell+a11y",
-    "silica.audio.Mixer:play+control",
+    "silica.audio.Mixer:play+capture+control",
     "silica.system.Manager:observe+control",
     "silica.device.Manager:port",
 ]

@@ -995,6 +995,13 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 
 [[package]]
+name = "uvc"
+version = "0.0.0"
+dependencies = [
+ "silica-protocols",
+]
+
+[[package]]
 name = "virtio-blk"
 version = "0.0.0"
 dependencies = [
@@ -1217,6 +1224,7 @@ dependencies = [
  "silica-input",
  "silica-protocols",
  "silica-rt",
+ "uvc",
 ]
 
 [[package]]

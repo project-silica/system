@@ -40,12 +40,14 @@ use silica_formats::elf::Elf;
 use silica_idl_rt::{Array, Caller, CapList, Header, MAX_MESSAGE, Status, encode_error_reply, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
-    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_CERTS,
-    SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION,
-    SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
+    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_AUDIO_CAPTURE, SLOT_BUNDLE,
+    SLOT_CAMERA, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY,
+    SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Prepared, Program, Restarts, spawn};
 use silica_protocols::app::activation as app_act;
+use silica_protocols::audio::mixer as audio_mixer;
+use silica_protocols::camera::device as camera_dev;
 use silica_protocols::device::manager as dev_mgr;
 use silica_protocols::entropy::source as entropy_src;
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
@@ -228,6 +230,7 @@ struct SessionService {
     parent: Parent,
     core: SessionCore,
     compositor: compositor::Client<Channel, Handle>,
+    mixer: audio_mixer::Client<Channel, Handle>,
     net: tcp::Client<Channel, Handle>,
     devices: dev_mgr::Client<Channel, Handle>,
     system: sys_mgr::Client<Channel, Handle>,
@@ -287,6 +290,7 @@ impl SessionService {
             parent,
             core,
             compositor: compositor::Client::from(Channel::within(COMPOSITOR, SERVICE_CALL_LIMIT)),
+            mixer: audio_mixer::Client::from(Channel::within(MIXER, SERVICE_CALL_LIMIT)),
             net: tcp::Client::from(Channel::within(NET_TCP, SERVICE_CALL_LIMIT)),
             devices: dev_mgr::Client::from(Channel::within(DEVICES, SERVICE_CALL_LIMIT)),
             system: sys_mgr::Client::from(Channel::within(SYSTEM, SERVICE_CALL_LIMIT)),
@@ -774,9 +778,13 @@ impl SessionService {
     }
 
     fn revoke_screencast_grants(&mut self) {
-        let sc_ids: Vec<u64> =
-            self.core.active_grants().filter(|g| g.scope_label.starts_with("Screen sharing:")).map(|g| g.grant_id).collect();
-        for gid in sc_ids {
+        let priv_ids: Vec<u64> = self
+            .core
+            .active_grants()
+            .filter(|g| g.scope_label.starts_with("Screen sharing:") || g.scope_label == "Microphone" || g.scope_label == "Camera")
+            .map(|g| g.grant_id)
+            .collect();
+        for gid in priv_ids {
             let _ = self.revoke_grant_inner(gid);
         }
     }
@@ -1075,16 +1083,81 @@ impl SessionService {
                     template_gates.push(vec![g]);
                 }
                 AppCap::AudioPlay => {
-                    let g = derive_handle(MIXER_PLAY, rights, 0).ok_or(Error::SpawnFailed)?;
-                    child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
-                    scope_labels.push(cap.scope_label());
-                    template_gates.push(vec![g]);
+                    let watch_gate = self
+                        .net_revoke_root
+                        .as_ref()
+                        .and_then(|root| derive_handle(root.cap(), Rights::READ, 0))
+                        .ok_or(Error::SpawnFailed)?;
+                    let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
+                    if let Ok(rep) = self.mixer.delegate(scope::MIXER_PLAY, watch_child)
+                        && let Some(g) = derive_handle(rep.mixer.cap(), rights, 0)
+                    {
+                        child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g, rep.mixer, watch_gate]);
+                    } else {
+                        let g = derive_handle(MIXER_PLAY, rights, 0).ok_or(Error::SpawnFailed)?;
+                        child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g]);
+                    }
+                }
+                AppCap::AudioCapture => {
+                    let watch_gate = self
+                        .net_revoke_root
+                        .as_ref()
+                        .and_then(|root| derive_handle(root.cap(), Rights::READ, 0))
+                        .ok_or(Error::SpawnFailed)?;
+                    let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
+                    if let Ok(rep) = self.mixer.delegate(scope::MIXER_CAPTURE, watch_child)
+                        && let Some(g) = derive_handle(rep.mixer.cap(), rights, 0)
+                    {
+                        child_grants[SLOT_AUDIO_CAPTURE as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g, rep.mixer, watch_gate]);
+                    }
+                }
+                AppCap::Camera => {
+                    let cam_id =
+                        self.devices.list(dev_mgr::Class::Camera, 0).ok().and_then(|listed| listed.devices.iter().next().map(|d| d.id));
+                    if let Some(cam_id) = cam_id
+                        && let Ok(opened) = self.devices.open(cam_id, None)
+                    {
+                        let mut cam = camera_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, SERVICE_CALL_LIMIT));
+                        let watch_gate = self
+                            .net_revoke_root
+                            .as_ref()
+                            .and_then(|root| derive_handle(root.cap(), Rights::READ, 0))
+                            .ok_or(Error::SpawnFailed)?;
+                        let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
+                        if let Ok(rep) = cam.delegate(watch_child)
+                            && let Some(g) = derive_handle(rep.device.cap(), rights, 0)
+                        {
+                            child_grants[SLOT_CAMERA as usize] = Grant::lend(g.cap(), rights);
+                            scope_labels.push(cap.scope_label());
+                            template_gates.push(vec![g, rep.device, watch_gate]);
+                        }
+                    }
                 }
                 AppCap::AudioControl if is_system => {
-                    let g = derive_handle(MIXER, rights, 0).ok_or(Error::SpawnFailed)?;
-                    child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
-                    scope_labels.push(cap.scope_label());
-                    template_gates.push(vec![g]);
+                    let watch_gate = self
+                        .net_revoke_root
+                        .as_ref()
+                        .and_then(|root| derive_handle(root.cap(), Rights::READ, 0))
+                        .ok_or(Error::SpawnFailed)?;
+                    let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
+                    if let Ok(rep) = self.mixer.delegate(scope::MIXER_PLAY | scope::MIXER_CONTROL, watch_child)
+                        && let Some(g) = derive_handle(rep.mixer.cap(), rights, 0)
+                    {
+                        child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g, rep.mixer, watch_gate]);
+                    } else {
+                        let g = derive_handle(MIXER, rights, 0).ok_or(Error::SpawnFailed)?;
+                        child_grants[SLOT_AUDIO as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g]);
+                    }
                 }
                 AppCap::NetDns => {
                     if let Ok(rep) = self.net.open_dns()
@@ -1250,7 +1323,7 @@ impl SessionService {
                 if i > 0 {
                     options.push(',');
                 }
-                options.push_str(name);
+                let _ = core::fmt::write(&mut options, format_args!("{name}:{}", SLOT_FIRST_DIR + i as u64));
             }
         }
         if !extra_args.is_empty() {

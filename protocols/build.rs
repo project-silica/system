@@ -6,6 +6,7 @@ fn main() {
     let files: Vec<PathBuf> = [
         "audio/device.idl",
         "audio/mixer.idl",
+        "camera/device.idl",
         "device/manager.idl",
         "system/manager.idl",
         "input/device.idl",

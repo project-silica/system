@@ -25,6 +25,7 @@ silica-driver = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
 silica-input = { workspace = true }
+uvc = { workspace = true }
 
 [features]
 harness = ["silica-driver/harness"]

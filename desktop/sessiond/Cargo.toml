@@ -10,9 +10,9 @@ publish.workspace = true
 provides = "silica.session.Manager"
 needs = [
     "silica.ui.Compositor:surface+shell",
-    "silica.audio.Mixer:control",
+    "silica.audio.Mixer:play+capture+control",
     "silica.net.Tcp:observe+dns+control+connect+udp+loopback-listen",
-    "silica.device.Manager:list+tpm",
+    "silica.device.Manager:list+tpm+camera",
     "silica.system.Manager:observe+control+power",
     "silica.fs.Volumes:list+read+write",
     "silica.system.Slots:read",

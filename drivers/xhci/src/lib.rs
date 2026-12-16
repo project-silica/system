@@ -676,4 +676,43 @@ mod tests {
         assert!(bm2 > bc && r.lookup(bm).is_none() && r.lookup(bm2).unwrap().slot_id == 2);
         assert!(r.unregister_badge(bc).is_some() && r.lookup(bc).is_none() && r.lookup(bt).unwrap().kind == HidKind::Tablet);
     }
+
+    #[test]
+    fn isoch_trb_endpoint_context_and_periodic_bandwidth_scheduling() {
+        // Isoch TRB encoding with SIA=true and explicit frame_id.
+        let t_sia = Trb::isoch(0x8000_0000, 3072, 2, 0, true, true, None);
+        assert_eq!(t_sia.trb_type(), TRB_ISOCH);
+        assert_eq!(t_sia.status & 0x1_FFFF, 3072);
+        assert_ne!(t_sia.control & TRB_FLAG_SIA, 0);
+        assert_ne!(t_sia.control & TRB_FLAG_IOC, 0);
+        assert_ne!(t_sia.control & TRB_FLAG_ISP, 0);
+        assert_eq!((t_sia.control >> 7) & 3, 2);
+
+        let t_fid = Trb::isoch(0x8000_1000, 1024, 0, 1, true, false, Some(0x3A5));
+        assert_eq!(t_fid.control & TRB_FLAG_SIA, 0);
+        assert_eq!((t_fid.control >> 20) & 0x7FF, 0x3A5);
+
+        // Isochronous Endpoint Context MUST have CErr == 0 per xHCI 1.2 §6.2.3.1.
+        let ep = encode_ep_ctx(EP_TYPE_ISOCH_IN, 1024, 2, xhci_isoch_interval(UsbSpeed::High, 1), 0x4000_0000, true, 3072);
+        assert_eq!((ep[0] >> 16) & 0xFF, 0);
+        assert_eq!((ep[1] >> 1) & 3, 0, "CErr must be 0 for Isochronous endpoints");
+        assert_eq!((ep[1] >> 3) & 7, EP_TYPE_ISOCH_IN as u32);
+        assert_eq!((ep[1] >> 8) & 0xFF, 2);
+        assert_eq!(ep[1] >> 16, 1024);
+        assert_eq!(ep[4] >> 16, 3072);
+        assert_eq!(ep[4] & 0xFFFF, 3072);
+
+        assert_eq!(xhci_isoch_interval(UsbSpeed::Full, 1), 3);
+        assert_eq!(xhci_isoch_interval(UsbSpeed::High, 1), 0);
+        assert_eq!(xhci_isoch_interval(UsbSpeed::Super, 4), 3);
+
+        // Periodic bandwidth tracker enforces USB 2.0 HS microframe ceiling and releases cleanly.
+        let mut bw = PeriodicBandwidthTracker::new();
+        let c1 = bw.try_reserve(UsbSpeed::High, 3072, 0).expect("3072 B/uframe fits HS cap");
+        assert_eq!(c1, 3072);
+        assert!(bw.try_reserve(UsbSpeed::High, 3072, 0).is_none(), "second 3072 B/uframe exceeds HS periodic budget");
+        bw.release(c1);
+        assert_eq!(bw.reserved(), 0);
+        assert!(bw.try_reserve(UsbSpeed::High, 3072, 0).is_some());
+    }
 }

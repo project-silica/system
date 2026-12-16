@@ -39,7 +39,7 @@ use silica_ui::tokens::{AccentColor, Radii, Theme, ThemeKind};
 use shelld::dock::{DOCK_EXCLUSIVE_ZONE, DOCK_RADIUS, DOCK_SURFACE_H, DockTarget, DockView};
 use shelld::login::{LoginAction, LoginView};
 use shelld::model::{
-    AudioOutput, AudioSnapshot, HomeFileEntry, NetSnapshot, OverlayKind, PopoverKind, ShellApp, ShellCommand, ShellGrant, ShellModel,
+    AudioInput, AudioOutput, HomeFileEntry, NetSnapshot, OverlayKind, PopoverKind, ShellApp, ShellCommand, ShellGrant, ShellModel,
     ShellNotif, ShellWindow,
 };
 use shelld::notifications::{BANNER_SIZE, build_banner_view};
@@ -349,12 +349,17 @@ impl ShellAppState {
 
     fn refresh_audio(&mut self) {
         if let Ok(r) = self.audio.list_outputs() {
-            self.model.audio = AudioSnapshot {
-                volume_pct: r.master_volume_pct,
-                muted: r.muted,
-                outputs: r.outputs.iter().map(|o| AudioOutput { id: o.id, name: String::from(o.name), active: o.active }).collect(),
-            };
+            self.model.audio.volume_pct = r.master_volume_pct;
+            self.model.audio.muted = r.muted;
+            self.model.audio.outputs =
+                r.outputs.iter().map(|o| AudioOutput { id: o.id, name: String::from(o.name), active: o.active }).collect();
             self.dirty_dock = true;
+            self.dirty_popup = true;
+        }
+        if let Ok(r) = self.audio.list_inputs() {
+            self.model.audio.input_muted = r.muted;
+            self.model.audio.inputs =
+                r.inputs.iter().map(|i| AudioInput { id: i.id, name: String::from(i.name), active: i.active }).collect();
             self.dirty_popup = true;
         }
     }
@@ -774,6 +779,15 @@ impl ShellAppState {
             ShellCommand::SelectAudioOutput(id) => {
                 let _ = self.audio.select_output(id);
                 self.refresh_audio();
+            }
+            ShellCommand::SelectAudioInput(id) => {
+                let _ = self.audio.select_input(id);
+                self.refresh_audio();
+            }
+            ShellCommand::SetInputMute(muted) => {
+                self.model.audio.input_muted = muted;
+                let _ = self.audio.set_input_mute(muted);
+                self.dirty_popup = true;
             }
             ShellCommand::RevokeGrant(grant_id) => {
                 let _ = self.sess.revoke_grant(grant_id);
