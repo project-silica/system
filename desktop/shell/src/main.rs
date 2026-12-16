@@ -219,6 +219,15 @@ impl ShellAppState {
     }
 
     fn refresh_displays(&mut self) {
+        if let Ok(r) = self.comp.displays_v2()
+            && let Some(d) = r.displays.iter().next()
+            && d.width >= 320
+            && d.height >= 240
+        {
+            self.display_w = d.width;
+            self.display_h = d.height;
+            return;
+        }
         if let Ok(r) = self.comp.displays()
             && let Some(d) = r.displays.iter().next()
             && d.width >= 320
@@ -315,6 +324,7 @@ impl ShellAppState {
 
     fn refresh_windows(&mut self) {
         if let Ok(r) = self.comp.windows() {
+            let prev_fs = self.model.has_fullscreen_window();
             self.model.windows = r
                 .windows
                 .iter()
@@ -324,8 +334,12 @@ impl ShellAppState {
                     title: String::from(w.title),
                     focused: w.focused,
                     minimized: w.minimized,
+                    fullscreen: w.tile == silica_protocols::ui::surface::Tile::Fullscreen.raw(),
                 })
                 .collect();
+            if self.model.has_fullscreen_window() != prev_fs {
+                self.ensure_dock_surface();
+            }
             self.dirty_dock = true;
             if self.overlay_kind == OverlayKind::Switcher {
                 self.dirty_overlay = true;
@@ -461,7 +475,7 @@ impl ShellAppState {
         if self.model.locked {
             return;
         }
-        let hide = self.model.prefs.dock_autohide;
+        let hide = self.model.prefs.dock_autohide || self.model.has_fullscreen_window();
         let collapsed = hide && !self.dock_view.revealed && self.popup_surf.is_none() && !self.dock_view.animating();
         if self.dock_mode != Some((hide, collapsed)) {
             self.dock_surf = None;

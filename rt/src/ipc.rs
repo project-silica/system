@@ -766,6 +766,37 @@ impl Listener {
         sys::recv_listening(self.endpoint, notification, wait)
     }
 
+    /// Receive the next message or `notification` signals, parking any arriving
+    /// call on a reusable parking notification so the caller may keep it parked
+    /// and answer later via [`Parked::answer`] without blocking the event loop.
+    pub fn recv_listening_parked(&mut self, notification: Cap, wait: Wait) -> Result<(sys::Message, Option<Parked>), Error> {
+        crate::serving();
+        let buf = buffer();
+        refill_accept(&buf);
+        let park = take_park();
+        let park_cap = park.map_or(Cap::NONE, |(_, c)| c);
+        let m = match sys::recv_with(self.endpoint, notification, wait, park_cap) {
+            Ok(m) => m,
+            Err(e) => {
+                if let Some((i, _)) = park {
+                    free_park(i);
+                }
+                return Err(e);
+            }
+        };
+        if m.signals().is_some() {
+            if let Some((i, _)) = park {
+                free_park(i);
+            }
+            return Ok((m, None));
+        }
+        let parked = park.filter(|(_, c)| sys::recv(*c, Wait::Poll) == Err(Error::InUse));
+        if let (Some((i, _)), None) = (park, parked) {
+            free_park(i);
+        }
+        Ok((m, parked.map(|(index, note)| Parked { index, note })))
+    }
+
     /// `m`, just received, is an IDL request (a call): hand it to `handle`
     /// as [`serve`] would and send the reply.
     pub fn answer(&mut self, m: &sys::Message, handle: impl FnOnce(&[u8], CapList<Handle>, &mut [u8], &mut CapList<Handle>) -> usize) {
@@ -777,6 +808,36 @@ impl Listener {
         // A caller that has gone is nobody to answer.
         let _ = sys::reply(info(n, sent), words);
         given(&buf, slots, sent);
+    }
+
+    /// Like [`Self::answer`], but hands `parked` to `handle`: if `handle` takes
+    /// `parked` out (`parked.take()`), no reply is sent now and `handle` will
+    /// later answer via [`Parked::answer`].
+    pub fn answer_or_park(
+        &mut self,
+        m: &sys::Message,
+        mut parked: Option<Parked>,
+        handle: impl FnOnce(&[u8], CapList<Handle>, &mut [u8], &mut CapList<Handle>, &mut Option<Parked>) -> usize,
+    ) {
+        let buf = buffer();
+        let was_parked = parked.is_some();
+        let mut reply_caps = CapList::new();
+        let n = dispatch(&buf, m, &mut self.request, &mut self.reply[..], &mut reply_caps, |req, caps, out, rc| {
+            handle(req, caps, out, rc, &mut parked)
+        });
+        match (was_parked, parked) {
+            // Kept for later async reply.
+            (true, None) => {}
+            // Answered immediately through the parking notification.
+            (true, Some(t)) => t.answer(&self.reply[..n], reply_caps),
+            // Not parked: reply directly on this thread.
+            (false, _) => {
+                let (slots, sent) = give(&buf, &mut reply_caps);
+                let words = pack(&buf, &self.reply[..n]);
+                let _ = sys::reply(info(n, sent), words);
+                given(&buf, slots, sent);
+            }
+        }
     }
 }
 

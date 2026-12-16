@@ -99,7 +99,7 @@ impl Grants {
         let fonts = manifest.has_cap(&AppCap::Fonts).then_some(slot_cap(SLOT_FONTS));
         let certs = manifest.has_cap(&AppCap::Certs).then_some(slot_cap(SLOT_CERTS));
         let notify = manifest.has_cap(&AppCap::Notify).then_some(slot_cap(SLOT_NOTIFY));
-        let picker = manifest.has_cap(&AppCap::Picker).then_some(slot_cap(SLOT_PICKER));
+        let picker = (manifest.has_cap(&AppCap::Picker) || manifest.has_cap(&AppCap::Screencast)).then_some(slot_cap(SLOT_PICKER));
         let activation = manifest.single_instance.then_some(slot_cap(SLOT_ACTIVATION));
         let mut dirs = Vec::new();
         for (i, (name, _write)) in manifest.dir_caps().enumerate() {

@@ -36,6 +36,14 @@ pub const KIND_CLOSE: u8 = 8;
 pub const KIND_POINTER_LEAVE: u8 = 9;
 pub const KIND_TEXT: u8 = 10;
 pub const KIND_A11Y_PERFORM: u8 = 11;
+pub const KIND_DRAG_ENTER: u8 = 12;
+pub const KIND_DRAG_MOTION: u8 = 13;
+pub const KIND_DRAG_LEAVE: u8 = 14;
+pub const KIND_DROP: u8 = 15;
+pub const KIND_IME_PREEDIT: u8 = 16;
+pub const KIND_IME_COMMIT: u8 = 17;
+pub const KIND_IME_CANCEL: u8 = 18;
+pub const KIND_IME_DELETE_SURROUNDING: u8 = 19;
 
 /// Standard pointer button indices matching `silica_input::BTN_*`.
 pub const BTN_LEFT: u16 = 1;
@@ -158,6 +166,22 @@ pub enum UiEvent {
     /// Asynchronous accessibility action dispatched from the compositor's `A11y::perform`
     /// without blocking the compositor on the client (format 4).
     A11yPerform { node_id: u32, action: u32 },
+    /// Drag-and-drop pointer entered this surface at `(x, y)` (call `drag_types` / `drag_accept`).
+    DragEnter { x: i32, y: i32, mods: u8 },
+    /// Drag-and-drop pointer moved inside this surface to `(x, y)`.
+    DragMotion { x: i32, y: i32, mods: u8 },
+    /// Drag-and-drop pointer left this surface (or drag was cancelled).
+    DragLeave,
+    /// Drag-and-drop payload was dropped on this surface at `(x, y)` (call `drag_read`).
+    Drop { x: i32, y: i32, mods: u8 },
+    /// IME preedit text updated (`len` UTF-8 bytes available via `Surface::ime_read`).
+    ImePreedit { cursor_start: u32, cursor_end: u32, len: u32 },
+    /// IME committed text (`len` UTF-8 bytes available via `Surface::ime_read`).
+    ImeCommit { len: u32 },
+    /// IME composition cancelled; discard any active preedit string.
+    ImeCancel,
+    /// IME requests deleting `before` / `after` UTF-8 bytes around the caret.
+    ImeDeleteSurrounding { before: u32, after: u32 },
 }
 
 /// Pack `Configure` flags from window state.
@@ -241,6 +265,14 @@ impl UiEvent {
             UiEvent::PointerLeave => (KIND_POINTER_LEAVE, 0, 0, 0, 0, 0),
             UiEvent::Text { .. } => return out,
             UiEvent::A11yPerform { node_id, action } => (KIND_A11Y_PERFORM, 0, 0, node_id as i32, action as i32, 0),
+            UiEvent::DragEnter { x, y, mods } => (KIND_DRAG_ENTER, mods & 0x0F, 0, x, y, 0),
+            UiEvent::DragMotion { x, y, mods } => (KIND_DRAG_MOTION, mods & 0x0F, 0, x, y, 0),
+            UiEvent::DragLeave => (KIND_DRAG_LEAVE, 0, 0, 0, 0, 0),
+            UiEvent::Drop { x, y, mods } => (KIND_DROP, mods & 0x0F, 0, x, y, 0),
+            UiEvent::ImePreedit { cursor_start, cursor_end, len } => (KIND_IME_PREEDIT, 0, 0, cursor_start as i32, cursor_end as i32, len),
+            UiEvent::ImeCommit { len } => (KIND_IME_COMMIT, 0, 0, 0, 0, len),
+            UiEvent::ImeCancel => (KIND_IME_CANCEL, 0, 0, 0, 0, 0),
+            UiEvent::ImeDeleteSurrounding { before, after } => (KIND_IME_DELETE_SURROUNDING, 0, 0, before as i32, after as i32, 0),
         };
         out[0] = kind;
         out[1] = flags;
@@ -324,6 +356,14 @@ impl UiEvent {
                 }
                 Some(UiEvent::A11yPerform { node_id, action })
             }
+            KIND_DRAG_ENTER => Some(UiEvent::DragEnter { x: a, y: b, mods: flags & 0x0F }),
+            KIND_DRAG_MOTION => Some(UiEvent::DragMotion { x: a, y: b, mods: flags & 0x0F }),
+            KIND_DRAG_LEAVE => Some(UiEvent::DragLeave),
+            KIND_DROP => Some(UiEvent::Drop { x: a, y: b, mods: flags & 0x0F }),
+            KIND_IME_PREEDIT => Some(UiEvent::ImePreedit { cursor_start: a as u32, cursor_end: b as u32, len: extra }),
+            KIND_IME_COMMIT => Some(UiEvent::ImeCommit { len: extra }),
+            KIND_IME_CANCEL => Some(UiEvent::ImeCancel),
+            KIND_IME_DELETE_SURROUNDING => Some(UiEvent::ImeDeleteSurrounding { before: a as u32, after: b as u32 }),
             _ => None,
         }
     }
@@ -347,6 +387,14 @@ mod tests {
             UiEvent::PointerLeave,
             UiEvent::text("éñü").unwrap(),
             UiEvent::A11yPerform { node_id: 17, action: 1 },
+            UiEvent::DragEnter { x: 40, y: 50, mods: MOD_SHIFT },
+            UiEvent::DragMotion { x: 45, y: 55, mods: 0 },
+            UiEvent::DragLeave,
+            UiEvent::Drop { x: 48, y: 60, mods: MOD_CTRL },
+            UiEvent::ImePreedit { cursor_start: 2, cursor_end: 5, len: 9 },
+            UiEvent::ImeCommit { len: 12 },
+            UiEvent::ImeCancel,
+            UiEvent::ImeDeleteSurrounding { before: 3, after: 1 },
         ];
         let st = SurfaceState {
             width: 1280,

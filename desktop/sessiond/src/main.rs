@@ -24,7 +24,7 @@ extern crate alloc;
 
 mod picker;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -33,11 +33,11 @@ use sessiond::{
     CREDENTIAL_SALT_LEN, CredentialRecord, HOME_SUBDIRS, LaunchMemoryPlan, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES,
     MAX_PREFERENCES_BYTES, MAX_WORKSPACE_STATE_BYTES, PreferencesState, SessionCore, TpmCheck, WindowGeomRecord, ct_eq_32, decode_state,
     derive_tpm_auth, hash_tpm_verify_token, is_valid_username, keeps_crashing, launch_memory_plan, parse_launch_spec, settings_tab_arg,
-    wipe_bytes,
+    valid_mime_type, wipe_bytes,
 };
 use silica_formats::blake2s::Blake2s;
 use silica_formats::elf::Elf;
-use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, refusal, status_reply};
+use silica_idl_rt::{Array, Caller, CapList, Header, MAX_MESSAGE, Status, encode_error_reply, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
     AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_CERTS,
@@ -69,7 +69,7 @@ use silica_protocols::ui::compositor::{self, Theme as WireTheme};
 use silica_protocols::ui::notifications::{
     self as notif_proto, ListReply as NotifListReply, ListRequest as NotifListRequest, NotificationItem,
 };
-use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
+use silica_rt::ipc::{Channel, Handle, Listener, Parked, free_slot, release_slot};
 use silica_rt::mem::{self, OwnedObject};
 use silica_rt::mmio::Mmio;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
@@ -149,6 +149,7 @@ const _: () = {
     assert!(notif_proto::scope::SHELL == scope::NOTIFICATIONS_SHELL);
     assert!(picker_proto::scope::OPEN == scope::PICKER_OPEN);
     assert!(picker_proto::scope::SAVE == scope::PICKER_SAVE);
+    assert!(picker_proto::scope::SCREENCAST == scope::PICKER_SCREENCAST);
 };
 
 const fn call_rights() -> Rights {
@@ -167,6 +168,33 @@ fn derive_handle(src: Cap, rights: Rights, badge: u64) -> Option<Handle> {
 struct LiveGrant {
     grant_id: u64,
     gates: Vec<Handle>,
+}
+
+/// What kind of `silica.session.Picker` RPC is parked awaiting user interaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingPickerKind {
+    OpenFile,
+    SaveFile,
+    OpenFiles,
+    OpenDirectory,
+    OpenFilesSession,
+    RequestScreencast,
+}
+
+/// Parked asynchronous Picker call driven by `SIG_PICKER_EVENTS` in `sessiond`'s main loop.
+struct PendingPicker {
+    parked: Parked,
+    caller_badge: u64,
+    caller_child_id: u64,
+    kind: PendingPickerKind,
+    modal: picker::ActivePicker,
+}
+
+/// Queued files from an unlimited `Picker::open_files_session @5`, drained via `next_picked_file @6`.
+struct PickedSession {
+    id: u32,
+    caller_child_id: u64,
+    files: VecDeque<(Handle, String)>,
 }
 
 impl LiveGrant {
@@ -232,6 +260,15 @@ struct SessionService {
     low_mem_note: Option<Handle>,
     /// Root notification used to derive per-grant `netd.delegate` revocation tokens.
     net_revoke_root: Option<OwnedObject>,
+    /// Active non-blocking Picker modal parked on a kernel reply token (at most one at a time).
+    pending_picker: Option<PendingPicker>,
+    /// Active unlimited multi-file picker sessions awaiting `next_picked_file @6` draining.
+    picked_sessions: Vec<PickedSession>,
+    next_picked_session_id: u32,
+    /// Dynamic grants owned by non-child callers (e.g. test harnesses), revocable via `revoke_grant`.
+    standalone_grants: Vec<(LiveGrant, OwnedObject)>,
+    /// Backing notification objects kept alive for per-app runtime grants (e.g. screencast watch).
+    runtime_grant_objects: Vec<(u64, OwnedObject)>,
     /// Current caller badge (used during Notifications / Picker dispatch).
     active_badge: u64,
     listed_grants: Vec<GrantRecord<'static>>,
@@ -271,6 +308,11 @@ impl SessionService {
             prepared_apps: BTreeMap::new(),
             low_mem_note: None,
             net_revoke_root: OwnedObject::new(ObjectType::Notification, 0).ok(),
+            pending_picker: None,
+            picked_sessions: Vec::new(),
+            next_picked_session_id: 1,
+            standalone_grants: Vec::new(),
+            runtime_grant_objects: Vec::new(),
             active_badge: 0,
             listed_grants: Vec::new(),
         }
@@ -722,10 +764,21 @@ impl SessionService {
     }
 
     fn enter_locked_state(&mut self) {
+        self.cancel_pending_picker(picker_proto::Error::Cancelled);
+        self.picked_sessions.clear();
+        self.revoke_screencast_grants();
         let _ = self.core.lock();
         self.revoke_home_gates();
         let _ = self.compositor.set_locked(true);
         self.notify_pref_watchers();
+    }
+
+    fn revoke_screencast_grants(&mut self) {
+        let sc_ids: Vec<u64> =
+            self.core.active_grants().filter(|g| g.scope_label.starts_with("Screen sharing:")).map(|g| g.grant_id).collect();
+        for gid in sc_ids {
+            let _ = self.revoke_grant_inner(gid);
+        }
     }
 
     fn login_inner(&mut self, user: &str, passphrase: &str) -> Result<(), Error> {
@@ -942,7 +995,8 @@ impl SessionService {
         let control_badge =
             CLIENTS | child_id | ((scope::SESSION_OBSERVE | scope::SESSION_CONTROL | scope::SESSION_LAUNCH) << scope::SHIFT);
         let notify_badge = BADGE_NOTIFY | child_id | (scope::NOTIFICATIONS_NOTIFY << scope::SHIFT);
-        let picker_badge = BADGE_PICKER | child_id | ((scope::PICKER_OPEN | scope::PICKER_SAVE) << scope::SHIFT);
+        let mut picker_scopes: u64 = 0;
+        let mut picker_labels: Vec<String> = Vec::new();
 
         let dir_count = manifest.dir_caps().count();
         let mut child_grants = vec![Grant::none(); (SLOT_FIRST_DIR as usize) + dir_count];
@@ -1132,10 +1186,12 @@ impl SessionService {
                     template_gates.push(vec![g]);
                 }
                 AppCap::Picker => {
-                    let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
-                    child_grants[SLOT_PICKER as usize] = Grant::badged(g.cap(), rights, picker_badge);
-                    scope_labels.push(cap.scope_label());
-                    template_gates.push(vec![g]);
+                    picker_scopes |= scope::PICKER_OPEN | scope::PICKER_SAVE;
+                    picker_labels.push(cap.scope_label());
+                }
+                AppCap::Screencast => {
+                    picker_scopes |= scope::PICKER_SCREENCAST;
+                    picker_labels.push(cap.scope_label());
                 }
                 AppCap::Dir { name, write } => {
                     let slot_idx = (SLOT_FIRST_DIR as usize) + next_dir_idx;
@@ -1151,6 +1207,14 @@ impl SessionService {
                 }
                 _ => return Err(Error::SpawnFailed),
             }
+        }
+
+        if picker_scopes != 0 {
+            let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
+            let picker_badge = BADGE_PICKER | child_id | (picker_scopes << scope::SHIFT);
+            child_grants[SLOT_PICKER as usize] = Grant::badged(g.cap(), rights, picker_badge);
+            scope_labels.push(picker_labels.join(" + "));
+            template_gates.push(vec![g]);
         }
 
         if net_scopes != 0 {
@@ -1268,19 +1332,27 @@ impl SessionService {
 
     fn revoke_grant_inner(&mut self, grant_id: u64) -> Result<(), Error> {
         let entry = self.core.revoke_grant(grant_id)?;
+        let mut revoked = false;
         for app in &mut self.running {
             if let Some(pos) = app.grants.iter().position(|g| g.grant_id == grant_id) {
                 let live = app.grants.swap_remove(pos);
                 live.revoke_now();
+                revoked = true;
                 break;
             }
         }
+        if !revoked && let Some(pos) = self.standalone_grants.iter().position(|(g, _)| g.grant_id == grant_id) {
+            let (live, _obj) = self.standalone_grants.swap_remove(pos);
+            live.revoke_now();
+        }
+        self.runtime_grant_objects.retain(|(gid, _)| *gid != grant_id);
         println!("sessiond: revoked grant {} ({} / {})", entry.grant_id, entry.app_name, entry.scope_label);
         self.notify_pref_watchers();
         Ok(())
     }
 
     fn handle_compositor_restarted(&mut self) {
+        self.cancel_pending_picker(picker_proto::Error::Cancelled);
         let _ = self.core.on_compositor_restarted();
         println!("sessiond: compositor restarted (#{}); re-syncing desktop state", self.core.compositor_restarts());
         let locked = self.core.state() == State::Locked;
@@ -1317,6 +1389,13 @@ impl SessionService {
         let mut app = self.running.swap_remove(pos);
         let app_id = app.app_id.clone();
         self.loader_grants.remove(&app.child_id);
+        self.picked_sessions.retain(|s| s.caller_child_id != app.child_id);
+        if self.pending_picker.as_ref().is_some_and(|p| p.caller_child_id == app.child_id) {
+            self.cancel_pending_picker(picker_proto::Error::Cancelled);
+        }
+        for g in &app.grants {
+            self.runtime_grant_objects.retain(|(gid, _)| *gid != g.grant_id);
+        }
         app.revoke_all_grants();
         let _ = app.child.destroy();
         let _ = mem::trim();
@@ -1717,6 +1796,7 @@ impl SessionService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn answer_picker_rpc(
         &mut self,
         badge: u64,
@@ -1725,8 +1805,10 @@ impl SessionService {
         caps: CapList<Handle>,
         reply: &mut [u8],
         reply_caps: &mut CapList<Handle>,
+        parked: &mut Option<Parked>,
     ) -> usize {
         self.active_badge = badge;
+        let caller_child_id = badge & CHILD_ID_MASK;
         if let Ok(hdr) = Header::decode(request)
             && !hdr.reply
             && hdr.version == picker_proto::VERSION
@@ -1734,162 +1816,190 @@ impl SessionService {
             match hdr.ordinal {
                 picker_proto::OpenFileRequest::ORDINAL => {
                     if !caller.has(scope::PICKER_OPEN) {
-                        return status_reply(
-                            reply,
-                            reply_caps,
-                            picker_proto::OpenFileRequest::ORDINAL,
-                            picker_proto::VERSION,
-                            Status::PermissionDenied,
-                        );
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
                     }
                     let req = match picker_proto::OpenFileRequest::decode_message(request, caps) {
                         Ok(r) => r,
-                        Err(e) => {
-                            return status_reply(
-                                reply,
-                                reply_caps,
-                                picker_proto::OpenFileRequest::ORDINAL,
-                                picker_proto::VERSION,
-                                refusal(e),
-                            );
-                        }
+                        Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e)),
                     };
                     let filters: Vec<String> = req.mime_types.iter().map(String::from).collect();
-                    let res = self.run_picker(picker::PickerMode::OpenSingle { mime_types: filters }, false);
-                    return match res {
-                        Ok(mut picked) => {
-                            if let Some((file, name)) = picked.files.drain(..).next() {
-                                let rep = picker_proto::OpenFileReply { file, name: name.as_str() };
-                                rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
-                                    status_reply(
-                                        reply,
-                                        reply_caps,
-                                        picker_proto::OpenFileRequest::ORDINAL,
-                                        picker_proto::VERSION,
-                                        Status::ReplyTooLarge,
-                                    )
-                                })
-                            } else {
-                                encode_error_reply(
-                                    reply,
-                                    reply_caps,
-                                    picker_proto::OpenFileRequest::ORDINAL,
-                                    picker_proto::VERSION,
-                                    &picker_proto::Error::Cancelled,
-                                )
-                                .unwrap_or(0)
-                            }
-                        }
-                        Err(e) => encode_error_reply(reply, reply_caps, picker_proto::OpenFileRequest::ORDINAL, picker_proto::VERSION, &e)
-                            .unwrap_or(0),
-                    };
+                    return self.start_async_picker(
+                        badge,
+                        caller_child_id,
+                        PendingPickerKind::OpenFile,
+                        picker::PickerMode::OpenSingle { mime_types: filters },
+                        false,
+                        hdr.ordinal,
+                        reply,
+                        reply_caps,
+                        parked,
+                    );
                 }
                 picker_proto::SaveFileRequest::ORDINAL => {
                     if !caller.has(scope::PICKER_SAVE) {
-                        return status_reply(
-                            reply,
-                            reply_caps,
-                            picker_proto::SaveFileRequest::ORDINAL,
-                            picker_proto::VERSION,
-                            Status::PermissionDenied,
-                        );
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
                     }
                     let req = match picker_proto::SaveFileRequest::decode_message(request, caps) {
                         Ok(r) => r,
-                        Err(e) => {
-                            return status_reply(
-                                reply,
-                                reply_caps,
-                                picker_proto::SaveFileRequest::ORDINAL,
-                                picker_proto::VERSION,
-                                refusal(e),
-                            );
-                        }
+                        Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e)),
                     };
+                    if !valid_mime_type(req.mime_type) {
+                        return encode_error_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, &picker_proto::Error::Invalid)
+                            .unwrap_or(0);
+                    }
                     let suggested = String::from(req.suggested_name);
-                    let res = self.run_picker(picker::PickerMode::Save { suggested_name: suggested }, true);
-                    return match res {
-                        Ok(mut picked) => {
-                            if let Some((file, name)) = picked.files.drain(..).next() {
-                                let rep = picker_proto::SaveFileReply { file, name: name.as_str() };
-                                rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
-                                    status_reply(
-                                        reply,
-                                        reply_caps,
-                                        picker_proto::SaveFileRequest::ORDINAL,
-                                        picker_proto::VERSION,
-                                        Status::ReplyTooLarge,
-                                    )
-                                })
-                            } else {
-                                encode_error_reply(
-                                    reply,
-                                    reply_caps,
-                                    picker_proto::SaveFileRequest::ORDINAL,
-                                    picker_proto::VERSION,
-                                    &picker_proto::Error::Cancelled,
-                                )
-                                .unwrap_or(0)
-                            }
-                        }
-                        Err(e) => encode_error_reply(reply, reply_caps, picker_proto::SaveFileRequest::ORDINAL, picker_proto::VERSION, &e)
-                            .unwrap_or(0),
-                    };
+                    let mime_type = String::from(req.mime_type);
+                    return self.start_async_picker(
+                        badge,
+                        caller_child_id,
+                        PendingPickerKind::SaveFile,
+                        picker::PickerMode::Save { suggested_name: suggested, mime_type },
+                        true,
+                        hdr.ordinal,
+                        reply,
+                        reply_caps,
+                        parked,
+                    );
                 }
                 picker_proto::OpenFilesRequest::ORDINAL => {
                     if !caller.has(scope::PICKER_OPEN) {
-                        return status_reply(
-                            reply,
-                            reply_caps,
-                            picker_proto::OpenFilesRequest::ORDINAL,
-                            picker_proto::VERSION,
-                            Status::PermissionDenied,
-                        );
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
                     }
                     let req = match picker_proto::OpenFilesRequest::decode_message(request, caps) {
                         Ok(r) => r,
-                        Err(e) => {
-                            return status_reply(
-                                reply,
-                                reply_caps,
-                                picker_proto::OpenFilesRequest::ORDINAL,
-                                picker_proto::VERSION,
-                                refusal(e),
-                            );
-                        }
+                        Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e)),
                     };
                     let filters: Vec<String> = req.mime_types.iter().map(String::from).collect();
-                    let res = self.run_picker(picker::PickerMode::OpenMulti { mime_types: filters }, false);
-                    return match res {
-                        Ok(picked) => {
-                            let mut handles: Vec<Handle> = Vec::new();
-                            let mut owned_names: Vec<String> = Vec::new();
-                            for (h, n) in picked.files {
-                                handles.push(h);
-                                owned_names.push(n);
-                            }
-                            let mut h_iter = handles.into_iter();
-                            let name_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
-                            let rep = picker_proto::OpenFilesReply {
-                                file0: h_iter.next(),
-                                file1: h_iter.next(),
-                                file2: h_iter.next(),
-                                file3: h_iter.next(),
-                                names: Array::new(&name_refs),
-                            };
+                    return self.start_async_picker(
+                        badge,
+                        caller_child_id,
+                        PendingPickerKind::OpenFiles,
+                        picker::PickerMode::OpenMulti { mime_types: filters, max_files: Some(4) },
+                        false,
+                        hdr.ordinal,
+                        reply,
+                        reply_caps,
+                        parked,
+                    );
+                }
+                picker_proto::OpenDirectoryRequest::ORDINAL => {
+                    if !caller.has(scope::PICKER_OPEN) {
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
+                    }
+                    if let Err(e) = picker_proto::OpenDirectoryRequest::decode_message(request, caps) {
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e));
+                    }
+                    return self.start_async_picker(
+                        badge,
+                        caller_child_id,
+                        PendingPickerKind::OpenDirectory,
+                        picker::PickerMode::OpenDirectory,
+                        false,
+                        hdr.ordinal,
+                        reply,
+                        reply_caps,
+                        parked,
+                    );
+                }
+                picker_proto::OpenFilesSessionRequest::ORDINAL => {
+                    if !caller.has(scope::PICKER_OPEN) {
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
+                    }
+                    let req = match picker_proto::OpenFilesSessionRequest::decode_message(request, caps) {
+                        Ok(r) => r,
+                        Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e)),
+                    };
+                    let filters: Vec<String> = req.mime_types.iter().map(String::from).collect();
+                    return self.start_async_picker(
+                        badge,
+                        caller_child_id,
+                        PendingPickerKind::OpenFilesSession,
+                        picker::PickerMode::OpenMulti { mime_types: filters, max_files: None },
+                        false,
+                        hdr.ordinal,
+                        reply,
+                        reply_caps,
+                        parked,
+                    );
+                }
+                picker_proto::NextPickedFileRequest::ORDINAL => {
+                    if !caller.has(scope::PICKER_OPEN) {
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
+                    }
+                    let req = match picker_proto::NextPickedFileRequest::decode_message(request, caps) {
+                        Ok(r) => r,
+                        Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e)),
+                    };
+                    let Some(pos) = self.picked_sessions.iter().position(|s| s.id == req.session && s.caller_child_id == caller_child_id)
+                    else {
+                        return encode_error_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, &picker_proto::Error::Invalid)
+                            .unwrap_or(0);
+                    };
+                    let popped = self.picked_sessions[pos].files.pop_front();
+                    let remaining = self.picked_sessions[pos].files.len() as u32;
+                    if remaining == 0 {
+                        self.picked_sessions.swap_remove(pos);
+                    }
+                    return match popped {
+                        Some((file, name)) => {
+                            let rep = picker_proto::NextPickedFileReply { file, name: name.as_str(), remaining };
                             rep.encode_message(reply, reply_caps).unwrap_or_else(|_| {
-                                status_reply(
-                                    reply,
-                                    reply_caps,
-                                    picker_proto::OpenFilesRequest::ORDINAL,
-                                    picker_proto::VERSION,
-                                    Status::ReplyTooLarge,
-                                )
+                                status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
                             })
                         }
-                        Err(e) => encode_error_reply(reply, reply_caps, picker_proto::OpenFilesRequest::ORDINAL, picker_proto::VERSION, &e)
+                        None => encode_error_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, &picker_proto::Error::Invalid)
                             .unwrap_or(0),
                     };
+                }
+                picker_proto::RequestScreencastRequest::ORDINAL => {
+                    if !caller.has(scope::PICKER_SCREENCAST) {
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
+                    }
+                    let req = match picker_proto::RequestScreencastRequest::decode_message(request, caps) {
+                        Ok(r) => r,
+                        Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e)),
+                    };
+                    if !req.include_outputs && !req.include_windows {
+                        return encode_error_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, &picker_proto::Error::Invalid)
+                            .unwrap_or(0);
+                    }
+                    let mut targets: Vec<picker::ScreencastTarget> = Vec::new();
+                    if req.include_outputs
+                        && let Ok(disp) = self.compositor.displays_v2()
+                    {
+                        for (idx, d) in disp.displays.iter().enumerate() {
+                            targets.push(picker::ScreencastTarget {
+                                is_output: true,
+                                target_id: d.id,
+                                label: format!("Display {} ({}x{})", idx + 1, d.width, d.height),
+                                detail: String::from("Screen"),
+                            });
+                        }
+                    }
+                    if req.include_windows
+                        && let Ok(wins) = self.compositor.windows()
+                    {
+                        for w in wins.windows.iter() {
+                            targets.push(picker::ScreencastTarget {
+                                is_output: false,
+                                target_id: w.surface_id,
+                                label: if w.title.is_empty() { String::from(w.app_id) } else { String::from(w.title) },
+                                detail: format!("Window ({})", w.app_id),
+                            });
+                        }
+                    }
+                    let requester_app = self.caller_app_id(badge);
+                    return self.start_async_picker(
+                        badge,
+                        caller_child_id,
+                        PendingPickerKind::RequestScreencast,
+                        picker::PickerMode::Screencast { requester_app, targets },
+                        false,
+                        hdr.ordinal,
+                        reply,
+                        reply_caps,
+                        parked,
+                    );
                 }
                 _ => {}
             }
@@ -1897,20 +2007,215 @@ impl SessionService {
         picker_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
     }
 
-    fn run_picker(&mut self, mode: picker::PickerMode, write: bool) -> Result<picker::PickedFiles, picker_proto::Error> {
-        if self.core.state() != State::Active {
-            return Err(picker_proto::Error::Unavailable);
+    #[allow(clippy::too_many_arguments)]
+    fn start_async_picker(
+        &mut self,
+        badge: u64,
+        caller_child_id: u64,
+        kind: PendingPickerKind,
+        mode: picker::PickerMode,
+        write: bool,
+        ordinal: u32,
+        reply: &mut [u8],
+        reply_caps: &mut CapList<Handle>,
+        parked: &mut Option<Parked>,
+    ) -> usize {
+        if self.core.state() != State::Active || self.pending_picker.is_some() {
+            return encode_error_reply(reply, reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Unavailable).unwrap_or(0);
         }
-        let home = self.open_user_home(write).ok_or(picker_proto::Error::Unavailable)?;
-        picker::run_picker_modal(
+        let home_handle = if matches!(kind, PendingPickerKind::RequestScreencast) {
+            None
+        } else {
+            match self.open_user_home(write) {
+                Some(h) => Some(h),
+                None => {
+                    return encode_error_reply(reply, reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Unavailable)
+                        .unwrap_or(0);
+                }
+            }
+        };
+        let modal = match picker::ActivePicker::open(
             COMPOSITOR,
-            home,
+            home_handle,
             mode,
             self.core.prefs().dark_theme,
             self.core.prefs().accent,
             SERVICE_CALL_LIMIT,
-            SIG_COMPOSITOR_RESTART,
-        )
+        ) {
+            Ok(m) => m,
+            Err(e) => return encode_error_reply(reply, reply_caps, ordinal, picker_proto::VERSION, &e).unwrap_or(0),
+        };
+        let Some(token) = parked.take() else {
+            return encode_error_reply(reply, reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Unavailable).unwrap_or(0);
+        };
+        self.pending_picker = Some(PendingPicker { parked: token, caller_badge: badge, caller_child_id, kind, modal });
+        0
+    }
+
+    fn cancel_pending_picker(&mut self, err: picker_proto::Error) {
+        let Some(pending) = self.pending_picker.take() else {
+            return;
+        };
+        let ordinal = Self::picker_ordinal(pending.kind);
+        let mut reply = [0u8; 64];
+        let mut reply_caps = CapList::new();
+        let n = encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &err).unwrap_or(0);
+        pending.parked.answer(&reply[..n], reply_caps);
+    }
+
+    const fn picker_ordinal(kind: PendingPickerKind) -> u32 {
+        match kind {
+            PendingPickerKind::OpenFile => picker_proto::OpenFileRequest::ORDINAL,
+            PendingPickerKind::SaveFile => picker_proto::SaveFileRequest::ORDINAL,
+            PendingPickerKind::OpenFiles => picker_proto::OpenFilesRequest::ORDINAL,
+            PendingPickerKind::OpenDirectory => picker_proto::OpenDirectoryRequest::ORDINAL,
+            PendingPickerKind::OpenFilesSession => picker_proto::OpenFilesSessionRequest::ORDINAL,
+            PendingPickerKind::RequestScreencast => picker_proto::RequestScreencastRequest::ORDINAL,
+        }
+    }
+
+    /// Drive the active non-blocking Picker overlay when `SIG_PICKER_EVENTS` arrives.
+    fn step_active_picker(&mut self) {
+        let outcome = match self.pending_picker.as_mut() {
+            Some(p) => {
+                if !p.parked.waiting() {
+                    picker::PickerOutcome::Cancelled
+                } else {
+                    p.modal.poll()
+                }
+            }
+            None => return,
+        };
+        if matches!(outcome, picker::PickerOutcome::Pending) {
+            return;
+        }
+        let Some(pending) = self.pending_picker.take() else {
+            return;
+        };
+        // Drop `modal` before replying so the trusted overlay closes immediately.
+        drop(pending.modal);
+        let ordinal = Self::picker_ordinal(pending.kind);
+        let mut reply = vec![0u8; MAX_MESSAGE];
+        let mut reply_caps = CapList::new();
+
+        let n = match (pending.kind, outcome) {
+            (PendingPickerKind::OpenFile, picker::PickerOutcome::Files(mut files)) => {
+                if let Some((file, name)) = files.drain(..).next() {
+                    let rep = picker_proto::OpenFileReply { file, name: name.as_str() };
+                    rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
+                        status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
+                    })
+                } else {
+                    encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Cancelled)
+                        .unwrap_or(0)
+                }
+            }
+            (PendingPickerKind::SaveFile, picker::PickerOutcome::Files(mut files)) => {
+                if let Some((file, name)) = files.drain(..).next() {
+                    let rep = picker_proto::SaveFileReply { file, name: name.as_str() };
+                    rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
+                        status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
+                    })
+                } else {
+                    encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Cancelled)
+                        .unwrap_or(0)
+                }
+            }
+            (PendingPickerKind::OpenFiles, picker::PickerOutcome::Files(files)) => {
+                let mut handles: Vec<Handle> = Vec::new();
+                let mut owned_names: Vec<String> = Vec::new();
+                for (h, n) in files.into_iter().take(4) {
+                    handles.push(h);
+                    owned_names.push(n);
+                }
+                let mut h_iter = handles.into_iter();
+                let name_refs: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+                let rep = picker_proto::OpenFilesReply {
+                    file0: h_iter.next(),
+                    file1: h_iter.next(),
+                    file2: h_iter.next(),
+                    file3: h_iter.next(),
+                    names: Array::new(&name_refs),
+                };
+                rep.encode_message(&mut reply, &mut reply_caps)
+                    .unwrap_or_else(|_| status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge))
+            }
+            (PendingPickerKind::OpenDirectory, picker::PickerOutcome::Directory(dir, name)) => {
+                let rep = picker_proto::OpenDirectoryReply { dir, name: name.as_str() };
+                rep.encode_message(&mut reply, &mut reply_caps)
+                    .unwrap_or_else(|_| status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge))
+            }
+            (PendingPickerKind::OpenFilesSession, picker::PickerOutcome::Files(files)) => {
+                if files.is_empty() {
+                    encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Cancelled)
+                        .unwrap_or(0)
+                } else {
+                    if self.picked_sessions.len() >= 8 {
+                        self.picked_sessions.remove(0);
+                    }
+                    let session_id = self.next_picked_session_id;
+                    self.next_picked_session_id = self.next_picked_session_id.wrapping_add(1).max(1);
+                    let count = files.len() as u32;
+                    let queue: VecDeque<(Handle, String)> = files.into_iter().collect();
+                    self.picked_sessions.push(PickedSession { id: session_id, caller_child_id: pending.caller_child_id, files: queue });
+                    let rep = picker_proto::OpenFilesSessionReply { session: session_id, count };
+                    rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
+                        status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
+                    })
+                }
+            }
+            (PendingPickerKind::RequestScreencast, picker::PickerOutcome::Screencast { is_output, target_id, label }) => {
+                match self.mint_screencast_grant(pending.caller_badge, pending.caller_child_id, is_output, target_id, &label) {
+                    Ok((stream, grant_id)) => {
+                        let rep = picker_proto::RequestScreencastReply { stream, label: label.as_str(), grant_id };
+                        rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
+                            status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
+                        })
+                    }
+                    Err(e) => encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &e).unwrap_or(0),
+                }
+            }
+            (_, picker::PickerOutcome::Unavailable) => {
+                encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Unavailable)
+                    .unwrap_or(0)
+            }
+            _ => encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Cancelled)
+                .unwrap_or(0),
+        };
+        pending.parked.answer(&reply[..n], reply_caps);
+    }
+
+    /// Mint an O(1)-revocable `silica.ui.Screencast` capability bound to a Capability Shield grant.
+    /// Revoking the grant in Capability Shield revokes `watch_gate` -> kernel `CapNotice` fires
+    /// `SIG_SURFACE_GONE` in `compositor` -> immediate O(1) stream teardown.
+    fn mint_screencast_grant(
+        &mut self,
+        caller_badge: u64,
+        caller_child_id: u64,
+        is_output: bool,
+        target_id: u32,
+        label: &str,
+    ) -> Result<(Handle, u64), picker_proto::Error> {
+        let watch_obj = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| picker_proto::Error::Unavailable)?;
+        let watch_gate = derive_handle(watch_obj.cap(), Rights::WRITE, 0).ok_or(picker_proto::Error::Unavailable)?;
+        let watch_for_comp = derive_handle(watch_gate.cap(), Rights::WRITE, 0).ok_or(picker_proto::Error::Unavailable)?;
+        let (target_surface_id, output_id) = if is_output { (0u32, target_id) } else { (target_id, 0u32) };
+        let opened =
+            self.compositor.open_screencast(target_surface_id, output_id, watch_for_comp).map_err(|_| picker_proto::Error::Unavailable)?;
+
+        let app_id = self.caller_app_id(caller_badge);
+        let scope_label = format!("Screen sharing: {label}");
+        let entry = self.core.add_runtime_grant(&app_id, scope_label);
+        let grant_id = entry.grant_id;
+        let live = LiveGrant { grant_id, gates: vec![watch_gate] };
+        if let Some(app) = self.running.iter_mut().find(|r| r.child_id == caller_child_id) {
+            app.grants.push(live);
+            self.runtime_grant_objects.push((grant_id, watch_obj));
+        } else {
+            self.standalone_grants.push((live, watch_obj));
+        }
+        self.notify_pref_watchers();
+        Ok((opened.stream, grant_id))
     }
 
     fn handle_signals(&mut self, bits: u64) {
@@ -1948,11 +2253,19 @@ impl SessionService {
         if bits & SIG_LOW_MEM != 0 {
             self.evict_unused_prepared();
         }
+        if bits & picker::SIG_PICKER_EVENTS != 0 {
+            self.step_active_picker();
+        }
     }
 
     fn shutdown(&mut self) -> ! {
+        self.cancel_pending_picker(picker_proto::Error::Cancelled);
+        self.picked_sessions.clear();
         self.save_preferences();
         self.revoke_home_gates();
+        for (live, _obj) in self.standalone_grants.drain(..) {
+            live.revoke_now();
+        }
         for mut app in self.running.drain(..) {
             app.revoke_all_grants();
             let _ = app.child.destroy();
@@ -2250,6 +2563,29 @@ impl picker_proto::Server<Handle> for SessionService {
     ) -> Result<picker_proto::OpenFilesReply<'a, Handle>, picker_proto::Error> {
         Err(picker_proto::Error::Unavailable)
     }
+
+    fn open_directory<'a>(&'a mut self) -> Result<picker_proto::OpenDirectoryReply<'a, Handle>, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
+
+    fn open_files_session<'a>(
+        &'a mut self,
+        _mime_types: Array<'a, &'a str>,
+    ) -> Result<picker_proto::OpenFilesSessionReply, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
+
+    fn next_picked_file<'a>(&'a mut self, _session: u32) -> Result<picker_proto::NextPickedFileReply<'a, Handle>, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
+
+    fn request_screencast<'a>(
+        &'a mut self,
+        _include_outputs: bool,
+        _include_windows: bool,
+    ) -> Result<picker_proto::RequestScreencastReply<'a, Handle>, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
 }
 
 fn read_file_bounded(f: &mut file::Client<Channel, Handle>, max_bytes: usize) -> Option<Vec<u8>> {
@@ -2349,32 +2685,33 @@ fn main(info: &'static ProcessInfo) -> i64 {
     let mut listener = Listener::new(ENDPOINT);
     loop {
         let wait = service.next_wait();
-        match listener.recv_listening(slots::EVENTS, wait) {
-            Ok(msg) => {
+        match listener.recv_listening_parked(slots::EVENTS, wait) {
+            Ok((msg, parked)) => {
                 if let Some(bits) = msg.signals() {
                     service.handle_signals(bits);
                     continue;
                 }
                 let badge = msg.badge;
                 if badge & FAULT_BADGE != 0 || (badge & (CLIENTS | BADGE_NOTIFY | BADGE_PICKER | BADGE_LOADER) == 0) {
+                    drop(parked);
                     service.handle_child_report(&msg);
                 } else {
                     let caller = Caller::new(scope::of(badge));
                     if badge & CLIENTS != 0 {
-                        listener.answer(&msg, |req, caps, reply, reply_caps| {
+                        listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
                             service.answer_session_rpc(badge, caller, req, caps, reply, reply_caps)
                         });
                     } else if badge & BADGE_NOTIFY != 0 {
-                        listener.answer(&msg, |req, caps, reply, reply_caps| {
+                        listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
                             service.answer_notifications_rpc(badge, caller, req, caps, reply, reply_caps)
                         });
                     } else if badge & BADGE_LOADER != 0 {
-                        listener.answer(&msg, |req, caps, reply, reply_caps| {
+                        listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
                             service.answer_loader_rpc(badge, caller, req, caps, reply, reply_caps)
                         });
                     } else {
-                        listener.answer(&msg, |req, caps, reply, reply_caps| {
-                            service.answer_picker_rpc(badge, caller, req, caps, reply, reply_caps)
+                        listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, p| {
+                            service.answer_picker_rpc(badge, caller, req, caps, reply, reply_caps, p)
                         });
                     }
                 }

@@ -30,7 +30,9 @@ pub enum Grab {
     /// Interactive 8-edge/corner floating window resize.
     Resize { window_id: u32, edge: ResizeEdge, start_px: i32, start_py: i32, orig_rect: Rect },
     /// Explicit popup grab stack (topmost popup owns keyboard focus; outside click or Escape dismisses).
-    Popup { stack: Vec<u32> },
+    /// `pressed_target` tracks `(popup_id, held_button_mask)` so button releases in nested popups
+    /// always route back to the popup that received the press.
+    Popup { stack: Vec<u32>, pressed_target: Option<(u32, u8)> },
     /// Implicit pointer button capture on a client surface while one or more buttons are held.
     Implicit { window_id: u32, buttons: u8 },
 }
@@ -47,7 +49,7 @@ impl Grab {
         match self {
             Self::None => None,
             Self::Move { window_id, .. } | Self::Resize { window_id, .. } | Self::Implicit { window_id, .. } => Some(*window_id),
-            Self::Popup { stack } => stack.last().copied(),
+            Self::Popup { stack, .. } => stack.last().copied(),
         }
     }
 
@@ -58,14 +60,14 @@ impl Grab {
             Self::Move { window_id: id, .. } | Self::Resize { window_id: id, .. } | Self::Implicit { window_id: id, .. } => {
                 *id == window_id
             }
-            Self::Popup { stack } => stack.contains(&window_id),
+            Self::Popup { stack, .. } => stack.contains(&window_id),
         }
     }
 
     /// Push a newly mapped popup onto the popup grab stack (cancelling any Move/Resize/Implicit grab).
     pub fn push_popup(&mut self, popup_id: u32) {
         match self {
-            Self::Popup { stack } => {
+            Self::Popup { stack, .. } => {
                 if !stack.contains(&popup_id) {
                     stack.push(popup_id);
                 }
@@ -73,7 +75,7 @@ impl Grab {
             _ => {
                 let mut stack = Vec::with_capacity(4);
                 stack.push(popup_id);
-                *self = Self::Popup { stack };
+                *self = Self::Popup { stack, pressed_target: None };
             }
         }
     }
@@ -87,8 +89,11 @@ impl Grab {
                     *self = Self::None;
                 }
             }
-            Self::Popup { stack } => {
+            Self::Popup { stack, pressed_target } => {
                 stack.retain(|&id| id != window_id);
+                if pressed_target.is_some_and(|(pid, _)| pid == window_id) {
+                    *pressed_target = None;
+                }
                 if stack.is_empty() {
                     *self = Self::None;
                 }
@@ -99,7 +104,7 @@ impl Grab {
     /// Topmost popup id if a popup grab is active.
     pub fn popup_top(&self) -> Option<u32> {
         match self {
-            Self::Popup { stack } => stack.last().copied(),
+            Self::Popup { stack, .. } => stack.last().copied(),
             _ => None,
         }
     }
