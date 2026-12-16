@@ -255,6 +255,11 @@ struct Manager {
     /// it: its threads take that one share however many it makes, and
     /// the programs it starts run on it too.
     sched: Vec<Object>,
+    /// Data-plane per-CPU scheduling contexts (`1..cpus`, isolating CPU 0 for
+    /// housekeeping) distributed to multi-threaded session/app launchers.
+    data_plane_sched: Vec<(usize, Object)>,
+    /// Primary CPU assigned to each service by `place()`.
+    placed: Vec<usize>,
     /// The page the program before a service's new one kept (`fresh_keep`),
     /// and whether an instance was started with it: the new program's
     /// first instance is given it read-only, as its last grant, and it goes
@@ -568,36 +573,54 @@ impl Manager {
         // Nothing a last instance was told is news to this one.
         let events = self.events[i].0.cap();
         let _ = sys::recv(events, Wait::Poll);
-        // Scale desktop session manager's Untyped grant on machines with >= 512 MiB RAM
-        // so large sandboxed GUI apps (e.g. Servo) fit cleanly without changing 256 MiB test VMs:
-        // with 3 GiB free, 2 GiB, so that an app of the largest budget a package may
-        // declare (1 GiB, `silica_pkg::app::MAX_MEMORY_BITS`) starts beside the others.
+        // Scale desktop session manager's Untyped grant proportionally to available
+        // host RAM (reserving all remaining unstarted services plus >= 64 MiB or
+        // 25% for init & core services) so large sandboxed GUI apps (e.g. Servo)
+        // scale up naturally on 1-64 GiB machines without starving boot siblings.
         let mut mem_bits = s.memory;
         if s.provides == Some("silica.session.Manager") {
             let avail = silica_rt::mem::available();
-            if avail >= (3072u64 << 20) {
-                mem_bits = mem_bits.max(31);
-            } else if avail >= (1536u64 << 20) {
-                mem_bits = mem_bits.max(30);
-            } else if avail >= (768u64 << 20) {
-                mem_bits = mem_bits.max(29);
-            } else if avail >= (384u64 << 20) {
-                mem_bits = mem_bits.max(28);
+            let remaining_need: u64 = self
+                .services
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| {
+                    *j != i
+                        && !self.running[*j].stopped
+                        && self.running[*j].child.is_none()
+                        && matches!(other.start, Start::Boot | Start::Desktop)
+                })
+                .map(|(_, other)| 1u64.checked_shl(u32::from(other.memory)).unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+            let reserve = remaining_need.saturating_add(64u64 << 20).max(avail / 4);
+            if avail > reserve {
+                let budget = avail - reserve;
+                let bits = (63 - budget.leading_zeros()) as u8;
+                // Cap at 2^36 (64 GiB, matching silica_pkg::app::MAX_MEMORY_BITS).
+                mem_bits = mem_bits.max(bits.min(36));
             }
         }
-        let space_bits = if s.machine {
+        let space_bits = if s.machine || mem_bits >= 30 {
             13
         } else if mem_bits >= 29 {
             12
         } else {
             10
         };
-        let aspace_bits = if mem_bits >= 29 {
+        let aspace_bits = if mem_bits >= 30 {
+            21
+        } else if mem_bits >= 29 {
             20
         } else if mem_bits >= 28 {
             19
         } else {
             18
+        };
+        let sched_extra: Vec<sys::Cap> = if s.provides == Some("silica.session.Manager") || s.name == "hostedcheck" {
+            let my_cpu = self.placed.get(i).copied().unwrap_or(0);
+            self.data_plane_sched.iter().filter(|&&(cpu, _)| cpu != my_cpu).map(|(_, obj)| obj.cap()).collect()
+        } else {
+            Vec::new()
         };
         let program = Program {
             grants: &grants,
@@ -606,6 +629,7 @@ impl Manager {
             events: Some(events),
             keep: self.kept[i].as_ref().map(|p| p.cap()),
             sched: Some(self.sched[i].cap()),
+            sched_extra: &sched_extra,
             time: Some((self.time.frame(), self.services[i].sets_time)),
             options: &self.options[i],
             mem_bits,
@@ -1945,6 +1969,22 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             g
         })
         .collect();
+    // Per-CPU data-plane scheduling context pool (CPUs 1..cpus, keeping CPU 0
+    // isolated for housekeeping services) for sessiond, desktop apps, and hosted tests.
+    let mut data_plane_sched = Vec::new();
+    for cpu in 1..cpus.min((silica_rt::SCHED_EXTRA_MAX as usize) + 1) {
+        if let Ok(g) = Object::new(ObjectType::SchedContext, 0) {
+            if sys::sched_fair(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, cpu, sys::Cap(libsys::root::SLOT_SCHED)).is_ok() {
+                data_plane_sched.push((cpu, g));
+            } else {
+                // SAFETY: never bound to any thread.
+                #[allow(unsafe_code)]
+                unsafe {
+                    g.destroy()
+                };
+            }
+        }
+    }
     // The log, when a service provides it: a ring for every other service,
     // made before anything starts, and a place for every log the services'
     // declarations let them give their programs (`logs=`); the log starts
@@ -2035,6 +2075,8 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         left: kept.iter().map(|_| None).collect(),
         kept,
         sched,
+        data_plane_sched,
+        placed,
         time,
         options,
         order: order.clone(),

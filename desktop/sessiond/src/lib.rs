@@ -112,8 +112,20 @@ impl LaunchMemoryPlan {
         } else {
             16
         };
-        let space_bits = if mem_bits >= 26 { 12 } else { 10 };
-        let stack_bits = if mem_bits >= 26 { 20 } else { 18 };
+        let space_bits = if mem_bits >= 30 {
+            13
+        } else if mem_bits >= 26 {
+            12
+        } else {
+            10
+        };
+        let stack_bits = if mem_bits >= 30 {
+            21
+        } else if mem_bits >= 26 {
+            20
+        } else {
+            18
+        };
         Self { mem_bits, aspace_bits, space_bits, stack_bits }
     }
 }
@@ -131,7 +143,13 @@ pub fn launch_memory_plan(
 ) -> LaunchMemoryPlan {
     let base_bits = manifest_bits.clamp(MIN_MEMORY_BITS, MAX_MEMORY_BITS);
     if !has_ui {
-        return LaunchMemoryPlan::for_bits(base_bits);
+        let mut bits = base_bits;
+        if session_avail > 0 {
+            while bits > MIN_MEMORY_BITS && (1u64 << bits) > session_avail {
+                bits -= 1;
+            }
+        }
+        return LaunchMemoryPlan::for_bits(bits);
     }
 
     // Match `silica_proc::objects_bits`: tables, stack, startup record, IPC
@@ -161,7 +179,7 @@ pub fn launch_memory_plan(
         total_needed.checked_next_power_of_two().map_or(MAX_MEMORY_BITS, |n| n.trailing_zeros() as u8).clamp(base_bits, MAX_MEMORY_BITS);
 
     if session_avail > 0 {
-        while mem_bits > base_bits && (1u64 << mem_bits) > session_avail {
+        while mem_bits > MIN_MEMORY_BITS && (1u64 << mem_bits) > session_avail {
             mem_bits -= 1;
         }
     }

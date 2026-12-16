@@ -149,12 +149,14 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     let grants = [Grant::lend(theirs.cap(), call), Grant::lend(ro.cap(), call), if net { Grant::lend(TCP, call) } else { Grant::none() }];
     // Options are the environment: std reads its threads' stack size there.
     let options = format!("dirs=work:0,ro:1{} mode={name} arg=phase1-arg RUST_MIN_STACK=262144", if net { " tcp=2" } else { "" });
+    let sched_extra: Vec<Cap> = (1..silica_rt::thread::sched_count()).filter_map(silica_rt::thread::sched_cap).collect();
     let prog = Program {
         mem_bits: 24,
         grants: &grants,
         options: options.as_bytes(),
         aspace_bits: 17,
         log: log.map(|(ring, wake)| (ring.cap(), wake.cap())),
+        sched_extra: &sched_extra,
         ..Program::new(&image, id)
     };
     let child = spawn(parent, &prog).map_err(|e| format!("hosted-{name} did not start: {e:?}"))?;
@@ -200,7 +202,7 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
 }
 
 fn main(info: &'static ProcessInfo) -> i64 {
-    let Some(scratch) = mem::reserve(1 << 20, 1 << 21) else {
+    let Some(scratch) = mem::reserve(1 << 21, 1 << 21) else {
         println!("ERROR: hostedcheck: no address space to start a program with");
         return 1;
     };

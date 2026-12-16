@@ -92,7 +92,7 @@ struct Service {
     parent: Parent,
     /// The volumes' program: what it only reads is in memory once, mapped
     /// by every volume's process.
-    image: Prepared<'static>,
+    image: Prepared,
     next_id: u64,
     partitions: partitions::Client<Channel, Handle>,
     devices: manager::Client<Channel, Handle>,
@@ -279,15 +279,15 @@ fn main(info: &'static ProcessInfo) -> i64 {
         println!("ERROR: volumes: the boot archive has no volfs: no volume can be opened");
         return 1;
     };
-    let Some(scratch) = mem::reserve(1 << 20, 1 << 21) else {
+    let Some(scratch) = mem::reserve(1 << 21, 1 << 21) else {
         println!("ERROR: volumes: no address space to start a volume's process with");
         return 1;
     };
     // The processes report their end, and the kernel their faults, on
     // the endpoint the clients call.
     let parent = Parent { fault: ENDPOINT, ..Parent::of(info, ENDPOINT, scratch) };
-    // The copy is the program's for as long as the service runs.
-    let image = match Prepared::new(&parent, image.leak()) {
+    // `Prepared` owns its shared RX frames and writable data copies; drop the raw ELF immediately.
+    let image = match Prepared::new(&parent, &image) {
         Ok(p) => p,
         Err(e) => {
             println!("ERROR: volumes: volfs is not a program this machine runs ({e:?}): no volume can be opened");

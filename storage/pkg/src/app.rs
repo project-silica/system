@@ -28,8 +28,8 @@ pub const MAX_MANIFEST_BYTES: usize = 4096;
 pub const MAX_CAPS: usize = 16;
 /// Minimum allowed `memory_bits` (`2^20` = 1 MiB).
 pub const MIN_MEMORY_BITS: u8 = 20;
-/// Maximum allowed `memory_bits` (`2^30` = 1 GiB; enforced against available host RAM by `sessiond`).
-pub const MAX_MEMORY_BITS: u8 = 30;
+/// Maximum allowed `memory_bits` (`2^36` = 64 GiB; dynamically clamped to available host RAM by `sessiond`).
+pub const MAX_MEMORY_BITS: u8 = 36;
 /// Default `memory_bits` when omitted (`2^24` = 16 MiB).
 pub const DEFAULT_MEMORY_BITS: u8 = 24;
 /// Maximum length of `id` in bytes.
@@ -98,9 +98,15 @@ pub const SLOT_ACTIVATION: u64 = 13;
 /// dynamic library loading (`silica.pkg.Loader:load`, scoped strictly to signed
 /// library bundles authorized for this app).
 pub const SLOT_LOADER: u64 = 14;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `fonts:ro`
+/// (read-only `silica.fs.Directory` rooted at the signed OS `silica-fonts` bundle).
+pub const SLOT_FONTS: u64 = 15;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `certs:ro`
+/// (read-only `silica.fs.Directory` rooted at the signed OS `silica-certs` WebPKI CA bundle).
+pub const SLOT_CERTS: u64 = 16;
 /// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
 /// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
-pub const SLOT_FIRST_DIR: u64 = 15;
+pub const SLOT_FIRST_DIR: u64 = 17;
 
 /// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,6 +200,10 @@ pub enum AppCap {
     Picker,
     /// `net:control` -> `silica.net.Tcp:observe+control` (system bundle policy only; Settings network config).
     NetControl,
+    /// `fonts:ro` -> read-only `silica.fs.Directory` rooted at the signed OS `silica-fonts` bundle.
+    Fonts,
+    /// `certs:ro` -> read-only `silica.fs.Directory` rooted at the signed OS `silica-certs` bundle.
+    Certs,
 }
 
 impl AppCap {
@@ -236,6 +246,8 @@ impl AppCap {
             "net:dns" => Ok(Self::NetDns),
             "net:tcp" => Ok(Self::NetTcp),
             "bundle:ro" => Ok(Self::BundleRo),
+            "fonts:ro" => Ok(Self::Fonts),
+            "certs:ro" => Ok(Self::Certs),
             "home:r" => Ok(Self::Home { write: false }),
             "home:rw" => Ok(Self::Home { write: true }),
             "volumes" => Ok(Self::Volumes),
@@ -284,6 +296,8 @@ impl AppCap {
             Self::NetDns => String::from("net:dns"),
             Self::NetTcp => String::from("net:tcp"),
             Self::BundleRo => String::from("bundle:ro"),
+            Self::Fonts => String::from("fonts:ro"),
+            Self::Certs => String::from("certs:ro"),
             Self::Home { write: false } => String::from("home:r"),
             Self::Home { write: true } => String::from("home:rw"),
             Self::Volumes => String::from("volumes"),
@@ -319,6 +333,8 @@ impl AppCap {
             Self::NetObserve => String::from("Network status"),
             Self::NetControl => String::from("Network settings"),
             Self::BundleRo => String::from("App bundle (read-only)"),
+            Self::Fonts => String::from("System fonts (read-only)"),
+            Self::Certs => String::from("TLS root certificates (read-only)"),
             Self::Home { write: true } => String::from("Your files"),
             Self::Home { write: false } => String::from("Your files (read-only)"),
             Self::Volumes => String::from("External drives"),
@@ -773,6 +789,8 @@ impl AppManifest {
             AppCap::NetObserve => self.has_cap(&AppCap::NetObserve).then_some(SLOT_TCP),
             AppCap::NetControl => self.has_cap(&AppCap::NetControl).then_some(SLOT_TCP),
             AppCap::BundleRo => self.has_cap(&AppCap::BundleRo).then_some(SLOT_BUNDLE),
+            AppCap::Fonts => self.has_cap(&AppCap::Fonts).then_some(SLOT_FONTS),
+            AppCap::Certs => self.has_cap(&AppCap::Certs).then_some(SLOT_CERTS),
             AppCap::Home { write } => self.has_cap(&AppCap::Home { write: *write }).then_some(SLOT_HOME),
             AppCap::Volumes => self.has_cap(&AppCap::Volumes).then_some(SLOT_VOLUMES),
             AppCap::DeviceList => self.has_cap(&AppCap::DeviceList).then_some(SLOT_DEVICES),
@@ -1050,6 +1068,21 @@ caps = [
         let serialized = m.to_toml();
         let reparsed = AppManifest::parse(&serialized).expect("round-trip parse");
         assert_eq!(reparsed, m);
+
+        let os_assets = r#"
+[app]
+id = "browser"
+name = "Browser"
+version = "1.0.0"
+bin = "bin/browser"
+caps = ["ui", "fonts:ro", "certs:ro"]
+"#;
+        let bm = AppManifest::parse(os_assets).expect("fonts:ro and certs:ro allowed for third-party apps");
+        assert_eq!(bm.grant_slot(&AppCap::Fonts), Some(SLOT_FONTS));
+        assert_eq!(bm.grant_slot(&AppCap::Certs), Some(SLOT_CERTS));
+        assert_eq!(AppCap::Fonts.scope_label(), "System fonts (read-only)");
+        assert_eq!(AppCap::Certs.scope_label(), "TLS root certificates (read-only)");
+        assert_eq!(AppManifest::parse(&bm.to_toml()), Ok(bm));
     }
 
     #[test]
@@ -1114,11 +1147,11 @@ caps = [
 
     #[test]
     fn unbounded_memory_requests_are_refused() {
-        for bad in ["0", "12", "19", "31", "32", "64", "999", "-1", "0x18"] {
+        for bad in ["0", "12", "19", "37", "40", "64", "999", "-1", "0x18"] {
             let text = format!("id = \"hog\"\nname = \"Hog\"\nversion = \"1\"\nbin = \"bin/hog\"\nmemory_bits = {bad}\n");
             assert_eq!(AppManifest::parse(&text), Err(AppManifestError::MemoryOutOfRange), "memory_bits={bad}");
         }
-        for ok in [20u8, 21, 22, 23, 24, 25, 28, 30] {
+        for ok in [20u8, 21, 22, 23, 24, 25, 28, 30, 32, 36] {
             let text = format!("id = \"ok\"\nname = \"Ok\"\nversion = \"1\"\nbin = \"bin/ok\"\nmemory_bits = {ok}\n");
             assert_eq!(AppManifest::parse(&text).unwrap().memory_bits, ok);
         }

@@ -22,8 +22,8 @@ use alloc::vec::Vec;
 use silica_idl_rt::{CallError, TransportError};
 use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS};
 pub use silica_pkg::app::{
-    SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY,
-    SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
+    SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME,
+    SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_protocols::audio::mixer;
 use silica_protocols::fs::directory;
@@ -54,6 +54,8 @@ pub struct Grants {
     dns: Option<Cap>,
     tcp: Option<Cap>,
     bundle: Option<Cap>,
+    fonts: Option<Cap>,
+    certs: Option<Cap>,
     notify: Option<Cap>,
     picker: Option<Cap>,
     activation: Option<Cap>,
@@ -90,6 +92,8 @@ impl Grants {
         let tcp = (manifest.has_cap(&AppCap::NetTcp) || manifest.has_cap(&AppCap::NetObserve) || manifest.has_cap(&AppCap::NetControl))
             .then_some(slot_cap(SLOT_TCP));
         let bundle = manifest.has_cap(&AppCap::BundleRo).then_some(slot_cap(SLOT_BUNDLE));
+        let fonts = manifest.has_cap(&AppCap::Fonts).then_some(slot_cap(SLOT_FONTS));
+        let certs = manifest.has_cap(&AppCap::Certs).then_some(slot_cap(SLOT_CERTS));
         let notify = manifest.has_cap(&AppCap::Notify).then_some(slot_cap(SLOT_NOTIFY));
         let picker = manifest.has_cap(&AppCap::Picker).then_some(slot_cap(SLOT_PICKER));
         let activation = manifest.single_instance.then_some(slot_cap(SLOT_ACTIVATION));
@@ -97,7 +101,7 @@ impl Grants {
         for (i, (name, _write)) in manifest.dir_caps().enumerate() {
             dirs.push((String::from(name), Some(slot_cap(SLOT_FIRST_DIR + i as u64))));
         }
-        Self { compositor, session, audio, dns, tcp, bundle, notify, picker, activation, dirs }
+        Self { compositor, session, audio, dns, tcp, bundle, fonts, certs, notify, picker, activation, dirs }
     }
 
     fn discover(max_dirs: usize, dir_names_opt: Option<&str>) -> Self {
@@ -111,6 +115,8 @@ impl Grants {
         let dns = probe(SLOT_DNS);
         let tcp = probe(SLOT_TCP);
         let bundle = probe(SLOT_BUNDLE);
+        let fonts = probe(SLOT_FONTS);
+        let certs = probe(SLOT_CERTS);
         let notify = probe(SLOT_NOTIFY);
         let picker = probe(SLOT_PICKER);
         let activation = probe(SLOT_ACTIVATION);
@@ -132,7 +138,7 @@ impl Grants {
             }
         }
 
-        Self { compositor, session, audio, dns, tcp, bundle, notify, picker, activation, dirs }
+        Self { compositor, session, audio, dns, tcp, bundle, fonts, certs, notify, picker, activation, dirs }
     }
 
     /// Capability slot for `silica.ui.Compositor:surface` (`ui`), if granted.
@@ -163,6 +169,16 @@ impl Grants {
     /// Capability slot for `bundle:ro` (immutable `pkgstore` bundle root `Directory`), if granted.
     pub const fn bundle(&self) -> Option<Cap> {
         self.bundle
+    }
+
+    /// Capability slot for `fonts:ro` (read-only signed OS `silica-fonts` `Directory`), if granted.
+    pub const fn fonts(&self) -> Option<Cap> {
+        self.fonts
+    }
+
+    /// Capability slot for `certs:ro` (read-only signed OS `silica-certs` `Directory`), if granted.
+    pub const fn certs(&self) -> Option<Cap> {
+        self.certs
     }
 
     /// Capability slot for `silica.ui.Notifications:notify` (`notify`), if granted.
@@ -231,6 +247,16 @@ impl Grants {
         self.bundle.map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
+    /// Wrap the `fonts:ro` capability in a typed read-only `silica.fs.Directory` client.
+    pub fn fonts_client(&self) -> Option<directory::Client<Channel, Handle>> {
+        self.fonts.map(|cap| directory::Client::from(Channel::new(cap)))
+    }
+
+    /// Wrap the `certs:ro` capability in a typed read-only `silica.fs.Directory` client.
+    pub fn certs_client(&self) -> Option<directory::Client<Channel, Handle>> {
+        self.certs.map(|cap| directory::Client::from(Channel::new(cap)))
+    }
+
     /// Wrap the `notify` capability in a typed `silica.ui.Notifications` client.
     pub fn notifications_client(&self) -> Option<notifications::Client<Channel, Handle>> {
         self.notify.map(|cap| notifications::Client::from(Channel::new(cap)))
@@ -284,7 +310,7 @@ id = "calc"
 name = "Calculator"
 version = "0.1.0"
 bin = "bin/calc"
-caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "dir:history:rw", "dir:presets:r"]
+caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "fonts:ro", "certs:ro", "dir:history:rw", "dir:presets:r"]
 "#;
         let manifest = AppManifest::parse(toml).expect("valid manifest");
         let grants = Grants::from_manifest(&manifest);
@@ -295,6 +321,8 @@ caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "dir:history:rw", "dir:prese
         assert_eq!(grants.dns(), None);
         assert_eq!(grants.tcp(), Some(Cap(slots::FIRST_GRANT + SLOT_TCP)));
         assert_eq!(grants.bundle(), Some(Cap(slots::FIRST_GRANT + SLOT_BUNDLE)));
+        assert_eq!(grants.fonts(), Some(Cap(slots::FIRST_GRANT + SLOT_FONTS)));
+        assert_eq!(grants.certs(), Some(Cap(slots::FIRST_GRANT + SLOT_CERTS)));
         assert_eq!(grants.dir_count(), 2);
         assert_eq!(grants.dir(0), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR)));
         assert_eq!(grants.dir(1), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR + 1)));

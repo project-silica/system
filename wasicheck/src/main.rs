@@ -200,7 +200,7 @@ fn run(
 }
 
 fn main(info: &'static ProcessInfo) -> i64 {
-    let Some(scratch) = mem::reserve(1 << 20, 1 << 21) else {
+    let Some(scratch) = mem::reserve(1 << 21, 1 << 21) else {
         println!("ERROR: wasicheck: no address space to start a program with");
         return 1;
     };

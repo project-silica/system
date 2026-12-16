@@ -150,6 +150,31 @@ mod ffi {
         rep_cap_count_out: *mut usize,
     ) -> usize;
 
+    #[repr(C)]
+    pub struct NativeSpawnEx {
+        pub image_ptr: *const u8,
+        pub image_len: usize,
+        pub prepared_handle: u64,
+        pub interp_ptr: *const u8,
+        pub interp_len: usize,
+        pub mem_bits: u8,
+        pub aspace_bits: u8,
+        pub space_bits: u8,
+        pub stack_bits: u8,
+        pub isolated: u32,
+        pub id: u64,
+        pub exit_ep: u64,
+        pub fault_ep: u64,
+        pub sched_cap: u64,
+        pub sched_extra_ptr: *const u64,
+        pub sched_extra_count: usize,
+        pub grants_ptr: *const NativeGrant,
+        pub grant_count: usize,
+        pub args_ptr: *const u64,
+        pub opts_ptr: *const u8,
+        pub opts_len: usize,
+    }
+
     unsafe extern "C" {
         pub fn __silica_sys_native_first_grant() -> u64;
         pub fn __silica_sys_native_arg(idx: usize) -> u64;
@@ -160,6 +185,9 @@ mod ffi {
         pub fn __silica_sys_native_cap_derive(dst_slot: u64, src_slot: u64, rights: u32, badge: u64) -> i32;
         pub fn __silica_sys_native_cap_delete(slot: u64) -> i32;
         pub fn __silica_sys_native_cap_revoke(slot: u64) -> i32;
+        pub fn __silica_sys_native_cap_notice(watched_slot: u64, note_cap: u64, notice_slot: u64, bits: u64) -> i32;
+        pub fn __silica_sys_native_sched_count() -> usize;
+        pub fn __silica_sys_native_sched_cap(idx: usize) -> u64;
         pub fn __silica_sys_native_obj_new(ty: u32, bits: u8, slot_out: *mut u64) -> u64;
         pub fn __silica_sys_native_obj_destroy(handle_id: u64) -> i32;
         pub fn __silica_sys_native_watch_low(mark: u64, cap: u64);
@@ -184,6 +212,45 @@ mod ffi {
             limit_ns: u64,
         ) -> i32;
         pub fn __silica_sys_native_ipc_serve(endpoint: u64, ctx: *mut c_void, cb: ServeCallback) -> !;
+        pub fn __silica_sys_native_ipc_serve_until(endpoint: u64, stop_note: u64, ctx: *mut c_void, cb: ServeCallback) -> i32;
+        pub fn __silica_sys_native_raw_send(
+            ep: u64,
+            label: u64,
+            words_ptr: *const u64,
+            word_count: usize,
+            caps_ptr: *const u64,
+            cap_count: usize,
+        ) -> i32;
+        pub fn __silica_sys_native_raw_call(
+            ep: u64,
+            label: u64,
+            words_ptr: *const u64,
+            word_count: usize,
+            caps_ptr: *const u64,
+            cap_count: usize,
+            limit_ns: u64,
+            rep_label_out: *mut u64,
+            rep_words_out: *mut u64,
+            rep_caps_out: *mut u64,
+            rep_cap_count_out: *mut usize,
+        ) -> i32;
+        pub fn __silica_sys_native_raw_recv_caps(
+            ep: u64,
+            wait_mode: u32,
+            wait_ns: u64,
+            badge_out: *mut u64,
+            label_out: *mut u64,
+            words_out: *mut u64,
+            caps_out: *mut u64,
+            cap_count_out: *mut usize,
+        ) -> i32;
+        pub fn __silica_sys_native_raw_reply_caps(
+            label: u64,
+            words_ptr: *const u64,
+            word_count: usize,
+            caps_ptr: *const u64,
+            cap_count: usize,
+        ) -> i32;
         pub fn __silica_sys_native_raw_recv(
             ep: u64,
             wait_mode: u32,
@@ -192,6 +259,9 @@ mod ffi {
             label_out: *mut u64,
             words_out: *mut u64,
         ) -> i32;
+        pub fn __silica_sys_native_proc_prepare(image_ptr: *const u8, image_len: usize) -> u64;
+        pub fn __silica_sys_native_proc_prepare_free(prep_handle: u64) -> i32;
+        pub fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx) -> u64;
         pub fn __silica_sys_native_proc_spawn(
             image_ptr: *const u8,
             image_len: usize,
@@ -245,22 +315,88 @@ pub fn process_arg(idx: usize) -> u64 {
     }
 }
 
-/// Read startup `ProcessInfo` option value by key.
+/// Read startup `ProcessInfo` option value by key without artificial truncation.
 pub fn process_option(key: &str) -> Option<String> {
     #[cfg(target_os = "silica")]
     {
         let mut buf = [0u8; 256];
-        // SAFETY: `key` and `buf` are live for the call; the runtime writes at most `buf.len()` bytes.
+        // SAFETY: `key` and `buf` are live for the call; the runtime writes at most `buf.len()` bytes
+        // and returns the full untruncated byte length.
         let len = unsafe { ffi::__silica_sys_native_option(key.as_ptr(), key.len(), buf.as_mut_ptr(), buf.len()) };
         if len < 0 {
             return None;
         }
-        let n = (len as usize).min(buf.len());
-        core::str::from_utf8(&buf[..n]).ok().map(String::from)
+        let n = len as usize;
+        if n <= buf.len() {
+            return core::str::from_utf8(&buf[..n]).ok().map(String::from);
+        }
+        let mut full = vec![0u8; n];
+        // SAFETY: `full` has exact capacity `n` bytes returned by the first query.
+        let len2 = unsafe { ffi::__silica_sys_native_option(key.as_ptr(), key.len(), full.as_mut_ptr(), full.len()) };
+        if len2 < 0 {
+            return None;
+        }
+        full.truncate((len2 as usize).min(full.len()));
+        String::from_utf8(full).ok()
     }
     #[cfg(not(target_os = "silica"))]
     {
         let _ = key;
+        None
+    }
+}
+
+/// Number of `SchedContext` capabilities available in this process's multi-CPU pool.
+pub fn sched_count() -> usize {
+    #[cfg(target_os = "silica")]
+    {
+        // SAFETY: reads process-global immutable startup pool count.
+        unsafe { ffi::__silica_sys_native_sched_count() }
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        1
+    }
+}
+
+/// Return the `idx`-th `SchedContext` capability slot in this process's pool.
+pub fn sched_cap(idx: usize) -> Option<u64> {
+    #[cfg(target_os = "silica")]
+    {
+        // SAFETY: reads process-global startup pool slot by index.
+        let c = unsafe { ffi::__silica_sys_native_sched_cap(idx) };
+        (c != 0).then_some(c)
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = idx;
+        None
+    }
+}
+
+/// Install a kernel `CapNotice` watching `watched_slot`; signals `note_cap`
+/// with `bits` when `watched_slot` is deleted or revoked. Dropping the
+/// returned [`CapHandle`] cancels the watch cleanly.
+pub fn cap_notice(watched_slot: u64, note_cap: u64, bits: u64) -> Option<CapHandle> {
+    #[cfg(target_os = "silica")]
+    {
+        // SAFETY: reserves a free CapSpace slot owned by this caller.
+        let notice_slot = unsafe { ffi::__silica_sys_native_cap_free_slot() };
+        if notice_slot == 0 {
+            return None;
+        }
+        // SAFETY: installs a kernel CapNotice into the freshly reserved `notice_slot`.
+        if unsafe { ffi::__silica_sys_native_cap_notice(watched_slot, note_cap, notice_slot, bits) } == 0 {
+            Some(CapHandle::from_raw(notice_slot))
+        } else {
+            // SAFETY: `notice_slot` remained empty on error.
+            unsafe { ffi::__silica_sys_native_cap_release_slot(notice_slot) };
+            None
+        }
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = (watched_slot, note_cap, bits);
         None
     }
 }
@@ -747,6 +883,7 @@ fn code_to_transport_err(code: i32) -> TransportError {
         -8 => TransportError::UnknownMethod,
         -9 => TransportError::MalformedRequest,
         -10 => TransportError::UnknownField,
+        -11 => TransportError::MalformedRequest,
         _ => TransportError::PeerGone,
     }
 }
@@ -867,6 +1004,260 @@ where
     unsafe { ffi::__silica_sys_native_ipc_serve(endpoint, ctx, trampoline::<F>) }
 }
 
+/// Serve a Silica IDL protocol on `endpoint` until `stop_note` is signaled (returns `true`)
+/// or `endpoint` is lost (returns `false`).
+#[cfg(target_os = "silica")]
+pub fn serve_until<F>(endpoint: u64, stop_note: u64, mut handler: F) -> bool
+where
+    F: FnMut(u64, &[u8], CapList<CapHandle>, &mut [u8], &mut CapList<CapHandle>) -> usize,
+{
+    unsafe extern "C" fn trampoline<F>(
+        ctx: *mut core::ffi::c_void,
+        badge: u64,
+        req_ptr: *const u8,
+        req_len: usize,
+        req_caps: *const u64,
+        req_cap_count: usize,
+        rep_ptr: *mut u8,
+        rep_cap: usize,
+        rep_caps_out: *mut u64,
+        rep_cap_count_out: *mut usize,
+    ) -> usize
+    where
+        F: FnMut(u64, &[u8], CapList<CapHandle>, &mut [u8], &mut CapList<CapHandle>) -> usize,
+    {
+        // SAFETY: `ctx` points to `handler` on the caller's stack frame for the duration of `serve_until`.
+        let handler = unsafe { &mut *(ctx as *mut F) };
+        let req = if req_len == 0 { &[] } else { unsafe { core::slice::from_raw_parts(req_ptr, req_len) } };
+        let mut in_caps = CapList::<CapHandle>::new();
+        for i in 0..req_cap_count.min(MAX_CAPS) {
+            let slot = unsafe { *req_caps.add(i) };
+            if slot != 0 {
+                let _ = in_caps.push(CapHandle::from_raw(slot));
+            }
+        }
+        let rep = if rep_cap == 0 { &mut [] } else { unsafe { core::slice::from_raw_parts_mut(rep_ptr, rep_cap) } };
+        let mut out_caps = CapList::<CapHandle>::new();
+        let n = handler(badge, req, in_caps, rep, &mut out_caps);
+        let mut out_n = 0usize;
+        for i in 0..out_caps.len() {
+            if let Some(h) = out_caps.take(i) {
+                unsafe { rep_caps_out.add(out_n).write(h.into_raw()) };
+                out_n += 1;
+            }
+        }
+        unsafe { rep_cap_count_out.write(out_n) };
+        n
+    }
+
+    let ctx = &mut handler as *mut F as *mut core::ffi::c_void;
+    // SAFETY: `ctx` remains valid until `__silica_sys_native_ipc_serve_until` returns.
+    unsafe { ffi::__silica_sys_native_ipc_serve_until(endpoint, stop_note, ctx, trampoline::<F>) == 0 }
+}
+
+/// Raw kernel IPC message carrying up to 4 inline words and up to 4 transferred capabilities.
+#[derive(Debug)]
+pub struct RawMessageCaps {
+    pub badge: u64,
+    pub label: u64,
+    pub words: [u64; 4],
+    pub caps: Vec<CapHandle>,
+}
+
+/// Send a raw kernel message with up to 4 words and up to 4 transferred capabilities.
+pub fn raw_send_caps(endpoint: u64, label: u64, words: &[u64], caps: Vec<CapHandle>) -> bool {
+    #[cfg(target_os = "silica")]
+    {
+        let raw_caps: Vec<u64> = caps.into_iter().map(CapHandle::into_raw).collect();
+        // SAFETY: `words` and `raw_caps` slices are live for the syscall; ownership of `raw_caps` moves to the runtime.
+        unsafe {
+            ffi::__silica_sys_native_raw_send(
+                endpoint,
+                label,
+                words.as_ptr(),
+                words.len().min(4),
+                raw_caps.as_ptr(),
+                raw_caps.len().min(MAX_CAPS),
+            ) == 0
+        }
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = (endpoint, label, words, caps);
+        false
+    }
+}
+
+/// Perform a raw kernel Call carrying up to 4 words and up to 4 capabilities in both directions.
+pub fn raw_call_caps(endpoint: u64, label: u64, words: &[u64], caps: Vec<CapHandle>, limit_ns: u64) -> Option<RawMessageCaps> {
+    #[cfg(target_os = "silica")]
+    {
+        let raw_caps: Vec<u64> = caps.into_iter().map(CapHandle::into_raw).collect();
+        let mut rep_label = 0u64;
+        let mut rep_words = [0u64; 4];
+        let mut rep_caps = [0u64; MAX_CAPS];
+        let mut rep_cap_n = 0usize;
+        // SAFETY: all input/output buffers are live for the duration of the call.
+        let rc = unsafe {
+            ffi::__silica_sys_native_raw_call(
+                endpoint,
+                label,
+                words.as_ptr(),
+                words.len().min(4),
+                raw_caps.as_ptr(),
+                raw_caps.len().min(MAX_CAPS),
+                limit_ns,
+                &mut rep_label,
+                rep_words.as_mut_ptr(),
+                rep_caps.as_mut_ptr(),
+                &mut rep_cap_n,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let mut out_caps = Vec::with_capacity(rep_cap_n.min(MAX_CAPS));
+        for &slot in rep_caps.iter().take(rep_cap_n.min(MAX_CAPS)) {
+            if slot != 0 {
+                out_caps.push(CapHandle::from_raw(slot));
+            }
+        }
+        Some(RawMessageCaps { badge: 0, label: rep_label, words: rep_words, caps: out_caps })
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = (endpoint, label, words, caps, limit_ns);
+        None
+    }
+}
+
+/// Receive a raw kernel message including up to 4 transferred capabilities.
+pub fn raw_recv_caps(endpoint: u64, wait: WaitMode) -> Option<RawMessageCaps> {
+    #[cfg(target_os = "silica")]
+    {
+        let (mode, ns) = wait.raw();
+        let mut badge = 0u64;
+        let mut label = 0u64;
+        let mut words = [0u64; 4];
+        let mut caps = [0u64; MAX_CAPS];
+        let mut cap_n = 0usize;
+        // SAFETY: output pointers reference local stack variables live for the call.
+        let rc = unsafe {
+            ffi::__silica_sys_native_raw_recv_caps(
+                endpoint,
+                mode,
+                ns,
+                &mut badge,
+                &mut label,
+                words.as_mut_ptr(),
+                caps.as_mut_ptr(),
+                &mut cap_n,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let mut out_caps = Vec::with_capacity(cap_n.min(MAX_CAPS));
+        for &slot in caps.iter().take(cap_n.min(MAX_CAPS)) {
+            if slot != 0 {
+                out_caps.push(CapHandle::from_raw(slot));
+            }
+        }
+        Some(RawMessageCaps { badge, label, words, caps: out_caps })
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = (endpoint, wait);
+        None
+    }
+}
+
+/// Reply to a raw kernel Call carrying up to 4 words and up to 4 transferred capabilities.
+pub fn raw_reply_caps(label: u64, words: &[u64], caps: Vec<CapHandle>) -> bool {
+    #[cfg(target_os = "silica")]
+    {
+        let raw_caps: Vec<u64> = caps.into_iter().map(CapHandle::into_raw).collect();
+        // SAFETY: `words` and `raw_caps` slices are live for the call; ownership of `raw_caps` moves to the runtime.
+        unsafe {
+            ffi::__silica_sys_native_raw_reply_caps(
+                label,
+                words.as_ptr(),
+                words.len().min(4),
+                raw_caps.as_ptr(),
+                raw_caps.len().min(MAX_CAPS),
+            ) == 0
+        }
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = (label, words, caps);
+        false
+    }
+}
+
+/// Pre-loaded ELF image sharing immutable RX `.text`/`.rodata` frames across
+/// multiple spawned children; dropping it revokes those shared frames.
+#[derive(Debug)]
+pub struct PreparedImage {
+    id: u64,
+}
+
+impl PreparedImage {
+    /// Validate `image` and load its read-only segments once into shared frames.
+    /// The caller may drop `image` immediately after this returns.
+    pub fn new(image: &[u8]) -> Option<Self> {
+        #[cfg(target_os = "silica")]
+        {
+            // SAFETY: `image` slice is live for the call.
+            let id = unsafe { ffi::__silica_sys_native_proc_prepare(image.as_ptr(), image.len()) };
+            (id != 0).then_some(Self { id })
+        }
+        #[cfg(not(target_os = "silica"))]
+        {
+            let _ = image;
+            None
+        }
+    }
+
+    pub fn raw_handle(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for PreparedImage {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            #[cfg(target_os = "silica")]
+            // SAFETY: this value owned prepared handle `self.id`.
+            unsafe {
+                let _ = ffi::__silica_sys_native_proc_prepare_free(self.id);
+            }
+            self.id = 0;
+        }
+    }
+}
+
+/// Extended spawn specification exposing `PreparedImage`, `ASPACE_ISOLATED`,
+/// multi-CPU `sched_extra`, and dynamic interpreter (`PT_INTERP`) loading.
+pub struct ChildSpecEx<'a> {
+    pub image: &'a [u8],
+    pub prepared: Option<&'a PreparedImage>,
+    pub interp: &'a [u8],
+    pub mem_bits: u8,
+    pub aspace_bits: u8,
+    pub space_bits: u8,
+    pub stack_bits: u8,
+    pub isolated: bool,
+    pub id: u64,
+    pub exit_ep: u64,
+    pub fault_ep: u64,
+    pub sched_cap: u64,
+    pub sched_extra: &'a [u64],
+    pub grants: &'a [NativeGrant],
+    pub args: [u64; 8],
+    pub options: &'a [u8],
+}
+
 /// Spawn parameters for an isolated child process carved from this process's Untyped budget.
 pub struct ChildSpec<'a> {
     pub image: &'a [u8],
@@ -890,6 +1281,45 @@ pub struct ChildProc {
 }
 
 impl ChildProc {
+    /// Spawn an isolated child process with extended options (`PreparedImage`,
+    /// `ASPACE_ISOLATED`, per-CPU `sched_extra`, and `PT_INTERP`).
+    pub fn spawn_ex(spec: &ChildSpecEx<'_>) -> Option<Self> {
+        #[cfg(target_os = "silica")]
+        {
+            let raw = ffi::NativeSpawnEx {
+                image_ptr: spec.image.as_ptr(),
+                image_len: spec.image.len(),
+                prepared_handle: spec.prepared.map_or(0, PreparedImage::raw_handle),
+                interp_ptr: spec.interp.as_ptr(),
+                interp_len: spec.interp.len(),
+                mem_bits: spec.mem_bits,
+                aspace_bits: spec.aspace_bits,
+                space_bits: spec.space_bits,
+                stack_bits: spec.stack_bits,
+                isolated: u32::from(spec.isolated),
+                id: spec.id,
+                exit_ep: spec.exit_ep,
+                fault_ep: spec.fault_ep,
+                sched_cap: spec.sched_cap,
+                sched_extra_ptr: spec.sched_extra.as_ptr(),
+                sched_extra_count: spec.sched_extra.len(),
+                grants_ptr: spec.grants.as_ptr(),
+                grant_count: spec.grants.len(),
+                args_ptr: spec.args.as_ptr(),
+                opts_ptr: spec.options.as_ptr(),
+                opts_len: spec.options.len(),
+            };
+            // SAFETY: `raw` and all slices referenced by it remain live for the duration of the call.
+            let id = unsafe { ffi::__silica_sys_native_proc_spawn_ex(&raw) };
+            (id != 0).then_some(Self { id })
+        }
+        #[cfg(not(target_os = "silica"))]
+        {
+            let _ = spec;
+            None
+        }
+    }
+
     pub fn spawn(spec: &ChildSpec<'_>) -> Option<Self> {
         #[cfg(target_os = "silica")]
         {
