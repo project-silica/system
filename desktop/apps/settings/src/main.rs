@@ -384,6 +384,7 @@ impl SettingsRuntime {
         let Some(canvas) = self.surface.canvas() else { return };
         self.ui.render(canvas.pixels);
         let _ = self.surface.push_a11y_tree(self.ui.a11y_tree());
+        self.surface.set_window_header(self.ui.header_hits());
         self.surface.present(&[]);
     }
 

@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod a11y;
 pub mod bidi;
 pub mod blur;
+pub mod brand;
 pub mod chrome;
 pub mod draw;
 pub mod font;

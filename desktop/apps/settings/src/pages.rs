@@ -2,10 +2,19 @@
 use super::*;
 use alloc::vec;
 use silica_protocols::net::tcp::NetConfig;
+use silica_ui::brand;
 use silica_ui::keymap::KeymapId;
 use silica_ui::kit::preferences::OwnedPrefs;
 use silica_ui::tokens::{AccentColor, accent_palette};
 use silica_ui::tz::ZONES;
+
+pub(super) const fn intro_height(tab: SettingsTab) -> u32 {
+    match tab {
+        SettingsTab::Appearance => 170,
+        SettingsTab::System => brand::SIZE + 57,
+        _ => 0,
+    }
+}
 
 pub(super) const fn position(t: SettingsTab) -> i32 {
     [4, 5, 7, 6, 14, 0, 1, 2, 3, 8, 9, 10, 11, 12, 13][t.index()]
@@ -144,8 +153,13 @@ impl SettingsApp {
                     view,
                 );
             }
-            y += 170;
+        } else if self.tab == SettingsTab::System && y + intro_height(self.tab) as i32 > view.y {
+            brand::draw(c, view.x + view.w as i32 / 2, y + 6, 255);
+            let label = Rect::new(view.x, y + brand::SIZE as i32 + 13, view.w, 34);
+            glass::centered(c, &mut self.atlas, label, 24, Weight::SemiBold, th.text_primary, "Silica");
+            self.push_clipped_a11y(A11yNode::new(body, Role::Label, "Silica", "", label), view);
         }
+        y += intro_height(self.tab) as i32;
         for Group(title, rows) in groups {
             let card = Rect::new(view.x + 16, y + 27, view.w.saturating_sub(32), rows.len() as u32 * 42 + 12);
             draw_text(c, &mut self.atlas, card.x + 5, y + 2, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, title);

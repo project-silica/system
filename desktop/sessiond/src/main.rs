@@ -29,9 +29,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use sessiond::{
-    CREDENTIAL_SALT_LEN, CredentialRecord, HOME_SUBDIRS, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES, MAX_PREFERENCES_BYTES,
-    MAX_WORKSPACE_STATE_BYTES, PreferencesState, SessionCore, TpmCheck, WindowGeomRecord, ct_eq_32, decode_state, derive_tpm_auth,
-    hash_tpm_verify_token, is_valid_username, keeps_crashing, parse_launch_spec, settings_tab_arg, wipe_bytes,
+    CREDENTIAL_SALT_LEN, CredentialRecord, HOME_SUBDIRS, LaunchMemoryPlan, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES,
+    MAX_PREFERENCES_BYTES, MAX_WORKSPACE_STATE_BYTES, PreferencesState, SessionCore, TpmCheck, WindowGeomRecord, ct_eq_32, decode_state,
+    derive_tpm_auth, hash_tpm_verify_token, is_valid_username, keeps_crashing, launch_memory_plan, parse_launch_spec, settings_tab_arg,
+    wipe_bytes,
 };
 use silica_formats::blake2s::Blake2s;
 use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, refusal, status_reply};
@@ -1028,39 +1029,32 @@ impl SessionService {
             options.push_str(extra_args[0]);
         }
 
-        let aspace_bits = if manifest.memory_bits >= 30 {
-            22
-        } else if manifest.memory_bits >= 29 {
-            21
-        } else if manifest.memory_bits >= 28 {
-            20
-        } else if manifest.memory_bits >= 26 {
-            19
-        } else if manifest.memory_bits >= 24 {
-            18
+        let has_ui = manifest.caps.iter().any(|c| matches!(c, AppCap::Ui));
+        let displays: Vec<(u32, u32)> = if has_ui {
+            self.compositor.displays().map(|reply| reply.displays.iter().map(|d| (d.width, d.height)).collect()).unwrap_or_default()
         } else {
-            16
+            Vec::new()
         };
-        let space_bits = if manifest.memory_bits >= 26 { 12 } else { 10 };
-        let stack_bits = if manifest.memory_bits >= 26 { 20 } else { 18 };
-        let mut prog = Program {
-            mem_bits: manifest.memory_bits,
-            aspace_bits,
-            space_bits,
-            stack_bits,
-            grants: &child_grants,
-            events: Some(events.cap()),
-            args,
-            options: options.as_bytes(),
-            ..Program::new(&image, child_id)
-        };
-        let spawned = match spawn(&self.parent, &prog) {
-            Ok(c) => Ok(c),
-            Err(silica_proc::SpawnError::Kernel(sys::Error::NoMemory)) if prog.mem_bits > MIN_MEMORY_BITS => {
-                prog.mem_bits = prog.mem_bits.saturating_sub(1).max(MIN_MEMORY_BITS);
-                spawn(&self.parent, &prog)
+        let mut plan = launch_memory_plan(manifest.memory_bits, has_ui, image.len(), &displays, mem::available());
+        let spawned = loop {
+            let prog = Program {
+                mem_bits: plan.mem_bits,
+                aspace_bits: plan.aspace_bits,
+                space_bits: plan.space_bits,
+                stack_bits: plan.stack_bits,
+                grants: &child_grants,
+                events: Some(events.cap()),
+                args,
+                options: options.as_bytes(),
+                ..Program::new(&image, child_id)
+            };
+            match spawn(&self.parent, &prog) {
+                Ok(c) => break Ok(c),
+                Err(silica_proc::SpawnError::Kernel(sys::Error::NoMemory)) if plan.mem_bits > MIN_MEMORY_BITS => {
+                    plan = LaunchMemoryPlan::for_bits(plan.mem_bits.saturating_sub(1).max(MIN_MEMORY_BITS));
+                }
+                Err(e) => break Err(e),
             }
-            Err(e) => Err(e),
         };
         drop(image);
         let _ = mem::trim();

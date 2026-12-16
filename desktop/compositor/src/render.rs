@@ -67,16 +67,16 @@ pub fn composite_window<F>(
 {
     let win_radius = window_corner_radius(win.role, win.tile);
     let elev = window_elevation(win.role, win.tile, win.focused, is_dragging);
-    let win_local = Rect::new(wx, wy, win.rect.w, win.rect.h);
+    let drawn = win.drawn_rect();
+    let (vis_w, vis_h) = (drawn.w, drawn.h);
+    let win_local = Rect::new(wx, wy, vis_w, vis_h);
     let has_shadow = !matches!(elev, Elevation::Level0);
     let win_outer_dirty = if has_shadow { win_local.inset(-WINDOW_SHADOW_OUTSET) } else { win_local }.intersect(dirty);
     if win_outer_dirty.is_empty() || win.width == 0 || win.height == 0 {
         return;
     }
 
-    let drawn = win.drawn_rect();
-    let (vis_w, vis_h) = (drawn.w, drawn.h);
-    let surf_local = Rect::new(wx, wy, vis_w, vis_h);
+    let surf_local = win_local;
 
     // 1. Layered elevation shadow strictly outside the window bounds.
     if has_shadow {

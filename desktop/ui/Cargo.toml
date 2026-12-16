@@ -26,3 +26,6 @@ silica-png = { workspace = true }
 
 [dev-dependencies]
 silica-golden = { workspace = true }
+
+[build-dependencies]
+silica-png = { workspace = true }

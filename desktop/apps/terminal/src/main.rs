@@ -234,6 +234,7 @@ impl TerminalApp {
         };
         self.hits = self.terminal.render(&mut canvas, &mut self.atlas, kind, focused, &mut self.a11y);
         let _ = self.surface.push_a11y_tree(&self.a11y);
+        self.surface.set_window_header(&self.hits);
         self.surface.present(&[]);
     }
 

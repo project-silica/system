@@ -887,7 +887,7 @@ impl FilesState {
     }
 
     /// Header status pill text and `is_ok` flag (`true` = green `status_ok` pill).
-    /// Never shows green `"Synced"` when unmounted or read-only.
+    /// Local writable folders have no status badge.
     pub const fn status_pill(&self) -> (&'static str, bool) {
         if self.revoked {
             ("Access Revoked", false)
@@ -902,7 +902,7 @@ impl FilesState {
         } else if self.volume_read_only {
             ("Read-only", false)
         } else {
-            ("Connected", true)
+            ("", false)
         }
     }
 
@@ -1116,7 +1116,7 @@ impl FilesState {
     }
 
     /// Confirm that the active editor document was durably written and synced to storage,
-    /// resetting the header status pill back to `("Connected", true)`.
+    /// clearing the unsaved change indicator.
     pub fn mark_saved(&mut self) {
         self.editor.mark_saved();
         self.pending_discard = None;
@@ -2219,7 +2219,7 @@ impl FilesState {
         let hdr_rect = Rect::new(rail as i32, 0, w - rail, hdr_h);
         let opts = WindowHeaderOpts {
             title,
-            badge: Some((pill_text, pill_ok)),
+            badge: (!pill_text.is_empty()).then_some((pill_text, pill_ok)),
             tabs: if compact { &["Home", "Docs", "Down", "Pics", "Trash", "Drives"] } else { &[] },
             active_tab: self.active_tab,
             hovered_tab: self.hovered_tab,
@@ -2631,7 +2631,8 @@ impl FilesState {
         let sb_visible = self.table_scrollbar.is_visible();
         let right_gutter: i32 = if sb_visible { 14 } else { 0 };
 
-        let mod_col_w = 128i32.min((rect.w as i32) / 4);
+        let show_detail = self.entries.iter().any(|e| !e.modified.is_empty());
+        let mod_col_w = if show_detail { 128i32.min((rect.w as i32) / 4) } else { 0 };
         let size_col_w = 88i32.min((rect.w as i32) / 5);
         let mod_col_x = rect.right() - 16 - right_gutter - mod_col_w;
         let size_col_x = mod_col_x - 12 - size_col_w;
@@ -2640,7 +2641,9 @@ impl FilesState {
         if !grid {
             draw_text(canvas, atlas, name_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Name");
             draw_text(canvas, atlas, size_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Size");
-            draw_text(canvas, atlas, mod_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Status");
+            if show_detail {
+                draw_text(canvas, atlas, mod_col_x, rect.y + 7, FontFamily::Sans, 12, Weight::Medium, th.text_secondary, "Details");
+            }
             canvas.blend_rect(Rect::new(rect.x + 12, rect.y + (col_hdr_h as i32) - 1, rect.w.saturating_sub(24), 1), th.divider_hairline);
         }
         if self.entries.is_empty() {
@@ -2818,7 +2821,7 @@ impl FilesState {
                     flags |= STATE_FOCUSED;
                 }
             }
-            let row_val = format!("{size_str} · {}", entry.modified);
+            let row_val = if entry.modified.is_empty() { size_str } else { format!("{size_str} · {}", entry.modified) };
             let row_id = a11y.push(
                 A11yNode::new(table_id, Role::Row, entry.name.clone(), row_val, rr)
                     .with_state(flags)
@@ -3181,7 +3184,7 @@ mod tests {
         let mut state = FilesState::new();
         assert_eq!(state.active_tab(), 0);
         assert_eq!(state.active_tab_name(), "Home");
-        // Unmounted volume NEVER shows green Synced pill
+        // Unmounted volumes always report their state
         assert_eq!(state.status_pill(), ("No Volume", false));
 
         // Ctrl+Tab cycles forward through all three horizontal tabs.
@@ -3388,7 +3391,7 @@ mod tests {
     fn row_navigation_editor_typing_dirty_flag_and_save_sync_confirmation() {
         let mut state = FilesState::new();
         state.set_entries(sample_entries(), true, false, "Silica CoW");
-        assert_eq!(state.status_pill(), ("Connected", true));
+        assert_eq!(state.status_pill(), ("", false));
         assert_eq!(state.selected_row(), 0);
         assert!(state.entries()[0].is_dir);
 
@@ -3407,7 +3410,7 @@ mod tests {
         state.open_editor("notes.txt", "Hello");
         assert_eq!(state.mode(), ViewMode::Editor);
         assert!(!state.editor().dirty);
-        assert_eq!(state.status_pill(), ("Connected", true));
+        assert_eq!(state.status_pill(), ("", false));
 
         for c in " Silica!".chars() {
             let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: 0, pressed: true, repeat: false, mods: 0, ch: c as u32 });
@@ -3429,7 +3432,7 @@ mod tests {
 
         state.mark_saved();
         assert!(!state.editor().dirty);
-        assert_eq!(state.status_pill(), ("Connected", true));
+        assert_eq!(state.status_pill(), ("", false));
 
         // Esc returns cleanly to Table view when clean.
         state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, repeat: false, mods: 0, ch: 0 });

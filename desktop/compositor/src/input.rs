@@ -125,5 +125,5 @@ pub fn is_drag_region(win: &WindowState, lx: i32, ly: i32, default_header_h: i32
     if win.has_declared_regions() {
         return win.in_client_drag(lx, ly);
     }
-    lx >= 0 && lx < (win.rect.w as i32) && ly >= 0 && ly < default_header_h
+    lx >= 0 && lx < (win.drawn_rect().w as i32) && ly >= 0 && ly < default_header_h
 }

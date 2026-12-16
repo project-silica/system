@@ -725,6 +725,11 @@ impl SettingsApp {
         }
     }
 
+    /// Surface-local geometry of the most recently painted title bar.
+    pub fn header_hits(&self) -> &WindowHeaderHits {
+        &self.header_hits
+    }
+
     /// Read the most recently published `silica.ui.A11y` tree.
     #[inline]
     pub fn a11y_tree(&self) -> &A11yTree {
@@ -1544,7 +1549,7 @@ impl SettingsApp {
 
         if !body_rect.is_empty() {
             let groups = self.groups();
-            let extra_h = pages::height(&groups) + if self.tab == SettingsTab::Appearance { 170 } else { 0 };
+            let extra_h = pages::height(&groups) + pages::intro_height(self.tab);
             let base = Rect::new(body_rect.x, body_rect.y, body_rect.w, body_rect.h.saturating_sub(extra_h));
             let content_h = self.tab_virtual_height(base) + extra_h;
             let sb_idx = self.tab.index();

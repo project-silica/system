@@ -237,6 +237,11 @@ pub struct WindowState {
     pub tile: Tile,
     pub restore_tile: Tile,
     pub rect: Rect,
+    /// Desktop origin where the currently attached pixel buffer is drawn.
+    /// Moves immediately on same-size drags, and atomically on `attach_surface`
+    /// after a resize/maximize/tile so a window never jumps to a new corner
+    /// before its resized buffer is attached.
+    pub drawn_pos: (i32, i32),
     pub restore_rect: Rect,
     /// Attached buffer dimensions (`0, 0` before `attach`).
     pub width: u32,
@@ -307,6 +312,7 @@ impl WindowState {
             tile,
             restore_tile: tile,
             rect,
+            drawn_pos: (rect.x, rect.y),
             restore_rect: rect,
             width: 0,
             height: 0,
@@ -373,12 +379,10 @@ impl WindowState {
         (self.rect.w.clamp(1, MAX_SURFACE_DIM), self.rect.h.clamp(1, MAX_SURFACE_DIM))
     }
 
-    /// The part of the layout rect the attached buffer draws: what is shown,
+    /// The desktop rectangle the attached buffer currently draws: what is shown,
     /// and the only part that takes input.
     pub fn drawn_rect(&self) -> Rect {
-        let w = if self.width > 0 { self.width.min(self.rect.w) } else { self.rect.w };
-        let h = if self.height > 0 { self.height.min(self.rect.h) } else { self.rect.h };
-        Rect::new(self.rect.x, self.rect.y, w, h)
+        if self.width > 0 && self.height > 0 { Rect::new(self.drawn_pos.0, self.drawn_pos.1, self.width, self.height) } else { self.rect }
     }
 
     /// Start a new configure for the current layout: the next serial, with
@@ -414,10 +418,10 @@ impl WindowState {
         let drawn = self.drawn_rect();
         let (vis_w, vis_h) = (drawn.w, drawn.h);
         let header_h = silica_ui::chrome::WINDOW_HEADER_H.min(vis_h);
-        let header = Rect::new(self.rect.x, self.rect.y, vis_w, header_h);
+        let header = Rect::new(drawn.x, drawn.y, vis_w, header_h);
         let ctrl_size: u32 = 24;
         let ctrl_gap: i32 = 4;
-        let ctrl_y = self.rect.y + ((header_h as i32 - ctrl_size as i32) / 2);
+        let ctrl_y = drawn.y + ((header_h as i32 - ctrl_size as i32) / 2);
         let close_x = header.right() - 10 - (ctrl_size as i32);
         let expand_x = close_x - ctrl_gap - (ctrl_size as i32);
         let split_x = expand_x - ctrl_gap - (ctrl_size as i32);

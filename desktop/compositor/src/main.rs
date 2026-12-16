@@ -309,9 +309,11 @@ impl CompositorService {
     fn new(devices: manager::Client<Channel, Handle>) -> Self {
         let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
         let apps = keep.as_ref().map_or_else(|| AppIdentities::empty(0), kept_apps);
+        // On recovery the session already has application identities.
+        let core = if apps.name(0).is_none() { CompositorCore::starting() } else { CompositorCore::new() };
         Self {
             devices,
-            core: CompositorCore::new(),
+            core,
             display: None,
             inputs: Vec::new(),
             surfaces: Vec::new(),
@@ -940,6 +942,7 @@ impl CompositorService {
         }
 
         let start_ns = silica_rt::clock().now();
+        self.core.update_startup(start_ns);
         let mut transport_failed = false;
 
         if let Some(disp) = &mut self.display {
