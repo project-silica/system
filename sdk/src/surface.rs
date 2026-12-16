@@ -642,6 +642,26 @@ impl<P: Platform> Surface<P> {
         self.note(r);
     }
 
+    /// Route input to the controls drawn by the glass header on an unscaled
+    /// canvas. Keep the existing material and exclude the tab strip from drag.
+    pub fn set_window_header(&mut self, hits: &silica_ui::chrome::WindowHeaderHits) {
+        let mut title = hits.header;
+        for tab in &hits.tabs {
+            let overlap = title.intersect(*tab);
+            if !overlap.is_empty() {
+                title.h = (overlap.y - title.y) as u32;
+            }
+        }
+        let [drag, minimize, split, expand, close] =
+            [title, hits.minimize, hits.split, hits.expand, hits.close].map(|r| WireRect { x: r.x, y: r.y, width: r.w, height: r.h });
+        let controls = [minimize, split, expand, close];
+        if self.drag_regions.as_slice() != core::slice::from_ref(&drag) || self.control_regions.as_slice() != controls {
+            self.drag_regions = alloc::vec![drag];
+            self.control_regions = controls.to_vec();
+            self.apply_regions();
+        }
+    }
+
     /// Declare surface-local drag, client control, and optical material regions (`Surface::set_regions @15`).
     pub fn set_regions(&mut self, drag: &[WireRect], controls: &[WireRect], material: &[MaterialRegion]) {
         if self.drag_regions.as_slice() == drag

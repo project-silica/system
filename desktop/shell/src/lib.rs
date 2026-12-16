@@ -280,6 +280,14 @@ mod tests {
         let event = UiEvent::Key { usage: 0x16, pressed: true, repeat: false, mods: 0, ch: 's' as u32 };
         let out = rt.handle_event(event, &tree, 0, || None);
         assert_eq!(out.messages, vec![crate::prism::PrismMsg::QueryChanged("s".into())]);
+        let row = rt.layout().find("pr_row_0".into()).unwrap().rect;
+        let click = |x, pressed| UiEvent::PointerButton { x, y: row.y + 20, button: 1, pressed, mods: 0 };
+        for x in [row.x + 24, row.x + 108, row.right() - 8] {
+            assert!(rt.handle_event(click(x, true), &tree, 0, || None).messages.is_empty());
+            assert_eq!(rt.handle_event(click(x, false), &tree, 0, || None).messages, vec![crate::prism::PrismMsg::Activate(0)]);
+        }
+        rt.handle_event(click(row.x + 100, true), &tree, 0, || None);
+        assert!(rt.handle_event(click(row.right() + 1, false), &tree, 0, || None).messages.is_empty());
     }
 
     #[test]

@@ -346,6 +346,7 @@ fn run() -> Result<(), String> {
     // -----------------------------------------------------------------------
     let bounds = desktop_bounds(&displays);
     check_a11y(&mut comp, bounds, &timer)?;
+    check_prism(&mut comp, &timer)?;
     println!("TEST desktop.a11y PASS");
 
     // -----------------------------------------------------------------------
@@ -371,6 +372,10 @@ fn run() -> Result<(), String> {
             let current = primary_display(&fetch_displays(&mut comp)?)?;
             if (current.width, current.height) != (w, h) {
                 return Err("stale display geometry".into());
+            }
+            if (w, h) == (1920, 1080) {
+                check_prism(&mut comp, &timer)?;
+                check_maximize(&mut comp, &timer, w, h)?;
             }
         }
         println!("desktopcheck: live mode selection and restoration verified");
@@ -574,6 +579,77 @@ fn check_theme_capture(
         return Err(format!("DarkPrism frame hash matched DaylightQuartz ({h_light:#018x})"));
     }
     println!("desktopcheck: captured {}x{} light={h_light:#018x} dark={h_dark:#018x}", primary.width, primary.height);
+    Ok(())
+}
+
+fn click_node(comp: &mut CompositorClient, button: &OwnedA11yNode) -> Result<(), String> {
+    let x = button.x + button.width as i32 / 2;
+    let y = button.y + button.height as i32 / 2;
+    for (kind, code, a, b) in [(2, 0, x, y), (3, 1, 1, 0), (3, 1, 0, 0)] {
+        comp.inject_input(kind, code, a, b).map_err(|e| format!("{} click: {e:?}", button.name))?;
+    }
+    Ok(())
+}
+
+// Check drawn bounds published from the attached buffer, not just the layout
+// target. A stale floating buffer at (0, 0) also reports a maximized tile.
+fn check_maximize(comp: &mut CompositorClient, timer: &OwnedObject, width: u32, height: u32) -> Result<(), String> {
+    for app in ["terminal", "files", "settings"] {
+        let windows = comp.windows().map_err(|e| format!("windows: {e:?}"))?;
+        let win = windows.windows.iter().find(|w| w.app_id == app).ok_or_else(|| format!("missing {app}"))?;
+        let (id, original) = (win.surface_id, (win.x, win.y, win.width, win.height));
+        comp.control_window(id, compositor::WindowAction::Focus).map_err(|e| format!("focus {app}: {e:?}"))?;
+        wait_settled(comp, "focus app")?;
+        for (name, maximize) in [("Expand Window", true), ("Restore Window", false)] {
+            let nodes = collect_a11y_tree(comp)?.0;
+            let button =
+                nodes.iter().rev().find(|n| n.name == name && n.role == Role::Button).ok_or_else(|| format!("{app}: missing {name}"))?;
+            click_node(comp, button)?;
+            let deadline = silica_rt::clock().now() + 3 * SECOND;
+            loop {
+                let tree = collect_a11y_tree(comp)?.0;
+                let drawn = tree.iter().find(|n| n.role == Role::Window && n.value == app).map(|n| (n.x, n.y, n.width, n.height));
+                if if maximize {
+                    drawn.is_some_and(|(x, y, w, h)| x == 0 && y == 0 && w == width && h >= height.saturating_sub(128))
+                } else {
+                    drawn == Some(original)
+                } {
+                    break;
+                }
+                if silica_rt::clock().now() > deadline {
+                    return Err(format!("{app}: {name} at {},{} from {original:?} drew {drawn:?}", button.x, button.y));
+                }
+                sleep_ns(timer, 25 * MILLI);
+            }
+            wait_settled(comp, name)?;
+        }
+        println!("desktopcheck: {app} maximize and restore verified at {width}x{height}");
+    }
+    Ok(())
+}
+
+fn check_prism(comp: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
+    let nodes = collect_a11y_tree(comp)?.0;
+    let button = nodes.iter().find(|n| n.name == "Command Prism" && n.role == Role::Button).ok_or("missing Dock Prism")?;
+    click_node(comp, button)?;
+    for open in [true, false] {
+        let deadline = silica_rt::clock().now() + 3 * SECOND;
+        loop {
+            let tree = collect_a11y_tree(comp)?.0;
+            let escape = tree.iter().find(|n| n.name == "Esc" && n.role == Role::Button);
+            if escape.is_some() == open {
+                if let Some(escape) = escape {
+                    click_node(comp, escape)?;
+                }
+                break;
+            }
+            if silica_rt::clock().now() > deadline {
+                return Err(format!("Dock Prism at {},{} failed to change visibility to {open}", button.x, button.y));
+            }
+            sleep_ns(timer, 25 * MILLI);
+        }
+    }
+    println!("desktopcheck: Command Prism click and Escape verified");
     Ok(())
 }
 

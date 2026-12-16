@@ -100,6 +100,7 @@ impl Text {
         let Some(mut canvas) = self.surface.canvas() else { return };
         self.state.render(&mut canvas, &mut self.atlas, theme, focused, &mut self.a11y);
         let _ = self.surface.push_a11y_tree(&self.a11y);
+        self.surface.set_window_header(&self.state.hits().header);
         self.surface.present(&[]);
     }
 

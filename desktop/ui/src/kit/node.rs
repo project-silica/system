@@ -171,6 +171,8 @@ pub enum ButtonVariant {
     SelectedSwatch,
     /// Symbol-only launcher with a full accessible label.
     Emblem,
+    /// A single full-width command with a leading emblem and overlaid labels.
+    CommandRow,
 }
 
 /// Standard Silica window control buttons rendered inside [`Widget::TitleBar`].

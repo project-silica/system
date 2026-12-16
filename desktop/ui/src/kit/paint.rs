@@ -780,6 +780,22 @@ fn paint_node<M>(
                         }
                         return;
                     }
+                    ButtonVariant::CommandRow => {
+                        if is_press || is_hov {
+                            fill_rounded_rect(canvas, lb.rect, rad, th.accent_primary.with_alpha(if is_press { 56 } else { 24 }));
+                        }
+                        if let Some(ic) = icon {
+                            let side = lb.rect.h.saturating_sub(12).min(36);
+                            let x = if state.rtl { lb.rect.right() - 10 - side as i32 } else { lb.rect.x + 10 };
+                            let tile = Rect::new(x, lb.rect.y + 6, side, side);
+                            fill_rounded_rect(canvas, tile, 10., th.surface_elevated.with_alpha(180));
+                            draw_svg_icon(canvas, *ic, tile.inset(6), th.accent_primary);
+                        }
+                        if is_foc {
+                            draw_focus_ring(canvas, lb.rect, rad, th);
+                        }
+                        return;
+                    }
                     ButtonVariant::Emblem => {
                         fill_rounded_rect(
                             canvas,

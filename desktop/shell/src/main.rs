@@ -591,7 +591,10 @@ impl ShellAppState {
         surf.set_initial_dark_theme(self.model.prefs.dark_theme);
         if surf.connect() {
             let mat = [MaterialRegion { x: 0, y: 0, width: ow, height: oh, radius: Radii::PANEL, kind: MaterialKind::Popover }];
-            surf.set_regions(&[], &[], &mat);
+            // A launcher is all content. The fallback window title bar would
+            // steal presses on the search field and Escape button.
+            let content = silica_protocols::ui::surface::Rect { x: 0, y: 0, width: ow, height: oh };
+            surf.set_regions(&[], &[content], &mat);
             self.overlay_surf = Some(surf);
             self.dirty_overlay = true;
             self.dirty_dock = true;

@@ -22,6 +22,7 @@ use silica_protocols::ui::compositor::{Anchor, Error as CompError, ShellHotkey, 
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, SurfaceState, UiEvent};
 use silica_protocols::ui::surface::{Cursor, Error as SurfaceError, Tile};
 use silica_ui::a11y::{A11yError, A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_FOCUS, Action as A11yAction, Role, STATE_FOCUSED};
+use silica_ui::brand;
 use silica_ui::chrome::{WINDOW_HEADER_H as CHROME_WINDOW_HEADER_H, render_wallpaper};
 use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::gamma::{Canvas, Rect};
@@ -410,6 +411,7 @@ pub struct CompositorCore {
     drag_offer: Option<DragOffer>,
     // Optional explicit animation state (0 idle wakeups when settled)
     animation: Option<AnimationState>,
+    startup: bool,
     stats: CompositorStats,
     materials: MaterialService,
     /// What a repaint puts back around its damage after recomposing out to
@@ -471,6 +473,7 @@ impl CompositorCore {
             clipboard_bytes: Vec::new(),
             drag_offer: None,
             animation: None,
+            startup: false,
             stats: CompositorStats::default(),
             materials: MaterialService::new(),
             ring_scratch: Vec::new(),
@@ -553,6 +556,9 @@ impl CompositorCore {
                 let w = &mut self.windows[i];
                 w.restore_rect = fit(w.restore_rect);
                 w.rect = rect;
+                if w.width == 0 || (w.width == rect.w && w.height == rect.h) {
+                    w.drawn_pos = (rect.x, rect.y);
+                }
                 w.scale_pct = scale;
                 w.reconfigure();
                 let (id, event) = (w.id, w.configure_event(dark));
@@ -1108,6 +1114,29 @@ impl CompositorCore {
         }
     }
 
+    /// Show the prism from the first scanout. Waiting for Login costs no timer wakes.
+    pub fn starting() -> Self {
+        Self { startup: true, ..Self::new() }
+    }
+
+    /// Only the first mapped Login triggers a transition. A session restored
+    /// straight to the desktop should never be covered by a splash screen.
+    pub fn update_startup(&mut self, now_ns: u64) {
+        if !self.startup {
+            return;
+        }
+        if self.windows.iter().any(|w| w.visible && w.role == SurfaceRole::Login) {
+            if self.animation.is_none() {
+                self.start_animation(now_ns);
+                self.mark_all_outputs_dirty();
+            }
+        } else if self.animation.is_some() || self.windows.iter().any(|w| w.visible) {
+            self.startup = false;
+            self.animation = None;
+            self.mark_all_outputs_dirty();
+        }
+    }
+
     /// Start an explicit 140 ms critically damped cubic-out animation at `now_ns`.
     pub fn start_animation(&mut self, now_ns: u64) {
         let end_ns = now_ns.saturating_add(ANIMATION_DURATION_NS);
@@ -1121,8 +1150,12 @@ impl CompositorCore {
         let Some(mut anim) = self.animation else {
             return false;
         };
+        if self.startup {
+            self.mark_all_outputs_dirty();
+        }
         if now_ns >= anim.end_ns {
             self.animation = None;
+            self.startup = false;
             return true;
         }
         let elapsed = now_ns.saturating_sub(anim.start_ns) as f32;
@@ -1432,8 +1465,9 @@ impl CompositorCore {
 
     /// Damage rectangle for a window including its compositor-owned elevation drop shadow.
     fn window_damage_rect(win: &WindowState) -> Rect {
+        let drawn = win.drawn_rect();
         let elev = render::window_elevation(win.role, win.tile, win.focused, false);
-        if !matches!(elev, Elevation::Level0) { win.rect.inset(-render::WINDOW_SHADOW_OUTSET) } else { win.rect }
+        if !matches!(elev, Elevation::Level0) { drawn.inset(-render::WINDOW_SHADOW_OUTSET) } else { drawn }
     }
 
     /// Output-local areas where this frame draws glass on `out`: window glass
@@ -1448,7 +1482,8 @@ impl CompositorCore {
             if let Some((_, r)) = snap.filter(|(id, _)| *id == win.id) {
                 areas.push(r);
             }
-            let local = Rect::new(win.rect.x.saturating_sub(out.x), win.rect.y.saturating_sub(out.y), win.rect.w, win.rect.h);
+            let drawn = win.drawn_rect();
+            let local = Rect::new(drawn.x.saturating_sub(out.x), drawn.y.saturating_sub(out.y), drawn.w, drawn.h);
             for mat in &win.regions.material {
                 let g = Rect::new(
                     local.x.saturating_add(mat.rect.x),
@@ -1530,7 +1565,10 @@ impl CompositorCore {
             if !outer.contains(px, py) {
                 continue;
             }
-            // Exclude top-right titlebar control buttons.
+            // Exclude top-right titlebar control buttons (and any client-declared controls).
+            if win.in_client_controls(px - r.x, py - r.y) {
+                return None;
+            }
             let chrome = win.chrome_rects();
             if chrome.minimize.contains(px, py)
                 || chrome.split.contains(px, py)
@@ -1704,16 +1742,19 @@ impl CompositorCore {
     pub fn attach_surface(&mut self, id: u32, width: u32, height: u32, stride: u32) -> Result<(), SurfaceError> {
         self.check_attach(id, width, height)?;
         let win = self.windows.iter_mut().find(|w| w.id == id).ok_or(SurfaceError::Closed)?;
-        let resized = (win.width, win.height) != (width, height);
+        let old_dmg = Self::window_damage_rect(win);
+        let moved_or_resized = (win.width, win.height) != (width, height) || win.drawn_pos != (win.rect.x, win.rect.y);
         win.width = width;
         win.height = height;
         win.stride = stride;
-        if resized && win.visible {
+        win.drawn_pos = (win.rect.x, win.rect.y);
+        if moved_or_resized && win.visible {
             // What the window draws (shown, hit by input, and described to
             // assistive technology) changed with its buffer.
-            let dmg = Self::window_damage_rect(win);
+            let new_dmg = Self::window_damage_rect(win);
             self.a11y_dirty = true;
-            self.mark_desktop_damage(dmg);
+            self.mark_desktop_damage(old_dmg);
+            self.mark_desktop_damage(new_dmg);
         }
         Ok(())
     }
@@ -1786,7 +1827,7 @@ impl CompositorCore {
     /// shown frame does not yet reflect their latest state
     /// ([`WindowState::is_settled`]), plus one while an animation runs.
     pub fn unsettled(&self) -> u32 {
-        self.windows.iter().filter(|w| !w.is_settled()).count() as u32 + u32::from(self.animation.is_some())
+        self.windows.iter().filter(|w| !w.is_settled()).count() as u32 + u32::from(self.startup || self.animation.is_some())
     }
 
     /// Record that every presented frame has been composited onto its output.
@@ -2117,6 +2158,9 @@ impl CompositorCore {
         win.tile = tile;
         win.restore_tile = tile;
         win.rect = new_rect;
+        if win.width == 0 || (win.width == new_rect.w && win.height == new_rect.h) {
+            win.drawn_pos = (new_rect.x, new_rect.y);
+        }
         win.scale_pct = new_scale;
         if old_tile == Tile::Minimized && win.visible {
             let _ = win.transition(WindowPhase::Mapped);
@@ -2393,6 +2437,9 @@ impl CompositorCore {
                     let dark = self.theme.is_dark();
                     let win = &mut self.windows[idx];
                     win.rect = new_rect;
+                    if win.width == 0 || (win.width == new_rect.w && win.height == new_rect.h) {
+                        win.drawn_pos = (new_rect.x, new_rect.y);
+                    }
                     win.restore_rect = new_rect;
                     win.scale_pct = new_scale;
                     win.reconfigure();
@@ -2501,6 +2548,7 @@ impl CompositorCore {
                 if new_x != old_win_rect.x || new_y != old_win_rect.y || self.windows[idx].rect.w != old_win_rect.w {
                     self.windows[idx].rect.x = new_x;
                     self.windows[idx].rect.y = new_y;
+                    self.windows[idx].drawn_pos = (new_x, new_y);
                     if self.windows[idx].tile == Tile::Floating {
                         self.windows[idx].restore_rect = self.windows[idx].rect;
                     }
@@ -2524,8 +2572,10 @@ impl CompositorCore {
 
         // 3. Active pointer capture on a client surface (routes ALL motion to `wid`, even outside `win.rect`!).
         if let Grab::Implicit { window_id: wid, .. } = self.grab {
-            if let Some(rect) =
-                self.window(wid).filter(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login)).map(|w| w.rect)
+            if let Some(rect) = self
+                .window(wid)
+                .filter(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login))
+                .map(WindowState::drawn_rect)
             {
                 let mods = self.keyboard.mods();
                 self.push_surface_event(wid, UiEvent::PointerMove { x: nx - rect.x, y: ny - rect.y, mods });
@@ -2589,7 +2639,7 @@ impl CompositorCore {
         }
 
         // 9. Forward pointer motion to topmost visible window under cursor, updating hover/leave.
-        if let Some((wid, rect)) = self.window_at(nx, ny).map(|w| (w.id, w.rect)) {
+        if let Some((wid, rect)) = self.window_at(nx, ny).map(|w| (w.id, w.drawn_rect())) {
             self.set_hovered_surface(Some(wid));
             let mods = self.keyboard.mods();
             self.push_surface_event(wid, UiEvent::PointerMove { x: nx - rect.x, y: ny - rect.y, mods });
@@ -2682,8 +2732,10 @@ impl CompositorCore {
 
         // 3. Active pointer capture on a client surface (delivers ALL presses/releases until all buttons up).
         if let Grab::Implicit { window_id: wid, mut buttons } = self.grab {
-            if let Some(rect) =
-                self.window(wid).filter(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login)).map(|w| w.rect)
+            if let Some(rect) = self
+                .window(wid)
+                .filter(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login))
+                .map(WindowState::drawn_rect)
             {
                 let bit = button_bit(button);
                 if pressed {
@@ -2771,12 +2823,13 @@ impl CompositorCore {
             }
 
             if let Some((wid, role, rect, tile, chrome, has_declared, in_controls, in_drag)) = self.window_at(px, py).map(|w| {
-                let lx = px - w.rect.x;
-                let ly = py - w.rect.y;
+                let drawn = w.drawn_rect();
+                let lx = px - drawn.x;
+                let ly = py - drawn.y;
                 (
                     w.id,
                     w.role,
-                    w.rect,
+                    drawn,
                     w.tile,
                     w.chrome_rects(),
                     w.has_declared_regions(),
@@ -2843,7 +2896,7 @@ impl CompositorCore {
         }
 
         // 6. Non-left buttons (right/middle) or locked-mode login clicks.
-        if let Some((wid, role, rect)) = self.window_at(px, py).map(|w| (w.id, w.role, w.rect)) {
+        if let Some((wid, role, rect)) = self.window_at(px, py).map(|w| (w.id, w.role, w.drawn_rect())) {
             if pressed {
                 if role != SurfaceRole::Panel {
                     self.focus_window(wid);
@@ -2937,7 +2990,9 @@ impl CompositorCore {
         }
 
         // 1. Ensure cached wallpaper matches (width, height, theme); NEVER rebuild per frame.
-        self.ensure_wallpaper(out.width, out.height);
+        if !self.startup || self.animation.is_some() {
+            self.ensure_wallpaper(out.width, out.height);
+        }
         if self.row_scratch.len() < out.width as usize {
             self.row_scratch.resize(out.width as usize, 0);
         }
@@ -3022,8 +3077,9 @@ impl CompositorCore {
                         stroke_rounded_rect(&mut canvas, snap_local, WINDOW_CORNER_RADIUS as f32, 1.5, th.accent_primary);
                     }
 
-                    let wx = win.rect.x - out.x;
-                    let wy = win.rect.y - out.y;
+                    let drawn = win.drawn_rect();
+                    let wx = drawn.x - out.x;
+                    let wy = drawn.y - out.y;
                     let is_dragging = matches!(self.grab, Grab::Move { window_id, moved: true, .. } if window_id == win.id);
 
                     render::composite_window(
@@ -3081,6 +3137,12 @@ impl CompositorCore {
                             draw_icon(&mut canvas, icon, btn_local.inset(5), icon_col);
                         }
                     }
+                }
+
+                if self.startup {
+                    let opacity = self.animation.map_or(255, |a| ((1000 - a.progress_milli) * 255 / 1000) as u8);
+                    canvas.blend_rect(dirty, brand::BACKGROUND.with_alpha(opacity));
+                    brand::draw(&mut canvas.with_clip(dirty), out.width as i32 / 2, (out.height as i32 - brand::SIZE as i32) / 2, opacity);
                 }
 
                 // 4. Software pointer cursor when hardware cursor plane is unavailable.
@@ -3870,6 +3932,29 @@ mod tests {
         attach_configured(&mut c, w);
         c.show_surface(w, &[]);
         assert_eq!(window_width(&mut c, &mut fb), Some(max.width), "the node follows the buffer once attached");
+    }
+
+    #[test]
+    fn maximize_keeps_drawn_position_until_new_buffer_attaches() {
+        let mut c = test_core();
+        let w = c.create_surface("Terminal", "terminal", SurfaceRole::Normal, 640, 420).unwrap();
+        attach_configured(&mut c, w);
+        c.show_surface(w, &[]);
+        let before = c.window(w).unwrap().drawn_rect();
+        assert!(before.x > 0 && before.y > 0, "floating window starts centered, not at corner");
+
+        // Request maximize: before the client attaches the maximized buffer, the
+        // drawn window must stay in place rather than snapping to (0, 0).
+        assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
+        assert_eq!(c.window(w).unwrap().drawn_rect(), before);
+
+        // Once the client acknowledges and attaches the maximized buffer, both
+        // origin and size move atomically.
+        attach_configured(&mut c, w);
+        c.show_surface(w, &[]);
+        let after = c.window(w).unwrap().drawn_rect();
+        assert_eq!((after.x, after.y), (0, 0));
+        assert_eq!(after.w, 1280);
     }
 
     #[test]

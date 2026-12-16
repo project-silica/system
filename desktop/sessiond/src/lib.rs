@@ -17,7 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use silica_formats::blake2s::Blake2s;
 use silica_pkg::DIGEST as PKG_DIGEST;
-use silica_pkg::app::AppManifest;
+use silica_pkg::app::{AppManifest, MAX_MEMORY_BITS, MIN_MEMORY_BITS};
 use silica_protocols::session::manager::{Error, State};
 use silica_rt::time::Civil;
 
@@ -85,6 +85,88 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
         diff |= core::hint::black_box(a[i]) ^ core::hint::black_box(b[i]);
     }
     core::hint::black_box(diff) == 0
+}
+
+/// Resolved kernel object and Untyped sizing for launching a desktop application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaunchMemoryPlan {
+    pub mem_bits: u8,
+    pub aspace_bits: u8,
+    pub space_bits: u8,
+    pub stack_bits: u8,
+}
+
+impl LaunchMemoryPlan {
+    /// Derive address-space, CapSpace, and stack sizes from a resolved Untyped budget.
+    pub const fn for_bits(mem_bits: u8) -> Self {
+        let aspace_bits = if mem_bits >= 30 {
+            22
+        } else if mem_bits >= 29 {
+            21
+        } else if mem_bits >= 28 {
+            20
+        } else if mem_bits >= 26 {
+            19
+        } else if mem_bits >= 24 {
+            18
+        } else {
+            16
+        };
+        let space_bits = if mem_bits >= 26 { 12 } else { 10 };
+        let stack_bits = if mem_bits >= 26 { 20 } else { 18 };
+        Self { mem_bits, aspace_bits, space_bits, stack_bits }
+    }
+}
+
+/// Compute an application's launch memory budget automatically from real facts:
+/// the manifest's declared working budget, the loaded ELF's object overhead,
+/// the connected displays' double-buffered pixel frame requirements (for UI
+/// applications), and the session's currently available memory.
+pub fn launch_memory_plan(
+    manifest_bits: u8,
+    has_ui: bool,
+    elf_bytes: usize,
+    displays: &[(u32, u32)],
+    session_avail: u64,
+) -> LaunchMemoryPlan {
+    let base_bits = manifest_bits.clamp(MIN_MEMORY_BITS, MAX_MEMORY_BITS);
+    if !has_ui {
+        return LaunchMemoryPlan::for_bits(base_bits);
+    }
+
+    // Match `silica_proc::objects_bits`: tables, stack, startup record, IPC
+    // buffer, and ELF image sit in one power-of-two block at most twice their sum.
+    let objects_need = (elf_bytes as u64).saturating_add(1u64 << 20);
+    let objects_bytes = objects_need.saturating_mul(2).max(1u64 << 12).checked_next_power_of_two().unwrap_or(1u64 << MAX_MEMORY_BITS);
+
+    // Working memory the manifest expects beyond its own objects half.
+    let working_bytes = (1u64 << base_bits) / 2;
+
+    // Double-buffered BGRA8888 surface frames sized to the largest live output.
+    let mut max_frame_bytes: u64 = 0;
+    for &(w, h) in displays {
+        if w == 0 || h == 0 {
+            continue;
+        }
+        let px_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4).max(4096);
+        let frame_bytes = px_bytes.checked_next_power_of_two().unwrap_or(1u64 << MAX_MEMORY_BITS);
+        if frame_bytes > max_frame_bytes {
+            max_frame_bytes = frame_bytes;
+        }
+    }
+    let display_bytes = max_frame_bytes.saturating_mul(2);
+
+    let total_needed = objects_bytes.saturating_add(working_bytes).saturating_add(display_bytes);
+    let mut mem_bits =
+        total_needed.checked_next_power_of_two().map_or(MAX_MEMORY_BITS, |n| n.trailing_zeros() as u8).clamp(base_bits, MAX_MEMORY_BITS);
+
+    if session_avail > 0 {
+        while mem_bits > base_bits && (1u64 << mem_bits) > session_avail {
+            mem_bits -= 1;
+        }
+    }
+
+    LaunchMemoryPlan::for_bits(mem_bits)
 }
 
 /// Validate a local desktop username: non-empty, `<= MAX_USER_BYTES`, printable ASCII
@@ -1469,5 +1551,41 @@ mod tests {
         let geom = WindowGeomRecord { app_id: String::from("files"), x: 120, y: 80, width: 840, height: 560, tile: 0 };
         assert!(core.set_window_geometry(geom.clone()));
         assert_eq!(core.window_geometries(), &[geom]);
+    }
+
+    #[test]
+    fn launch_memory_plan_scales_automatically_with_displays_and_image_size() {
+        let elf = 4_800_000; // ~4.6 MiB built-in silica_ui app
+        let plenty = 2u64 << 30;
+
+        // Headless/non-UI apps keep their exact manifest budget regardless of displays.
+        let headless = launch_memory_plan(22, false, 512_000, &[(3840, 2160)], plenty);
+        assert_eq!(headless.mem_bits, 22);
+
+        // 1280x800 (4 MiB/frame): 16 MiB objects + 8 MiB working + 8 MiB double-buffer = 32 MiB (25).
+        let wxga = launch_memory_plan(24, true, elf, &[(1280, 800)], plenty);
+        assert_eq!(wxga.mem_bits, 25);
+
+        // 1920x1080 & 2560x1440 (16 MiB/frame): 64 MiB (26) with scaled aspace/space/stack.
+        let fhd = launch_memory_plan(24, true, elf, &[(1920, 1080)], plenty);
+        assert_eq!(fhd.mem_bits, 26);
+        assert_eq!(fhd.aspace_bits, 19);
+        assert_eq!(fhd.space_bits, 12);
+
+        // 3840x2160 4K (32 MiB/frame): 128 MiB (27) automatically without touching manifests.
+        let uhd = launch_memory_plan(24, true, elf, &[(3840, 2160)], plenty);
+        assert_eq!(uhd.mem_bits, 27);
+
+        // Multi-monitor uses the largest connected output.
+        let multi = launch_memory_plan(24, true, elf, &[(1280, 800), (3840, 2160)], plenty);
+        assert_eq!(multi.mem_bits, 27);
+
+        // Tight session RAM steps down gracefully toward the manifest budget.
+        let tight = launch_memory_plan(24, true, elf, &[(3840, 2160)], 40 << 20);
+        assert_eq!(tight.mem_bits, 25);
+
+        // Large apps already declaring MAX_MEMORY_BITS (e.g. Servo = 30) stay capped at MAX_MEMORY_BITS.
+        let browser = launch_memory_plan(30, true, 80 << 20, &[(3840, 2160)], plenty);
+        assert_eq!(browser.mem_bits, 30);
     }
 }

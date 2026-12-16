@@ -14,7 +14,7 @@ use silica_ui::icons::SvgIcon;
 use silica_ui::keys::{KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_UP};
 use silica_ui::kit::{
     Align, ButtonVariant, Edges, Length, Node, TextColor, TextOverflow, button, button_with_icon, column, divider, empty_state,
-    label_styled, row, scroll, search_field, spacer,
+    label_styled, row, scroll, search_field, spacer, stack,
 };
 use silica_ui::tokens::{AccentColor, MaterialKind, Radii, Theme, ThemeKind, TypeRamp};
 
@@ -83,18 +83,19 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
                 last_group = Some(item.group);
             }
             let is_sel = idx == selected;
-            let row_node = row(
-                format!("pr_row_{idx}").as_str(),
+            let action = button_with_icon(
+                format!("pr_go_{idx}").as_str(),
+                item.icon,
+                format!("Open {}", item.title),
+                ButtonVariant::CommandRow,
+                Some(PrismMsg::Activate(idx)),
+            )
+            .fill()
+            .radius(12);
+            let labels = row(
+                format!("pr_labels_{idx}").as_str(),
                 vec![
-                    button_with_icon(
-                        format!("pr_go_{idx}").as_str(),
-                        item.icon,
-                        format!("Open {}", item.title),
-                        ButtonVariant::Emblem,
-                        Some(PrismMsg::Activate(idx)),
-                    )
-                    .size(36, 36)
-                    .radius(10),
+                    spacer(format!("pr_space_{idx}").as_str()).size(36, 36),
                     column(
                         format!("pr_txt_{idx}").as_str(),
                         vec![
@@ -128,8 +129,9 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
             .width(Length::FILL)
             .align(Align::Center)
             .gap(10)
-            .padding(Edges::symmetric(10, 6))
-            .radius(12);
+            .padding(Edges::symmetric(10, 6));
+            let row_node =
+                stack(format!("pr_row_{idx}").as_str(), vec![action, labels]).width(Length::FILL).height(Length::Fixed(48)).radius(12);
 
             let row_node =
                 if is_sel { row_node.background(th.accent_primary.with_alpha(if kind.is_dark() { 32 } else { 42 })) } else { row_node };

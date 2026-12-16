@@ -151,6 +151,7 @@ impl FilesApp {
         let Some(mut canvas) = self.surface.canvas() else { return };
         self.state.render(&mut canvas, &mut self.atlas, theme, focused, &mut self.a11y);
         let _ = self.surface.push_a11y_tree(&self.a11y);
+        self.surface.set_window_header(&self.state.hits().header);
         self.surface.present(&[]);
     }
 
@@ -307,12 +308,7 @@ impl FilesApp {
             match active_dir.entries(cursor) {
                 Ok(page) => {
                     for e in page.entries.iter() {
-                        entries.push(FileEntry::new(
-                            e.name,
-                            e.kind == EntryKind::Directory,
-                            e.size,
-                            if self.dir_read_only { "Read-only" } else { "Synced" },
-                        ));
+                        entries.push(FileEntry::new(e.name, e.kind == EntryKind::Directory, e.size, ""));
                     }
                     if page.next == 0 || page.next == cursor {
                         break;
@@ -466,7 +462,7 @@ impl FilesApp {
             FilesCommand::Rename(old, new) => {
                 vacant(dest, &new)?;
                 dest.rename(&old, &new).map_err(|_| "Could not rename item")?;
-                dest.sync().map_err(|_| "Rename has not synced")?;
+                dest.sync().map_err(|_| "Renamed, but saving the change failed")?;
             }
             FilesCommand::DeleteEntry(name) => {
                 let mut home = DirClient::from(Channel::new(HOME_DIR));
@@ -717,7 +713,7 @@ fn move_entry(src: &mut DirClient, dest: &mut DirClient, name: &str) -> Result<(
     vacant(dest, name)?;
     let target = dest.restrict(DIR_RW_RIGHTS).map_err(|_| "Destination is read-only")?;
     src.move_new(name, target.dir, name).map_err(|_| "Cannot move here. Use Copy across drives.")?;
-    dest.sync().map_err(|_| "Move has not synced")?;
+    dest.sync().map_err(|_| "Moved, but saving the change failed")?;
     Ok(())
 }
 
