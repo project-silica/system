@@ -11,7 +11,7 @@ use core::cell::RefCell;
 use silica_idl_rt::{CallError, TransportError};
 use silica_protocols::net::dns::{self, Error as DnsError};
 use silica_protocols::net::tcp::{self, Endpoint as TcpEndpoint, Error as TcpError};
-use silica_protocols::net::udp::{self, Endpoint as UdpEndpoint, Error as UdpError};
+use silica_protocols::net::udp::{Endpoint as UdpEndpoint, Error as UdpError};
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::{OwnedObject, SharedMemory};
 use silica_rt::ring::{Read, STREAM_HEADER, StreamConsumer, StreamProducer};
@@ -393,17 +393,26 @@ impl Drop for TcpSocket {
     }
 }
 
-/// A bound capability-scoped UDP socket (`silica.net.Udp`).
+/// A bound capability-scoped holder-paid UDP socket (`silica.net.Udp`).
 pub struct UdpBound {
-    pub client: udp::Client<Channel, Handle>,
-    pub _ready: OwnedObject,
+    pub socket: silica_net::udp::UdpSocket,
     pub local: UdpEndpoint,
     pub remote: Option<UdpEndpoint>,
 }
 
-impl Drop for UdpBound {
-    fn drop(&mut self) {
-        let _ = self.client.close();
+impl UdpBound {
+    pub fn send_to(&mut self, peer: UdpEndpoint, data: &[u8]) -> Result<usize, u8> {
+        self.socket.send_to(peer, data).map_err(|e| match e {
+            silica_net::udp::Failure::Refused(err) => udp_code(silica_idl_rt::CallError::Error(err)),
+            _ => net_code::UNKNOWN,
+        })
+    }
+
+    pub fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, UdpEndpoint), u8> {
+        self.socket.recv_from(buf).map_err(|e| match e {
+            silica_net::udp::Failure::Refused(err) => udp_code(silica_idl_rt::CallError::Error(err)),
+            _ => net_code::UNKNOWN,
+        })
     }
 }
 
@@ -426,13 +435,13 @@ impl UdpSocket {
     }
 
     pub fn open_udp(tcp_cap: Cap, port: u16) -> Result<UdpBound, u8> {
-        let mut tcp_client = tcp::Client::<Channel, Handle>::from(Channel::new(tcp_cap));
-        let ready = OwnedObject::new(ObjectType::Notification, 0).map_err(|_| net_code::OUT_OF_MEMORY)?;
-        let ready_h = lend(ready.cap(), Rights::WRITE, 1)?;
-        let r = tcp_client.open_udp(port, ready_h).map_err(tcp_code)?;
-        let mut client = udp::Client::<Channel, Handle>::from(Channel::owned(r.socket));
-        let local = client.local_endpoint().map(|e| e.endpoint).unwrap_or(UdpEndpoint { address: 0, port: r.local_port });
-        Ok(UdpBound { client, _ready: ready, local, remote: None })
+        let mut socket = silica_net::udp::UdpSocket::open(tcp_cap, port).map_err(|e| match e {
+            silica_net::udp::Failure::Open(err) => tcp_code(silica_idl_rt::CallError::Error(err)),
+            silica_net::udp::Failure::NoRoom => net_code::OUT_OF_MEMORY,
+            _ => net_code::UNKNOWN,
+        })?;
+        let local = socket.local_endpoint().unwrap_or(UdpEndpoint { address: 0, port: socket.local_port() });
+        Ok(UdpBound { socket, local, remote: None })
     }
 }
 

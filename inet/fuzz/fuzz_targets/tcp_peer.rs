@@ -41,7 +41,7 @@ impl Input<'_> {
 fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
     let Some(first) = input.u8() else { return };
-    let ends = Endpoints { local: US, local_port: 80, remote: PEER, remote_port: 4000 };
+    let ends = Endpoints::v4(US, 80, PEER, 4000);
     let buffers = Buffers { send: vec![0u8; SEND], receive: vec![0u8; RECEIVE] };
     let iss = 0xFFFF_FF00u32.wrapping_add(first as u32);
     let mut now = 0u64;

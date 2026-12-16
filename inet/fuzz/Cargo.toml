@@ -41,6 +41,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "ipv6"
+path = "fuzz_targets/ipv6.rs"
+test = false
+doc = false
+bench = false
+
 # Not part of the system workspace: cargo-fuzz builds it on its own.
 [workspace]
 

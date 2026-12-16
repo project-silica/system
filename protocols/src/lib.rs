@@ -302,8 +302,14 @@ pub mod scope {
     /// it does not.
     const TCP_PORT_SHIFT: u32 = 1;
     /// `silica.net.Tcp`: the port a capability names is a peer's to connect
-    /// to, not its own to listen on.
+    /// to, not its own to listen on. When combined with port 0 (`bits 1..16 == 0`),
+    /// grants [`TCP_LOOPBACK_LISTEN`] (binding `127.0.0.1` / `::1` only, never LAN).
     const TCP_PORT_IS_PEER: u64 = 1 << 17;
+    /// `silica.net.Tcp`: listen on loopback (`127.0.0.1` / `::1`) only, never
+    /// LAN/wildcard interfaces. Encoded in `TCP_PORT_IS_PEER` with port `0` so
+    /// it combines freely with `connect`, `udp`, `dns`, `observe`, `control`
+    /// while remaining structurally disjoint from `listen=<port>` and `connect=<port>`.
+    pub const TCP_LOOPBACK_LISTEN: u64 = TCP_PORT_IS_PEER;
     /// `silica.net.Tcp`: read-only `inspect` snapshot of stack state.
     pub const TCP_OBSERVE: u64 = 1 << 18;
     /// `silica.net.Tcp`: `open_udp`, minting a capability-scoped `silica.net.Udp` socket.
@@ -359,6 +365,13 @@ pub mod scope {
         if of(badge) & TCP_PORT_IS_PEER != 0 { None } else { tcp_port(badge) }
     }
 
+    /// Whether `badge`'s `silica.net.Tcp` capability may bind loopback
+    /// (`127.0.0.1` / `::1`) ports (`loopback-listen` scope). Always false for
+    /// `connect=<port>` and `listen=<port>` capabilities.
+    pub const fn tcp_loopback_listen(badge: u64) -> bool {
+        (of(badge) & TCP_LOOPBACK_LISTEN != 0) && tcp_port(badge).is_none()
+    }
+
     /// Whether `badge`'s `silica.net.Tcp` capability may connect to a peer's
     /// `port`: any port with `connect`, else only the one `connect=<port>`
     /// names. (Before, `connect` was the only way to connect at all, to any
@@ -403,9 +416,14 @@ pub mod scope {
             "silica.fs.Seal" => &[("seal", SEAL)],
             "silica.pkg.Store" => &[("read", PKG_READ), ("import", PKG_IMPORT), ("remove", PKG_REMOVE)],
             "silica.system.Slots" => &[("read", SLOTS_READ), ("update", SLOTS_UPDATE), ("install", SLOTS_INSTALL)],
-            "silica.net.Tcp" => {
-                &[("connect", TCP_CONNECT), ("observe", TCP_OBSERVE), ("udp", TCP_UDP), ("dns", TCP_DNS), ("control", TCP_CONTROL)]
-            }
+            "silica.net.Tcp" => &[
+                ("connect", TCP_CONNECT),
+                ("observe", TCP_OBSERVE),
+                ("udp", TCP_UDP),
+                ("dns", TCP_DNS),
+                ("control", TCP_CONTROL),
+                ("loopback-listen", TCP_LOOPBACK_LISTEN),
+            ],
             "silica.net.Dns" => &[("lookup", DNS_LOOKUP)],
             "silica.ui.Compositor" => &[("surface", COMPOSITOR_SURFACE), ("shell", COMPOSITOR_SHELL), ("a11y", COMPOSITOR_A11Y)],
             "silica.ui.Notifications" => &[("notify", NOTIFICATIONS_NOTIFY), ("shell", NOTIFICATIONS_SHELL)],
@@ -433,11 +451,14 @@ pub mod scope {
                 };
                 if let Some(port) = port {
                     let port = port.parse::<u16>().ok().filter(|p| *p != 0).ok_or(name)?;
-                    if tcp_port(bits << SHIFT).is_some() {
+                    if tcp_port(bits << SHIFT).is_some() || (bits & TCP_LOOPBACK_LISTEN != 0) {
                         return Err(name);
                     }
                     bits |= (port as u64) << TCP_PORT_SHIFT | if peer { TCP_PORT_IS_PEER } else { 0 };
                     continue;
+                }
+                if name == "loopback-listen" && tcp_port(bits << SHIFT).is_some() {
+                    return Err(name);
                 }
             }
             bits |= known.iter().find(|(n, _)| *n == name).ok_or(name)?.1;
@@ -505,6 +526,25 @@ pub mod scope {
             {
                 assert!(parse("silica.net.Tcp", bad).is_err(), "{bad}");
             }
+        }
+
+        #[test]
+        fn loopback_listen_combines_without_granting_lan_or_connect() {
+            let b = |spec| parse("silica.net.Tcp", spec).map(|s| s << SHIFT);
+            let lb = b("loopback-listen").expect("loopback-listen parses");
+            assert!(tcp_loopback_listen(lb));
+            assert_eq!(tcp_listen(lb), None, "loopback-listen must not grant LAN listen");
+            assert!(!tcp_connect(lb, 80), "loopback-listen must not grant connect");
+            let combo = b("connect+udp+dns+loopback-listen+observe+control").expect("combined scopes");
+            assert!(tcp_loopback_listen(combo));
+            assert!(tcp_connect(combo, 443));
+            assert!(has(combo, TCP_UDP | TCP_DNS | TCP_OBSERVE | TCP_CONTROL));
+            assert_eq!(tcp_listen(combo), None);
+            // Mutually exclusive with specific port bindings.
+            assert!(parse("silica.net.Tcp", "loopback-listen+listen=80").is_err());
+            assert!(parse("silica.net.Tcp", "listen=80+loopback-listen").is_err());
+            assert!(parse("silica.net.Tcp", "loopback-listen+connect=443").is_err());
+            assert!(parse("silica.net.Tcp", "connect=443+loopback-listen").is_err());
         }
     }
 }

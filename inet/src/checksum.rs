@@ -2,7 +2,7 @@
 //! complement sum of 16-bit big-endian words, an odd last byte padded with
 //! zero. IPv4 headers, ICMP and UDP (over a pseudo-header) use it.
 
-use crate::Ipv4;
+use crate::{IpAddr, Ipv4, Ipv6};
 
 /// A running ones' complement sum, folded at the end.
 #[derive(Clone, Copy, Debug, Default)]
@@ -36,6 +36,21 @@ impl Sum {
     /// Add the pseudo-header UDP and TCP over IPv4 sum (RFC 768).
     pub fn pseudo(self, src: Ipv4, dst: Ipv4, protocol: u8, len: u16) -> Sum {
         self.bytes(&src.0).bytes(&dst.0).add16(protocol as u16).add16(len)
+    }
+
+    /// Add the IPv6 pseudo-header sum (RFC 8200 §8.1: 16B src, 16B dst,
+    /// 32-bit upper-layer length, 3 zero bytes + next-header).
+    pub fn pseudo_v6(self, src: Ipv6, dst: Ipv6, next_header: u8, len: u32) -> Sum {
+        self.bytes(&src.0).bytes(&dst.0).add16((len >> 16) as u16).add16((len & 0xFFFF) as u16).add16(next_header as u16)
+    }
+
+    /// Add either an IPv4 or IPv6 pseudo-header sum.
+    pub fn pseudo_ip(self, src: IpAddr, dst: IpAddr, proto: u8, len: u32) -> Sum {
+        match (src, dst) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => self.pseudo(s, d, proto, len as u16),
+            (IpAddr::V6(s), IpAddr::V6(d)) => self.pseudo_v6(s, d, proto, len),
+            _ => self,
+        }
     }
 
     /// The checksum: the complement of the folded sum.

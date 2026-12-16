@@ -174,6 +174,10 @@ pub enum AppCap {
     NetDns,
     /// `net:tcp` -> `silica.net.Tcp:connect` (outbound TCP client connections only; never `listen`).
     NetTcp,
+    /// `net:udp` -> `silica.net.Tcp:udp` (holder-paid dual-stack UDP datagram rings).
+    NetUdp,
+    /// `net:loopback-listen` -> `silica.net.Tcp:loopback-listen` (bind strictly `127.0.0.1` / `::1`).
+    NetLoopbackListen,
     /// `bundle:ro` -> read-only `silica.fs.Directory` rooted at this app's own immutable `pkgstore` bundle.
     BundleRo,
     /// `home:r` or `home:rw` -> user's home directory `/home/<user>` (system bundle policy only).
@@ -245,6 +249,8 @@ impl AppCap {
             "audio:play" => Ok(Self::AudioPlay),
             "net:dns" => Ok(Self::NetDns),
             "net:tcp" => Ok(Self::NetTcp),
+            "net:udp" => Ok(Self::NetUdp),
+            "net:loopback-listen" => Ok(Self::NetLoopbackListen),
             "bundle:ro" => Ok(Self::BundleRo),
             "fonts:ro" => Ok(Self::Fonts),
             "certs:ro" => Ok(Self::Certs),
@@ -295,6 +301,8 @@ impl AppCap {
             }
             Self::NetDns => String::from("net:dns"),
             Self::NetTcp => String::from("net:tcp"),
+            Self::NetUdp => String::from("net:udp"),
+            Self::NetLoopbackListen => String::from("net:loopback-listen"),
             Self::BundleRo => String::from("bundle:ro"),
             Self::Fonts => String::from("fonts:ro"),
             Self::Certs => String::from("certs:ro"),
@@ -330,6 +338,8 @@ impl AppCap {
             Self::Dir { name, write: false } => format!("Folder {name} (read-only)"),
             Self::NetDns => String::from("DNS lookup"),
             Self::NetTcp => String::from("Outbound network"),
+            Self::NetUdp => String::from("UDP datagrams"),
+            Self::NetLoopbackListen => String::from("Local loopback listener"),
             Self::NetObserve => String::from("Network status"),
             Self::NetControl => String::from("Network settings"),
             Self::BundleRo => String::from("App bundle (read-only)"),
@@ -353,7 +363,6 @@ impl AppCap {
                 Self::SessionObserve | Self::SessionControl | Self::SessionLaunch,
             ) => true,
             (Self::AudioPlay | Self::AudioControl, Self::AudioPlay | Self::AudioControl) => true,
-            (Self::NetTcp | Self::NetObserve | Self::NetControl, Self::NetTcp | Self::NetObserve | Self::NetControl) => true,
             (Self::Home { .. }, Self::Home { .. }) => true,
             _ => self == other,
         }
@@ -786,6 +795,8 @@ impl AppManifest {
             AppCap::AudioControl => self.has_cap(&AppCap::AudioControl).then_some(SLOT_AUDIO),
             AppCap::NetDns => self.has_cap(&AppCap::NetDns).then_some(SLOT_DNS),
             AppCap::NetTcp => self.has_cap(&AppCap::NetTcp).then_some(SLOT_TCP),
+            AppCap::NetUdp => self.has_cap(&AppCap::NetUdp).then_some(SLOT_TCP),
+            AppCap::NetLoopbackListen => self.has_cap(&AppCap::NetLoopbackListen).then_some(SLOT_TCP),
             AppCap::NetObserve => self.has_cap(&AppCap::NetObserve).then_some(SLOT_TCP),
             AppCap::NetControl => self.has_cap(&AppCap::NetControl).then_some(SLOT_TCP),
             AppCap::BundleRo => self.has_cap(&AppCap::BundleRo).then_some(SLOT_BUNDLE),

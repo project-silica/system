@@ -230,6 +230,8 @@ struct SessionService {
     prepared_apps: BTreeMap<[u8; PKG_DIGEST], (Prepared, Option<String>, usize)>,
     /// Low-memory notification handle kept alive for `mem::watch_low`.
     low_mem_note: Option<Handle>,
+    /// Root notification used to derive per-grant `netd.delegate` revocation tokens.
+    net_revoke_root: Option<OwnedObject>,
     /// Current caller badge (used during Notifications / Picker dispatch).
     active_badge: u64,
     listed_grants: Vec<GrantRecord<'static>>,
@@ -268,6 +270,7 @@ impl SessionService {
             loader_frames: BTreeMap::new(),
             prepared_apps: BTreeMap::new(),
             low_mem_note: None,
+            net_revoke_root: OwnedObject::new(ObjectType::Notification, 0).ok(),
             active_badge: 0,
             listed_grants: Vec::new(),
         }
@@ -947,6 +950,8 @@ impl SessionService {
         let mut template_gates: Vec<Vec<Handle>> = Vec::new();
         let mut dir_names: Vec<String> = Vec::new();
         let mut next_dir_idx = 0usize;
+        let mut net_scopes: u64 = 0;
+        let mut net_labels: Vec<String> = Vec::new();
 
         let activation = if manifest.single_instance { OwnedObject::new(ObjectType::Endpoint, 0).ok() } else { None };
         if let Some(ref act) = activation {
@@ -1037,17 +1042,24 @@ impl SessionService {
                     }
                 }
                 AppCap::NetTcp => {
-                    if let Some(g) = derive_handle(NET_TCP_CONNECT, rights, 0) {
-                        child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
-                        scope_labels.push(cap.scope_label());
-                        template_gates.push(vec![g]);
-                    }
+                    net_scopes |= scope::TCP_CONNECT;
+                    net_labels.push(cap.scope_label());
                 }
-                AppCap::NetObserve | AppCap::NetControl if is_system => {
-                    let g = derive_handle(NET_TCP, rights, 0).ok_or(Error::SpawnFailed)?;
-                    child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
-                    scope_labels.push(cap.scope_label());
-                    template_gates.push(vec![g]);
+                AppCap::NetUdp => {
+                    net_scopes |= scope::TCP_UDP;
+                    net_labels.push(cap.scope_label());
+                }
+                AppCap::NetLoopbackListen => {
+                    net_scopes |= scope::TCP_LOOPBACK_LISTEN;
+                    net_labels.push(cap.scope_label());
+                }
+                AppCap::NetObserve if is_system => {
+                    net_scopes |= scope::TCP_OBSERVE;
+                    net_labels.push(cap.scope_label());
+                }
+                AppCap::NetControl if is_system => {
+                    net_scopes |= scope::TCP_OBSERVE | scope::TCP_CONTROL;
+                    net_labels.push(cap.scope_label());
                 }
                 AppCap::BundleRo => {
                     if let Ok(bundle_rep) = self.pkgstore.open(&bundle_id)
@@ -1138,6 +1150,29 @@ impl SessionService {
                     }
                 }
                 _ => return Err(Error::SpawnFailed),
+            }
+        }
+
+        if net_scopes != 0 {
+            let watch_gate =
+                self.net_revoke_root.as_ref().and_then(|root| derive_handle(root.cap(), Rights::READ, 0)).ok_or(Error::SpawnFailed)?;
+            let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
+            if let Ok(rep) = self.net.delegate(net_scopes, watch_child)
+                && let Some(g) = derive_handle(rep.net.cap(), rights, 0)
+            {
+                child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
+                let label = net_labels.join(" + ");
+                scope_labels.push(label);
+                template_gates.push(vec![g, rep.net, watch_gate]);
+            } else {
+                // Fallback for pre-delegate netd instances when only single-scope connect/observe is requested.
+                let src = if net_scopes & (scope::TCP_OBSERVE | scope::TCP_CONTROL) != 0 { NET_TCP } else { NET_TCP_CONNECT };
+                if let Some(g) = derive_handle(src, rights, 0) {
+                    child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
+                    let label = net_labels.join(" + ");
+                    scope_labels.push(label);
+                    template_gates.push(vec![g]);
+                }
             }
         }
 

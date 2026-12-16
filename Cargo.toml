@@ -142,6 +142,8 @@ silica-golden = { path = "desktop/golden" }
 silica-png = { path = "png" }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["opentype-layout", "apple-layout", "variable-fonts", "glyph-names", "no-std-float"] }
 rustybuzz = { version = "0.20.1", default-features = false }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
 silica-manifest = { path = "init/manifest" }
 silica-block = { path = "storage/block" }
 silica-fs = { path = "storage/fs" }
@@ -162,14 +164,15 @@ opt-level = 3
 opt-level = 3
 
 # Size first: the kernel and the programs a machine starts at boot share
-# 2 MiB of code (spec/INVARIANTS.md section 2; tools/size.sh measures
-# core-text.bin). At opt-level 3 the programs alone were 2.22 MB; at "s",
-# 1.51 MB. The loops whose time is the hardware's (ciphers, hashes,
-# checksums, the shared-memory rings, the drivers that move every block
-# and frame) keep opt-level 3, below.
+# 2 MiB of code (spec/SPEC.md section 2; tools/size.sh measures
+# core-text.bin). At opt-level 3 the programs alone were 2.22 MB; at "z",
+# the full dual-stack IPv4+IPv6 core server image fits under 1.97 MB. The
+# loops whose time is the hardware's (ciphers, hashes, checksums, the
+# shared-memory rings, the drivers that move every block and frame) keep
+# opt-level 3, below.
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 debug = "line-tables-only"

@@ -56,14 +56,14 @@
 //! connection it had ends as reset (its reads say `Closed(reset)`, its
 //! writes fail). The program carries on accepting.
 
-use silica_protocols::net::tcp::{self as proto, Endpoint};
+use silica_protocols::net::tcp::{self as proto, Endpoint, SockAddr, TcpOptions};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{Channel, Handle};
 use silica_rt::mem::{Memory, Object};
 use silica_rt::ring::{STREAM_HEADER, StreamConsumer, StreamProducer};
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 
-pub use proto::{Endpoint as Peer, Error, Reason};
+pub use proto::{Endpoint as Peer, Error, Reason, SockAddr as IpEndpoint, TcpOptions as Options};
 pub use silica_rt::ring::{Broken, Read};
 
 /// Why a call to the stack failed.
@@ -107,6 +107,7 @@ impl Note {
 /// after the stack's restart).
 struct Listening {
     id: u32,
+    bind: Option<SockAddr>,
 }
 
 /// A program's TCP: its memory lent to the stack, cut in blocks, and the
@@ -145,8 +146,12 @@ pub struct Stream {
     tx: StreamProducer,
     /// What signals the stack for this connection.
     requests: Handle,
-    /// The peer, for an accepted connection.
+    /// The peer, for an accepted IPv4 connection.
     pub peer: Option<Endpoint>,
+    /// Dual-stack local address (populated by `connect_v2` / `accept_v2`).
+    pub local_addr: Option<SockAddr>,
+    /// Dual-stack peer address (populated by `connect_v2` / `accept_v2`).
+    pub peer_addr: Option<SockAddr>,
 }
 
 impl Tcp {
@@ -222,9 +227,30 @@ impl Tcp {
     pub fn listen(&mut self) -> Result<(u32, u16), Failure> {
         let ready = lend(self.note.cap(), Rights::WRITE, self.ready_bit())?;
         let r = self.stack.listen_granted(ready)?;
-        self.listening.push(Listening { id: r.listener });
+        self.listening.push(Listening { id: r.listener, bind: None });
         self.announced = true;
         Ok((self.listening.len() as u32 - 1, r.port))
+    }
+
+    /// Dual-stack listen on `bind` (`127.0.0.1`/`::1` loopback with `loopback-listen`
+    /// or `0.0.0.0`/`::` with `listen=<port>`).
+    pub fn listen_v2(&mut self, bind: SockAddr) -> Result<(u32, SockAddr), Failure> {
+        let ready = lend(self.note.cap(), Rights::WRITE, self.ready_bit())?;
+        let r = self.stack.listen_v2(bind, ready)?;
+        self.listening.push(Listening { id: r.listener, bind: Some(r.local.clone()) });
+        self.announced = true;
+        Ok((self.listening.len() as u32 - 1, r.local))
+    }
+
+    /// Stop listening on `listener`.
+    pub fn unlisten(&mut self, listener: u32) -> Result<(), Failure> {
+        let entry = self.listening.get_mut(listener as usize).ok_or(Failure::Refused(Error::NoSuch))?;
+        let id = entry.id;
+        entry.id = 0;
+        if id != 0 {
+            self.stack.unlisten(id)?;
+        }
+        Ok(())
     }
 
     /// Whether a listener was signalled (or newly set up) so [`Tcp::accept`]
@@ -250,13 +276,13 @@ impl Tcp {
     }
 
     fn accept_once(&mut self, listener: u32) -> Result<Option<Stream>, Failure> {
-        let id = self.listening.get(listener as usize).ok_or(Failure::Refused(Error::NoSuch))?.id;
+        let id = self.listening.get(listener as usize).filter(|l| l.id != 0).ok_or(Failure::Refused(Error::NoSuch))?.id;
         let (block, offset) = self.block(self.announced)?;
         let wake = lend(self.note.cap(), Rights::WRITE, self.wake_bit(block))?;
-        match self.stack.accept(id, offset, self.block_bits, wake) {
+        match self.stack.accept_v2(id, offset, self.block_bits, wake) {
             Ok(r) => {
-                let peer = r.peer;
-                self.stream(r.connection, offset, r.requests, Some(peer)).map(Some)
+                let peer_v4 = (!r.peer.v6).then_some(Endpoint { address: (r.peer.hi >> 32) as u32, port: r.peer.port });
+                self.stream(r.connection, offset, r.requests, peer_v4, Some(r.local), Some(r.peer)).map(Some)
             }
             Err(e) => {
                 self.give_back(offset);
@@ -271,17 +297,44 @@ impl Tcp {
         }
     }
 
-    /// Connect to `peer`; the stream may be written at once.
+    /// Connect to IPv4 `peer`; the stream may be written at once.
     pub fn connect(&mut self, peer: Endpoint) -> Result<Stream, Failure> {
+        let sock = SockAddr { v6: false, hi: u64::from(peer.address) << 32, lo: 0, port: peer.port };
+        self.connect_v2(sock)
+    }
+
+    /// Dual-stack IPv4/IPv6 connect to `peer`.
+    pub fn connect_v2(&mut self, peer: SockAddr) -> Result<Stream, Failure> {
         let (block, offset) = self.block(true)?;
         let wake = lend(self.note.cap(), Rights::WRITE, self.wake_bit(block))?;
-        match self.stack.connect(peer, offset, self.block_bits, wake) {
-            Ok(r) => self.stream(r.connection, offset, r.requests, None),
+        match self.stack.connect_v2(peer.clone(), offset, self.block_bits, wake) {
+            Ok(r) => {
+                let peer_v4 = (!peer.v6).then_some(Endpoint { address: (peer.hi >> 32) as u32, port: peer.port });
+                self.stream(r.connection, offset, r.requests, peer_v4, Some(r.local), Some(peer))
+            }
             Err(e) => {
                 self.give_back(offset);
                 Err(e.into())
             }
         }
+    }
+
+    /// Query connection readiness, bound local/peer addresses, and last error reason.
+    pub fn conn_state(&mut self, s: &Stream) -> Result<(bool, SockAddr, SockAddr, u32), Failure> {
+        if s.generation != self.generation {
+            return Err(Failure::Refused(Error::NoSuch));
+        }
+        let r = self.stack.conn_state(s.id)?;
+        Ok((r.established, r.local, r.peer, r.last_error))
+    }
+
+    /// Apply per-connection TCP options (`nodelay`, `keepalive` timers).
+    pub fn set_options(&mut self, s: &Stream, options: TcpOptions) -> Result<(), Failure> {
+        if s.generation != self.generation {
+            return Err(Failure::Refused(Error::NoSuch));
+        }
+        self.stack.set_options(s.id, options)?;
+        Ok(())
     }
 
     /// Let go of a connection: reset unless both ends finished in order.
@@ -402,11 +455,18 @@ impl Tcp {
             }
         }
         for i in 0..self.listening.len() {
-            if let Ok(ready) = lend(self.note.cap(), Rights::WRITE, self.ready_bit())
-                && let Ok(r) = self.stack.listen_granted(ready)
-            {
-                self.listening[i].id = r.listener;
-                self.announced = true;
+            if self.listening[i].id == 0 {
+                continue;
+            }
+            if let Ok(ready) = lend(self.note.cap(), Rights::WRITE, self.ready_bit()) {
+                let id = match self.listening[i].bind.clone() {
+                    Some(bind) => self.stack.listen_v2(bind, ready).ok().map(|r| r.listener),
+                    None => self.stack.listen_granted(ready).ok().map(|r| r.listener),
+                };
+                if let Some(id) = id {
+                    self.listening[i].id = id;
+                    self.announced = true;
+                }
             }
         }
         true
@@ -450,7 +510,15 @@ impl Tcp {
         self.free[b / 64] |= 1 << (b % 64);
     }
 
-    fn stream(&mut self, id: u32, offset: u64, requests: Handle, peer: Option<Endpoint>) -> Result<Stream, Failure> {
+    fn stream(
+        &mut self,
+        id: u32,
+        offset: u64,
+        requests: Handle,
+        peer: Option<Endpoint>,
+        local_addr: Option<SockAddr>,
+        peer_addr: Option<SockAddr>,
+    ) -> Result<Stream, Failure> {
         let size = 1usize << self.block_bits;
         let m = self.memory.shared();
         let c = (size - 2 * STREAM_HEADER) / 2;
@@ -458,7 +526,7 @@ impl Tcp {
         let part = |o: usize, n: usize| m.part(at + o, n).ok_or(Failure::Stack);
         let rx = StreamConsumer::new(part(0, STREAM_HEADER)?, part(2 * STREAM_HEADER, c)?).ok_or(Failure::Stack)?;
         let tx = StreamProducer::new(part(STREAM_HEADER, STREAM_HEADER)?, part(2 * STREAM_HEADER + c, c)?).ok_or(Failure::Stack)?;
-        Ok(Stream { id, generation: self.generation, offset, rx, tx, requests, peer })
+        Ok(Stream { id, generation: self.generation, offset, rx, tx, requests, peer, local_addr, peer_addr })
     }
 }
 

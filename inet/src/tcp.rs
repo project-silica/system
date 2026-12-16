@@ -8,7 +8,7 @@
 //! and [`seal`] puts the checksum in over both.
 
 use crate::checksum::Sum;
-use crate::{Ipv4, Malformed, be16, be32};
+use crate::{IpAddr, Ipv4, Ipv6, Malformed, be16, be32};
 
 /// The header without options.
 pub const HEADER: usize = 20;
@@ -111,6 +111,16 @@ impl Segment<'_> {
 /// checksum is required; options are checked for their lengths, and those
 /// this stack does not use are skipped.
 pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Segment<'_>, Malformed> {
+    parse_ip(p, IpAddr::V4(src), IpAddr::V4(dst))
+}
+
+/// Read a TCP segment carried in an IPv6 packet.
+pub fn parse_v6(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Segment<'_>, Malformed> {
+    parse_ip(p, IpAddr::V6(src), IpAddr::V6(dst))
+}
+
+/// Read a dual-stack TCP segment sent from `src` to `dst`.
+pub fn parse_ip(p: &[u8], src: IpAddr, dst: IpAddr) -> Result<Segment<'_>, Malformed> {
     if p.len() < HEADER {
         return Err(Malformed::Truncated);
     }
@@ -122,7 +132,7 @@ pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Segment<'_>, Malformed> {
         return Err(Malformed::Truncated);
     }
     let len = u16::try_from(p.len()).map_err(|_| Malformed::BadHeader)?;
-    if Sum::new().pseudo(src, dst, crate::ipv4::TCP, len).bytes(p).finish() != 0 {
+    if Sum::new().pseudo_ip(src, dst, crate::ipv4::TCP, len as u32).bytes(p).finish() != 0 {
         return Err(Malformed::BadChecksum);
     }
     let header = Header { src_port: be16(p, 0), dst_port: be16(p, 2), seq: be32(p, 4), ack: be32(p, 8), flags: p[13], window: be16(p, 14) };
@@ -217,8 +227,13 @@ pub fn header(out: &mut [u8], h: &Header, options: &Options) -> Option<usize> {
 /// Put the checksum into the segment `seg` (header and payload) sent from
 /// `src` to `dst`.
 pub fn seal(seg: &mut [u8], src: Ipv4, dst: Ipv4) {
+    seal_ip(seg, IpAddr::V4(src), IpAddr::V4(dst));
+}
+
+/// Put the dual-stack TCP checksum into `seg`.
+pub fn seal_ip(seg: &mut [u8], src: IpAddr, dst: IpAddr) {
     seg[16..18].fill(0);
-    let sum = Sum::new().pseudo(src, dst, crate::ipv4::TCP, seg.len() as u16).bytes(seg).finish();
+    let sum = Sum::new().pseudo_ip(src, dst, crate::ipv4::TCP, seg.len() as u32).bytes(seg).finish();
     seg[16..18].copy_from_slice(&sum.to_be_bytes());
 }
 
@@ -227,22 +242,34 @@ pub fn seal(seg: &mut [u8], src: Ipv4, dst: Ipv4) {
 /// complemented, as the device adds the segment's bytes and complements.
 /// `len` is the whole segment's TCP length, also when the device cuts it.
 pub fn seal_partial(seg: &mut [u8], src: Ipv4, dst: Ipv4) {
-    seal_partial_header(seg, seg.len(), src, dst);
+    seal_partial_header_ip(seg, seg.len(), IpAddr::V4(src), IpAddr::V4(dst));
+}
+
+pub fn seal_partial_ip(seg: &mut [u8], src: IpAddr, dst: IpAddr) {
+    seal_partial_header_ip(seg, seg.len(), src, dst);
 }
 
 /// Write the pseudo-header checksum into `head[16..18]` for a TCP segment
 /// whose total length (header + payload) is `total_len` bytes.
 pub fn seal_partial_header(head: &mut [u8], total_len: usize, src: Ipv4, dst: Ipv4) {
-    let sum = !Sum::new().pseudo(src, dst, crate::ipv4::TCP, total_len as u16).finish();
+    seal_partial_header_ip(head, total_len, IpAddr::V4(src), IpAddr::V4(dst));
+}
+
+pub fn seal_partial_header_ip(head: &mut [u8], total_len: usize, src: IpAddr, dst: IpAddr) {
+    let sum = !Sum::new().pseudo_ip(src, dst, crate::ipv4::TCP, total_len as u32).finish();
     head[16..18].copy_from_slice(&sum.to_be_bytes());
 }
 
 /// Write a whole segment carrying `data`; returns its length.
 pub fn build(out: &mut [u8], src: Ipv4, dst: Ipv4, h: &Header, options: &Options, data: &[u8]) -> Option<usize> {
+    build_ip(out, IpAddr::V4(src), IpAddr::V4(dst), h, options, data)
+}
+
+pub fn build_ip(out: &mut [u8], src: IpAddr, dst: IpAddr, h: &Header, options: &Options, data: &[u8]) -> Option<usize> {
     let n = header(out, h, options)?;
     let end = n.checked_add(data.len()).filter(|&e| e <= u16::MAX as usize)?;
     out.get_mut(n..end)?.copy_from_slice(data);
-    seal(&mut out[..end], src, dst);
+    seal_ip(&mut out[..end], src, dst);
     Some(end)
 }
 

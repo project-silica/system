@@ -6,7 +6,7 @@ use silica_rt::ipc::{Channel, Handle};
 use silica_rt::mem::Object;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 
-pub use proto::Error;
+pub use proto::{Error, IpAddr, QueryKind};
 
 /// Maximum IPv4 addresses returned by a single lookup.
 pub const MAX_ADDRS: usize = 8;
@@ -39,6 +39,20 @@ impl From<silica_idl_rt::CallError<tcp_proto::Error>> for Failure {
             silica_idl_rt::CallError::Error(e) => Failure::Open(e),
             silica_idl_rt::CallError::Transport(_) => Failure::Stack,
         }
+    }
+}
+
+/// Resolved dual-stack IPv4/IPv6 addresses and minimum TTL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedIp {
+    pub addrs: [IpAddr; MAX_ADDRS],
+    pub count: usize,
+    pub ttl_s: u32,
+}
+
+impl ResolvedIp {
+    pub fn addrs(&self) -> &[IpAddr] {
+        &self.addrs[..self.count]
     }
 }
 
@@ -150,6 +164,31 @@ impl DnsResolver {
         }
     }
 
+    /// Start an asynchronous dual-stack (`A` / `AAAA` / `Both`) lookup for `name`.
+    pub fn query_v2(&mut self, name: &str, kind: QueryKind) -> Result<u32, Failure> {
+        let ready = lend(self.note.cap(), Rights::WRITE, self.bit)?;
+        Ok(self.client.query_v2(name, kind, ready)?.query_id)
+    }
+
+    /// Poll a dual-stack query; returns `Ok(None)` while still in flight.
+    pub fn poll_v2(&mut self, query_id: u32) -> Result<Option<ResolvedIp>, Failure> {
+        match self.client.poll_v2(query_id) {
+            Ok(reply) => {
+                let mut addrs = core::array::from_fn(|_| IpAddr { v6: false, hi: 0, lo: 0 });
+                let mut count = 0;
+                for addr in reply.addrs.iter() {
+                    if count < MAX_ADDRS {
+                        addrs[count] = addr;
+                        count += 1;
+                    }
+                }
+                Ok(Some(ResolvedIp { addrs, count, ttl_s: reply.ttl_s }))
+            }
+            Err(silica_idl_rt::CallError::Error(Error::WouldBlock)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Cancel an in-flight query and immediately free its slot.
     pub fn cancel(&mut self, query_id: u32) -> Result<(), Failure> {
         self.client.cancel(query_id)?;
@@ -170,6 +209,24 @@ impl DnsResolver {
         let id = self.query(name)?;
         loop {
             if let Some(resolved) = self.poll(id)? {
+                return Ok(resolved);
+            }
+            if let Some(dl) = deadline
+                && silica_rt::clock().now() >= dl
+            {
+                let _ = self.cancel(id);
+                return Err(Failure::Refused(Error::TimedOut));
+            }
+            self.wait(deadline);
+        }
+    }
+
+    /// Dual-stack convenience helper: issue a `query_v2` and wait until it completes
+    /// or `deadline` (monotonic ns) expires.
+    pub fn resolve_v2(&mut self, name: &str, kind: QueryKind, deadline: Option<u64>) -> Result<ResolvedIp, Failure> {
+        let id = self.query_v2(name, kind)?;
+        loop {
+            if let Some(resolved) = self.poll_v2(id)? {
                 return Ok(resolved);
             }
             if let Some(dl) = deadline

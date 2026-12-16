@@ -6,7 +6,7 @@
 //! [`MAX_POINTER_HOPS`], and total decompressed wire name length is capped at
 //! 255 bytes.
 
-use crate::{Ipv4, be16, be32};
+use crate::{IpAddr, Ipv4, Ipv6, be16, be32};
 
 /// Standard DNS server UDP port.
 pub const PORT: u16 = 53;
@@ -24,11 +24,16 @@ pub const MAX_QUERY: usize = 512;
 pub const MAX_POINTER_HOPS: usize = 16;
 const MAX_WIRE_NAME: usize = 255;
 
-const TYPE_A: u16 = 1;
+pub const TYPE_A: u16 = 1;
+pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_OPT: u16 = 41;
 const CLASS_IN: u16 = 1;
+/// Advertised EDNS0 UDP payload size (RFC 6891 / DNS Flag Day 2020 safe MTU).
+pub const EDNS_UDP_SIZE: u16 = 1232;
 
 const FLAG_QR: u16 = 0x8000;
 const OPCODE_MASK: u16 = 0x7800;
+const FLAG_TC: u16 = 0x0200;
 const RCODE_MASK: u16 = 0x000F;
 const RCODE_NOERROR: u16 = 0;
 const RCODE_NXDOMAIN: u16 = 3;
@@ -43,6 +48,22 @@ pub enum ResponseError {
     NotFound,
     /// Server reported failure (`SERVFAIL`, `REFUSED`, or other non-zero RCODE).
     ServerFailure,
+}
+
+/// Decoded dual-stack (`A` and/or `AAAA`) records and minimum TTL from a DNS response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpResponse {
+    pub addrs: [IpAddr; MAX_ADDRS],
+    pub count: usize,
+    pub ttl_s: u32,
+    /// `true` when the DNS server set `TC=1` (caller should retry over TCP port 53).
+    pub truncated: bool,
+}
+
+impl IpResponse {
+    pub fn addrs(&self) -> &[IpAddr] {
+        &self.addrs[..self.count]
+    }
 }
 
 /// Decoded IPv4 `A` records and minimum TTL from a DNS response.
@@ -89,17 +110,23 @@ pub fn validate_name(name: &str) -> bool {
 /// Returns the encoded length on success, or `None` if `name` fails
 /// [`validate_name`] or `out` is too short.
 pub fn build_query(out: &mut [u8], txid: u16, name: &str) -> Option<usize> {
+    build_query_type(out, txid, name, TYPE_A, false)
+}
+
+/// Build a DNS query of record type `qtype` (`TYPE_A` or `TYPE_AAAA`),
+/// optionally appending an EDNS0 OPT pseudo-record (`EDNS_UDP_SIZE = 1232`).
+pub fn build_query_type(out: &mut [u8], txid: u16, name: &str, qtype: u16, edns0: bool) -> Option<usize> {
     if !validate_name(name) {
         return None;
     }
-    // Wire name is `name.len() + 2` bytes (leading length byte replaces no dot,
-    // each `.` is replaced by the next label's length byte, plus trailing 0).
-    let total = HEADER + name.len() + 2 + 4;
+    let opt_len = if edns0 { 11 } else { 0 };
+    let total = HEADER + name.len() + 2 + 4 + opt_len;
     let buf = out.get_mut(..total)?;
     buf[0..2].copy_from_slice(&txid.to_be_bytes());
     buf[2..4].copy_from_slice(&[0x01, 0x00]); // QR=0, OPCODE=0, RD=1
     buf[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
-    buf[6..12].fill(0);
+    buf[6..10].fill(0);
+    buf[10..12].copy_from_slice(&(u16::from(edns0)).to_be_bytes()); // ARCOUNT=0 or 1
     let mut pos = HEADER;
     for label in name.as_bytes().split(|&b| b == b'.') {
         buf[pos] = label.len() as u8;
@@ -109,9 +136,18 @@ pub fn build_query(out: &mut [u8], txid: u16, name: &str) -> Option<usize> {
     }
     buf[pos] = 0;
     pos += 1;
-    buf[pos..pos + 2].copy_from_slice(&TYPE_A.to_be_bytes());
+    buf[pos..pos + 2].copy_from_slice(&qtype.to_be_bytes());
     buf[pos + 2..pos + 4].copy_from_slice(&CLASS_IN.to_be_bytes());
-    Some(pos + 4)
+    pos += 4;
+    if edns0 {
+        // Root name (0), TYPE=OPT(41), CLASS=UDP payload size(1232), TTL=0, RDLEN=0.
+        buf[pos] = 0;
+        buf[pos + 1..pos + 3].copy_from_slice(&TYPE_OPT.to_be_bytes());
+        buf[pos + 3..pos + 5].copy_from_slice(&EDNS_UDP_SIZE.to_be_bytes());
+        buf[pos + 5..pos + 11].fill(0);
+        pos += 11;
+    }
+    Some(pos)
 }
 
 /// Validate and skip an RFC 1035 domain name starting at `offset`, returning
@@ -236,6 +272,99 @@ pub fn parse_response(pkt: &[u8], expected_txid: u16) -> Result<Response, Respon
         return Err(ResponseError::NotFound);
     }
     Ok(Response { addrs, count, ttl_s: min_ttl })
+}
+
+/// Parse an untrusted DNS response for `expected_txid`, extracting `A` and/or
+/// `AAAA` records (`want_v4`, `want_v6`), minimum TTL, and the `TC` truncation bit.
+pub fn parse_response_ip(pkt: &[u8], expected_txid: u16, want_v4: bool, want_v6: bool) -> Result<IpResponse, ResponseError> {
+    if pkt.len() < HEADER {
+        return Err(ResponseError::Malformed);
+    }
+    if be16(pkt, 0) != expected_txid {
+        return Err(ResponseError::Malformed);
+    }
+    let flags = be16(pkt, 2);
+    if flags & FLAG_QR == 0 || flags & OPCODE_MASK != 0 {
+        return Err(ResponseError::Malformed);
+    }
+    let truncated = (flags & FLAG_TC) != 0;
+    match flags & RCODE_MASK {
+        RCODE_NOERROR => {}
+        RCODE_NXDOMAIN => return Err(ResponseError::NotFound),
+        _ => return Err(ResponseError::ServerFailure),
+    }
+
+    let qdcount = be16(pkt, 4) as usize;
+    let ancount = be16(pkt, 6) as usize;
+    let mut pos = HEADER;
+
+    for _ in 0..qdcount {
+        pos = skip_name(pkt, pos).ok_or(ResponseError::Malformed)?;
+        pos = pos.checked_add(4).filter(|&end| end <= pkt.len()).ok_or(ResponseError::Malformed)?;
+    }
+
+    let mut addrs = [IpAddr::V4(Ipv4::UNSPECIFIED); MAX_ADDRS];
+    let mut count = 0usize;
+    let mut min_ttl = u32::MAX;
+
+    for _ in 0..ancount {
+        let Some(after_name) = skip_name(pkt, pos) else {
+            if truncated {
+                break;
+            }
+            return Err(ResponseError::Malformed);
+        };
+        pos = after_name;
+        let Some(header_end) = pos.checked_add(10).filter(|&end| end <= pkt.len()) else {
+            if truncated {
+                break;
+            }
+            return Err(ResponseError::Malformed);
+        };
+        let rtype = be16(pkt, pos);
+        let rclass = be16(pkt, pos + 2);
+        let raw_ttl = be32(pkt, pos + 4);
+        let rdlen = be16(pkt, pos + 8) as usize;
+        pos = header_end;
+        let Some(rdata_end) = pos.checked_add(rdlen).filter(|&end| end <= pkt.len()) else {
+            if truncated {
+                break;
+            }
+            return Err(ResponseError::Malformed);
+        };
+
+        if rclass == CLASS_IN {
+            if want_v4 && rtype == TYPE_A {
+                if rdlen != 4 {
+                    return Err(ResponseError::Malformed);
+                }
+                if count < MAX_ADDRS {
+                    addrs[count] = IpAddr::V4(Ipv4([pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]]));
+                    count += 1;
+                    let ttl = if raw_ttl & 0x8000_0000 != 0 { 0 } else { raw_ttl };
+                    min_ttl = min_ttl.min(ttl);
+                }
+            } else if want_v6 && rtype == TYPE_AAAA {
+                if rdlen != 16 {
+                    return Err(ResponseError::Malformed);
+                }
+                if count < MAX_ADDRS {
+                    let mut b = [0u8; 16];
+                    b.copy_from_slice(&pkt[pos..pos + 16]);
+                    addrs[count] = IpAddr::V6(Ipv6(b));
+                    count += 1;
+                    let ttl = if raw_ttl & 0x8000_0000 != 0 { 0 } else { raw_ttl };
+                    min_ttl = min_ttl.min(ttl);
+                }
+            }
+        }
+        pos = rdata_end;
+    }
+
+    if count == 0 && !truncated {
+        return Err(ResponseError::NotFound);
+    }
+    Ok(IpResponse { addrs, count, ttl_s: if count == 0 { 0 } else { min_ttl }, truncated })
 }
 
 #[cfg(test)]

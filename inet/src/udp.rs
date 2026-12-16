@@ -2,7 +2,7 @@
 //! addresses; a sender may leave it zero over IPv4, which is accepted.
 
 use crate::checksum::Sum;
-use crate::{Ipv4, Malformed, be16};
+use crate::{IpAddr, Ipv4, Ipv6, Malformed, be16};
 
 /// The header: ports, length, checksum.
 pub const HEADER: usize = 8;
@@ -32,6 +32,57 @@ pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Datagram<'_>, Malformed> 
         return Err(Malformed::BadChecksum);
     }
     Ok(Datagram { src_port: be16(p, 0), dst_port: be16(p, 2), data: &p[HEADER..] })
+}
+
+/// Read a UDP datagram carried in an IPv6 packet (RFC 8200 §8.1: zero checksum is forbidden).
+pub fn parse_v6(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Datagram<'_>, Malformed> {
+    if p.len() < HEADER {
+        return Err(Malformed::Truncated);
+    }
+    let len = be16(p, 4) as usize;
+    if len < HEADER {
+        return Err(Malformed::BadHeader);
+    }
+    if p.len() < len {
+        return Err(Malformed::Truncated);
+    }
+    let p = &p[..len];
+    if be16(p, 6) == 0 || Sum::new().pseudo_v6(src, dst, crate::ipv6::UDP, len as u32).bytes(p).finish() != 0 {
+        return Err(Malformed::BadChecksum);
+    }
+    Ok(Datagram { src_port: be16(p, 0), dst_port: be16(p, 2), data: &p[HEADER..] })
+}
+
+/// Write a UDP datagram carried in an IPv6 packet, with mandatory non-zero checksum.
+pub fn build_v6(out: &mut [u8], src: Ipv6, src_port: u16, dst: Ipv6, dst_port: u16, data: &[u8]) -> Option<usize> {
+    let len = HEADER + data.len();
+    let len16 = u16::try_from(len).ok()?;
+    let d = out.get_mut(..len)?;
+    d[0..2].copy_from_slice(&src_port.to_be_bytes());
+    d[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    d[4..6].copy_from_slice(&len16.to_be_bytes());
+    d[6..8].fill(0);
+    d[HEADER..].copy_from_slice(data);
+    let sum = Sum::new().pseudo_v6(src, dst, crate::ipv6::UDP, len as u32).bytes(d).finish();
+    let sum = if sum == 0 { 0xFFFF } else { sum };
+    d[6..8].copy_from_slice(&sum.to_be_bytes());
+    Some(len)
+}
+
+pub fn parse_ip(p: &[u8], src: IpAddr, dst: IpAddr) -> Result<Datagram<'_>, Malformed> {
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => parse(p, s, d),
+        (IpAddr::V6(s), IpAddr::V6(d)) => parse_v6(p, s, d),
+        _ => Err(Malformed::BadHeader),
+    }
+}
+
+pub fn build_ip(out: &mut [u8], src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) -> Option<usize> {
+    match (src, dst) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => build(out, s, src_port, d, dst_port, data),
+        (IpAddr::V6(s), IpAddr::V6(d)) => build_v6(out, s, src_port, d, dst_port, data),
+        _ => None,
+    }
 }
 
 /// Write a datagram carrying `data` from `src`:`src_port` to

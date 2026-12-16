@@ -36,18 +36,19 @@ use silica_idl_rt::CapList;
 use silica_inet::config::Settings;
 use silica_inet::dhcp_client::{self, Client, Event, Lease, To};
 use silica_inet::neighbours::{NEIGHBOURS, Neighbours};
-use silica_inet::{Ipv4, Mac, Malformed, arp, dhcp, ether, icmp, ipv4, ntp, udp};
+use silica_inet::{IpAddr, Ipv4, Ipv6, Mac, Malformed, arp, dhcp, dhcpv6, ether, icmp, icmpv6, ipv4, ipv6, ndp, ntp, udp};
 use silica_net::client::Interface;
 use silica_net::{Completion, LINK, Op, Request};
 use silica_protocols::device::manager;
 use silica_protocols::net::{dns as dns_proto, tcp as proto, udp as udp_proto};
+use silica_protocols::scope;
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::Events;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::{self, Memory, Object};
 use silica_rt::mmio::Mmio;
-use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
+use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
@@ -107,185 +108,49 @@ fn lend(cap: Cap, rights: Rights, badge: u64) -> Result<Handle, &'static str> {
 /// is an interface at all. Between `tcp::GONE` and the programs' bits.
 const DEVICES_CHANGED: u64 = 1 << 9;
 
-/// The device manager, watched for network interfaces gaining or losing
-/// their drivers.
-struct Devices {
-    client: manager::Client<Channel, Handle>,
-    changed: Cap,
-}
-
-impl Devices {
-    /// Watching on `note`, the stack's one notification, bit [`DEVICES_CHANGED`].
-    fn new(note: Cap) -> Result<Devices, &'static str> {
-        let mut client = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));
-        client
-            .watch(manager::Class::Network, lend(note, Rights::WRITE, DEVICES_CHANGED)?)
-            .map_err(|_| "the device manager does not answer")?;
-        Ok(Devices { client, changed: note })
-    }
-
-    /// The first network interface with a driver, waited for (no wake-ups
-    /// while there is none). While no NIC is present, the stack still answers
-    /// `inspect`, `get_config`, and `set_config` on `ENDPOINT` via
-    /// `serve_events_until` so callers (Settings, shell, `netctl`) never hang
-    /// on a machine without a network interface (M3-09).
-    fn interface(&mut self, config: &mut proto::NetConfig, keep: Option<Mmio>) -> Result<u32, &'static str> {
-        let mut said = false;
-        loop {
-            let listed = self.client.list(manager::Class::Network, 0).map_err(|_| "the device manager does not answer")?;
-            if let Some(d) = listed.devices.iter().next() {
-                println!("netd: interface {:#x}, driven by {}", d.id, d.driver);
-                return Ok(d.id);
-            }
-            if !said {
-                println!("netd: no network interface yet; serving inspect/config while waiting for one");
-                said = true;
-            }
-            let mut handler = NoNicHandler { config: config.clone(), keep, caller: 0, devices_changed: false };
-            silica_rt::ipc::serve_events_until(ENDPOINT, self.changed, &mut handler, |h| h.devices_changed);
-            *config = handler.config;
-        }
-    }
-
-    /// Until an interface gains or loses a driver (whatever else signals
-    /// the notification meanwhile is nothing to wait for here).
-    fn wait(&mut self) -> Result<(), &'static str> {
-        loop {
-            let m = sys::recv(self.changed, Wait::Forever).map_err(|_| "cannot wait for an interface")?;
-            if m.badge & DEVICES_CHANGED != 0 {
-                return Ok(());
-            }
-        }
-    }
-}
-
 fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
     // Options that do not parse stop the stack, rather than have it guess.
     let (settings, said) = settings()?;
     // One notification for everything, for as long as the stack runs: the
     // interface's bits, the device manager's, then the programs' (`tcp`).
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
-    let mut devices = Devices::new(note.cap())?;
+    let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));
+    devices
+        .watch(manager::Class::Network, lend(note.cap(), Rights::WRITE, DEVICES_CHANGED)?)
+        .map_err(|_| "the device manager does not answer")?;
     let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
-    let mut config = keep.as_ref().and_then(kept_config).unwrap_or_else(|| config_from_settings(&settings));
-    // The page the program before this one left, when this is the first
-    // instance of a new one: the service manager's last grant, beyond the
-    // two every instance has. Looked at once.
-    let mut left = (start.grants > 3).then(|| Cap(slots::FIRST_GRANT + start.grants - 1));
-    loop {
-        let id = devices.interface(&mut config, keep)?;
-        // An interface whose driver cannot be talked to (failing, or not
-        // keeping to its protocol) is not the stack's to give up on: the
-        // device manager restarts a failing driver, and a change is waited
-        // for before the interface is tried again.
-        let Err(why) = use_interface(id, settings, &mut config, keep, said, left.take(), note.cap());
-        println!("netd: interface {id:#x}: {why}; waiting for its driver to change");
-        devices.wait()?;
-    }
-}
-
-/// Run the stack on the interface `id` until it cannot be used.
-fn use_interface(
-    id: u32,
-    settings: Settings,
-    config: &mut proto::NetConfig,
-    keep: Option<Mmio>,
-    said: &str,
-    left: Option<Cap>,
-    note: Cap,
-) -> Result<core::convert::Infallible, &'static str> {
-    let fixed = lease_from_config(config);
-    let mut nic = Interface::open_on(DEVICES, id, note, 0).map_err(|e| match e {
-        silica_net::client::Error::Refused(silica_queue::Refused::Busy) => "another program has it",
-        silica_net::client::Error::Gone => "its driver ended",
-        _ => "it cannot be opened (its driver does not keep to the protocol)",
-    })?;
-    // The device manager says when the interface's driver changes: its next
-    // driver is tried then, not by the clock.
-    nic.provider_changed();
-    let info = nic.info().map_err(|_| "the interface says nothing about itself")?;
-    let a = info.address.to_le_bytes();
-    let mac = Mac([a[0], a[1], a[2], a[3], a[4], a[5]]);
-    println!("netd: {mac}, MTU {}, link {}", info.mtu, if info.link_up { "up" } else { "down" });
-    if info.receive_bytes as usize > BUFFER {
-        println!("netd: the interface needs receive buffers of {} bytes; netd's are {BUFFER}", info.receive_bytes);
-        return Err("the interface needs larger receive buffers than netd offers");
-    }
-    let memory = Memory::new(16).map_err(|_| "no memory for frames")?;
-    nic.add_memory(0, &memory, true).map_err(|_| "cannot register memory with the driver")?;
-    // The interface's offloads: TCP's checksums summed by it, and segments
-    // of up to a burst buffer cut by it.
-    let checksum_offload = info.offloads & silica_net::OFFLOAD_CHECKSUM != 0;
-    let cuts = checksum_offload && info.offloads & silica_net::OFFLOAD_TCP4_SEGMENT != 0 && info.segment_bytes as usize >= 2 * BUFFER;
-    let burst_memory = if cuts {
-        let m = Memory::new(BURST.trailing_zeros() as u8 + BURSTS.trailing_zeros() as u8).map_err(|_| "no memory for frames")?;
-        nic.add_memory(1, &m, false).map_err(|_| "cannot register memory with the driver")?;
-        Some(m)
-    } else {
-        None
-    };
-    // Data a cut segment may carry: its frame within a burst buffer and
-    // the interface's most, behind Ethernet, IPv4 and the longest TCP header.
-    let most_payload = if cuts { (info.segment_bytes as usize).min(BURST) - ether::HEADER - ipv4::HEADER - 60 } else { 0 };
-    println!(
-        "netd: offloads: checksums {}, TCP segmentation {}",
-        if checksum_offload { "on" } else { "off" },
-        if cuts { "on" } else { "off" }
-    );
-    let now = silica_rt::clock().now();
-    // The lease an earlier instance held on this boot, if it is this
-    // interface's and has not ended: held again at once (`Client::resume`).
-    let kept = keep.as_ref().and_then(|k| kept_lease(k, mac));
-    // An address the owner configured comes before DHCP: held for ever, and
-    // no DHCP message is sent.
-    let dhcp = match (fixed, kept) {
-        (Some(l), _) | (None, Some(l)) => Client::resume(mac, l, now),
-        (None, None) => Client::new(mac, now),
-    };
-    let lease = dhcp.lease().copied();
+    let config = keep.as_ref().and_then(kept_config).unwrap_or_else(|| config_from_settings(&settings));
+    let left = (start.grants > 3).then(|| Cap(slots::FIRST_GRANT + start.grants - 1));
     let clock = mem::peer(slots::TIME, 12, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
-    // Connection records after the lease (`tcp`): the last stack's, reset,
-    // if they are in this stack's layout (their mark just before them).
-    let records = keep.as_ref().and_then(|k| k.part(128, 4096 - 128));
-    let resets = match (&keep, &records) {
-        (Some(k), Some(r)) if k.read64(120) == tcp::RECORDS_MARK => tcp::kept_connections(r),
-        (Some(k), Some(r)) => {
-            tcp::clear_records(r);
-            k.write64(120, tcp::RECORDS_MARK);
-            Vec::new()
-        }
-        _ => Vec::new(),
-    };
-    // What the program before this one left, when this is the first
-    // instance of a new one (the service manager's last grant, read-only):
-    // another program's page, of which only its connections are taken, to
-    // reset them as a stack that was killed resets its own, and the
-    // address they were on, to compare with the one this stack comes to
-    // hold. Its lease is not taken: this program asks for its own.
-    let left = left.and_then(|c| mem::peer(c, 12, Rights::READ).ok());
-    let (left_resets, resets_from) = match left.as_ref().and_then(|k| Some((k, k.part(128, 4096 - 128)?))) {
-        Some((k, r)) if k.read64(120) == tcp::RECORDS_MARK => {
-            (tcp::left_connections(&r), (k.read64(0) == KEPT_LEASE).then(|| Ipv4::from_u32(k.read64(16) as u32)))
-        }
-        _ => (Vec::new(), None),
-    };
-    if !left_resets.is_empty() {
-        println!("netd: {} connections of the program before this one to reset", left_resets.len());
-    }
-    let resets_from = if resets.is_empty() { resets_from } else { None };
-    let resets = if resets.is_empty() { left_resets } else { resets };
+    let now = silica_rt::clock().now();
     let mut s = Stack {
-        nic,
-        id,
-        devices: manager::Client::<Channel, Handle>::from(Channel::new(DEVICES)),
-        m: memory.shared(),
-        mac,
-        free: u32::MAX >> (32 - SLOTS),
-        bursts: burst_memory.as_ref().map(|m| m.shared()),
-        bursts_free: (1 << BURSTS) - 1,
-        dhcp,
-        lease,
-        config: config.clone(),
+        nic: None,
+        id: 0,
+        devices,
+        note: note.cap(),
+        said,
+        left,
+        said_no_nic: false,
+        _memory: None,
+        m: None,
+        mac: Mac::ZERO,
+        free: 0,
+        _burst_memory: None,
+        bursts: None,
+        bursts_free: 0,
+        dhcp: None,
+        lease: None,
+        ipv6: ndp::Ipv6State::new(Mac::ZERO, now),
+        neighbors6: ndp::NeighborCache::new(),
+        held6: [const { None }; HELD],
+        dhcpv6_xid: [
+            (silica_rt::random::u64() & 0xFF) as u8,
+            ((silica_rt::random::u64() >> 8) & 0xFF) as u8,
+            ((silica_rt::random::u64() >> 16) & 0xFF) as u8,
+        ],
+        dhcpv6_sent: false,
+        dhcpv6_next: 0,
+        config,
         keep,
         neighbours: Neighbours::new(),
         defended: 0,
@@ -295,41 +160,19 @@ fn use_interface(
         out: [0; BUFFER],
         probe: None,
         dropped: Dropped::default(),
-        tcp: Some(tcp::Tcp::new(note, info.mtu.min(1500) as u16, records, checksum_offload, most_payload as u32)),
-        udp_dns: udp_dns::UdpDns::new(ENDPOINT, note),
-        resets,
+        tcp: Some(tcp::Tcp::new(note.cap(), 1500, None, false, 0)),
+        udp_dns: udp_dns::UdpDns::new(ENDPOINT, note.cap()),
+        delegations: Delegations::new(ENDPOINT, note.cap()),
+        resets: Vec::new(),
         resets_until: 0,
         resets_next: 0,
-        resets_from,
+        resets_from: None,
         time: TimeClient::new(clock, now, settings.ntp),
         caller: 0,
         more: true,
     };
-    for tag in 1..=BUFFERS {
-        s.offer(tag)?;
-    }
-    if let Some(l) = lease {
-        if fixed.is_some() {
-            println!(
-                "netd: {}/{} as {said}{}",
-                l.address,
-                l.prefix,
-                l.router.map(|r| silica_rt::alloc::format!(", router {r}")).unwrap_or_default()
-            );
-        } else {
-            println!(
-                "netd: {}/{} kept from before it started again; {} connections of the stack before it to reset",
-                l.address,
-                l.prefix,
-                s.resets.len()
-            );
-        }
-        // Its router's Ethernet address, before the first answer needs it.
-        if let Some(r) = l.router {
-            s.ping(now, r);
-        }
-    }
-    silica_rt::ipc::serve_events(ENDPOINT, note, &mut s)
+    s.try_attach_nic();
+    silica_rt::ipc::serve_events(ENDPOINT, note.cap(), &mut s)
 }
 
 /// The ports the time-server client asks from: a random one of these for
@@ -464,96 +307,71 @@ fn lease_from_config(cfg: &proto::NetConfig) -> Option<Lease> {
     })
 }
 
-/// Lightweight IPC handler active while no network interface has a driver.
-/// Answers `inspect`, `get_config`, and `set_config` immediately and wakes out
-/// of `serve_events_until` as soon as `DEVICES_CHANGED` is signaled.
-struct NoNicHandler {
-    config: proto::NetConfig,
-    keep: Option<Mmio>,
-    caller: u64,
-    devices_changed: bool,
+/// Tracks isolated `silica.net.Tcp::delegate` capabilities and tears down all
+/// of a delegated client's TCP/UDP/DNS state in O(1) when its watch capability
+/// is revoked or destroyed (`GONE`).
+struct DelegatedClient {
+    owner: u64,
+    watch: tcp::Watched,
 }
 
-impl Events for NoNicHandler {
-    fn call(
-        &mut self,
-        badge: u64,
-        request: &[u8],
-        caps: CapList<Handle>,
-        reply: &mut dyn silica_idl_rt::ReplyBuf,
-        reply_caps: &mut CapList<Handle>,
-    ) -> usize {
-        self.caller = badge;
-        proto::dispatch(self, request, caps, reply, reply_caps)
-    }
-
-    fn signals(&mut self, signals: u64) {
-        if signals & DEVICES_CHANGED != 0 {
-            self.devices_changed = true;
-        }
-    }
+struct Delegations {
+    endpoint: Cap,
+    note: Cap,
+    next_id: u32,
+    clients: Vec<DelegatedClient>,
 }
 
-impl proto::Server<Handle> for NoNicHandler {
-    fn add_memory(&mut self, _memory: Handle) -> Result<proto::AddMemoryReply, proto::Error> {
-        Err(proto::Error::NoAddress)
+impl Delegations {
+    fn new(endpoint: Cap, note: Cap) -> Self {
+        Self { endpoint, note, next_id: 1, clients: Vec::new() }
     }
-    fn listen(&mut self, _port: u16, _backlog: u32, _ready: Handle) -> Result<proto::ListenReply, proto::Error> {
-        Err(proto::Error::NotGranted)
-    }
-    fn listen_given(&mut self, _backlog: u32, _ready: Handle) -> Result<proto::ListenGivenReply, proto::Error> {
-        Err(proto::Error::NotGranted)
-    }
-    fn listen_granted(&mut self, _ready: Handle) -> Result<proto::ListenGrantedReply, proto::Error> {
-        Err(proto::Error::NoAddress)
-    }
-    fn accept(&mut self, _listener: u32, _offset: u64, _bits: u8, _wake: Handle) -> Result<proto::AcceptReply<Handle>, proto::Error> {
-        Err(proto::Error::NoAddress)
-    }
-    fn connect(
-        &mut self,
-        _peer: proto::Endpoint,
-        _offset: u64,
-        _bits: u8,
-        _wake: Handle,
-    ) -> Result<proto::ConnectReply<Handle>, proto::Error> {
-        Err(proto::Error::NoAddress)
-    }
-    fn close(&mut self, _connection: u32) -> Result<proto::CloseReply, proto::Error> {
-        Err(proto::Error::NoSuch)
-    }
-    fn reset(&mut self, _connection: u32) -> Result<proto::ResetReply, proto::Error> {
-        Err(proto::Error::NoSuch)
-    }
-    fn unlisten(&mut self, _listener: u32) -> Result<proto::UnlistenReply, proto::Error> {
-        Err(proto::Error::NoSuch)
-    }
-    fn inspect(&mut self) -> Result<proto::InspectReply, proto::Error> {
-        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_OBSERVE) {
+
+    fn delegate(&mut self, caller_badge: u64, requested_scopes: u64, watch: Handle) -> Result<proto::DelegateReply<Handle>, proto::Error> {
+        let held = scope::of(caller_badge);
+        // Fail closed if caller requests any scope bit it does not hold, or tries to mint a port scope.
+        if requested_scopes == 0 || (requested_scopes & !held) != 0 {
             return Err(proto::Error::NotGranted);
         }
-        Ok(proto::InspectReply { ipv4: 0, prefix: 0, router: 0, rx_dropped: 0, active_conns: 0, time_wait_conns: 0, listeners: 0 })
-    }
-    fn open_udp(&mut self, _port: u16, _ready: Handle) -> Result<proto::OpenUdpReply<Handle>, proto::Error> {
-        Err(proto::Error::NoAddress)
-    }
-    fn open_dns(&mut self) -> Result<proto::OpenDnsReply<Handle>, proto::Error> {
-        Err(proto::Error::NoAddress)
-    }
-    fn get_config(&mut self) -> Result<proto::GetConfigReply, proto::Error> {
-        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_OBSERVE) {
+        // Reject forging specific port scopes via bit manipulation unless caller already holds the exact port bits.
+        if scope::tcp_port(requested_scopes << scope::SHIFT).is_some()
+            && scope::tcp_port(requested_scopes << scope::SHIFT) != scope::tcp_port(caller_badge)
+        {
             return Err(proto::Error::NotGranted);
         }
-        Ok(proto::GetConfigReply { config: self.config.clone() })
-    }
-    fn set_config(&mut self, config: proto::NetConfig) -> Result<proto::SetConfigReply, proto::Error> {
-        if !silica_protocols::scope::has(self.caller, silica_protocols::scope::TCP_CONTROL) {
-            return Err(proto::Error::NotGranted);
+        if self.clients.len() >= 128 {
+            return Err(proto::Error::NoRoom);
         }
-        validate_net_config(&config)?;
-        save_config(self.keep, &config);
-        self.config = config;
-        Ok(proto::SetConfigReply {})
+        let watch = tcp::Watched::new(watch, self.note)?;
+        let seq = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let owner = tcp::DELEGATED_ID_BIT | u64::from(seq);
+        let badge = owner | (requested_scopes << scope::SHIFT);
+        let net = Handle::mint(self.endpoint, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
+        self.clients.push(DelegatedClient { owner, watch });
+        Ok(proto::DelegateReply { net })
+    }
+
+    fn reap_revoked(&mut self, tcp: Option<&mut tcp::Tcp>, udp_dns: &mut udp_dns::UdpDns) {
+        let mut dead = Vec::new();
+        self.clients.retain(|c| {
+            if c.watch.is_alive() {
+                true
+            } else {
+                dead.push(c.owner);
+                false
+            }
+        });
+        if !dead.is_empty() {
+            if let Some(t) = tcp {
+                for &o in &dead {
+                    t.forget(o);
+                }
+            }
+            for &o in &dead {
+                udp_dns.forget_owner(o);
+            }
+        }
     }
 }
 
@@ -625,6 +443,15 @@ struct Held {
     packet: [u8; BUFFER],
 }
 
+/// An IPv6 packet waiting for NDP neighbor resolution.
+struct Held6 {
+    hop: Ipv6,
+    since: u64,
+    asked: u64,
+    len: usize,
+    packet: [u8; BUFFER],
+}
+
 /// Frames dropped, by why.
 #[derive(Default)]
 struct Dropped {
@@ -648,20 +475,32 @@ struct Probe {
 }
 
 struct Stack {
-    nic: Interface,
+    nic: Option<Interface>,
     /// The interface's identity, and the device manager to ask about it.
     id: u32,
     devices: manager::Client<Channel, Handle>,
-    m: Mmio,
+    note: Cap,
+    said: &'static str,
+    left: Option<Cap>,
+    said_no_nic: bool,
+    _memory: Option<Memory>,
+    m: Option<Mmio>,
     mac: Mac,
     /// Free transmit slots, a bit each.
     free: u32,
     /// The burst buffers (memory 1) and which are free, with an interface
     /// that cuts TCP segments.
+    _burst_memory: Option<Memory>,
     bursts: Option<Mmio>,
     bursts_free: u32,
-    dhcp: Client,
+    dhcp: Option<Client>,
     lease: Option<Lease>,
+    ipv6: ndp::Ipv6State,
+    neighbors6: ndp::NeighborCache,
+    held6: [Option<Held6>; HELD],
+    dhcpv6_xid: [u8; 3],
+    dhcpv6_sent: bool,
+    dhcpv6_next: u64,
     config: proto::NetConfig,
     /// The page kept across restarts (`slots::KEEP`), the lease in it.
     keep: Option<Mmio>,
@@ -681,6 +520,8 @@ struct Stack {
     tcp: Option<tcp::Tcp>,
     /// Capability-scoped UDP sockets and async DNS resolver.
     udp_dns: udp_dns::UdpDns,
+    /// Delegated isolated client capabilities watched for O(1) revocation.
+    delegations: Delegations,
     /// The badge of the call being answered.
     caller: u64,
     /// The last stack's connections whose peers have not yet said they no
@@ -701,7 +542,143 @@ struct Stack {
 }
 
 impl Stack {
+    fn try_attach_nic(&mut self) {
+        if self.nic.is_some() {
+            return;
+        }
+        let Ok(listed) = self.devices.list(manager::Class::Network, 0) else { return };
+        let Some(d) = listed.devices.iter().next() else {
+            if !self.said_no_nic {
+                println!("netd: no network interface yet; serving loopback/inspect/config while waiting for one");
+                self.said_no_nic = true;
+            }
+            return;
+        };
+        let id = d.id;
+        println!("netd: interface {id:#x}, driven by {}", d.driver);
+        let mut nic = match Interface::open_on(DEVICES, id, self.note, 0) {
+            Ok(n) => n,
+            Err(e) => {
+                let why = match e {
+                    silica_net::client::Error::Refused(silica_queue::Refused::Busy) => "another program has it",
+                    silica_net::client::Error::Gone => "its driver ended",
+                    _ => "it cannot be opened (its driver does not keep to the protocol)",
+                };
+                println!("netd: interface {id:#x}: {why}; waiting for its driver to change");
+                return;
+            }
+        };
+        nic.provider_changed();
+        let Ok(info) = nic.info() else {
+            println!("netd: interface {id:#x}: the interface says nothing about itself");
+            return;
+        };
+        let a = info.address.to_le_bytes();
+        let mac = Mac([a[0], a[1], a[2], a[3], a[4], a[5]]);
+        println!("netd: {mac}, MTU {}, link {}", info.mtu, if info.link_up { "up" } else { "down" });
+        if info.receive_bytes as usize > BUFFER {
+            println!("netd: the interface needs receive buffers of {} bytes; netd's are {BUFFER}", info.receive_bytes);
+            return;
+        }
+        let Ok(memory) = Memory::new(16) else { return };
+        if nic.add_memory(0, &memory, true).is_err() {
+            return;
+        }
+        let checksum_offload = info.offloads & silica_net::OFFLOAD_CHECKSUM != 0;
+        let cuts = checksum_offload && info.offloads & silica_net::OFFLOAD_TCP4_SEGMENT != 0 && info.segment_bytes as usize >= 2 * BUFFER;
+        let burst_memory = if cuts {
+            let Ok(m) = Memory::new(BURST.trailing_zeros() as u8 + BURSTS.trailing_zeros() as u8) else { return };
+            if nic.add_memory(1, &m, false).is_err() {
+                return;
+            }
+            Some(m)
+        } else {
+            None
+        };
+        let most_payload = if cuts { (info.segment_bytes as usize).min(BURST) - ether::HEADER - ipv4::HEADER - 60 } else { 0 };
+        println!(
+            "netd: offloads: checksums {}, TCP segmentation {}",
+            if checksum_offload { "on" } else { "off" },
+            if cuts { "on" } else { "off" }
+        );
+        let now = silica_rt::clock().now();
+        let fixed = lease_from_config(&self.config);
+        let kept = self.keep.as_ref().and_then(|k| kept_lease(k, mac));
+        let dhcp = match (fixed, kept) {
+            (Some(l), _) | (None, Some(l)) => Client::resume(mac, l, now),
+            (None, None) => Client::new(mac, now),
+        };
+        let lease = dhcp.lease().copied();
+        let records = self.keep.as_ref().and_then(|k| k.part(128, 4096 - 128));
+        let resets = match (&self.keep, &records) {
+            (Some(k), Some(r)) if k.read64(120) == tcp::RECORDS_MARK => tcp::kept_connections(r),
+            (Some(k), Some(r)) => {
+                tcp::clear_records(r);
+                k.write64(120, tcp::RECORDS_MARK);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+        let left = self.left.take().and_then(|c| mem::peer(c, 12, Rights::READ).ok());
+        let (left_resets, resets_from) = match left.as_ref().and_then(|k| Some((k, k.part(128, 4096 - 128)?))) {
+            Some((k, r)) if k.read64(120) == tcp::RECORDS_MARK => {
+                (tcp::left_connections(&r), (k.read64(0) == KEPT_LEASE).then(|| Ipv4::from_u32(k.read64(16) as u32)))
+            }
+            _ => (Vec::new(), None),
+        };
+        if !left_resets.is_empty() {
+            println!("netd: {} connections of the program before this one to reset", left_resets.len());
+        }
+        self.resets_from = if resets.is_empty() { resets_from } else { None };
+        self.resets = if resets.is_empty() { left_resets } else { resets };
+        if let Some(t) = self.tcp.as_mut() {
+            t.set_offloads(info.mtu.min(1500) as u16, checksum_offload, most_payload as u32);
+            t.set_records(records);
+        }
+        self.id = id;
+        self.m = Some(memory.shared());
+        self._memory = Some(memory);
+        self.bursts = burst_memory.as_ref().map(|m| m.shared());
+        self._burst_memory = burst_memory;
+        self.mac = mac;
+        self.free = u32::MAX >> (32 - SLOTS);
+        self.bursts_free = (1 << BURSTS) - 1;
+        self.dhcp = Some(dhcp);
+        self.lease = lease;
+        self.ipv6 = ndp::Ipv6State::new(mac, now);
+        self.nic = Some(nic);
+        for tag in 1..=BUFFERS {
+            if self.offer(tag).is_err() {
+                self.nic = None;
+                return;
+            }
+        }
+        if let Some(l) = lease {
+            if fixed.is_some() {
+                println!(
+                    "netd: {}/{} as {}{}",
+                    l.address,
+                    l.prefix,
+                    self.said,
+                    l.router.map(|r| silica_rt::alloc::format!(", router {r}")).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "netd: {}/{} kept from before it started again; {} connections of the stack before it to reset",
+                    l.address,
+                    l.prefix,
+                    self.resets.len()
+                );
+            }
+            if let Some(r) = l.router {
+                self.ping(now, r);
+            }
+        }
+        self.more = true;
+    }
+
     fn offer(&mut self, tag: u64) -> Result<(), &'static str> {
+        let Some(nic) = self.nic.as_mut() else { return Ok(()) };
         let r = Request {
             op: Op::Receive,
             memory: 0,
@@ -710,13 +687,14 @@ impl Stack {
             tag,
             offload: silica_net::Offload::NONE,
         };
-        self.nic.submit(&r).map_err(|_| "cannot offer a receive buffer")
+        nic.submit(&r).map_err(|_| "cannot offer a receive buffer")
     }
 
     /// Send the `len` bytes built in `out`: copied into a free transmit
     /// slot, padded to the shortest frame. With every slot busy the frame
     /// is dropped and counted (the next one is sent when one completes).
     fn transmit(&mut self, len: usize) {
+        let (Some(nic), Some(m)) = (self.nic.as_mut(), self.m.as_ref()) else { return };
         if self.free == 0 {
             self.dropped.no_slot += 1;
             return;
@@ -725,7 +703,7 @@ impl Stack {
         self.free &= !(1 << slot);
         let len = ether::pad(&mut self.out, len);
         let at = (BUFFERS as usize + slot) * BUFFER;
-        self.m.write_bytes(at, &self.out[..len]);
+        m.write_bytes(at, &self.out[..len]);
         let r = Request {
             op: Op::Transmit,
             memory: 0,
@@ -734,7 +712,7 @@ impl Stack {
             tag: SENT + slot as u64,
             offload: silica_net::Offload::NONE,
         };
-        if self.nic.submit(&r).is_err() {
+        if nic.submit(&r).is_err() {
             self.free |= 1 << slot;
             self.dropped.no_slot += 1;
         }
@@ -745,92 +723,134 @@ impl Stack {
     /// whether to look again before waiting.
     fn work(&mut self) {
         let now = silica_rt::clock().now();
-        if now >= self.dhcp.deadline() {
-            let step = self.dhcp.step(now, None, silica_rt::random::u64());
-            self.dhcp_step(now, step);
+        if self.nic.is_some() {
+            if let Some(dhcp) = self.dhcp.as_mut()
+                && now >= dhcp.deadline()
+            {
+                let step = dhcp.step(now, None, silica_rt::random::u64());
+                self.dhcp_step(now, step);
+            }
+            self.timers(now);
         }
-        self.timers(now);
         let mut tcp = self.tcp.take().expect("TCP is in its place between turns");
         tcp.on_time(now);
         self.tcp = Some(tcp);
-        let mut rx = core::mem::take(&mut self.rx_buf);
-        loop {
-            let c: Completion = match self.nic.poll() {
-                Ok(Some(c)) => c,
-                Ok(None) => break,
-                Err(_) => {
-                    // The queue gave its driver its time to come back: the
-                    // service is started again with the interface as it is.
-                    println!("ERROR: netd: the interface failed");
-                    silica_rt::exit(1);
+        if self.nic.is_some() {
+            let mut rx = core::mem::take(&mut self.rx_buf);
+            loop {
+                let c: Completion = match self.nic.as_mut().unwrap().poll() {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(_) => {
+                        println!("ERROR: netd: the interface failed");
+                        silica_rt::exit(1);
+                    }
+                };
+                if c.tag == LINK {
+                    println!("netd: link {}", if c.result == Ok(1) { "up" } else { "down" });
+                    continue;
                 }
-            };
-            if c.tag == LINK {
-                println!("netd: link {}", if c.result == Ok(1) { "up" } else { "down" });
-                continue;
-            }
-            if c.tag >= SENT {
-                // A failed send is the network's to lose, as a dropped frame is.
-                let k = c.tag - SENT;
-                if k < SLOTS as u64 {
-                    self.free |= 1 << k;
-                } else if k - (SLOTS as u64) < BURSTS as u64 {
-                    self.bursts_free |= 1 << (k - SLOTS as u64);
+                if c.tag >= SENT {
+                    let k = c.tag - SENT;
+                    if k < SLOTS as u64 {
+                        self.free |= 1 << k;
+                    } else if k - (SLOTS as u64) < BURSTS as u64 {
+                        self.bursts_free |= 1 << (k - SLOTS as u64);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if let Ok(n) = c.result {
-                let n = (n as usize).min(BUFFER);
-                self.m.read_bytes((c.tag as usize - 1) * BUFFER, &mut rx[..n]);
-                if self.offer(c.tag).is_err() {
+                if let Ok(n) = c.result {
+                    let n = (n as usize).min(BUFFER);
+                    if let Some(m) = self.m.as_ref() {
+                        m.read_bytes((c.tag as usize - 1) * BUFFER, &mut rx[..n]);
+                    }
+                    if self.offer(c.tag).is_err() {
+                        println!("ERROR: netd: the interface takes no more receive buffers");
+                        silica_rt::exit(1);
+                    }
+                    self.receive(&rx[..n]);
+                } else if self.offer(c.tag).is_err() {
                     println!("ERROR: netd: the interface takes no more receive buffers");
                     silica_rt::exit(1);
                 }
-                self.receive(&rx[..n]);
-            } else if self.offer(c.tag).is_err() {
-                println!("ERROR: netd: the interface takes no more receive buffers");
-                silica_rt::exit(1);
             }
+            self.rx_buf = rx;
+            self.send_resets(now);
+            self.ask_time(now);
         }
-        self.rx_buf = rx;
-        self.send_resets(now);
-        self.ask_time(now);
+        // Drain caller-lent holder-paid UDP TX rings (loopback works even offline).
+        let (ipv6_ll, ipv6_global) = if self.nic.is_some() { (Some(self.ipv6.link_local), self.ipv6.global) } else { (None, None) };
+        let udp_tx = self.udp_dns.pump_udp_tx(self.lease.as_ref(), ipv6_ll, ipv6_global, 16);
+        for d in udp_tx {
+            self.dispatch_udp_tx(d.local, d.local_port, d.dst, d.dst_port, &d.data);
+        }
+        if self.nic.is_some() {
+            let local_v4 = self.lease.map(|l| l.address);
+            let local_v6 = self.ipv6.global.or(Some(self.ipv6.link_local));
+            let mut ud = core::mem::replace(&mut self.udp_dns, udp_dns::UdpDns::new(ENDPOINT, self.note));
+            ud.pump_dns_tcp(now, local_v4, local_v6, self);
+            self.udp_dns = ud;
+        }
         let mut tcp = self.tcp.take().expect("TCP is in its place between turns");
         let blocked = tcp.pump(now, self);
-        let asleep = tcp.sleep();
+        let asleep = tcp.sleep() && self.udp_dns.sleep_udp();
         self.tcp = Some(tcp);
-        // Blocked for want of a buffer: look again only if one is free now,
-        // else wait for the interface to give one back (looking again at
-        // once, with only burst buffers short, kept a processor from the
-        // driver that was to give them back).
-        self.more = (blocked && tcp::Out::room(self)) || !asleep || !self.nic.sleep();
+        let nic_asleep = self.nic.as_mut().is_none_or(Interface::sleep);
+        self.more = (blocked && tcp::Out::room(self)) || !asleep || !nic_asleep;
+    }
+
+    fn dispatch_udp_tx(&mut self, local: IpAddr, local_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) {
+        let is_local = dst.is_loopback()
+            || match dst {
+                IpAddr::V4(v4) => self.lease.is_some_and(|l| l.address == v4),
+                IpAddr::V6(v6) => self.nic.is_some() && self.ipv6.is_mine(v6),
+            };
+        if is_local {
+            self.udp_dns.deliver_to_socket(local, local_port, dst, dst_port, data);
+        } else if self.nic.is_some() {
+            match dst {
+                IpAddr::V4(v4) => self.send_udp(v4, local_port, dst_port, data),
+                IpAddr::V6(v6) => self.send_udp_v6(v6, local_port, dst_port, data),
+            }
+        }
     }
 
     /// The soonest of what waits for a time.
     fn deadline(&self) -> u64 {
-        let mut d = self.dhcp.deadline();
+        let mut d = u64::MAX;
         if let Some(t) = self.tcp.as_ref().and_then(|t| t.deadline()) {
             d = d.min(t);
         }
         d = d.min(self.udp_dns.deadline());
-        for h in self.held.iter().flatten() {
-            d = d.min(h.asked + SECOND).min(h.since + RESOLVE_WAIT);
-        }
-        // A neighbour in use, asked again before its entry ends.
-        d = d.min(self.neighbours.refresh_at());
-        if let Some(p) = &self.probe {
-            d = d.min(p.until);
-        }
-        // The last stack's peers, asked again.
-        if !self.resets.is_empty() && self.lease.is_some() && self.resets_until != 0 {
-            d = d.min(self.resets_next).min(self.resets_until);
-        }
-        if self.time.server(self.lease.as_ref()).is_some() && self.time.page.is_some() {
-            d = d.min(self.time.next);
-        }
-        // The interface's driver is restarting: its next try.
-        if let Some(t) = self.nic.retry_at() {
-            d = d.min(t);
+        if let Some(nic) = self.nic.as_ref() {
+            if let Some(dhcp) = self.dhcp.as_ref() {
+                d = d.min(dhcp.deadline());
+            }
+            if let Some(t6) = self.ipv6.deadline() {
+                d = d.min(t6);
+            }
+            if self.dhcpv6_next != 0 {
+                d = d.min(self.dhcpv6_next);
+            }
+            for h in self.held.iter().flatten() {
+                d = d.min(h.asked + SECOND).min(h.since + RESOLVE_WAIT);
+            }
+            for h in self.held6.iter().flatten() {
+                d = d.min(h.asked + SECOND).min(h.since + RESOLVE_WAIT);
+            }
+            d = d.min(self.neighbours.refresh_at());
+            if let Some(p) = &self.probe {
+                d = d.min(p.until);
+            }
+            if !self.resets.is_empty() && self.lease.is_some() && self.resets_until != 0 {
+                d = d.min(self.resets_next).min(self.resets_until);
+            }
+            if self.time.server(self.lease.as_ref()).is_some() && self.time.page.is_some() {
+                d = d.min(self.time.next);
+            }
+            if let Some(t) = nic.retry_at() {
+                d = d.min(t);
+            }
         }
         d
     }
@@ -861,7 +881,30 @@ impl Stack {
             println!("netd: the router {} does not answer a ping", p.router);
             self.probe = None;
         }
-        let mut resend_mask = self.udp_dns.on_time(now, self.lease.as_ref());
+        // IPv6 SLAAC Router Solicitation, timers, NDP held packets, and DHCPv6.
+        self.ipv6.tick(now);
+        if self.ipv6.poll_rs(now) {
+            self.send_rs();
+        }
+        if self.dhcpv6_next != 0 && now >= self.dhcpv6_next {
+            self.dhcpv6_next = 0;
+            self.send_dhcpv6_solicit();
+        }
+        for k in 0..HELD {
+            let Some(h) = &self.held6[k] else { continue };
+            if now >= h.since + RESOLVE_WAIT {
+                self.held6[k] = None;
+                self.dropped.unresolved += 1;
+            } else if now >= h.asked + SECOND {
+                let hop = h.hop;
+                self.send_ns(hop);
+                if let Some(h) = self.held6[k].as_mut() {
+                    h.asked = now;
+                }
+            }
+        }
+        let ipv6_dns = &self.ipv6.dns[..self.ipv6.dns_count];
+        let mut resend_mask = self.udp_dns.on_time(now, self.lease.as_ref(), ipv6_dns);
         while resend_mask != 0 {
             let slot = resend_mask.trailing_zeros() as usize;
             resend_mask &= resend_mask - 1;
@@ -873,9 +916,12 @@ impl Stack {
     fn send_dns_slot(&mut self, slot: usize) {
         let mut wire = [0u8; silica_inet::dns::MAX_QUERY];
         let Some((server, local_port, q)) = self.udp_dns.dns_pending_target(slot) else { return };
-        let len = q.len();
-        wire[..len].copy_from_slice(q);
-        self.send_udp(server, local_port, silica_inet::dns::PORT, &wire[..len]);
+        let len = q.len().min(wire.len());
+        wire[..len].copy_from_slice(&q[..len]);
+        match server {
+            IpAddr::V4(v4) => self.send_udp(v4, local_port, silica_inet::dns::PORT, &wire[..len]),
+            IpAddr::V6(v6) => self.send_udp_v6(v6, local_port, silica_inet::dns::PORT, &wire[..len]),
+        }
     }
 
     fn dhcp_step(&mut self, now: u64, step: dhcp_client::Step) {
@@ -1274,9 +1320,10 @@ impl Stack {
                 self.dropped.no_slot += 1;
                 return;
             }
+            let Some(m) = self.m.as_ref() else { return };
             let slot = self.free.trailing_zeros() as usize;
             self.free &= !(1 << slot);
-            (0, (BUFFERS as usize + slot) * BUFFER, SENT + slot as u64, &self.m)
+            (0, (BUFFERS as usize + slot) * BUFFER, SENT + slot as u64, m)
         } else {
             let Some(m) = self.bursts.as_ref().filter(|_| self.bursts_free != 0 && len <= BURST) else {
                 self.dropped.no_slot += 1;
@@ -1313,7 +1360,7 @@ impl Stack {
             header_bytes: if cut { start + header as u16 } else { 0 },
         };
         let r = Request { op: Op::Transmit, memory, offset: at as u32, length: length as u32, tag, offload };
-        if self.nic.submit(&r).is_err() {
+        if self.nic.as_mut().is_none_or(|nic| nic.submit(&r).is_err()) {
             if memory == 0 {
                 self.free |= 1 << (tag - SENT);
             } else {
@@ -1329,6 +1376,86 @@ impl Stack {
         let Some(p) = p.get_mut(..packet.len()) else { return };
         p.copy_from_slice(packet);
         self.transmit(ether::HEADER + packet.len());
+    }
+
+    fn frame_out_v6(&mut self, dst: Mac, packet: &[u8]) {
+        let mac = self.mac;
+        let Some(p) = ether::header(&mut self.out, dst, mac, ether::IPV6) else { return };
+        let Some(p) = p.get_mut(..packet.len()) else { return };
+        p.copy_from_slice(packet);
+        self.transmit(ether::HEADER + packet.len());
+    }
+
+    fn send_ip_v6(&mut self, src: Ipv6, dst: Ipv6, next_header: u8, hop_limit: u8, payload: &[u8]) {
+        let mut packet = [0u8; BUFFER];
+        let Some(len) = ipv6::build(&mut packet, src, dst, next_header, hop_limit, payload) else { return };
+        if dst.is_multicast() {
+            self.frame_out_v6(dst.multicast_mac(), &packet[..len]);
+            return;
+        }
+        let Some(hop) = self.ipv6.next_hop(dst) else {
+            self.dropped.unresolved += 1;
+            return;
+        };
+        let now = silica_rt::clock().now();
+        match self.neighbors6.lookup(hop, now) {
+            Some(mac) => self.frame_out_v6(mac, &packet[..len]),
+            None => {
+                let k = self
+                    .held6
+                    .iter()
+                    .position(|h| h.as_ref().is_some_and(|h| h.hop == hop))
+                    .or_else(|| self.held6.iter().position(Option::is_none))
+                    .unwrap_or_else(|| (0..HELD).min_by_key(|&k| self.held6[k].as_ref().map_or(0, |h| h.since)).unwrap_or(0));
+                if self.held6[k].is_some() {
+                    self.dropped.unresolved += 1;
+                }
+                self.held6[k] = Some(Held6 { hop, since: now, asked: now, len, packet });
+                self.send_ns(hop);
+            }
+        }
+    }
+
+    fn send_udp_v6(&mut self, dst: Ipv6, src_port: u16, dst_port: u16, data: &[u8]) {
+        let src = self.ipv6.source_for(dst);
+        let mut seg = [0u8; BUFFER];
+        let Some(n) = udp::build_v6(&mut seg, src, src_port, dst, dst_port, data) else { return };
+        self.send_ip_v6(src, dst, ipv6::UDP, ipv6::DEFAULT_HOP_LIMIT, &seg[..n]);
+    }
+
+    fn send_rs(&mut self) {
+        let src = self.ipv6.link_local;
+        let mut msg = [0u8; 32];
+        if let Some(n) = icmpv6::build_router_solicitation(&mut msg, src, Some(self.mac)) {
+            self.send_ip_v6(src, Ipv6::ALL_ROUTERS_LINK_LOCAL, ipv6::ICMPV6, ipv6::NDP_HOP_LIMIT, &msg[..n]);
+        }
+    }
+
+    fn send_ns(&mut self, target: Ipv6) {
+        let src = self.ipv6.link_local;
+        let dst = target.solicited_node();
+        let mut msg = [0u8; 40];
+        if let Some(n) = icmpv6::build_neighbor_solicitation(&mut msg, src, dst, target, Some(self.mac)) {
+            self.send_ip_v6(src, dst, ipv6::ICMPV6, ipv6::NDP_HOP_LIMIT, &msg[..n]);
+        }
+    }
+
+    fn send_dhcpv6_solicit(&mut self) {
+        let msg_type = if self.ipv6.managed_dhcpv6 { dhcpv6::MSG_SOLICIT } else { dhcpv6::MSG_INFO_REQUEST };
+        let mut body = [0u8; 128];
+        if let Some(n) = dhcpv6::build_solicit(&mut body, msg_type, self.dhcpv6_xid, self.mac, 1) {
+            self.send_udp_v6(Ipv6::ALL_DHCP_RELAY_SERVERS, dhcpv6::CLIENT_PORT, dhcpv6::SERVER_PORT, &body[..n]);
+        }
+    }
+
+    fn learned6(&mut self, ip: Ipv6, mac: Mac) {
+        for k in 0..HELD {
+            if self.held6[k].as_ref().is_some_and(|h| h.hop == ip)
+                && let Some(h) = self.held6[k].take()
+            {
+                self.frame_out_v6(mac, &h.packet[..h.len]);
+            }
+        }
     }
 
     fn neighbour(&mut self, ip: Ipv4, now: u64) -> Option<Mac> {
@@ -1397,6 +1524,10 @@ impl Stack {
                 Ok(p) => self.ip(now, f.src, &p),
                 Err(e) => self.dropped.malformed(e),
             },
+            ether::IPV6 => match ipv6::parse(f.payload) {
+                Ok(p) => self.ip6(now, f.src, &p),
+                Err(e) => self.dropped.malformed(e),
+            },
             _ => self.dropped.not_ours += 1,
         }
     }
@@ -1451,8 +1582,10 @@ impl Stack {
             ipv4::UDP => match udp::parse(p.payload, p.src, p.dst) {
                 Ok(d) if d.dst_port == dhcp::CLIENT_PORT && d.src_port == dhcp::SERVER_PORT => match dhcp::parse(d.data) {
                     Ok(r) => {
-                        let step = self.dhcp.step(now, Some(&r), silica_rt::random::u64());
-                        self.dhcp_step(now, step);
+                        if let Some(dhcp) = self.dhcp.as_mut() {
+                            let step = dhcp.step(now, Some(&r), silica_rt::random::u64());
+                            self.dhcp_step(now, step);
+                        }
                     }
                     Err(e) => self.dropped.malformed(e),
                 },
@@ -1466,16 +1599,32 @@ impl Stack {
                         Err(e) => self.dropped.malformed(e),
                     }
                 }
-                Ok(d) if ours && self.udp_dns.on_udp_rx(p.src, d.src_port, d.dst_port, d.data) => {}
+                Ok(d) if ours => {
+                    let (consumed, follow_up) =
+                        self.udp_dns.on_udp_rx(now, IpAddr::V4(p.src), d.src_port, IpAddr::V4(p.dst), d.dst_port, d.data);
+                    if let Some(slot) = follow_up {
+                        self.send_dns_slot(slot);
+                    }
+                    if !consumed {
+                        self.dropped.not_ours += 1;
+                    }
+                }
                 Ok(_) => self.dropped.not_ours += 1,
                 Err(e) => self.dropped.malformed(e),
             },
             ipv4::TCP if ours => match silica_inet::tcp::parse(p.payload, p.src, p.dst) {
                 Ok(seg) => {
                     let Some(l) = self.lease else { return };
+                    let (consumed, follow_up) = self.udp_dns.on_dns_tcp_segment(now, IpAddr::V4(l.address), IpAddr::V4(p.src), &seg);
+                    if let Some(slot) = follow_up {
+                        self.send_dns_slot(slot);
+                    }
+                    if consumed {
+                        return;
+                    }
                     let mut tcp = self.tcp.take().expect("TCP is in its place between turns");
-                    if let Some(reset) = tcp.segment(now, l.address, p.src, &seg, self) {
-                        tcp.reset(l.address, p.src, &reset, self);
+                    if let Some(reset) = tcp.segment(now, IpAddr::V4(l.address), IpAddr::V4(p.src), &seg, self) {
+                        tcp.reset(IpAddr::V4(l.address), IpAddr::V4(p.src), &reset, self);
                     }
                     self.tcp = Some(tcp);
                     self.reset_answered(p.src, &seg);
@@ -1483,6 +1632,138 @@ impl Stack {
                 Err(e) => self.dropped.malformed(e),
             },
             _ => self.dropped.not_ours += 1,
+        }
+    }
+
+    fn ip6(&mut self, now: u64, from: Mac, p: &ipv6::Packet<'_>) {
+        let ours = self.ipv6.is_mine(p.dst);
+        let mcast = p.dst.is_multicast();
+        if !ours && !mcast {
+            self.dropped.not_ours += 1;
+            return;
+        }
+        match p.next_header {
+            ipv6::ICMPV6 => match icmpv6::parse(p.payload, p.src, p.dst) {
+                Ok(msg) => self.icmp6(now, from, p, &msg),
+                Err(e) => self.dropped.malformed(e),
+            },
+            ipv6::UDP if ours => match udp::parse_v6(p.payload, p.src, p.dst) {
+                Ok(d) if d.dst_port == dhcpv6::CLIENT_PORT && d.src_port == dhcpv6::SERVER_PORT => {
+                    if let Ok(rep) = dhcpv6::parse_reply(d.data, self.dhcpv6_xid, self.mac) {
+                        if rep.msg_type == dhcpv6::MSG_ADVERTISE
+                            && let Some((addr, _)) = rep.addr
+                        {
+                            let mut body = [0u8; 160];
+                            if let Some(n) = dhcpv6::build_request(
+                                &mut body,
+                                self.dhcpv6_xid,
+                                self.mac,
+                                &rep.server_duid[..rep.server_duid_len],
+                                1,
+                                addr,
+                            ) {
+                                self.send_udp_v6(Ipv6::ALL_DHCP_RELAY_SERVERS, dhcpv6::CLIENT_PORT, dhcpv6::SERVER_PORT, &body[..n]);
+                            }
+                        } else if rep.msg_type == dhcpv6::MSG_REPLY {
+                            self.ipv6.apply_dhcpv6(rep.addr, &rep.dns[..rep.dns_count], now);
+                        }
+                    }
+                }
+                Ok(d) => {
+                    let (consumed, follow_up) =
+                        self.udp_dns.on_udp_rx(now, IpAddr::V6(p.src), d.src_port, IpAddr::V6(p.dst), d.dst_port, d.data);
+                    if let Some(slot) = follow_up {
+                        self.send_dns_slot(slot);
+                    }
+                    if !consumed {
+                        self.dropped.not_ours += 1;
+                    }
+                }
+                Err(e) => self.dropped.malformed(e),
+            },
+            ipv6::TCP if ours => match silica_inet::tcp::parse_v6(p.payload, p.src, p.dst) {
+                Ok(seg) => {
+                    let (consumed, follow_up) = self.udp_dns.on_dns_tcp_segment(now, IpAddr::V6(p.dst), IpAddr::V6(p.src), &seg);
+                    if let Some(slot) = follow_up {
+                        self.send_dns_slot(slot);
+                    }
+                    if consumed {
+                        return;
+                    }
+                    let mut tcp = self.tcp.take().expect("TCP is in its place between turns");
+                    if let Some(reset) = tcp.segment(now, IpAddr::V6(p.dst), IpAddr::V6(p.src), &seg, self) {
+                        tcp.reset(IpAddr::V6(p.dst), IpAddr::V6(p.src), &reset, self);
+                    }
+                    self.tcp = Some(tcp);
+                }
+                Err(e) => self.dropped.malformed(e),
+            },
+            _ => self.dropped.not_ours += 1,
+        }
+    }
+
+    fn icmp6(&mut self, now: u64, from: Mac, p: &ipv6::Packet<'_>, msg: &icmpv6::Message<'_>) {
+        match *msg {
+            icmpv6::Message::EchoRequest { id, seq, data } => {
+                let src = if self.ipv6.is_mine(p.dst) { p.dst } else { self.ipv6.source_for(p.src) };
+                let mut reply = [0u8; BUFFER];
+                if let Some(n) = icmpv6::build_echo(&mut reply, src, p.src, true, id, seq, data) {
+                    let mut pkt = [0u8; BUFFER];
+                    if let Some(plen) = ipv6::build(&mut pkt, src, p.src, ipv6::ICMPV6, ipv6::DEFAULT_HOP_LIMIT, &reply[..n]) {
+                        self.frame_out_v6(from, &pkt[..plen]);
+                    }
+                }
+            }
+            icmpv6::Message::NeighborSolicitation { target, src_mac } => {
+                if p.hop_limit != ipv6::NDP_HOP_LIMIT || !self.ipv6.is_mine(target) {
+                    return;
+                }
+                if let Some(mac) = src_mac
+                    && !p.src.is_unspecified()
+                {
+                    self.neighbors6.learn(p.src, mac, now);
+                    self.learned6(p.src, mac);
+                }
+                let dst = if p.src.is_unspecified() { Ipv6::ALL_NODES_LINK_LOCAL } else { p.src };
+                let flags = icmpv6::NA_OVERRIDE | if p.src.is_unspecified() { 0 } else { icmpv6::NA_SOLICITED };
+                let mut na = [0u8; 40];
+                if let Some(n) = icmpv6::build_neighbor_advertisement(&mut na, target, dst, target, flags, Some(self.mac)) {
+                    let dst_mac = if dst.is_multicast() { dst.multicast_mac() } else { from };
+                    let mut pkt = [0u8; BUFFER];
+                    if let Some(plen) = ipv6::build(&mut pkt, target, dst, ipv6::ICMPV6, ipv6::NDP_HOP_LIMIT, &na[..n]) {
+                        self.frame_out_v6(dst_mac, &pkt[..plen]);
+                    }
+                }
+            }
+            icmpv6::Message::NeighborAdvertisement { target, target_mac, .. } => {
+                if p.hop_limit != ipv6::NDP_HOP_LIMIT {
+                    return;
+                }
+                if let Some(mac) = target_mac {
+                    self.neighbors6.learn(target, mac, now);
+                    self.learned6(target, mac);
+                }
+            }
+            icmpv6::Message::RouterAdvertisement(ref ra) => {
+                if p.hop_limit != ipv6::NDP_HOP_LIMIT {
+                    return;
+                }
+                let prev_global = self.ipv6.global;
+                self.ipv6.on_ra(p.src, ra, &mut self.neighbors6, now);
+                if let Some(mac) = ra.src_mac {
+                    self.learned6(p.src, mac);
+                }
+                if self.ipv6.global != prev_global
+                    && let Some(g) = self.ipv6.global
+                {
+                    println!("netd: IPv6 {}/{} (SLAAC), router {}", g, self.ipv6.prefix_len, p.src);
+                }
+                if (self.ipv6.managed_dhcpv6 || self.ipv6.other_dhcpv6) && !self.dhcpv6_sent {
+                    self.dhcpv6_sent = true;
+                    self.dhcpv6_next = now;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1514,7 +1795,7 @@ impl Stack {
                 // segment is one in flight (`Connection::path_mtu`).
                 let (Some((mtu, q)), Some(l), Some(t)) = (icmp::too_big(m), self.lease, self.tcp.as_mut()) else { return };
                 if q.src == l.address {
-                    t.path_mtu(q.src, q.src_port, q.dst, q.dst_port, mtu, q.seq);
+                    t.path_mtu(IpAddr::V4(q.src), q.src_port, IpAddr::V4(q.dst), q.dst_port, mtu, q.seq);
                 }
             }
             _ => {}
@@ -1524,22 +1805,34 @@ impl Stack {
 
 impl tcp::Out for Stack {
     fn room(&self) -> bool {
-        // A connection polled may give a segment to cut: a burst buffer must
-        // be free too, or it waits (dropping it here was TCP's loss to
-        // repair: 64 connections at once took 444 ms, not 37).
-        self.free != 0 && (self.bursts.is_none() || self.bursts_free != 0)
+        self.nic.is_none() || (self.free != 0 && (self.bursts.is_none() || self.bursts_free != 0))
     }
 
-    fn send(&mut self, remote: Ipv4, segment: &[u8], partial: bool, mss: u16) {
-        if partial {
-            self.send_tcp(remote, segment, mss);
-        } else {
-            self.send_ip(remote, ipv4::TCP, segment);
+    fn send(&mut self, local: IpAddr, remote: IpAddr, segment: &[u8], partial: bool, mss: u16) {
+        if self.nic.is_none() {
+            return;
+        }
+        match (local, remote) {
+            (IpAddr::V4(_), IpAddr::V4(r)) => {
+                if partial {
+                    self.send_tcp(r, segment, mss);
+                } else {
+                    self.send_ip(r, ipv4::TCP, segment);
+                }
+            }
+            (IpAddr::V6(l), IpAddr::V6(r)) => {
+                self.send_ip_v6(l, r, ipv6::TCP, ipv6::DEFAULT_HOP_LIMIT, segment);
+            }
+            _ => {}
         }
     }
 
-    fn send_parts(&mut self, now: u64, remote: Ipv4, head: &[u8], p1: &[u8], p2: &[u8], mss: u16) {
-        self.send_tcp_parts(now, remote, head, p1, p2, mss);
+    fn send_parts(&mut self, now: u64, _local: IpAddr, remote: IpAddr, head: &[u8], p1: &[u8], p2: &[u8], mss: u16) {
+        if self.nic.is_some()
+            && let IpAddr::V4(r) = remote
+        {
+            self.send_tcp_parts(now, r, head, p1, p2, mss);
+        }
     }
 }
 
@@ -1567,12 +1860,17 @@ impl Events for Stack {
     }
 
     fn signals(&mut self, signals: u64) {
-        self.nic.signalled(signals);
         let changed = signals & DEVICES_CHANGED != 0;
-        if changed {
-            self.nic.provider_changed();
+        if let Some(nic) = self.nic.as_mut() {
+            nic.signalled(signals);
+            if changed {
+                nic.provider_changed();
+            }
+        } else if changed {
+            self.try_attach_nic();
         }
         if signals & tcp::GONE != 0 {
+            self.delegations.reap_revoked(self.tcp.as_mut(), &mut self.udp_dns);
             self.udp_dns.forget_ended();
         }
         if let Some(t) = self.tcp.as_mut() {
@@ -1583,7 +1881,7 @@ impl Events for Stack {
             t.signalled(signals);
         }
         self.work();
-        if changed && self.nic.away() {
+        if changed && self.nic.as_ref().is_some_and(Interface::away) {
             self.interface_away();
         }
     }
@@ -1689,6 +1987,9 @@ impl proto::Server<Handle> for Stack {
         save_config(self.keep, &config);
         let static_lease = lease_from_config(&config);
         self.config = config;
+        if self.nic.is_none() {
+            return Ok(proto::SetConfigReply {});
+        }
         if let Some(static_lease) = static_lease {
             if prev_addr != Some(static_lease.address) {
                 if let Some(tcp) = self.tcp.as_mut() {
@@ -1696,7 +1997,7 @@ impl proto::Server<Handle> for Stack {
                 }
                 self.udp_dns.address_gone();
             }
-            self.dhcp = Client::resume(self.mac, static_lease, now);
+            self.dhcp = Some(Client::resume(self.mac, static_lease, now));
             self.lease = Some(static_lease);
             self.keep_lease();
             if let Some(r) = static_lease.router {
@@ -1714,11 +2015,89 @@ impl proto::Server<Handle> for Stack {
             if let Some(k) = self.keep {
                 k.write64(0, 0);
             }
-            self.dhcp = Client::new(self.mac, now);
+            self.dhcp = Some(Client::new(self.mac, now));
             self.more = true;
             println!("netd: switched to DHCP");
         }
         Ok(proto::SetConfigReply {})
+    }
+
+    fn delegate(&mut self, scopes: u64, watch: Handle) -> Result<proto::DelegateReply<Handle>, proto::Error> {
+        self.delegations.delegate(self.caller, scopes, watch)
+    }
+
+    fn listen_v2(&mut self, bind: proto::SockAddr, ready: Handle) -> Result<proto::ListenV2Reply, proto::Error> {
+        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.listen_v2(self.caller, bind, ready)
+    }
+
+    fn accept_v2(&mut self, listener: u32, offset: u64, bits: u8, wake: Handle) -> Result<proto::AcceptV2Reply<Handle>, proto::Error> {
+        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.accept_v2(self.caller, listener, offset, bits, wake)
+    }
+
+    fn connect_v2(
+        &mut self,
+        peer: proto::SockAddr,
+        offset: u64,
+        bits: u8,
+        wake: Handle,
+    ) -> Result<proto::ConnectV2Reply<Handle>, proto::Error> {
+        let badge = self.caller;
+        let local_v4 = self.lease.map(|l| l.address);
+        let local_v6 = self
+            .nic
+            .is_some()
+            .then(|| if peer.v6 { self.ipv6.source_for(Ipv6::from_u64_pair(peer.hi, peer.lo)) } else { self.ipv6.link_local });
+        let mut tcp = self.tcp.take().ok_or(proto::Error::NoRoom)?;
+        let result = tcp.connect_v2(badge, local_v4, local_v6, peer, (offset, bits), wake, self);
+        self.tcp = Some(tcp);
+        result
+    }
+
+    fn conn_state(&mut self, connection: u32) -> Result<proto::ConnStateReply, proto::Error> {
+        self.tcp.as_ref().ok_or(proto::Error::NoRoom)?.conn_state(self.caller, connection)
+    }
+
+    fn set_options(&mut self, connection: u32, options: proto::TcpOptions) -> Result<proto::SetOptionsReply, proto::Error> {
+        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.set_options(self.caller, connection, options)
+    }
+
+    fn open_udp_v2(&mut self, bind: proto::SockAddr, ring: Handle, ready: Handle) -> Result<proto::OpenUdpV2Reply<Handle>, proto::Error> {
+        self.udp_dns.open_udp_v2(self.caller, bind, ring, ready)
+    }
+
+    fn inspect_v2(&mut self) -> Result<proto::InspectV2Reply, proto::Error> {
+        if !scope::has(self.caller, scope::TCP_OBSERVE) {
+            return Err(proto::Error::NotGranted);
+        }
+        let (ipv4, ipv4_prefix, ipv4_router) = match self.lease {
+            Some(l) => (l.address.to_u32(), l.prefix, l.router.map_or(0, |r| r.to_u32())),
+            None => (0, 0, 0),
+        };
+        let (ipv6_ll_hi, ipv6_ll_lo) = if self.nic.is_some() { self.ipv6.link_local.to_u64_pair() } else { (0, 0) };
+        let (ipv6_global_hi, ipv6_global_lo) = if self.nic.is_some() { self.ipv6.global.map_or((0, 0), Ipv6::to_u64_pair) } else { (0, 0) };
+        let (ipv6_router_hi, ipv6_router_lo) = if self.nic.is_some() { self.ipv6.router.map_or((0, 0), Ipv6::to_u64_pair) } else { (0, 0) };
+        let rx_dropped =
+            self.dropped.malformed.iter().sum::<u64>() + self.dropped.not_ours + self.dropped.unresolved + self.dropped.no_slot;
+        let (active_conns, time_wait_conns, listeners) = self.tcp.as_ref().map_or((0, 0, 0), tcp::Tcp::stats);
+        Ok(proto::InspectV2Reply {
+            status: proto::NetStatus {
+                ipv4,
+                ipv4_prefix,
+                ipv4_router,
+                ipv6_ll_hi,
+                ipv6_ll_lo,
+                ipv6_global_hi,
+                ipv6_global_lo,
+                ipv6_prefix: self.ipv6.prefix_len,
+                ipv6_router_hi,
+                ipv6_router_lo,
+                rx_dropped,
+                active_conns,
+                time_wait_conns,
+                listeners,
+                udp_sockets: self.udp_dns.udp_socket_count(),
+            },
+        })
     }
 }
 
@@ -1728,15 +2107,17 @@ impl udp_proto::Server<Handle> for Stack {
     }
 
     fn send_to<'a>(&'a mut self, peer: udp_proto::Endpoint, data: &'a [u8]) -> Result<udp_proto::SendToReply, udp_proto::Error> {
-        let (local, local_port, dst) = self.udp_dns.validate_send(self.caller, self.lease.as_ref(), &peer, data.len())?;
-        if dst == local || dst == Ipv4([127, 0, 0, 1]) {
-            self.udp_dns.deliver_to_socket(local, local_port, peer.port, data);
-        } else {
-            if self.free == 0 {
-                return Err(udp_proto::Error::NoRoom);
-            }
-            self.send_udp(dst, local_port, peer.port, data);
+        let dst = IpAddr::V4(Ipv4::from_u32(peer.address));
+        let (ipv6_ll, ipv6_global) = if self.nic.is_some() { (Some(self.ipv6.link_local), self.ipv6.global) } else { (None, None) };
+        let (local, local_port) =
+            self.udp_dns.validate_send_ip(self.caller, self.lease.as_ref(), ipv6_ll, ipv6_global, dst, peer.port, data.len())?;
+        if !dst.is_loopback() && self.nic.is_none() {
+            return Err(udp_proto::Error::NoAddress);
         }
+        if !dst.is_loopback() && self.lease.is_some_and(|l| l.address != Ipv4::from_u32(peer.address)) && self.free == 0 {
+            return Err(udp_proto::Error::NoRoom);
+        }
+        self.dispatch_udp_tx(local, local_port, dst, peer.port, data);
         Ok(udp_proto::SendToReply { sent: data.len() as u32 })
     }
 
@@ -1747,13 +2128,41 @@ impl udp_proto::Server<Handle> for Stack {
     fn close(&mut self) -> Result<udp_proto::CloseReply, udp_proto::Error> {
         self.udp_dns.close_udp(self.caller)
     }
+
+    fn local_addr(&mut self) -> Result<udp_proto::LocalAddrReply, udp_proto::Error> {
+        let (ipv6_ll, ipv6_global) = if self.nic.is_some() { (Some(self.ipv6.link_local), self.ipv6.global) } else { (None, None) };
+        self.udp_dns.local_addr(self.caller, self.lease.as_ref(), ipv6_ll, ipv6_global)
+    }
+
+    fn send_to_v2<'a>(&'a mut self, peer: udp_proto::SockAddr, data: &'a [u8]) -> Result<udp_proto::SendToV2Reply, udp_proto::Error> {
+        let dst = IpAddr::from_wire(peer.v6, peer.hi, peer.lo);
+        let (ipv6_ll, ipv6_global) = if self.nic.is_some() { (Some(self.ipv6.link_local), self.ipv6.global) } else { (None, None) };
+        let (local, local_port) =
+            self.udp_dns.validate_send_ip(self.caller, self.lease.as_ref(), ipv6_ll, ipv6_global, dst, peer.port, data.len())?;
+        if !dst.is_loopback() && self.nic.is_none() {
+            return Err(udp_proto::Error::NoAddress);
+        }
+        if !dst.is_loopback() && self.free == 0 {
+            return Err(udp_proto::Error::NoRoom);
+        }
+        self.dispatch_udp_tx(local, local_port, dst, peer.port, data);
+        Ok(udp_proto::SendToV2Reply { sent: data.len() as u32 })
+    }
+
+    fn recv_from_v2<'a>(&'a mut self) -> Result<udp_proto::RecvFromV2Reply<'a>, udp_proto::Error> {
+        self.udp_dns.recv_from_v2(self.caller)
+    }
 }
 
 impl dns_proto::Server<Handle> for Stack {
     fn query<'a>(&'a mut self, name: &'a str, ready: Handle) -> Result<dns_proto::QueryReply, dns_proto::Error> {
         let now = silica_rt::clock().now();
-        let (query_id, slot) = self.udp_dns.dns_query(self.caller, self.lease.as_ref(), now, name, ready)?;
-        self.send_dns_slot(slot);
+        let ipv6_dns = self.ipv6.dns;
+        let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
+        let (query_id, slot) = self.udp_dns.dns_query(self.caller, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, ready)?;
+        if let Some(slot) = slot {
+            self.send_dns_slot(slot);
+        }
         Ok(dns_proto::QueryReply { query_id })
     }
 
@@ -1763,6 +2172,27 @@ impl dns_proto::Server<Handle> for Stack {
 
     fn cancel(&mut self, query_id: u32) -> Result<dns_proto::CancelReply, dns_proto::Error> {
         self.udp_dns.dns_cancel(self.caller, query_id)
+    }
+
+    fn query_v2<'a>(
+        &'a mut self,
+        name: &'a str,
+        kind: dns_proto::QueryKind,
+        ready: Handle,
+    ) -> Result<dns_proto::QueryV2Reply, dns_proto::Error> {
+        let now = silica_rt::clock().now();
+        let ipv6_dns = self.ipv6.dns;
+        let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
+        let (query_id, slot) =
+            self.udp_dns.dns_query_v2(self.caller, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, kind, ready)?;
+        if let Some(slot) = slot {
+            self.send_dns_slot(slot);
+        }
+        Ok(dns_proto::QueryV2Reply { query_id })
+    }
+
+    fn poll_v2<'a>(&'a mut self, query_id: u32) -> Result<dns_proto::PollV2Reply<'a>, dns_proto::Error> {
+        self.udp_dns.dns_poll_v2(self.caller, query_id)
     }
 }
 
