@@ -38,6 +38,7 @@ use alloc::vec::Vec;
 use silica_proc::{FAULT_BADGE, Grant, Parent, Program, spawn};
 use silica_protocols::fs::directory as dir;
 use silica_protocols::fs::file;
+use silica_protocols::net::tcp as net_tcp;
 use silica_protocols::system::manager;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::{self, Lent, Object};
@@ -50,7 +51,8 @@ silica_rt::main!(main);
 const ROOT: Cap = Cap(slots::FIRST_GRANT);
 const SYSTEM: Cap = Cap(slots::FIRST_GRANT + 1);
 const TCP: Cap = Cap(slots::FIRST_GRANT + 2);
-const IMAGES: [(&str, u64); 2] = [("std", slots::FIRST_GRANT + 3), ("c", slots::FIRST_GRANT + 4)];
+const TCP_LOOPBACK: Cap = Cap(slots::FIRST_GRANT + 3);
+const IMAGES: [(&str, u64); 3] = [("std", slots::FIRST_GRANT + 4), ("c", slots::FIRST_GRANT + 5), ("net", slots::FIRST_GRANT + 4)];
 const SECOND: u64 = 1_000_000_000;
 /// The longest a program may take: it is a test, judged against the
 /// harness's own limit.
@@ -145,10 +147,27 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     // revoked once it says it is ready.
     let theirs = lend(work_cap.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0))?;
     let call = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0);
-    let net = name == "std";
-    let grants = [Grant::lend(theirs.cap(), call), Grant::lend(ro.cap(), call), if net { Grant::lend(TCP, call) } else { Grant::none() }];
+    let mut dns_handle: Option<Handle> = None;
+    let grants = if name == "std" {
+        [Grant::lend(theirs.cap(), call), Grant::lend(ro.cap(), call), Grant::lend(TCP, call), Grant::none()]
+    } else if name == "net" {
+        let mut net_cli = net_tcp::Client::<Channel, Handle>::from(Channel::new(TCP_LOOPBACK));
+        let dns = net_cli.open_dns().map_err(|e| format!("open_dns: {e:?}"))?.resolver;
+        let dns_cap = dns.cap();
+        dns_handle = Some(dns);
+        [Grant::lend(theirs.cap(), call), Grant::lend(ro.cap(), call), Grant::lend(TCP_LOOPBACK, call), Grant::lend(dns_cap, call)]
+    } else {
+        [Grant::lend(theirs.cap(), call), Grant::lend(ro.cap(), call), Grant::none(), Grant::none()]
+    };
+    let net_opts = if name == "std" {
+        " tcp=2"
+    } else if name == "net" {
+        " tcp=2 dns=3"
+    } else {
+        ""
+    };
     // Options are the environment: std reads its threads' stack size there.
-    let options = format!("dirs=work:0,ro:1{} mode={name} arg=phase1-arg RUST_MIN_STACK=262144", if net { " tcp=2" } else { "" });
+    let options = format!("dirs=work:0,ro:1{net_opts} mode={name} arg=phase1-arg RUST_MIN_STACK=262144");
     let sched_extra: Vec<Cap> = (1..silica_rt::thread::sched_count()).filter_map(silica_rt::thread::sched_cap).collect();
     let prog = Program {
         mem_bits: 24,
@@ -160,6 +179,7 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
         ..Program::new(&image, id)
     };
     let child = spawn(parent, &prog).map_err(|e| format!("hosted-{name} did not start: {e:?}"))?;
+    drop(dns_handle);
     println!("hostedcheck: hosted-{name} started");
     let deadline = silica_rt::clock().now() + LIMIT_NS;
     let mut revoked = false;

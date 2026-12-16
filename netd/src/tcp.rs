@@ -51,10 +51,10 @@
 //! What it does not do yet: IPv6, more than one address, and sending from
 //! the program's memory in place (G14).
 
-use silica_inet::Ipv4;
 use silica_inet::tcp::{ACK, Header, Options, RST, SYN, Segment};
 use silica_inet::tcp_conn::{Buffers, Connection, Endpoints, Error as Failure, State};
-use silica_protocols::net::tcp::{self as proto, Endpoint, Error, Reason};
+use silica_inet::{IpAddr, Ipv4, Ipv6};
+use silica_protocols::net::tcp::{self as proto, Endpoint, Error, Reason, SockAddr, TcpOptions};
 use silica_protocols::scope;
 use silica_rt::alloc::collections::BTreeMap;
 use silica_rt::alloc::vec;
@@ -65,6 +65,8 @@ use silica_rt::ring::{Read, STREAM_HEADER, StreamConsumer, StreamProducer};
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{mem, slots};
 
+/// Notification bit for caller-lent UDP TX ring wakeups.
+pub const UDP_TX_BIT: u64 = 1 << 7;
 /// The bit of the stack's notification the kernel signals when a program
 /// that lent the stack memory ends (`cap_notice` on its notifications, `Watched`): its
 /// listeners and connections are let go of at once ([`Tcp::forget_ended`]).
@@ -74,6 +76,9 @@ pub const GONE: u64 = 1 << 8;
 /// their connections.
 pub const FIRST_BIT: u32 = 10;
 const BITS: u32 = 64 - FIRST_BIT;
+/// Bit 39 marks isolated client IDs minted by `silica.net.Tcp::delegate`.
+pub const DELEGATED_ID_BIT: u64 = 1 << 39;
+const OWNER_ID_MASK: u64 = (1u64 << scope::SHIFT) - 1;
 /// The most listeners and programs with memory at once, and the
 /// connections the stack's own memory holds: each has `2 * BUFFER` bytes
 /// of the stack's buffers (16 MiB for all of them, of the 32 MiB the stack
@@ -101,7 +106,10 @@ const BUFFER: usize = 32 << 10;
 /// open windows on many connections cost the stack a bounded amount, and
 /// a connection past the bound keeps the buffer it has.
 const SEND_MOST: usize = 128 << 10;
+const RECV_MOST: usize = 256 << 10;
 const GROWN_MOST: usize = 4 << 20;
+/// Maximum queued loopback segments in one pump turn.
+const MAX_LOOPBACK_QUEUE: usize = 64;
 /// Sizes of a program's memory, and of a connection's block, in bits.
 const MEMORY_BITS: core::ops::RangeInclusive<u8> = 16..=28;
 const BLOCK_BITS: core::ops::RangeInclusive<u8> = 12..=24;
@@ -166,9 +174,41 @@ struct Conn {
 struct Listener {
     id: u32,
     owner: u64,
+    bind: IpAddr,
     port: u16,
     /// The program's notification for the listener, watched as `wake` is.
     ready: Watched,
+}
+
+impl Listener {
+    fn matches(&self, local: IpAddr, dst_port: u16) -> bool {
+        if self.port != dst_port {
+            return false;
+        }
+        match (self.bind, local) {
+            (IpAddr::V4(b), IpAddr::V4(l)) => b == Ipv4::UNSPECIFIED || b == l || (b.is_loopback() && l.is_loopback()),
+            (IpAddr::V6(b), IpAddr::V6(l)) => b.is_unspecified() || b == l,
+            // Dual-stack wildcard `::` also accepts IPv4 connections unless an IPv4 listener matched first.
+            (IpAddr::V6(b), IpAddr::V4(_)) => b.is_unspecified(),
+            _ => false,
+        }
+    }
+}
+
+pub fn sock_to_ip(addr: &SockAddr) -> IpAddr {
+    IpAddr::from_wire(addr.v6, addr.hi, addr.lo)
+}
+
+pub fn ip_to_sock(ip: IpAddr, port: u16) -> SockAddr {
+    let (v6, hi, lo) = ip.to_wire();
+    SockAddr { v6, hi, lo, port }
+}
+
+/// Convert a full caller badge into its stable owner identity (preserving
+/// consumer/owner/delegated bits while stripping mutable scope bits).
+#[inline]
+pub const fn owner_id(badge: u64) -> u64 {
+    badge & OWNER_ID_MASK
 }
 
 /// A capability of a program's that the kernel watches for the stack: it
@@ -203,13 +243,14 @@ impl Watched {
 pub trait Out {
     /// Whether a packet can be sent now (a transmit slot is free).
     fn room(&self) -> bool;
-    /// Send TCP segment `segment` to `remote`. `partial`: its checksum
+    /// Send TCP segment `segment` from `local` to `remote`. `partial`: its checksum
     /// holds only the pseudo-header's sum, for the interface to finish, and
     /// one carrying more than `mss` bytes of data is for it to cut.
-    fn send(&mut self, remote: Ipv4, segment: &[u8], partial: bool, mss: u16);
+    fn send(&mut self, local: IpAddr, remote: IpAddr, segment: &[u8], partial: bool, mss: u16);
     /// Send a partial-checksum TCP segment split into `head` + `p1` + `p2`
     /// directly into a transmit buffer without an intermediate bounce copy.
-    fn send_parts(&mut self, now: u64, remote: Ipv4, head: &[u8], p1: &[u8], p2: &[u8], mss: u16);
+    #[allow(clippy::too_many_arguments)]
+    fn send_parts(&mut self, now: u64, local: IpAddr, remote: IpAddr, head: &[u8], p1: &[u8], p2: &[u8], mss: u16);
 }
 
 pub struct Tcp {
@@ -240,6 +281,8 @@ pub struct Tcp {
     /// Total send-buffer bytes grown past `BUFFER` across all live connections,
     /// maintained incrementally in O(1).
     grown: usize,
+    /// Total receive-buffer bytes grown past `BUFFER` across all live connections.
+    rx_grown: usize,
     /// Cached soonest TCP timer deadline across all connections (recomputed
     /// lazily when `deadline_dirty` is set).
     next_deadline: core::cell::Cell<Option<u64>>,
@@ -316,10 +359,10 @@ fn streams_in(memory: &Mmio, offset: u64, bits: u8) -> Option<(StreamProducer, S
 }
 
 /// A connection's place in the index: its local and remote address and port.
-type Key = (u32, u16, u32, u16);
+type Key = (IpAddr, u16, IpAddr, u16);
 
 fn key(e: &Endpoints) -> Key {
-    (e.local.to_u32(), e.local_port, e.remote.to_u32(), e.remote_port)
+    (e.local, e.local_port, e.remote, e.remote_port)
 }
 
 /// A connection's two buffers, or `None` when the stack has no memory for
@@ -333,6 +376,12 @@ fn buffers() -> Option<Buffers<Vec<u8>>> {
 fn may_grow(tcp: &Connection<Vec<u8>>, grown: usize) -> bool {
     let capacity = tcp.send_capacity();
     tcp.buffer_limited() && capacity < SEND_MOST && grown + capacity <= GROWN_MOST
+}
+
+/// Whether a connection's receive buffer may double now (`RECV_MOST`, high-BDP WAN).
+fn may_grow_rx(tcp: &Connection<Vec<u8>>, rx_grown: usize) -> bool {
+    let capacity = tcp.receive_capacity();
+    tcp.receive_buffer_limited() && capacity < RECV_MOST && rx_grown + capacity <= GROWN_MOST
 }
 
 fn buffer(bytes: usize) -> Option<Vec<u8>> {
@@ -374,9 +423,26 @@ impl Tcp {
             scratch: vec![0; 16 << 10],
             segment: vec![0; segment],
             grown: 0,
+            rx_grown: 0,
             next_deadline: core::cell::Cell::new(None),
             deadline_dirty: core::cell::Cell::new(false),
         }
+    }
+
+    pub fn set_offloads(&mut self, mtu: u16, checksum_offload: bool, most_payload: u32) {
+        self.mtu = mtu;
+        self.checksum_offload = checksum_offload;
+        self.most_payload = most_payload;
+        let want = 60 + (most_payload as usize).max(usize::from(mtu));
+        if self.segment.len() < want {
+            self.segment.resize(want, 0);
+        }
+    }
+
+    pub fn set_records(&mut self, records: Option<Mmio>) {
+        let slots = records.as_ref().map_or(0, |r| r.len() / RECORD);
+        self.records = records;
+        self.recorded = vec![false; slots];
     }
 
     /// Connections of program `owner` that hold a place: all but those in
@@ -431,8 +497,12 @@ impl Tcp {
         // A reset still to send keeps is_closed() false. Send it before
         // giving back the slot so the arriving connection can use it now.
         c.tcp.abort();
-        if let Some(n) = c.tcp.poll(silica_rt::clock().now(), &mut self.segment) {
-            out.send(c.tcp.endpoints().remote, &self.segment[..n], self.checksum_offload, c.tcp.mss() as u16);
+        let ends = c.tcp.endpoints();
+        if let Some(n) = c.tcp.poll(silica_rt::clock().now(), &mut self.segment)
+            && !ends.remote.is_loopback()
+        {
+            let partial = self.checksum_offload && !ends.is_v6();
+            out.send(ends.local, ends.remote, &self.segment[..n], partial, c.tcp.mss() as u16);
         }
         self.drop_conn(i);
         true
@@ -441,6 +511,7 @@ impl Tcp {
     /// Forget connection `i` (closed, or never to be), and its record.
     fn drop_conn(&mut self, i: usize) {
         self.grown = self.grown.saturating_sub(self.conns[i].tcp.send_capacity().saturating_sub(BUFFER));
+        self.rx_grown = self.rx_grown.saturating_sub(self.conns[i].tcp.receive_capacity().saturating_sub(BUFFER));
         if let (Some(r), Some(records)) = (self.conns[i].record, self.records.as_ref()) {
             records.write32(r * RECORD, 0);
             self.recorded[r] = false;
@@ -457,17 +528,22 @@ impl Tcp {
     /// Add connection `c` to the table and its index.
     fn add_conn(&mut self, c: Conn) {
         self.grown += c.tcp.send_capacity().saturating_sub(BUFFER);
+        self.rx_grown += c.tcp.receive_capacity().saturating_sub(BUFFER);
         self.index.insert(key(&c.tcp.endpoints()), self.conns.len());
         self.conns.push(c);
         self.deadline_dirty.set(true);
     }
 
-    /// A record for a new connection `c`, if one is free.
+    /// A record for a new connection `c`, if one is free (IPv4 non-loopback).
     fn record(&mut self, c: &Connection<Vec<u8>>) -> Option<usize> {
+        let e = c.endpoints();
+        let IpAddr::V4(remote_v4) = e.remote else { return None };
+        if remote_v4.is_loopback() {
+            return None;
+        }
         let r = self.records.as_ref()?;
         let i = self.recorded.iter().position(|u| !u)?;
         self.recorded[i] = true;
-        let e = c.endpoints();
         let at = i * RECORD;
         // The peer's address last: a stack that ends half way leaves no
         // half a record.
@@ -475,7 +551,7 @@ impl Tcp {
         r.write32(at + 4, e.remote_port as u32 | (e.local_port as u32) << 16);
         r.write32(at + 8, c.sent_to());
         r.write32(at + 12, c.received_to());
-        r.write32(at, e.remote.to_u32());
+        r.write32(at, remote_v4.to_u32());
         Some(i)
     }
 
@@ -492,7 +568,7 @@ impl Tcp {
     /// A segment for `local`, from `remote`: given to its connection, or
     /// a new one a listener takes. Returns the reset to answer with when
     /// nothing takes it.
-    pub fn segment(&mut self, now: u64, local: Ipv4, remote: Ipv4, s: &Segment<'_>, out: &mut dyn Out) -> Option<Header> {
+    pub fn segment(&mut self, now: u64, local: IpAddr, remote: IpAddr, s: &Segment<'_>, out: &mut dyn Out) -> Option<Header> {
         let h = &s.header;
         let ends = Endpoints { local, local_port: h.dst_port, remote, remote_port: h.src_port };
         if let Some(&i) = self.index.get(&key(&ends)) {
@@ -505,31 +581,22 @@ impl Tcp {
         if s.has(SYN)
             && !s.has(ACK)
             && !s.has(RST)
-            && let Some(l) = self.listeners.iter().find(|l| l.port == h.dst_port)
+            && let Some(l) = self
+                .listeners
+                .iter()
+                .find(|l| l.bind.is_v6() == local.is_v6() && l.matches(local, h.dst_port))
+                .or_else(|| self.listeners.iter().find(|l| l.matches(local, h.dst_port)))
         {
             let (lid, owner) = (l.id, l.owner);
-            // What waits to be accepted is its program's, paid for by the
-            // memory it lent, as its connections are: no number of its own
-            // (before, a backlog the program named, which the remote
-            // service set to eight, and a burst of ten handshakes, nine
-            // strangers' and an owner's, lost two places to it, on a hosted
-            // runner, 2026-11-26). A handshake that never finishes (a SYN
-            // from an address that never answers: spoofed) holds its place
-            // and 64 KiB until its SYN-ACKs give up, minutes later; a real
-            // one finishes within a round trip. So a listener whose program
-            // has every connection it pays for gives the place of its own
-            // oldest unfinished handshake to this one: a flood of spoofed
-            // SYNs does not shut it to the peers that answer, and costs no
-            // other listener anything (before, the machine kept 64
-            // unfinished handshakes between all listeners, and a flood on
-            // one evicted another's). The one evicted is told, by a reset,
-            // rather than left to wait for SYN-ACKs that never come.
             if self.make_room(owner, Some(lid), out)
                 && let Some(buffers) = buffers()
             {
                 let r = silica_rt::random::u64();
                 let mut tcp = Connection::accept(ends, s, r as u32, (r >> 32) as u32, self.mtu, buffers);
-                tcp.set_offloads(self.checksum_offload, self.most_payload);
+                tcp.set_min_rcv_scale(2);
+                if !ends.remote.is_loopback() && !ends.is_v6() {
+                    tcp.set_offloads(self.checksum_offload, self.most_payload);
+                }
                 let id = self.number();
                 let record = self.record(&tcp);
                 self.add_conn(Conn {
@@ -553,7 +620,7 @@ impl Tcp {
     /// `remote`:`remote_port` carries at most `mtu` bytes, quoting the
     /// segment that began at `seq` (`Connection::path_mtu` decides whether
     /// to believe it). Whether that connection's segments got smaller.
-    pub fn path_mtu(&mut self, local: Ipv4, local_port: u16, remote: Ipv4, remote_port: u16, mtu: u16, seq: u32) -> bool {
+    pub fn path_mtu(&mut self, local: IpAddr, local_port: u16, remote: IpAddr, remote_port: u16, mtu: u16, seq: u32) -> bool {
         let ends = Endpoints { local, local_port, remote, remote_port };
         let Some(&i) = self.index.get(&key(&ends)) else { return false };
         let c = &mut self.conns[i];
@@ -616,6 +683,8 @@ impl Tcp {
         let mut more = false;
         let mut any_due = false;
         let mut grown = self.grown;
+        let mut rx_grown = self.rx_grown;
+        let mut loopback_pkts: Vec<(IpAddr, IpAddr, Vec<u8>)> = Vec::new();
         let (scratch, segment) = (&mut self.scratch, &mut self.segment);
         // Each pass starts at the next connection: one with much to send
         // near the front does not take the interface's room from the rest
@@ -631,6 +700,15 @@ impl Tcp {
             any_due = true;
             c.due = false;
             if let Some(s) = c.streams.as_mut() {
+                // Dynamic high-BDP TCP RX buffer scaling (up to RECV_MOST = 256 KiB).
+                if may_grow_rx(&c.tcp, rx_grown) {
+                    let capacity = c.tcp.receive_capacity();
+                    if let Some(bytes) = buffer(2 * capacity)
+                        && c.tcp.grow_receive_buffer(bytes)
+                    {
+                        rx_grown += capacity;
+                    }
+                }
                 // The program's bytes to TCP.
                 let mut took = false;
                 // Bytes put in the program's receive stream, or its end.
@@ -726,48 +804,81 @@ impl Tcp {
                 }
             }
             // Its segments, while there is room for them.
-            let remote = c.tcp.endpoints().remote;
-            if self.checksum_offload {
+            let ends = c.tcp.endpoints();
+            if ends.remote.is_loopback() {
+                while loopback_pkts.len() < MAX_LOOPBACK_QUEUE {
+                    match c.tcp.poll(now, segment) {
+                        Some(n) => {
+                            let mut copy = Vec::new();
+                            if copy.try_reserve_exact(n).is_ok() {
+                                copy.extend_from_slice(&segment[..n]);
+                                loopback_pkts.push((ends.local, ends.remote, copy));
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                if loopback_pkts.len() >= MAX_LOOPBACK_QUEUE {
+                    more = true;
+                    c.due = true;
+                }
+            } else if self.checksum_offload && !ends.is_v6() {
                 let max_len = segment.len();
                 let mut head = [0u8; 60];
                 while out.room() {
                     let mss = c.tcp.mss() as u16;
                     match c.tcp.poll_partial(now, &mut head, max_len) {
-                        Some((hl, p1, p2)) => out.send_parts(now, remote, &head[..hl], p1, p2, mss),
+                        Some((hl, p1, p2)) => out.send_parts(now, ends.local, ends.remote, &head[..hl], p1, p2, mss),
                         None => break,
                     }
+                }
+                if !out.room() {
+                    more = true;
+                    c.due = true;
                 }
             } else {
                 while out.room() {
                     match c.tcp.poll(now, segment) {
-                        Some(n) => out.send(remote, &segment[..n], false, c.tcp.mss() as u16),
+                        Some(n) => out.send(ends.local, ends.remote, &segment[..n], false, c.tcp.mss() as u16),
                         None => break,
                     }
                 }
-            }
-            if !out.room() {
-                // What it could not send waits for the next pass.
-                more = true;
-                c.due = true;
+                if !out.room() {
+                    more = true;
+                    c.due = true;
+                }
             }
             // How far each side has sent, for a reset of it by the next stack.
             if let (Some(i), Some(r)) = (c.record, self.records.as_ref()) {
                 r.write32(i * RECORD + 8, c.tcp.sent_to());
                 r.write32(i * RECORD + 12, c.tcp.received_to());
             }
-            // In TIME-WAIT nothing more is sent or read: a connection's
-            // buffers go now, not a minute later when it ends
-            // (`Connection::shed`), unless its program has still to read
-            // what arrived. (A connection gets there, and its program
-            // reads the rest, only by what makes it due.)
             if c.released || c.tcp.readable() == 0 {
-                let before = c.tcp.send_capacity().saturating_sub(BUFFER);
+                let before_tx = c.tcp.send_capacity().saturating_sub(BUFFER);
+                let before_rx = c.tcp.receive_capacity().saturating_sub(BUFFER);
                 let _ = c.tcp.shed();
-                let after = c.tcp.send_capacity().saturating_sub(BUFFER);
-                grown = grown.saturating_sub(before - after);
+                let after_tx = c.tcp.send_capacity().saturating_sub(BUFFER);
+                let after_rx = c.tcp.receive_capacity().saturating_sub(BUFFER);
+                grown = grown.saturating_sub(before_tx - after_tx);
+                rx_grown = rx_grown.saturating_sub(before_rx - after_rx);
             }
         }
         self.grown = grown;
+        self.rx_grown = rx_grown;
+        // Deliver queued in-memory loopback segments (works completely offline without a NIC!).
+        for (src, dst, raw) in loopback_pkts {
+            if let Ok(seg) = silica_inet::tcp::parse_ip(&raw, src, dst) {
+                if let Some(rst) = self.segment(now, dst, src, &seg, out) {
+                    let mut rst_buf = [0u8; 64];
+                    if let Some(rn) = silica_inet::tcp::build_ip(&mut rst_buf, dst, src, &rst, &Options::default(), &[])
+                        && let Ok(rseg) = silica_inet::tcp::parse_ip(&rst_buf[..rn], dst, src)
+                    {
+                        let _ = self.segment(now, src, dst, &rseg, out);
+                    }
+                }
+                more = true;
+            }
+        }
         if any_due {
             self.deadline_dirty.set(true);
         }
@@ -820,7 +931,8 @@ impl Tcp {
     }
 
     fn client(&self, badge: u64) -> Option<&Client> {
-        self.clients.iter().find(|c| c.badge == badge)
+        let owner = owner_id(badge);
+        self.clients.iter().find(|c| c.badge == owner)
     }
 
     /// A program's notification capability, for its connection `id` to
@@ -841,13 +953,14 @@ impl Tcp {
 
     /// The block a program names for a connection, checked, as streams.
     fn block(&self, badge: u64, offset: u64, bits: u8) -> Result<(StreamProducer, StreamConsumer), Error> {
-        let client = self.client(badge).ok_or(Error::BadMemory)?;
+        let owner = owner_id(badge);
+        let client = self.client(owner).ok_or(Error::BadMemory)?;
         if !BLOCK_BITS.contains(&bits) || !offset.is_multiple_of(1 << bits) {
             return Err(Error::BadMemory);
         }
         // An offset at the top of the range would wrap past it.
         let end = offset.checked_add(1 << bits).ok_or(Error::BadMemory)?;
-        let overlaps = self.conns.iter().filter(|c| c.owner == badge).filter_map(|c| c.streams.as_ref()).any(|s| {
+        let overlaps = self.conns.iter().filter(|c| c.owner == owner).filter_map(|c| c.streams.as_ref()).any(|s| {
             let (start, stop) = (s.offset, s.offset + (1 << s.bits));
             offset < stop && start < end
         });
@@ -870,8 +983,9 @@ impl Tcp {
     /// memory holds, never taken by a later lender; a program that lends
     /// when none are left is refused, and told so (`no_room`).
     pub fn add_memory(&mut self, badge: u64, memory: Handle) -> Result<proto::AddMemoryReply, Error> {
-        if self.client(badge).is_some() {
-            self.forget(badge);
+        let owner = owner_id(badge);
+        if self.client(owner).is_some() {
+            self.forget(owner);
         }
         if self.clients.len() >= CLIENTS {
             return Err(Error::BadMemory);
@@ -889,16 +1003,10 @@ impl Tcp {
             );
             return Err(Error::NoRoom);
         }
-        self.clients.push(Client { badge, memory: region, frame: memory, most });
+        self.clients.push(Client { badge: owner, memory: region, frame: memory, most });
         Ok(proto::AddMemoryReply {})
     }
 
-    /// Let go of the programs that ended (or took back the memory they
-    /// lent): the kernel signalled [`GONE`] when a notification of one went,
-    /// and a program that ended has its memory's capability gone from its
-    /// slot too. (A program that never listened nor connected has nothing
-    /// watched; it is found here at the next [`GONE`], or let go of when its
-    /// service lends memory again.)
     pub fn forget_ended(&mut self) {
         let gone: Vec<u64> = self
             .clients
@@ -906,20 +1014,21 @@ impl Tcp {
             .filter(|c| !matches!(sys::inspect_slot(slots::SPACE, c.frame.cap().0), Ok(Some(_))))
             .map(|c| c.badge)
             .collect();
-        for badge in gone {
-            self.forget(badge);
+        for owner in gone {
+            self.forget(owner);
         }
     }
 
-    /// Let go of everything the program behind `badge` had: its listeners
+    /// Let go of everything the program behind `owner` had: its listeners
     /// (their ports free for any program), its connections (reset: no
     /// program reads them any more), and its memory.
-    fn forget(&mut self, badge: u64) {
-        let listeners: Vec<u32> = self.listeners.iter().filter(|l| l.owner == badge).map(|l| l.id).collect();
-        self.listeners.retain(|l| l.owner != badge);
+    pub fn forget(&mut self, badge_or_owner: u64) {
+        let owner = owner_id(badge_or_owner);
+        let listeners: Vec<u32> = self.listeners.iter().filter(|l| l.owner == owner).map(|l| l.id).collect();
+        self.listeners.retain(|l| l.owner != owner);
         for c in self.conns.iter_mut() {
             let waiting = c.listener.is_some_and(|l| listeners.contains(&l));
-            if !(c.owner == badge || waiting) {
+            if !(c.owner == owner || waiting) {
                 continue;
             }
             if !c.released {
@@ -928,25 +1037,53 @@ impl Tcp {
                 c.due = true;
                 c.streams = None;
             } else if !c.tcp.is_closed() && c.tcp.state() != State::TimeWait {
-                // One it had let go of that TCP was not done with: it was
-                // its program's to pay for, and ends with it (before, it
-                // outlived its program for as long as its peer liked).
                 c.tcp.abort();
                 c.due = true;
             }
         }
-        self.clients.retain(|c| c.badge != badge);
+        self.clients.retain(|c| c.badge != owner);
         self.deadline_dirty.set(true);
     }
 
     pub fn listen(&mut self, badge: u64, ready: Handle) -> Result<proto::ListenGrantedReply, Error> {
-        // The port is the one the caller's capability carries, never one it
-        // names or claims first (before: any holder could take any port, the
-        // remote service's included, while that service started again). The
-        // service manager gives a port to one declaration only, so `in_use`
-        // is this caller listening on it already.
         let port = scope::tcp_listen(badge).ok_or(Error::NotGranted)?;
-        if self.listeners.iter().any(|l| l.port == port) {
+        let rep = self.listen_v2(badge, ip_to_sock(IpAddr::V4(Ipv4::UNSPECIFIED), port), ready)?;
+        Ok(proto::ListenGrantedReply { listener: rep.listener, port: rep.local.port })
+    }
+
+    pub fn listen_v2(&mut self, badge: u64, bind: SockAddr, ready: Handle) -> Result<proto::ListenV2Reply, Error> {
+        let owner = owner_id(badge);
+        let bind_ip = sock_to_ip(&bind);
+        let is_lb = bind_ip.is_loopback();
+        let port = if is_lb {
+            if scope::tcp_loopback_listen(badge) {
+                if bind.port != 0 {
+                    bind.port
+                } else {
+                    let span = (EPHEMERAL.end - EPHEMERAL.start) as u32;
+                    let start = silica_rt::random::u64() as u32 % span;
+                    (0..span)
+                        .map(|k| EPHEMERAL.start + ((start + k) % span) as u16)
+                        .find(|p| !self.listeners.iter().any(|l| l.port == *p && l.bind.is_v6() == bind_ip.is_v6()))
+                        .ok_or(Error::NoRoom)?
+                }
+            } else if let Some(granted) = scope::tcp_listen(badge) {
+                if bind.port != 0 && bind.port != granted {
+                    return Err(Error::NotGranted);
+                }
+                granted
+            } else {
+                return Err(Error::NotGranted);
+            }
+        } else {
+            let granted = scope::tcp_listen(badge).ok_or(Error::NotGranted)?;
+            if bind.port != 0 && bind.port != granted {
+                return Err(Error::NotGranted);
+            }
+            granted
+        };
+        // Conflict check: same port & overlapping bind family/scope.
+        if self.listeners.iter().any(|l| l.port == port && (l.bind == bind_ip || l.bind.is_unspecified() || bind_ip.is_unspecified())) {
             return Err(Error::InUse);
         }
         if self.listeners.len() >= LISTENERS {
@@ -954,52 +1091,99 @@ impl Tcp {
         }
         let id = self.number();
         let ready = Watched::new(ready, self.note)?;
-        self.listeners.push(Listener { id, owner: badge, port, ready });
-        Ok(proto::ListenGrantedReply { listener: id, port })
+        self.listeners.push(Listener { id, owner, bind: bind_ip, port, ready });
+        Ok(proto::ListenV2Reply { listener: id, local: ip_to_sock(bind_ip, port) })
     }
 
     pub fn accept(&mut self, badge: u64, listener: u32, offset: u64, bits: u8, wake: Handle) -> Result<proto::AcceptReply<Handle>, Error> {
-        if !self.listeners.iter().any(|l| l.id == listener && l.owner == badge) {
+        let rep = self.accept_v2(badge, listener, offset, bits, wake)?;
+        let peer_v4 = match sock_to_ip(&rep.peer) {
+            IpAddr::V4(v4) => v4.to_u32(),
+            IpAddr::V6(_) => 0,
+        };
+        Ok(proto::AcceptReply {
+            connection: rep.connection,
+            peer: Endpoint { address: peer_v4, port: rep.peer.port },
+            requests: rep.requests,
+        })
+    }
+
+    pub fn accept_v2(
+        &mut self,
+        badge: u64,
+        listener: u32,
+        offset: u64,
+        bits: u8,
+        wake: Handle,
+    ) -> Result<proto::AcceptV2Reply<Handle>, Error> {
+        let owner = owner_id(badge);
+        if !self.listeners.iter().any(|l| l.id == listener && l.owner == owner) {
             return Err(Error::NoSuch);
         }
         let i =
             self.conns.iter().position(|c| c.listener == Some(listener) && c.announced && c.streams.is_none()).ok_or(Error::WouldBlock)?;
-        let (rx, tx) = self.block(badge, offset, bits)?;
+        let (rx, tx) = self.block(owner, offset, bits)?;
         let id = self.conns[i].id;
         let requests = self.requests(id)?;
         let wake = Watched::new(wake, self.note)?;
         let c = &mut self.conns[i];
         c.listener = None;
         c.due = true;
-        c.owner = badge;
+        c.owner = owner;
         c.streams = Some(Streams { rx, tx, wake, offset, bits, rx_closed: false, tx_closed: false });
-        let remote = c.tcp.endpoints();
-        Ok(proto::AcceptReply { connection: id, peer: Endpoint { address: remote.remote.to_u32(), port: remote.remote_port }, requests })
+        let ends = c.tcp.endpoints();
+        Ok(proto::AcceptV2Reply {
+            connection: id,
+            local: ip_to_sock(ends.local, ends.local_port),
+            peer: ip_to_sock(ends.remote, ends.remote_port),
+            requests,
+        })
     }
 
     pub fn connect(
         &mut self,
         badge: u64,
-        local: Option<Ipv4>,
+        local_v4: Option<Ipv4>,
         peer: Endpoint,
         (offset, bits): (u64, u8),
         wake: Handle,
         out: &mut dyn Out,
     ) -> Result<proto::ConnectReply<Handle>, Error> {
-        // Any peer with `connect`, else only the port `connect=<port>` names.
-        if !scope::tcp_connect(badge, peer.port) {
-            return Err(Error::NotGranted);
-        }
-        let local = local.ok_or(Error::NoAddress)?;
-        if peer.port == 0 || peer.address == 0 {
+        let sock = ip_to_sock(IpAddr::V4(Ipv4::from_u32(peer.address)), peer.port);
+        let rep = self.connect_v2(badge, local_v4, None, sock, (offset, bits), wake, out)?;
+        Ok(proto::ConnectReply { connection: rep.connection, requests: rep.requests })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_v2(
+        &mut self,
+        badge: u64,
+        local_v4: Option<Ipv4>,
+        local_v6: Option<Ipv6>,
+        peer: SockAddr,
+        (offset, bits): (u64, u8),
+        wake: Handle,
+        out: &mut dyn Out,
+    ) -> Result<proto::ConnectV2Reply<Handle>, Error> {
+        let owner = owner_id(badge);
+        let remote = sock_to_ip(&peer);
+        if peer.port == 0 || remote.is_unspecified() {
             return Err(Error::BadArgument);
         }
-        if !self.make_room(badge, None, out) {
+        let permitted = scope::tcp_connect(badge, peer.port) || (remote.is_loopback() && scope::tcp_loopback_listen(badge));
+        if !permitted {
+            return Err(Error::NotGranted);
+        }
+        let local = match remote {
+            IpAddr::V4(r) if r.is_loopback() => IpAddr::V4(r),
+            IpAddr::V6(r) if r.is_loopback() => IpAddr::V6(Ipv6::LOOPBACK),
+            IpAddr::V4(_) => IpAddr::V4(local_v4.ok_or(Error::NoAddress)?),
+            IpAddr::V6(_) => IpAddr::V6(local_v6.ok_or(Error::NoAddress)?),
+        };
+        if !self.make_room(owner, None, out) {
             return Err(Error::NoRoom);
         }
-        let (rx, tx) = self.block(badge, offset, bits)?;
-        let remote = Ipv4::from_u32(peer.address);
-        // A local port no connection to the same peer uses, from a random start.
+        let (rx, tx) = self.block(owner, offset, bits)?;
         let span = (EPHEMERAL.end - EPHEMERAL.start) as u32;
         let start = silica_rt::random::u64() as u32 % span;
         let port = (0..span)
@@ -1010,28 +1194,56 @@ impl Tcp {
         let buffers = buffers().ok_or(Error::NoRoom)?;
         let r = silica_rt::random::u64();
         let mut tcp = Connection::connect(ends, r as u32, (r >> 32) as u32, self.mtu, buffers);
-        tcp.set_offloads(self.checksum_offload, self.most_payload);
+        tcp.set_min_rcv_scale(2);
+        if !remote.is_loopback() && !ends.is_v6() {
+            tcp.set_offloads(self.checksum_offload, self.most_payload);
+        }
         let id = self.number();
         let requests = self.requests(id)?;
         let wake = Watched::new(wake, self.note)?;
         let streams = Streams { rx, tx, wake, offset, bits, rx_closed: false, tx_closed: false };
         let record = self.record(&tcp);
-        self.add_conn(Conn {
-            id,
-            record,
-            owner: badge,
-            tcp,
-            streams: Some(streams),
-            listener: None,
-            announced: true,
-            released: false,
-            due: true,
-        });
-        Ok(proto::ConnectReply { connection: id, requests })
+        self.add_conn(Conn { id, record, owner, tcp, streams: Some(streams), listener: None, announced: true, released: false, due: true });
+        Ok(proto::ConnectV2Reply { connection: id, local: ip_to_sock(local, port), requests })
+    }
+
+    pub fn conn_state(&self, badge: u64, connection: u32) -> Result<proto::ConnStateReply, Error> {
+        let owner = owner_id(badge);
+        let c = self.conns.iter().find(|c| c.id == connection && c.owner == owner && !c.released).ok_or(Error::NoSuch)?;
+        let ends = c.tcp.endpoints();
+        let established = matches!(
+            c.tcp.state(),
+            State::Established | State::CloseWait | State::FinWait1 | State::FinWait2 | State::Closing | State::LastAck
+        );
+        let last_error = c.tcp.error().map_or(0, |e| reason(Some(e)));
+        Ok(proto::ConnStateReply {
+            established,
+            local: ip_to_sock(ends.local, ends.local_port),
+            peer: ip_to_sock(ends.remote, ends.remote_port),
+            last_error,
+        })
+    }
+
+    pub fn set_options(&mut self, badge: u64, connection: u32, options: TcpOptions) -> Result<proto::SetOptionsReply, Error> {
+        let owner = owner_id(badge);
+        let c = self.conns.iter_mut().find(|c| c.id == connection && c.owner == owner && !c.released).ok_or(Error::NoSuch)?;
+        let now = silica_rt::clock().now();
+        if options.keepalive {
+            let idle = u64::from(options.keepidle_s.max(1)) * 1_000_000_000;
+            let intvl = u64::from(options.keepintvl_s.max(1)) * 1_000_000_000;
+            let cnt = options.keepcnt.clamp(1, 32) as u8;
+            c.tcp.set_keepalive(idle, intvl, cnt, now);
+        } else {
+            c.tcp.set_keepalive(0, 1_000_000_000, 1, now);
+        }
+        c.due = true;
+        self.deadline_dirty.set(true);
+        Ok(proto::SetOptionsReply {})
     }
 
     pub fn close(&mut self, badge: u64, connection: u32) -> Result<proto::CloseReply, Error> {
-        let c = self.conns.iter_mut().find(|c| c.id == connection && c.owner == badge && !c.released).ok_or(Error::NoSuch)?;
+        let owner = owner_id(badge);
+        let c = self.conns.iter_mut().find(|c| c.id == connection && c.owner == owner && !c.released).ok_or(Error::NoSuch)?;
         // What the program wrote and has not been taken yet is taken now:
         // a program that finishes and closes at once must not lose its last
         // bytes (httpd did, under a small window: the interop suite). What
@@ -1091,7 +1303,8 @@ impl Tcp {
     /// Reset a connection now and let go of it, whatever it had still to
     /// send (`reset`): one its program closed and will not wait for.
     pub fn reset_conn(&mut self, badge: u64, connection: u32) -> Result<proto::ResetReply, Error> {
-        let c = self.conns.iter_mut().find(|c| c.id == connection && c.owner == badge && !c.released).ok_or(Error::NoSuch)?;
+        let owner = owner_id(badge);
+        let c = self.conns.iter_mut().find(|c| c.id == connection && c.owner == owner && !c.released).ok_or(Error::NoSuch)?;
         c.tcp.abort();
         c.released = true;
         c.due = true;
@@ -1100,20 +1313,22 @@ impl Tcp {
         Ok(proto::ResetReply {})
     }
 
-    /// The machine's address went (its lease ended): every connection on it
-    /// ends now, its program told at once, rather than lingering until its
-    /// retransmissions give up some ten minutes later, holding its place
-    /// and buffers, its segments dropped or sent with the wrong checksum.
+    /// The machine's non-loopback IPv4 address went (its lease ended): abort
+    /// non-loopback IPv4 connections immediately while preserving loopback and IPv6.
     pub fn address_gone(&mut self) {
         for c in self.conns.iter_mut().filter(|c| !c.tcp.is_closed()) {
-            c.tcp.abort();
-            c.due = true;
+            let e = c.tcp.endpoints();
+            if !e.is_v6() && !e.remote.is_loopback() {
+                c.tcp.abort();
+                c.due = true;
+            }
         }
         self.deadline_dirty.set(true);
     }
 
     pub fn unlisten(&mut self, badge: u64, listener: u32) -> Result<proto::UnlistenReply, Error> {
-        let at = self.listeners.iter().position(|l| l.id == listener && l.owner == badge).ok_or(Error::NoSuch)?;
+        let owner = owner_id(badge);
+        let at = self.listeners.iter().position(|l| l.id == listener && l.owner == owner).ok_or(Error::NoSuch)?;
         self.listeners.remove(at);
         for c in self.conns.iter_mut().filter(|c| c.listener == Some(listener)) {
             c.tcp.abort();
@@ -1140,13 +1355,13 @@ impl Tcp {
 
     /// A segment of `segment`, from `local` to `remote`: the reset that
     /// answers one nothing took.
-    pub fn reset(&mut self, local: Ipv4, remote: Ipv4, h: &Header, out: &mut dyn Out) {
+    pub fn reset(&mut self, local: IpAddr, remote: IpAddr, h: &Header, out: &mut dyn Out) {
         if !out.room() {
             return;
         }
-        if let Some(n) = silica_inet::tcp::build(&mut self.segment, local, remote, h, &Options::default(), &[]) {
+        if let Some(n) = silica_inet::tcp::build_ip(&mut self.segment, local, remote, h, &Options::default(), &[]) {
             let seg = core::mem::take(&mut self.segment);
-            out.send(remote, &seg[..n], false, 0);
+            out.send(local, remote, &seg[..n], false, 0);
             self.segment = seg;
         }
     }

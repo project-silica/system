@@ -25,7 +25,7 @@
 //! Its buffers are given to it ([`Buffers`]); it does not allocate.
 
 use crate::tcp::{ACK, FIN, Header, Options, PSH, RST, SACK_BLOCKS, SYN, Segment};
-use crate::{Ipv4, tcp};
+use crate::{IpAddr, Ipv4, Ipv6, tcp};
 
 const MS: u64 = 1_000_000;
 const SECOND: u64 = 1_000 * MS;
@@ -153,13 +153,27 @@ pub struct Info {
     pub readable: u32,
 }
 
-/// A connection's two ends.
+/// A connection's two dual-stack (IPv4 or IPv6) ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Endpoints {
-    pub local: Ipv4,
+    pub local: IpAddr,
     pub local_port: u16,
-    pub remote: Ipv4,
+    pub remote: IpAddr,
     pub remote_port: u16,
+}
+
+impl Endpoints {
+    pub const fn v4(local: Ipv4, local_port: u16, remote: Ipv4, remote_port: u16) -> Self {
+        Self { local: IpAddr::V4(local), local_port, remote: IpAddr::V4(remote), remote_port }
+    }
+
+    pub const fn v6(local: Ipv6, local_port: u16, remote: Ipv6, remote_port: u16) -> Self {
+        Self { local: IpAddr::V6(local), local_port, remote: IpAddr::V6(remote), remote_port }
+    }
+
+    pub const fn is_v6(&self) -> bool {
+        self.local.is_v6()
+    }
 }
 
 /// The memory a connection's data waits in: bytes sent and not yet
@@ -454,7 +468,8 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         while scale < 14 && (cap >> scale) > u16::MAX as usize {
             scale += 1;
         }
-        let mss = u32::from(mtu.saturating_sub(40).max(64));
+        let base_hdr = if ends.is_v6() { 60 } else { 40 };
+        let mss = u32::from(mtu.saturating_sub(base_hdr).max(64));
         Connection {
             ends,
             state,
@@ -720,6 +735,49 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         (self.most_payload / mss).min(records).max(1) * mss
     }
 
+    /// Raise the minimum RFC 7323 window scale advertised on the initial SYN /
+    /// SYN-ACK so dynamic receive buffer growth (`grow_receive_buffer`) can
+    /// advertise windows above 64 KiB on high-BDP paths. Must be called before
+    /// the first `poll`.
+    pub fn set_min_rcv_scale(&mut self, min_scale: u8) {
+        if self.snd_nxt == self.iss && (self.state == State::SynSent || (self.state == State::SynReceived && self.scaling)) {
+            self.rcv_scale = self.rcv_scale.max(min_scale.min(14));
+        }
+    }
+
+    /// Bytes the receive buffer holds at most (0 once shed).
+    pub fn receive_capacity(&self) -> usize {
+        self.receive.cap()
+    }
+
+    /// Whether the receive window is under sustained load (over half full or
+    /// advertised window exhausted on an established connection with window
+    /// scaling negotiated) and ready to grow cleanly (`holes_len == 0`).
+    pub fn receive_buffer_limited(&self) -> bool {
+        self.state == State::Established
+            && self.scaling
+            && self.holes_len == 0
+            && self.receive.cap() > 0
+            && self.receive.len * 2 >= self.receive.cap()
+    }
+
+    /// Supply a larger receive buffer for high-BDP WAN paths. Preserves all
+    /// in-order unread bytes; refused if out-of-order holes are active or the
+    /// buffer is not strictly larger.
+    pub fn grow_receive_buffer(&mut self, mut buffer: S) -> bool {
+        let capacity = buffer.as_ref().len();
+        if self.state != State::Established || self.holes_len != 0 || capacity <= self.receive.cap() || capacity > i32::MAX as usize {
+            return false;
+        }
+        let n = self.receive.peek(0, buffer.as_mut());
+        debug_assert_eq!(n, self.receive.len);
+        self.receive.buf = buffer;
+        self.receive.start = 0;
+        // Advertise the newly grown window promptly on the next poll.
+        self.ack_due = true;
+        true
+    }
+
     /// Bytes the send buffer holds at most (0 once shed).
     pub fn send_capacity(&self) -> usize {
         self.send.cap()
@@ -776,10 +834,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         true
     }
 
-    /// The segment data a packet of `mtu` bytes carries: IPv4 and TCP
-    /// headers and the timestamps option taken off.
+    /// The segment data a packet of `mtu` bytes carries: IP (20B v4 / 40B v6)
+    /// and TCP headers and the timestamps option taken off.
     fn mss_for(&self, mtu: u32) -> u32 {
-        mtu - 40 - if self.timestamps { 12 } else { 0 }
+        let base_hdr = if self.ends.is_v6() { 60 } else { 40 };
+        mtu.saturating_sub(base_hdr + if self.timestamps { 12 } else { 0 }).max(64)
     }
 
     /// Take what fits of `data` to send; returns how much it took.
@@ -1044,7 +1103,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         if end > max_len {
             return None;
         }
-        tcp::seal_partial_header(&mut head[..n], end, self.ends.local, self.ends.remote);
+        tcp::seal_partial_header_ip(&mut head[..n], end, self.ends.local, self.ends.remote);
         let (p1, p2) = self.send.slices(offset, len);
         debug_assert_eq!(p1.len() + p2.len(), len);
         Some((n, p1, p2))
@@ -1527,9 +1586,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         let copied = self.send.peek(offset, out.get_mut(n..end)?);
         debug_assert_eq!(copied, len);
         if self.checksum_offload {
-            tcp::seal_partial(&mut out[..end], self.ends.local, self.ends.remote);
+            tcp::seal_partial_ip(&mut out[..end], self.ends.local, self.ends.remote);
         } else {
-            tcp::seal(&mut out[..end], self.ends.local, self.ends.remote);
+            tcp::seal_ip(&mut out[..end], self.ends.local, self.ends.remote);
         }
         Some(end)
     }
@@ -2021,18 +2080,18 @@ mod keepalive_tests {
 
     #[test]
     fn keepalive_probes_idle_peer_and_times_out_silent_peer() {
-        let ends_c = Endpoints { local: Ipv4([10, 0, 0, 1]), local_port: 1000, remote: Ipv4([10, 0, 0, 2]), remote_port: 80 };
-        let ends_s = Endpoints { local: Ipv4([10, 0, 0, 2]), local_port: 80, remote: Ipv4([10, 0, 0, 1]), remote_port: 1000 };
+        let ends_c = Endpoints::v4(Ipv4([10, 0, 0, 1]), 1000, Ipv4([10, 0, 0, 2]), 80);
+        let ends_s = Endpoints::v4(Ipv4([10, 0, 0, 2]), 80, Ipv4([10, 0, 0, 1]), 1000);
         let mut c = Connection::connect(ends_c, 1000, 1, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
         let mut buf = [0u8; 2048];
         let n = c.poll(0, &mut buf).unwrap();
-        let syn = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let syn = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
         let mut s = Connection::accept(ends_s, &syn, 2000, 2, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
         let n = s.poll(1, &mut buf).unwrap();
-        let synack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        let synack = tcp::parse_ip(&buf[..n], ends_s.local, ends_s.remote).unwrap();
         c.on_segment(2, &synack);
         let n = c.poll(2, &mut buf).unwrap();
-        let ack = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let ack = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
         s.on_segment(3, &ack);
         assert_eq!(c.state(), State::Established);
         assert_eq!(s.state(), State::Established);
@@ -2045,12 +2104,12 @@ mod keepalive_tests {
         let t1 = 3 + 10 * SECOND;
         c.on_time(t1);
         let n = c.poll(t1, &mut buf).expect("keepalive probe 1 emitted");
-        let p1 = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let p1 = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
         assert!(p1.has(ACK) && p1.data.is_empty());
         // Peer responds: resets keepalive timer!
         s.on_segment(t1 + 1, &p1);
         let n = s.poll(t1 + 1, &mut buf).expect("peer ACK to keepalive");
-        let reply = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        let reply = tcp::parse_ip(&buf[..n], ends_s.local, ends_s.remote).unwrap();
         c.on_segment(t1 + 2, &reply);
         assert_eq!(c.state(), State::Established);
         assert_eq!(c.deadline(), Some(t1 + 2 + 10 * SECOND));
@@ -2089,8 +2148,8 @@ mod keepalive_tests {
 
         for seed in 0x511C_A100u64..0x511C_A120u64 {
             let mut rng = Rng(seed);
-            let ends_c = Endpoints { local: Ipv4([10, 0, 0, 1]), local_port: 4000, remote: Ipv4([10, 0, 0, 2]), remote_port: 80 };
-            let ends_s = Endpoints { local: Ipv4([10, 0, 0, 2]), local_port: 80, remote: Ipv4([10, 0, 0, 1]), remote_port: 4000 };
+            let ends_c = Endpoints::v4(Ipv4([10, 0, 0, 1]), 4000, Ipv4([10, 0, 0, 2]), 80);
+            let ends_s = Endpoints::v4(Ipv4([10, 0, 0, 2]), 80, Ipv4([10, 0, 0, 1]), 4000);
             let mut c = Connection::connect(ends_c, 10_000 + seed as u32, 0, 1500, Buffers { send: [0u8; 8192], receive: [0u8; 8192] });
             let mut s: Option<Connection<[u8; 8192]>> = None;
 
@@ -2176,7 +2235,7 @@ mod keepalive_tests {
                     if wire[i].0 <= now {
                         let (_, to_server, pkt) = wire.swap_remove(i);
                         if to_server {
-                            if let Ok(seg) = tcp::parse(&pkt, ends_c.local, ends_c.remote) {
+                            if let Ok(seg) = tcp::parse_ip(&pkt, ends_c.local, ends_c.remote) {
                                 if s.is_none() && seg.has(SYN) {
                                     s = Some(Connection::accept(
                                         ends_s,
@@ -2190,7 +2249,7 @@ mod keepalive_tests {
                                     sv.on_segment(now, &seg);
                                 }
                             }
-                        } else if let Ok(seg) = tcp::parse(&pkt, ends_s.local, ends_s.remote) {
+                        } else if let Ok(seg) = tcp::parse_ip(&pkt, ends_s.local, ends_s.remote) {
                             c.on_segment(now, &seg);
                         }
                     } else {
@@ -2209,18 +2268,18 @@ mod keepalive_tests {
 
     #[test]
     fn slow_start_cwnd_saturates_near_u32_max() {
-        let ends_c = Endpoints { local: Ipv4([10, 0, 0, 1]), local_port: 1000, remote: Ipv4([10, 0, 0, 2]), remote_port: 80 };
-        let ends_s = Endpoints { local: Ipv4([10, 0, 0, 2]), local_port: 80, remote: Ipv4([10, 0, 0, 1]), remote_port: 1000 };
+        let ends_c = Endpoints::v4(Ipv4([10, 0, 0, 1]), 1000, Ipv4([10, 0, 0, 2]), 80);
+        let ends_s = Endpoints::v4(Ipv4([10, 0, 0, 2]), 80, Ipv4([10, 0, 0, 1]), 1000);
         let mut c = Connection::connect(ends_c, 1000, 1, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
         let mut buf = [0u8; 2048];
         let n = c.poll(0, &mut buf).unwrap();
-        let syn = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let syn = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
         let mut s = Connection::accept(ends_s, &syn, 2000, 2, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
         let n = s.poll(1, &mut buf).unwrap();
-        let synack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        let synack = tcp::parse_ip(&buf[..n], ends_s.local, ends_s.remote).unwrap();
         c.on_segment(2, &synack);
         let n = c.poll(2, &mut buf).unwrap();
-        let ack = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let ack = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
         s.on_segment(3, &ack);
 
         // Put client near u32::MAX while still in slow start (ssthresh == u32::MAX).
@@ -2228,28 +2287,28 @@ mod keepalive_tests {
         assert_eq!(c.ssthresh, u32::MAX);
         assert_eq!(c.send(&[0x55; 100]), 100);
         let n = c.poll(10, &mut buf).unwrap();
-        let data_seg = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let data_seg = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
         s.on_segment(11, &data_seg);
         let n = s.poll(11, &mut buf).unwrap();
-        let data_ack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        let data_ack = tcp::parse_ip(&buf[..n], ends_s.local, ends_s.remote).unwrap();
         c.on_segment(12, &data_ack);
         assert_eq!(c.info().cwnd, u32::MAX);
     }
 
     #[test]
     fn empty_fin_ack_does_not_count_as_duplicate_ack() {
-        let ends_c = Endpoints { local: Ipv4([10, 0, 0, 1]), local_port: 1000, remote: Ipv4([10, 0, 0, 2]), remote_port: 80 };
-        let ends_s = Endpoints { local: Ipv4([10, 0, 0, 2]), local_port: 80, remote: Ipv4([10, 0, 0, 1]), remote_port: 1000 };
+        let ends_c = Endpoints::v4(Ipv4([10, 0, 0, 1]), 1000, Ipv4([10, 0, 0, 2]), 80);
+        let ends_s = Endpoints::v4(Ipv4([10, 0, 0, 2]), 80, Ipv4([10, 0, 0, 1]), 1000);
         let mut c = Connection::connect(ends_c, 1000, 1, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
         let mut buf = [0u8; 2048];
         let n = c.poll(0, &mut buf).unwrap();
-        let syn = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let syn = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
         let mut s = Connection::accept(ends_s, &syn, 2000, 2, 1500, Buffers { send: [0u8; 2048], receive: [0u8; 2048] });
         let n = s.poll(1, &mut buf).unwrap();
-        let synack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        let synack = tcp::parse_ip(&buf[..n], ends_s.local, ends_s.remote).unwrap();
         c.on_segment(2, &synack);
         let n = c.poll(2, &mut buf).unwrap();
-        let ack = tcp::parse(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let ack = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
         s.on_segment(3, &ack);
 
         // Exercise non-SACK duplicate ACK detection with data in flight.
@@ -2261,7 +2320,7 @@ mod keepalive_tests {
         // Peer sends an empty FIN|ACK that does not advance snd_una and keeps window unchanged.
         s.close();
         let n = s.poll(11, &mut buf).unwrap();
-        let fin_ack = tcp::parse(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        let fin_ack = tcp::parse_ip(&buf[..n], ends_s.local, ends_s.remote).unwrap();
         assert!(fin_ack.has(FIN) && fin_ack.has(ACK) && fin_ack.data.is_empty());
         c.on_segment(12, &fin_ack);
         assert_eq!(c.dupacks, 0, "empty FIN|ACK must not increment dupacks");

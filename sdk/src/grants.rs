@@ -89,8 +89,12 @@ impl Grants {
         .then_some(slot_cap(SLOT_SESSION));
         let audio = (manifest.has_cap(&AppCap::AudioPlay) || manifest.has_cap(&AppCap::AudioControl)).then_some(slot_cap(SLOT_AUDIO));
         let dns = manifest.has_cap(&AppCap::NetDns).then_some(slot_cap(SLOT_DNS));
-        let tcp = (manifest.has_cap(&AppCap::NetTcp) || manifest.has_cap(&AppCap::NetObserve) || manifest.has_cap(&AppCap::NetControl))
-            .then_some(slot_cap(SLOT_TCP));
+        let tcp = (manifest.has_cap(&AppCap::NetTcp)
+            || manifest.has_cap(&AppCap::NetUdp)
+            || manifest.has_cap(&AppCap::NetLoopbackListen)
+            || manifest.has_cap(&AppCap::NetObserve)
+            || manifest.has_cap(&AppCap::NetControl))
+        .then_some(slot_cap(SLOT_TCP));
         let bundle = manifest.has_cap(&AppCap::BundleRo).then_some(slot_cap(SLOT_BUNDLE));
         let fonts = manifest.has_cap(&AppCap::Fonts).then_some(slot_cap(SLOT_FONTS));
         let certs = manifest.has_cap(&AppCap::Certs).then_some(slot_cap(SLOT_CERTS));

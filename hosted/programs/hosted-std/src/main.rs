@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, IoSlice, IoSliceMut, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::silica::prelude::*;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -45,7 +45,111 @@ thread_local! {
     static MINE: Cell<u64> = const { Cell::new(0) };
 }
 
+fn run_phase3_net_mode() {
+    println!("hosted-net: started");
+    // 1. Attack: `net:loopback-listen` refuses LAN / wildcard binds.
+    check("loopback-listen refuses wildcard IPv4 bind", kind(TcpListener::bind("0.0.0.0:9999")) == Some(ErrorKind::PermissionDenied));
+    check("loopback-listen refuses wildcard IPv6 bind", kind(TcpListener::bind("[::]:9999")) == Some(ErrorKind::PermissionDenied));
+
+    // 2. Empty poll() sleeps cleanly without spinning.
+    let t0 = Instant::now();
+    check("poll(&[], 30ms) returns 0", arch::posix_poll(&mut [], 30) == 0);
+    check("poll(&[], 30ms) slept >= 25ms", t0.elapsed() >= Duration::from_millis(25));
+
+    // 3. Per-fd simultaneous dual-stack TCP listeners (IPv4 127.0.0.1 + IPv6 [::1]).
+    let l4 = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let l6 = TcpListener::bind("[::1]:0").expect("bind [::1]:0");
+    let a4 = l4.local_addr().expect("l4 local_addr");
+    let a6 = l6.local_addr().expect("l6 local_addr");
+    check("per-fd IPv4 & IPv6 listeners get distinct non-zero ports", a4.port() != 0 && a6.port() != 0);
+    check("IPv6 listener set_only_v6 round-trips", l6.set_only_v6(true).is_ok() && l6.only_v6().ok() == Some(true));
+
+    // 4. Listening fd poll(POLLIN, 30ms) sleeps cleanly when idle and wakes on connect.
+    let t1 = Instant::now();
+    let mut lpfd = [arch::PollFd { fd: l4.as_raw_fd(), events: arch::POLLIN, revents: 0 }];
+    check("idle listening poll returns 0", arch::posix_poll(&mut lpfd, 30) == 0);
+    check("idle listening poll slept >= 25ms", t1.elapsed() >= Duration::from_millis(25));
+
+    // 5. IPv4 & IPv6 TCP connect + poll(POLLIN) accept + getsockname/getpeername + setsockopt/getsockopt.
+    for (listener, addr, tag) in [(&l4, a4, b"v4-ok" as &[u8]), (&l6, a6, b"v6-ok" as &[u8])] {
+        let mut client = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect_timeout");
+        let mut pfd = [arch::PollFd { fd: listener.as_raw_fd(), events: arch::POLLIN, revents: 0 }];
+        let ready = arch::posix_poll(&mut pfd, 2000);
+        check("listening poll wakes with POLLIN on incoming connect", ready == 1 && (pfd[0].revents & arch::POLLIN) != 0);
+        let (mut server, peer) = listener.accept().expect("accept");
+        let cloc = client.local_addr().expect("client local_addr");
+        let crem = client.peer_addr().expect("client peer_addr");
+        check(
+            "getsockname/getpeername report real addresses",
+            cloc.port() != 0 && crem.port() == addr.port() && peer.port() == cloc.port(),
+        );
+        client.set_nodelay(false).unwrap();
+        check("TCP_NODELAY false round-trips honestly", !client.nodelay().unwrap());
+        client.set_nodelay(true).unwrap();
+        check("TCP_NODELAY true round-trips honestly", client.nodelay().unwrap());
+        client.set_ttl(42).unwrap();
+        check("IP_TTL round-trips honestly", client.ttl().unwrap() == 42);
+        check("SO_ERROR clear on healthy stream", client.take_error().unwrap().is_none());
+        client.write_all(tag).unwrap();
+        let mut buf = [0u8; 16];
+        server.read_exact(&mut buf[..tag.len()]).unwrap();
+        check("dual-stack loopback TCP payload matches", &buf[..tag.len()] == tag);
+    }
+    drop(l4);
+    drop(l6);
+
+    // 6. Connect to closed loopback port fails cleanly with ConnectionRefused.
+    let closed_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+    check(
+        "connect_timeout to closed loopback port returns ConnectionRefused",
+        kind(TcpStream::connect_timeout(&closed_addr, Duration::from_secs(2))) == Some(ErrorKind::ConnectionRefused),
+    );
+
+    // 7. Dual-stack std::net::UdpSocket (IPv4 127.0.0.1 & IPv6 [::1]) + peek_from + connect/send/recv.
+    for bind_str in ["127.0.0.1:0", "[::1]:0"] {
+        let u1 = UdpSocket::bind(bind_str).expect("udp bind 1");
+        let u2 = UdpSocket::bind(bind_str).expect("udp bind 2");
+        let u1_addr = u1.local_addr().expect("u1 local_addr");
+        let u2_addr = u2.local_addr().expect("u2 local_addr");
+        check("UDP bind assigns ephemeral port", u1_addr.port() != 0 && u2_addr.port() != 0);
+        u1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        u2.send_to(b"hello-udp", u1_addr).expect("udp send_to");
+        let mut pbuf = [0u8; 32];
+        let (pn, pfrom) = u1.peek_from(&mut pbuf).expect("udp peek_from");
+        check("UDP peek_from sees datagram without consuming", &pbuf[..pn] == b"hello-udp" && pfrom.port() == u2_addr.port());
+        let (rn, rfrom) = u1.recv_from(&mut pbuf).expect("udp recv_from");
+        check("UDP recv_from returns exact datagram & peer", &pbuf[..rn] == b"hello-udp" && rfrom == pfrom);
+        u2.connect(u1_addr).expect("udp connect");
+        check("UDP peer_addr matches connected peer", u2.peer_addr().ok() == Some(u1_addr));
+        u2.send(b"conn-udp").expect("udp send");
+        let mut cbuf = [0u8; 32];
+        let cn = u1.recv(&mut cbuf).expect("udp recv");
+        check("UDP connected send/recv works", &cbuf[..cn] == b"conn-udp");
+    }
+
+    // 8. Dual-stack DNS ToSocketAddrs for "localhost:8080" returns both 127.0.0.1 and ::1.
+    let resolved: Vec<SocketAddr> = "localhost:8080".to_socket_addrs().expect("resolve localhost").collect();
+    let has_v4 = resolved.iter().any(|a| a.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && a.port() == 8080);
+    let has_v6 = resolved.iter().any(|a| a.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST) && a.port() == 8080);
+    check("ToSocketAddrs(localhost:8080) returns both IPv4 and IPv6", has_v4 && has_v6);
+
+    // Signal hostedcheck to revoke `work` and exit cleanly.
+    fs::write("ready", "").unwrap();
+    let err = loop {
+        match fs::metadata("given.txt") {
+            Ok(_) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => break e,
+        }
+    };
+    check("hosted-net work revoke observed", err.kind() == ErrorKind::PermissionDenied);
+    println!("hosted-net: all passed");
+}
+
 fn main() {
+    if std::env::var("mode").as_deref() == Ok("net") {
+        run_phase3_net_mode();
+        return;
+    }
     println!("hosted-std: started");
     check("its options are its environment", std::env::var("mode").as_deref() == Ok("std"));
     let argv: Vec<String> = std::env::args().collect();

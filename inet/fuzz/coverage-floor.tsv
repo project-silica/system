@@ -2,4 +2,5 @@ target	edges
 config	229
 dns	168
 frames	502
+ipv6	492
 tcp_peer	1336

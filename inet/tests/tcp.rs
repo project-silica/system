@@ -14,7 +14,7 @@ const B: Ipv4 = Ipv4([10, 0, 2, 2]);
 type Conn = Connection<Vec<u8>>;
 
 fn ends(a: Ipv4, ap: u16, b: Ipv4, bp: u16) -> Endpoints {
-    Endpoints { local: a, local_port: ap, remote: b, remote_port: bp }
+    Endpoints::v4(a, ap, b, bp)
 }
 
 fn buffers(send: usize, receive: usize) -> Buffers<Vec<u8>> {

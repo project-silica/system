@@ -28,6 +28,23 @@ unsafe extern "C" {
     fn __silica_sys_native_cap_delete(slot: u64) -> i32;
     fn __silica_sys_native_cap_notice(watched: u64, note: u64, notice: u64, bits: u64) -> i32;
     fn __silica_sys_native_notify_wait(cap: u64, mode: u32, ns: u64, badge_out: *mut u64) -> i32;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout_ms: i32) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+
+pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
+    // SAFETY: `fds` points to `fds.len()` valid `PollFd` entries (or empty slice with nfds=0).
+    unsafe { poll(if fds.is_empty() { core::ptr::null_mut() } else { fds.as_mut_ptr() }, fds.len(), timeout_ms) }
 }
 
 #[cfg(target_arch = "x86_64")]

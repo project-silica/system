@@ -14,8 +14,9 @@ needs = [
     "silica.net.Tcp:udp+dns+connect",
     "silica.net.Tcp:udp+connect=53",
     "silica.net.Tcp:udp+listen=55333",
+    "silica.net.Tcp:loopback-listen+connect+udp+dns",
 ]
-memory = 23
+memory = 25
 start = "check:net"
 
 [[bin]]

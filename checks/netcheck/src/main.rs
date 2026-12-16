@@ -21,11 +21,13 @@
 
 use silica_idl_rt::CallError;
 use silica_net::client::Interface;
-use silica_net::dns::{self as net_dns, DnsResolver};
-use silica_net::udp::{self as net_udp, UdpSocket};
+use silica_net::dns::{self as net_dns, DnsResolver, QueryKind};
+use silica_net::tcp::{self as net_tcp, Read as TcpRead, Tcp};
+use silica_net::udp::{self as net_udp, DEFAULT_RING_BITS, UdpSocket};
 use silica_net::{Completion, LINK, Op, Request};
 use silica_protocols::device::manager;
 use silica_protocols::net::tcp as tcp_proto;
+use silica_protocols::scope;
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{Channel, Handle};
@@ -91,6 +93,9 @@ fn run() -> Result<(), &'static str> {
     if silica_rt::option("udp_dns").is_some() {
         return check_udp_dns();
     }
+    if silica_rt::option("offline").is_some() {
+        return check_offline_loopback();
+    }
     let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(Cap(slots::FIRST_GRANT)));
     for (id, driver) in interfaces(&mut devices)? {
         println!("netcheck: interface {id:#x}, driven by {driver}");
@@ -105,10 +110,136 @@ fn run() -> Result<(), &'static str> {
 /// 2: `silica.net.Tcp:udp+dns+connect` (no listen)
 /// 3: `silica.net.Tcp:udp+connect=53` (peer port 53 only)
 /// 4: `silica.net.Tcp:udp+listen=55333` (bind 55333 only, no connect)
+/// 5: `silica.net.Tcp:loopback-listen+connect+udp+dns`
 const GRANT_OBSERVE: Cap = Cap(slots::FIRST_GRANT + 1);
 const GRANT_UDP_DNS: Cap = Cap(slots::FIRST_GRANT + 2);
 const GRANT_UDP_CONN53: Cap = Cap(slots::FIRST_GRANT + 3);
 const GRANT_UDP_LISTEN: Cap = Cap(slots::FIRST_GRANT + 4);
+const GRANT_LOOPBACK: Cap = Cap(slots::FIRST_GRANT + 5);
+
+fn sock_v4(ip: u32, port: u16) -> tcp_proto::SockAddr {
+    tcp_proto::SockAddr { v6: false, hi: u64::from(ip) << 32, lo: 0, port }
+}
+
+fn sock_v6(hi: u64, lo: u64, port: u16) -> tcp_proto::SockAddr {
+    tcp_proto::SockAddr { v6: true, hi, lo, port }
+}
+
+fn loopback_v4(port: u16) -> tcp_proto::SockAddr {
+    sock_v4(0x7f00_0001, port)
+}
+
+fn loopback_v6(port: u16) -> tcp_proto::SockAddr {
+    sock_v6(0, 1, port)
+}
+
+fn verify_loopback_tcp_and_udp(cap: Cap) -> Result<(), &'static str> {
+    let clock = silica_rt::clock();
+    // 1. IPv4 (127.0.0.1) and IPv6 (::1) TCP loopback listen/connect/conn_state/keepalive/data.
+    let mut tcp = Tcp::new(cap, 20).map_err(|e| why(e, "Tcp::new failed"))?;
+    for bind in [loopback_v4(0), loopback_v6(0)] {
+        let (lid, bound) = tcp.listen_v2(bind).map_err(|e| why(e, "loopback listen_v2 failed"))?;
+        if bound.port == 0 {
+            return Err("loopback listen_v2 returned port 0");
+        }
+        let mut client = tcp.connect_v2(bound.clone()).map_err(|e| why(e, "loopback connect_v2 failed"))?;
+        let deadline = clock.now() + 3 * SECOND;
+        let mut server = loop {
+            if let Some(s) = tcp.accept(lid).map_err(|e| why(e, "loopback accept failed"))? {
+                break s;
+            }
+            if clock.now() >= deadline {
+                return Err("loopback accept timed out");
+            }
+            tcp.wait(Some(clock.now() + 20_000_000));
+        };
+        // Verify conn_state reports established + real addresses, and set_options (keepalive) succeeds.
+        let (est, loc, rem, err_r) = tcp.conn_state(&client).map_err(|e| why(e, "conn_state failed"))?;
+        if !est || err_r != 0 || loc.port == 0 || rem.port != bound.port {
+            return Err("loopback conn_state mismatch");
+        }
+        tcp.set_options(&client, tcp_proto::TcpOptions { nodelay: true, keepalive: true, keepidle_s: 30, keepintvl_s: 5, keepcnt: 3 })
+            .map_err(|e| why(e, "set_options failed"))?;
+
+        let msg = if bound.v6 { b"hello-ipv6-loopback" } else { b"hello-ipv4-loopback" };
+        if client.write(msg).map_err(|e| why(e, "loopback tcp write failed"))? != msg.len() {
+            return Err("loopback tcp short write");
+        }
+        let mut buf = [0u8; 64];
+        let mut got = 0usize;
+        while got < msg.len() {
+            match server.read(&mut buf[got..]) {
+                Ok(TcpRead::Bytes(n)) => got += n,
+                Ok(TcpRead::Empty) => {
+                    if clock.now() >= deadline {
+                        return Err("loopback tcp read timed out");
+                    }
+                    if server.sleep_read() {
+                        tcp.wait(Some(clock.now() + 20_000_000));
+                    }
+                }
+                other => {
+                    println!("netcheck: unexpected loopback tcp read: {other:?}");
+                    return Err("loopback tcp read failed");
+                }
+            }
+        }
+        if &buf[..got] != msg {
+            return Err("loopback tcp payload mismatch");
+        }
+        tcp.close(client).map_err(|e| why(e, "close loopback client failed"))?;
+        tcp.close(server).map_err(|e| why(e, "close loopback server failed"))?;
+        tcp.unlisten(lid).map_err(|e| why(e, "unlisten loopback failed"))?;
+    }
+
+    // 2. IPv4 (127.0.0.1) and IPv6 (::1) UDP holder-paid ring loopback.
+    for bind in [loopback_v4(0), loopback_v6(0)] {
+        let mut rx = UdpSocket::open_v2(cap, bind.clone(), DEFAULT_RING_BITS).map_err(|e| why(e, "loopback udp rx open failed"))?;
+        let mut tx = UdpSocket::open_v2(cap, bind.clone(), DEFAULT_RING_BITS).map_err(|e| why(e, "loopback udp tx open failed"))?;
+        let dst = rx.bound_addr();
+        let payload = if dst.v6 { b"udp-v6-ring" } else { b"udp-v4-ring" };
+        tx.send_to_ring(dst.clone(), payload).map_err(|e| why(e, "udp send_to_ring failed"))?;
+        let _ = rx.wait(Some(clock.now() + 2 * SECOND));
+        let mut rbuf = [0u8; 64];
+        let (n, from) = rx.recv_from_v2(&mut rbuf).map_err(|e| why(e, "udp recv_from_v2 failed"))?;
+        if &rbuf[..n] != payload || from.v6 != dst.v6 || from.port != tx.local_port() {
+            return Err("loopback udp ring payload or peer mismatch");
+        }
+        tx.close().map_err(|e| why(e, "close loopback udp tx failed"))?;
+        rx.close().map_err(|e| why(e, "close loopback udp rx failed"))?;
+    }
+
+    // 3. Offline local `localhost` dual-stack DNS resolution (`127.0.0.1` + `::1`).
+    let mut resolver = DnsResolver::open(cap).map_err(|e| why(e, "open_dns on loopback grant failed"))?;
+    let res = resolver
+        .resolve_v2("localhost", QueryKind::Both, Some(clock.now() + 2 * SECOND))
+        .map_err(|e| why(e, "localhost dual-stack resolve failed"))?;
+    let mut has_v4 = false;
+    let mut has_v6 = false;
+    for ip in res.addrs() {
+        if !ip.v6 && ip.hi == (0x7f00_0001u64 << 32) {
+            has_v4 = true;
+        }
+        if ip.v6 && ip.hi == 0 && ip.lo == 1 {
+            has_v6 = true;
+        }
+    }
+    if !has_v4 || !has_v6 {
+        return Err("localhost QueryKind::Both did not return both 127.0.0.1 and ::1");
+    }
+    Ok(())
+}
+
+fn check_offline_loopback() -> Result<(), &'static str> {
+    let mut observer = tcp_proto::Client::<Channel, Handle>::from(Channel::new(GRANT_OBSERVE));
+    let st = observer.inspect_v2().map_err(|e| why(e, "offline inspect_v2 failed"))?;
+    if st.status.ipv4 != 0 || st.status.ipv6_ll_hi != 0 {
+        return Err("offline_loopback expects no NIC lease");
+    }
+    verify_loopback_tcp_and_udp(GRANT_LOOPBACK)?;
+    println!("TEST offline_loopback PASS");
+    Ok(())
+}
 
 fn check_udp_dns() -> Result<(), &'static str> {
     let clock = silica_rt::clock();
@@ -252,6 +383,120 @@ fn check_udp_dns() -> Result<(), &'static str> {
         }
     }
     println!("TEST udp_dns.dns_resolver PASS");
+
+    // 7. Attack: UDP starvation / DoS (>16 sockets across callers & hostile RX ring flood).
+    {
+        let mut socks = Vec::new();
+        for i in 0..20usize {
+            let g = if i % 2 == 0 { GRANT_UDP_DNS } else { GRANT_LOOPBACK };
+            let s =
+                UdpSocket::open_v2(g, loopback_v4(0), DEFAULT_RING_BITS).map_err(|e| why(e, "open >16 holder-paid UDP sockets failed"))?;
+            socks.push(s);
+        }
+        let victim_addr = socks[0].bound_addr();
+        let peer_addr = socks[19].bound_addr();
+        let flood = [0x5Au8; 1024];
+        // Flood victim's holder-paid ring past capacity without reading it.
+        for _ in 0..64 {
+            let _ = socks[1].send_to_ring(victim_addr.clone(), &flood);
+        }
+        // Unrelated socket pair must remain completely unaffected and unstarved.
+        socks[18].send_to_ring(peer_addr.clone(), b"unstarved").map_err(|e| why(e, "unstarved send failed"))?;
+        let _ = socks[19].wait(Some(clock.now() + 2 * SECOND));
+        let mut rbuf = [0u8; 32];
+        let (n, _) = socks[19].recv_from_v2(&mut rbuf).map_err(|e| why(e, "unstarved recv failed"))?;
+        if &rbuf[..n] != b"unstarved" {
+            return Err("UDP flood starved unrelated socket");
+        }
+        for s in socks {
+            s.close().map_err(|e| why(e, "close holder-paid UDP socket failed"))?;
+        }
+    }
+    println!("TEST udp_dns.udp_starvation PASS");
+
+    // 8. Attack: `net:loopback-listen` must refuse wildcard/LAN binds and allow IPv4+IPv6 loopback.
+    {
+        let mut lb_tcp = Tcp::new(GRANT_LOOPBACK, 20).map_err(|e| why(e, "lb Tcp::new failed"))?;
+        for forbidden in [sock_v4(0, 9999), sock_v4(local_ip, 9999), sock_v6(0, 0, 9999)] {
+            if lb_tcp.listen_v2(forbidden).err() != Some(net_tcp::Failure::Refused(tcp_proto::Error::NotGranted)) {
+                return Err("loopback-listen was able to bind non-loopback TCP address");
+            }
+        }
+        for forbidden in [sock_v4(0, 9999), sock_v6(0, 0, 9999)] {
+            if UdpSocket::open_v2(GRANT_LOOPBACK, forbidden, DEFAULT_RING_BITS).err()
+                != Some(net_udp::Failure::Open(tcp_proto::Error::NotGranted))
+            {
+                return Err("loopback-listen was able to bind non-loopback UDP port");
+            }
+        }
+        drop(lb_tcp);
+        verify_loopback_tcp_and_udp(GRANT_LOOPBACK)?;
+    }
+    println!("TEST udp_dns.loopback_scope PASS");
+
+    // 9. Attack: `Tcp::delegate` scope escalation refusal + live O(1) `CapRevoke` teardown.
+    {
+        let mut delegator = tcp_proto::Client::<Channel, Handle>::from(Channel::new(GRANT_LOOPBACK));
+        let watch_gate = Object::new(ObjectType::Notification, 0).map_err(|e| why(e, "watch_gate alloc failed"))?;
+        let parent_slot = silica_rt::ipc::free_slot().ok_or("no free slot")?;
+        sys::cap_derive(slots::SPACE, parent_slot, watch_gate.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), 0)
+            .map_err(|_| "derive parent watch failed")?;
+        let watch_parent = Handle::new(Cap(parent_slot));
+        let mk_watch = || -> Result<Handle, &'static str> {
+            let slot = silica_rt::ipc::free_slot().ok_or("no free slot")?;
+            sys::cap_derive(slots::SPACE, slot, watch_parent.cap(), Rights::WRITE, 1).map_err(|_| "derive watch failed")?;
+            Ok(Handle::new(Cap(slot)))
+        };
+        // Escalation attempt: GRANT_LOOPBACK does not hold TCP_CONTROL.
+        if !matches!(delegator.delegate(scope::TCP_CONTROL, mk_watch()?), Err(CallError::Error(tcp_proto::Error::NotGranted))) {
+            return Err("delegate allowed scope escalation to TCP_CONTROL");
+        }
+        // Legitimate attenuated delegation.
+        let sub_scopes = scope::TCP_LOOPBACK_LISTEN | scope::TCP_UDP | scope::TCP_CONNECT;
+        let sub = delegator.delegate(sub_scopes, mk_watch()?).map_err(|e| why(e, "delegate failed"))?.net;
+        let mut sub_tcp = Tcp::new(sub.cap(), 20).map_err(|e| why(e, "delegated Tcp::new failed"))?;
+        let (_lid, bound_tcp) = sub_tcp.listen_v2(loopback_v4(0)).map_err(|e| why(e, "delegated listen_v2 failed"))?;
+        let sub_udp =
+            UdpSocket::open_v2(sub.cap(), loopback_v4(0), DEFAULT_RING_BITS).map_err(|e| why(e, "delegated open_udp_v2 failed"))?;
+        let bound_udp_port = sub_udp.local_port();
+        let before = observer.inspect_v2().map_err(|e| why(e, "inspect_v2 before revoke failed"))?.status;
+        if before.listeners == 0 || before.udp_sockets == 0 {
+            return Err("delegated resources not visible in inspect_v2");
+        }
+        // Live CapRevoke of watch_parent MUST tear down delegated TCP listener + UDP socket immediately!
+        watch_parent.revoke().map_err(|_| "watch_parent.revoke failed")?;
+        let wait_until = clock.now() + 2 * SECOND;
+        loop {
+            let after = observer.inspect_v2().map_err(|e| why(e, "inspect_v2 after revoke failed"))?.status;
+            if after.listeners < before.listeners && after.udp_sockets < before.udp_sockets {
+                break;
+            }
+            if clock.now() >= wait_until {
+                return Err("live CapRevoke did not tear down delegated TCP/UDP resources");
+            }
+            let _ = sys::recv(note.cap(), Wait::Until(clock.now() + 10_000_000));
+        }
+        // Freed loopback ports must be immediately reusable by another caller!
+        let reuse_udp = UdpSocket::open_v2(GRANT_LOOPBACK, loopback_v4(bound_udp_port), DEFAULT_RING_BITS)
+            .map_err(|e| why(e, "revoked UDP port was not freed for reuse"))?;
+        reuse_udp.close().map_err(|e| why(e, "close reuse_udp failed"))?;
+        let mut reuse_tcp = Tcp::new(GRANT_LOOPBACK, 20).map_err(|e| why(e, "reuse Tcp::new failed"))?;
+        let (rlid, _) = reuse_tcp.listen_v2(bound_tcp).map_err(|e| why(e, "revoked TCP port was not freed for reuse"))?;
+        reuse_tcp.unlisten(rlid).map_err(|e| why(e, "unlisten reuse_tcp failed"))?;
+        drop(sub_udp);
+        drop(sub_tcp);
+        drop(sub);
+    }
+    println!("TEST udp_dns.live_revoke PASS");
+
+    // 10. IPv6 stack check: link-local `fe80::` configured automatically on NIC attach.
+    {
+        let st = observer.inspect_v2().map_err(|e| why(e, "inspect_v2 failed"))?.status;
+        if (st.ipv6_ll_hi >> 54) != 0x3fa || st.ipv6_ll_lo == 0 {
+            return Err("netd inspect_v2 missing valid fe80:: IPv6 link-local address");
+        }
+    }
+    println!("TEST udp_dns.ipv6_stack PASS");
     Ok(())
 }
 

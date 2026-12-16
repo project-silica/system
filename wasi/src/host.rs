@@ -13,7 +13,7 @@ use crate::http::{
     BodyBuf, Fields, FutureIncomingResponse, FutureTrailers, HttpError, HttpMethod, HttpScheme, IncomingBody, IncomingResponse,
     MAX_REQUEST_BODY_BYTES, OutgoingBody, OutgoingRequest, RequestOptions, is_valid_path_with_query, parse_authority, perform_outgoing,
 };
-use crate::sockets::{ResolveStream, TcpConn, TcpPool, TcpSocket, TcpSocketState, UdpBound, UdpSocket, UdpSocketState, net_code, udp_code};
+use crate::sockets::{ResolveStream, TcpConn, TcpPool, TcpSocket, TcpSocketState, UdpBound, UdpSocket, UdpSocketState, net_code};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
@@ -2426,13 +2426,14 @@ impl Host {
                 let max = arg(1).min(16) as usize;
                 let mut grams: Vec<(Vec<u8>, UdpEndpoint)> = Vec::new();
                 let mut err = None;
+                let mut tmp = [0u8; silica_net::udp::MAX_DATAGRAM];
                 for _ in 0..max {
-                    match bound.borrow_mut().client.recv_from() {
-                        Ok(r) => grams.push((r.data.to_vec(), r.peer)),
-                        Err(CallError::Error(silica_protocols::net::udp::Error::WouldBlock)) => break,
+                    match bound.borrow_mut().recv_from(&mut tmp) {
+                        Ok((n, peer)) => grams.push((tmp[..n].to_vec(), peer)),
+                        Err(e) if e == net_code::WOULD_BLOCK => break,
                         Err(e) => {
                             if grams.is_empty() {
-                                err = Some(udp_code(e));
+                                err = Some(e);
                             }
                             break;
                         }
@@ -2510,13 +2511,13 @@ impl Host {
                             res = if sent > 0 { Ok(sent) } else { Err(net_code::INVALID_ARGUMENT) };
                             break;
                         };
-                        match bound.borrow_mut().client.send_to(peer, &data) {
+                        match bound.borrow_mut().send_to(peer, &data) {
                             Ok(_) => {
                                 sent += 1;
                                 res = Ok(sent);
                             }
                             Err(e) => {
-                                res = if sent > 0 { Ok(sent) } else { Err(udp_code(e)) };
+                                res = if sent > 0 { Ok(sent) } else { Err(e) };
                                 break;
                             }
                         }
