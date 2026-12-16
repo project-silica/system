@@ -932,6 +932,77 @@ pub fn serve_parked(endpoint: Cap, notification: Cap, handler: &mut impl Waiting
     }
 }
 
+/// Serve a Silica IDL protocol on `endpoint` until `stop_note` is signaled or
+/// `endpoint` is gone.
+pub fn serve_until(
+    endpoint: Cap,
+    stop_note: Cap,
+    mut handle: impl FnMut(u64, &[u8], CapList<Handle>, &mut [u8], &mut CapList<Handle>) -> usize,
+) -> Result<(), Error> {
+    let mut listener = Listener::new(endpoint);
+    crate::serving();
+    loop {
+        let msg = if stop_note != Cap::NONE {
+            listener.recv_listening(stop_note, sys::Wait::Forever)?
+        } else {
+            listener.recv(sys::Wait::Forever)?
+        };
+        if msg.signals().is_some() {
+            return Ok(());
+        }
+        let badge = msg.badge;
+        listener.answer(&msg, |req, caps, rep, rep_caps| handle(badge, req, caps, rep, rep_caps));
+    }
+}
+
+/// Send a raw kernel message carrying up to [`MAX_CAPS`] capabilities.
+pub fn raw_send_caps(ep: Cap, label: u64, words: [u64; 4], word_count: usize, mut caps: CapList<Handle>) -> Result<(), Error> {
+    let buf = buffer();
+    let (slots, sent) = give(&buf, &mut caps);
+    let r = sys::send(ep, MsgInfo::with_caps(label, word_count.min(4), sent), words);
+    given(&buf, slots, sent);
+    r
+}
+
+/// Perform a raw kernel Call carrying up to [`MAX_CAPS`] request and reply capabilities.
+pub fn raw_call_caps(
+    ep: Cap,
+    label: u64,
+    words: [u64; 4],
+    word_count: usize,
+    mut caps: CapList<Handle>,
+    limit_ns: u64,
+    reply_caps: &mut CapList<Handle>,
+) -> Result<sys::Message, Error> {
+    let buf = buffer();
+    refill_accept(&buf);
+    let (slots, sent) = give(&buf, &mut caps);
+    let mi = MsgInfo::with_caps(label, word_count.min(4), sent);
+    let r = if limit_ns == 0 { sys::call(ep, mi, words) } else { sys::call_within(ep, mi, words, limit_ns) };
+    given(&buf, slots, sent);
+    let m = r?;
+    collect(&buf, m.info.caps(), reply_caps);
+    Ok(m)
+}
+
+/// Receive a raw kernel message, collecting any transferred capabilities (up to [`MAX_CAPS`]).
+pub fn raw_recv_caps(ep: Cap, wait: sys::Wait, recv_caps: &mut CapList<Handle>) -> Result<sys::Message, Error> {
+    let buf = buffer();
+    refill_accept(&buf);
+    let m = sys::recv(ep, wait)?;
+    collect(&buf, m.info.caps(), recv_caps);
+    Ok(m)
+}
+
+/// Reply to a raw kernel Call carrying up to [`MAX_CAPS`] capabilities.
+pub fn raw_reply_caps(label: u64, words: [u64; 4], word_count: usize, mut caps: CapList<Handle>) -> Result<(), Error> {
+    let buf = buffer();
+    let (slots, sent) = give(&buf, &mut caps);
+    let r = sys::reply(MsgInfo::with_caps(label, word_count.min(4), sent), words);
+    given(&buf, slots, sent);
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

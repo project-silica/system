@@ -2019,7 +2019,7 @@ fn run(process: &ProcessInfo) -> Result<core::convert::Infallible, &'static str>
         Ok(Some(s)) if s.ty == ObjectType::Endpoint && s.rights.has(Rights(Rights::READ.0 | Rights::WRITE.0)) => {}
         _ => return Err("not given an endpoint to receive on and hand out"),
     }
-    let scratch = mem::reserve(1 << 20, 1 << 21).ok_or("no address space to start drivers with")?;
+    let scratch = mem::reserve(1 << 21, 1 << 21).ok_or("no address space to start drivers with")?;
     let parent = Parent { fault: events, ..Parent::of(process, events, scratch) };
     let mut m = Manager {
         info,

@@ -8,6 +8,8 @@
 //! parent takes `work` away, and every later use of it is an error the
 //! program sees.
 
+mod arch;
+
 use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs;
@@ -122,9 +124,10 @@ fn main() {
         check("std::io::pipe round-trips bytes", pbuf == "pipe-ok");
     }
     {
-        let named = thread::Builder::new().name(String::from("silica-worker")).spawn(|| {
-            thread::current().name().unwrap_or("").to_string()
-        }).unwrap();
+        let named = thread::Builder::new()
+            .name(String::from("silica-worker"))
+            .spawn(|| thread::current().name().unwrap_or("").to_string())
+            .unwrap();
         check("thread::Builder::name sets thread name", named.join().unwrap() == "silica-worker");
     }
     fs::remove_file("sub/inner.txt").unwrap();
@@ -198,6 +201,19 @@ fn main() {
     let before = std::time::SystemTime::now();
     thread::sleep(Duration::from_millis(1));
     check("the system time goes forward", std::time::SystemTime::now() > before);
+
+    // Phase 2: Real Frame-backed VMA, W^X enforcement, JIT RW->RX, PROT_NONE,
+    // MAP_FIXED, partial munmap, MADV_DONTNEED, VA recycling, stack guard reclamation,
+    // multi-CPU SchedContext pool, and live CapNotice revocation.
+    {
+        let shf = fs::OpenOptions::new().read(true).write(true).open("out.txt").unwrap();
+        arch::run_vma_jit_and_native_checks(check, shf.as_raw_fd());
+        // Thread stack guard & reclamation churn (16 threads spawn+join with PROT_NONE guards).
+        for i in 0..16u32 {
+            let h = thread::spawn(move || i * 3 + 1);
+            check("thread stack churn join succeeds", h.join().unwrap() == i * 3 + 1);
+        }
+    }
 
     // TCP, as far as its capability goes: one port to listen on, which is
     // its owner's choice, and no connecting out.

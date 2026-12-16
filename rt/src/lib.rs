@@ -223,6 +223,10 @@ pub const UP: u64 = 1 << 30;
 /// The most Untypeds a program adds from [`ProcessInfo::untyped_more`] on.
 pub const UNTYPED_EXTRA_MAX: u64 = 64;
 
+/// The most extra per-CPU scheduling contexts a program receives from
+/// [`ProcessInfo::sched_more`] on (beyond [`slots::SCHED`]).
+pub const SCHED_EXTRA_MAX: u64 = 64;
+
 /// What a program is told when it starts. Read-only, mapped by the parent.
 #[repr(C)]
 pub struct ProcessInfo {
@@ -271,6 +275,16 @@ pub struct ProcessInfo {
     pub entry: u64,
     /// Non-zero per-process identifier assigned by the parent/spawner.
     pub pid: u64,
+    /// Virtual base address of the initial thread's stack (0 if unspecified).
+    pub stack_base: u64,
+    /// Size in bytes of the initial thread's stack (0 if unspecified).
+    pub stack_size: u64,
+    /// First CapSpace slot holding additional per-CPU `SchedContext`
+    /// capabilities beyond [`slots::SCHED`], or 0 if none.
+    pub sched_more: u64,
+    /// Number of additional `SchedContext` capabilities starting at
+    /// [`ProcessInfo::sched_more`] (at most [`SCHED_EXTRA_MAX`]).
+    pub sched_extra: u64,
 }
 
 /// Where in the start-up page (after the [`ProcessInfo`] at its start) the
@@ -493,6 +507,9 @@ pub fn init_process(info: &'static ProcessInfo) {
                 mem::add_source(Cap(slot), s.bits);
             }
         }
+    }
+    if info.sched_more != 0 {
+        thread::init_sched_pool(info);
     }
 }
 

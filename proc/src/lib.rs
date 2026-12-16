@@ -25,8 +25,10 @@ pub mod root;
 pub const INFO_VADDR: usize = 0x7F00_0000_0000;
 /// Where a child's first IPC buffer is mapped.
 pub const IPC_VADDR: usize = 0x7F00_0001_0000;
-/// The lowest address of a child's first stack.
+/// The lowest address of a child's first stack (<= 1 MiB shares the 2 MiB PT
+/// of `INFO_VADDR`/`IPC_VADDR`; >= 2 MiB uses 2 MiB-aligned `LARGE_STACK_VADDR`).
 pub const STACK_VADDR: usize = 0x7F00_0010_0000;
+const LARGE_STACK_VADDR: usize = 0x7F00_0020_0000;
 const STACK_BITS: u8 = 18;
 /// Slots in a child's CapSpace, in bits, unless the program says otherwise.
 const SPACE_BITS: u8 = 10;
@@ -56,8 +58,9 @@ pub struct Parent {
     pub space: Cap,
     /// The parent's address space.
     pub aspace: Cap,
-    /// A page-aligned address in the parent's address space with 1 MiB of
-    /// nothing mapped after it: where the child's memory is filled in.
+    /// A page-aligned address in the parent's address space with 2 MiB of
+    /// nothing mapped after it (2 MiB-aligned to enable large-page `Prepared`
+    /// loading): where the child's memory is filled in.
     pub scratch: usize,
     /// An endpoint children report their exit on (each child gets a
     /// send-only capability badged with its `id`).
@@ -352,6 +355,10 @@ pub struct Program<'a> {
     /// take that one share however many it makes. `None`: the parent's own
     /// (`Parent::sched`), which the child then shares with its parent.
     pub sched: Option<Cap>,
+    /// Additional per-CPU `SchedContext` capabilities (derived read-only into
+    /// consecutive child CapSpace slots starting at `ProcessInfo::sched_more`)
+    /// so multi-threaded processes and nested spawners scale across cores.
+    pub sched_extra: &'a [Cap],
     /// Its address space isolated against speculative execution
     /// (`libsys::ASPACE_ISOLATED`): for a program that holds secrets. Every
     /// switch into or out of it flushes the processor's predictors.
@@ -366,7 +373,7 @@ pub struct Program<'a> {
     pub stack_bits: u8,
     /// Optional pre-loaded read-only image (`Prepared::new`) to share immutable
     /// `.text`/`.rodata` frames across spawns without copying them.
-    pub prepared: Option<&'a Prepared<'a>>,
+    pub prepared: Option<&'a Prepared>,
     /// Optional dynamic interpreter (`ld-silica.so`) ELF image, required when the
     /// executable carries a `PT_INTERP` header.
     pub interp: Option<&'a [u8]>,
@@ -396,6 +403,7 @@ impl<'a> Program<'a> {
             time: None,
             options: &[],
             sched: None,
+            sched_extra: &[],
             isolated: false,
             says_serving: None,
             stack_bits: STACK_BITS,
@@ -455,9 +463,11 @@ pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
 }
 
 /// Pre-validated ELF image with immutable read-only segments (`.text`,
-/// `.rodata`) loaded once into frames shared read-only across spawns. Keep
+/// `.rodata`) loaded once into owned frames (2 MiB `LARGE_BITS` chunks where
+/// alignment allows) shared read-only across spawns, and owned writable `.data`
+/// initializers so callers can drop the raw ELF bytes immediately. Keep
 /// `Prepared` alive while children spawned from it run.
-pub struct Prepared<'a> {
+pub struct Prepared {
     entry: u64,
     pie: bool,
     span: (u64, u64),
@@ -466,7 +476,7 @@ pub struct Prepared<'a> {
     phnum: u64,
     has_interp: bool,
     shared: Vec<SharedFrame>,
-    writable: Vec<WritableChunk<'a>>,
+    writable: Vec<WritableChunk>,
 }
 
 struct SharedFrame {
@@ -475,22 +485,24 @@ struct SharedFrame {
     rights: Rights,
 }
 
-struct WritableChunk<'a> {
+struct WritableChunk {
     vaddr: usize,
     bits: u8,
     rights: Rights,
-    data: &'a [u8],
+    data: Vec<u8>,
     offset: usize,
 }
 
-impl<'a> Prepared<'a> {
+impl Prepared {
     /// Validate `image` and load its read-only segments once into frames owned
-    /// by this `Prepared`. Writable segments are recorded for per-child copy.
-    pub fn new(p: &Parent, image: &'a [u8]) -> Result<Prepared<'a>, SpawnError> {
+    /// by this `Prepared`. Writable initializers are copied out so the caller
+    /// may drop `image` immediately after `Prepared::new` returns.
+    pub fn new(p: &Parent, image: &[u8]) -> Result<Prepared, SpawnError> {
         let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
         let span = elf.span().ok_or(SpawnError::Segment)?;
         let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let scratch_large = p.scratch & ((1usize << sys::LARGE_BITS) - 1) == 0;
         let mut prep = Prepared {
             entry: elf.entry,
             pie: elf.pie,
@@ -509,7 +521,9 @@ impl<'a> Prepared<'a> {
             );
             let mut at = start;
             while at < end {
-                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
+                let large_mask = (1u64 << sys::LARGE_BITS) - 1;
+                let max_bits = if !writable && scratch_large && (at & large_mask) == 0 { sys::LARGE_BITS } else { CHUNK_BITS };
+                let bits = (63 - (end - at).leading_zeros() as u8).min(max_bits);
                 let size = 1u64 << bits;
                 let from = at.max(seg.vaddr);
                 let off = (from - seg.vaddr) as usize;
@@ -520,7 +534,7 @@ impl<'a> Prepared<'a> {
                     (&[][..], 0)
                 };
                 if writable {
-                    prep.writable.push(WritableChunk { vaddr: at as usize, bits, rights, data, offset });
+                    prep.writable.push(WritableChunk { vaddr: at as usize, bits, rights, data: data.to_vec(), offset });
                 } else {
                     let frame = Object::new(ObjectType::Frame, bits)?;
                     if !data.is_empty() {
@@ -552,9 +566,14 @@ impl<'a> Prepared<'a> {
         }
         Ok(prep)
     }
+
+    /// Total writable + zero-init bytes required per child instance.
+    pub fn writable_bytes(&self) -> u64 {
+        self.writable.iter().map(|w| 1u64 << w.bits).sum()
+    }
 }
 
-impl Drop for Prepared<'_> {
+impl Drop for Prepared {
     fn drop(&mut self) {
         for sf in self.shared.drain(..) {
             // SAFETY: unmapped from the parent when created; destroying it
@@ -567,7 +586,7 @@ impl Drop for Prepared<'_> {
     }
 }
 
-impl core::fmt::Debug for Prepared<'_> {
+impl core::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Prepared")
             .field("entry", &self.entry)
@@ -584,7 +603,7 @@ impl core::fmt::Debug for Prepared<'_> {
 pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     let Program { image, mem_bits, .. } = *prog;
     if !(8..=20).contains(&prog.space_bits)
-        || !(12..=20).contains(&prog.stack_bits)
+        || !(12..=23).contains(&prog.stack_bits)
         || !(13..=56).contains(&mem_bits)
         || (prog.more && mem_bits < 14)
         || prog.options.len() > silica_rt::OPTIONS_MAX
@@ -876,7 +895,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
                     wc.rights,
                     None,
                     Some(&mut |mapped| {
-                        copy(wc.data, mapped + wc.offset);
+                        copy(&wc.data, mapped + wc.offset);
                     }),
                 )?;
             } else {
@@ -989,7 +1008,8 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         (main_entry as usize, 0)
     };
     // The stack, made first, mapped now that the address space has its image.
-    sys::map(c.aspace, own2, STACK_VADDR, rw)?;
+    let stack_vaddr = if stack_bits >= sys::LARGE_BITS { LARGE_STACK_VADDR } else { STACK_VADDR };
+    sys::map(c.aspace, own2, stack_vaddr, rw)?;
     let stack_slot = next_slot.replace(next_slot.get() + 1);
     if stack_slot >= 1 << space_bits {
         return Err(SpawnError::TooMany);
@@ -1011,7 +1031,10 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     rest.truncate(silica_rt::UNTYPED_EXTRA_MAX.saturating_sub(more) as usize);
     let extra = rest.len() as u64;
     let rest_at = first_free + 1 + more;
-    if rest_at + extra >= 1 << space_bits {
+    let sched_extra_count = prog.sched_extra.len().min(silica_rt::SCHED_EXTRA_MAX as usize) as u64;
+    let sched_at = rest_at + extra;
+    let total_used_slots = sched_at + sched_extra_count;
+    if total_used_slots >= 1 << space_bits {
         return Err(SpawnError::TooMany);
     }
     let own_bits = c.pieces.first().map_or(0, |&(_, bits)| bits - 1);
@@ -1019,7 +1042,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         magic: PROCESS_MAGIC,
         ipc_buffer: IPC_VADDR as u64,
         capspace_slots: 1 << space_bits,
-        first_free_slot: rest_at + extra,
+        first_free_slot: total_used_slots,
         untyped_bits: own_bits as u64,
         grants: granted,
         cpus: p.cpus,
@@ -1034,6 +1057,10 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         interp_base,
         entry: main_entry,
         pid: id.max(1),
+        stack_base: stack_vaddr as u64,
+        stack_size: 1u64 << stack_bits,
+        sched_more: if sched_extra_count > 0 { sched_at } else { 0 },
+        sched_extra: sched_extra_count,
     };
     // The program's own page, read-write: the runtime takes the seed of its
     // random number generator from it and overwrites it (`silica_rt::random`).
@@ -1132,6 +1159,11 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     // processor.
     let sched = prog.sched.unwrap_or(p.sched);
     sys::cap_derive(c.space, slots::SCHED.0, sched, Rights::READ, 0)?;
+    for (i, &extra_sched) in prog.sched_extra.iter().take(sched_extra_count as usize).enumerate() {
+        if extra_sched != Cap::NONE {
+            sys::cap_derive(c.space, sched_at + i as u64, extra_sched, Rights::READ, 0)?;
+        }
+    }
     sys::thread_bind(c.thread, sched)?;
     let mut installed = 0;
     let result = (|| {
@@ -1150,7 +1182,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         // address space, on the stack just mapped there.
         #[allow(unsafe_code)]
         unsafe {
-            sys::thread_start(c.thread, entry, STACK_VADDR + (1 << stack_bits), INFO_VADDR as u64, true)
+            sys::thread_start(c.thread, entry, stack_vaddr + (1 << stack_bits), INFO_VADDR as u64, true)
         }
     })();
     if result.is_err() {

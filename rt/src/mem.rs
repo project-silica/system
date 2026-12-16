@@ -21,6 +21,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod blocks;
+mod va;
 
 /// The program's blocks (`blocks`), under a lock: a program's threads
 /// allocate at once, and the heap asks for chunks holding its own lock.
@@ -255,49 +256,81 @@ impl Object {
     }
 }
 
-/// Where this program's own mappings go: from 64 GiB to 512 GiB, handed
-/// out upward by [`reserve`] and never reused. Above every image, below the
-/// start-up record, in the part of the address space the first page-table
-/// level of the image already covers, and below the lowest limit an IOMMU
-/// puts on device addresses (2^39), so a driver can give its device the
-/// addresses it uses itself.
-const RESERVE_BASE: u64 = 0x10_0000_0000;
-const RESERVE_END: u64 = 0x80_0000_0000;
-static RESERVED: AtomicU64 = AtomicU64::new(RESERVE_BASE);
+/// A `VaPool` protected by a minimal spinlock (zero heap allocations so the
+/// heap itself can call [`reserve`] while holding its own lock).
+struct VaLock {
+    lock: AtomicBool,
+    pool: UnsafeCell<va::VaPool>,
+}
 
-/// `bytes` of this program's address space that nothing else will be mapped
-/// in, at a multiple of `align` (a power of two, at least a page): where to
-/// map a frame. Address space is not memory: a reservation costs nothing
-/// until something is mapped there (and then page tables, one per 2 MiB
-/// touched, from the address space's own pool), so it is never given back.
-/// `None` when the range set aside for it is used up.
-pub fn reserve(bytes: usize, align: usize) -> Option<usize> {
-    let align = align.max(4096) as u64;
-    let mut at = RESERVED.load(Ordering::Relaxed);
-    loop {
-        let start = at.checked_add(align - 1)? & !(align - 1);
-        let end = start.checked_add((bytes as u64).checked_add(4095)? & !4095)?;
-        if end > RESERVE_END {
-            return None;
+// SAFETY: `pool` is only touched while `lock` is held.
+#[allow(unsafe_code)]
+unsafe impl Sync for VaLock {}
+
+impl VaLock {
+    const fn new(base: u64, end: u64) -> Self {
+        Self { lock: AtomicBool::new(false), pool: UnsafeCell::new(va::VaPool::new(base, end)) }
+    }
+
+    #[inline(never)]
+    fn alloc(&self, bytes: u64, align: u64) -> Option<u64> {
+        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
         }
-        match RESERVED.compare_exchange_weak(at, end, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return Some(start as usize),
-            Err(now) => at = now,
+        // SAFETY: `lock` is held exclusively by this caller.
+        #[allow(unsafe_code)]
+        let r = unsafe { &mut *self.pool.get() }.alloc(bytes, align);
+        self.lock.store(false, Ordering::Release);
+        r
+    }
+
+    #[inline(never)]
+    fn free(&self, addr: u64, bytes: u64) {
+        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
         }
+        // SAFETY: `lock` is held exclusively by this caller.
+        #[allow(unsafe_code)]
+        unsafe { &mut *self.pool.get() }.free(addr, bytes);
+        self.lock.store(false, Ordering::Release);
     }
 }
 
-/// Where memory lent by other programs is mapped ([`map_peer`]): 512 GiB to
-/// 1 TiB. A peer can take its memory back at any moment (it revokes the
-/// frame, or ends), which unmaps it here. A program's supervisor answers a
-/// fault in this range by mapping a page of zeros in its place, so reading
-/// or writing lent memory never stops the program: memory that was lent
-/// can turn into zeros, and code that reads it treats what it reads as
-/// untrusted anyway. Nowhere else is a missing page forgiven.
+/// Where this program's own mappings go: 64 GiB to 512 GiB (448 GiB, below
+/// the lowest 2^39 IOMMU address limit so drivers can hand the same addresses
+/// to devices). Backed by a coalescing free-list interval allocator so callers
+/// that explicitly unmap and call [`unreserve`] recycle VA space without leaks.
+const RESERVE_BASE: u64 = 0x10_0000_0000;
+const RESERVE_END: u64 = 0x80_0000_0000;
+static RESERVE_POOL: VaLock = VaLock::new(RESERVE_BASE, RESERVE_END);
+
+/// `bytes` of this program's address space that nothing else will be mapped
+/// in, at a multiple of `align` (a power of two, at least a page): where to
+/// map a frame.
+pub fn reserve(bytes: usize, align: usize) -> Option<usize> {
+    RESERVE_POOL.alloc(bytes as u64, align.max(4096) as u64).map(|a| a as usize)
+}
+
+/// Return a previously [`reserve`]d virtual address range `[addr, addr + bytes)`
+/// back to the free-list pool with automatic coalescing.
+///
+/// # Safety
+/// Nothing may be mapped in `[addr, addr + bytes)`, and no live pointer or
+/// [`Mmio`] handle may ever access this range again.
+#[allow(unsafe_code)]
+pub unsafe fn unreserve(addr: usize, bytes: usize) {
+    RESERVE_POOL.free(addr as u64, bytes as u64);
+}
+
+/// Where memory lent by other programs is mapped ([`map_peer`], [`Lent`]):
+/// 512 GiB to 16 TiB (15.5 TiB). A peer can take its memory back at any moment
+/// (it revokes the frame, or ends), which unmaps it here. A program's supervisor
+/// answers a fault in this range by mapping a page of zeros in its place, so
+/// reading or writing lent memory never stops the program.
 pub const PEER_BASE: u64 = 0x80_0000_0000;
-/// One past the end of that range.
-pub const PEER_END: u64 = 0x100_0000_0000;
-static PEER_RESERVED: AtomicU64 = AtomicU64::new(PEER_BASE);
+/// One past the end of that range (16 TiB).
+pub const PEER_END: u64 = 0x1000_0000_0000;
+static PEER_POOL: VaLock = VaLock::new(PEER_BASE, PEER_END);
 
 /// Map `frame`, of `2^bits` bytes, lent by another program, with `rights`,
 /// and say where. See [`PEER_BASE`] for what happens when the lender takes
@@ -305,16 +338,11 @@ static PEER_RESERVED: AtomicU64 = AtomicU64::new(PEER_BASE);
 pub fn map_peer(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
     let size = 1u64.checked_shl(bits as u32).ok_or(Error::BadArg)?;
     let align = size.min(1 << sys::LARGE_BITS);
-    let mut at = PEER_RESERVED.load(Ordering::Relaxed);
-    let start = loop {
-        let start = (at + align - 1) & !(align - 1);
-        let end = start.checked_add(size).filter(|e| *e <= PEER_END).ok_or(Error::NoMemory)?;
-        match PEER_RESERVED.compare_exchange_weak(at, end, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break start,
-            Err(now) => at = now,
-        }
-    };
-    sys::map(slots::ASPACE, frame, start as usize, rights)?;
+    let start = PEER_POOL.alloc(size, align).ok_or(Error::NoMemory)?;
+    if let Err(e) = sys::map(slots::ASPACE, frame, start as usize, rights) {
+        PEER_POOL.free(start, size);
+        return Err(e);
+    }
     Ok(start as usize)
 }
 
@@ -356,23 +384,10 @@ impl Lent {
     /// `rights`.
     pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<Lent, Error> {
         let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
-        let at = match reused(bits) {
-            Some(at) => at,
-            None => {
-                let align = (size as u64).min(1 << sys::LARGE_BITS);
-                let mut at = PEER_RESERVED.load(Ordering::Relaxed);
-                loop {
-                    let start = (at + align - 1) & !(align - 1);
-                    let end = start.checked_add(size as u64).filter(|e| *e <= PEER_END).ok_or(Error::NoMemory)?;
-                    match PEER_RESERVED.compare_exchange_weak(at, end, Ordering::Relaxed, Ordering::Relaxed) {
-                        Ok(_) => break start as usize,
-                        Err(now) => at = now,
-                    }
-                }
-            }
-        };
+        let align = (size as u64).min(1 << sys::LARGE_BITS);
+        let at = PEER_POOL.alloc(size as u64, align).ok_or(Error::NoMemory)? as usize;
         if let Err(e) = sys::map(slots::ASPACE, frame, at, rights) {
-            give_back(at, bits);
+            PEER_POOL.free(at as u64, size as u64);
             return Err(e);
         }
         // SAFETY: just mapped among lent memory, whose range no other
@@ -396,50 +411,9 @@ impl Drop for Lent {
         let cleared = unsafe { sys::unmap_range(slots::ASPACE, at, len) };
         // A range that could not be emptied is not used again.
         if cleared.is_ok() {
-            give_back(at, len.trailing_zeros() as u8);
+            PEER_POOL.free(at as u64, len as u64);
         }
     }
-}
-
-/// Ranges of lent memory let go of, for the next [`Lent`] of the same
-/// size: `address | bits` (addresses are page-aligned), 0 for none. A
-/// range that does not fit is not used again (address space, not memory).
-const FREE_RANGES: usize = 256;
-struct Ranges {
-    lock: AtomicBool,
-    at: core::cell::UnsafeCell<[u64; FREE_RANGES]>,
-}
-// SAFETY: `at` is touched only holding `lock`.
-#[allow(unsafe_code)]
-unsafe impl Sync for Ranges {}
-static RANGES: Ranges = Ranges { lock: AtomicBool::new(false), at: core::cell::UnsafeCell::new([0; FREE_RANGES]) };
-
-fn ranges<R>(f: impl FnOnce(&mut [u64; FREE_RANGES]) -> R) -> R {
-    while RANGES.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: the lock is held, so this is the only reference.
-    #[allow(unsafe_code)]
-    let r = f(unsafe { &mut *RANGES.at.get() });
-    RANGES.lock.store(false, Ordering::Release);
-    r
-}
-
-fn reused(bits: u8) -> Option<usize> {
-    ranges(|r| {
-        let k = r.iter().position(|e| *e != 0 && *e & 0xFFF == bits as u64)?;
-        let at = r[k] & !0xFFF;
-        r[k] = 0;
-        Some(at as usize)
-    })
-}
-
-fn give_back(at: usize, bits: u8) {
-    ranges(|r| {
-        if let Some(e) = r.iter_mut().find(|e| **e == 0) {
-            *e = at as u64 | bits as u64;
-        }
-    })
 }
 
 /// Map `frame`, of `2^bits` bytes, somewhere in this program with `rights`,
@@ -448,7 +422,14 @@ fn give_back(at: usize, bits: u8) {
 pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
     let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
     let at = reserve(size, size.min(1 << sys::LARGE_BITS)).ok_or(Error::NoMemory)?;
-    sys::map(slots::ASPACE, frame, at, rights)?;
+    if let Err(e) = sys::map(slots::ASPACE, frame, at, rights) {
+        // SAFETY: mapping failed so nothing is mapped at `at`.
+        #[allow(unsafe_code)]
+        unsafe {
+            unreserve(at, size)
+        };
+        return Err(e);
+    }
     Ok(at)
 }
 
@@ -457,7 +438,14 @@ pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
 pub fn map_wc(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
     let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
     let at = reserve(size, size.min(1 << sys::LARGE_BITS)).ok_or(Error::NoMemory)?;
-    sys::map_wc(slots::ASPACE, frame, at, rights)?;
+    if let Err(e) = sys::map_wc(slots::ASPACE, frame, at, rights) {
+        // SAFETY: mapping failed so nothing is mapped at `at`.
+        #[allow(unsafe_code)]
+        unsafe {
+            unreserve(at, size)
+        };
+        return Err(e);
+    }
     Ok(at)
 }
 

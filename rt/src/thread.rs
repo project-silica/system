@@ -21,8 +21,66 @@ use crate::ipc::{free_slot, release_slot};
 use crate::mem::{Memory, Object};
 use crate::slots;
 use crate::sys::{self, Cap, Error, IpcBuffer, ObjectType, block};
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use silica_idl_rt::MAX_CAPS;
+
+/// Pool of scheduling contexts available to this process (`slots::SCHED` plus
+/// any extra per-CPU `SchedContext` capabilities passed in `ProcessInfo`).
+const SCHED_POOL_CAP: usize = (crate::SCHED_EXTRA_MAX as usize) + 1;
+static SCHED_CAPS: [AtomicU64; SCHED_POOL_CAP] = [const { AtomicU64::new(0) }; SCHED_POOL_CAP];
+static SCHED_COUNT: AtomicUsize = AtomicUsize::new(1);
+static NEXT_SCHED: AtomicUsize = AtomicUsize::new(1);
+
+#[cold]
+#[inline(never)]
+pub(crate) fn init_sched_pool(info: &crate::ProcessInfo) {
+    SCHED_CAPS[0].store(slots::SCHED.0, Ordering::Relaxed);
+    let mut n = 1usize;
+    let extra = info.sched_extra.min(crate::SCHED_EXTRA_MAX);
+    let mut i = 0u64;
+    while i < extra && n < SCHED_POOL_CAP {
+        let slot = info.sched_more + i;
+        if let Ok(Some(s)) = sys::inspect_slot(slots::SPACE, slot)
+            && s.ty == ObjectType::SchedContext
+        {
+            SCHED_CAPS[n].store(slot, Ordering::Relaxed);
+            n += 1;
+        }
+        i += 1;
+    }
+    SCHED_COUNT.store(n, Ordering::Release);
+}
+
+/// Number of `SchedContext` capabilities in this process's pool (at least 1).
+pub fn sched_count() -> usize {
+    SCHED_COUNT.load(Ordering::Acquire).max(1)
+}
+
+/// Return the `idx`-th `SchedContext` capability in this process's pool
+/// (`0` is [`slots::SCHED`]; `1..sched_count()` are extra per-CPU contexts).
+pub fn sched_cap(idx: usize) -> Option<Cap> {
+    let n = sched_count();
+    if idx >= n {
+        return None;
+    }
+    let raw = SCHED_CAPS[idx].load(Ordering::Relaxed);
+    if raw == 0 && idx == 0 {
+        Some(slots::SCHED)
+    } else if raw != 0 {
+        Some(Cap(raw))
+    } else {
+        None
+    }
+}
+
+fn next_sched() -> Cap {
+    let n = sched_count();
+    if n <= 1 {
+        return slots::SCHED;
+    }
+    let idx = NEXT_SCHED.fetch_add(1, Ordering::Relaxed) % n;
+    sched_cap(idx).unwrap_or(slots::SCHED)
+}
 
 /// The first thread's block (and the reserved bytes the thread-local ABI
 /// keeps beside it), for a program with no thread-local data.
@@ -89,6 +147,15 @@ impl Thread {
     /// thread-local data) must stay the thread's until this is dropped,
     /// and `entry` must not return.
     pub unsafe fn start(entry: extern "C" fn(usize) -> !, arg: usize, stack_top: usize, tp: usize) -> Result<Thread, Error> {
+        // SAFETY: caller's invariants passed through to `start_on`.
+        unsafe { Self::start_on(next_sched(), entry, arg, stack_top, tp) }
+    }
+
+    /// Start a thread bound explicitly to scheduling context `sched`.
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Thread::start`].
+    pub unsafe fn start_on(sched: Cap, entry: extern "C" fn(usize) -> !, arg: usize, stack_top: usize, tp: usize) -> Result<Thread, Error> {
         let object = Object::new(ObjectType::Thread, 0)?;
         let mut t = Thread { object: Some(object), ipc: None };
         let ipc = Memory::new(sys::IPC_BUFFER_BITS)?;
@@ -101,7 +168,7 @@ impl Thread {
         // for; the thread has not started.
         unsafe { (tp as *mut usize).byte_offset(block::WORD_AT[block::IPC_BUFFER]).write(at) };
         sys::thread_configure(cap, Cap::SAME, Cap::SAME, Cap::SAME, frame)?;
-        sys::thread_bind(cap, slots::SCHED)?;
+        sys::thread_bind(cap, sched)?;
         // The record the entry code reads: the pointer, the function, its
         // argument, at the stack's top (16-byte aligned).
         let record = (stack_top - 32) & !15;

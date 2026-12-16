@@ -40,11 +40,11 @@ use silica_formats::elf::Elf;
 use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
-    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR,
-    SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM,
-    SLOT_TCP, SLOT_VOLUMES,
+    AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_CERTS,
+    SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION,
+    SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
-use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Program, Restarts, spawn};
+use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Prepared, Program, Restarts, spawn};
 use silica_protocols::app::activation as app_act;
 use silica_protocols::device::manager as dev_mgr;
 use silica_protocols::entropy::source as entropy_src;
@@ -106,6 +106,7 @@ const SIG_FSD_RESTART: u64 = 1 << 8;
 const SIG_TPM_CHANGED: u64 = 1 << 18;
 const SIG_FS_CHANGED: u64 = 1 << 19;
 const SIG_PKGSTORE_CHANGED: u64 = 1 << 20;
+const SIG_LOW_MEM: u64 = 1 << 21;
 
 /// Keep-page layout (`slots::KEEP`, 4096 bytes):
 /// - `0..528`: workspace state (`SES1`)
@@ -178,6 +179,7 @@ impl LiveGrant {
 
 struct RunningApp {
     app_id: String,
+    bundle_id: [u8; PKG_DIGEST],
     child_id: u64,
     child: Child,
     events: OwnedObject,
@@ -222,6 +224,12 @@ struct SessionService {
     loader_grants: BTreeMap<u64, Vec<[u8; PKG_DIGEST]>>,
     /// Immutable shared physical `Frame` cache for verified `.so` images (`(bundle_id, soname)` -> `(Frame, exact_len)`).
     loader_frames: BTreeMap<([u8; PKG_DIGEST], String), (OwnedObject, u64)>,
+    /// Pre-loaded shared RX `.text`/`.rodata` `Prepared` images keyed by bundle digest
+    /// (`(Prepared, optional PT_INTERP soname, raw ELF byte length)`). Unused entries are
+    /// evicted on `SIG_LOW_MEM` pressure from `mem::watch_low`.
+    prepared_apps: BTreeMap<[u8; PKG_DIGEST], (Prepared, Option<String>, usize)>,
+    /// Low-memory notification handle kept alive for `mem::watch_low`.
+    low_mem_note: Option<Handle>,
     /// Current caller badge (used during Notifications / Picker dispatch).
     active_badge: u64,
     listed_grants: Vec<GrantRecord<'static>>,
@@ -258,8 +266,24 @@ impl SessionService {
             library_bundles: BTreeMap::new(),
             loader_grants: BTreeMap::new(),
             loader_frames: BTreeMap::new(),
+            prepared_apps: BTreeMap::new(),
+            low_mem_note: None,
             active_badge: 0,
             listed_grants: Vec::new(),
+        }
+    }
+
+    fn evict_unused_prepared(&mut self) {
+        let active: Vec<[u8; PKG_DIGEST]> = self.running.iter().map(|r| r.bundle_id).collect();
+        self.prepared_apps.retain(|k, _| active.contains(k));
+        let _ = mem::trim();
+    }
+
+    fn arm_low_mem_watch(&mut self) {
+        if let Some(note) = derive_handle(slots::EVENTS, Rights::WRITE, SIG_LOW_MEM) {
+            let mark = (mem::available() / 6).max(16 << 20);
+            mem::watch_low(mark, note.cap());
+            self.low_mem_note = Some(note);
         }
     }
 
@@ -862,11 +886,41 @@ impl SessionService {
             cur_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(next_dir.dir, SERVICE_CALL_LIMIT));
         }
         let bin_file = cur_dir.open_file(comps[comps.len() - 1], FILE_RO_RIGHTS).map_err(|_| Error::SpawnFailed)?;
-        let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(bin_file.file, SERVICE_CALL_LIMIT));
-        let max_elf_bytes = (1usize << manifest.memory_bits) / 2;
-        let Some(image) = read_file_bounded(&mut f, max_elf_bytes) else {
-            println!("sessiond: app '{}' binary '{}' unreadable or exceeds budget", manifest.id, manifest.bin);
-            return Err(Error::SpawnFailed);
+        // Load or reuse `Prepared` shared RX `.text`/`.rodata` frames (dropping raw ELF
+        // bytes immediately once prepared; falls back to direct raw ELF if tight on RAM).
+        let mut fallback_image: Option<Vec<u8>> = None;
+        let (interp_name, elf_bytes_for_plan) = if let Some((prep, interp, _)) = self.prepared_apps.get(&bundle_id) {
+            (interp.clone(), prep.writable_bytes() as usize)
+        } else {
+            let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(bin_file.file, SERVICE_CALL_LIMIT));
+            let max_elf_bytes = (1usize << manifest.memory_bits).min(mem::available() as usize) / 2;
+            let Some(image) = read_file_bounded(&mut f, max_elf_bytes.max(1 << 20)) else {
+                println!("sessiond: app '{}' binary '{}' unreadable or exceeds budget", manifest.id, manifest.bin);
+                return Err(Error::SpawnFailed);
+            };
+            let interp = Elf::parse(&image, silica_formats::elf::EM_NATIVE).ok().and_then(|e| e.interp().ok().flatten()).map(String::from);
+            let raw_len = image.len();
+            let prep_res = Prepared::new(&self.parent, &image).or_else(|e| {
+                if matches!(e, silica_proc::SpawnError::Kernel(sys::Error::NoMemory)) {
+                    self.evict_unused_prepared();
+                    Prepared::new(&self.parent, &image)
+                } else {
+                    Err(e)
+                }
+            });
+            match prep_res {
+                Ok(prep) => {
+                    let writable_bytes = prep.writable_bytes() as usize;
+                    drop(image);
+                    let _ = mem::trim();
+                    self.prepared_apps.insert(bundle_id, (prep, interp.clone(), raw_len));
+                    (interp, writable_bytes)
+                }
+                Err(_) => {
+                    fallback_image = Some(image);
+                    (interp, raw_len)
+                }
+            }
         };
 
         let Ok(events) = OwnedObject::new(ObjectType::Notification, 0) else {
@@ -900,8 +954,6 @@ impl SessionService {
         }
 
         // Dynamic PIE / shared-library support (`silica.pkg.Loader`, capability-scoped).
-        let interp_name: Option<String> =
-            Elf::parse(&image, silica_formats::elf::EM_NATIVE).ok().and_then(|e| e.interp().ok().flatten()).map(String::from);
         let mut authorized_lib_bundles: Vec<[u8; PKG_DIGEST]> = Vec::new();
         if interp_name.is_some() || !manifest.libs.is_empty() {
             authorized_lib_bundles.push(bundle_id);
@@ -1006,6 +1058,28 @@ impl SessionService {
                         template_gates.push(vec![g, bundle_rep.root]);
                     }
                 }
+                AppCap::Fonts => {
+                    if let Some(&fonts_id) = self.library_bundles.get("silica-fonts")
+                        && self.pkgstore.trust(&fonts_id).is_ok_and(|r| r.system)
+                        && let Ok(bundle_rep) = self.pkgstore.open(&fonts_id)
+                        && let Some(g) = derive_handle(bundle_rep.root.cap(), rights, 0)
+                    {
+                        child_grants[SLOT_FONTS as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g, bundle_rep.root]);
+                    }
+                }
+                AppCap::Certs => {
+                    if let Some(&certs_id) = self.library_bundles.get("silica-certs")
+                        && self.pkgstore.trust(&certs_id).is_ok_and(|r| r.system)
+                        && let Ok(bundle_rep) = self.pkgstore.open(&certs_id)
+                        && let Some(g) = derive_handle(bundle_rep.root.cap(), rights, 0)
+                    {
+                        child_grants[SLOT_CERTS as usize] = Grant::lend(g.cap(), rights);
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g, bundle_rep.root]);
+                    }
+                }
                 AppCap::Home { write } if is_system => {
                     if let Some(home_handle) = self.open_user_home(*write)
                         && let Some(g) = derive_handle(home_handle.cap(), rights, 0)
@@ -1091,7 +1165,18 @@ impl SessionService {
         } else {
             Vec::new()
         };
-        let mut plan = launch_memory_plan(manifest.memory_bits, has_ui, image.len(), &displays, mem::available());
+        let sched_pool: Vec<Cap> = (0..silica_rt::thread::sched_count()).filter_map(silica_rt::thread::sched_cap).collect();
+        let (primary_sched, sched_extra): (Option<Cap>, Vec<Cap>) = if sched_pool.len() > 1 {
+            let pick = (child_id as usize) % sched_pool.len();
+            let primary = sched_pool[pick];
+            let extras = sched_pool.iter().enumerate().filter(|&(i, _)| i != pick).map(|(_, &c)| c).collect();
+            (Some(primary), extras)
+        } else {
+            (sched_pool.first().copied(), Vec::new())
+        };
+        let mut plan = launch_memory_plan(manifest.memory_bits, has_ui, elf_bytes_for_plan, &displays, mem::available());
+        let prep_ref = self.prepared_apps.get(&bundle_id).map(|(p, _, _)| p);
+        let raw_slice: &[u8] = fallback_image.as_deref().unwrap_or(&[]);
         let spawned = loop {
             let prog = Program {
                 mem_bits: plan.mem_bits,
@@ -1100,10 +1185,13 @@ impl SessionService {
                 stack_bits: plan.stack_bits,
                 grants: &child_grants,
                 events: Some(events.cap()),
+                sched: primary_sched,
+                sched_extra: &sched_extra,
                 args,
                 options: options.as_bytes(),
+                prepared: prep_ref,
                 interp: interp_image.as_deref(),
-                ..Program::new(&image, child_id)
+                ..Program::new(raw_slice, child_id)
             };
             match spawn(&self.parent, &prog) {
                 Ok(c) => break Ok(c),
@@ -1113,7 +1201,7 @@ impl SessionService {
                 Err(e) => break Err(e),
             }
         };
-        drop(image);
+        drop(fallback_image);
         drop(interp_image);
         let _ = mem::trim();
 
@@ -1137,7 +1225,7 @@ impl SessionService {
 
         let now = silica_rt::clock().now();
         self.app_restart_entry(&manifest.id).started(now);
-        self.running.push(RunningApp { app_id: manifest.id.clone(), child_id, child, events, activation, grants: live_grants });
+        self.running.push(RunningApp { app_id: manifest.id.clone(), bundle_id, child_id, child, events, activation, grants: live_grants });
         println!("sessiond: launched '{}' v{} (child {})", manifest.id, manifest.version, child_id);
         self.notify_pref_watchers();
         Ok(())
@@ -1822,6 +1910,9 @@ impl SessionService {
         if bits & SIG_FS_CHANGED != 0 && !self.core.is_configured() && self.try_load_credential() {
             self.notify_pref_watchers();
         }
+        if bits & SIG_LOW_MEM != 0 {
+            self.evict_unused_prepared();
+        }
     }
 
     fn shutdown(&mut self) -> ! {
@@ -2194,12 +2285,13 @@ fn load_kept_preferences(keep: &Mmio, core: &mut SessionCore) {
 }
 
 fn main(info: &'static ProcessInfo) -> i64 {
-    let Some(scratch) = mem::reserve(1 << 20, 1 << 21) else {
+    let Some(scratch) = mem::reserve(1 << 21, 1 << 21) else {
         println!("ERROR: sessiond: no address space for child spawning");
         return 1;
     };
     let parent = Parent { fault: ENDPOINT, ..Parent::of(info, ENDPOINT, scratch) };
     let mut service = SessionService::new(parent);
+    service.arm_low_mem_watch();
 
     service.watch_fs();
     let _ = service.try_load_credential();
