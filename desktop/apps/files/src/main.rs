@@ -25,7 +25,7 @@ use silica_sdk::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpe
 use silica_sdk::{HeaderControl, SLOT_COMPOSITOR, SLOT_HOME, SLOT_VOLUMES, Surface};
 use silica_ui::a11y::A11yTree;
 use silica_ui::font::GlyphAtlas;
-use silica_ui::tokens::ThemeKind;
+use silica_ui::tokens::{AccentColor, ThemeKind};
 
 silica_rt::main!(main);
 
@@ -134,6 +134,7 @@ impl FilesApp {
             return;
         }
         self.state.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
+        self.state.set_accent(AccentColor::from_u8(self.surface.accent()));
         self.render_and_present();
     }
 
@@ -147,6 +148,7 @@ impl FilesApp {
     /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
     fn render_and_present(&mut self) {
         let theme = if self.surface.dark_theme() { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
+        self.state.set_accent(AccentColor::from_u8(self.surface.accent()));
         let focused = self.surface.focused();
         let Some(mut canvas) = self.surface.canvas() else { return };
         self.state.render(&mut canvas, &mut self.atlas, theme, focused, &mut self.a11y);
@@ -650,7 +652,7 @@ impl FilesApp {
         let mut events = Vec::new();
         self.surface.poll_events(&mut events);
         // Every configure (size, focus, theme, tile, scale) is drawn and presented.
-        let mut needs_redraw = self.surface.behind();
+        let mut needs_redraw = self.surface.behind() | self.state.set_accent(AccentColor::from_u8(self.surface.accent()));
 
         let now_ns = silica_rt::clock().now();
         for ev in events {

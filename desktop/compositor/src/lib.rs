@@ -27,7 +27,7 @@ use silica_ui::chrome::{WINDOW_HEADER_H as CHROME_WINDOW_HEADER_H, render_wallpa
 use silica_ui::draw::{Icon, draw_icon, fill_rounded_rect, stroke_rounded_rect};
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::keymap::KeymapId;
-use silica_ui::tokens::{Color, Elevation, MaterialKind, Radii, ThemeKind, theme};
+use silica_ui::tokens::{AccentColor, Color, Elevation, MaterialKind, Radii, Theme, ThemeKind};
 
 pub mod buffers;
 pub mod dst;
@@ -2997,7 +2997,8 @@ impl CompositorCore {
             self.row_scratch.resize(out.width as usize, 0);
         }
 
-        let th = theme(self.theme);
+        let th = Theme::with_accent(self.theme, AccentColor::from_u8(self.accent));
+        let th = &th;
         let drag_snap = match self.grab {
             Grab::Move { window_id, moved: true, snap_preview: Some(t), .. } => Some((window_id, t)),
             _ => None,
@@ -3955,6 +3956,28 @@ mod tests {
         let after = c.window(w).unwrap().drawn_rect();
         assert_eq!((after.x, after.y), (0, 0));
         assert_eq!(after.w, 1280);
+    }
+
+    #[test]
+    fn set_accent_updates_surface_state_and_focused_border_pixels() {
+        let mut c = test_core();
+        let w = c.create_surface("App", "files", SurfaceRole::Normal, 320, 220).unwrap();
+        attach_configured(&mut c, w);
+        c.show_surface(w, &[]);
+        let mut teal_fb = vec![0u32; 1280 * 800];
+        let _ = c.compose_output_rects(0, &mut teal_fb, 1280, true, |_id, _y, _x0, dst| {
+            dst.fill(0xFF22_2222);
+            true
+        });
+
+        c.set_accent(AccentColor::Rose as u8);
+        assert_eq!(c.latest_surface_state(w).expect("state").accent, AccentColor::Rose as u8);
+        let mut rose_fb = vec![0u32; 1280 * 800];
+        let _ = c.compose_output_rects(0, &mut rose_fb, 1280, true, |_id, _y, _x0, dst| {
+            dst.fill(0xFF22_2222);
+            true
+        });
+        assert_ne!(teal_fb, rose_fb, "compositor focused window rim must reflect live accent color");
     }
 
     #[test]

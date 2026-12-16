@@ -33,7 +33,7 @@ use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::icons::SvgIcon;
 use silica_ui::kit::glass;
-use silica_ui::tokens::{Color, DARK_PRISM, Theme, ThemeKind, theme};
+use silica_ui::tokens::{AccentColor, Color, DARK_PRISM, Theme, ThemeKind};
 use silica_ui::widgets::{
     ButtonState, ContextMenuEvent, ContextMenuItem, ContextMenuLayout, ContextMenuState, ScrollbarEvent, ScrollbarState, draw_context_menu,
     draw_scrollbar,
@@ -254,6 +254,7 @@ pub struct TerminalState {
     width: u32,
     height: u32,
     maximized_or_tiled: bool,
+    accent: AccentColor,
     cell_w: u32,
     cols: u32,
     rows: u32,
@@ -310,6 +311,7 @@ impl TerminalState {
             width: w,
             height: h,
             maximized_or_tiled: false,
+            accent: AccentColor::SilicaTeal,
             cell_w,
             cols,
             rows,
@@ -349,6 +351,15 @@ impl TerminalState {
         self.push_line("Silica Terminal — capability-scoped local shell", LineKind::Accent);
         self.push_line("Type 'help' for commands, 'status --capabilities' for live grants.", LineKind::Muted);
         self.sync_grid();
+    }
+
+    /// Update the live system accent palette used when rendering Terminal.
+    pub fn set_accent(&mut self, accent: AccentColor) -> bool {
+        if self.accent == accent {
+            return false;
+        }
+        self.accent = accent;
+        true
     }
 
     /// Update maximized/tiled presentation mode (0 px vs 12 px corners & Restore icon).
@@ -1624,7 +1635,7 @@ impl TerminalState {
         focused: bool,
         a11y: &mut A11yTree,
     ) -> WindowHeaderHits {
-        let th = &glass::palette(theme(theme_kind));
+        let th = &glass::palette(&Theme::with_accent(theme_kind, self.accent));
         let paper = terminal_paper(th);
         let bounds = canvas.bounds();
         a11y.clear();
@@ -2443,5 +2454,35 @@ mod tests {
         let resized_grid_text: String = term.grid().cells().iter().collect();
         assert!(resized_grid_text.contains("beta-two"));
         assert!(resized_grid_text.contains("partial-cmd"));
+    }
+
+    #[test]
+    fn live_accent_change_updates_terminal_pixels_and_new_tabs() {
+        let mut win = TerminalWindow::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        let mut atlas = GlyphAtlas::new();
+        let mut a11y = A11yTree::new();
+
+        let mut teal = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        {
+            let mut canvas = Canvas::new(&mut teal, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            win.render(&mut canvas, &mut atlas, ThemeKind::DarkPrism, true, &mut a11y);
+        }
+
+        assert!(win.set_accent(AccentColor::Amber));
+        let mut amber = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        {
+            let mut canvas = Canvas::new(&mut amber, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            win.render(&mut canvas, &mut atlas, ThemeKind::DarkPrism, true, &mut a11y);
+        }
+        assert_ne!(teal, amber, "Terminal must repaint with the live system accent color");
+
+        // Opening a second tab inherits the live accent color.
+        let mut prov = MockTelemetry::healthy();
+        let _ = win.handle_ui_event(
+            UiEvent::Key { usage: 0x17, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 },
+            &WindowHeaderHits::default(),
+            &mut prov,
+        );
+        assert_eq!(win.accent, AccentColor::Amber);
     }
 }

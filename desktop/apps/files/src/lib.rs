@@ -29,7 +29,7 @@ use silica_ui::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::icons::SvgIcon;
 use silica_ui::kit::glass;
-use silica_ui::tokens::{Color, Theme, ThemeKind, theme};
+use silica_ui::tokens::{AccentColor, Color, Theme, ThemeKind};
 use silica_ui::widgets::{
     ButtonState, ButtonStyle, ContextMenuEvent, ContextMenuItem, ContextMenuLayout, ContextMenuState, ScrollbarEvent, ScrollbarState,
     draw_context_menu, draw_scrollbar,
@@ -634,6 +634,7 @@ pub struct FilesState {
     browser: Browser,
     image: Option<silica_png::Image>,
     standalone: bool,
+    accent: AccentColor,
     active_tab: usize,
     mode: ViewMode,
     maximized_or_tiled: bool,
@@ -712,6 +713,7 @@ impl FilesState {
             browser: Browser::default(),
             image: None,
             standalone: false,
+            accent: AccentColor::SilicaTeal,
             hovered_tab: None,
             hovered_row: None,
             hovered_editor: false,
@@ -730,6 +732,21 @@ impl FilesState {
             hits: FilesHits::default(),
             a11y_targets: Vec::new(),
         }
+    }
+
+    /// Update the live system accent palette used when rendering Files / Text.
+    pub fn set_accent(&mut self, accent: AccentColor) -> bool {
+        if self.accent == accent {
+            return false;
+        }
+        self.accent = accent;
+        true
+    }
+
+    /// Current system accent color used when rendering.
+    #[inline]
+    pub const fn accent(&self) -> AccentColor {
+        self.accent
     }
 
     /// Active horizontal scope tab index (`0..3`).
@@ -2197,7 +2214,7 @@ impl FilesState {
             return;
         }
 
-        let th = &glass::palette(theme(theme_kind));
+        let th = &glass::palette(&Theme::with_accent(theme_kind, self.accent));
         let full = Rect::new(0, 0, w, h);
         self.viewport_rect = full;
 
@@ -3561,5 +3578,31 @@ mod tests {
         assert!(redraw);
         assert_eq!(cmd, FilesCommand::None);
         assert_eq!(state.mode(), ViewMode::Table);
+    }
+
+    #[test]
+    fn live_accent_change_updates_rendered_pixels() {
+        let mut state = FilesState::new();
+        state.set_entries(vec![FileEntry::new("notes.txt", false, 42, "")], true, false, String::from("Your files · RW"));
+        let mut atlas = GlyphAtlas::new();
+        let mut a11y = A11yTree::new();
+
+        let mut teal = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        {
+            let mut canvas = Canvas::new(&mut teal, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            state.render(&mut canvas, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
+        }
+
+        assert!(!state.set_accent(AccentColor::SilicaTeal));
+        assert!(state.set_accent(AccentColor::Rose));
+        assert_eq!(state.accent(), AccentColor::Rose);
+
+        let mut rose = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
+        {
+            let mut canvas = Canvas::new(&mut rose, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
+            state.render(&mut canvas, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
+        }
+
+        assert_ne!(teal, rose, "Files must repaint with the live system accent color");
     }
 }

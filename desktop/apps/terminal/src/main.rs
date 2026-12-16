@@ -36,7 +36,7 @@ use silica_sdk::{HeaderControl, SLOT_COMPOSITOR, SLOT_SESSION, SLOT_SYSTEM, Surf
 use silica_ui::a11y::A11yTree;
 use silica_ui::chrome::WindowHeaderHits;
 use silica_ui::font::GlyphAtlas;
-use silica_ui::tokens::ThemeKind;
+use silica_ui::tokens::{AccentColor, ThemeKind};
 
 silica_rt::main!(main);
 
@@ -201,6 +201,7 @@ impl TerminalApp {
             return;
         }
         self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
+        self.terminal.set_accent(AccentColor::from_u8(self.surface.accent()));
         self.relayout();
         self.render_and_present();
     }
@@ -228,6 +229,7 @@ impl TerminalApp {
     /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
     fn render_and_present(&mut self) {
         let kind = if self.surface.dark_theme() { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
+        self.terminal.set_accent(AccentColor::from_u8(self.surface.accent()));
         let focused = self.surface.focused();
         let Some(mut canvas) = self.surface.canvas() else {
             return;
@@ -279,7 +281,7 @@ impl TerminalApp {
         let mut pending = Vec::new();
         self.surface.poll_events(&mut pending);
         // Every configure (size, focus, theme, tile, scale) is drawn and presented.
-        let mut dirty = self.surface.behind();
+        let mut dirty = self.surface.behind() | self.terminal.set_accent(AccentColor::from_u8(self.surface.accent()));
 
         for ev in pending {
             if self.should_exit {
