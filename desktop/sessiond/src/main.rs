@@ -24,6 +24,7 @@ extern crate alloc;
 
 mod picker;
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -35,12 +36,13 @@ use sessiond::{
     wipe_bytes,
 };
 use silica_formats::blake2s::Blake2s;
+use silica_formats::elf::Elf;
 use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
     AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR,
-    SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP,
-    SLOT_VOLUMES,
+    SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM,
+    SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Program, Restarts, spawn};
 use silica_protocols::app::activation as app_act;
@@ -50,6 +52,7 @@ use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::file;
 use silica_protocols::fs::volumes::{self, Format as VolFormat, State as VolState};
 use silica_protocols::net::tcp;
+use silica_protocols::pkg::loader as pkg_loader;
 use silica_protocols::pkg::store as pkg_store;
 use silica_protocols::scope;
 use silica_protocols::session::manager::{
@@ -124,13 +127,15 @@ const PREFS_TMP_FILE: &str = ".preferences.tmp";
 /// Badge partitioning on `ENDPOINT`:
 /// - `badge & FAULT_BADGE != 0`: kernel fault reports for spawned children
 /// - `badge & CLIENTS != 0`: `silica.session.Manager` RPCs from `init`-badged callers or apps
-/// - `badge & BADGE_NOTIFY != 0`: `silica.ui.Notifications` RPCs (low 30 bits = `child_id`)
-/// - `badge & BADGE_PICKER != 0`: `silica.session.Picker` RPCs (low 30 bits = `child_id`)
-/// - otherwise (`1..BADGE_NOTIFY`): child app exit reports
+/// - `badge & BADGE_LOADER != 0`: `silica.pkg.Loader` RPCs (low 29 bits = `child_id`)
+/// - `badge & BADGE_NOTIFY != 0`: `silica.ui.Notifications` RPCs (low 29 bits = `child_id`)
+/// - `badge & BADGE_PICKER != 0`: `silica.session.Picker` RPCs (low 29 bits = `child_id`)
+/// - otherwise (`1..BADGE_LOADER`): child app exit reports
+const BADGE_LOADER: u64 = 1 << 29;
 const BADGE_NOTIFY: u64 = 1 << 30;
 const BADGE_PICKER: u64 = 1 << 31;
 const CLIENTS: u64 = 1 << 32;
-const CHILD_ID_MASK: u64 = (1 << 30) - 1;
+const CHILD_ID_MASK: u64 = (1 << 29) - 1;
 
 /// IPC call timeout for peer services so a hung peer never stalls `sessiond`.
 const SERVICE_CALL_LIMIT: u64 = 1_500_000_000;
@@ -211,6 +216,12 @@ struct SessionService {
     notif_watchers: Vec<(u64, Handle)>,
     /// Revocable gates for read-only `/home/<user>` handles handed out via `open_home` (revoked on lock).
     home_gates: Vec<(Handle, Handle)>,
+    /// Signed bundles indexed by package name (for resolving `manifest.libs` and `silica-runtime`).
+    library_bundles: BTreeMap<String, [u8; PKG_DIGEST]>,
+    /// Authorized library bundle digests per running `child_id` for `silica.pkg.Loader`.
+    loader_grants: BTreeMap<u64, Vec<[u8; PKG_DIGEST]>>,
+    /// Immutable shared physical `Frame` cache for verified `.so` images (`(bundle_id, soname)` -> `(Frame, exact_len)`).
+    loader_frames: BTreeMap<([u8; PKG_DIGEST], String), (OwnedObject, u64)>,
     /// Current caller badge (used during Notifications / Picker dispatch).
     active_badge: u64,
     listed_grants: Vec<GrantRecord<'static>>,
@@ -244,6 +255,9 @@ impl SessionService {
             pref_watchers: Vec::new(),
             notif_watchers: Vec::new(),
             home_gates: Vec::new(),
+            library_bundles: BTreeMap::new(),
+            loader_grants: BTreeMap::new(),
+            loader_frames: BTreeMap::new(),
             active_badge: 0,
             listed_grants: Vec::new(),
         }
@@ -294,7 +308,9 @@ impl SessionService {
         }
 
         let mut discovered: Vec<([u8; PKG_DIGEST], AppManifest, bool)> = Vec::new();
+        self.library_bundles.clear();
         for (bundle_id, bundle_name) in bundles {
+            self.library_bundles.insert(bundle_name.clone(), bundle_id);
             let system = self.pkgstore.trust(&bundle_id).is_ok_and(|r| r.system);
             let Ok(opened) = self.pkgstore.open(&bundle_id) else { continue };
             let mut root = dir::Client::<Channel, Handle>::from(Channel::owned_within(opened.root, SERVICE_CALL_LIMIT));
@@ -787,6 +803,7 @@ impl SessionService {
                 Ok(())
             }
             PowerAction::LogOut => {
+                self.loader_grants.clear();
                 for mut app in self.running.drain(..) {
                     let id = app.app_id.clone();
                     app.revoke_all_grants();
@@ -800,6 +817,7 @@ impl SessionService {
             }
             PowerAction::Restart | PowerAction::ShutDown => {
                 self.save_preferences();
+                self.loader_grants.clear();
                 for mut app in self.running.drain(..) {
                     app.revoke_all_grants();
                     let _ = app.child.destroy();
@@ -857,7 +875,7 @@ impl SessionService {
 
         let child_id = self.next_child_id;
         self.next_child_id = self.next_child_id.wrapping_add(1).max(1);
-        if self.next_child_id >= BADGE_NOTIFY {
+        if self.next_child_id >= BADGE_LOADER {
             self.next_child_id = 1;
         }
 
@@ -880,6 +898,44 @@ impl SessionService {
         if let Some(ref act) = activation {
             child_grants[SLOT_ACTIVATION as usize] = Grant::lend(act.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0));
         }
+
+        // Dynamic PIE / shared-library support (`silica.pkg.Loader`, capability-scoped).
+        let interp_name: Option<String> =
+            Elf::parse(&image, silica_formats::elf::EM_NATIVE).ok().and_then(|e| e.interp().ok().flatten()).map(String::from);
+        let mut authorized_lib_bundles: Vec<[u8; PKG_DIGEST]> = Vec::new();
+        if interp_name.is_some() || !manifest.libs.is_empty() {
+            authorized_lib_bundles.push(bundle_id);
+            for lib_name in &manifest.libs {
+                if let Some(&lib_digest) = self.library_bundles.get(lib_name)
+                    && !authorized_lib_bundles.contains(&lib_digest)
+                {
+                    authorized_lib_bundles.push(lib_digest);
+                }
+            }
+            if interp_name.is_some()
+                && let Some(&rt_digest) = self.library_bundles.get("silica-runtime")
+                && !authorized_lib_bundles.contains(&rt_digest)
+            {
+                authorized_lib_bundles.push(rt_digest);
+            }
+            let loader_badge = BADGE_LOADER | child_id | (pkg_loader::scope::LOAD << scope::SHIFT);
+            let gate = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
+            child_grants[SLOT_LOADER as usize] = Grant::badged(gate.cap(), rights, loader_badge);
+            scope_labels.push(String::from("Shared libraries"));
+            template_gates.push(vec![gate]);
+        }
+        let interp_image: Option<Vec<u8>> = if let Some(ref interp) = interp_name {
+            if !Self::valid_soname(interp) {
+                return Err(Error::SpawnFailed);
+            }
+            let Some(bytes) = self.read_library_bytes(&authorized_lib_bundles, interp) else {
+                println!("sessiond: app '{}' missing interpreter '{}'", manifest.id, interp);
+                return Err(Error::SpawnFailed);
+            };
+            Some(bytes)
+        } else {
+            None
+        };
 
         for cap in &manifest.caps {
             match cap {
@@ -1046,6 +1102,7 @@ impl SessionService {
                 events: Some(events.cap()),
                 args,
                 options: options.as_bytes(),
+                interp: interp_image.as_deref(),
                 ..Program::new(&image, child_id)
             };
             match spawn(&self.parent, &prog) {
@@ -1057,6 +1114,7 @@ impl SessionService {
             }
         };
         drop(image);
+        drop(interp_image);
         let _ = mem::trim();
 
         let child = match spawned {
@@ -1066,6 +1124,10 @@ impl SessionService {
                 return Err(Error::SpawnFailed);
             }
         };
+
+        if !authorized_lib_bundles.is_empty() {
+            self.loader_grants.insert(child_id, authorized_lib_bundles);
+        }
 
         let minted = self.core.on_app_spawned(&manifest.id, &scope_labels);
         let mut live_grants = Vec::with_capacity(minted.len());
@@ -1131,6 +1193,7 @@ impl SessionService {
 
         let mut app = self.running.swap_remove(pos);
         let app_id = app.app_id.clone();
+        self.loader_grants.remove(&app.child_id);
         app.revoke_all_grants();
         let _ = app.child.destroy();
         let _ = mem::trim();
@@ -1426,6 +1489,109 @@ impl SessionService {
             });
         }
         notif_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
+    }
+
+    fn valid_soname(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 128
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    }
+
+    fn read_library_bytes(&mut self, bundles: &[[u8; PKG_DIGEST]], soname: &str) -> Option<Vec<u8>> {
+        const MAX_SO_BYTES: usize = 32 * 1024 * 1024;
+        for bundle_id in bundles {
+            let Ok(opened) = self.pkgstore.open(bundle_id) else { continue };
+            let mut root = dir::Client::<Channel, Handle>::from(Channel::owned_within(opened.root, SERVICE_CALL_LIMIT));
+            let file_handle = if let Ok(lib_dir) = root.open_dir("lib", DIR_RO_RIGHTS) {
+                let mut ld = dir::Client::<Channel, Handle>::from(Channel::owned_within(lib_dir.dir, SERVICE_CALL_LIMIT));
+                ld.open_file(soname, FILE_RO_RIGHTS).ok().map(|r| r.file)
+            } else {
+                None
+            }
+            .or_else(|| root.open_file(soname, FILE_RO_RIGHTS).ok().map(|r| r.file));
+            if let Some(fh) = file_handle {
+                let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(fh, SERVICE_CALL_LIMIT));
+                if let Some(bytes) = read_file_bounded(&mut f, MAX_SO_BYTES) {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
+    }
+
+    fn load_library_frame(&mut self, child_id: u64, soname: &str) -> Result<(u64, Handle), pkg_loader::Error> {
+        if !Self::valid_soname(soname) {
+            return Err(pkg_loader::Error::Invalid);
+        }
+        let Some(bundles) = self.loader_grants.get(&child_id).cloned() else {
+            return Err(pkg_loader::Error::NotFound);
+        };
+        let ro_rx = Rights(Rights::READ.0 | Rights::EXEC.0);
+        for bundle_id in &bundles {
+            let key = (*bundle_id, String::from(soname));
+            if let Some((frame, len)) = self.loader_frames.get(&key) {
+                let h = derive_handle(frame.cap(), ro_rx, 0).ok_or(pkg_loader::Error::Io)?;
+                return Ok((*len, h));
+            }
+        }
+        for bundle_id in bundles {
+            if let Some(bytes) = self.read_library_bytes(&[bundle_id], soname) {
+                let len = bytes.len() as u64;
+                let pages = bytes.len().div_ceil(4096).max(1).next_power_of_two();
+                let bits = (pages.trailing_zeros() + 12) as u8;
+                let frame = OwnedObject::new(ObjectType::Frame, bits).map_err(|_| pkg_loader::Error::Io)?;
+                {
+                    let rw = mem::peer(frame.cap(), bits, Rights(Rights::READ.0 | Rights::WRITE.0)).map_err(|_| pkg_loader::Error::Io)?;
+                    for (i, &b) in bytes.iter().enumerate() {
+                        rw.write8(i, b);
+                    }
+                }
+                let h = derive_handle(frame.cap(), ro_rx, 0).ok_or(pkg_loader::Error::Io)?;
+                self.loader_frames.insert((bundle_id, String::from(soname)), (frame, len));
+                return Ok((len, h));
+            }
+        }
+        Err(pkg_loader::Error::NotFound)
+    }
+
+    fn answer_loader_rpc(
+        &mut self,
+        badge: u64,
+        caller: Caller,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut [u8],
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        self.active_badge = badge;
+        let hdr = match Header::decode(request) {
+            Ok(h) => h,
+            Err(e) => return status_reply(reply, reply_caps, 0, pkg_loader::VERSION, refusal(e)),
+        };
+        if hdr.reply || hdr.version != pkg_loader::VERSION || hdr.ordinal != pkg_loader::LoadRequest::ORDINAL {
+            return status_reply(reply, reply_caps, hdr.ordinal, pkg_loader::VERSION, Status::UnknownMethod);
+        }
+        if !caller.has(pkg_loader::scope::LOAD) {
+            return status_reply(reply, reply_caps, hdr.ordinal, pkg_loader::VERSION, Status::PermissionDenied);
+        }
+        let req = match pkg_loader::LoadRequest::decode_message(request, caps) {
+            Ok(r) => r,
+            Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, pkg_loader::VERSION, refusal(e)),
+        };
+        let child_id = badge & CHILD_ID_MASK;
+        match self.load_library_frame(child_id, req.soname) {
+            Ok((len, frame)) => {
+                let rep = pkg_loader::LoadReply { len, frame };
+                rep.encode_message(reply, reply_caps)
+                    .unwrap_or_else(|_| status_reply(reply, reply_caps, hdr.ordinal, pkg_loader::VERSION, Status::ReplyTooLarge))
+            }
+            Err(e) => encode_error_reply(reply, reply_caps, hdr.ordinal, pkg_loader::VERSION, &e)
+                .unwrap_or_else(|_| status_reply(reply, reply_caps, hdr.ordinal, pkg_loader::VERSION, Status::ReplyTooLarge)),
+        }
     }
 
     fn answer_picker_rpc(
@@ -2063,7 +2229,7 @@ fn main(info: &'static ProcessInfo) -> i64 {
                     continue;
                 }
                 let badge = msg.badge;
-                if badge & FAULT_BADGE != 0 || (badge & (CLIENTS | BADGE_NOTIFY | BADGE_PICKER) == 0) {
+                if badge & FAULT_BADGE != 0 || (badge & (CLIENTS | BADGE_NOTIFY | BADGE_PICKER | BADGE_LOADER) == 0) {
                     service.handle_child_report(&msg);
                 } else {
                     let caller = Caller::new(scope::of(badge));
@@ -2074,6 +2240,10 @@ fn main(info: &'static ProcessInfo) -> i64 {
                     } else if badge & BADGE_NOTIFY != 0 {
                         listener.answer(&msg, |req, caps, reply, reply_caps| {
                             service.answer_notifications_rpc(badge, caller, req, caps, reply, reply_caps)
+                        });
+                    } else if badge & BADGE_LOADER != 0 {
+                        listener.answer(&msg, |req, caps, reply, reply_caps| {
+                            service.answer_loader_rpc(badge, caller, req, caps, reply, reply_caps)
                         });
                     } else {
                         listener.answer(&msg, |req, caps, reply, reply_caps| {

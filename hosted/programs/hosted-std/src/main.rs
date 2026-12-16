@@ -9,9 +9,12 @@
 //! program sees.
 
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, IoSlice, IoSliceMut, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::silica::prelude::*;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,6 +46,19 @@ thread_local! {
 fn main() {
     println!("hosted-std: started");
     check("its options are its environment", std::env::var("mode").as_deref() == Ok("std"));
+    let argv: Vec<String> = std::env::args().collect();
+    check("argv[1] carries real process arguments", argv.get(1).map(String::as_str) == Some("phase1-arg"));
+    check("std::process::id() returns a real non-zero pid", std::process::id() > 0);
+    check("128-bit atomics are enabled on Silica", cfg!(target_has_atomic = "128"));
+    let unwind_res = std::panic::catch_unwind(|| -> i32 {
+        panic!("silica libunwind test");
+    });
+    check("std::panic::catch_unwind unwinds cleanly via libunwind", unwind_res.is_err());
+    let main_addr = main as *const () as usize;
+    check("PIE+ASLR randomizes load address above default 0x400000", main_addr != 0x400000 && main_addr > 0x1000_0000);
+    let os_bytes = OsStr::from_bytes(b"silica-native");
+    let _raw_cap: RawCap = 0;
+    check("std::os::silica::ffi::OsStrExt round-trips bytes", os_bytes.as_bytes() == b"silica-native");
 
     // Files.
     check("it reads a file it was given", fs::read_to_string("given.txt").ok().as_deref() == Some("given by the parent\n"));
@@ -70,7 +86,47 @@ fn main() {
     check("it lists a directory in it", names("sub") == ["inner.txt"]);
     let m = fs::metadata("out.txt").unwrap();
     check("metadata: a file's size", m.is_file() && m.len() == 24);
+    check("metadata: writable file reports readonly() == false", !m.permissions().readonly());
+    check("metadata: std::os::silica::fs::MetadataExt exposes ino", m.ino() != 0);
+    let ro_meta = fs::metadata("/ro/readme.txt").unwrap();
+    check("metadata: read-only grant reports readonly() == true", ro_meta.permissions().readonly());
     check("metadata: a directory", fs::metadata("sub").unwrap().is_dir());
+    check("unlink on a directory fails with IsADirectory", kind(fs::remove_file("sub")) == Some(ErrorKind::IsADirectory));
+    check("rmdir on a file fails with NotADirectory", kind(fs::remove_dir("out.txt")) == Some(ErrorKind::NotADirectory));
+    {
+        let mut vf = fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open("vec.bin").unwrap();
+        let dup = vf.as_fd().try_clone_to_owned().unwrap();
+        check("OwnedFd::try_clone_to_owned allocates fd >= 3", dup.as_raw_fd() >= 3);
+        let written = vf.write_vectored(&[IoSlice::new(b"hello "), IoSlice::new(b"silica")]).unwrap();
+        check("multi-slice write_vectored writes all slices", written == 12);
+        let mut a = [0u8; 6];
+        let mut b = [0u8; 6];
+        let mut r = fs::File::open("vec.bin").unwrap();
+        let read_n = r.read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]).unwrap();
+        check("multi-slice read_vectored reads all slices", read_n == 12 && &a == b"hello " && &b == b"silica");
+        let mut at = [0u8; 6];
+        check("std::os::silica::fs::FileExt::read_at reads at offset", r.read_at(&mut at, 6).ok() == Some(6) && &at == b"silica");
+        check("std::os::silica::fs::FileExt::write_at writes at offset", vf.write_at(b"WORLD!", 6).ok() == Some(6));
+        check("write_at updated file contents", fs::read("vec.bin").unwrap() == b"hello WORLD!");
+        drop(dup);
+        drop(r);
+        drop(vf);
+        fs::remove_file("vec.bin").unwrap();
+    }
+    {
+        let (mut pr, mut pw) = std::io::pipe().unwrap();
+        pw.write_all(b"pipe-ok").unwrap();
+        drop(pw);
+        let mut pbuf = String::new();
+        pr.read_to_string(&mut pbuf).unwrap();
+        check("std::io::pipe round-trips bytes", pbuf == "pipe-ok");
+    }
+    {
+        let named = thread::Builder::new().name(String::from("silica-worker")).spawn(|| {
+            thread::current().name().unwrap_or("").to_string()
+        }).unwrap();
+        check("thread::Builder::name sets thread name", named.join().unwrap() == "silica-worker");
+    }
     fs::remove_file("sub/inner.txt").unwrap();
     fs::remove_dir("sub").unwrap();
     fs::remove_file("big.bin").unwrap();

@@ -148,9 +148,9 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     let net = name == "std";
     let grants = [Grant::lend(theirs.cap(), call), Grant::lend(ro.cap(), call), if net { Grant::lend(TCP, call) } else { Grant::none() }];
     // Options are the environment: std reads its threads' stack size there.
-    let options = format!("dirs=work:0,ro:1{} mode={name} RUST_MIN_STACK=262144", if net { " tcp=2" } else { "" });
+    let options = format!("dirs=work:0,ro:1{} mode={name} arg=phase1-arg RUST_MIN_STACK=262144", if net { " tcp=2" } else { "" });
     let prog = Program {
-        mem_bits: 23,
+        mem_bits: 24,
         grants: &grants,
         options: options.as_bytes(),
         aspace_bits: 17,

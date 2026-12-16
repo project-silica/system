@@ -367,6 +367,9 @@ pub struct Program<'a> {
     /// Optional pre-loaded read-only image (`Prepared::new`) to share immutable
     /// `.text`/`.rodata` frames across spawns without copying them.
     pub prepared: Option<&'a Prepared<'a>>,
+    /// Optional dynamic interpreter (`ld-silica.so`) ELF image, required when the
+    /// executable carries a `PT_INTERP` header.
+    pub interp: Option<&'a [u8]>,
     /// A quarter of its memory more to allocate from, as an Untyped in the
     /// slot after its grants (counted among them), which the child adds
     /// itself (`silica_rt::mem::add_source`, `2^(mem_bits - 2)` bytes). For
@@ -397,6 +400,7 @@ impl<'a> Program<'a> {
             says_serving: None,
             stack_bits: STACK_BITS,
             prepared: None,
+            interp: None,
             more: false,
         }
     }
@@ -454,7 +458,13 @@ pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
 /// `.rodata`) loaded once into frames shared read-only across spawns. Keep
 /// `Prepared` alive while children spawned from it run.
 pub struct Prepared<'a> {
-    entry: usize,
+    entry: u64,
+    pie: bool,
+    span: (u64, u64),
+    phdr_vaddr: u64,
+    phent: u64,
+    phnum: u64,
+    has_interp: bool,
     shared: Vec<SharedFrame>,
     writable: Vec<WritableChunk<'a>>,
 }
@@ -478,8 +488,20 @@ impl<'a> Prepared<'a> {
     /// by this `Prepared`. Writable segments are recorded for per-child copy.
     pub fn new(p: &Parent, image: &'a [u8]) -> Result<Prepared<'a>, SpawnError> {
         let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
+        let span = elf.span().ok_or(SpawnError::Segment)?;
+        let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-        let mut prep = Prepared { entry: elf.entry as usize, shared: Vec::new(), writable: Vec::new() };
+        let mut prep = Prepared {
+            entry: elf.entry,
+            pie: elf.pie,
+            span,
+            phdr_vaddr: elf.phdr_vaddr().unwrap_or(0),
+            phent: elf.phent() as u64,
+            phnum: elf.phnum() as u64,
+            has_interp,
+            shared: Vec::new(),
+            writable: Vec::new(),
+        };
         for (seg, &(start, end)) in elf.segments().zip(&pages[..page_count]) {
             let writable = seg.flags & PF_W != 0;
             let rights = Rights(
@@ -631,13 +653,17 @@ const PIECE_MIN_BITS: u8 = 16;
 /// and that half had to be one free block.
 fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
     let size = |ty: ObjectType, bits: u8| ty.storage_bits(bits.into()).map(|b| 1u64 << b).map_err(SpawnError::Kernel);
-    let image: u64 = match prog.prepared {
+    let mut image: u64 = match prog.prepared {
         Some(prep) => prep.writable.iter().map(|w| 1u64 << w.bits).sum(),
         None => {
             let checked = check_image_elf(prog.image)?;
             checked.pages[..checked.count].iter().map(|(start, end)| end - start).sum()
         }
     };
+    if let Some(interp) = prog.interp {
+        let checked = check_image_elf(interp)?;
+        image += checked.pages[..checked.count].iter().map(|(start, end)| end - start).sum::<u64>();
+    }
     let need = size(ObjectType::AddressSpace, prog.aspace_bits)?
         + size(ObjectType::CapSpace, prog.space_bits)?
         + size(ObjectType::Thread, 0)?
@@ -793,14 +819,36 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             Ok(())
         };
 
-    let entry = if let Some(prep) = prepared {
+    /// Pick a randomized ASLR load bias so `[span_lo + bias, span_hi + bias)`
+    /// lies inside `[region_lo, region_hi)`. Aligns to 2 MiB when room permits,
+    /// otherwise 4 KiB.
+    fn pick_aslr_bias(span_lo: u64, span_hi: u64, region_lo: u64, region_hi: u64) -> Result<u64, SpawnError> {
+        let span = span_hi.checked_sub(span_lo).ok_or(SpawnError::Segment)?;
+        let avail = region_hi.checked_sub(region_lo).and_then(|a| a.checked_sub(span)).ok_or(SpawnError::Segment)?;
+        let align = if avail >= (1u64 << 21) { 1u64 << 21 } else { 1u64 << 12 };
+        let slots = (avail / align) + 1;
+        let mut r = [0u8; 8];
+        silica_rt::random::fill(&mut r);
+        let idx = u64::from_le_bytes(r) % slots;
+        let base = region_lo + idx * align;
+        base.checked_sub(span_lo).ok_or(SpawnError::Segment)
+    }
+
+    const PIE_REGION_LO: u64 = 0x0000_5500_0000_0000;
+    const PIE_REGION_HI: u64 = 0x0000_5600_0000_0000;
+    const INTERP_REGION_LO: u64 = 0x0000_7E00_0000_0000;
+    const INTERP_REGION_HI: u64 = 0x0000_7EE0_0000_0000;
+
+    let (main_entry, main_phdr, main_phent, main_phnum, has_interp) = if let Some(prep) = prepared {
+        let bias = if prep.pie { pick_aslr_bias(prep.span.0, prep.span.1, PIE_REGION_LO, PIE_REGION_HI)? } else { 0 };
         for sf in &prep.shared {
             let to = next_slot.replace(next_slot.get() + 1);
             if to >= 1 << space_bits {
                 return Err(SpawnError::TooMany);
             }
+            let vaddr = (sf.vaddr as u64).checked_add(bias).ok_or(SpawnError::Segment)? as usize;
             sys::cap_derive(p.space, tmp.0, sf.frame.cap(), sf.rights, 0)?;
-            if let Err(e) = sys::map(c.aspace, tmp, sf.vaddr, sf.rights) {
+            if let Err(e) = sys::map(c.aspace, tmp, vaddr, sf.rights) {
                 // SAFETY: `tmp` holds the derived capability above.
                 #[allow(unsafe_code)]
                 unsafe {
@@ -820,10 +868,11 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         let mut writable: Vec<_> = prep.writable.iter().collect();
         writable.sort_by_key(|w| core::cmp::Reverse(w.bits));
         for wc in writable {
+            let vaddr = (wc.vaddr as u64).checked_add(bias).ok_or(SpawnError::Segment)? as usize;
             if !wc.data.is_empty() {
                 place(
                     wc.bits,
-                    wc.vaddr,
+                    vaddr,
                     wc.rights,
                     None,
                     Some(&mut |mapped| {
@@ -831,12 +880,17 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
                     }),
                 )?;
             } else {
-                place(wc.bits, wc.vaddr, wc.rights, None, None)?;
+                place(wc.bits, vaddr, wc.rights, None, None)?;
             }
         }
-        prep.entry
+        let phdr = if prep.phdr_vaddr != 0 { prep.phdr_vaddr.checked_add(bias).ok_or(SpawnError::Segment)? } else { 0 };
+        let ent = prep.entry.checked_add(bias).ok_or(SpawnError::Segment)?;
+        (ent, phdr, prep.phent, prep.phnum, prep.has_interp)
     } else {
         let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
+        let span = elf.span().ok_or(SpawnError::Segment)?;
+        let bias = if elf.pie { pick_aslr_bias(span.0, span.1, PIE_REGION_LO, PIE_REGION_HI)? } else { 0 };
+        let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
         // Cover each segment's [start, end) with frames: the largest power
         // of two that fits what is left, up to 1 MiB each; made largest
         // first (see `mark`), each where it is mapped whatever the order.
@@ -858,6 +912,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
                     | if seg.flags & PF_W != 0 { Rights::WRITE.0 } else { 0 }
                     | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
             );
+            let vaddr = at.checked_add(bias).ok_or(SpawnError::Segment)? as usize;
             let size = 1u64 << bits;
             let from = at.max(seg.vaddr);
             let off = (from - seg.vaddr) as usize;
@@ -865,7 +920,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
                 let n = (seg.data.len() - off).min((at + size - from) as usize);
                 place(
                     bits,
-                    at as usize,
+                    vaddr,
                     rights,
                     None,
                     Some(&mut |mapped| {
@@ -873,10 +928,65 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
                     }),
                 )?;
             } else {
-                place(bits, at as usize, rights, None, None)?;
+                place(bits, vaddr, rights, None, None)?;
             }
         }
-        elf.entry as usize
+        let phdr = elf.phdr_vaddr().map_or(0, |v| v.wrapping_add(bias));
+        let ent = elf.entry.checked_add(bias).ok_or(SpawnError::Segment)?;
+        (ent, phdr, elf.phent() as u64, elf.phnum() as u64, has_interp)
+    };
+
+    let (entry, interp_base) = if has_interp {
+        let Some(interp_bytes) = prog.interp else {
+            return Err(SpawnError::Image(ElfError::BadSegment));
+        };
+        let CheckedImage { elf: interp_elf, pages: interp_pages, count: interp_count } = check_image_elf(interp_bytes)?;
+        if !interp_elf.pie || interp_elf.interp().map_err(SpawnError::Image)?.is_some() {
+            return Err(SpawnError::Image(ElfError::BadSegment));
+        }
+        let interp_span = interp_elf.span().ok_or(SpawnError::Segment)?;
+        let ibias = pick_aslr_bias(interp_span.0, interp_span.1, INTERP_REGION_LO, INTERP_REGION_HI)?;
+        let segments: Vec<_> = interp_elf.segments().zip(&interp_pages[..interp_count]).collect();
+        let mut frames = Vec::new();
+        for (i, &(_, &(start, end))) in segments.iter().enumerate() {
+            let mut at = start;
+            while at < end {
+                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
+                frames.push((bits, at, i));
+                at += 1u64 << bits;
+            }
+        }
+        frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
+        for (bits, at, i) in frames {
+            let seg = &segments[i].0;
+            let rights = Rights(
+                Rights::READ.0
+                    | if seg.flags & PF_W != 0 { Rights::WRITE.0 } else { 0 }
+                    | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
+            );
+            let vaddr = at.checked_add(ibias).ok_or(SpawnError::Segment)? as usize;
+            let size = 1u64 << bits;
+            let from = at.max(seg.vaddr);
+            let off = (from - seg.vaddr) as usize;
+            if off < seg.data.len() {
+                let n = (seg.data.len() - off).min((at + size - from) as usize);
+                place(
+                    bits,
+                    vaddr,
+                    rights,
+                    None,
+                    Some(&mut |mapped| {
+                        copy(&seg.data[off..off + n], mapped + (from - at) as usize);
+                    }),
+                )?;
+            } else {
+                place(bits, vaddr, rights, None, None)?;
+            }
+        }
+        let ientry = interp_elf.entry.checked_add(ibias).ok_or(SpawnError::Segment)? as usize;
+        (ientry, ibias)
+    } else {
+        (main_entry as usize, 0)
     };
     // The stack, made first, mapped now that the address space has its image.
     sys::map(c.aspace, own2, STACK_VADDR, rw)?;
@@ -918,6 +1028,12 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         says_serving: prog.says_serving.is_some() as u64,
         untyped_more: if more + extra > 0 { first_free + 1 } else { 0 },
         untyped_extra: more + extra,
+        phdr: main_phdr,
+        phent: main_phent,
+        phnum: main_phnum,
+        interp_base,
+        entry: main_entry,
+        pid: id.max(1),
     };
     // The program's own page, read-write: the runtime takes the seed of its
     // random number generator from it and overwrites it (`silica_rt::random`).
