@@ -314,6 +314,41 @@ pub enum SurfaceKind {
         /// Y offset in parent-local logical pixels.
         anchor_y: i32,
     },
+    /// Transient popup anchored to a parent rectangle with automatic edge-flip and explicit
+    /// grab/activation policy (`Compositor::create_popup_v2`).
+    PopupV2 {
+        /// Compositor-assigned surface id of the parent surface.
+        parent_surface_id: u32,
+        /// Anchor rectangle X offset in parent-local logical pixels.
+        anchor_x: i32,
+        /// Anchor rectangle Y offset in parent-local logical pixels.
+        anchor_y: i32,
+        /// Anchor rectangle width in logical pixels (`0` for point anchor).
+        anchor_w: u32,
+        /// Anchor rectangle height in logical pixels (`0` for point anchor).
+        anchor_h: u32,
+        /// Whether this popup grabs pointer/keyboard input (dismissed on outside click / Escape).
+        grab: bool,
+        /// Whether mapping this popup steals keyboard focus from its parent.
+        activate: bool,
+    },
+}
+
+/// Decoded payload returned by [`Surface::ime_read`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImeReadData {
+    /// Event kind (`1` preedit, `2` commit, `3` cancel, `4` delete_surrounding).
+    pub kind: u32,
+    /// UTF-8 composition or commit text.
+    pub text: String,
+    /// Preedit selection start byte offset.
+    pub cursor_start: u32,
+    /// Preedit selection end byte offset.
+    pub cursor_end: u32,
+    /// Bytes to delete before cursor (`kind == 4`).
+    pub delete_before: u32,
+    /// Bytes to delete after cursor (`kind == 4`).
+    pub delete_after: u32,
 }
 
 /// One `silica.ui.Surface`, its lent frames, and the state the compositor
@@ -579,6 +614,29 @@ impl<P: Platform> Surface<P> {
                     }
                 }
             }
+            SurfaceKind::PopupV2 { parent_surface_id, anchor_x, anchor_y, anchor_w, anchor_h, grab, activate } => {
+                match self.compositor.create_popup_v2(
+                    parent_surface_id,
+                    anchor_x,
+                    anchor_y,
+                    anchor_w,
+                    anchor_h,
+                    w,
+                    h,
+                    grab,
+                    activate,
+                    ring_cap,
+                    ev_note,
+                    EVENT_RING_VERSION,
+                ) {
+                    Ok(c) => (c.surface, c.surface_id),
+                    Err(e) => {
+                        self.lost =
+                            Some(if matches!(e, CallError::Transport(TransportError::Revoked)) { Lost::Revoked } else { Lost::PeerGone });
+                        return false;
+                    }
+                }
+            }
         };
         self.surface_id = created_id;
         let mut surf = surface::Client::<P::Chan, P::Handle>::from((self.make_surface_channel)(created_surface));
@@ -713,8 +771,8 @@ impl<P: Platform> Surface<P> {
         if generation != 0 && generation == conn.last_a11y_gen {
             return true;
         }
-        let encoded = encode_a11y_frame(tree.nodes(), 64 * 1024);
-        if encoded.len() > 64 * 1024 {
+        let encoded = encode_a11y_frame(tree.nodes(), 4 * 1024 * 1024);
+        if encoded.len() > 4 * 1024 * 1024 {
             return false;
         }
         let need_bits = encoded.len().max(4096).next_power_of_two().trailing_zeros().max(12) as u8;
@@ -1009,6 +1067,148 @@ impl<P: Platform> Surface<P> {
     pub fn clipboard_get(&mut self) -> Option<String> {
         let conn = self.conn.as_mut()?;
         let r = conn.surface.clipboard_get().map(|rep| String::from(rep.text));
+        self.note(r)
+    }
+
+    /// Offer typed clipboard data (`Surface::clipboard_offer @17`, focus-gated).
+    pub fn clipboard_offer(&mut self, mime_types: &[&str], payload: &[u8]) -> bool {
+        if mime_types.is_empty() || payload.len() > (1 << 20) {
+            return false;
+        }
+        let bits = payload.len().max(4096).next_power_of_two().trailing_zeros().max(12) as u8;
+        let Some(shm) = P::shared(bits) else { return false };
+        if !payload.is_empty() {
+            P::region(&shm).write_bytes(0, payload);
+        }
+        let Some(cap) = P::lend_shared_ro(&shm) else { return false };
+        let Some(conn) = self.conn.as_mut() else { return false };
+        let r = conn.surface.clipboard_offer(Array::new(mime_types), cap, payload.len() as u32);
+        self.note(r).is_some()
+    }
+
+    /// Query MIME types currently offered by the focus-gated clipboard (`Surface::clipboard_types @18`).
+    pub fn clipboard_types(&mut self) -> Option<Vec<String>> {
+        let conn = self.conn.as_mut()?;
+        let r = conn.surface.clipboard_types().map(|rep| rep.mime_types.iter().map(String::from).collect());
+        self.note(r)
+    }
+
+    /// Read typed clipboard bytes for `mime_type` into a freshly allocated buffer (`Surface::clipboard_read @19`).
+    pub fn clipboard_read(&mut self, mime_type: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let cap_bytes = max_bytes.clamp(4096, 1 << 20);
+        let bits = cap_bytes.next_power_of_two().trailing_zeros().max(12) as u8;
+        let shm = P::shared(bits)?;
+        let cap = P::lend_shared(&shm)?;
+        let conn = self.conn.as_mut()?;
+        let r = conn.surface.clipboard_read(mime_type, cap);
+        let rep = self.note(r)?;
+        let len = (rep.len as usize).min(1usize << bits);
+        let mut out = alloc::vec![0u8; len];
+        if len > 0 {
+            P::region(&shm).read_bytes(0, &mut out);
+        }
+        Some(out)
+    }
+
+    /// Start a drag-and-drop session while holding an active pointer grab (`Surface::start_drag @20`).
+    pub fn start_drag(&mut self, mime_types: &[&str], payload: &[u8]) -> bool {
+        if mime_types.is_empty() || payload.len() > (1 << 20) {
+            return false;
+        }
+        let bits = payload.len().max(4096).next_power_of_two().trailing_zeros().max(12) as u8;
+        let Some(shm) = P::shared(bits) else { return false };
+        if !payload.is_empty() {
+            P::region(&shm).write_bytes(0, payload);
+        }
+        let Some(cap) = P::lend_shared_ro(&shm) else { return false };
+        let Some(conn) = self.conn.as_mut() else { return false };
+        let r = conn.surface.start_drag(Array::new(mime_types), cap, payload.len() as u32);
+        self.note(r).is_some()
+    }
+
+    /// Query MIME types offered by the active drag targeting this surface (`Surface::drag_types @23`).
+    pub fn drag_types(&mut self) -> Option<Vec<String>> {
+        let conn = self.conn.as_mut()?;
+        let r = conn.surface.drag_types().map(|rep| rep.mime_types.iter().map(String::from).collect());
+        self.note(r)
+    }
+
+    /// Read drag-and-drop payload bytes for `mime_type` (`Surface::drag_read @24`).
+    pub fn drag_read(&mut self, mime_type: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let cap_bytes = max_bytes.clamp(4096, 1 << 20);
+        let bits = cap_bytes.next_power_of_two().trailing_zeros().max(12) as u8;
+        let shm = P::shared(bits)?;
+        let cap = P::lend_shared(&shm)?;
+        let conn = self.conn.as_mut()?;
+        let r = conn.surface.drag_read(mime_type, cap);
+        let rep = self.note(r)?;
+        let len = (rep.len as usize).min(1usize << bits);
+        let mut out = alloc::vec![0u8; len];
+        if len > 0 {
+            P::region(&shm).read_bytes(0, &mut out);
+        }
+        Some(out)
+    }
+
+    /// Accept or reject the active drag hovering over this surface (`Surface::drag_accept @25`).
+    pub fn drag_accept(&mut self, accepted: bool) -> bool {
+        let Some(conn) = self.conn.as_mut() else { return false };
+        let r = conn.surface.drag_accept(accepted);
+        self.note(r).is_some()
+    }
+
+    /// Upload a custom RGBA8888 cursor image (up to 64x64) and activate `Cursor::Custom` (`Surface::set_custom_cursor @22`).
+    pub fn set_custom_cursor(&mut self, width: u32, height: u32, hotspot_x: i32, hotspot_y: i32, rgba: &[u8]) -> bool {
+        if width == 0 || height == 0 || width > 64 || height > 64 || rgba.len() != (width as usize) * (height as usize) * 4 {
+            return false;
+        }
+        let bits = rgba.len().max(4096).next_power_of_two().trailing_zeros().max(12) as u8;
+        let Some(shm) = P::shared(bits) else { return false };
+        P::region(&shm).write_bytes(0, rgba);
+        let Some(cap) = P::lend_shared_ro(&shm) else { return false };
+        let Some(conn) = self.conn.as_mut() else { return false };
+        let r = conn.surface.set_custom_cursor(cap, width, height, hotspot_x, hotspot_y);
+        if self.note(r).is_some() {
+            self.cursor = Cursor::Custom;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Publish IME text-input caret anchor and surrounding context (`Surface::set_text_input @21`).
+    pub fn set_text_input(&mut self, enabled: bool, cursor_x: i32, cursor_y: i32, cursor_h: u32, surrounding: &str) -> bool {
+        let Some(conn) = self.conn.as_mut() else { return false };
+        let r = conn.surface.set_text_input(enabled, cursor_x, cursor_y, cursor_h, surrounding);
+        self.note(r).is_some()
+    }
+
+    /// Read the latest IME preedit/commit payload queued for this surface (`Surface::ime_read @26`).
+    pub fn ime_read(&mut self) -> Option<ImeReadData> {
+        let shm = P::shared(12)?;
+        let cap = P::lend_shared(&shm)?;
+        let conn = self.conn.as_mut()?;
+        let r = conn.surface.ime_read(cap);
+        let rep = self.note(r)?;
+        let len = (rep.len as usize).min(4096);
+        let mut raw = alloc::vec![0u8; len];
+        if len > 0 {
+            P::region(&shm).read_bytes(0, &mut raw);
+        }
+        let text = String::from_utf8(raw).unwrap_or_default();
+        Some(ImeReadData {
+            kind: rep.kind,
+            text,
+            cursor_start: rep.cursor_start,
+            cursor_end: rep.cursor_end,
+            delete_before: rep.delete_before,
+            delete_after: rep.delete_after,
+        })
+    }
+
+    /// Query active display outputs with HiDPI `scale_pct` (`Compositor::displays_v2 @29`).
+    pub fn displays_v2(&mut self) -> Option<Vec<compositor::DisplayInfoV2>> {
+        let r = self.compositor.displays_v2().map(|rep| rep.displays.iter().collect());
         self.note(r)
     }
 }

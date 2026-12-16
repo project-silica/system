@@ -41,12 +41,14 @@ pub use input::Grab;
 pub use layout::{DamageTracker, MAX_DAMAGE_RECTS, OutputGeometry, ResizeEdge, default_output_scale_pct};
 pub use material::MaterialService;
 pub use window::{
-    AppIdentities, CONFIGURE_HISTORY, Configure, GrantError, MAX_CLIENT_REGIONS, MaterialRegionSpec, PanelConfig, PopupConfig,
-    TextInputState, WindowChromeRects, WindowPhase, WindowRegions, WindowState, wire_to_material_kind,
+    AppIdentities, CONFIGURE_HISTORY, Configure, CustomCursor, GrantError, ImePayload, MAX_CLIENT_REGIONS, MaterialRegionSpec, PanelConfig,
+    PopupConfig, TextInputState, WindowChromeRects, WindowPhase, WindowRegions, WindowState, scale_px, wire_to_material_kind,
 };
 
-/// Maximum concurrent client surfaces accepted by the compositor.
-pub const MAX_SURFACES: usize = 16;
+/// Maximum concurrent client surfaces accepted globally across the desktop.
+pub const MAX_SURFACES: usize = 256;
+/// Maximum concurrent client surfaces accepted per application identity (holder-paid).
+pub const MAX_SURFACES_PER_APP: usize = 64;
 /// Maximum simultaneous display outputs tracked by the compositor.
 pub const MAX_OUTPUTS: usize = 4;
 /// Maximum glass backdrop regions accepted per surface.
@@ -117,13 +119,20 @@ const fn button_bit(button: u16) -> u8 {
 }
 
 #[inline]
-const fn role_layer(role: SurfaceRole) -> u8 {
-    match role {
+fn effective_layer(win: &WindowState) -> u8 {
+    // Fullscreen app/dialog windows sit strictly above anchored shell Panels (Dock)
+    // while staying below Overlays, Popups, and Login.
+    if win.tile == Tile::Fullscreen
+        && !matches!(win.role, SurfaceRole::Login | SurfaceRole::Popup | SurfaceRole::Overlay | SurfaceRole::Panel)
+    {
+        return 3;
+    }
+    match win.role {
         SurfaceRole::Dialog => 1,
         SurfaceRole::Panel => 2,
-        SurfaceRole::Overlay => 3,
-        SurfaceRole::Popup => 4,
-        SurfaceRole::Login => 5,
+        SurfaceRole::Overlay => 4,
+        SurfaceRole::Popup => 5,
+        SurfaceRole::Login => 6,
         _ => 0,
     }
 }
@@ -143,6 +152,10 @@ pub struct DragOffer {
     pub source_surface: u32,
     pub mime_types: Vec<String>,
     pub payload: Vec<u8>,
+    /// Surface currently hovered during the drag (may equal `source_surface` for intra-window drags).
+    pub target_surface: Option<u32>,
+    /// Whether the current target surface accepted the drag via `Surface::drag_accept @25`.
+    pub accepted: bool,
 }
 
 /// USB HID keyboard modifier state and US-ASCII translation.
@@ -397,6 +410,7 @@ pub struct CompositorCore {
     dismiss_swallow_buttons: u8,
     hovered_surface: Option<u32>,
     active_cursor: Cursor,
+    custom_cursor_gen: u64,
     // Pointer, keyboard, international layout, focus-gated typed clipboard & DnD
     cursor_x: i32,
     cursor_y: i32,
@@ -409,6 +423,7 @@ pub struct CompositorCore {
     clipboard_types: Vec<String>,
     clipboard_bytes: Vec<u8>,
     drag_offer: Option<DragOffer>,
+    dropped_offer: Option<(u32, DragOffer)>,
     // Optional explicit animation state (0 idle wakeups when settled)
     animation: Option<AnimationState>,
     startup: bool,
@@ -461,6 +476,7 @@ impl CompositorCore {
             dismiss_swallow_buttons: 0,
             hovered_surface: None,
             active_cursor: Cursor::Default,
+            custom_cursor_gen: 0,
             cursor_x: 0,
             cursor_y: 0,
             cursor_visible: false,
@@ -472,6 +488,7 @@ impl CompositorCore {
             clipboard_types: Vec::new(),
             clipboard_bytes: Vec::new(),
             drag_offer: None,
+            dropped_offer: None,
             animation: None,
             startup: false,
             stats: CompositorStats::default(),
@@ -793,6 +810,7 @@ impl CompositorCore {
         self.keyboard.pending_dead = None;
         self.grab.clear();
         self.drag_offer = None;
+        self.dropped_offer = None;
         self.tab_cycle = None;
         self.dismiss_swallow_buttons = 0;
         self.set_hovered_surface(None);
@@ -894,8 +912,12 @@ impl CompositorCore {
             Grab::Move { moved: true, .. } => return Cursor::Grabbing,
             _ => {}
         }
-        if self.drag_offer.is_some() {
-            return Cursor::Grabbing;
+        if let Some(ref offer) = self.drag_offer {
+            return if offer.accepted || offer.target_surface.is_none() || offer.target_surface == Some(offer.source_surface) {
+                Cursor::Grabbing
+            } else {
+                Cursor::NoDrop
+            };
         }
         if let Some((_, edge)) = self.hovered_resize_edge {
             return edge.cursor();
@@ -916,18 +938,76 @@ impl CompositorCore {
         Cursor::Default
     }
 
+    /// Active custom RGBA8888 cursor bitmap for the current cursor surface, if `effective_cursor() == Cursor::Custom`.
+    pub fn effective_custom_cursor(&self) -> Option<&CustomCursor> {
+        if self.effective_cursor() != Cursor::Custom {
+            return None;
+        }
+        let wid = match self.grab {
+            Grab::Implicit { window_id, .. } => Some(window_id),
+            _ => self.hovered_surface,
+        }?;
+        self.window(wid).and_then(|w| w.custom_cursor.as_ref())
+    }
+
+    /// Monotonic generation bumped whenever any client updates a custom cursor bitmap.
+    #[inline]
+    pub const fn custom_cursor_generation(&self) -> u64 {
+        self.custom_cursor_gen
+    }
+
+    /// HiDPI scale percentage (`100..=400`) of the output containing `(x, y)` (default `100`).
+    pub fn cursor_scale_pct_at(&self, x: i32, y: i32) -> u32 {
+        self.outputs
+            .iter()
+            .find(|o| o.desktop_rect().contains(x, y))
+            .or_else(|| self.outputs.iter().find(|o| o.primary))
+            .or_else(|| self.outputs.first())
+            .map_or(100, |o| o.effective_scale_pct())
+    }
+
     /// Update the pointer cursor shape requested by client surface `id`.
     pub fn set_surface_cursor(&mut self, id: u32, cursor: Cursor, hw_cursor: bool) -> bool {
+        let old_rect = self.current_cursor_damage_rect();
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
         };
         if win.requested_cursor == cursor {
             return true;
         }
-        let old_rect = cursor_damage_rect(self.cursor_x, self.cursor_y, self.active_cursor);
         win.requested_cursor = cursor;
         self.sync_cursor_shape(hw_cursor, old_rect, false);
         true
+    }
+
+    /// Upload a client-defined RGBA8888 cursor image (1..=64 px) and select `Cursor::Custom`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_surface_custom_cursor(
+        &mut self,
+        id: u32,
+        width: u32,
+        height: u32,
+        hot_x: u32,
+        hot_y: u32,
+        rgba: Vec<u8>,
+        hw_cursor: bool,
+    ) -> Result<(), SurfaceError> {
+        if width == 0 || height == 0 || width > 64 || height > 64 || hot_x >= width || hot_y >= height {
+            return Err(SurfaceError::InvalidSize);
+        }
+        let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).ok_or(SurfaceError::InvalidSize)?;
+        if rgba.len() != expected {
+            return Err(SurfaceError::InvalidSize);
+        }
+        let old_rect = self.current_cursor_damage_rect();
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return Err(SurfaceError::Closed);
+        };
+        win.custom_cursor = Some(CustomCursor { width, height, hot_x, hot_y, rgba });
+        win.requested_cursor = Cursor::Custom;
+        self.custom_cursor_gen = self.custom_cursor_gen.wrapping_add(1);
+        self.sync_cursor_shape(hw_cursor, old_rect, true);
+        Ok(())
     }
 
     /// Focus-gated clipboard write (`Surface::clipboard_set @10`): ONLY succeeds while
@@ -1000,7 +1080,8 @@ impl CompositorCore {
     }
 
     /// Start a drag-and-drop session carrying typed payload (`Surface::start_drag @20`).
-    /// Requires an active implicit pointer grab on `surface_id`.
+    /// Requires an active implicit pointer grab on `surface_id`. Supports both inter-window
+    /// and intra-window drags without ever touching the system clipboard.
     pub fn start_drag(&mut self, surface_id: u32, mime_types: Vec<String>, payload: Vec<u8>) -> Result<(), SurfaceError> {
         let has_grab = matches!(self.grab, Grab::Implicit { window_id, buttons } if window_id == surface_id && buttons != 0);
         if !has_grab {
@@ -1009,7 +1090,14 @@ impl CompositorCore {
         if mime_types.is_empty() || mime_types.len() > 8 || payload.len() > MAX_CLIPBOARD_OFFER_BYTES {
             return Err(SurfaceError::InvalidSize);
         }
-        self.drag_offer = Some(DragOffer { source_surface: surface_id, mime_types, payload });
+        let mods = self.keyboard.mods();
+        let under = self.window_at(self.cursor_x, self.cursor_y).map(|w| (w.id, w.drawn_rect()));
+        let target_surface = under.map(|(tid, _)| tid);
+        self.dropped_offer = None;
+        self.drag_offer = Some(DragOffer { source_surface: surface_id, mime_types, payload, target_surface, accepted: false });
+        if let Some((tid, trect)) = under {
+            self.push_surface_event(tid, UiEvent::DragEnter { x: self.cursor_x - trect.x, y: self.cursor_y - trect.y, mods });
+        }
         Ok(())
     }
 
@@ -1017,6 +1105,55 @@ impl CompositorCore {
     #[inline]
     pub fn active_drag(&self) -> Option<&DragOffer> {
         self.drag_offer.as_ref()
+    }
+
+    /// Query MIME types offered to `surface_id` by the active drag hover or latest drop (`Surface::drag_types @23`).
+    pub fn drag_types(&self, surface_id: u32) -> Result<&[String], SurfaceError> {
+        if let Some(ref offer) = self.drag_offer
+            && offer.target_surface == Some(surface_id)
+        {
+            return Ok(&offer.mime_types);
+        }
+        if let Some((target_id, ref offer)) = self.dropped_offer
+            && target_id == surface_id
+        {
+            return Ok(&offer.mime_types);
+        }
+        Err(SurfaceError::Denied)
+    }
+
+    /// Read drag-and-drop payload bytes for `mime_type` (`Surface::drag_read @24`).
+    /// Only readable by the hovered target during a drag or the receiving target after drop.
+    pub fn drag_read(&self, surface_id: u32, mime_type: &str) -> Result<&[u8], SurfaceError> {
+        if let Some(ref offer) = self.drag_offer
+            && offer.target_surface == Some(surface_id)
+        {
+            if offer.mime_types.iter().any(|t| t == mime_type) {
+                return Ok(&offer.payload);
+            }
+            return Err(SurfaceError::Denied);
+        }
+        if let Some((target_id, ref offer)) = self.dropped_offer
+            && target_id == surface_id
+        {
+            if offer.mime_types.iter().any(|t| t == mime_type) {
+                return Ok(&offer.payload);
+            }
+            return Err(SurfaceError::Denied);
+        }
+        Err(SurfaceError::Denied)
+    }
+
+    /// Accept or reject the active drag-and-drop offer hovering over `surface_id` (`Surface::drag_accept @25`).
+    pub fn drag_accept(&mut self, surface_id: u32, accepted: bool) -> Result<(), SurfaceError> {
+        let Some(ref mut offer) = self.drag_offer else {
+            return Err(SurfaceError::Denied);
+        };
+        if offer.target_surface != Some(surface_id) {
+            return Err(SurfaceError::Denied);
+        }
+        offer.accepted = accepted;
+        Ok(())
     }
 
     /// Update IME text-input cursor anchor and surrounding context (`Surface::set_text_input @21`).
@@ -1035,6 +1172,69 @@ impl CompositorCore {
         let clean: String = surrounding.chars().take(256).collect();
         win.text_input = TextInputState { enabled, cursor_x, cursor_y, cursor_h, surrounding: clean };
         Ok(())
+    }
+
+    /// Inject a structured IME preedit, commit, cancel, or delete-surrounding event into
+    /// the focused surface (`Compositor::inject_ime @32`, `kind`: 1 preedit, 2 commit,
+    /// 3 cancel, 4 delete_surrounding).
+    pub fn inject_ime(
+        &mut self,
+        kind: u32,
+        text: &str,
+        cursor_start: u32,
+        cursor_end: u32,
+        delete_before: u32,
+        delete_after: u32,
+    ) -> Result<(), CompError> {
+        if !(1..=4).contains(&kind) || text.len() > MAX_CLIPBOARD_BYTES {
+            return Err(CompError::Unsupported);
+        }
+        let target_id = self
+            .windows
+            .iter()
+            .rev()
+            .find(|w| w.focused && w.visible && w.tile != Tile::Minimized && (!self.locked || w.role == SurfaceRole::Login))
+            .or_else(|| if self.locked { self.windows.iter().rev().find(|w| w.visible && w.role == SurfaceRole::Login) } else { None })
+            .map(|w| w.id)
+            .ok_or(CompError::UnknownSurface)?;
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == target_id) else {
+            return Err(CompError::UnknownSurface);
+        };
+        let ev = match kind {
+            1 => {
+                win.ime_payload =
+                    ImePayload { kind: 1, text: String::from(text), cursor_start, cursor_end, delete_before: 0, delete_after: 0 };
+                UiEvent::ImePreedit { cursor_start, cursor_end, len: text.len() as u32 }
+            }
+            2 => {
+                win.ime_payload = ImePayload {
+                    kind: 2,
+                    text: String::from(text),
+                    cursor_start: text.len() as u32,
+                    cursor_end: text.len() as u32,
+                    delete_before: 0,
+                    delete_after: 0,
+                };
+                UiEvent::ImeCommit { len: text.len() as u32 }
+            }
+            3 => {
+                win.ime_payload = ImePayload { kind: 3, ..ImePayload::default() };
+                UiEvent::ImeCancel
+            }
+            4 => {
+                win.ime_payload = ImePayload { kind: 4, text: String::new(), cursor_start: 0, cursor_end: 0, delete_before, delete_after };
+                UiEvent::ImeDeleteSurrounding { before: delete_before, after: delete_after }
+            }
+            _ => return Err(CompError::Unsupported),
+        };
+        self.push_surface_event(target_id, ev);
+        Ok(())
+    }
+
+    /// Read the latest IME composition/commit payload queued for `surface_id` (`Surface::ime_read @26`).
+    pub fn ime_read(&self, surface_id: u32) -> Result<&ImePayload, SurfaceError> {
+        let win = self.windows.iter().find(|w| w.id == surface_id).ok_or(SurfaceError::Closed)?;
+        Ok(&win.ime_payload)
     }
 
     /// Current compositor stats.
@@ -1095,8 +1295,9 @@ impl CompositorCore {
             return false;
         }
         let mods = self.keyboard.mods();
-        let ch = if (mods & (MOD_CTRL | MOD_ALT | MOD_SUPER)) == 0 {
-            self.keyboard.translate_char(held.usage).map_or(0, |c| c as u32)
+        let allow_altgr = self.keyboard.right_alt && !self.keyboard.left_alt;
+        let ch = if (mods & (MOD_CTRL | MOD_SUPER)) == 0 && ((mods & MOD_ALT) == 0 || allow_altgr) {
+            self.keyboard.translate_char_with(held.usage, self.keymap).map_or(0, |c| c as u32)
         } else {
             0
         };
@@ -1273,8 +1474,8 @@ impl CompositorCore {
         core::mem::take(&mut self.outgoing_events)
     }
 
-    /// Insert `win` at the top of its [`SurfaceRole`] z-layer (keeping `Dialog` and `Overlay`
-    /// strictly above `Normal`, and `Login` topmost).
+    /// Insert `win` at the top of its effective z-layer (keeping `Dialog` above `Normal`,
+    /// `Fullscreen` strictly above `Panel`, `Overlay`/`Popup` above `Fullscreen`, and `Login` topmost).
     fn insert_window_in_layer(&mut self, win: WindowState) {
         // An unanchored, non-reserving shell panel is the user's desktop picture.
         // It remains below normal windows, including newly focused ones.
@@ -1282,13 +1483,20 @@ impl CompositorCore {
             self.windows.insert(0, win);
             return;
         }
-        let layer = role_layer(win.role);
+        let layer = effective_layer(&win);
         let pos = self
             .windows
             .iter()
-            .position(|w| !w.panel.is_some_and(|p| p.anchor == Anchor::None && p.exclusive_zone == 0) && role_layer(w.role) > layer)
+            .position(|w| !w.panel.is_some_and(|p| p.anchor == Anchor::None && p.exclusive_zone == 0) && effective_layer(w) > layer)
             .unwrap_or(self.windows.len());
         self.windows.insert(pos, win);
+    }
+
+    fn app_surface_count(&self, app_id: &str) -> usize {
+        if app_id.is_empty() {
+            return 0;
+        }
+        self.windows.iter().filter(|w| !w.phase.is_dead() && w.app_id.eq_ignore_ascii_case(app_id)).count()
     }
 
     /// Allocate and register a new window surface; returns its assigned `surface_id`.
@@ -1325,7 +1533,7 @@ impl CompositorCore {
         height: u32,
         min: (u32, u32),
     ) -> Option<u32> {
-        if self.windows.len() >= MAX_SURFACES {
+        if self.windows.len() >= MAX_SURFACES || self.app_surface_count(app_id) >= MAX_SURFACES_PER_APP {
             return None;
         }
         // Reject Panel/Popup via generic create_surface — they require create_panel/create_popup.
@@ -1422,6 +1630,24 @@ impl CompositorCore {
     /// Create a parent-anchored popup surface (`Compositor::create_popup @18`).
     /// Refused while the session is locked or if `parent_id` does not exist.
     pub fn create_popup(&mut self, parent_id: u32, anchor_x: i32, anchor_y: i32, width: u32, height: u32) -> Option<u32> {
+        self.create_popup_v2(parent_id, anchor_x, anchor_y, 0, 0, width, height, true, true)
+    }
+
+    /// Create a parent-anchored popup surface with anchor rectangle, automatic edge-flip positioning,
+    /// and explicit `grab`/`activate` semantics (`Compositor::create_popup_v2 @30`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_popup_v2(
+        &mut self,
+        parent_id: u32,
+        anchor_x: i32,
+        anchor_y: i32,
+        anchor_w: u32,
+        anchor_h: u32,
+        width: u32,
+        height: u32,
+        grab: bool,
+        activate: bool,
+    ) -> Option<u32> {
         if self.locked || self.windows.len() >= MAX_SURFACES {
             return None;
         }
@@ -1431,6 +1657,9 @@ impl CompositorCore {
         }
         let parent_rect = parent.rect;
         let parent_app_id = parent.app_id.clone();
+        if self.app_surface_count(&parent_app_id) >= MAX_SURFACES_PER_APP {
+            return None;
+        }
         let out = self
             .outputs
             .iter()
@@ -1438,11 +1667,15 @@ impl CompositorCore {
             .find(|o| o.desktop_rect().contains(parent_rect.x + parent_rect.w as i32 / 2, parent_rect.y + parent_rect.h as i32 / 2))
             .or_else(|| self.primary_output())
             .unwrap_or(OutputGeometry { id: 0, x: 0, y: 0, width: 1280, height: 720, refresh_mhz: 60_000, primary: true, scale_pct: 100 });
-        let rect = layout::popup_rect_on_output(out, parent_rect, anchor_x, anchor_y, width.max(1), height.max(1));
+        let rect = if anchor_w == 0 && anchor_h == 0 {
+            layout::popup_rect_on_output(out, parent_rect, anchor_x, anchor_y, width.max(1), height.max(1))
+        } else {
+            layout::popup_rect_on_output_v2(out, parent_rect, anchor_x, anchor_y, anchor_w, anchor_h, width.max(1), height.max(1))
+        };
         let id = self.next_surface_id;
         self.next_surface_id = self.next_surface_id.wrapping_add(1).max(1);
         let scale_pct = out.effective_scale_pct();
-        let cfg = PopupConfig { parent_id, anchor_x, anchor_y };
+        let cfg = PopupConfig { parent_id, anchor_x, anchor_y, anchor_w, anchor_h, grab, activate };
         let mut win = WindowState::new(
             id,
             String::from("Popup"),
@@ -1467,7 +1700,7 @@ impl CompositorCore {
     fn window_damage_rect(win: &WindowState) -> Rect {
         let drawn = win.drawn_rect();
         let elev = render::window_elevation(win.role, win.tile, win.focused, false);
-        if !matches!(elev, Elevation::Level0) { drawn.inset(-render::WINDOW_SHADOW_OUTSET) } else { drawn }
+        if !matches!(elev, Elevation::Level0) { drawn.inset(-render::window_shadow_outset_scaled(win.scale_pct)) } else { drawn }
     }
 
     /// Output-local areas where this frame draws glass on `out`: window glass
@@ -1561,7 +1794,11 @@ impl CompositorCore {
                 }
                 continue;
             }
-            let outer = r.inset(-2);
+            let scale = win.scale_pct.clamp(100, 400);
+            let outer_pad = scale_px(2, scale) as i32;
+            let inner_pad = scale_px(4, scale) as i32;
+            let corner_pad = scale_px(10, scale) as i32;
+            let outer = r.inset(-outer_pad);
             if !outer.contains(px, py) {
                 continue;
             }
@@ -1577,19 +1814,19 @@ impl CompositorCore {
             {
                 return None;
             }
-            let inner = r.inset(4);
+            let inner = r.inset(inner_pad);
             if inner.contains(px, py) {
                 // Inside window interior — stop search so occluded windows don't leak through.
                 return None;
             }
-            let near_l = px < r.x + 4;
-            let near_r = px >= r.right() - 4;
-            let near_t = py < r.y + 4;
-            let near_b = py >= r.bottom() - 4;
-            let corner_l = px < r.x + 10;
-            let corner_r = px >= r.right() - 10;
-            let corner_t = py < r.y + 10;
-            let corner_b = py >= r.bottom() - 10;
+            let near_l = px < r.x + inner_pad;
+            let near_r = px >= r.right() - inner_pad;
+            let near_t = py < r.y + inner_pad;
+            let near_b = py >= r.bottom() - inner_pad;
+            let corner_l = px < r.x + corner_pad;
+            let corner_r = px >= r.right() - corner_pad;
+            let corner_t = py < r.y + corner_pad;
+            let corner_b = py >= r.bottom() - corner_pad;
 
             let edge = if (near_t && corner_l) || (near_l && corner_t) {
                 ResizeEdge::NW
@@ -1630,6 +1867,17 @@ impl CompositorCore {
         }
     }
 
+    /// Current software cursor bounding rectangle at `(cursor_x, cursor_y)` accounting for HiDPI & custom cursors.
+    fn current_cursor_damage_rect(&self) -> Rect {
+        let scale = self.cursor_scale_pct_at(self.cursor_x, self.cursor_y);
+        if self.active_cursor == Cursor::Custom
+            && let Some(cc) = self.effective_custom_cursor()
+        {
+            return Rect::new(self.cursor_x - cc.hot_x as i32, self.cursor_y - cc.hot_y as i32, cc.width, cc.height);
+        }
+        cursor_damage_rect_scaled(self.cursor_x, self.cursor_y, self.active_cursor, scale)
+    }
+
     /// Sync cached `active_cursor` with `effective_cursor()` and queue SW cursor damage when needed.
     fn sync_cursor_shape(&mut self, hw_cursor: bool, old_cursor_rect: Rect, pos_changed: bool) {
         let next = self.effective_cursor();
@@ -1637,14 +1885,15 @@ impl CompositorCore {
         self.active_cursor = next;
         if !hw_cursor && self.cursor_visible && (pos_changed || shape_changed) {
             self.mark_desktop_damage(old_cursor_rect);
-            let new_rect = cursor_damage_rect(self.cursor_x, self.cursor_y, self.active_cursor);
+            let new_rect = self.current_cursor_damage_rect();
             self.mark_desktop_damage(new_rect);
         }
     }
 
-    /// Dismiss all currently active popups (sending `Close` and removing them from the window list).
+    /// Dismiss all currently active grabbing popups (sending `Close` and removing them from the window list).
     fn dismiss_all_popups(&mut self) {
-        let popup_ids: Vec<u32> = self.windows.iter().filter(|w| w.role == SurfaceRole::Popup).map(|w| w.id).collect();
+        let popup_ids: Vec<u32> =
+            self.windows.iter().filter(|w| w.role == SurfaceRole::Popup && w.popup.is_none_or(|p| p.grab)).map(|w| w.id).collect();
         for pid in popup_ids {
             self.push_surface_event(pid, UiEvent::Close);
             self.remove_surface(pid);
@@ -1689,6 +1938,21 @@ impl CompositorCore {
             self.mark_desktop_damage(pr.inset(-6));
         }
         self.grab.clear_for_window(id);
+        if self.drag_offer.as_ref().is_some_and(|d| d.source_surface == id) {
+            if let Some(old_tid) = self.drag_offer.take().and_then(|d| d.target_surface)
+                && old_tid != id
+            {
+                self.push_surface_event(old_tid, UiEvent::DragLeave);
+            }
+        } else if let Some(ref mut offer) = self.drag_offer
+            && offer.target_surface == Some(id)
+        {
+            offer.target_surface = None;
+            offer.accepted = false;
+        }
+        if self.dropped_offer.as_ref().is_some_and(|(tid, _)| *tid == id) {
+            self.dropped_offer = None;
+        }
 
         if self.hovered_surface == Some(id) {
             self.hovered_surface = None;
@@ -1856,10 +2120,18 @@ impl CompositorCore {
 
         if !was_visible {
             self.a11y_dirty = true;
-            if role == SurfaceRole::Popup && !self.locked {
+            let popup_grab = self.windows[idx].popup.is_none_or(|p| p.grab);
+            let popup_activate = self.windows[idx].popup.is_none_or(|p| p.activate);
+            if role == SurfaceRole::Popup && popup_grab && !self.locked {
                 self.grab.push_popup(id);
             }
-            let should_focus = if self.locked { role == SurfaceRole::Login } else { !is_minimized && role != SurfaceRole::Panel };
+            let should_focus = if self.locked {
+                role == SurfaceRole::Login
+            } else if role == SurfaceRole::Popup {
+                !is_minimized && popup_activate
+            } else {
+                !is_minimized && role != SurfaceRole::Panel
+            };
             if should_focus {
                 let win = self.windows.remove(idx);
                 self.insert_window_in_layer(win);
@@ -2169,12 +2441,21 @@ impl CompositorCore {
         let wid = win.id;
         let ev = win.configure_event(dark);
         let new_dmg = Self::window_damage_rect(win);
+        let fs_changed = (old_tile == Tile::Fullscreen) != (tile == Tile::Fullscreen);
+        if fs_changed {
+            let win = self.windows.remove(idx);
+            self.insert_window_in_layer(win);
+        }
         self.push_surface_event(wid, ev);
         self.a11y_dirty = true;
-        if old_tile != Tile::Minimized {
-            self.mark_desktop_damage(old_dmg);
+        if fs_changed {
+            self.mark_all_outputs_dirty();
+        } else {
+            if old_tile != Tile::Minimized {
+                self.mark_desktop_damage(old_dmg);
+            }
+            self.mark_desktop_damage(new_dmg);
         }
-        self.mark_desktop_damage(new_dmg);
         self.windows_changed = true;
         true
     }
@@ -2384,7 +2665,7 @@ impl CompositorCore {
     /// Move pointer to absolute logical desktop coordinate `(x, y)`.
     pub fn handle_pointer_move(&mut self, x: i32, y: i32, hw_cursor: bool) {
         let (nx, ny) = self.clamp_to_desktop(x, y);
-        let old_cursor_rect = cursor_damage_rect(self.cursor_x, self.cursor_y, self.active_cursor);
+        let old_cursor_rect = self.current_cursor_damage_rect();
         let pos_changed = !self.cursor_visible || nx != self.cursor_x || ny != self.cursor_y;
         self.cursor_x = nx;
         self.cursor_y = ny;
@@ -2570,7 +2851,19 @@ impl CompositorCore {
             return;
         }
 
+        // 2b. Active popup grab with a held button routes motion to the pressed popup.
+        if let Grab::Popup { pressed_target: Some((pid, _)), .. } = self.grab
+            && let Some(prect) = self.window(pid).filter(|w| w.phase.is_mapped()).map(WindowState::drawn_rect)
+        {
+            let mods = self.keyboard.mods();
+            self.push_surface_event(pid, UiEvent::PointerMove { x: nx - prect.x, y: ny - prect.y, mods });
+            self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
+            return;
+        }
+
         // 3. Active pointer capture on a client surface (routes ALL motion to `wid`, even outside `win.rect`!).
+        // When a drag-and-drop session is active, also drive real inter- and intra-window
+        // `DragEnter` / `DragMotion` / `DragLeave` events on the hovered target surface.
         if let Grab::Implicit { window_id: wid, .. } = self.grab {
             if let Some(rect) = self
                 .window(wid)
@@ -2578,11 +2871,33 @@ impl CompositorCore {
                 .map(WindowState::drawn_rect)
             {
                 let mods = self.keyboard.mods();
+                if self.drag_offer.is_some() {
+                    let under = self.window_at(nx, ny).map(|w| (w.id, w.drawn_rect()));
+                    let prev_target = self.drag_offer.as_ref().and_then(|o| o.target_surface);
+                    let next_target = under.map(|(tid, _)| tid);
+                    if prev_target != next_target {
+                        if let Some(old_tid) = prev_target {
+                            self.push_surface_event(old_tid, UiEvent::DragLeave);
+                        }
+                        if let Some(ref mut offer) = self.drag_offer {
+                            offer.target_surface = next_target;
+                            offer.accepted = false;
+                        }
+                        if let Some((new_tid, trect)) = under {
+                            self.push_surface_event(new_tid, UiEvent::DragEnter { x: nx - trect.x, y: ny - trect.y, mods });
+                        }
+                    } else if let Some((tid, trect)) = under {
+                        self.push_surface_event(tid, UiEvent::DragMotion { x: nx - trect.x, y: ny - trect.y, mods });
+                    }
+                }
                 self.push_surface_event(wid, UiEvent::PointerMove { x: nx - rect.x, y: ny - rect.y, mods });
                 self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
                 return;
             } else {
                 self.grab.clear();
+                if let Some(old_tid) = self.drag_offer.take().and_then(|o| o.target_surface) {
+                    self.push_surface_event(old_tid, UiEvent::DragLeave);
+                }
             }
         }
 
@@ -2671,7 +2986,7 @@ impl CompositorCore {
     pub fn handle_pointer_button(&mut self, button: u16, pressed: bool, now_ns: u64) {
         let (px, py) = (self.cursor_x, self.cursor_y);
         let mods = self.keyboard.mods();
-        let old_cursor_rect = cursor_damage_rect(px, py, self.active_cursor);
+        let old_cursor_rect = self.current_cursor_damage_rect();
 
         // 0. Swallow matching release for any button that dismissed a popup grab.
         if !pressed && (self.dismiss_swallow_buttons & button_bit(button)) != 0 {
@@ -2709,23 +3024,47 @@ impl CompositorCore {
             return;
         }
 
-        // 2b. Active popup grab stack: click outside every popup in the stack dismisses all popups.
-        if let Grab::Popup { ref stack } = self.grab {
+        // 2b. Active popup grab stack: click outside every popup in the stack dismisses grabbing popups;
+        // button releases route back to the exact nested popup that received the press.
+        if let Grab::Popup { ref stack, pressed_target } = self.grab {
+            let bit = button_bit(button);
             if pressed {
                 let hit_popup = stack
                     .iter()
                     .rev()
-                    .find_map(|&pid| self.window(pid).filter(|w| w.drawn_rect().contains(px, py)).map(|w| (w.id, w.rect)));
+                    .find_map(|&pid| self.window(pid).filter(|w| w.drawn_rect().contains(px, py)).map(|w| (w.id, w.drawn_rect())));
                 if let Some((pid, prect)) = hit_popup {
+                    if let Grab::Popup { ref mut pressed_target, .. } = self.grab {
+                        *pressed_target = match *pressed_target {
+                            Some((cur_pid, bits)) if cur_pid == pid => Some((pid, bits | bit)),
+                            _ => Some((pid, bit)),
+                        };
+                    }
                     self.push_surface_event(pid, UiEvent::PointerButton { button, pressed: true, x: px - prect.x, y: py - prect.y, mods });
                 } else {
-                    self.dismiss_swallow_buttons |= button_bit(button);
+                    self.dismiss_swallow_buttons |= bit;
                     self.dismiss_all_popups();
                 }
-            } else if let Some(pid) = stack.last().copied()
-                && let Some(prect) = self.window(pid).map(|w| w.rect)
-            {
-                self.push_surface_event(pid, UiEvent::PointerButton { button, pressed: false, x: px - prect.x, y: py - prect.y, mods });
+            } else {
+                let release_pid = if let Some((pid, bits)) = pressed_target {
+                    let rem = bits & !bit;
+                    if let Grab::Popup { ref mut pressed_target, .. } = self.grab {
+                        *pressed_target = if rem == 0 { None } else { Some((pid, rem)) };
+                    }
+                    Some(pid)
+                } else {
+                    stack
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&pid| self.window(pid).is_some_and(|w| w.drawn_rect().contains(px, py)))
+                        .or_else(|| stack.last().copied())
+                };
+                if let Some(pid) = release_pid
+                    && let Some(prect) = self.window(pid).map(WindowState::drawn_rect)
+                {
+                    self.push_surface_event(pid, UiEvent::PointerButton { button, pressed: false, x: px - prect.x, y: py - prect.y, mods });
+                }
             }
             return;
         }
@@ -2747,19 +3086,27 @@ impl CompositorCore {
                     self.push_surface_event(wid, UiEvent::PointerButton { button, pressed: false, x: px - rect.x, y: py - rect.y, mods });
                     if buttons == 0 {
                         self.grab.clear();
-                        let under = self.window_at(px, py).map(|w| w.id);
-                        // Complete active drag-and-drop onto target surface under cursor.
-                        if let Some(offer) = self.drag_offer.take()
-                            && let Some(dst_id) = under
-                            && dst_id != offer.source_surface
-                        {
-                            self.focus_window(dst_id);
-                            let _ = self.clipboard_offer(dst_id, offer.mime_types, offer.payload);
+                        let under = self.window_at(px, py).map(|w| (w.id, w.drawn_rect()));
+                        // Complete active drag-and-drop cleanly via `UiEvent::Drop` + `dropped_offer`
+                        // (supporting both inter- and intra-window drags, NEVER overwriting the clipboard!).
+                        if let Some(offer) = self.drag_offer.take() {
+                            if let Some((dst_id, drect)) = under {
+                                if let Some(prev_tid) = offer.target_surface
+                                    && prev_tid != dst_id
+                                {
+                                    self.push_surface_event(prev_tid, UiEvent::DragLeave);
+                                }
+                                self.dropped_offer = Some((dst_id, offer));
+                                self.push_surface_event(dst_id, UiEvent::Drop { x: px - drect.x, y: py - drect.y, mods });
+                            } else if let Some(prev_tid) = offer.target_surface {
+                                self.push_surface_event(prev_tid, UiEvent::DragLeave);
+                            }
                         }
-                        if under != Some(wid) {
+                        let under_id = under.map(|(id, _)| id);
+                        if under_id != Some(wid) {
                             self.push_surface_event(wid, UiEvent::PointerLeave);
                         }
-                        self.hovered_surface = under;
+                        self.hovered_surface = under_id;
                     } else {
                         self.grab = Grab::Implicit { window_id: wid, buttons };
                     }
@@ -2767,7 +3114,9 @@ impl CompositorCore {
                 return;
             } else {
                 self.grab.clear();
-                self.drag_offer = None;
+                if let Some(old_tid) = self.drag_offer.take().and_then(|o| o.target_surface) {
+                    self.push_surface_event(old_tid, UiEvent::DragLeave);
+                }
             }
         }
 
@@ -2834,7 +3183,7 @@ impl CompositorCore {
                     w.chrome_rects(),
                     w.has_declared_regions(),
                     w.in_client_controls(lx, ly),
-                    input::is_drag_region(w, lx, ly, WINDOW_HEADER_H),
+                    input::is_drag_region(w, lx, ly, scale_px(CHROME_WINDOW_HEADER_H, w.scale_pct) as i32),
                 )
             }) {
                 if role != SurfaceRole::Panel {
@@ -2935,6 +3284,50 @@ impl CompositorCore {
         let mods = self.keyboard.mods();
         if let Some(wid) = self.window_at(self.cursor_x, self.cursor_y).map(|w| w.id) {
             self.push_surface_event(wid, UiEvent::PointerWheel { dx, dy, dx_120, dy_120, mods });
+        }
+    }
+
+    /// Perform a semantic `silica.ui.A11y::perform_value @4` action on a client-pushed node,
+    /// delivering `Action::SetValue` plus the UTF-8 value payload without blocking.
+    pub fn perform_a11y_value(&mut self, node_id: u32, value: &str, _now_ns: u64) -> Result<(), A11yError> {
+        if self.a11y_dirty {
+            self.rebuild_a11y();
+        }
+        let Some(&(_, target)) = self.a11y_targets.iter().find(|&&(id, _)| id == node_id) else {
+            return Err(A11yError::UnknownNode);
+        };
+        match target {
+            A11yTarget::ClientNode(wid, client_nid) => {
+                if let Some(win) = self.windows.iter_mut().find(|w| w.id == wid) {
+                    win.ime_payload = ImePayload {
+                        kind: 2,
+                        text: String::from(value),
+                        cursor_start: value.len() as u32,
+                        cursor_end: value.len() as u32,
+                        delete_before: 0,
+                        delete_after: 0,
+                    };
+                } else {
+                    return Err(A11yError::UnknownNode);
+                }
+                self.push_surface_event(wid, UiEvent::A11yPerform { node_id: client_nid, action: A11yAction::SetValue.raw() });
+                let mut rest = value;
+                while !rest.is_empty() {
+                    let mut cut = rest.len().min(silica_protocols::ui::events::MAX_TEXT_CHUNK);
+                    while cut > 0 && !rest.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    if cut == 0 {
+                        break;
+                    }
+                    if let Some(ev) = UiEvent::text(&rest[..cut]) {
+                        self.push_surface_event(wid, ev);
+                    }
+                    rest = &rest[cut..];
+                }
+                Ok(())
+            }
+            A11yTarget::Window(_) => Err(A11yError::UnsupportedAction),
         }
     }
 
@@ -3147,10 +3540,17 @@ impl CompositorCore {
                 }
 
                 // 4. Software pointer cursor when hardware cursor plane is unavailable.
-                if !hw_cursor && self.cursor_visible {
+                if !hw_cursor && self.cursor_visible && cursor_shape != Cursor::None {
                     let cx = self.cursor_x - out.x;
                     let cy = self.cursor_y - out.y;
-                    draw_software_cursor_shape(&mut canvas, cx, cy, cursor_shape);
+                    let scale = out.effective_scale_pct();
+                    if cursor_shape == Cursor::Custom
+                        && let Some(cc) = self.effective_custom_cursor()
+                    {
+                        draw_software_custom_cursor(&mut canvas, cx, cy, cc);
+                    } else {
+                        draw_software_cursor_shape_scaled(&mut canvas, cx, cy, cursor_shape, scale);
+                    }
                 }
             }
             if ring {
@@ -3193,19 +3593,21 @@ impl CompositorCore {
         (!u.is_empty()).then_some(u)
     }
 
-    /// Rebuild the cached root accessibility tree and semantic target map from structural state.
+    /// Rebuild the cached root accessibility tree and semantic target map from structural state
+    /// across ALL connected display outputs (not just the primary output).
     fn rebuild_a11y(&mut self) {
         self.a11y.clear();
         self.a11y_targets.clear();
         self.window_a11y_ids.clear();
         self.a11y_dirty = false;
 
-        let Some(out) = self.primary_output() else {
+        if self.outputs.is_empty() {
             return;
-        };
-        let out_bounds = Rect::new(0, 0, out.width, out.height);
+        }
+        let primary = self.primary_output().unwrap_or(self.outputs[0]);
+        let single_output = self.outputs.len() == 1;
 
-        // 1. Visible non-minimized windows.
+        // 1. Visible non-minimized windows across every connected output.
         for win in &self.windows {
             if !win.visible || win.tile == Tile::Minimized {
                 continue;
@@ -3215,40 +3617,51 @@ impl CompositorCore {
             }
             // What the buffer draws (as for input), not the layout rect.
             let drawn = win.drawn_rect();
-            let win_local = Rect::new(drawn.x - out.x, drawn.y - out.y, drawn.w, drawn.h);
-            let vis_bounds = win_local.intersect(out_bounds);
-            if !vis_bounds.is_empty() {
-                let node_id = self.a11y.push(
-                    A11yNode::new(0, Role::Window, win.title.clone(), win.app_id.clone(), vis_bounds)
-                        .with_state(if win.focused { STATE_FOCUSED } else { 0 })
-                        .with_actions(ACTION_FOCUS | ACTION_ACTIVATE),
-                );
-                self.a11y_targets.push((node_id, A11yTarget::Window(win.id)));
-                self.window_a11y_ids.push((win.id, node_id));
+            let mut vis_bounds = Rect::EMPTY;
+            for out in &self.outputs {
+                let hit = drawn.intersect(out.desktop_rect());
+                if !hit.is_empty() {
+                    vis_bounds = vis_bounds.union(hit);
+                }
+            }
+            if vis_bounds.is_empty() {
+                continue;
+            }
+            // Preserve primary-output-local coordinates on single-output setups; use unified desktop
+            // coordinates when spanning multiple outputs (zero offset when primary is at (0,0)).
+            let (ox, oy) = if single_output { (primary.x, primary.y) } else { (0, 0) };
+            let win_origin = Rect::new(drawn.x - ox, drawn.y - oy, drawn.w, drawn.h);
+            let vis_shifted = Rect::new(vis_bounds.x - ox, vis_bounds.y - oy, vis_bounds.w, vis_bounds.h);
+            let node_id = self.a11y.push(
+                A11yNode::new(0, Role::Window, win.title.clone(), win.app_id.clone(), vis_shifted)
+                    .with_state(if win.focused { STATE_FOCUSED } else { 0 })
+                    .with_actions(ACTION_FOCUS | ACTION_ACTIVATE),
+            );
+            self.a11y_targets.push((node_id, A11yTarget::Window(win.id)));
+            self.window_a11y_ids.push((win.id, node_id));
 
-                // Splice client-pushed accessibility subtree (zero blocking IPC pulls!).
-                if !win.a11y_nodes.is_empty() {
-                    let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(win.a11y_nodes.len());
-                    for cn in &win.a11y_nodes {
-                        let mapped_parent = if cn.parent == 0 {
-                            node_id
-                        } else {
-                            id_map.iter().find(|&&(old, _)| old == cn.parent).map_or(node_id, |&(_, new)| new)
-                        };
-                        let world_bounds = Rect::new(
-                            win_local.x.saturating_add(cn.bounds.x),
-                            win_local.y.saturating_add(cn.bounds.y),
-                            cn.bounds.w,
-                            cn.bounds.h,
-                        )
-                        .intersect(vis_bounds);
-                        let mut spliced = A11yNode::new(mapped_parent, cn.role, cn.name.clone(), cn.value.clone(), world_bounds);
-                        spliced.state_flags = cn.state_flags;
-                        spliced.actions = cn.actions;
-                        let new_id = self.a11y.push(spliced);
-                        id_map.push((cn.id, new_id));
-                        self.a11y_targets.push((new_id, A11yTarget::ClientNode(win.id, cn.id)));
-                    }
+            // Splice client-pushed accessibility subtree (zero blocking IPC pulls!).
+            if !win.a11y_nodes.is_empty() {
+                let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(win.a11y_nodes.len());
+                for cn in &win.a11y_nodes {
+                    let mapped_parent = if cn.parent == 0 {
+                        node_id
+                    } else {
+                        id_map.iter().find(|&&(old, _)| old == cn.parent).map_or(node_id, |&(_, new)| new)
+                    };
+                    let world_bounds = Rect::new(
+                        win_origin.x.saturating_add(cn.bounds.x),
+                        win_origin.y.saturating_add(cn.bounds.y),
+                        cn.bounds.w,
+                        cn.bounds.h,
+                    )
+                    .intersect(vis_shifted);
+                    let mut spliced = A11yNode::new(mapped_parent, cn.role, cn.name.clone(), cn.value.clone(), world_bounds);
+                    spliced.state_flags = cn.state_flags;
+                    spliced.actions = cn.actions;
+                    let new_id = self.a11y.push(spliced);
+                    id_map.push((cn.id, new_id));
+                    self.a11y_targets.push((new_id, A11yTarget::ClientNode(win.id, cn.id)));
                 }
             }
         }
@@ -3566,6 +3979,351 @@ const CURSOR_NOT_ALLOWED: &[&[u8]] = &[
     b".....######.....",
 ];
 
+const CURSOR_CONTEXT_MENU: &[&[u8]] = &[
+    b"#...............",
+    b"##..............",
+    b"#@#.............",
+    b"#@@#............",
+    b"#@@@#...........",
+    b"#@@@@#..........",
+    b"#@@@@@#.........",
+    b"#@@@@@@#........",
+    b"#@@@@@@@#.......",
+    b"#@@@@#####......",
+    b"#@@##@@@@@@@@#..",
+    b"#@##@#@@@@@@#@#.",
+    b"##.#@#@@@@@@#@#.",
+    b"...#@########@#.",
+    b"...#@#@@@@@@#@#.",
+    b"...#@########@#.",
+    b"...#@@@@@@@@@@#.",
+    b"....##########..",
+];
+
+const CURSOR_HELP: &[&[u8]] = &[
+    b"#...............",
+    b"##..............",
+    b"#@#.............",
+    b"#@@#............",
+    b"#@@@#...........",
+    b"#@@@@#..........",
+    b"#@@@@@#.........",
+    b"#@@@@@@#........",
+    b"#@@@@#####......",
+    b"#@@##@@@@@##....",
+    b"#@##@#..##@@#...",
+    b"##.#@#....#@#...",
+    b"....##...#@#....",
+    b"........#@#.....",
+    b"........#@#.....",
+    b"........###.....",
+    b"........#@#.....",
+    b"........###.....",
+];
+
+const CURSOR_WAIT: &[&[u8]] = &[
+    b".###########.",
+    b".#@@@@@@@@@#.",
+    b"..#@@@@@@@#..",
+    b"..##@@@@@##..",
+    b"...##@@@##...",
+    b"....##@##....",
+    b".....###.....",
+    b"....##@##....",
+    b"...##@@@##...",
+    b"..##@@@@@##..",
+    b"..#@@@@@@@#..",
+    b".#@@@@@@@@@#.",
+    b".###########.",
+];
+
+const CURSOR_PROGRESS: &[&[u8]] = &[
+    b"#...............",
+    b"##..............",
+    b"#@#.............",
+    b"#@@#............",
+    b"#@@@#...........",
+    b"#@@@@#..........",
+    b"#@@@@@#.........",
+    b"#@@@@@@#........",
+    b"#@@@@#####......",
+    b"#@@##@@@@@#.....",
+    b"#@##@#@@@#@#....",
+    b"##.#@##@##@#....",
+    b"....##@@@##.....",
+    b"....#@@@@@#.....",
+    b".....#####......",
+];
+
+const CURSOR_CELL: &[&[u8]] = &[
+    b".....#####.....",
+    b".....#@@@#.....",
+    b".....#@@@#.....",
+    b".....#@@@#.....",
+    b".....#@@@#.....",
+    b"######@@@######",
+    b"#@@@@@@@@@@@@@#",
+    b"#@@@@@@@@@@@@@#",
+    b"#@@@@@@@@@@@@@#",
+    b"######@@@######",
+    b".....#@@@#.....",
+    b".....#@@@#.....",
+    b".....#@@@#.....",
+    b".....#@@@#.....",
+    b".....#####.....",
+];
+
+const CURSOR_CROSSHAIR: &[&[u8]] = &[
+    b"......###......",
+    b"......#@#......",
+    b"......#@#......",
+    b"......#@#......",
+    b"......#@#......",
+    b"......#@#......",
+    b"#######@#######",
+    b"#@@@@@@@@@@@@@#",
+    b"#######@#######",
+    b"......#@#......",
+    b"......#@#......",
+    b"......#@#......",
+    b"......#@#......",
+    b"......#@#......",
+    b"......###......",
+];
+
+const CURSOR_VERTICAL_TEXT: &[&[u8]] = &[
+    b"###...........###",
+    b"#@#...........#@#",
+    b"#@##.........##@#",
+    b".#@@#########@@#.",
+    b"..#@@@@@@@@@@@#..",
+    b".#@@#########@@#.",
+    b"#@##.........##@#",
+    b"#@#...........#@#",
+    b"###...........###",
+];
+
+const CURSOR_ALIAS: &[&[u8]] = &[
+    b"#...............",
+    b"##..............",
+    b"#@#.............",
+    b"#@@#............",
+    b"#@@@#...........",
+    b"#@@@@#..........",
+    b"#@@@@@#.........",
+    b"#@@@@@@#........",
+    b"#@@@@#####......",
+    b"#@@##@@@@@@@#...",
+    b"#@##@###@@@#@#..",
+    b"##.#@##@@@@#@#..",
+    b"...#@#@@##@#@#..",
+    b"...#@#@@@##@#...",
+    b"...#@@@@@@@@#...",
+    b"....########....",
+];
+
+const CURSOR_COPY: &[&[u8]] = &[
+    b"#...............",
+    b"##..............",
+    b"#@#.............",
+    b"#@@#............",
+    b"#@@@#...........",
+    b"#@@@@#..........",
+    b"#@@@@@#.........",
+    b"#@@@@@@#........",
+    b"#@@@@#####......",
+    b"#@@##@@@@@#.....",
+    b"#@##@##@##@#....",
+    b"##.#@#@@@#@#....",
+    b"...#@##@##@#....",
+    b"...#@@@@@@@#....",
+    b"....#######.....",
+];
+
+const CURSOR_ALL_SCROLL: &[&[u8]] = &[
+    b".......#.......",
+    b"......#@#......",
+    b".....#@@@#.....",
+    b"....##@@@##....",
+    b"......#@#......",
+    b"..#...#@#...#..",
+    b".#@####@####@#.",
+    b"#@@@@@@@@@@@@@#",
+    b".#@####@####@#.",
+    b"..#...#@#...#..",
+    b"......#@#......",
+    b"....##@@@##....",
+    b".....#@@@#.....",
+    b"......#@#......",
+    b".......#.......",
+];
+
+const CURSOR_COL_RESIZE: &[&[u8]] = &[
+    b".......###.......",
+    b".......#@#.......",
+    b"...#...#@#...#...",
+    b"..#@#..#@#..#@#..",
+    b".#@@####@####@@#.",
+    b"#@@@@@@@@@@@@@@@#",
+    b".#@@####@####@@#.",
+    b"..#@#..#@#..#@#..",
+    b"...#...#@#...#...",
+    b".......#@#.......",
+    b".......###.......",
+];
+
+const CURSOR_ROW_RESIZE: &[&[u8]] = &[
+    b".....#.....",
+    b"....#@#....",
+    b"...#@@@#...",
+    b"..##@@@##..",
+    b"....#@#....",
+    b"#####@#####",
+    b"#@@@@@@@@@#",
+    b"#####@#####",
+    b"....#@#....",
+    b"..##@@@##..",
+    b"...#@@@#...",
+    b"....#@#....",
+    b".....#.....",
+];
+
+const CURSOR_N_RESIZE: &[&[u8]] = &[
+    b".....#.....",
+    b"....#@#....",
+    b"...#@@@#...",
+    b"..#@@@@@#..",
+    b".#@@@@@@@#.",
+    b"####@@@####",
+    b"...#@@@#...",
+    b"...#@@@#...",
+    b"...#@@@#...",
+    b"...#@@@#...",
+    b"...#####...",
+];
+
+const CURSOR_S_RESIZE: &[&[u8]] = &[
+    b"...#####...",
+    b"...#@@@#...",
+    b"...#@@@#...",
+    b"...#@@@#...",
+    b"...#@@@#...",
+    b"####@@@####",
+    b".#@@@@@@@#.",
+    b"..#@@@@@#..",
+    b"...#@@@#...",
+    b"....#@#....",
+    b".....#.....",
+];
+
+const CURSOR_W_RESIZE: &[&[u8]] = &[
+    b"....#......",
+    b"...##......",
+    b"..#@#......",
+    b".#@@#######",
+    b"#@@@@@@@@@#",
+    b"#@@@@@@@@@#",
+    b"#@@@@@@@@@#",
+    b".#@@#######",
+    b"..#@#......",
+    b"...##......",
+    b"....#......",
+];
+
+const CURSOR_E_RESIZE: &[&[u8]] = &[
+    b"......#....",
+    b"......##...",
+    b"......#@#..",
+    b"#######@@#.",
+    b"#@@@@@@@@@#",
+    b"#@@@@@@@@@#",
+    b"#@@@@@@@@@#",
+    b"#######@@#.",
+    b"......#@#..",
+    b"......##...",
+    b"......#....",
+];
+
+const CURSOR_NW_RESIZE: &[&[u8]] = &[
+    b"#######....",
+    b"#@@@@@#....",
+    b"#@@@@#.....",
+    b"#@@@@@#....",
+    b"#@@#@@@#...",
+    b"#@@##@@@#..",
+    b"##...#@@@#.",
+    b"......#@@#.",
+    b".......##..",
+];
+
+const CURSOR_SE_RESIZE: &[&[u8]] = &[
+    b"..##.......",
+    b".#@@#......",
+    b".#@@@#...##",
+    b"..#@@@##@@#",
+    b"...#@@@#@@#",
+    b"....#@@@@@#",
+    b".....#@@@@#",
+    b"....#@@@@@#",
+    b"....#######",
+];
+
+const CURSOR_NE_RESIZE: &[&[u8]] = &[
+    b"....#######",
+    b"....#@@@@@#",
+    b".....#@@@@#",
+    b"....#@@@@@#",
+    b"...#@@@#@@#",
+    b"..#@@@##@@#",
+    b".#@@@#...##",
+    b".#@@#......",
+    b"..##.......",
+];
+
+const CURSOR_SW_RESIZE: &[&[u8]] = &[
+    b".......##..",
+    b"......#@@#.",
+    b"##...#@@@#.",
+    b"#@@##@@@#..",
+    b"#@@#@@@#...",
+    b"#@@@@@#....",
+    b"#@@@@#.....",
+    b"#@@@@@#....",
+    b"#######....",
+];
+
+const CURSOR_ZOOM_IN: &[&[u8]] = &[
+    b"...#####......",
+    b"..#@@@@@#.....",
+    b".#@@#@#@@#....",
+    b"#@@@#@#@@@#...",
+    b"#@#######@#...",
+    b"#@@@#@#@@@#...",
+    b".#@@#@#@@#....",
+    b"..#@@@@@#.....",
+    b"...#####@@#...",
+    b"........#@@#..",
+    b".........#@@#.",
+    b"..........##..",
+];
+
+const CURSOR_ZOOM_OUT: &[&[u8]] = &[
+    b"...#####......",
+    b"..#@@@@@#.....",
+    b".#@@@@@@@#....",
+    b"#@@@@@@@@@#...",
+    b"#@#######@#...",
+    b"#@@@@@@@@@#...",
+    b".#@@@@@@@#....",
+    b"..#@@@@@#.....",
+    b"...#####@@#...",
+    b"........#@@#..",
+    b".........#@@#.",
+    b"..........##..",
+];
+
+const CURSOR_EMPTY: &[&[u8]] = &[];
+
 fn cursor_bitmap(shape: Cursor) -> (&'static [&'static [u8]], i32, i32) {
     match shape {
         Cursor::Text => (CURSOR_TEXT, 4, 8),
@@ -3576,41 +4334,135 @@ fn cursor_bitmap(shape: Cursor) -> (&'static [&'static [u8]], i32, i32) {
         Cursor::ResizeNs => (CURSOR_RESIZE_NS, 5, 9),
         Cursor::ResizeNwse => (CURSOR_RESIZE_NWSE, 7, 7),
         Cursor::ResizeNesw => (CURSOR_RESIZE_NESW, 7, 7),
-        Cursor::NotAllowed => (CURSOR_NOT_ALLOWED, 8, 8),
+        Cursor::NotAllowed | Cursor::NoDrop => (CURSOR_NOT_ALLOWED, 8, 8),
+        Cursor::ContextMenu => (CURSOR_CONTEXT_MENU, 0, 0),
+        Cursor::Help => (CURSOR_HELP, 0, 0),
+        Cursor::Progress => (CURSOR_PROGRESS, 0, 0),
+        Cursor::Wait => (CURSOR_WAIT, 6, 6),
+        Cursor::Cell => (CURSOR_CELL, 7, 7),
+        Cursor::Crosshair => (CURSOR_CROSSHAIR, 7, 7),
+        Cursor::VerticalText => (CURSOR_VERTICAL_TEXT, 8, 4),
+        Cursor::Alias => (CURSOR_ALIAS, 0, 0),
+        Cursor::Copy => (CURSOR_COPY, 0, 0),
+        Cursor::MoveCursor | Cursor::AllScroll => (CURSOR_ALL_SCROLL, 7, 7),
+        Cursor::ColResize => (CURSOR_COL_RESIZE, 8, 5),
+        Cursor::RowResize => (CURSOR_ROW_RESIZE, 5, 6),
+        Cursor::NResize => (CURSOR_N_RESIZE, 5, 0),
+        Cursor::SResize => (CURSOR_S_RESIZE, 5, 10),
+        Cursor::WResize => (CURSOR_W_RESIZE, 0, 5),
+        Cursor::EResize => (CURSOR_E_RESIZE, 10, 5),
+        Cursor::NwResize => (CURSOR_NW_RESIZE, 0, 0),
+        Cursor::SeResize => (CURSOR_SE_RESIZE, 10, 8),
+        Cursor::NeResize => (CURSOR_NE_RESIZE, 10, 0),
+        Cursor::SwResize => (CURSOR_SW_RESIZE, 0, 8),
+        Cursor::ZoomIn => (CURSOR_ZOOM_IN, 5, 4),
+        Cursor::ZoomOut => (CURSOR_ZOOM_OUT, 5, 4),
+        Cursor::None => (CURSOR_EMPTY, 0, 0),
         _ => (CURSOR_DEFAULT, 0, 0),
     }
 }
 
-/// Exact `(hot_x, hot_y)` hotspot offset for `shape`.
+/// Exact `(hot_x, hot_y)` hotspot offset for `shape` at 1x scale.
 #[inline]
 pub fn cursor_hotspot(shape: Cursor) -> (i32, i32) {
     let (_, hx, hy) = cursor_bitmap(shape);
     (hx, hy)
 }
 
-fn cursor_damage_rect(cx: i32, cy: i32, shape: Cursor) -> Rect {
-    let (bmp, hx, hy) = cursor_bitmap(shape);
-    let h = bmp.len() as u32;
-    let w = bmp.first().map_or(0, |r| r.len()) as u32;
-    Rect::new(cx - hx, cy - hy, w, h)
+/// HiDPI-scaled `(hot_x, hot_y)` hotspot offset for `shape` at `scale_pct` (`100..=400`).
+#[inline]
+pub fn cursor_hotspot_scaled(shape: Cursor, scale_pct: u32) -> (i32, i32) {
+    let (_, hx, hy) = cursor_bitmap(shape);
+    if scale_pct <= 100 {
+        return (hx, hy);
+    }
+    (scale_px(hx.max(0) as u32, scale_pct) as i32, scale_px(hy.max(0) as u32, scale_pct) as i32)
 }
 
-/// Draw software cursor `shape` onto `canvas` with its hotspot at `(cx, cy)`.
-pub fn draw_software_cursor_shape(canvas: &mut Canvas<'_>, cx: i32, cy: i32, shape: Cursor) {
+fn cursor_damage_rect_scaled(cx: i32, cy: i32, shape: Cursor, scale_pct: u32) -> Rect {
     let (bmp, hx, hy) = cursor_bitmap(shape);
+    if bmp.is_empty() {
+        return Rect::EMPTY;
+    }
+    let base_h = bmp.len() as u32;
+    let base_w = bmp.first().map_or(0, |r| r.len()) as u32;
+    if scale_pct <= 100 {
+        return Rect::new(cx - hx, cy - hy, base_w, base_h);
+    }
+    let w = scale_px(base_w, scale_pct).min(64);
+    let h = scale_px(base_h, scale_pct).min(64);
+    let shx = scale_px(hx.max(0) as u32, scale_pct).min(w.saturating_sub(1)) as i32;
+    let shy = scale_px(hy.max(0) as u32, scale_pct).min(h.saturating_sub(1)) as i32;
+    Rect::new(cx - shx, cy - shy, w, h)
+}
+
+/// Draw a client-provided custom RGBA8888 software cursor onto `canvas` with hotspot at `(cx, cy)`.
+pub fn draw_software_custom_cursor(canvas: &mut Canvas<'_>, cx: i32, cy: i32, custom: &CustomCursor) {
+    let ox = cx - custom.hot_x as i32;
+    let oy = cy - custom.hot_y as i32;
+    for dy in 0..custom.height {
+        for dx in 0..custom.width {
+            let off = ((dy as usize) * (custom.width as usize) + (dx as usize)) * 4;
+            if off + 4 > custom.rgba.len() {
+                continue;
+            }
+            let a = custom.rgba[off + 3];
+            if a == 0 {
+                continue;
+            }
+            let col = Color::rgba(custom.rgba[off], custom.rgba[off + 1], custom.rgba[off + 2], a);
+            canvas.put_pixel_aa(ox + dx as i32, oy + dy as i32, col, 255);
+        }
+    }
+}
+
+/// Draw software cursor `shape` onto `canvas` with its hotspot at `(cx, cy)`, scaled by `scale_pct`.
+pub fn draw_software_cursor_shape_scaled(canvas: &mut Canvas<'_>, cx: i32, cy: i32, shape: Cursor, scale_pct: u32) {
+    let (bmp, hx, hy) = cursor_bitmap(shape);
+    if bmp.is_empty() {
+        return;
+    }
     let outline = Color::rgb(20, 24, 28);
     let fill = Color::rgb(252, 252, 252);
-    let ox = cx - hx;
-    let oy = cy - hy;
-    for (dy, row) in bmp.iter().enumerate() {
-        for (dx, &ch) in row.iter().enumerate() {
-            match ch {
-                b'#' => canvas.put_pixel_aa(ox + dx as i32, oy + dy as i32, outline, 255),
-                b'@' => canvas.put_pixel_aa(ox + dx as i32, oy + dy as i32, fill, 255),
+    if scale_pct <= 100 {
+        let ox = cx - hx;
+        let oy = cy - hy;
+        for (dy, row) in bmp.iter().enumerate() {
+            for (dx, &ch) in row.iter().enumerate() {
+                match ch {
+                    b'#' => canvas.put_pixel_aa(ox + dx as i32, oy + dy as i32, outline, 255),
+                    b'@' => canvas.put_pixel_aa(ox + dx as i32, oy + dy as i32, fill, 255),
+                    _ => {}
+                }
+            }
+        }
+        return;
+    }
+    let base_h = bmp.len() as u32;
+    let base_w = bmp.first().map_or(0, |r| r.len()) as u32;
+    let out_w = scale_px(base_w, scale_pct).min(64);
+    let out_h = scale_px(base_h, scale_pct).min(64);
+    let shx = scale_px(hx.max(0) as u32, scale_pct).min(out_w.saturating_sub(1)) as i32;
+    let shy = scale_px(hy.max(0) as u32, scale_pct).min(out_h.saturating_sub(1)) as i32;
+    let ox = cx - shx;
+    let oy = cy - shy;
+    for dy in 0..out_h {
+        let sy = ((dy * base_h) / out_h.max(1)).min(base_h - 1) as usize;
+        let row = bmp[sy];
+        for dx in 0..out_w {
+            let sx = ((dx * base_w) / out_w.max(1)).min(base_w - 1) as usize;
+            match row.get(sx).copied() {
+                Some(b'#') => canvas.put_pixel_aa(ox + dx as i32, oy + dy as i32, outline, 255),
+                Some(b'@') => canvas.put_pixel_aa(ox + dx as i32, oy + dy as i32, fill, 255),
                 _ => {}
             }
         }
     }
+}
+
+/// Draw software cursor `shape` onto `canvas` with its hotspot at `(cx, cy)` (1x scale).
+pub fn draw_software_cursor_shape(canvas: &mut Canvas<'_>, cx: i32, cy: i32, shape: Cursor) {
+    draw_software_cursor_shape_scaled(canvas, cx, cy, shape, 100);
 }
 
 /// Draw the default software pointer cursor onto `canvas` with hotspot at `(cx, cy)`.
@@ -3618,26 +4470,77 @@ pub fn draw_software_cursor(canvas: &mut Canvas<'_>, cx: i32, cy: i32) {
     draw_software_cursor_shape(canvas, cx, cy, Cursor::Default);
 }
 
-/// Rasterize cursor `shape` into a 64x64 RGBA8888 hardware cursor buffer (`16384` bytes),
-/// returning its exact `(hot_x, hot_y)` hotspot coordinates.
-pub fn render_hw_cursor_shape_rgba(shape: Cursor, out: &mut [u8]) -> (u32, u32) {
-    let (bmp, hx, hy) = cursor_bitmap(shape);
+/// Rasterize cursor `shape` (or `custom` when `shape == Cursor::Custom`) into a 64x64 RGBA8888
+/// hardware cursor buffer (`16384` bytes), scaled by `scale_pct` (`100..=400`), returning its
+/// exact `(hot_x, hot_y)` hotspot coordinates.
+pub fn render_hw_cursor_shape_rgba_scaled(shape: Cursor, custom: Option<&CustomCursor>, scale_pct: u32, out: &mut [u8]) -> (u32, u32) {
     if out.len() < 64 * 64 * 4 {
-        return (hx.max(0) as u32, hy.max(0) as u32);
+        return (0, 0);
     }
     out[..64 * 64 * 4].fill(0);
-    for (dy, row) in bmp.iter().enumerate() {
-        for (dx, &ch) in row.iter().enumerate() {
-            let px = match ch {
-                b'#' => [20u8, 24, 28, 255],
-                b'@' => [252u8, 252, 252, 255],
+    if shape == Cursor::None {
+        return (0, 0);
+    }
+    if shape == Cursor::Custom
+        && let Some(cc) = custom
+    {
+        let w = cc.width.min(64) as usize;
+        let h = cc.height.min(64) as usize;
+        for dy in 0..h {
+            let src_off = dy * (cc.width as usize) * 4;
+            let dst_off = dy * 64 * 4;
+            let row_bytes = w * 4;
+            if src_off + row_bytes <= cc.rgba.len() {
+                out[dst_off..dst_off + row_bytes].copy_from_slice(&cc.rgba[src_off..src_off + row_bytes]);
+            }
+        }
+        return (cc.hot_x.min(63), cc.hot_y.min(63));
+    }
+    let (bmp, hx, hy) = cursor_bitmap(shape);
+    if bmp.is_empty() {
+        return (0, 0);
+    }
+    if scale_pct <= 100 {
+        for (dy, row) in bmp.iter().enumerate().take(64) {
+            for (dx, &ch) in row.iter().enumerate().take(64) {
+                let px = match ch {
+                    b'#' => [20u8, 24, 28, 255],
+                    b'@' => [252u8, 252, 252, 255],
+                    _ => continue,
+                };
+                let off = (dy * 64 + dx) * 4;
+                out[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        return (hx.max(0) as u32, hy.max(0) as u32);
+    }
+    let base_h = bmp.len() as u32;
+    let base_w = bmp.first().map_or(0, |r| r.len()) as u32;
+    let out_w = scale_px(base_w, scale_pct).min(64);
+    let out_h = scale_px(base_h, scale_pct).min(64);
+    for dy in 0..out_h {
+        let sy = ((dy * base_h) / out_h.max(1)).min(base_h - 1) as usize;
+        let row = bmp[sy];
+        for dx in 0..out_w {
+            let sx = ((dx * base_w) / out_w.max(1)).min(base_w - 1) as usize;
+            let px = match row.get(sx).copied() {
+                Some(b'#') => [20u8, 24, 28, 255],
+                Some(b'@') => [252u8, 252, 252, 255],
                 _ => continue,
             };
-            let off = (dy * 64 + dx) * 4;
+            let off = ((dy as usize) * 64 + (dx as usize)) * 4;
             out[off..off + 4].copy_from_slice(&px);
         }
     }
-    (hx.max(0) as u32, hy.max(0) as u32)
+    let shx = scale_px(hx.max(0) as u32, scale_pct).min(out_w.saturating_sub(1));
+    let shy = scale_px(hy.max(0) as u32, scale_pct).min(out_h.saturating_sub(1));
+    (shx, shy)
+}
+
+/// Rasterize cursor `shape` into a 64x64 RGBA8888 hardware cursor buffer (`16384` bytes),
+/// returning its exact `(hot_x, hot_y)` hotspot coordinates.
+pub fn render_hw_cursor_shape_rgba(shape: Cursor, out: &mut [u8]) -> (u32, u32) {
+    render_hw_cursor_shape_rgba_scaled(shape, None, 100, out)
 }
 
 /// Rasterize the default pointer cursor into a 64x64 RGBA8888 hardware cursor buffer (`16384` bytes).
@@ -4550,6 +5453,47 @@ mod tests {
             fn set_reduce_transparency(&mut self, _enabled: bool) -> Result<SetReduceTransparencyReply, CompError> {
                 Ok(SetReduceTransparencyReply {})
             }
+            fn displays_v2<'a>(&'a mut self) -> comp_proto::DisplaysV2Reply<'a> {
+                comp_proto::DisplaysV2Reply { displays: Array::new(&[]), theme: WireTheme::DaylightQuartz }
+            }
+            fn create_popup_v2(
+                &mut self,
+                _parent_id: u32,
+                _anchor_x: i32,
+                _anchor_y: i32,
+                _anchor_w: u32,
+                _anchor_h: u32,
+                _width: u32,
+                _height: u32,
+                _grab: bool,
+                _activate: bool,
+                _event_ring: NoCap,
+                _events: NoCap,
+                _ring_version: u32,
+            ) -> Result<comp_proto::CreatePopupV2Reply<NoCap>, CompError> {
+                Err(CompError::Unsupported)
+            }
+            fn open_screencast(
+                &mut self,
+                _target_kind: u32,
+                _target_id: u32,
+                _watch: NoCap,
+            ) -> Result<comp_proto::OpenScreencastReply<NoCap>, CompError> {
+                self.called += 1;
+                Err(CompError::Unsupported)
+            }
+            fn inject_ime<'a>(
+                &'a mut self,
+                _kind: u32,
+                _text: &'a str,
+                _cursor_start: u32,
+                _cursor_end: u32,
+                _delete_before: u32,
+                _delete_after: u32,
+            ) -> Result<comp_proto::InjectImeReply, CompError> {
+                self.called += 1;
+                Ok(comp_proto::InjectImeReply {})
+            }
         }
 
         let req = ControlWindowRequest { surface_id: 1, action: WindowAction::Close };
@@ -4598,6 +5542,44 @@ mod tests {
         );
         assert_eq!(Header::decode(&reply_buf[..n]).expect("reply header").status, Status::PermissionDenied);
         assert_eq!(srv.called, 1);
+
+        // Attack: a `surface`-only caller attempts `open_screencast` or `inject_ime` -> must fail closed!
+        let mut sc_buf = [0u8; 64];
+        let sc_hdr = Header {
+            ordinal: comp_proto::OpenScreencastRequest::<NoCap>::ORDINAL,
+            reply: false,
+            status: Status::Ok,
+            version: comp_proto::VERSION,
+            payload_len: 8,
+        };
+        sc_hdr.write((&mut sc_buf[..silica_idl_rt::HEADER_LEN]).try_into().unwrap());
+        let mut reply_caps = CapList::<NoCap>::new();
+        let n = comp_proto::dispatch_scoped(
+            &mut srv,
+            Caller::new(comp_proto::scope::SURFACE),
+            &sc_buf[..silica_idl_rt::HEADER_LEN + 8],
+            CapList::new(),
+            &mut reply_buf[..],
+            &mut reply_caps,
+        );
+        assert_eq!(Header::decode(&reply_buf[..n]).expect("reply header").status, Status::PermissionDenied);
+        assert_eq!(srv.called, 1, "surface-only caller must never reach open_screencast");
+
+        let ime_req =
+            comp_proto::InjectImeRequest { kind: 1, text: "pwn", cursor_start: 0, cursor_end: 0, delete_before: 0, delete_after: 0 };
+        let req_len =
+            encode_request(&mut req_buf, &mut req_caps, comp_proto::InjectImeRequest::ORDINAL, comp_proto::VERSION, ime_req).unwrap();
+        let mut reply_caps = CapList::<NoCap>::new();
+        let n = comp_proto::dispatch_scoped(
+            &mut srv,
+            Caller::new(comp_proto::scope::SURFACE),
+            &req_buf[..req_len],
+            CapList::new(),
+            &mut reply_buf[..],
+            &mut reply_caps,
+        );
+        assert_eq!(Header::decode(&reply_buf[..n]).expect("reply header").status, Status::PermissionDenied);
+        assert_eq!(srv.called, 1, "surface-only caller must never reach inject_ime");
     }
 
     #[test]
@@ -4797,6 +5779,268 @@ mod tests {
         // 6. Removing panel restores work area.
         assert!(c.remove_surface(panel));
         assert_eq!(c.work_area(), base_work);
+    }
+
+    #[test]
+    fn phase4_dynamic_surfaces_beyond_16_and_per_app_isolation() {
+        let mut c = test_core();
+        // Create 40 surfaces across two apps (well past the old 16-surface global cap).
+        let mut ids_a = Vec::new();
+        let mut ids_b = Vec::new();
+        for i in 0..20 {
+            ids_a.push(c.create_surface(&alloc::format!("A-{i}"), "app-a", SurfaceRole::Normal, 320, 220).expect("app-a"));
+            ids_b.push(c.create_surface(&alloc::format!("B-{i}"), "app-b", SurfaceRole::Normal, 320, 220).expect("app-b"));
+        }
+        assert_eq!(c.windows().len(), 40);
+
+        // Filling app-a to MAX_SURFACES_PER_APP must refuse app-a's 65th surface WITHOUT starving app-b.
+        for i in 20..MAX_SURFACES_PER_APP {
+            assert!(c.create_surface(&alloc::format!("A-{i}"), "app-a", SurfaceRole::Normal, 320, 220).is_some());
+        }
+        assert!(c.create_surface("A-overflow", "app-a", SurfaceRole::Normal, 320, 220).is_none());
+        assert!(c.create_surface("B-still-allowed", "app-b", SurfaceRole::Normal, 320, 220).is_some());
+    }
+
+    #[test]
+    fn phase4_fullscreen_z_order_strictly_above_panel() {
+        let mut c = test_core();
+        let dock = c.create_panel(Anchor::Bottom, 84, 1280, 112).unwrap();
+        let w = c.create_surface("Browser", "servo", SurfaceRole::Normal, 800, 600).unwrap();
+        attach_configured(&mut c, dock);
+        c.show_surface(dock, &[]);
+        attach_configured(&mut c, w);
+        c.show_surface(w, &[]);
+
+        // Normally, Panel (Dock) sits above Normal windows.
+        let pos_of = |c: &CompositorCore, id: u32| c.windows().iter().position(|x| x.id == id).unwrap();
+        assert!(pos_of(&c, dock) > pos_of(&c, w), "Dock must sit above floating windows");
+
+        // Entering Tile::Fullscreen raises the window strictly above Panel (Dock).
+        assert!(c.tile_window(w, Tile::Fullscreen, 100));
+        assert!(pos_of(&c, w) > pos_of(&c, dock), "Fullscreen window must sit strictly above Panel");
+
+        // Restoring to Floating returns the window below Panel (Dock).
+        assert!(c.tile_window(w, Tile::Floating, 200));
+        assert!(pos_of(&c, dock) > pos_of(&c, w), "Restored floating window must return below Panel");
+    }
+
+    #[test]
+    fn phase4_popups_v2_edge_flip_non_grab_non_activate_and_nested_release() {
+        let mut c = test_core();
+        let parent = c.create_surface("Browser", "servo", SurfaceRole::Normal, 1280, 800).unwrap();
+        assert!(c.tile_window(parent, Tile::Maximized, 0));
+        attach_configured(&mut c, parent);
+        c.show_surface(parent, &[]);
+        assert_eq!(c.focused_window_id(), Some(parent));
+
+        // 1. Anchor near bottom-right edge flips popup above and left of anchor rect.
+        let flipped = c.create_popup_v2(parent, 1180, 740, 80, 30, 200, 140, false, false).unwrap();
+        let fr = c.window(flipped).unwrap().rect;
+        assert!(fr.bottom() <= 740, "popup near bottom edge must flip above anchor_y=740, got {fr:?}");
+        assert!(fr.right() <= 1280 && fr.x < 1180, "popup near right edge must flip left, got {fr:?}");
+
+        // 2. Non-grabbing, non-activating popup does NOT grab input or steal keyboard focus.
+        attach_configured(&mut c, flipped);
+        c.show_surface(flipped, &[]);
+        assert!(c.active_grab().is_none(), "non-grabbing popup must not enter Grab::Popup");
+        assert_eq!(c.focused_window_id(), Some(parent), "non-activating popup must not steal focus");
+        assert!(c.remove_surface(flipped));
+
+        // 3. Nested grabbing popups: pressing in p1 and releasing over p2 routes release back to p1.
+        let p1 = c.create_popup_v2(parent, 100, 100, 40, 24, 200, 200, true, true).unwrap();
+        attach_configured(&mut c, p1);
+        c.show_surface(p1, &[]);
+        let p2 = c.create_popup_v2(p1, 180, 20, 20, 20, 160, 120, true, true).unwrap();
+        attach_configured(&mut c, p2);
+        c.show_surface(p2, &[]);
+        let r1 = c.window(p1).unwrap().drawn_rect();
+        let r2 = c.window(p2).unwrap().drawn_rect();
+        let _ = c.drain_surface_events();
+
+        // Press inside p1 (non-overlapping area), move into p2, release -> p1 MUST get release!
+        c.handle_pointer_move(r1.x + 20, r1.y + 20, true);
+        c.handle_pointer_button(BTN_LEFT, true, 1000);
+        c.handle_pointer_move(r2.x + 20, r2.y + 20, true);
+        c.handle_pointer_button(BTN_LEFT, false, 1010);
+        let evs = c.drain_surface_events();
+        assert!(evs.iter().any(|&(id, e)| id == p1 && matches!(e, UiEvent::PointerButton { pressed: true, .. })));
+        assert!(evs.iter().any(|&(id, e)| id == p1 && matches!(e, UiEvent::PointerButton { pressed: false, .. })));
+        assert!(!evs.iter().any(|&(id, e)| id == p2 && matches!(e, UiEvent::PointerButton { pressed: false, .. })));
+    }
+
+    #[test]
+    fn phase4_real_dnd_inter_and_intra_window_never_mutates_clipboard() {
+        let mut c = test_core();
+        let w1 = c.create_surface("Left", "files", SurfaceRole::Normal, 500, 400).unwrap();
+        let w2 = c.create_surface("Right", "text", SurfaceRole::Normal, 500, 400).unwrap();
+        let w3 = c.create_surface("Observer", "terminal", SurfaceRole::Normal, 300, 200).unwrap();
+        assert!(c.tile_window(w1, Tile::Left, 0));
+        assert!(c.tile_window(w2, Tile::Right, 0));
+        assert!(c.tile_window(w3, Tile::Minimized, 0));
+        for w in [w1, w2] {
+            attach_configured(&mut c, w);
+            c.show_surface(w, &[]);
+        }
+        c.focus_window(w1);
+        assert_eq!(c.clipboard_set(w1, "preserved-clipboard-secret"), Ok(()));
+
+        let r1 = c.window(w1).unwrap().drawn_rect();
+        let r2 = c.window(w2).unwrap().drawn_rect();
+        let _ = c.drain_surface_events();
+
+        // Press inside w1 body, start drag, drag into w2, accept, move, drop.
+        c.handle_pointer_move(r1.x + 100, r1.y + 100, true);
+        c.handle_pointer_button(BTN_LEFT, true, 100);
+        assert_eq!(c.start_drag(w1, vec![String::from("text/uri-list")], b"file:///doc.txt".to_vec()), Ok(()));
+        // Unrelated observer w3 cannot inspect or read drag payload.
+        assert_eq!(c.drag_types(w3), Err(SurfaceError::Denied));
+        assert_eq!(c.drag_read(w3, "text/uri-list"), Err(SurfaceError::Denied));
+
+        c.handle_pointer_move(r2.x + 100, r2.y + 100, true);
+        assert_eq!(c.drag_types(w2), Ok(&[String::from("text/uri-list")][..]));
+        assert_eq!(c.drag_accept(w2, true), Ok(()));
+        c.handle_pointer_move(r2.x + 120, r2.y + 110, true);
+        c.handle_pointer_button(BTN_LEFT, false, 200);
+
+        let evs = c.drain_surface_events();
+        assert!(evs.iter().any(|&(id, e)| id == w1 && matches!(e, UiEvent::DragLeave)));
+        assert!(evs.iter().any(|&(id, e)| id == w2 && matches!(e, UiEvent::DragEnter { .. })));
+        assert!(evs.iter().any(|&(id, e)| id == w2 && matches!(e, UiEvent::DragMotion { .. })));
+        assert!(evs.iter().any(|&(id, e)| id == w2 && matches!(e, UiEvent::Drop { .. })));
+        assert_eq!(c.drag_read(w2, "text/uri-list"), Ok(b"file:///doc.txt".as_slice()));
+
+        // Clipboard MUST remain completely untouched!
+        c.focus_window(w1);
+        assert_eq!(c.clipboard_get(w1), Ok("preserved-clipboard-secret"));
+
+        // Intra-window drag (e.g. tab/bookmark reorder inside w1):
+        let _ = c.drain_surface_events();
+        c.handle_pointer_move(r1.x + 80, r1.y + 80, true);
+        c.handle_pointer_button(BTN_LEFT, true, 300);
+        assert_eq!(c.start_drag(w1, vec![String::from("application/x-tab")], b"tab-3".to_vec()), Ok(()));
+        c.handle_pointer_move(r1.x + 200, r1.y + 80, true);
+        c.handle_pointer_button(BTN_LEFT, false, 350);
+        let intra = c.drain_surface_events();
+        assert!(intra.iter().any(|&(id, e)| id == w1 && matches!(e, UiEvent::Drop { .. })));
+        assert_eq!(c.drag_read(w1, "application/x-tab"), Ok(b"tab-3".as_slice()));
+    }
+
+    #[test]
+    fn phase4_key_repeat_uses_active_keymap_and_real_ime_delivers_payloads() {
+        let mut c = test_core();
+        let w = c.create_surface("Editor", "text", SurfaceRole::Normal, 640, 480).unwrap();
+        attach_configured(&mut c, w);
+        c.show_surface(w, &[]);
+        let _ = c.drain_surface_events();
+
+        // German QWERTZ layout: HID KEY_Z (0x1D) maps to 'y', KEY_Y (0x1C) maps to 'z'.
+        c.set_keyboard_layout("de");
+        c.handle_key(hid::KEY_Z, true, 1_000_000);
+        let initial = c.drain_surface_events();
+        assert!(initial.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::Key { ch, repeat: false, .. } if ch == 'y' as u32)));
+
+        let d1 = c.next_deadline().expect("repeat armed");
+        assert!(c.tick_key_repeat(d1));
+        let repeated = c.drain_surface_events();
+        assert!(
+            repeated.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::Key { ch, repeat: true, .. } if ch == 'y' as u32)),
+            "tick_key_repeat must translate using active German keymap, not hardcoded US"
+        );
+        c.handle_key(hid::KEY_Z, false, d1 + 1000);
+        let _ = c.drain_surface_events();
+
+        // Real IME preedit (1), commit (2), cancel (3), delete_surrounding (4).
+        assert_eq!(c.inject_ime(1, "にほん", 0, 9, 0, 0), Ok(()));
+        let p = c.ime_read(w).unwrap();
+        assert_eq!((p.kind, p.text.as_str(), p.cursor_start, p.cursor_end), (1, "にほん", 0, 9));
+        assert_eq!(c.inject_ime(2, "日本", 0, 0, 0, 0), Ok(()));
+        assert_eq!(c.ime_read(w).unwrap().text, "日本");
+        assert_eq!(c.inject_ime(3, "", 0, 0, 0, 0), Ok(()));
+        assert_eq!(c.ime_read(w).unwrap().kind, 3);
+        assert_eq!(c.inject_ime(4, "", 0, 0, 2, 1), Ok(()));
+        let del = c.ime_read(w).unwrap();
+        assert_eq!((del.kind, del.delete_before, del.delete_after), (4, 2, 1));
+        let ime_evs = c.drain_surface_events();
+        assert!(ime_evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::ImePreedit { len: 9, .. })));
+        assert!(ime_evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::ImeCommit { len: 6 })));
+        assert!(ime_evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::ImeCancel)));
+        assert!(ime_evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::ImeDeleteSurrounding { before: 2, after: 1 })));
+    }
+
+    #[test]
+    fn phase4_all_36_cursors_custom_cursor_and_hidpi_scaling() {
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        // Cursor::None must render 0 opaque pixels.
+        let _ = render_hw_cursor_shape_rgba_scaled(Cursor::None, None, 100, &mut buf);
+        assert!(buf.iter().all(|&b| b == 0), "Cursor::None must be completely transparent");
+
+        // All named CSS cursors (1..=34) must render non-empty crisp bitmaps.
+        for raw in 1..=34u32 {
+            let cur = Cursor::from_raw(raw);
+            let _ = render_hw_cursor_shape_rgba_scaled(cur, None, 100, &mut buf);
+            assert!(buf.iter().any(|&b| b != 0), "Cursor {cur:?} rendered empty bitmap");
+        }
+
+        // HiDPI 200% scaling must cover strictly more opaque pixels than 100%.
+        let mut buf1 = vec![0u8; 64 * 64 * 4];
+        let mut buf2 = vec![0u8; 64 * 64 * 4];
+        let _ = render_hw_cursor_shape_rgba_scaled(Cursor::Crosshair, None, 100, &mut buf1);
+        let _ = render_hw_cursor_shape_rgba_scaled(Cursor::Crosshair, None, 200, &mut buf2);
+        let opaque1 = buf1.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        let opaque2 = buf2.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        assert!(opaque2 > opaque1 * 2, "200% HiDPI cursor must scale visibly ({opaque1} -> {opaque2})");
+
+        // Custom cursor upload & bounds validation.
+        let mut c = test_core();
+        let w = c.create_surface("Canvas", "servo", SurfaceRole::Normal, 640, 480).unwrap();
+        attach_configured(&mut c, w);
+        c.show_surface(w, &[]);
+        assert_eq!(c.set_surface_custom_cursor(w, 0, 16, 0, 0, vec![], true), Err(SurfaceError::InvalidSize));
+        assert_eq!(c.set_surface_custom_cursor(w, 65, 16, 0, 0, vec![0; 65 * 16 * 4], true), Err(SurfaceError::InvalidSize));
+        let rgba = vec![0xFFu8; 16 * 16 * 4];
+        assert_eq!(c.set_surface_custom_cursor(w, 16, 16, 4, 5, rgba, true), Ok(()));
+        let r = c.window(w).unwrap().drawn_rect();
+        c.handle_pointer_move(r.x + 50, r.y + 50, true);
+        assert_eq!(c.effective_cursor(), Cursor::Custom);
+        let cc = c.effective_custom_cursor().expect("custom cursor active");
+        assert_eq!((cc.width, cc.height, cc.hot_x, cc.hot_y), (16, 16, 4, 5));
+    }
+
+    #[test]
+    fn phase4_multi_monitor_and_scalable_a11y_with_perform_value() {
+        let mut c = CompositorCore::new();
+        c.set_outputs(vec![
+            OutputGeometry { id: 0, x: 0, y: 0, width: 1280, height: 800, refresh_mhz: 60_000, primary: true, scale_pct: 100 },
+            OutputGeometry { id: 1, x: 1280, y: 0, width: 1280, height: 800, refresh_mhz: 60_000, primary: false, scale_pct: 200 },
+        ]);
+        let w = c.create_surface("Secondary", "servo", SurfaceRole::Normal, 640, 480).unwrap();
+        attach_configured(&mut c, w);
+        c.show_surface(w, &[]);
+        // Move window onto the secondary monitor (x = 1400).
+        if let Some(win) = c.windows.iter_mut().find(|x| x.id == w) {
+            win.rect.x = 1400;
+            win.drawn_pos = (1400, 100);
+        }
+        // Push 320 ARIA web nodes (> old 256 limit).
+        let mut pushed = Vec::new();
+        for i in 1..=320u32 {
+            let mut n = A11yNode::new(0, Role::TextInput, alloc::format!("Field {i}"), "", Rect::new(10, 10, 100, 24));
+            n.id = i;
+            pushed.push(n);
+        }
+        assert!(c.set_pushed_a11y(w, pushed, 1));
+        let tree = c.ensure_a11y_tree();
+        assert_eq!(tree.nodes().len(), 321, "secondary monitor window + all 320 nodes must be present");
+        let target_id = tree.nodes().iter().find(|n| n.name == "Field 320").expect("node 320").id;
+        let _ = c.drain_surface_events();
+        assert_eq!(c.perform_a11y_value(target_id, "hello world", 100), Ok(()));
+        assert_eq!(c.ime_read(w).unwrap().text, "hello world");
+        let evs = c.drain_surface_events();
+        assert!(
+            evs.iter()
+                .any(|&(id, e)| id == w
+                    && matches!(e, UiEvent::A11yPerform { node_id: 320, action } if action == A11yAction::SetValue.raw()))
+        );
     }
 }
 

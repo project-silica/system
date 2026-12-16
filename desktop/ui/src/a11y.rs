@@ -27,6 +27,9 @@ pub const ACTION_SCROLL_DOWN: u32 = 1 << 3;
 pub const ACTION_INCREMENT: u32 = 1 << 4;
 pub const ACTION_DECREMENT: u32 = 1 << 5;
 pub const ACTION_DISMISS: u32 = 1 << 6;
+pub const ACTION_SET_VALUE: u32 = 1 << 7;
+pub const ACTION_EXPAND: u32 = 1 << 8;
+pub const ACTION_COLLAPSE: u32 = 1 << 9;
 
 /// Convert a wire [`Action`] to its bit in `actions`.
 #[inline]
@@ -278,28 +281,39 @@ pub fn verify_no_sibling_overlap(tree: &A11yTree, parent_id: u32) -> Result<(), 
 pub const A11Y_FRAME_MAGIC: [u8; 4] = *b"A11Y";
 /// Wire format version for pushed accessibility tree frames.
 pub const A11Y_FRAME_VERSION: u32 = 1;
-/// Hard bound on nodes accepted from one untrusted client surface frame.
-pub const MAX_PUSHED_A11Y_NODES: usize = 256;
-/// Hard bound on name or value string length in a pushed accessibility node.
-pub const MAX_PUSHED_A11Y_STR: usize = 256;
+/// Dynamic sanity ceiling on nodes in a serialized accessibility frame (bounded by holder-paid `Frame`).
+pub const MAX_PUSHED_A11Y_NODES: usize = 65_536;
+/// Hard bound on name or value string byte length in a serialized accessibility node.
+pub const MAX_PUSHED_A11Y_STR: usize = 1024;
 
-/// Serialize `nodes` into a compact little-endian binary frame for `Surface::set_a11y_tree`.
-/// Truncates cleanly at `max_bytes` (always writing the exact count of encoded nodes in the header).
+/// Truncate `s` to at most `max_bytes` strictly on a valid UTF-8 character boundary.
+#[inline]
+fn floor_utf8_len(s: &str, max_bytes: usize) -> usize {
+    let mut n = s.len().min(max_bytes);
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    n
+}
+
+/// Serialize `nodes` into a compact little-endian binary frame for `Surface::set_a11y_tree`
+/// and `A11y::snapshot_frame`. Truncates cleanly on valid UTF-8 char boundaries and within
+/// `max_bytes` (always writing the exact count of encoded nodes in the header).
 pub fn encode_a11y_frame(nodes: &[A11yNode], max_bytes: usize) -> Vec<u8> {
     if max_bytes < 12 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    let mut out = Vec::with_capacity(max_bytes.min(16 * 1024));
     out.extend_from_slice(&A11Y_FRAME_MAGIC);
     out.extend_from_slice(&A11Y_FRAME_VERSION.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
 
     let mut count = 0u32;
     for node in nodes.iter().take(MAX_PUSHED_A11Y_NODES) {
-        let name = node.name.as_bytes();
-        let name_len = name.len().min(MAX_PUSHED_A11Y_STR);
-        let val = node.value.as_bytes();
-        let val_len = val.len().min(MAX_PUSHED_A11Y_STR);
+        let name_len = floor_utf8_len(&node.name, MAX_PUSHED_A11Y_STR);
+        let name = &node.name.as_bytes()[..name_len];
+        let val_len = floor_utf8_len(&node.value, MAX_PUSHED_A11Y_STR);
+        let val = &node.value.as_bytes()[..val_len];
         let record_bytes = 40 + name_len + val_len;
         if out.len() + record_bytes > max_bytes {
             break;
@@ -315,8 +329,8 @@ pub fn encode_a11y_frame(nodes: &[A11yNode], max_bytes: usize) -> Vec<u8> {
         out.extend_from_slice(&node.actions.to_le_bytes());
         out.extend_from_slice(&(name_len as u16).to_le_bytes());
         out.extend_from_slice(&(val_len as u16).to_le_bytes());
-        out.extend_from_slice(&name[..name_len]);
-        out.extend_from_slice(&val[..val_len]);
+        out.extend_from_slice(name);
+        out.extend_from_slice(val);
         count += 1;
     }
     out[8..12].copy_from_slice(&count.to_le_bytes());
@@ -375,4 +389,35 @@ pub fn decode_a11y_frame(raw: &[u8]) -> Option<Vec<A11yNode>> {
         });
     }
     Some(nodes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn encode_decode_a11y_frame_utf8_boundary_and_large_tree() {
+        // Multi-byte UTF-8 strings straddling MAX_PUSHED_A11Y_STR must never split a codepoint.
+        let mut long_utf8 = String::new();
+        for _ in 0..400 {
+            long_utf8.push_str("日🚀"); // 7 bytes each -> 2800 bytes (> 1024)
+        }
+        let mut nodes = vec![A11yNode::new(0, Role::Document, long_utf8.clone(), long_utf8, Rect::new(0, 0, 800, 600))];
+        nodes[0].id = 1;
+        // Over 256 nodes (500 total) must encode & decode cleanly in a dynamic frame.
+        for i in 2..=500u32 {
+            let mut n = A11yNode::new(1, Role::Link, format!("Link {i}"), "", Rect::new(0, (i as i32) * 10, 100, 10))
+                .with_actions(ACTION_ACTIVATE | ACTION_SET_VALUE | ACTION_EXPAND);
+            n.id = i;
+            nodes.push(n);
+        }
+        let encoded = encode_a11y_frame(&nodes, 512 * 1024);
+        let decoded = decode_a11y_frame(&encoded).expect("valid UTF-8 and >256 nodes must decode");
+        assert_eq!(decoded.len(), 500);
+        assert!(decoded[0].name.len() <= MAX_PUSHED_A11Y_STR);
+        assert!(decoded[0].name.ends_with('日') || decoded[0].name.ends_with('🚀'));
+        assert_eq!(decoded[499].role, Role::Link);
+        assert_eq!(decoded[499].actions, ACTION_ACTIVATE | ACTION_SET_VALUE | ACTION_EXPAND);
+    }
 }

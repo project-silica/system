@@ -12,6 +12,7 @@ fn main() {
         "display/device.idl",
         "ui/a11y.idl",
         "ui/surface.idl",
+        "ui/screencast.idl",
         "ui/compositor.idl",
         "ui/notifications.idl",
         "app/activation.idl",

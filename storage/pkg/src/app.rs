@@ -202,6 +202,8 @@ pub enum AppCap {
     Notify,
     /// `picker` -> `silica.session.Picker:open+save` (trusted powerbox file picker).
     Picker,
+    /// `screencast` -> `silica.session.Picker:screencast` (trusted user-consented screen/window share).
+    Screencast,
     /// `net:control` -> `silica.net.Tcp:observe+control` (system bundle policy only; Settings network config).
     NetControl,
     /// `fonts:ro` -> read-only `silica.fs.Directory` rooted at the signed OS `silica-fonts` bundle.
@@ -246,6 +248,7 @@ impl AppCap {
             "session:launch" | "launch" => Ok(Self::SessionLaunch),
             "notify" => Ok(Self::Notify),
             "picker" => Ok(Self::Picker),
+            "screencast" => Ok(Self::Screencast),
             "audio:play" => Ok(Self::AudioPlay),
             "net:dns" => Ok(Self::NetDns),
             "net:tcp" => Ok(Self::NetTcp),
@@ -319,6 +322,7 @@ impl AppCap {
             Self::SessionLaunch => String::from("session:launch"),
             Self::Notify => String::from("notify"),
             Self::Picker => String::from("picker"),
+            Self::Screencast => String::from("screencast"),
         }
     }
 
@@ -332,6 +336,7 @@ impl AppCap {
             Self::SessionLaunch => String::from("Open other apps"),
             Self::Notify => String::from("Notifications"),
             Self::Picker => String::from("Choose files"),
+            Self::Screencast => String::from("Screen sharing"),
             Self::AudioPlay => String::from("Audio playback"),
             Self::AudioControl => String::from("Audio settings"),
             Self::Dir { name, write: true } => format!("Folder {name} (read/write)"),
@@ -791,6 +796,7 @@ impl AppManifest {
             AppCap::SessionLaunch => self.has_cap(&AppCap::SessionLaunch).then_some(SLOT_SESSION),
             AppCap::Notify => self.has_cap(&AppCap::Notify).then_some(SLOT_NOTIFY),
             AppCap::Picker => self.has_cap(&AppCap::Picker).then_some(SLOT_PICKER),
+            AppCap::Screencast => self.has_cap(&AppCap::Screencast).then_some(SLOT_PICKER),
             AppCap::AudioPlay => self.has_cap(&AppCap::AudioPlay).then_some(SLOT_AUDIO),
             AppCap::AudioControl => self.has_cap(&AppCap::AudioControl).then_some(SLOT_AUDIO),
             AppCap::NetDns => self.has_cap(&AppCap::NetDns).then_some(SLOT_DNS),

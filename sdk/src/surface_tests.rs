@@ -308,6 +308,22 @@ impl surface::Server<MockCap> for World {
     fn set_text_input<'a>(&'a mut self, _: bool, _: i32, _: i32, _: u32, _: &'a str) -> Result<surface::SetTextInputReply, surface::Error> {
         Ok(surface::SetTextInputReply {})
     }
+    fn set_custom_cursor(&mut self, _: MockCap, _: u32, _: u32, _: i32, _: i32) -> Result<surface::SetCustomCursorReply, surface::Error> {
+        Ok(surface::SetCustomCursorReply {})
+    }
+    fn drag_types<'a>(&'a mut self) -> Result<surface::DragTypesReply<'a>, surface::Error> {
+        const NONE: [&str; 0] = [];
+        Ok(surface::DragTypesReply { mime_types: Array::new(&NONE) })
+    }
+    fn drag_read<'a>(&'a mut self, _: &'a str, _: MockCap) -> Result<surface::DragReadReply, surface::Error> {
+        Err(surface::Error::Denied)
+    }
+    fn drag_accept(&mut self, _: bool) -> Result<surface::DragAcceptReply, surface::Error> {
+        Ok(surface::DragAcceptReply {})
+    }
+    fn ime_read(&mut self, _: MockCap) -> Result<surface::ImeReadReply, surface::Error> {
+        Ok(surface::ImeReadReply { kind: 0, cursor_start: 0, cursor_end: 0, delete_before: 0, delete_after: 0, len: 0 })
+    }
 }
 
 impl compositor::Server<MockCap> for World {
@@ -404,6 +420,41 @@ impl compositor::Server<MockCap> for World {
         Err(compositor::Error::Unsupported)
     }
     fn set_reduce_transparency(&mut self, _: bool) -> Result<compositor::SetReduceTransparencyReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn displays_v2<'a>(&'a mut self) -> compositor::DisplaysV2Reply<'a> {
+        const NONE: [compositor::DisplayInfoV2; 0] = [];
+        compositor::DisplaysV2Reply { displays: Array::new(&NONE), theme: Theme::DaylightQuartz }
+    }
+    fn create_popup_v2(
+        &mut self,
+        _: u32,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: bool,
+        _: bool,
+        _: MockCap,
+        _: MockCap,
+        _: u32,
+    ) -> Result<compositor::CreatePopupV2Reply<MockCap>, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn open_screencast(&mut self, _: u32, _: u32, _: MockCap) -> Result<compositor::OpenScreencastReply<MockCap>, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn inject_ime<'a>(
+        &'a mut self,
+        _: u32,
+        _: &'a str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<compositor::InjectImeReply, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }
     fn create_panel(

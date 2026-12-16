@@ -259,6 +259,61 @@ pub fn popup_rect_on_output(out: OutputGeometry, parent: Rect, anchor_x: i32, an
     Rect::new(x, y, w, h)
 }
 
+/// Compute popup screen rectangle anchored to `(anchor_x, anchor_y, anchor_w, anchor_h)` in `parent`
+/// local coordinates with automatic screen-edge flip before clamping strictly inside `out`.
+///
+/// Places the popup below the anchor rect `(anchor_x, anchor_y + anchor_h)` by default. When that
+/// overflows the bottom edge of `out` and more room exists above the anchor, flips above
+/// `(anchor_y - height)`. Similarly, when overflowing the right edge with more room to the left,
+/// flips left-aligned to the anchor's right edge before clamping inside `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn popup_rect_on_output_v2(
+    out: OutputGeometry,
+    parent: Rect,
+    anchor_x: i32,
+    anchor_y: i32,
+    anchor_w: u32,
+    anchor_h: u32,
+    width: u32,
+    height: u32,
+) -> Rect {
+    let w = width.clamp(1, out.width.max(1));
+    let h = height.clamp(1, out.height.max(1));
+    let ax = parent.x.saturating_add(anchor_x);
+    let ay = parent.y.saturating_add(anchor_y);
+    let ar = ax.saturating_add(anchor_w as i32);
+    let ab = ay.saturating_add(anchor_h as i32);
+    let out_right = out.x.saturating_add(out.width as i32);
+    let out_bottom = out.y.saturating_add(out.height as i32);
+
+    let mut y = ab;
+    if y.saturating_add(h as i32) > out_bottom {
+        let flipped_y = ay.saturating_sub(h as i32);
+        let space_below = out_bottom.saturating_sub(ab);
+        let space_above = ay.saturating_sub(out.y);
+        if flipped_y >= out.y || space_above > space_below {
+            y = flipped_y;
+        }
+    }
+
+    let mut x = ax;
+    if x.saturating_add(w as i32) > out_right {
+        let anchor_ref = if anchor_w > 0 { ar } else { ax };
+        let flipped_x = anchor_ref.saturating_sub(w as i32);
+        let space_right = out_right.saturating_sub(ax);
+        let space_left = anchor_ref.saturating_sub(out.x);
+        if flipped_x >= out.x || space_left > space_right {
+            x = flipped_x;
+        }
+    }
+
+    let max_x = out.x.saturating_add((out.width.saturating_sub(w)) as i32);
+    let max_y = out.y.saturating_add((out.height.saturating_sub(h)) as i32);
+    x = x.clamp(out.x, max_x.max(out.x));
+    y = y.clamp(out.y, max_y.max(out.y));
+    Rect::new(x, y, w, h)
+}
+
 /// Center a new normal/dialog window on `work` (or restore `remembered` geometry if provided),
 /// cascading by `(CASCADE_STEP_PX, CASCADE_STEP_PX)` only when another visible window already
 /// shares that exact origin.

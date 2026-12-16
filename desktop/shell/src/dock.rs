@@ -354,7 +354,13 @@ impl DockView {
                 DockTarget::Shield,
                 PopoverKind::Shield,
                 SvgIcon::Shield,
-                if model.grants.is_empty() { th.text_secondary } else { th.accent_primary },
+                if model.has_active_screencast() {
+                    th.status_danger
+                } else if model.grants.is_empty() {
+                    th.text_secondary
+                } else {
+                    th.accent_primary
+                },
                 count.as_str(),
             ),
         ] {
@@ -365,6 +371,10 @@ impl DockView {
             if labeled {
                 glass::centered(canvas, atlas, Rect::new(x + 21, r.y, r.w - 24, r.h), 12, Weight::Medium, th.text_primary, value);
             }
+        }
+        if model.has_active_screencast() {
+            // Live red recording indicator on the Capability Shield chip (one-click revoke).
+            fill_circle(canvas, (dl.shield.right() - 6) as f32, (dl.shield.y + 6) as f32, 3.2, th.status_danger);
         }
         let cc = dl.control_center;
         self.draw_status_chip(
@@ -423,7 +433,14 @@ impl DockView {
                 }
                 DockTarget::Network => (format!("Network: {}", model.net.ipv4_str()), dl.network),
                 DockTarget::Sound => (format!("Sound: {vol_lbl}"), dl.sound),
-                DockTarget::Shield => (format!("Active Capabilities ({})", model.grants.len()), dl.shield),
+                DockTarget::Shield => {
+                    let msg = if model.has_active_screencast() {
+                        format!("Screen sharing active ({} grants) — Click to revoke", model.grants.len())
+                    } else {
+                        format!("Active Capabilities ({})", model.grants.len())
+                    };
+                    (msg, dl.shield)
+                }
                 DockTarget::ControlCenter => (String::from("Control Center"), dl.control_center),
                 DockTarget::Clock => (format!("{hm} · {date_short}"), dl.clock),
             };
@@ -492,9 +509,13 @@ impl DockView {
             self.a11y.push(A11yNode::new(dock_id, Role::Button, "Audio", vol_val, dl.sound).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
         self.a11y_targets.push((snd_nid, DockTarget::Sound));
 
+        let sh_val = if model.has_active_screencast() {
+            format!("{} grants (Screen sharing active)", model.grants.len())
+        } else {
+            format!("{} grants", model.grants.len())
+        };
         let sh_nid = self.a11y.push(
-            A11yNode::new(dock_id, Role::Button, "Active Capabilities", format!("{} grants", model.grants.len()), dl.shield)
-                .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
+            A11yNode::new(dock_id, Role::Button, "Active Capabilities", sh_val, dl.shield).with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
         );
         self.a11y_targets.push((sh_nid, DockTarget::Shield));
 

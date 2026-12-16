@@ -9,7 +9,7 @@ use silica_ui::gamma::{Canvas, Rect, blend_pixel_linear};
 use silica_ui::tokens::{Color, Elevation, Radii, Theme};
 
 use crate::material::MaterialService;
-use crate::window::WindowState;
+use crate::window::{WindowState, scale_px};
 
 /// Corner radius owned by the compositor for a window with `(role, tile)`.
 ///
@@ -24,6 +24,13 @@ pub const fn window_corner_radius(role: SurfaceRole, tile: Tile) -> u32 {
     } else {
         Radii::WINDOW
     }
+}
+
+/// HiDPI-scaled corner radius owned by the compositor for `(role, tile, scale_pct)`.
+#[inline]
+pub const fn window_corner_radius_scaled(role: SurfaceRole, tile: Tile, scale_pct: u32) -> u32 {
+    let base = window_corner_radius(role, tile);
+    if base == 0 { 0 } else { scale_px(base, scale_pct) }
 }
 
 /// Elevation level owned by the compositor for a window.
@@ -43,6 +50,12 @@ pub const fn window_elevation(role: SurfaceRole, tile: Tile, focused: bool, drag
 /// Extra outer shadow padding (logical px) needed for damage expansion around a window.
 /// Covers `Elevation::Level3` (`ambient_spread = 28` + `ambient_offset_y = 12` + 4 px safety margin).
 pub const WINDOW_SHADOW_OUTSET: i32 = 44;
+
+/// HiDPI-scaled shadow damage outset.
+#[inline]
+pub const fn window_shadow_outset_scaled(scale_pct: u32) -> i32 {
+    scale_px(WINDOW_SHADOW_OUTSET as u32, scale_pct) as i32
+}
 
 /// Composite a single mapped window onto `canvas` inside `dirty`, applying:
 /// 1. Layered elevation shadow strictly outside the window shape.
@@ -65,13 +78,15 @@ pub fn composite_window<F>(
 ) where
     F: FnMut(u32, u32, u32, &mut [u32]) -> bool,
 {
-    let win_radius = window_corner_radius(win.role, win.tile);
+    let scale = win.scale_pct.clamp(100, 400);
+    let win_radius = window_corner_radius_scaled(win.role, win.tile, scale);
+    let shadow_outset = window_shadow_outset_scaled(scale);
     let elev = window_elevation(win.role, win.tile, win.focused, is_dragging);
     let drawn = win.drawn_rect();
     let (vis_w, vis_h) = (drawn.w, drawn.h);
     let win_local = Rect::new(wx, wy, vis_w, vis_h);
     let has_shadow = !matches!(elev, Elevation::Level0);
-    let win_outer_dirty = if has_shadow { win_local.inset(-WINDOW_SHADOW_OUTSET) } else { win_local }.intersect(dirty);
+    let win_outer_dirty = if has_shadow { win_local.inset(-shadow_outset) } else { win_local }.intersect(dirty);
     if win_outer_dirty.is_empty() || win.width == 0 || win.height == 0 {
         return;
     }
@@ -177,14 +192,16 @@ pub fn composite_window<F>(
         }
     }
 
-    // 4. Compositor-owned crisp 1 px outer hairline border + subtle focused accent/specular rim.
+    // 4. Compositor-owned crisp 1 px logical outer hairline border + subtle focused accent/specular rim.
     if win_radius > 0 {
+        let stroke_w = (scale as f32) / 100.0;
+        let rim_inset = scale_px(1, scale) as i32;
         let rim = if win.focused { theme.glass_rim_top.with_alpha(theme.glass_rim_top.a / 2) } else { theme.glass_border };
-        let inner = surf_local.inset(1);
-        if !inner.is_empty() && rf > 1.0 {
-            stroke_rounded_rect(canvas, inner, (rf - 1.0).max(0.0), 1.0, rim);
+        let inner = surf_local.inset(rim_inset);
+        if !inner.is_empty() && rf > stroke_w {
+            stroke_rounded_rect(canvas, inner, (rf - stroke_w).max(0.0), stroke_w, rim);
         }
         let border = if win.focused { theme.accent_primary.with_alpha(110) } else { theme.glass_border };
-        stroke_rounded_rect(canvas, surf_local, rf, 1.0, border);
+        stroke_rounded_rect(canvas, surf_local, rf, stroke_w, border);
     }
 }

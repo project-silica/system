@@ -48,7 +48,7 @@ impl Rng {
 pub enum DstOp {
     CreateWindow { role_idx: u8, app_idx: u8, w: u16, h: u16, min_w: u16, min_h: u16 },
     CreatePanel { anchor_idx: u8, exclusive: u8, w: u16, h: u16 },
-    CreatePopup { parent_pick: u8, ax: i16, ay: i16, w: u16, h: u16 },
+    CreatePopup { parent_pick: u8, ax: i16, ay: i16, w: u16, h: u16, grab: bool, activate: bool },
     AckConfigure { win_pick: u8, serial_mode: u8 },
     Attach { win_pick: u8, match_acked: bool, w: u16, h: u16 },
     Present { win_pick: u8, stale: bool, with_frame_done: bool },
@@ -91,6 +91,8 @@ impl DstOp {
                 ay: (rng.next_u64() % 60) as i16,
                 w: 40 + (rng.next_u64() % 60) as u16,
                 h: 30 + (rng.next_u64() % 50) as u16,
+                grab: (rng.next_u64() & 1) == 0,
+                activate: (rng.next_u64() & 1) == 0,
             },
             6 | 7 => Self::AckConfigure { win_pick: rng.next_u64() as u8, serial_mode: (rng.next_u64() % 4) as u8 },
             8 | 9 => Self::Attach {
@@ -166,13 +168,16 @@ pub fn assert_invariants(core: &CompositorCore) {
         Grab::Move { window_id, .. } | Grab::Resize { window_id, .. } | Grab::Implicit { window_id, .. } => {
             assert!(windows.iter().any(|w| w.id == *window_id), "grab {:?} names missing window {window_id}", core.active_grab());
         }
-        Grab::Popup { stack } => {
+        Grab::Popup { stack, pressed_target } => {
             assert!(!stack.is_empty(), "empty Grab::Popup must collapse to Grab::None");
             for &pid in stack {
                 let Some(pw) = windows.iter().find(|w| w.id == pid) else {
                     panic!("Grab::Popup names missing popup {pid}");
                 };
                 assert_eq!(pw.role, SurfaceRole::Popup, "Grab::Popup entry {pid} is not a Popup");
+            }
+            if let Some((pid, _)) = pressed_target {
+                assert!(stack.contains(pid), "Grab::Popup pressed_target {pid} is not in stack");
             }
         }
     }
@@ -221,9 +226,9 @@ pub fn step(core: &mut CompositorCore, fb: &mut Vec<u32>, op: DstOp, step_idx: u
             };
             let _ = core.create_panel(anchor, exclusive as u32, w as u32, h as u32);
         }
-        DstOp::CreatePopup { parent_pick, ax, ay, w, h } => {
+        DstOp::CreatePopup { parent_pick, ax, ay, w, h, grab, activate } => {
             if let Some(pid) = pick_id(core, parent_pick) {
-                let _ = core.create_popup(pid, ax as i32, ay as i32, w as u32, h as u32);
+                let _ = core.create_popup_v2(pid, ax as i32, ay as i32, 16, 16, w as u32, h as u32, grab, activate);
             }
         }
         DstOp::AckConfigure { win_pick, serial_mode } => {

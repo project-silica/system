@@ -100,6 +100,7 @@ mod tests {
                 title: String::from("Home — Files"),
                 focused: true,
                 minimized: false,
+                fullscreen: false,
             },
             ShellWindow {
                 surface_id: 11,
@@ -107,6 +108,7 @@ mod tests {
                 title: String::from("Terminal"),
                 focused: false,
                 minimized: false,
+                fullscreen: false,
             },
         ];
         m.grants = vec![
@@ -438,5 +440,44 @@ mod tests {
             assert!(login.a11y.nodes().iter().any(|n| n.name == "Unlock Session"));
             write_or_verify_golden(&format!("shell-lock-{suffix}"), 1280, 720, &lbuf);
         }
+    }
+
+    #[test]
+    fn fullscreen_hides_dock_and_screencast_shows_recording_indicator() {
+        let mut m = sample_model(true);
+        assert!(!m.has_fullscreen_window());
+        assert!(!m.has_active_screencast());
+
+        m.windows[0].fullscreen = true;
+        assert!(m.has_fullscreen_window());
+        m.windows[0].minimized = true;
+        assert!(!m.has_fullscreen_window());
+
+        let mut atlas = GlyphAtlas::new();
+        let th = Theme::with_accent(ThemeKind::DarkPrism, AccentColor::Cobalt);
+        let mut px_normal = vec![0u32; 1280 * (DOCK_SURFACE_H as usize)];
+        let mut dock = DockView::default();
+        {
+            let mut canvas = Canvas::new(&mut px_normal, 1280, DOCK_SURFACE_H, 1280);
+            dock.render(&mut canvas, &mut atlas, &th, &m, false);
+        }
+
+        m.grants.push(ShellGrant {
+            grant_id: 99,
+            app_id: String::from("servo"),
+            app_name: String::from("Servo"),
+            scope_label: String::from("Screen sharing: Display 1 (1280x800)"),
+        });
+        assert!(m.has_active_screencast());
+        let mut px_sharing = vec![0u32; 1280 * (DOCK_SURFACE_H as usize)];
+        {
+            let mut canvas = Canvas::new(&mut px_sharing, 1280, DOCK_SURFACE_H, 1280);
+            dock.render(&mut canvas, &mut atlas, &th, &m, false);
+        }
+        assert_ne!(px_normal, px_sharing, "Dock must show live red recording indicator when screen sharing is active");
+        assert!(
+            dock.a11y.nodes().iter().any(|n| n.name == "Active Capabilities" && n.value.contains("Screen sharing active")),
+            "Dock A11y must announce active screen sharing"
+        );
     }
 }

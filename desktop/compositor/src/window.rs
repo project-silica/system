@@ -89,12 +89,54 @@ pub struct PanelConfig {
     pub exclusive_zone: u32,
 }
 
+/// Scale a logical pixel measurement by a HiDPI percentage (`100` = 1x, `150` = 1.5x, `200` = 2x).
+#[inline]
+pub const fn scale_px(px: u32, scale_pct: u32) -> u32 {
+    let s = if scale_pct < 100 {
+        100
+    } else if scale_pct > 400 {
+        400
+    } else {
+        scale_pct
+    };
+    (px * s + 50) / 100
+}
+
 /// Configuration for a parent-anchored [`SurfaceRole::Popup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PopupConfig {
     pub parent_id: u32,
     pub anchor_x: i32,
     pub anchor_y: i32,
+    pub anchor_w: u32,
+    pub anchor_h: u32,
+    /// Whether this popup grabs pointer/keyboard input (dismissed on outside click or Escape).
+    pub grab: bool,
+    /// Whether mapping this popup steals keyboard focus from its parent.
+    pub activate: bool,
+}
+
+/// Client-supplied custom RGBA8888 cursor image (`Surface::set_custom_cursor @22`, max 64x64).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomCursor {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    /// Tightly packed RGBA8888 pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>,
+}
+
+/// Latest IME composition/commit payload queued for `Surface::ime_read @26`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImePayload {
+    /// `0` none, `1` preedit, `2` commit, `3` cancel, `4` delete_surrounding.
+    pub kind: u32,
+    pub text: String,
+    pub cursor_start: u32,
+    pub cursor_end: u32,
+    pub delete_before: u32,
+    pub delete_after: u32,
 }
 
 /// Why [`AppIdentities::grant`] named no application.
@@ -255,6 +297,8 @@ pub struct WindowState {
     pub a11y_nodes: Vec<A11yNode>,
     pub a11y_generation: u64,
     pub requested_cursor: Cursor,
+    /// Custom RGBA8888 cursor image set via `Surface::set_custom_cursor @22` (used when `requested_cursor == Cursor::Custom`).
+    pub custom_cursor: Option<CustomCursor>,
     pub focused: bool,
     pub visible: bool,
     pub configure_serial: u64,
@@ -274,6 +318,8 @@ pub struct WindowState {
     pub pending_close: bool,
     /// IME text-input cursor anchor and surrounding context (`Surface::set_text_input`).
     pub text_input: TextInputState,
+    /// Latest IME preedit/commit payload readable via `Surface::ime_read @26`.
+    pub ime_payload: ImePayload,
 }
 
 /// Chrome hit rectangles along a window's top 36 px header strip.
@@ -322,6 +368,7 @@ impl WindowState {
             a11y_nodes: Vec::new(),
             a11y_generation: 0,
             requested_cursor: Cursor::Default,
+            custom_cursor: None,
             focused: false,
             visible: false,
             configure_serial: 0,
@@ -335,6 +382,7 @@ impl WindowState {
             scale_pct: scale_pct.max(100),
             pending_close: false,
             text_input: TextInputState::default(),
+            ime_payload: ImePayload::default(),
         }
     }
 
@@ -413,16 +461,19 @@ impl WindowState {
         (self.min_size.0.max(floor_w).min(work.w.max(1)), self.min_size.1.max(floor_h).min(work.h.max(1)))
     }
 
-    /// Compute top-header drag and 4 button rectangles matching `silica_ui::chrome::draw_window_header_v2`.
+    /// Compute top-header drag and 4 button rectangles matching `silica_ui::chrome::draw_window_header_v2`,
+    /// scaled logically by `self.scale_pct` for HiDPI outputs.
     pub fn chrome_rects(&self) -> WindowChromeRects {
         let drawn = self.drawn_rect();
         let (vis_w, vis_h) = (drawn.w, drawn.h);
-        let header_h = silica_ui::chrome::WINDOW_HEADER_H.min(vis_h);
+        let scale = self.scale_pct.clamp(100, 400);
+        let header_h = scale_px(silica_ui::chrome::WINDOW_HEADER_H, scale).min(vis_h);
         let header = Rect::new(drawn.x, drawn.y, vis_w, header_h);
-        let ctrl_size: u32 = 24;
-        let ctrl_gap: i32 = 4;
+        let ctrl_size: u32 = scale_px(24, scale);
+        let ctrl_gap: i32 = scale_px(4, scale) as i32;
+        let edge_pad: i32 = scale_px(10, scale) as i32;
         let ctrl_y = drawn.y + ((header_h as i32 - ctrl_size as i32) / 2);
-        let close_x = header.right() - 10 - (ctrl_size as i32);
+        let close_x = header.right() - edge_pad - (ctrl_size as i32);
         let expand_x = close_x - ctrl_gap - (ctrl_size as i32);
         let split_x = expand_x - ctrl_gap - (ctrl_size as i32);
         let min_x = split_x - ctrl_gap - (ctrl_size as i32);

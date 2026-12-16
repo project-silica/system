@@ -27,6 +27,7 @@ pub struct ShellWindow {
     pub title: String,
     pub focused: bool,
     pub minimized: bool,
+    pub fullscreen: bool,
 }
 
 /// Active capability grant mirrored from `silica.session.Manager::list_grants`.
@@ -524,6 +525,16 @@ impl ShellModel {
     }
 
     /// Whether `app_id` is currently pinned in the Dock.
+    /// Whether any non-minimized window is currently in `Tile::Fullscreen` (hides the Dock).
+    pub fn has_fullscreen_window(&self) -> bool {
+        self.windows.iter().any(|w| w.fullscreen && !w.minimized)
+    }
+
+    /// Whether any active capability grant represents a live user-consented Screen Sharing stream.
+    pub fn has_active_screencast(&self) -> bool {
+        self.grants.iter().any(|g| g.scope_label.starts_with("Screen sharing:"))
+    }
+
     pub fn is_pinned(&self, app_id: &str) -> bool {
         self.prefs.dock_pins.iter().any(|p| p == app_id)
     }

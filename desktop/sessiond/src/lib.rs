@@ -1216,6 +1216,18 @@ impl SessionCore {
         }
     }
 
+    /// Register a dynamic runtime capability grant (such as user-consented Screen Sharing)
+    /// visible in Capability Shield and revocable in O(1) via [`Self::revoke_grant`].
+    pub fn add_runtime_grant(&mut self, app_id: &str, scope_label: String) -> GrantEntry {
+        let app_name =
+            self.apps.iter().find(|p| p.manifest.id == app_id).map(|p| p.manifest.name.clone()).unwrap_or_else(|| String::from(app_id));
+        let grant_id = self.next_grant_id;
+        self.next_grant_id = self.next_grant_id.saturating_add(1);
+        let entry = GrantEntry { grant_id, app_id: String::from(app_id), app_name, scope_label, active: true, revocable: true };
+        self.grants.push(entry.clone());
+        entry
+    }
+
     /// Mark `grant_id` inactive for O(1) kernel capability revocation (idempotent).
     pub fn revoke_grant(&mut self, grant_id: u64) -> Result<GrantEntry, Error> {
         let entry = self.grants.iter_mut().find(|g| g.grant_id == grant_id && g.active).ok_or(Error::UnknownGrant)?;
@@ -1266,6 +1278,139 @@ impl SessionCore {
             rec.should_run = ws.apps.iter().any(|id| id == &rec.manifest.id);
         }
     }
+}
+
+/// Case-insensitive MIME filter matching for the trusted file picker.
+///
+/// Correctly handles extensionless filenames (`rsplit_once('.')`) so a file literally
+/// named `"txt"` or `"png"` without an extension is NEVER falsely matched by `text/*`
+/// or `image/png`.
+pub fn matches_mime_filter(filename: &str, filters: &[String]) -> bool {
+    if filters.is_empty() {
+        return true;
+    }
+    let ext = filename.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    for f in filters {
+        let f = f.trim();
+        if f.is_empty() || f == "*" || f == "*/*" {
+            return true;
+        }
+        if ext.is_empty() {
+            continue;
+        }
+        // Allow explicit `.ext` filters (used by HTML `<input accept=".png,.pdf">`).
+        if let Some(dot_ext) = f.strip_prefix('.') {
+            if !dot_ext.is_empty() && ext.eq_ignore_ascii_case(dot_ext) {
+                return true;
+            }
+            continue;
+        }
+        let lower = f.to_ascii_lowercase();
+        let mime = lower.split(';').next().unwrap_or("").trim();
+        if mime == "text/*"
+            && matches_ext_ci(
+                ext,
+                &[
+                    "txt", "md", "rs", "toml", "json", "log", "csv", "html", "htm", "css", "js", "ts", "xml", "yaml", "yml", "ini", "c",
+                    "h", "cpp", "py", "sh",
+                ],
+            )
+        {
+            return true;
+        }
+        if mime == "image/*" && matches_ext_ci(ext, &["png", "jpg", "jpeg", "gif", "bmp", "webp", "avif", "svg", "ico"]) {
+            return true;
+        }
+        if mime == "audio/*" && matches_ext_ci(ext, &["wav", "ogg", "opus", "mp3", "flac", "aac", "m4a"]) {
+            return true;
+        }
+        if mime == "video/*" && matches_ext_ci(ext, &["mp4", "webm", "mkv", "mov", "avi", "m4v"]) {
+            return true;
+        }
+        match mime {
+            "text/plain" if matches_ext_ci(ext, &["txt", "log", "md"]) => return true,
+            "text/markdown" if matches_ext_ci(ext, &["md", "markdown"]) => return true,
+            "text/html" if matches_ext_ci(ext, &["html", "htm"]) => return true,
+            "text/css" if ext.eq_ignore_ascii_case("css") => return true,
+            "text/javascript" | "application/javascript" if matches_ext_ci(ext, &["js", "mjs", "cjs"]) => return true,
+            "text/csv" if ext.eq_ignore_ascii_case("csv") => return true,
+            "application/json" if ext.eq_ignore_ascii_case("json") => return true,
+            "application/pdf" if ext.eq_ignore_ascii_case("pdf") => return true,
+            "application/zip" if ext.eq_ignore_ascii_case("zip") => return true,
+            "image/jpeg" if matches_ext_ci(ext, &["jpg", "jpeg"]) => return true,
+            "image/svg+xml" if ext.eq_ignore_ascii_case("svg") => return true,
+            _ => {}
+        }
+        if let Some(sub) = mime.split('/').nth(1)
+            && !sub.is_empty()
+            && sub != "*"
+            && !sub.contains('+')
+            && ext.eq_ignore_ascii_case(sub)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_ext_ci(ext: &str, allowed: &[&str]) -> bool {
+    allowed.iter().any(|a| ext.eq_ignore_ascii_case(a))
+}
+
+/// Validate a MIME type string passed to `save_file` (empty means unspecified).
+pub fn valid_mime_type(mime: &str) -> bool {
+    if mime.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let m = mime.trim();
+    if m.is_empty() {
+        return true;
+    }
+    if m.len() > 128 || m.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    let Some((ty, sub)) = m.split_once('/') else {
+        return false;
+    };
+    !ty.is_empty() && !sub.is_empty() && !sub.contains('/')
+}
+
+/// Append a canonical file extension for `mime_type` when the user entered an extensionless save name.
+pub fn apply_save_mime_ext(name: &str, mime_type: &str) -> String {
+    if name.contains('.') {
+        return String::from(name);
+    }
+    let ext = match mime_type.trim().to_ascii_lowercase().split(';').next().unwrap_or("") {
+        "text/plain" => Some("txt"),
+        "text/markdown" => Some("md"),
+        "text/html" => Some("html"),
+        "text/css" => Some("css"),
+        "text/csv" => Some("csv"),
+        "text/javascript" | "application/javascript" => Some("js"),
+        "application/json" => Some("json"),
+        "application/pdf" => Some("pdf"),
+        "application/zip" => Some("zip"),
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
+    };
+    match ext {
+        Some(e) if name.len() + 1 + e.len() <= 128 => alloc::format!("{name}.{e}"),
+        _ => String::from(name),
+    }
+}
+
+/// Validate a user-supplied filename for `save_file` (no path traversal or control chars).
+pub fn valid_picker_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(|c| c.is_control())
 }
 
 const MONTHS_SHORT: [&str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
@@ -1605,5 +1750,47 @@ mod tests {
         // Large apps already declaring MAX_MEMORY_BITS (e.g. Servo = 30) stay capped at MAX_MEMORY_BITS.
         let browser = launch_memory_plan(30, true, 80 << 20, &[(3840, 2160)], plenty);
         assert_eq!(browser.mem_bits, 30);
+    }
+
+    #[test]
+    fn picker_mime_filter_extensionless_case_insensitive_and_save_ext() {
+        let txt = vec![String::from("text/plain")];
+        let img = vec![String::from("image/*")];
+        let dot_png = vec![String::from(".png")];
+        let any = vec![String::from("*/*")];
+
+        // Extensionless filenames must NEVER match typed MIME filters (regression fix for `rsplit('.')`).
+        assert!(!matches_mime_filter("txt", &txt));
+        assert!(!matches_mime_filter("png", &img));
+        assert!(!matches_mime_filter("README", &txt));
+        assert!(matches_mime_filter("README", &any));
+        assert!(matches_mime_filter("README", &[]));
+
+        // Case-insensitive extension matching.
+        assert!(matches_mime_filter("NOTES.TXT", &txt));
+        assert!(matches_mime_filter("Photo.PNG", &img));
+        assert!(matches_mime_filter("Photo.PNG", &dot_png));
+        assert!(matches_mime_filter("CLIP.AVIF", &img));
+        assert!(matches_mime_filter("song.OPUS", &[String::from("audio/*")]));
+        assert!(matches_mime_filter("clip.WEBM", &[String::from("video/*")]));
+        assert!(!matches_mime_filter("archive.bin", &img));
+
+        // Save MIME validation & canonical extension append.
+        assert!(valid_mime_type(""));
+        assert!(valid_mime_type("application/pdf"));
+        assert!(!valid_mime_type("not-a-mime"));
+        assert!(!valid_mime_type("text/plain\n"));
+        assert_eq!(apply_save_mime_ext("report", "application/pdf"), "report.pdf");
+        assert_eq!(apply_save_mime_ext("report.txt", "application/pdf"), "report.txt");
+    }
+
+    #[test]
+    fn screencast_runtime_grant_registered_and_o1_revoked() {
+        let mut core = SessionCore::new();
+        let g = core.add_runtime_grant("servo", String::from("Screen sharing: Display 1 (1280x800)"));
+        assert!(g.active);
+        assert!(core.active_grants().any(|x| x.grant_id == g.grant_id && x.scope_label.starts_with("Screen sharing:")));
+        assert!(core.revoke_grant(g.grant_id).is_ok());
+        assert!(!core.active_grants().any(|x| x.grant_id == g.grant_id));
     }
 }

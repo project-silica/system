@@ -35,13 +35,14 @@ pub mod audio {
 pub mod ui {
     include!(concat!(env!("OUT_DIR"), "/silica_ui_a11y.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_ui_surface.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_ui_screencast.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_ui_compositor.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_ui_notifications.rs"));
     pub mod events;
 
     /// Largest surface width or height the compositor configures or accepts
     /// in `silica.ui.Surface::attach`, in pixels: one bound shared by both ends.
-    pub const MAX_SURFACE_DIM: u32 = 4096;
+    pub const MAX_SURFACE_DIM: u32 = 8192;
 
     /// Longest application identifier, in bytes.
     pub const MAX_APP_ID_LEN: usize = 32;
@@ -351,6 +352,8 @@ pub mod scope {
     pub const PICKER_OPEN: u64 = 1 << 0;
     /// `silica.session.Picker`: trusted Save File dialog.
     pub const PICKER_SAVE: u64 = 1 << 1;
+    /// `silica.session.Picker`: trusted user-consented screen/window share (`silica.ui.Screencast`).
+    pub const PICKER_SCREENCAST: u64 = 1 << 2;
 
     /// The port `badge`'s `silica.net.Tcp` capability names, whichever use.
     pub const fn tcp_port(badge: u64) -> Option<u16> {
@@ -429,7 +432,7 @@ pub mod scope {
             "silica.ui.Notifications" => &[("notify", NOTIFICATIONS_NOTIFY), ("shell", NOTIFICATIONS_SHELL)],
             "silica.audio.Mixer" => &[("play", MIXER_PLAY), ("capture", MIXER_CAPTURE), ("control", MIXER_CONTROL)],
             "silica.session.Manager" => &[("observe", SESSION_OBSERVE), ("control", SESSION_CONTROL), ("launch", SESSION_LAUNCH)],
-            "silica.session.Picker" => &[("open", PICKER_OPEN), ("save", PICKER_SAVE)],
+            "silica.session.Picker" => &[("open", PICKER_OPEN), ("save", PICKER_SAVE), ("screencast", PICKER_SCREENCAST)],
             _ => return None,
         })
     }

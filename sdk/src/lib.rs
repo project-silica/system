@@ -99,8 +99,8 @@ pub use silica_ui::a11y::{A11yNode, A11yTree};
 pub use silica_ui::gamma::{Canvas, Rect};
 pub use silica_ui::tokens::{Theme, ThemeKind};
 pub use surface::{
-    APP_SIGNAL_SHIFT, HeaderControl, Lost, MAX_CLIPBOARD_BYTES, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, SIG_FRAME_DONE, SurfaceKind,
-    SurfaceSpec, app_signal_bit, next_expand_tile, next_split_tile, surface_frame_bits, tile_from_configure_flags,
+    APP_SIGNAL_SHIFT, HeaderControl, ImeReadData, Lost, MAX_CLIPBOARD_BYTES, MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, SIG_FRAME_DONE,
+    SurfaceKind, SurfaceSpec, app_signal_bit, next_expand_tile, next_split_tile, surface_frame_bits, tile_from_configure_flags,
 };
 
 /// A surface of a program on the native runtime.
