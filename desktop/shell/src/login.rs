@@ -112,17 +112,29 @@ impl LoginView {
         let w = canvas.width;
         let h = canvas.height;
         let key = (w, h, dark);
-        if self.wallpaper_key != key || self.wallpaper_cache.len() != (w as usize) * (h as usize) {
-            self.wallpaper_cache.resize((w as usize) * (h as usize), 0);
-            glass::silk(&mut Canvas::new(&mut self.wallpaper_cache, w, h, w), Rect::new(0, 0, w, h), dark);
-            self.wallpaper_key = key;
+        let count = w as usize * h as usize;
+        if self.wallpaper_cache.capacity() < count {
+            // The surface already owns its new front and back buffers.
+            // A stale backdrop must never crowd out the replacement.
+            self.release_wallpaper();
         }
-        let stride = canvas.stride as usize;
-        let w_us = w as usize;
-        for y in 0..(h as usize) {
-            let src = &self.wallpaper_cache[y * w_us..(y + 1) * w_us];
-            let dst = &mut canvas.pixels[y * stride..y * stride + w_us];
-            dst.copy_from_slice(src);
+        if self.wallpaper_cache.is_empty() && self.wallpaper_cache.try_reserve_exact(count).is_err() {
+            // The cache is optional. Draw into the client frame at the same
+            // physical scale if a third full-size allocation won't fit.
+            glass::silk(&mut Canvas::new(canvas.pixels, w, h, canvas.stride), Rect::new(0, 0, w, h), dark);
+        } else {
+            if self.wallpaper_key != key || self.wallpaper_cache.len() != count {
+                self.wallpaper_cache.resize(count, 0);
+                glass::silk(&mut Canvas::new(&mut self.wallpaper_cache, w, h, w), Rect::new(0, 0, w, h), dark);
+                self.wallpaper_key = key;
+            }
+            let stride = canvas.stride as usize;
+            let w_us = w as usize;
+            for y in 0..(h as usize) {
+                let src = &self.wallpaper_cache[y * w_us..(y + 1) * w_us];
+                let dst = &mut canvas.pixels[y * stride..y * stride + w_us];
+                dst.copy_from_slice(src);
+            }
         }
 
         self.a11y.clear();

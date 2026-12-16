@@ -113,12 +113,13 @@ struct OutputBuffer {
     id: u32,
     width: u32,
     height: u32,
-    format: Format,
     x: i32,
     y: i32,
     refresh_mhz: u32,
-    shm: SharedMemory,
-    fb: Vec<u32>,
+    // Only the compositor can write the scanout. BGRX is our native
+    // drawing format, so only RGBX hardware needs a conversion buffer.
+    scanout: mem::ReadLentMemory,
+    bgra: Option<Vec<u32>>,
     hw_cursor: bool,
     hw_cursor_visible: bool,
 }
@@ -439,7 +440,14 @@ impl CompositorService {
                 .map(|o| (o.id, o.x, o.y, o.mode.width, o.mode.height))
                 .eq(conn.outputs.iter().map(|o| (o.id, o.x, o.y, o.width, o.height)))
         });
-        if unchanged {
+        // A -> B -> A may leave identical dimensions and a detached
+        // resource. A zero-area present checks the binding without a DMA.
+        if unchanged
+            && conn.outputs.iter().all(|out| {
+                let empty = DisplayRect { x: 0, y: 0, width: 0, height: 0 };
+                conn.client.present_output(out.id, empty, 0, out.width, None).is_ok()
+            })
+        {
             self.display = Some(conn);
             return;
         }
@@ -447,7 +455,7 @@ impl CompositorService {
         drop(outputs);
         drop(cursor_shm);
         silica_rt::mem::trim();
-        if let Some(next) = Self::connect_outputs(device_id, &driver_name, client) {
+        if let Some(next) = Self::connect_outputs(device_id, &driver_name, client, true) {
             self.install_outputs(next);
             self.flush_outputs();
         } else {
@@ -460,10 +468,15 @@ impl CompositorService {
         let opened = self.devices.open(device_id, Some(gone)).ok()?;
         let client = display_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, DRIVER_CALL_LIMIT));
 
-        Self::connect_outputs(device_id, driver_name, client)
+        Self::connect_outputs(device_id, driver_name, client, false)
     }
 
-    fn connect_outputs(device_id: u32, driver_name: &str, mut client: display_dev::Client<Channel, Handle>) -> Option<DisplayConn> {
+    fn connect_outputs(
+        device_id: u32,
+        driver_name: &str,
+        mut client: display_dev::Client<Channel, Handle>,
+        watching: bool,
+    ) -> Option<DisplayConn> {
         struct RawOutput {
             id: u32,
             width: u32,
@@ -532,21 +545,26 @@ impl CompositorService {
             let px_count = (width as usize).checked_mul(height as usize)?;
             let scanout_bytes = px_count.checked_mul(4)?;
             let bits = scanout_bytes.next_power_of_two().max(4096).trailing_zeros() as u8;
-            let Ok(shm) = SharedMemory::new(bits) else {
+            let Ok(scanout) = mem::ReadLentMemory::new(bits) else {
                 continue;
             };
-            let Some(frame_cap) = lend(shm.frame(), Rights::READ, 0) else {
+            let bgra = if format == Format::Rgbx {
+                let mut buffer = Vec::new();
+                if buffer.try_reserve_exact(px_count).is_err() {
+                    continue;
+                }
+                buffer.resize(px_count, 0);
+                Some(buffer)
+            } else {
+                None
+            };
+            let Ok(frame_cap) = scanout.lend() else {
                 continue;
             };
             let attached = if v3 { client.attach_output(id, frame_cap).is_ok() } else { client.attach(frame_cap).is_ok() };
             if !attached {
                 continue;
             }
-            let mut fb = Vec::new();
-            if fb.try_reserve_exact(px_count).is_err() {
-                continue;
-            }
-            fb.resize(px_count, 0);
 
             // Probe hardware cursor plane on v3 outputs (succeeds on virtio-gpu, cleanly refused on fbdisplay).
             let mut hw_cursor = false;
@@ -569,20 +587,20 @@ impl CompositorService {
                 id,
                 width,
                 height,
-                format,
                 x,
                 y,
                 refresh_mhz: if refresh_mhz == 0 { 60_000 } else { refresh_mhz },
-                shm,
-                fb,
+                scanout,
+                bgra,
                 hw_cursor,
                 hw_cursor_visible,
             });
         }
         let variable = if let Some(out) = outputs.first() {
-            client.watch_modes(out.id, lend(out.shm.frame(), Rights::READ, 0)?, lend(slots::EVENTS, Rights::WRITE, SIG_MODES)?).is_ok()
-        } else if v3 && !had_heads {
-            // No connected heads. The existing mode watch stays armed.
+            client.watch_modes(out.id, out.scanout.lend().ok()?, lend(slots::EVENTS, Rights::WRITE, SIG_MODES)?).is_ok()
+        } else if v3 && (watching || !had_heads) {
+            // Keep the connection and its mode watch even when the new
+            // scanout could not be allocated. A later mode can fit again.
             true
         } else {
             return None;
@@ -906,7 +924,7 @@ impl CompositorService {
         }
     }
 
-    /// Composite all dirty outputs per disjoint dirty rectangle into their scanout `SharedMemory`
+    /// Composite dirty rectangles directly into each read-lent scanout
     /// and present only the damaged regions.
     fn flush_outputs(&mut self) {
         if self.display.is_none() {
@@ -934,7 +952,8 @@ impl CompositorService {
                 let out = &mut disp.outputs[idx];
                 let width = out.width;
                 let hw_cursor = out.hw_cursor;
-                let dirty_rects = self.core.compose_output_rects(idx, &mut out.fb, width, hw_cursor, |sid, sy, sx0, dst| {
+                let fb = out.bgra.as_deref_mut().unwrap_or_else(|| out.scanout.words_mut());
+                let dirty_rects = self.core.compose_output_rects(idx, fb, width, hw_cursor, |sid, sy, sx0, dst| {
                     surfaces.iter().find(|s| s.id == sid).and_then(|s| s.pixels.shown()).is_some_and(|p| p.read_row(sy, sx0, dst))
                 });
                 if dirty_rects.is_empty() {
@@ -942,8 +961,16 @@ impl CompositorService {
                 }
 
                 for dirty in dirty_rects {
-                    // Stream ONLY this dirty rectangle into scanout `SharedMemory`.
-                    copy_rect_to_shm(&out.fb, out.width, out.format, &out.shm, dirty);
+                    if let Some(bgra) = &out.bgra {
+                        let rgbx = out.scanout.words_mut();
+                        for row in dirty.y..dirty.bottom() {
+                            let first = row as usize * width as usize + dirty.x as usize;
+                            for i in first..first + dirty.w as usize {
+                                let px = bgra[i];
+                                rgbx[i] = (px & 0xff00_ff00) | ((px & 0xff) << 16) | ((px >> 16) & 0xff);
+                            }
+                        }
+                    }
 
                     let drect = DisplayRect { x: dirty.x as u32, y: dirty.y as u32, width: dirty.w, height: dirty.h };
                     let offset = (u64::from(dirty.y as u32) * u64::from(out.width) + u64::from(dirty.x as u32)) * 4;
@@ -1076,59 +1103,6 @@ impl CompositorService {
         self.hotkey_wake = None;
         self.window_watchers.clear();
         silica_rt::exit(0)
-    }
-}
-
-/// Stream damaged BGRA8888 rectangle `dirty` from `fb` into scanout `SharedMemory`,
-/// performing BGRA->RGBX swap only when the hardware display expects `Format::Rgbx`.
-fn copy_rect_to_shm(fb: &[u32], width: u32, format: Format, shm: &SharedMemory, dirty: Rect) {
-    if dirty.is_empty() || width == 0 {
-        return;
-    }
-    const CHUNK_PX: usize = 512;
-    let mut raw = [0u8; CHUNK_PX * 4];
-    let dst = shm.shared();
-    let stride = width as usize;
-    let swap_rb = format == Format::Rgbx;
-
-    for y in dirty.y..dirty.bottom() {
-        let y_u = y as usize;
-        let mut x_cur = dirty.x as usize;
-        let mut x_rem = dirty.w as usize;
-        while x_rem > 0 {
-            let n = x_rem.min(CHUNK_PX);
-            let s_off = y_u * stride + x_cur;
-            let d_off = s_off * 4;
-            if s_off + n > fb.len() || d_off + n * 4 > dst.len() {
-                break;
-            }
-            if swap_rb {
-                for i in 0..n {
-                    let px = fb[s_off + i];
-                    let b = (px & 0xFF) as u8;
-                    let g = ((px >> 8) & 0xFF) as u8;
-                    let r = ((px >> 16) & 0xFF) as u8;
-                    let a = ((px >> 24) & 0xFF) as u8;
-                    let o = i * 4;
-                    raw[o] = r;
-                    raw[o + 1] = g;
-                    raw[o + 2] = b;
-                    raw[o + 3] = a;
-                }
-            } else {
-                for i in 0..n {
-                    let bytes = fb[s_off + i].to_le_bytes();
-                    let o = i * 4;
-                    raw[o] = bytes[0];
-                    raw[o + 1] = bytes[1];
-                    raw[o + 2] = bytes[2];
-                    raw[o + 3] = bytes[3];
-                }
-            }
-            dst.write_bytes(d_off, &raw[..n * 4]);
-            x_cur += n;
-            x_rem -= n;
-        }
     }
 }
 
@@ -1336,8 +1310,8 @@ impl comp_proto::Server<Handle> for CompositorService {
         if self.core.any_dirty() {
             self.flush_outputs();
         }
-        let disp = self.display.as_ref().ok_or(CompError::NoDisplay)?;
-        let out = disp.outputs.iter().find(|o| o.id == output).ok_or(CompError::NoDisplay)?;
+        let disp = self.display.as_mut().ok_or(CompError::NoDisplay)?;
+        let out = disp.outputs.iter_mut().find(|o| o.id == output).ok_or(CompError::NoDisplay)?;
         let required_bytes =
             (out.width as usize).checked_mul(out.height as usize).and_then(|n| n.checked_mul(4)).ok_or(CompError::BadMemory)?;
 
@@ -1358,11 +1332,12 @@ impl comp_proto::Server<Handle> for CompositorService {
         const CHUNK_PX: usize = 512;
         let mut raw = [0u8; CHUNK_PX * 4];
         let total_px = (out.width as usize) * (out.height as usize);
+        let fb = out.bgra.as_deref().unwrap_or_else(|| out.scanout.words_mut());
         let mut done = 0usize;
         while done < total_px {
             let n = (total_px - done).min(CHUNK_PX);
             for i in 0..n {
-                let bytes = out.fb[done + i].to_le_bytes();
+                let bytes = fb[done + i].to_le_bytes();
                 let o = i * 4;
                 raw[o] = bytes[0];
                 raw[o + 1] = bytes[1];
@@ -1494,7 +1469,7 @@ impl comp_proto::Server<Handle> for CompositorService {
     fn select_mode(&mut self, output: u32, width: u32, height: u32) -> Result<comp_proto::SelectModeReply, CompError> {
         let d = self.display.as_mut().ok_or(CompError::NoDisplay)?;
         let o = d.outputs.iter().find(|o| o.id == output).ok_or(CompError::NoDisplay)?;
-        let pixels = lend(o.shm.frame(), Rights::READ, 0).ok_or(CompError::BadMemory)?;
+        let pixels = o.scanout.lend().map_err(|_| CompError::BadMemory)?;
         d.client.select_mode(output, pixels, width, height).map_err(|_| CompError::Unsupported)?;
         self.refresh_modes();
         if !self.core.outputs().iter().any(|o| o.id == output && o.width == width && o.height == height) {

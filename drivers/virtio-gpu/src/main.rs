@@ -257,8 +257,7 @@ impl Gpu {
             let events = cfg.read32(CFG_EVENTS_READ);
             if events != 0 {
                 cfg.write32(CFG_EVENTS_CLEAR, events);
-                const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1;
-                self.display_pending |= events & VIRTIO_GPU_EVENT_DISPLAY != 0;
+                self.display_pending |= events & virtio_gpu::EVENT_DISPLAY != 0;
             }
         }
     }
@@ -314,15 +313,11 @@ impl Gpu {
                 continue;
             }
             let res_id = SCANOUT_RES_BASE + desc.id;
-            // Create host 2D resource and ensure the scanout is disabled (`resource_id = 0`)
-            // without pre-allocating driver-side backing memory. Per Virtio 1.2 §5.7.6.8 and
-            // QEMU `virtio_gpu_set_scanout`, `SET_SCANOUT(res_id)` requires backing storage to
-            // be attached first, so scanout binding happens in `attach_output` strictly after
-            // `RESOURCE_ATTACH_BACKING` completes.
+            // The old resource was disabled before detach. Never blank a
+            // new head: the host can report its temporary fallback size
+            // as a mode change before we attach the first real buffer.
             let create = encode_resource_create_2d(res_id, FORMAT_B8G8R8X8_UNORM, desc.width, desc.height);
             self.control_nodata(&create, io_limit(CMD_TIMEOUT_NS), "RESOURCE_CREATE_2D")?;
-            let disable = encode_set_scanout(GpuRect::default(), desc.scanout_id, 0);
-            self.control_nodata(&disable, io_limit(CMD_TIMEOUT_NS), "initial SET_SCANOUT(0)")?;
 
             let mut state = OutputState {
                 desc,
@@ -1228,10 +1223,22 @@ impl Events for Gpu {
             self.clear_config_events();
         }
         if core::mem::take(&mut self.display_pending) {
-            let fresh = self.get_display_info().and_then(|info| match OutputTable::from_display_info(&info, self.num_scanouts) {
-                Ok(table) => self.rebuild(&table.iter().copied().collect::<Vec<_>>()),
-                Err(ProtoError::NoEnabledOutputs) => self.rebuild(&[]),
-                Err(e) => Err(proto_to_device(e)),
+            let fresh = self.get_display_info().and_then(|mut info| {
+                // Host window sizes are suggestions. A transient 640x480
+                // placeholder at startup, or a window larger than our
+                // selectable scanouts, must not displace a usable mode.
+                for old in &self.outputs {
+                    let hint = &mut info.pmodes[old.desc.scanout_id as usize].rect;
+                    if hint.width < 800 || hint.height < 600 || u64::from(hint.width) * u64::from(hint.height) > 1920 * 1080 {
+                        hint.width = old.desc.width;
+                        hint.height = old.desc.height;
+                    }
+                }
+                match OutputTable::from_display_info(&info, self.num_scanouts) {
+                    Ok(table) => self.rebuild(&table.iter().copied().collect::<Vec<_>>()),
+                    Err(ProtoError::NoEnabledOutputs) => self.rebuild(&[]),
+                    Err(e) => Err(proto_to_device(e)),
+                }
             });
             if let Err(e) = fresh {
                 self.give_up(e);

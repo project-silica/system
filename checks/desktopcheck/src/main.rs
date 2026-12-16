@@ -365,8 +365,9 @@ fn run() -> Result<(), String> {
         if app.select_mode(primary.id, 800, 600).is_ok() {
             return Err("surface-only client changed the display".into());
         }
-        for (w, h) in [(1024, 768), (primary.width, primary.height)] {
+        for (w, h) in [(1024, 768), (1600, 900), (800, 600), (1920, 1080), (primary.width, primary.height)] {
             session.select_mode(primary.id, w, h).map_err(|e| format!("session mode {w}x{h}: {e:?}"))?;
+            wait_settled(&mut comp, "live display change")?;
             let current = primary_display(&fetch_displays(&mut comp)?)?;
             if (current.width, current.height) != (w, h) {
                 return Err("stale display geometry".into());
