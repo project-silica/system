@@ -21,6 +21,9 @@ use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status,
 use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
 use silica_protocols::device::manager;
 use silica_protocols::display::device::{self as display_dev, Format, Rect as DisplayRect};
+use silica_protocols::gpu::buffer as gpu_buf;
+use silica_protocols::gpu::context as gpu_ctx;
+use silica_protocols::gpu::device as gpu_dev;
 use silica_protocols::input::device as input_dev;
 use silica_protocols::paging::PART_BYTES;
 use silica_protocols::scope;
@@ -41,10 +44,11 @@ use silica_protocols::ui::screencast::{
     StopReply,
 };
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachBackReply, AttachReply, ClipboardGetReply, ClipboardOfferReply, ClipboardReadReply, ClipboardSetReply,
-    ClipboardTypesReply, ClipboardTypesRequest, Cursor, DragAcceptReply, DragReadReply, DragTypesReply, DragTypesRequest,
-    Error as SurfError, ImeReadReply, MaterialRegion as SurfMaterialRegion, PresentReply, Rect as SurfRect, RequestActionReply,
-    SetA11yTreeReply, SetCursorReply, SetCustomCursorReply, SetRegionsReply, SetTextInputReply, SetWindowTitleReply, StartDragReply, Tile,
+    self, AckConfigureReply, AttachBackReply, AttachGpuBufferReply, AttachReply, ClipboardGetReply, ClipboardOfferReply,
+    ClipboardReadReply, ClipboardSetReply, ClipboardTypesReply, ClipboardTypesRequest, Cursor, DragAcceptReply, DragReadReply,
+    DragTypesReply, DragTypesRequest, Error as SurfError, ImeReadReply, MaterialRegion as SurfMaterialRegion, PresentReply,
+    Rect as SurfRect, RequestActionReply, SetA11yTreeReply, SetCursorReply, SetCustomCursorReply, SetRegionsReply, SetTextInputReply,
+    SetWindowTitleReply, StartDragReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -77,6 +81,10 @@ const SIG_INPUT_DATA: u64 = 1 << 20;
 const SIG_SURFACE_GONE: u64 = 1 << 21;
 /// Display driver completed the in-flight `present_output` batch (real VSync pacing).
 const SIG_VSYNC_DONE: u64 = 1 << 23;
+/// `Class::Gpu` device arrived or restarted on `devmgr`.
+const SIG_GPU_CHANGED: u64 = 1 << 24;
+/// Active `Class::Gpu` driver exited; drop GPU context and fall back to CPU compositing.
+const SIG_GPU_GONE: u64 = 1 << 25;
 
 /// Single-endpoint badge routing bits (bit 63 is always 0 for service-manager grants).
 const BADGE_CHILD_BIT: u64 = 1 << 63;
@@ -160,13 +168,24 @@ struct InputConn {
     _driver: Handle,
 }
 
-/// Client-lent read-only BGRA8888 pixel frame for one surface.
+/// Active hardware 3D/Venus GPU connection (`silica.gpu.Device` + `Context`).
+/// Absent on 2D-only hardware, in which case compositor runs cleanly on its CPU SIMD renderer.
+struct GpuConn {
+    _device_id: u32,
+    _dev_client: gpu_dev::Client<Channel, Handle>,
+    ctx: gpu_ctx::Client<Channel, Handle>,
+    _supports_venus: bool,
+}
+
+/// Client-lent read-only BGRA8888 pixel frame (or exported `silica.gpu.Buffer`) for one surface.
 struct SurfacePixels {
     /// Kernel `cap_notice` watch on `frame` (`SIG_SURFACE_GONE`) so revoked pixel buffers
     /// are detected via kernel facts rather than per-frame polling (Move #2).
     _notice: Option<Handle>,
     frame: Handle,
     mapped: mem::Lent,
+    /// Optional zero-copy exported `silica.gpu.Buffer` capability + compositor-attached `res_id`.
+    _gpu_buf: Option<(Handle, u32)>,
     width: u32,
     height: u32,
     stride: u32,
@@ -320,6 +339,7 @@ struct CompositorService {
     devices: manager::Client<Channel, Handle>,
     core: CompositorCore,
     display: Option<DisplayConn>,
+    gpu: Option<GpuConn>,
     inputs: Vec<InputConn>,
     surfaces: Vec<SurfaceRuntime>,
     /// Active surface ID during a `silica.ui.Surface` dispatch.
@@ -366,6 +386,7 @@ impl CompositorService {
             devices,
             core,
             display: None,
+            gpu: None,
             inputs: Vec::new(),
             surfaces: Vec::new(),
             active_surface_id: 0,
@@ -388,14 +409,45 @@ impl CompositorService {
         }
     }
 
-    /// Register `devmgr` watches for both `Class::Display` and `Class::Input` hotplug/restart.
+    /// Register `devmgr` watches for `Class::Display`, `Class::Gpu`, and `Class::Input` hotplug/restart.
     fn register_watches(&mut self) {
         if let Some(changed) = lend(slots::EVENTS, Rights::WRITE, SIG_DISPLAY_CHANGED) {
             let _ = self.devices.watch(manager::Class::Display, changed);
         }
+        if let Some(changed) = lend(slots::EVENTS, Rights::WRITE, SIG_GPU_CHANGED) {
+            let _ = self.devices.watch(manager::Class::Gpu, changed);
+        }
         if let Some(changed) = lend(slots::EVENTS, Rights::WRITE, SIG_INPUT_CHANGED) {
             let _ = self.devices.watch(manager::Class::Input, changed);
         }
+    }
+
+    /// Opportunistically attach to a `Class::Gpu` driver (`virtio-gpu` Venus/3D) for zero-copy
+    /// `attach_gpu_buffer` compositing; falls back silently to CPU SIMD compositing when absent.
+    fn attach_gpu(&mut self) {
+        if self.gpu.is_some() {
+            return;
+        }
+        let gpu_id = self.devices.list(manager::Class::Gpu, 0).ok().and_then(|l| l.devices.iter().next().map(|d| d.id));
+        let Some(dev_id) = gpu_id else {
+            return;
+        };
+        let gone = lend(slots::EVENTS, Rights::WRITE, SIG_GPU_GONE);
+        let Ok(opened) = self.devices.open(dev_id, gone) else {
+            return;
+        };
+        let mut dev_client = gpu_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, DRIVER_CALL_LIMIT));
+        let Ok(info_rep) = dev_client.info() else {
+            return;
+        };
+        let supports_venus = info_rep.info.supports_venus;
+        let capset = if supports_venus { 4 } else { 0 };
+        let Ok(ctx_rep) = dev_client.create_context(capset, 0, "compositor") else {
+            return;
+        };
+        let ctx = gpu_ctx::Client::<Channel, Handle>::from(Channel::owned_within(ctx_rep.context, DRIVER_CALL_LIMIT));
+        println!("compositor: attached GPU {dev_id:#x} (venus={supports_venus})");
+        self.gpu = Some(GpuConn { _device_id: dev_id, _dev_client: dev_client, ctx, _supports_venus: supports_venus });
     }
 
     /// Reap any surface whose client ended (its event ring was revoked), and
@@ -1778,7 +1830,7 @@ impl surface::Server<Handle> for CompositorService {
         sr.pixels = SurfaceBuffers::new();
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
         let _notice = watch_gone(pixels.cap());
-        sr.pixels.attach(SurfacePixels { _notice, frame: pixels, mapped, width, height, stride });
+        sr.pixels.attach(SurfacePixels { _notice, frame: pixels, mapped, _gpu_buf: None, width, height, stride });
         self.core.attach_surface(sid, width, height, stride)?;
         Ok(AttachReply {})
     }
@@ -1796,7 +1848,7 @@ impl surface::Server<Handle> for CompositorService {
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
         let _notice = watch_gone(pixels.cap());
         let shown_back = sr.pixels.shown_index() == 1;
-        drop(sr.pixels.attach_back(SurfacePixels { _notice, frame: pixels, mapped, width, height, stride })?);
+        drop(sr.pixels.attach_back(SurfacePixels { _notice, frame: pixels, mapped, _gpu_buf: None, width, height, stride })?);
         if shown_back {
             // The frame on screen changed: recomposite the whole surface.
             self.core.show_surface(sid, &[]);
@@ -2186,6 +2238,82 @@ impl surface::Server<Handle> for CompositorService {
             len: byte_len as u32,
         })
     }
+
+    fn attach_gpu_buffer(
+        &mut self,
+        buffer: Handle,
+        width: u32,
+        height: u32,
+        stride: u32,
+        _format: u32,
+        slot: u32,
+    ) -> Result<AttachGpuBufferReply, SurfError> {
+        let sid = self.active_surface_id;
+        if slot > 1
+            || width == 0
+            || height == 0
+            || width > MAX_SURFACE_DIM
+            || height > MAX_SURFACE_DIM
+            || (stride & 3) != 0
+            || stride < width.saturating_mul(4)
+        {
+            return Err(SurfError::InvalidSize);
+        }
+        let stride_px = stride / 4;
+        if stride_px > MAX_SURFACE_DIM {
+            return Err(SurfError::InvalidSize);
+        }
+        if slot == 0 {
+            self.core.check_attach(sid, width, height)?;
+        }
+        // Inspect the exported `silica.gpu.Buffer` capability via RPC (no ambient IDs).
+        let buf_cap = buffer.cap();
+        let mut buf_client = gpu_buf::Client::<Channel, Handle>::from(Channel::within(buf_cap, DRIVER_CALL_LIMIT));
+        let info = buf_client.info().map_err(|_| SurfError::BadMemory)?.info;
+        let need_bytes = u64::from(stride).checked_mul(u64::from(height)).ok_or(SurfError::InvalidSize)?;
+        if info.res_id == 0 || info.size < need_bytes {
+            return Err(SurfError::BadMemory);
+        }
+        // Zero-copy attach into compositor's hardware GPU context when available.
+        let mut attached_res_id = info.res_id;
+        if let Some(gpu) = self.gpu.as_mut()
+            && let Some(dup) = lend(buf_cap, Rights(Rights::WRITE.0 | Rights::GRANT.0), 0)
+            && let Ok(rep) = gpu.ctx.attach_buffer(dup)
+        {
+            attached_res_id = rep.res_id;
+        }
+        // Map the buffer's backing `Frame` read-only so CPU fallback, optical glass backdrops,
+        // A11y/screenshot capture, and Screencast work seamlessly alongside GPU compositing.
+        let map_rep = buf_client.map().map_err(|_| SurfError::BadMemory)?;
+        let bits = lent_frame_bits(&map_rep.frame, stride_px, height)?;
+        let mapped = mem::Lent::map(map_rep.frame.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let _notice = watch_gone(map_rep.frame.cap());
+        let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
+            return Err(SurfError::Closed);
+        };
+        let sp = SurfacePixels {
+            _notice,
+            frame: map_rep.frame,
+            mapped,
+            _gpu_buf: Some((buffer, attached_res_id)),
+            width,
+            height,
+            stride: stride_px,
+        };
+        if slot == 0 {
+            sr.pixels = SurfaceBuffers::new();
+            sr.pixels.attach(sp);
+            self.core.attach_surface(sid, width, height, stride_px)?;
+        } else {
+            let shown_back = sr.pixels.shown_index() == 1;
+            drop(sr.pixels.attach_back(sp)?);
+            if shown_back {
+                self.core.show_surface(sid, &[]);
+                self.flush_outputs();
+            }
+        }
+        Ok(AttachGpuBufferReply {})
+    }
 }
 
 impl a11y::Server<Handle> for CompositorService {
@@ -2481,10 +2609,18 @@ impl Events for CompositorService {
         if bits & SIG_DEVMGR_RESTART != 0 {
             self.register_watches();
             self.attach_display();
+            self.attach_gpu();
             self.sync_inputs();
         }
         if bits & SIG_DISPLAY_GONE != 0 {
             self.handle_display_gone();
+        }
+        if bits & SIG_GPU_GONE != 0 {
+            self.gpu = None;
+            println!("compositor: GPU driver exited; continuing on CPU compositing");
+        }
+        if bits & SIG_GPU_CHANGED != 0 {
+            self.attach_gpu();
         }
         if bits & SIG_MODES != 0 {
             self.refresh_modes();
@@ -2540,6 +2676,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     let mut service = CompositorService::new(devices);
     service.register_watches();
     service.attach_display();
+    service.attach_gpu();
     service.sync_inputs();
     if service.display.is_none() {
         println!("compositor: no display yet; watching device manager");

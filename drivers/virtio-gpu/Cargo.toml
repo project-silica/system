@@ -1,6 +1,6 @@
 [package]
 name = "virtio-gpu"
-description = "Virtio 1.2 2D GPU dual-output display driver: silica.display.Device v3."
+description = "Virtio 1.2 2D/3D/Venus GPU driver: silica.display.Device v4 and silica.gpu.{Device,Context,Buffer,Fence} v1."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

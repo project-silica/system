@@ -8,7 +8,7 @@ publish.workspace = true
 
 [package.metadata.silica.service]
 provides = "silica.ui.Compositor"
-needs = ["silica.device.Manager:display+input+list"]
+needs = ["silica.device.Manager:display+input+list+gpu"]
 memory = 25
 start = "desktop"
 restart = "always"

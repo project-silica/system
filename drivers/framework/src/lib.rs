@@ -272,6 +272,7 @@ pub struct Device {
     pub starts: u32,
     config: Mmio,
     bars: [Option<Mmio>; 6],
+    bar_untypeds: [Option<(Cap, u8)>; 6],
 }
 
 /// The capability a driver was granted as grant `n`.
@@ -307,23 +308,33 @@ impl Device {
         #[allow(unsafe_code)]
         let config = unsafe { Mmio::new(at, 1 << bits) };
         let mut bars = [None; 6];
+        let mut bar_untypeds = [None; 6];
         for (i, bar) in bars.iter_mut().enumerate() {
-            if let Some(bits) = frame(grant::BAR0 + i as u64)? {
-                let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-                let at = if wc_bar == Some(i) {
-                    mem::map_wc(granted(grant::BAR0 + i as u64), bits, rw)
-                        .or_else(|_| mem::map(granted(grant::BAR0 + i as u64), bits, rw))?
-                } else {
-                    mem::map(granted(grant::BAR0 + i as u64), bits, rw)?
-                };
-                // SAFETY: the device's registers, just mapped, for as long
-                // as the program runs.
-                #[allow(unsafe_code)]
-                let m = unsafe { Mmio::new(at, 1 << bits) };
-                // Registers smaller than a page come as their page: they
-                // start where the BAR's address says within it.
-                let offset = pci::Config::new(config).bar_address(i).map_or(0, |(a, _)| (a & ((1 << bits) - 1)) as usize);
-                *bar = Some(if offset == 0 { m } else { m.part(offset, (1 << bits) - offset).ok_or(DeviceError::NotADriver)? });
+            let cap = granted(grant::BAR0 + i as u64);
+            match sys::inspect_slot(slots::SPACE, cap.0) {
+                Ok(Some(s)) if s.ty == ObjectType::Untyped => {
+                    bar_untypeds[i] = Some((cap, s.bits));
+                    continue;
+                }
+                Ok(Some(s)) if s.ty == ObjectType::Frame => {
+                    let bits = s.bits;
+                    let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+                    let at = if wc_bar == Some(i) {
+                        mem::map_wc(cap, bits, rw).or_else(|_| mem::map(cap, bits, rw))?
+                    } else {
+                        mem::map(cap, bits, rw)?
+                    };
+                    // SAFETY: the device's registers, just mapped, for as long
+                    // as the program runs.
+                    #[allow(unsafe_code)]
+                    let m = unsafe { Mmio::new(at, 1 << bits) };
+                    // Registers smaller than a page come as their page: they
+                    // start where the BAR's address says within it.
+                    let offset = pci::Config::new(config).bar_address(i).map_or(0, |(a, _)| (a & ((1 << bits) - 1)) as usize);
+                    *bar = Some(if offset == 0 { m } else { m.part(offset, (1 << bits) - offset).ok_or(DeviceError::NotADriver)? });
+                }
+                Ok(None) => {}
+                _ => return Err(DeviceError::NotADriver),
             }
         }
         let first = info.args[1] as u32;
@@ -338,6 +349,7 @@ impl Device {
             starts: info.args[4] as u32,
             config,
             bars,
+            bar_untypeds,
         })
     }
 
@@ -368,7 +380,7 @@ impl Device {
     /// by the device manager: how a test or a fuzzer plays a device against
     /// the code that reads one.
     pub fn over(config: Mmio, bars: [Option<Mmio>; 6], lines: u32) -> Device {
-        Device { id: 0, lines: 0..lines, dma_top: 0, starts: 0, config, bars }
+        Device { id: 0, lines: 0..lines, dma_top: 0, starts: 0, config, bars, bar_untypeds: [None; 6] }
     }
 
     /// MSI-X table entry `index` of the device, and the line that carries
@@ -392,5 +404,161 @@ impl Device {
     /// The registers behind memory BAR `index`, if the device has it.
     pub fn bar(&self, index: usize) -> Option<Mmio> {
         self.bars.get(index).copied().flatten()
+    }
+
+    /// The Device Untyped behind memory BAR `index`, if `devmgr` handed it as
+    /// a subdivisible pool (for example, a Virtio-GPU host-visible SHM BAR).
+    pub fn bar_untyped(&self, index: usize) -> Option<(Cap, u8)> {
+        self.bar_untypeds.get(index).copied().flatten()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolKind {
+    Whole,
+    Halved,
+    Frame,
+}
+
+#[derive(Clone, Copy)]
+struct PoolPiece {
+    offset: u64,
+    bits: u8,
+    cap: Cap,
+    untyped: Cap,
+    kind: PoolKind,
+}
+
+/// Safe binary-buddy splitter over a PCI BAR Device `Untyped` (such as
+/// Virtio-GPU's host-visible SHM BAR). Carves isolated power-of-two `Frame`
+/// capabilities for individual client allocations so no client can ever see
+/// another client's SHM bytes, and revokes + merges them on release in O(1).
+pub struct BarPool {
+    pieces: silica_rt::alloc::vec::Vec<PoolPiece>,
+    total_bytes: u64,
+}
+
+impl BarPool {
+    /// Wrap a BAR Device `Untyped` `(cap, bits)` granted via [`Device::bar_untyped`].
+    pub fn new(cap: Cap, bits: u8) -> Self {
+        let pieces = silica_rt::alloc::vec![PoolPiece { offset: 0, bits, cap, untyped: cap, kind: PoolKind::Whole }];
+        Self { pieces, total_bytes: 1u64.checked_shl(bits as u32).unwrap_or(0) }
+    }
+
+    /// Total byte span of the BAR pool.
+    pub fn len(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Whether the BAR pool is empty.
+    pub fn is_empty(&self) -> bool {
+        self.total_bytes == 0
+    }
+
+    /// Carve (or return existing) isolated `ObjectType::Frame` capability of
+    /// `2^bits` bytes at naturally aligned `offset` within this BAR.
+    pub fn frame(&mut self, offset: u64, bits: u8) -> Result<Cap, sys::Error> {
+        use silica_rt::ipc::{free_slot, release_slot};
+        if !(12..=34).contains(&bits) || offset & ((1u64 << bits) - 1) != 0 {
+            return Err(sys::Error::BadArg);
+        }
+        let Some(end) = offset.checked_add(1u64 << bits) else {
+            return Err(sys::Error::BadArg);
+        };
+        if end > self.total_bytes {
+            return Err(sys::Error::BadArg);
+        }
+        loop {
+            let covers = |p: &PoolPiece| {
+                p.kind != PoolKind::Halved && p.offset <= offset && p.offset.checked_add(1u64 << p.bits).is_some_and(|pe| end <= pe)
+            };
+            let i = self.pieces.iter().position(covers).ok_or(sys::Error::BadArg)?;
+            let p = self.pieces[i];
+            match p.kind {
+                PoolKind::Frame if p.bits == bits => return Ok(p.cap),
+                PoolKind::Frame => return Err(sys::Error::InUse),
+                PoolKind::Whole if p.bits == bits => {
+                    let slot = free_slot().ok_or(sys::Error::NoMemory)?;
+                    sys::retype(p.cap, ObjectType::Frame, bits, slots::SPACE, slot, 1).inspect_err(|_| release_slot(slot))?;
+                    self.pieces[i] = PoolPiece { cap: Cap(slot), untyped: p.cap, kind: PoolKind::Frame, ..p };
+                    return Ok(Cap(slot));
+                }
+                _ => {
+                    self.pieces.try_reserve(2).map_err(|_| sys::Error::NoMemory)?;
+                    let s0 = free_slot().ok_or(sys::Error::NoMemory)?;
+                    let Some(s1) = free_slot() else {
+                        release_slot(s0);
+                        return Err(sys::Error::NoMemory);
+                    };
+                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s0, 1) {
+                        release_slot(s0);
+                        release_slot(s1);
+                        return Err(e);
+                    }
+                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s1, 1) {
+                        // SAFETY: `s0` was just retyped from `p.cap` and never mapped or handed out.
+                        #[allow(unsafe_code)]
+                        let _ = unsafe { sys::cap_revoke(p.cap) };
+                        release_slot(s0);
+                        release_slot(s1);
+                        return Err(e);
+                    }
+                    for (half, slot) in [(0u64, s0), (1u64, s1)] {
+                        self.pieces.push(PoolPiece {
+                            offset: p.offset + (half << (p.bits - 1)),
+                            bits: p.bits - 1,
+                            cap: Cap(slot),
+                            untyped: Cap(slot),
+                            kind: PoolKind::Whole,
+                        });
+                    }
+                    self.pieces[i].kind = PoolKind::Halved;
+                }
+            }
+        }
+    }
+
+    /// Revoke the isolated `Frame` at `(offset, bits)` (instantly unmapping it
+    /// from any client that held a derived capability) and merge free buddy halves.
+    pub fn release(&mut self, offset: u64, bits: u8) {
+        use silica_rt::ipc::release_slot;
+        let Some(i) = self.pieces.iter().position(|p| p.kind == PoolKind::Frame && p.offset == offset && p.bits == bits) else {
+            return;
+        };
+        let p = self.pieces[i];
+        // SAFETY: `BarPool` never maps carved Frames into this driver's own address space;
+        // revoking `p.untyped` cleanly unmaps any client-derived mappings of `p.cap`.
+        #[allow(unsafe_code)]
+        if unsafe { sys::cap_revoke(p.untyped) }.is_err() {
+            return;
+        }
+        release_slot(p.cap.0);
+        self.pieces[i] = PoolPiece { cap: p.untyped, kind: PoolKind::Whole, ..p };
+        let (mut cur_off, mut cur_bits) = (p.offset, p.bits);
+        loop {
+            let parent_off = cur_off & !((1u64 << (cur_bits + 1)) - 1);
+            let Some(pi) = self.pieces.iter().position(|q| q.kind == PoolKind::Halved && q.offset == parent_off && q.bits == cur_bits + 1)
+            else {
+                return;
+            };
+            let half = |o: u64| self.pieces.iter().position(|q| q.kind == PoolKind::Whole && q.offset == o && q.bits == cur_bits);
+            let (Some(lo), Some(hi)) = (half(parent_off), half(parent_off + (1u64 << cur_bits))) else {
+                return;
+            };
+            let parent = self.pieces[pi];
+            // SAFETY: both halves are Whole and unmapped.
+            #[allow(unsafe_code)]
+            if unsafe { sys::cap_revoke(parent.cap) }.is_err() {
+                return;
+            }
+            let (lo_cap, hi_cap) = (self.pieces[lo].cap, self.pieces[hi].cap);
+            release_slot(lo_cap.0);
+            release_slot(hi_cap.0);
+            self.pieces[pi].kind = PoolKind::Whole;
+            let (a, b) = if lo > hi { (lo, hi) } else { (hi, lo) };
+            self.pieces.swap_remove(a);
+            self.pieces.swap_remove(b);
+            (cur_off, cur_bits) = (parent_off, cur_bits + 1);
+        }
     }
 }

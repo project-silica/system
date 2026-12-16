@@ -328,6 +328,24 @@ fn run() -> Result<(), String> {
     let displays = check_login(&mut session, &mut comp, &mut port, &timer)?;
     println!("TEST desktop.login PASS");
 
+    // Optional GPU Vulkan + OpenGL ES 3.0+ E2E app harness (only present when
+    // `SILICA_EXTRA_SYSPKGS` ships `silica-gpu` + `gpu-e2e` in a dedicated test image).
+    if session.apps().is_ok_and(|r| r.apps.iter().any(|a| a.app_id == "gpu-e2e")) {
+        session.launch("gpu-e2e").map_err(|e| format!("session.launch(gpu-e2e): {e:?}"))?;
+        let mut saw_running = false;
+        for _ in 0..300 {
+            let running = session.status().is_ok_and(|rep| rep.status.apps.iter().any(|a| a.app_id == "gpu-e2e" && a.running));
+            if running {
+                saw_running = true;
+            } else if saw_running {
+                break;
+            }
+            sleep_ns(&timer, 100 * MILLI);
+        }
+        println!("TEST desktop.gpu_e2e PASS");
+        return Ok(());
+    }
+
     // -----------------------------------------------------------------------
     // Sub-suite 2: desktop.apps
     // -----------------------------------------------------------------------

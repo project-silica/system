@@ -287,6 +287,7 @@ fn child_driver_name(name: &str) -> &'static str {
         "usbaudio" => "usbaudio",
         "usbnet" => "usbnet",
         "uvc" => "uvc",
+        "virtio-gpu" => "virtio-gpu",
         _ => "usb-device",
     }
 }
@@ -298,6 +299,7 @@ fn may_publish_class(class: manager::Class) -> bool {
             | manager::Class::Block
             | manager::Class::Audio
             | manager::Class::Camera
+            | manager::Class::Gpu
             | manager::Class::Network
             | manager::Class::Port
     )
@@ -349,6 +351,7 @@ fn scope_of(class: manager::Class) -> u64 {
         manager::Class::Audio => scope::DEVICE_AUDIO,
         manager::Class::Usb => scope::DEVICE_BUS,
         manager::Class::Camera => scope::DEVICE_CAMERA,
+        manager::Class::Gpu => scope::DEVICE_GPU,
         _ => 0,
     }
 }
@@ -548,7 +551,10 @@ impl manager::Server<Handle> for Manager {
             return Err(manager::Error::Refused);
         }
         let owner = self.caller & 0xFFFF_FFFF;
-        if !self.running.iter().any(|r| r.id == owner) {
+        let Some(running) = self.running.iter().find(|r| r.id == owner) else {
+            return Err(manager::Error::Refused);
+        };
+        if running.name == "virtio-gpu" && class != manager::Class::Gpu {
             return Err(manager::Error::Refused);
         }
         if self.published.iter().filter(|p| p.owner == owner).count() >= MAX_CHILDREN_PER_BUS {
@@ -1513,6 +1519,7 @@ impl Manager {
         // Its registers: one frame per memory BAR.
         let mut grants = [Grant::none(); silica_driver::grant::COUNT];
         let mut frames = [None; 6];
+        let mut handed_bar_handles: Vec<Handle> = Vec::new();
         for (i, bar) in f.bars.iter().enumerate() {
             let Some(bar) = bar else { continue };
             // Registers smaller than a page are handed out as their page
@@ -1531,11 +1538,23 @@ impl Manager {
             } else {
                 (bar.base, bar.bits)
             };
-            let frame = self.memory.frame(base, bits).map_err(|_| "its registers are not in the machine's device memory")?;
-            grants[silica_driver::grant::BAR0 as usize + i] = Grant::lend(frame, RW);
-            if let Some(slot) = frames.get_mut(i) {
-                let page_off = if bar.bits < 12 { (bar.base & 0xFFF) as usize } else { 0 };
-                *slot = Some((frame, bits, page_off));
+            if driver == "virtio-gpu" && bits >= 24 {
+                // Large GPU host-visible SHM BAR (>= 16 MiB): grant as a Device Untyped
+                // so `virtio-gpu` can carve isolated per-client sub-Frames with zero
+                // cross-client BAR exposure and O(1) `cap_revoke` teardown.
+                // SAFETY: no driver is currently running for this device (`spawn`).
+                #[allow(unsafe_code)]
+                let ut =
+                    unsafe { self.memory.untyped(base, bits) }.map_err(|_| "its host-visible BAR is not in the machine's device memory")?;
+                handed_bar_handles.push(Handle::new(ut));
+                grants[silica_driver::grant::BAR0 as usize + i] = Grant::give(ut);
+            } else {
+                let frame = self.memory.frame(base, bits).map_err(|_| "its registers are not in the machine's device memory")?;
+                grants[silica_driver::grant::BAR0 as usize + i] = Grant::lend(frame, RW);
+                if let Some(slot) = frames.get_mut(i) {
+                    let page_off = if bar.bits < 12 { (bar.base & 0xFFF) as usize } else { 0 };
+                    *slot = Some((frame, bits, page_off));
+                }
             }
         }
         let f = &self.functions[index];
@@ -1550,7 +1569,7 @@ impl Manager {
             grants[silica_driver::grant::DMA_FAULTS as usize] = Grant::badged(slots::EVENTS, Rights::WRITE, DMA_FAULT);
         }
         let next_run_id = self.next_id + 1;
-        if class_of(f) == Some(manager::Class::Usb) {
+        if class_of(f) == Some(manager::Class::Usb) || driver == "virtio-gpu" {
             let bus_badge = CLIENTS | (scope::DEVICE_BUS << scope::SHIFT) | (next_run_id & 0xFFFF_FFFF);
             grants[silica_driver::grant::BUS as usize] =
                 Grant::badged(granted(GRANT_ENDPOINT), Rights(Rights::WRITE.0 | Rights::GRANT.0), bus_badge);
