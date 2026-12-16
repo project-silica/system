@@ -27,6 +27,9 @@ use silica_input::{Event, RING_RECORDS};
 use silica_protocols::audio::device as audio;
 use silica_protocols::device::manager::{self, Class};
 use silica_protocols::display::device as display;
+use silica_protocols::gpu::buffer as gpu_buf;
+use silica_protocols::gpu::context as gpu_ctx;
+use silica_protocols::gpu::device as gpu_dev;
 use silica_protocols::input::device as input;
 use silica_rt::alloc::format;
 use silica_rt::alloc::string::String;
@@ -734,6 +737,14 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
     println!("devcheck: live mode {w}x{h} attached and presented");
     println!("TEST virtio_gpu.present PASS");
 
+    // If hardware offers 3D/Venus/Blob (`Class::Gpu` published by `virtio-gpu`), exercise
+    // real hardware contexts, IOMMU-backed blobs, export/attach, hostile OOM/malformed submit
+    // refusal, and live `CapRevoke` teardown without disturbing the root context.
+    let gpus = list_all(devices, Class::Gpu)?;
+    if let Some((gpu3d_id, _)) = gpus.iter().find(|(_, drv)| drv == "virtio-gpu") {
+        check_virtio_gpu_3d(devices, *gpu3d_id)?;
+    }
+
     // Restart virtio-gpu, verify gone fires, re-open, re-attach full scanout frame and present.
     let t0 = silica_rt::clock().now();
     devices.restart(gpu_id).map_err(|e| format!("restart virtio-gpu({gpu_id:#x}): {e:?}"))?;
@@ -761,6 +772,112 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
     let elapsed_ms = (silica_rt::clock().now() - t0) / 1_000_000;
     println!("devcheck: virtio_gpu restarted & presented in {elapsed_ms} ms");
     println!("TEST virtio_gpu.restart PASS");
+    Ok(())
+}
+
+fn check_virtio_gpu_3d(devices: &mut Devices, gpu3d_id: u32) -> Result<(), String> {
+    println!("devcheck: exercising live 3D/Venus GPU on {gpu3d_id:#x}");
+    let drv = open_device(devices, gpu3d_id, None)?;
+    let mut root_dev = gpu_dev::Client::<Channel, Handle>::from(Channel::within(drv.cap(), RPC_LIMIT));
+    let (supports_3d, supports_blob, supports_venus) = {
+        let rep = root_dev.info().map_err(|e| format!("gpu.info: {e:?}"))?;
+        println!(
+            "devcheck: gpu info name='{}' 3d={} blob={} venus={} shm={} MiB",
+            rep.info.name,
+            rep.info.supports_3d,
+            rep.info.supports_blob,
+            rep.info.supports_venus,
+            rep.info.host_visible_bytes / (1024 * 1024)
+        );
+        (rep.info.supports_3d, rep.info.supports_blob, rep.info.supports_venus)
+    };
+    let capset_ids: Vec<u32> = {
+        let rep = root_dev.capsets().map_err(|e| format!("gpu.capsets: {e:?}"))?;
+        rep.capsets.iter().map(|c| c.capset_id).collect()
+    };
+    println!("devcheck: gpu capsets={capset_ids:?}");
+    if supports_venus {
+        let cs = root_dev.get_capset(4, 0).map_err(|e| format!("gpu.get_capset(VENUS): {e:?}"))?;
+        if cs.data.is_empty() {
+            return Err(String::from("empty Venus capset descriptor"));
+        }
+    }
+    let chosen_capset = if supports_venus { 4 } else { 0 };
+    if supports_3d {
+        // Root (compositor-equivalent) context must survive hostile client attacks & CapRevoke.
+        let root_ctx_ep =
+            root_dev.create_context(chosen_capset, 0, "devcheck-root").map_err(|e| format!("root create_context: {e:?}"))?.context;
+        let mut root_ctx = gpu_ctx::Client::<Channel, Handle>::from(Channel::owned_within(root_ctx_ep, RPC_LIMIT));
+
+        // Mint an isolated, CapNotice-watched 8 MiB delegated GPU endpoint for a hostile client.
+        let watch_root = new_note()?;
+        let watch_child = lend(watch_root.cap(), Rights::READ, 0)?;
+        let del_ep = root_dev.delegate(watch_child, 8 * 1024 * 1024).map_err(|e| format!("gpu.delegate: {e:?}"))?.device;
+        let mut app_dev = gpu_dev::Client::<Channel, Handle>::from(Channel::owned_within(del_ep, RPC_LIMIT));
+        // Attack 1: delegated client cannot re-delegate.
+        let dummy_watch = new_note()?;
+        if app_dev.delegate(lend(dummy_watch.cap(), Rights::READ, 0)?, 4096).is_ok() {
+            return Err(String::from("delegated GPU client was allowed to re-delegate"));
+        }
+        let app_ctx_ep =
+            app_dev.create_context(chosen_capset, 0, "devcheck-app").map_err(|e| format!("app create_context: {e:?}"))?.context;
+        let mut app_ctx = gpu_ctx::Client::<Channel, Handle>::from(Channel::owned_within(app_ctx_ep, RPC_LIMIT));
+
+        if supports_blob {
+            // Allocate a real IOMMU-backed Guest blob, export it, and attach zero-copy to root_ctx.
+            let blob_mem = SharedMemory::new(14).map_err(|e| format!("blob frame alloc: {e:?}"))?; // 16 KiB
+            write_pattern(&blob_mem.shared(), 0, 4096, 0xA5);
+            let created = app_ctx
+                .create_blob(16384, 0, gpu_ctx::BlobMem::Guest, 3, Some(lend(blob_mem.frame(), RW, 0)?))
+                .map_err(|e| format!("app create_blob: {e:?}"))?;
+            let mut buf_client = gpu_buf::Client::<Channel, Handle>::from(Channel::owned_within(created.buffer, RPC_LIMIT));
+            let exported = buf_client.export(64, 64, 256, 1).map_err(|e| format!("buf.export: {e:?}"))?.shared;
+            let mut exp_client = gpu_buf::Client::<Channel, Handle>::from(Channel::within(exported.cap(), RPC_LIMIT));
+            let info = exp_client.info().map_err(|e| format!("exported buf.info: {e:?}"))?.info;
+            if info.res_id != created.res_id || info.width != 64 || info.height != 64 {
+                return Err(format!("exported buf.info mismatch: {info:?}"));
+            }
+            let _mapped = exp_client.map().map_err(|e| format!("exported buf.map: {e:?}"))?;
+            let attached = root_ctx.attach_buffer(exported).map_err(|e| format!("root attach_buffer: {e:?}"))?;
+            if attached.res_id != created.res_id {
+                return Err(format!("attach_buffer res_id mismatch: {} != {}", attached.res_id, created.res_id));
+            }
+            // Attack 2: hostile OOM (exceeding 8 MiB budget) must fail cleanly before touching hardware.
+            let big = SharedMemory::new(12).map_err(|e| format!("oom frame alloc: {e:?}"))?;
+            if app_ctx.create_blob(16 * 1024 * 1024, 99, gpu_ctx::BlobMem::Host3d, 0, None).is_ok() {
+                return Err(String::from("hostile client exceeded 8 MiB GPU budget"));
+            }
+            // Attack 3: malformed SUBMIT_3D (zero len / unaligned / OOB) must fail cleanly.
+            if app_ctx.submit_3d(lend(big.frame(), Rights::READ, 0)?, 0, 0, 0, false, None).is_ok() {
+                return Err(String::from("zero-length submit_3d was accepted"));
+            }
+            if app_ctx.submit_3d(lend(big.frame(), Rights::READ, 0)?, 0, 3, 0, false, None).is_ok() {
+                return Err(String::from("unaligned submit_3d was accepted"));
+            }
+            if app_ctx.submit_3d(lend(big.frame(), Rights::READ, 0)?, 4092, 8, 0, false, None).is_ok() {
+                return Err(String::from("out-of-bounds submit_3d was accepted"));
+            }
+        }
+
+        // Attack 4: live CapRevoke of watch_root immediately tears down app_dev & app_ctx via CapNotice!
+        drop(watch_root);
+        // Wait briefly for CapNotice delivery into virtio-gpu.
+        let mut revoked_ok = false;
+        for _ in 0..20 {
+            if app_dev.create_context(chosen_capset, 0, "post-revoke").is_err() {
+                revoked_ok = true;
+                break;
+            }
+            let _ = sys::recv(dummy_watch.cap(), Wait::Until(silica_rt::clock().now() + 25_000_000));
+        }
+        if !revoked_ok {
+            return Err(String::from("revoked GPU delegation still allowed create_context"));
+        }
+        // Root context must still be 100% alive & responsive!
+        let _ = root_ctx.completed_fence(0).map_err(|e| format!("root_ctx unhealthy after peer CapRevoke: {e:?}"))?;
+        let _ = root_ctx.destroy();
+    }
+    println!("TEST virtio_gpu.gpu3d PASS");
     Ok(())
 }
 

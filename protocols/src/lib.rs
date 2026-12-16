@@ -36,6 +36,14 @@ pub mod camera {
     include!(concat!(env!("OUT_DIR"), "/silica_camera_device.rs"));
 }
 
+/// `silica.gpu.Device`, `silica.gpu.Context`, `silica.gpu.Buffer`, and `silica.gpu.Fence`.
+pub mod gpu {
+    include!(concat!(env!("OUT_DIR"), "/silica_gpu_device.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_gpu_context.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_gpu_buffer.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_gpu_fence.rs"));
+}
+
 /// `silica.ui.A11y`, `silica.ui.Surface`, `silica.ui.Compositor`, `silica.ui.Notifications`, and shared UI event ring records.
 pub mod ui {
     include!(concat!(env!("OUT_DIR"), "/silica_ui_a11y.rs"));
@@ -250,6 +258,8 @@ pub mod scope {
     pub const DEVICE_BUS: u64 = 1 << 12;
     /// `silica.device.Manager`: `list`, `open` and `watch` of camera devices.
     pub const DEVICE_CAMERA: u64 = 1 << 13;
+    /// `silica.device.Manager`: `list`, `open` and `watch` of 3D/compute GPU devices.
+    pub const DEVICE_GPU: u64 = 1 << 14;
 
     /// `silica.block.Partitions`: `list`.
     pub const PARTITIONS_LIST: u64 = 1 << 0;
@@ -418,6 +428,7 @@ pub mod scope {
                 ("audio", DEVICE_AUDIO),
                 ("bus", DEVICE_BUS),
                 ("camera", DEVICE_CAMERA),
+                ("gpu", DEVICE_GPU),
             ],
             "silica.block.Partitions" => &[("list", PARTITIONS_LIST), ("open", PARTITIONS_OPEN)],
             "silica.fs.Directory" => {

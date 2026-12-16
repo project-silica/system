@@ -324,6 +324,17 @@ impl surface::Server<MockCap> for World {
     fn ime_read(&mut self, _: MockCap) -> Result<surface::ImeReadReply, surface::Error> {
         Ok(surface::ImeReadReply { kind: 0, cursor_start: 0, cursor_end: 0, delete_before: 0, delete_after: 0, len: 0 })
     }
+    fn attach_gpu_buffer(
+        &mut self,
+        _: MockCap,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+    ) -> Result<surface::AttachGpuBufferReply, surface::Error> {
+        Ok(surface::AttachGpuBufferReply {})
+    }
 }
 
 impl compositor::Server<MockCap> for World {

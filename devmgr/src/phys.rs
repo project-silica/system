@@ -20,6 +20,9 @@ enum Kind {
     Halved,
     /// A frame.
     Frame,
+    /// A Device Untyped handed directly to a driver (e.g. GPU host-visible SHM BAR)
+    /// so the driver can carve isolated per-client sub-Frames without cross-client exposure.
+    Handed,
 }
 
 #[derive(Clone, Copy)]
@@ -67,7 +70,7 @@ impl DeviceMemory {
             let p = self.pieces[i];
             match p.kind {
                 Kind::Frame if p.bits == bits => return Ok(p.cap),
-                Kind::Frame => return Err(Error::InUse),
+                Kind::Frame | Kind::Handed => return Err(Error::InUse),
                 Kind::Whole if p.bits == bits => {
                     let slot = free_slot().ok_or(Error::NoMemory)?;
                     sys::retype(p.cap, ObjectType::Frame, bits, slots::SPACE, slot, 1).inspect_err(|_| release_slot(slot))?;
@@ -113,6 +116,81 @@ impl DeviceMemory {
         }
     }
 
+    /// The Device Untyped of `2^bits` bytes at physical address `base` (a multiple
+    /// of its size), for handing a large BAR (such as a Virtio-GPU host-visible SHM
+    /// BAR) to its driver so it can carve isolated per-client sub-Frames.
+    ///
+    /// # Safety
+    /// If the range was previously handed out, its prior driver must have exited so
+    /// revoking stale sub-children from `p.cap` cannot unmap live driver mappings.
+    #[allow(unsafe_code)]
+    pub unsafe fn untyped(&mut self, base: u64, bits: u8) -> Result<Cap, Error> {
+        if !(12..=46).contains(&bits) || base & ((1 << bits) - 1) != 0 {
+            return Err(Error::BadArg);
+        }
+        let Some(end) = base.checked_add(1u64 << bits) else {
+            return Err(Error::BadArg);
+        };
+        loop {
+            let covers =
+                |p: &Piece| p.kind != Kind::Halved && p.base <= base && p.base.checked_add(1u64 << p.bits).is_some_and(|pe| end <= pe);
+            let i = self.pieces.iter().position(covers).ok_or(Error::BadArg)?;
+            let p = self.pieces[i];
+            match p.kind {
+                Kind::Handed if p.bits == bits => {
+                    // Driver restarted: revoke the previous child Untyped and every sub-Frame
+                    // it carved, then retype a fresh strictly-smaller child Untyped (half the
+                    // BAR from offset 0; the kernel requires child Untypeds to be < parent bits).
+                    // SAFETY: caller guarantees the prior driver has exited, so revoking
+                    // stale sub-children from `p.cap` cannot unmap live driver mappings.
+                    let _ = unsafe { sys::cap_revoke(p.cap) };
+                    let child_slot = free_slot().ok_or(Error::NoMemory)?;
+                    sys::retype(p.cap, ObjectType::Untyped, bits - 1, slots::SPACE, child_slot, 1)
+                        .inspect_err(|_| release_slot(child_slot))?;
+                    return Ok(Cap(child_slot));
+                }
+                Kind::Frame | Kind::Handed => return Err(Error::InUse),
+                Kind::Whole if p.bits == bits => {
+                    let child_slot = free_slot().ok_or(Error::NoMemory)?;
+                    sys::retype(p.cap, ObjectType::Untyped, bits - 1, slots::SPACE, child_slot, 1)
+                        .inspect_err(|_| release_slot(child_slot))?;
+                    self.pieces[i].kind = Kind::Handed;
+                    return Ok(Cap(child_slot));
+                }
+                _ => {
+                    self.pieces.try_reserve(2).map_err(|_| Error::NoMemory)?;
+                    let s0 = free_slot().ok_or(Error::NoMemory)?;
+                    let Some(s1) = free_slot() else {
+                        release_slot(s0);
+                        return Err(Error::NoMemory);
+                    };
+                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s0, 1) {
+                        release_slot(s0);
+                        release_slot(s1);
+                        return Err(e);
+                    }
+                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s1, 1) {
+                        // SAFETY: `s0` was just retyped from `p.cap` and has not been handed out.
+                        let _ = unsafe { sys::cap_revoke(p.cap) };
+                        release_slot(s0);
+                        release_slot(s1);
+                        return Err(e);
+                    }
+                    for (half, slot) in [(0u64, s0), (1u64, s1)] {
+                        self.pieces.push(Piece {
+                            base: p.base + (half << (p.bits - 1)),
+                            bits: p.bits - 1,
+                            cap: Cap(slot),
+                            untyped: Cap(slot),
+                            kind: Kind::Whole,
+                        });
+                    }
+                    self.pieces[i].kind = Kind::Halved;
+                }
+            }
+        }
+    }
+
     /// Take back the frame of `2^bits` bytes at `base` (from [`DeviceMemory::frame`]):
     /// it and everything derived from it go, its memory is whole again, and
     /// halves that are both whole merge back into what they were cut from.
@@ -126,14 +204,18 @@ impl DeviceMemory {
     /// manager has not mapped it.
     #[allow(unsafe_code)]
     pub unsafe fn release(&mut self, base: u64, bits: u8) {
-        let Some(i) = self.pieces.iter().position(|p| p.kind == Kind::Frame && p.base == base && p.bits == bits) else { return };
+        let Some(i) = self.pieces.iter().position(|p| matches!(p.kind, Kind::Frame | Kind::Handed) && p.base == base && p.bits == bits)
+        else {
+            return;
+        };
         let p = self.pieces[i];
-        // SAFETY: the caller's promise; the frame is the only thing made
-        // from its Untyped.
+        // SAFETY: the caller's promise; the frame or handed untyped is no longer in use.
         if unsafe { sys::cap_revoke(p.untyped) }.is_err() {
             return;
         }
-        release_slot(p.cap.0);
+        if p.kind == Kind::Frame {
+            release_slot(p.cap.0);
+        }
         self.pieces[i] = Piece { cap: p.untyped, kind: Kind::Whole, ..p };
         // Merge upward while both halves are whole.
         let (mut base, mut bits) = (p.base, p.bits);

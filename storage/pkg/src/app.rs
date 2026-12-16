@@ -110,9 +110,12 @@ pub const SLOT_AUDIO_CAPTURE: u64 = 17;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `camera:capture`
 /// (`silica.camera.Device`, isolated camera capture capability).
 pub const SLOT_CAMERA: u64 = 18;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `gpu:render`
+/// (`silica.gpu.Device`, isolated hardware 3D/compute GPU capability).
+pub const SLOT_GPU: u64 = 19;
 /// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
 /// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
-pub const SLOT_FIRST_DIR: u64 = 19;
+pub const SLOT_FIRST_DIR: u64 = 20;
 
 /// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +175,8 @@ pub enum AppCap {
     AudioCapture,
     /// `camera:capture` -> `silica.camera.Device` (USB/hardware camera video capture).
     Camera,
+    /// `gpu:render` -> `silica.gpu.Device` (hardware 3D/compute GPU rendering).
+    GpuRender,
     /// `dir:<name>:r` or `dir:<name>:rw` -> sandboxed `silica.fs.Directory`
     /// rooted at `/apps/<id>/<name>` on the user data volume (never ambient root).
     Dir {
@@ -262,6 +267,7 @@ impl AppCap {
             "audio:play" => Ok(Self::AudioPlay),
             "audio:capture" => Ok(Self::AudioCapture),
             "camera:capture" => Ok(Self::Camera),
+            "gpu:render" => Ok(Self::GpuRender),
             "net:dns" => Ok(Self::NetDns),
             "net:tcp" => Ok(Self::NetTcp),
             "net:udp" => Ok(Self::NetUdp),
@@ -309,6 +315,7 @@ impl AppCap {
             Self::AudioPlay => String::from("audio:play"),
             Self::AudioCapture => String::from("audio:capture"),
             Self::Camera => String::from("camera:capture"),
+            Self::GpuRender => String::from("gpu:render"),
             Self::Dir { name, write } => {
                 if *write {
                     format!("dir:{name}:rw")
@@ -355,6 +362,7 @@ impl AppCap {
             Self::AudioCapture => String::from("Microphone"),
             Self::AudioControl => String::from("Audio settings"),
             Self::Camera => String::from("Camera"),
+            Self::GpuRender => String::from("GPU rendering"),
             Self::Dir { name, write: true } => format!("Folder {name} (read/write)"),
             Self::Dir { name, write: false } => format!("Folder {name} (read-only)"),
             Self::NetDns => String::from("DNS lookup"),
@@ -817,6 +825,7 @@ impl AppManifest {
             AppCap::AudioControl => self.has_cap(&AppCap::AudioControl).then_some(SLOT_AUDIO),
             AppCap::AudioCapture => self.has_cap(&AppCap::AudioCapture).then_some(SLOT_AUDIO_CAPTURE),
             AppCap::Camera => self.has_cap(&AppCap::Camera).then_some(SLOT_CAMERA),
+            AppCap::GpuRender => self.has_cap(&AppCap::GpuRender).then_some(SLOT_GPU),
             AppCap::NetDns => self.has_cap(&AppCap::NetDns).then_some(SLOT_DNS),
             AppCap::NetTcp => self.has_cap(&AppCap::NetTcp).then_some(SLOT_TCP),
             AppCap::NetUdp => self.has_cap(&AppCap::NetUdp).then_some(SLOT_TCP),

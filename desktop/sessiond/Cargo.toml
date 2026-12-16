@@ -12,7 +12,7 @@ needs = [
     "silica.ui.Compositor:surface+shell",
     "silica.audio.Mixer:play+capture+control",
     "silica.net.Tcp:observe+dns+control+connect+udp+loopback-listen",
-    "silica.device.Manager:list+tpm+camera",
+    "silica.device.Manager:list+tpm+camera+gpu",
     "silica.system.Manager:observe+control+power",
     "silica.fs.Volumes:list+read+write",
     "silica.system.Slots:read",

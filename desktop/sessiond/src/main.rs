@@ -41,8 +41,8 @@ use silica_idl_rt::{Array, Caller, CapList, Header, MAX_MESSAGE, Status, encode_
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
     AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_AUDIO_CAPTURE, SLOT_BUNDLE,
-    SLOT_CAMERA, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY,
-    SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
+    SLOT_CAMERA, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_GPU, SLOT_HOME, SLOT_LOADER,
+    SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Prepared, Program, Restarts, spawn};
 use silica_protocols::app::activation as app_act;
@@ -53,6 +53,7 @@ use silica_protocols::entropy::source as entropy_src;
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::file;
 use silica_protocols::fs::volumes::{self, Format as VolFormat, State as VolState};
+use silica_protocols::gpu::device as gpu_dev;
 use silica_protocols::net::tcp;
 use silica_protocols::pkg::loader as pkg_loader;
 use silica_protocols::pkg::store as pkg_store;
@@ -253,8 +254,8 @@ struct SessionService {
     library_bundles: BTreeMap<String, [u8; PKG_DIGEST]>,
     /// Authorized library bundle digests per running `child_id` for `silica.pkg.Loader`.
     loader_grants: BTreeMap<u64, Vec<[u8; PKG_DIGEST]>>,
-    /// Immutable shared physical `Frame` cache for verified `.so` images (`(bundle_id, soname)` -> `(Frame, exact_len)`).
-    loader_frames: BTreeMap<([u8; PKG_DIGEST], String), (OwnedObject, u64)>,
+    /// Immutable shared physical `Frame` cache for verified `.so` images (`(bundle_id, soname)` -> `(Memory, exact_len)`).
+    loader_frames: BTreeMap<([u8; PKG_DIGEST], String), (mem::Memory, u64)>,
     /// Pre-loaded shared RX `.text`/`.rodata` `Prepared` images keyed by bundle digest
     /// (`(Prepared, optional PT_INTERP soname, raw ELF byte length)`). Unused entries are
     /// evicted on `SIG_LOW_MEM` pressure from `mem::watch_low`.
@@ -1139,6 +1140,30 @@ impl SessionService {
                         }
                     }
                 }
+                AppCap::GpuRender => {
+                    let gpu_id =
+                        self.devices.list(dev_mgr::Class::Gpu, 0).ok().and_then(|listed| listed.devices.iter().next().map(|d| d.id));
+                    if let Some(gpu_id) = gpu_id
+                        && let Ok(opened) = self.devices.open(gpu_id, None)
+                    {
+                        let mut gpu = gpu_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, SERVICE_CALL_LIMIT));
+                        let watch_gate = self
+                            .net_revoke_root
+                            .as_ref()
+                            .and_then(|root| derive_handle(root.cap(), Rights::READ, 0))
+                            .ok_or(Error::SpawnFailed)?;
+                        let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
+                        // Per-app GPU hostmem budget: bounded to min(256 MiB, app memory budget).
+                        let gpu_budget = (1u64 << manifest.memory_bits.min(28)).max(64 * 1024 * 1024);
+                        if let Ok(rep) = gpu.delegate(watch_child, gpu_budget)
+                            && let Some(g) = derive_handle(rep.device.cap(), rights, 0)
+                        {
+                            child_grants[SLOT_GPU as usize] = Grant::lend(g.cap(), rights);
+                            scope_labels.push(cap.scope_label());
+                            template_gates.push(vec![g, rep.device, watch_gate]);
+                        }
+                    }
+                }
                 AppCap::AudioControl if is_system => {
                     let watch_gate = self
                         .net_revoke_root
@@ -1808,8 +1833,8 @@ impl SessionService {
         let ro_rx = Rights(Rights::READ.0 | Rights::EXEC.0);
         for bundle_id in &bundles {
             let key = (*bundle_id, String::from(soname));
-            if let Some((frame, len)) = self.loader_frames.get(&key) {
-                let h = derive_handle(frame.cap(), ro_rx, 0).ok_or(pkg_loader::Error::Io)?;
+            if let Some((mem_buf, len)) = self.loader_frames.get(&key) {
+                let h = derive_handle(mem_buf.frame(), ro_rx, 0).ok_or(pkg_loader::Error::Io)?;
                 return Ok((*len, h));
             }
         }
@@ -1818,15 +1843,22 @@ impl SessionService {
                 let len = bytes.len() as u64;
                 let pages = bytes.len().div_ceil(4096).max(1).next_power_of_two();
                 let bits = (pages.trailing_zeros() + 12) as u8;
-                let frame = OwnedObject::new(ObjectType::Frame, bits).map_err(|_| pkg_loader::Error::Io)?;
-                {
-                    let rw = mem::peer(frame.cap(), bits, Rights(Rights::READ.0 | Rights::WRITE.0)).map_err(|_| pkg_loader::Error::Io)?;
-                    for (i, &b) in bytes.iter().enumerate() {
-                        rw.write8(i, b);
+                let mem_buf = match mem::Memory::new(bits) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        println!("sessiond: loader({soname}) Memory::new(bits={bits}) failed: {e:?}");
+                        return Err(pkg_loader::Error::Io);
                     }
-                }
-                let h = derive_handle(frame.cap(), ro_rx, 0).ok_or(pkg_loader::Error::Io)?;
-                self.loader_frames.insert((bundle_id, String::from(soname)), (frame, len));
+                };
+                mem_buf.shared().write_bytes(0, &bytes);
+                let h = match derive_handle(mem_buf.frame(), ro_rx, 0) {
+                    Some(h) => h,
+                    None => {
+                        println!("sessiond: loader({soname}) derive_handle(ro_rx) failed");
+                        return Err(pkg_loader::Error::Io);
+                    }
+                };
+                self.loader_frames.insert((bundle_id, String::from(soname)), (mem_buf, len));
                 return Ok((len, h));
             }
         }

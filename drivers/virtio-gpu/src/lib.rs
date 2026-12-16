@@ -6,6 +6,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod gpu3d;
+
 use silica_driver::framebuffer;
 
 // ---------------------------------------------------------------------------

@@ -112,7 +112,7 @@ fuzz_target!(|data: &[u8]| {
             assert!(hx < CURSOR_WIDTH && hy < CURSOR_HEIGHT);
             let pos = CursorPos { scanout_id: u32::from(flags >> 4), x: cx, y: cy };
             let _ = encode_update_cursor(pos, 100, hx, hy);
-            let _ = encode_move_cursor(pos);
+            let _ = encode_move_cursor(pos, 100, hx, hy);
         }
         let _ = rgba_to_bgra_u32([data[0], data[1], data[2], data[3]]);
 
@@ -153,5 +153,162 @@ fuzz_target!(|data: &[u8]| {
         }
         assert!(pool.active_count() <= PRESENT_SLOTS);
         assert_eq!(pool.oldest_submitted_at().is_some(), !pool.is_empty());
+    }
+
+    // 7. Untrusted Virtio-GPU 3D / Venus / Blob / EDID wire decoders & ShmAllocator.
+    {
+        use virtio_gpu::gpu3d::{
+            self, BLOB_FLAG_MAPPABLE, BLOB_FLAG_SHAREABLE, BLOB_MEM_GUEST, BLOB_MEM_HOST3D, BLOB_MEM_HOST3D_GUEST,
+            BlobCreateSpec, Box3d, CAPSET_VENUS, CapsetInfoDesc, Gpu3dState, MAX_CAPSET_BYTES, Resource3dSpec,
+            ScanoutBlobSpec, ShmAllocator,
+        };
+        let _ = gpu3d::decode_capset_info(data);
+        let _ = gpu3d::decode_capset(data, MAX_CAPSET_BYTES);
+        let _ = gpu3d::decode_edid(data);
+        let _ = gpu3d::parse_edid_preferred_mode(data);
+        let _ = gpu3d::decode_map_info(data);
+
+        if data.len() >= 32 {
+            let mut wire = [0u8; 256];
+            let bspec = BlobCreateSpec {
+                ctx_id: rd_u32(data, 0),
+                resource_id: rd_u32(data, 4),
+                blob_mem: rd_u32(data, 8),
+                blob_flags: rd_u32(data, 12),
+                blob_id: rd_u64(data, 16),
+                size: rd_u64(data, 24),
+            };
+            let _ = gpu3d::encode_resource_create_blob(&bspec, &[MemEntry { addr: 0x1000, length: 4096 }], &mut wire);
+            let _ = gpu3d::encode_ctx_create(bspec.ctx_id, CAPSET_VENUS, true, "fuzz-ctx");
+            let _ = gpu3d::encode_submit_3d_hdr(bspec.ctx_id, rd_u32(data, 8), Some(bspec.blob_id), data[0]);
+            let _ = gpu3d::encode_transfer_3d(
+                data[0] & 1 != 0,
+                bspec.ctx_id,
+                bspec.resource_id,
+                Box3d { x: 0, y: 0, z: 0, w: 16, h: 16, d: 1 },
+                bspec.size,
+                0,
+                64,
+                0,
+            );
+            let _ = gpu3d::encode_resource_create_3d(&Resource3dSpec {
+                resource_id: bspec.resource_id,
+                target: 2,
+                format: 1,
+                bind: 1,
+                width: 64,
+                height: 64,
+                depth: 1,
+                array_size: 1,
+                last_level: 0,
+                nr_samples: 0,
+                flags: 0,
+            });
+            let _ = gpu3d::encode_set_scanout_blob(&ScanoutBlobSpec {
+                rect: GpuRect { x: 0, y: 0, width: 64, height: 64 },
+                scanout_id: 0,
+                resource_id: bspec.resource_id,
+                width: 64,
+                height: 64,
+                format: 1,
+                strides: [256, 0, 0, 0],
+                offsets: [0; 4],
+            });
+        }
+
+        // Fuzz ShmAllocator fragmentation & coalescing invariants.
+        let mut shm = ShmAllocator::new(1024 * 1024, 4096);
+        let mut live_offs = Vec::new();
+        for &b in data.iter().take(32) {
+            if b & 1 == 0 {
+                let sz = u64::from((b >> 1).max(1)) * 4096;
+                if let Some((off, len)) = shm.alloc(sz) {
+                    assert!(off % 4096 == 0 && off + len <= 1024 * 1024);
+                    live_offs.push(off);
+                }
+            } else if !live_offs.is_empty() {
+                let idx = (b as usize >> 1) % live_offs.len();
+                let off = live_offs.swap_remove(idx);
+                assert!(shm.free(off));
+            }
+        }
+
+        // Fuzz Gpu3dState hostile client sequences, isolation, budgets & live CapRevoke.
+        let mut st = Gpu3dState::new(
+            true,
+            true,
+            true,
+            true,
+            4096,
+            16 * 1024 * 1024,
+            vec![CapsetInfoDesc { capset_id: CAPSET_VENUS, max_version: 0, max_size: 256 }],
+        );
+        let comp_ctx = st.create_context(0, CAPSET_VENUS).unwrap();
+        let comp_res = st
+            .alloc_resource(0, comp_ctx, 4096, 1, BLOB_MEM_HOST3D, BLOB_FLAG_MAPPABLE, 64, 16, 256, 1)
+            .unwrap();
+        let d1 = st.create_delegation(0, 2 * 1024 * 1024).unwrap();
+        let d2 = st.create_delegation(0, 2 * 1024 * 1024).unwrap();
+        let mut ctxs = Vec::new();
+        let mut ress = Vec::new();
+        let mut fences = Vec::new();
+        for chunk in data.chunks(4).take(48) {
+            let op = chunk[0] & 7;
+            let del = if chunk[0] & 8 == 0 { d1 } else { d2 };
+            let a = u32::from(chunk.get(1).copied().unwrap_or(0));
+            let b = u32::from(chunk.get(2).copied().unwrap_or(0));
+            let c = chunk.get(3).copied().unwrap_or(0);
+            match op {
+                0 => {
+                    if let Ok(cid) = st.create_context(del, if c & 1 == 0 { CAPSET_VENUS } else { a }) {
+                        ctxs.push(cid);
+                    }
+                }
+                1 if !ctxs.is_empty() => {
+                    let cid = ctxs[(a as usize) % ctxs.len()];
+                    let bm = match c % 3 {
+                        0 => BLOB_MEM_GUEST,
+                        1 => BLOB_MEM_HOST3D,
+                        _ => BLOB_MEM_HOST3D_GUEST,
+                    };
+                    let sz = u64::from(b.max(1)) * 4096;
+                    if let Ok(rid) = st.alloc_resource(del, cid, sz, u64::from(a), bm, BLOB_FLAG_MAPPABLE | BLOB_FLAG_SHAREABLE, 0, 0, 0, 0) {
+                        ress.push(rid);
+                    }
+                }
+                2 if !ress.is_empty() => {
+                    let rid = ress[(a as usize) % ress.len()];
+                    let _ = st.export_resource(del, rid, (b & 63).max(1), 16, ((b & 63).max(1)) * 4, 1);
+                }
+                3 if !ctxs.is_empty() && !ress.is_empty() => {
+                    let cid = ctxs[(a as usize) % ctxs.len()];
+                    let rid = ress[(b as usize) % ress.len()];
+                    let _ = st.attach_resource_to_ctx(del, cid, rid);
+                }
+                4 if !ctxs.is_empty() => {
+                    let cid = ctxs[(a as usize) % ctxs.len()];
+                    let _ = st.validate_submit_3d(del, cid, b * 4, (u32::from(c) + 1) * 4, 65536, c & 63);
+                    if let Ok((fid, seq)) = st.alloc_fence(del, cid, c & 63) {
+                        fences.push((fid, cid, c & 63, seq));
+                    }
+                }
+                5 if !fences.is_empty() => {
+                    let (fid, cid, ridx, seq) = fences[(a as usize) % fences.len()];
+                    let _ = st.complete_fence(cid, ridx, seq);
+                    let _ = st.fence_status(del, fid);
+                }
+                6 if !ress.is_empty() => {
+                    let rid = ress[(a as usize) % ress.len()];
+                    let _ = st.map_host_blob(del, rid);
+                    let _ = st.unmap_host_blob(del, rid);
+                }
+                _ => {
+                    let _ = st.revoke_delegation(del);
+                }
+            }
+            // Invariant: compositor's root context & buffer are NEVER disrupted by untrusted clients.
+            assert!(st.check_context(0, comp_ctx).is_ok());
+            assert!(st.check_resource_access(0, comp_res, false).is_ok());
+        }
     }
 });

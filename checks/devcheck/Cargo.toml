@@ -8,7 +8,7 @@ publish.workspace = true
 
 # How the service manager runs it (init documents the fields).
 [package.metadata.silica.service]
-needs = ["silica.device.Manager:display+input+audio+bus+control+list"]
+needs = ["silica.device.Manager:display+input+audio+bus+control+list+gpu"]
 memory = 25
 start = "check:dev"
 
