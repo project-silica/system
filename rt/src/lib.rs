@@ -259,6 +259,18 @@ pub struct ProcessInfo {
     /// How many Untypeds there are from [`ProcessInfo::untyped_more`] (the
     /// runtime reads at most [`UNTYPED_EXTRA_MAX`]).
     pub untyped_extra: u64,
+    /// Virtual address of the main executable's ELF program header table (`AT_PHDR`).
+    pub phdr: u64,
+    /// Size of each ELF program header entry (`AT_PHENT`).
+    pub phent: u64,
+    /// Number of ELF program header entries (`AT_PHNUM`).
+    pub phnum: u64,
+    /// Load base of the dynamic interpreter (`AT_BASE`), or 0 for static/static-PIE.
+    pub interp_base: u64,
+    /// Main executable entry point (`AT_ENTRY`), including any ASLR load bias.
+    pub entry: u64,
+    /// Non-zero per-process identifier assigned by the parent/spawner.
+    pub pid: u64,
 }
 
 /// Where in the start-up page (after the [`ProcessInfo`] at its start) the
@@ -444,8 +456,10 @@ pub fn serving() {
     }
 }
 
-/// Start-up of an ordinary program; called by the code [`main!`] generates.
-pub fn start(info: &'static ProcessInfo, main: fn(&'static ProcessInfo) -> i64) -> ! {
+/// Initialize the process runtime (clock, CSPRNG seed, log, IPC, Untyped memory)
+/// from `info` without calling `main` or exiting. Used by both [`start`] and
+/// dynamic linker bootstrap (`ld-silica.so`).
+pub fn init_process(info: &'static ProcessInfo) {
     if info.magic != PROCESS_MAGIC {
         exit(-1);
     }
@@ -480,6 +494,11 @@ pub fn start(info: &'static ProcessInfo, main: fn(&'static ProcessInfo) -> i64) 
             }
         }
     }
+}
+
+/// Start-up of an ordinary program; called by the code [`main!`] generates.
+pub fn start(info: &'static ProcessInfo, main: fn(&'static ProcessInfo) -> i64) -> ! {
+    init_process(info);
     exit(main(info))
 }
 

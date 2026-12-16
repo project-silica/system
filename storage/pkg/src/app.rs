@@ -49,6 +49,8 @@ pub const MAX_DESCRIPTION_LEN: usize = 160;
 pub const MAX_CATEGORIES: usize = 8;
 /// Maximum number of `handles` MIME patterns.
 pub const MAX_HANDLES: usize = 16;
+/// Maximum number of authorized signed library bundles (`libs`) one manifest may declare.
+pub const MAX_LIBS: usize = 16;
 
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `ui`
 /// (`silica.ui.Compositor`, app-badged identity grant).
@@ -92,9 +94,13 @@ pub const SLOT_PICKER: u64 = 12;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for single-instance
 /// `silica.app.Activation` receiver endpoint minted by `sessiond`.
 pub const SLOT_ACTIVATION: u64 = 13;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for capability-scoped
+/// dynamic library loading (`silica.pkg.Loader:load`, scoped strictly to signed
+/// library bundles authorized for this app).
+pub const SLOT_LOADER: u64 = 14;
 /// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
 /// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
-pub const SLOT_FIRST_DIR: u64 = 14;
+pub const SLOT_FIRST_DIR: u64 = 15;
 
 /// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -353,6 +359,8 @@ pub struct AppManifest {
     pub memory_bits: u8,
     /// Explicit allowlisted capability grants requested by the application.
     pub caps: Vec<AppCap>,
+    /// Optional signed shared-library bundle IDs authorized for `silica.pkg.Loader`.
+    pub libs: Vec<String>,
     /// Optional relative path to a PNG icon asset inside the bundle (v2).
     pub icon: Option<String>,
     /// Optional plain-language description shown in Command Prism & About (v2).
@@ -407,6 +415,7 @@ impl AppManifest {
         let mut version: Option<String> = None;
         let mut memory_bits: Option<u8> = None;
         let mut caps: Option<Vec<AppCap>> = None;
+        let mut libs: Option<Vec<String>> = None;
         let mut icon: Option<String> = None;
         let mut description: Option<String> = None;
         let mut categories: Option<Vec<String>> = None;
@@ -540,6 +549,23 @@ impl AppManifest {
                     }
                     caps = Some(parsed);
                 }
+                "libs" => {
+                    if libs.is_some() {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    let items = parse_toml_string_array(val)?;
+                    if items.len() > MAX_LIBS {
+                        return Err(AppManifestError::Syntax);
+                    }
+                    let mut parsed = Vec::with_capacity(items.len());
+                    for item in items {
+                        validate_id(&item)?;
+                        if !parsed.contains(&item) {
+                            parsed.push(item);
+                        }
+                    }
+                    libs = Some(parsed);
+                }
                 "icon" => {
                     if icon.is_some() {
                         return Err(AppManifestError::Syntax);
@@ -620,6 +646,7 @@ impl AppManifest {
             version,
             memory_bits,
             caps,
+            libs: libs.unwrap_or_default(),
             icon,
             description: description.unwrap_or_default(),
             categories: categories.unwrap_or_default(),
@@ -664,6 +691,18 @@ impl AppManifest {
             out.push('"');
         }
         out.push_str("]\n");
+        if !self.libs.is_empty() {
+            out.push_str("libs = [");
+            for (i, lib) in self.libs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('"');
+                out.push_str(&escape_toml(lib));
+                out.push('"');
+            }
+            out.push_str("]\n");
+        }
         if let Some(ref ic) = self.icon {
             out.push_str(&format!("icon = \"{}\"\n", escape_toml(ic)));
         }
@@ -1187,5 +1226,21 @@ caps = ["ui", "notify", "picker", "session:launch"]
         assert_eq!(AppManifest::parse(builtin_toml), Err(AppManifestError::ForbiddenCap(String::from("net:control"))));
         let b = AppManifest::parse_with_policy(builtin_toml, true).expect("builtin allows net:control");
         assert!(b.has_cap(&AppCap::NetControl));
+    }
+
+    #[test]
+    fn manifest_libs_round_trip_and_rejects_traversal() {
+        let toml =
+            "id = \"viewer\"\nname = \"Viewer\"\nversion = \"1.0\"\nbin = \"bin/viewer\"\nlibs = [\"silica-runtime\", \"silica-gpu\"]\n";
+        let m = AppManifest::parse(toml).expect("valid libs parses");
+        assert_eq!(m.libs, ["silica-runtime", "silica-gpu"]);
+        let round = AppManifest::parse(&m.to_toml()).expect("libs round-trips");
+        assert_eq!(round, m);
+
+        let bad_traversal = "id = \"viewer\"\nname = \"Viewer\"\nversion = \"1.0\"\nbin = \"bin/viewer\"\nlibs = [\"../evil\"]\n";
+        assert_eq!(AppManifest::parse(bad_traversal), Err(AppManifestError::InvalidId));
+
+        let bad_slash = "id = \"viewer\"\nname = \"Viewer\"\nversion = \"1.0\"\nbin = \"bin/viewer\"\nlibs = [\"a/b\"]\n";
+        assert_eq!(AppManifest::parse(bad_slash), Err(AppManifestError::InvalidId));
     }
 }

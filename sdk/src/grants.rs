@@ -22,8 +22,8 @@ use alloc::vec::Vec;
 use silica_idl_rt::{CallError, TransportError};
 use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS};
 pub use silica_pkg::app::{
-    SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_NOTIFY, SLOT_PICKER,
-    SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
+    SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY,
+    SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_protocols::audio::mixer;
 use silica_protocols::fs::directory;

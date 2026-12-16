@@ -136,8 +136,9 @@ pub mod media {
     include!(concat!(env!("OUT_DIR"), "/silica_media_session.rs"));
 }
 
-/// `silica.pkg.Store`.
+/// `silica.pkg.Loader` and `silica.pkg.Store`.
 pub mod pkg {
+    include!(concat!(env!("OUT_DIR"), "/silica_pkg_loader.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_pkg_store.rs"));
 }
 

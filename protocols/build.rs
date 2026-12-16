@@ -33,6 +33,7 @@ fn main() {
         "fs/volumes.idl",
         "fs/seal.idl",
         "media/session.idl",
+        "pkg/loader.idl",
         "pkg/store.idl",
         "system/slots.idl",
     ]

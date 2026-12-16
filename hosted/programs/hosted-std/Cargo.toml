@@ -1,7 +1,6 @@
 # A program written for Rust's std and nothing else: it names no Silica
-# crate. os/tools/lib/build.sh builds it for the hosted target
-# (kernel/targets/<arch>-silica-hosted.json) against libsilica.a; the
-# hostedcheck service runs it under directory grants it then revokes.
+# crate. os/tools/lib/build.sh builds it natively for <arch>-unknown-silica;
+# the hostedcheck service runs it under directory grants it then revokes.
 [package]
 name = "hosted-std"
 version = "0.1.0"
@@ -12,5 +11,4 @@ publish = false
 [workspace]
 
 [profile.release]
-panic = "abort"
 opt-level = "s"
