@@ -104,9 +104,15 @@ pub const SLOT_FONTS: u64 = 15;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `certs:ro`
 /// (read-only `silica.fs.Directory` rooted at the signed OS `silica-certs` WebPKI CA bundle).
 pub const SLOT_CERTS: u64 = 16;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `audio:capture`
+/// (`silica.audio.Mixer:capture`, isolated microphone capture capability).
+pub const SLOT_AUDIO_CAPTURE: u64 = 17;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `camera:capture`
+/// (`silica.camera.Device`, isolated camera capture capability).
+pub const SLOT_CAMERA: u64 = 18;
 /// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
 /// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
-pub const SLOT_FIRST_DIR: u64 = 17;
+pub const SLOT_FIRST_DIR: u64 = 19;
 
 /// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +168,10 @@ pub enum AppCap {
     SessionObserve,
     /// `audio:play` -> `silica.audio.Mixer:play`.
     AudioPlay,
+    /// `audio:capture` -> `silica.audio.Mixer:capture` (microphone capture).
+    AudioCapture,
+    /// `camera:capture` -> `silica.camera.Device` (USB/hardware camera video capture).
+    Camera,
     /// `dir:<name>:r` or `dir:<name>:rw` -> sandboxed `silica.fs.Directory`
     /// rooted at `/apps/<id>/<name>` on the user data volume (never ambient root).
     Dir {
@@ -250,6 +260,8 @@ impl AppCap {
             "picker" => Ok(Self::Picker),
             "screencast" => Ok(Self::Screencast),
             "audio:play" => Ok(Self::AudioPlay),
+            "audio:capture" => Ok(Self::AudioCapture),
+            "camera:capture" => Ok(Self::Camera),
             "net:dns" => Ok(Self::NetDns),
             "net:tcp" => Ok(Self::NetTcp),
             "net:udp" => Ok(Self::NetUdp),
@@ -295,6 +307,8 @@ impl AppCap {
             Self::Ui => String::from("ui"),
             Self::SessionObserve => String::from("session:observe"),
             Self::AudioPlay => String::from("audio:play"),
+            Self::AudioCapture => String::from("audio:capture"),
+            Self::Camera => String::from("camera:capture"),
             Self::Dir { name, write } => {
                 if *write {
                     format!("dir:{name}:rw")
@@ -338,7 +352,9 @@ impl AppCap {
             Self::Picker => String::from("Choose files"),
             Self::Screencast => String::from("Screen sharing"),
             Self::AudioPlay => String::from("Audio playback"),
+            Self::AudioCapture => String::from("Microphone"),
             Self::AudioControl => String::from("Audio settings"),
+            Self::Camera => String::from("Camera"),
             Self::Dir { name, write: true } => format!("Folder {name} (read/write)"),
             Self::Dir { name, write: false } => format!("Folder {name} (read-only)"),
             Self::NetDns => String::from("DNS lookup"),
@@ -799,6 +815,8 @@ impl AppManifest {
             AppCap::Screencast => self.has_cap(&AppCap::Screencast).then_some(SLOT_PICKER),
             AppCap::AudioPlay => self.has_cap(&AppCap::AudioPlay).then_some(SLOT_AUDIO),
             AppCap::AudioControl => self.has_cap(&AppCap::AudioControl).then_some(SLOT_AUDIO),
+            AppCap::AudioCapture => self.has_cap(&AppCap::AudioCapture).then_some(SLOT_AUDIO_CAPTURE),
+            AppCap::Camera => self.has_cap(&AppCap::Camera).then_some(SLOT_CAMERA),
             AppCap::NetDns => self.has_cap(&AppCap::NetDns).then_some(SLOT_DNS),
             AppCap::NetTcp => self.has_cap(&AppCap::NetTcp).then_some(SLOT_TCP),
             AppCap::NetUdp => self.has_cap(&AppCap::NetUdp).then_some(SLOT_TCP),

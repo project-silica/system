@@ -22,10 +22,12 @@ use alloc::vec::Vec;
 use silica_idl_rt::{CallError, TransportError};
 use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS};
 pub use silica_pkg::app::{
-    SLOT_ACTIVATION, SLOT_AUDIO, SLOT_BUNDLE, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME,
-    SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
+    SLOT_ACTIVATION, SLOT_AUDIO, SLOT_AUDIO_CAPTURE, SLOT_BUNDLE, SLOT_CAMERA, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS,
+    SLOT_FIRST_DIR, SLOT_FONTS, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP,
+    SLOT_VOLUMES,
 };
 use silica_protocols::audio::mixer;
+use silica_protocols::camera::device as camera_dev;
 use silica_protocols::fs::directory;
 use silica_protocols::net::{dns, tcp};
 use silica_protocols::session::{manager as session_mgr, picker};
@@ -51,6 +53,8 @@ pub struct Grants {
     compositor: Option<Cap>,
     session: Option<Cap>,
     audio: Option<Cap>,
+    audio_capture: Option<Cap>,
+    camera: Option<Cap>,
     dns: Option<Cap>,
     tcp: Option<Cap>,
     bundle: Option<Cap>,
@@ -88,6 +92,8 @@ impl Grants {
             || manifest.has_cap(&AppCap::SessionLaunch))
         .then_some(slot_cap(SLOT_SESSION));
         let audio = (manifest.has_cap(&AppCap::AudioPlay) || manifest.has_cap(&AppCap::AudioControl)).then_some(slot_cap(SLOT_AUDIO));
+        let audio_capture = manifest.has_cap(&AppCap::AudioCapture).then_some(slot_cap(SLOT_AUDIO_CAPTURE));
+        let camera = manifest.has_cap(&AppCap::Camera).then_some(slot_cap(SLOT_CAMERA));
         let dns = manifest.has_cap(&AppCap::NetDns).then_some(slot_cap(SLOT_DNS));
         let tcp = (manifest.has_cap(&AppCap::NetTcp)
             || manifest.has_cap(&AppCap::NetUdp)
@@ -105,7 +111,7 @@ impl Grants {
         for (i, (name, _write)) in manifest.dir_caps().enumerate() {
             dirs.push((String::from(name), Some(slot_cap(SLOT_FIRST_DIR + i as u64))));
         }
-        Self { compositor, session, audio, dns, tcp, bundle, fonts, certs, notify, picker, activation, dirs }
+        Self { compositor, session, audio, audio_capture, camera, dns, tcp, bundle, fonts, certs, notify, picker, activation, dirs }
     }
 
     fn discover(max_dirs: usize, dir_names_opt: Option<&str>) -> Self {
@@ -116,6 +122,8 @@ impl Grants {
         let compositor = probe(SLOT_COMPOSITOR);
         let session = probe(SLOT_SESSION);
         let audio = probe(SLOT_AUDIO);
+        let audio_capture = probe(SLOT_AUDIO_CAPTURE);
+        let camera = probe(SLOT_CAMERA);
         let dns = probe(SLOT_DNS);
         let tcp = probe(SLOT_TCP);
         let bundle = probe(SLOT_BUNDLE);
@@ -129,10 +137,18 @@ impl Grants {
         if let Some(names) = dir_names_opt
             && !names.is_empty()
         {
-            for (i, name) in names.split(',').take(MAX_DIR_GRANTS).enumerate() {
-                if !name.is_empty() {
-                    dirs.push((String::from(name), probe(SLOT_FIRST_DIR + i as u64)));
+            for (i, item) in names.split(',').take(MAX_DIR_GRANTS).enumerate() {
+                if item.is_empty() {
+                    continue;
                 }
+                let (name, offset) = match item.split_once(':') {
+                    Some((n, s)) if !n.is_empty() => match s.parse::<u64>() {
+                        Ok(slot) => (n, slot),
+                        Err(_) => (item, SLOT_FIRST_DIR + i as u64),
+                    },
+                    _ => (item, SLOT_FIRST_DIR + i as u64),
+                };
+                dirs.push((String::from(name), probe(offset)));
             }
         } else {
             for i in 0..max_dirs {
@@ -142,7 +158,7 @@ impl Grants {
             }
         }
 
-        Self { compositor, session, audio, dns, tcp, bundle, fonts, certs, notify, picker, activation, dirs }
+        Self { compositor, session, audio, audio_capture, camera, dns, tcp, bundle, fonts, certs, notify, picker, activation, dirs }
     }
 
     /// Capability slot for `silica.ui.Compositor:surface` (`ui`), if granted.
@@ -158,6 +174,16 @@ impl Grants {
     /// Capability slot for `silica.audio.Mixer:play` (`audio:play`), if granted.
     pub const fn audio(&self) -> Option<Cap> {
         self.audio
+    }
+
+    /// Capability slot for `silica.audio.Mixer:capture` (`audio:capture`), if granted.
+    pub const fn audio_capture(&self) -> Option<Cap> {
+        self.audio_capture
+    }
+
+    /// Capability slot for `silica.camera.Device` (`camera:capture`), if granted.
+    pub const fn camera(&self) -> Option<Cap> {
+        self.camera
     }
 
     /// Capability slot for `silica.net.Dns:lookup` (`net:dns`), if granted.
@@ -234,6 +260,16 @@ impl Grants {
     /// Wrap the `audio:play` capability in a typed `silica.audio.Mixer` client.
     pub fn audio_client(&self) -> Option<mixer::Client<Channel, Handle>> {
         self.audio.map(|cap| mixer::Client::from(Channel::new(cap)))
+    }
+
+    /// Wrap the `audio:capture` capability in a typed `silica.audio.Mixer` client.
+    pub fn audio_capture_client(&self) -> Option<mixer::Client<Channel, Handle>> {
+        self.audio_capture.map(|cap| mixer::Client::from(Channel::new(cap)))
+    }
+
+    /// Wrap the `camera:capture` capability in a typed `silica.camera.Device` client.
+    pub fn camera_client(&self) -> Option<camera_dev::Client<Channel, Handle>> {
+        self.camera.map(|cap| camera_dev::Client::from(Channel::new(cap)))
     }
 
     /// Wrap the `net:dns` capability in a typed `silica.net.Dns` client.

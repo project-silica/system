@@ -59,17 +59,27 @@ pub struct AudioOutput {
     pub active: bool,
 }
 
+/// Audio capture input device summary mirrored from `silica.audio.Mixer::list_inputs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioInput {
+    pub id: u32,
+    pub name: String,
+    pub active: bool,
+}
+
 /// Live audio mixer snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioSnapshot {
     pub volume_pct: u32,
     pub muted: bool,
+    pub input_muted: bool,
     pub outputs: Vec<AudioOutput>,
+    pub inputs: Vec<AudioInput>,
 }
 
 impl Default for AudioSnapshot {
     fn default() -> Self {
-        Self { volume_pct: 65, muted: false, outputs: Vec::new() }
+        Self { volume_pct: 65, muted: false, input_muted: false, outputs: Vec::new(), inputs: Vec::new() }
     }
 }
 
@@ -205,6 +215,8 @@ pub enum ShellCommand {
     SetDnd(bool),
     SetVolume(u32, bool),
     SelectAudioOutput(u32),
+    SelectAudioInput(u32),
+    SetInputMute(bool),
     RevokeGrant(u64),
     DismissNotif(u64),
     RespondNotif(u64, u32),
@@ -533,6 +545,36 @@ impl ShellModel {
     /// Whether any active capability grant represents a live user-consented Screen Sharing stream.
     pub fn has_active_screencast(&self) -> bool {
         self.grants.iter().any(|g| g.scope_label.starts_with("Screen sharing:"))
+    }
+
+    /// Whether any active capability grant represents a live Microphone capture grant.
+    pub fn has_active_microphone(&self) -> bool {
+        self.grants.iter().any(|g| g.scope_label == "Microphone")
+    }
+
+    /// Whether any active capability grant represents a live Camera capture grant.
+    pub fn has_active_camera(&self) -> bool {
+        self.grants.iter().any(|g| g.scope_label == "Camera")
+    }
+
+    /// Whether any live privacy-sensitive media capture (screen, mic, or camera) is active.
+    pub fn has_active_media_capture(&self) -> bool {
+        self.has_active_screencast() || self.has_active_microphone() || self.has_active_camera()
+    }
+
+    /// Human-readable summary of active media capture grants for the Dock indicator.
+    pub fn active_media_capture_summary(&self) -> String {
+        let mut parts: Vec<&'static str> = Vec::new();
+        if self.has_active_screencast() {
+            parts.push("Screen sharing");
+        }
+        if self.has_active_microphone() {
+            parts.push("Microphone");
+        }
+        if self.has_active_camera() {
+            parts.push("Camera");
+        }
+        parts.join(" + ")
     }
 
     pub fn is_pinned(&self, app_id: &str) -> bool {

@@ -286,12 +286,21 @@ fn child_driver_name(name: &str) -> &'static str {
         "usbblk" => "usbblk",
         "usbaudio" => "usbaudio",
         "usbnet" => "usbnet",
+        "uvc" => "uvc",
         _ => "usb-device",
     }
 }
 
 fn may_publish_class(class: manager::Class) -> bool {
-    matches!(class, manager::Class::Input | manager::Class::Block | manager::Class::Audio | manager::Class::Network | manager::Class::Port)
+    matches!(
+        class,
+        manager::Class::Input
+            | manager::Class::Block
+            | manager::Class::Audio
+            | manager::Class::Camera
+            | manager::Class::Network
+            | manager::Class::Port
+    )
 }
 
 /// The machine's TPM 2.0: a device the firmware's tables describe, with
@@ -339,6 +348,7 @@ fn scope_of(class: manager::Class) -> u64 {
         manager::Class::Tpm => scope::DEVICE_TPM,
         manager::Class::Audio => scope::DEVICE_AUDIO,
         manager::Class::Usb => scope::DEVICE_BUS,
+        manager::Class::Camera => scope::DEVICE_CAMERA,
         _ => 0,
     }
 }

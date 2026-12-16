@@ -19,8 +19,13 @@ use silica_driver::inject::{self, Fault};
 use silica_driver::irq::{Interrupt, Signals};
 use silica_driver::pci::MSI_SIGNAL;
 use silica_driver::{Device, DeviceError, grant, granted};
-use silica_idl_rt::CapList;
+use silica_idl_rt::{Array, CapList, Header, ReplyBuf, Status, refusal, status_reply};
 use silica_input::{Event, RING_RECORDS};
+use silica_protocols::camera::device::{
+    self as camera, CloseStreamReply, DelegateReply as CamDelegateReply, Error as CamError, InfoReply as CamInfoReply,
+    InfoRequest as CamInfoRequest, ModesReply, ModesRequest, NextFrameReply, OpenStreamReply as CamOpenStreamReply,
+    StartReply as CamStartReply, StopReply as CamStopReply,
+};
 use silica_protocols::device::manager;
 use silica_protocols::input::device::{self as input, ConnectReply, DescribeReply, Error as InputError, Kind};
 use silica_rt::ipc::{Channel, Events, Handle, free_slot, release_slot, serve_events};
@@ -29,6 +34,10 @@ use silica_rt::mmio::Mmio;
 use silica_rt::ring::Producer;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
+use uvc::{
+    CameraCore, DELEGATED_BADGE_BIT as UVC_DELEGATED_BIT, MAX_CAMERA_RING_BITS, MIN_CAMERA_RING_BITS, PacketOutcome, UvcDescriptor,
+    UvcProbeCommit, VS_COMMIT_CONTROL, VS_PROBE_CONTROL, delegated_badge as uvc_delegated_badge,
+};
 use xhci::hid::{BadgeRouter, HidDecoder, HidKind, HidMap, parse_report_descriptor};
 use xhci::regs::*;
 use xhci::trb::*;
@@ -38,6 +47,19 @@ silica_rt::main!(main);
 
 /// Signal bit for MSI-X vector 0 (bit 1 is `pci::MSI_SIGNAL`).
 const XHCI_IRQ: u64 = 1 << 2;
+/// Kernel `CapNotice` signal bit for revoked delegated camera grants or client video rings.
+const SIG_CAMERA_GRANT_REVOKED: u64 = 1 << 3;
+/// Badge bit distinguishing `silica.camera.Device` endpoints from HID `silica.input.Device` badges.
+const BADGE_CAMERA_BIT: u64 = 1 << 62;
+
+/// Isochronous IN DMA layout per UVC camera (64 KiB = `2^16` B):
+/// - `0x0000..0x0400`: 64-TRB Isoch IN Transfer Ring (`64 * 16 = 1024 B`).
+/// - `0x0400..0xC400`: 16 x 3072 B isochronous packet buffers (`49152 B`).
+const ISOCH_DMA_BITS: u8 = 16;
+const ISOCH_RING_TRBS: usize = 64;
+const ISOCH_BUF_OFF: usize = 0x0400;
+const ISOCH_BUF_SLOTS: usize = 16;
+const ISOCH_SLOT_BYTES: usize = 3072;
 
 const MAX_ACTIVE_DEVICES: usize = 16;
 const MAX_CONSECUTIVE_EP_ERRORS: u8 = 8;
@@ -118,6 +140,26 @@ fn derive_ep_cap(from: Cap, badge: u64) -> Option<Handle> {
     } else {
         release_slot(slot);
         None
+    }
+}
+
+fn watch_camera_cap(watched: Cap, listen: Cap) -> Option<Handle> {
+    let slot = free_slot()?;
+    let notice = Handle::new(Cap(slot));
+    if sys::cap_notice(watched, listen, notice.cap(), SIG_CAMERA_GRANT_REVOKED).is_err() {
+        return None;
+    }
+    Some(notice)
+}
+
+fn zero_lent_ring(mapped: &mem::Lent, bytes: usize) {
+    let region = mapped.region();
+    let zeros = [0u8; 4096];
+    let mut off = 0usize;
+    while off < bytes {
+        let chunk = (bytes - off).min(zeros.len());
+        region.write_bytes(off, &zeros[..chunk]);
+        off += chunk;
     }
 }
 
@@ -360,6 +402,49 @@ struct HubState {
     mtt: bool,
 }
 
+struct CameraDelegationWatch {
+    id: u32,
+    watch: Handle,
+    _notice: Option<Handle>,
+}
+
+impl CameraDelegationWatch {
+    fn is_alive(&self) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, self.watch.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification)
+    }
+}
+
+struct CameraRingConn {
+    ring_cap: Handle,
+    _ring_notice: Option<Handle>,
+    ready_cap: Handle,
+    mapped: mem::Lent,
+    ring_bytes: usize,
+}
+
+impl CameraRingConn {
+    fn is_alive(&self) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, self.ring_cap.cap().0), Ok(Some(s)) if s.ty == ObjectType::Frame)
+    }
+}
+
+/// Active USB Video Class (UVC) camera state owned by one USB device slot.
+struct ActiveCamera {
+    cam_id: u16,
+    core: CameraCore,
+    published_id: Option<u32>,
+    ep_cap: Option<Handle>,
+    isoch_dma: DmaMemory,
+    isoch_ring: ProducerRing,
+    isoch_dci: Option<u8>,
+    isoch_trb_buf: [u8; ISOCH_RING_TRBS],
+    isoch_pkt_bytes: u32,
+    isoch_bw_cost: u32,
+    ring_conn: Option<CameraRingConn>,
+    delegations: Vec<CameraDelegationWatch>,
+    frame_scratch: Vec<u8>,
+}
+
 struct UsbDevice {
     slot_id: u8,
     topo: DeviceTopology,
@@ -368,6 +453,7 @@ struct UsbDevice {
     ep0_ring: ProducerRing,
     hids: [Option<ActiveHid>; MAX_HID_INTERFACES],
     hub: Option<HubState>,
+    camera: Option<ActiveCamera>,
 }
 
 struct Xhci {
@@ -394,6 +480,8 @@ struct Xhci {
     hid_endpoint: OwnedObject,
     bus: manager::Client<Channel, Handle>,
     router: BadgeRouter,
+    bw: PeriodicBandwidthTracker,
+    next_cam_id: u16,
 }
 
 impl Xhci {
@@ -546,6 +634,13 @@ impl Xhci {
         Ok(take)
     }
 
+    fn control_write(&mut self, dev_idx: usize, setup: [u8; 8], data: &[u8]) -> Result<usize, DeviceError> {
+        let len = data.len().min(self.ctrl_buf.len());
+        self.ctrl_buf.shared().write_bytes(0, &data[..len]);
+        dma::write_barrier();
+        self.control_transfer(dev_idx, setup, false, len as u16)
+    }
+
     fn control_no_data(&mut self, dev_idx: usize, setup: [u8; 8]) -> Result<(), DeviceError> {
         self.control_transfer(dev_idx, setup, false, 0).map(|_| ())
     }
@@ -615,6 +710,60 @@ impl Xhci {
                 } else if matches!(cc, CC_STALL | CC_USB_TRANSACTION_ERROR | CC_BABBLE) {
                     hub.ep.needs_recovery = Some(cc == CC_STALL);
                     self.pending_ep_work = true;
+                }
+            }
+            return;
+        }
+
+        // 1b. UVC Camera Isochronous IN Endpoint.
+        if let Some(cam) = &mut self.devices[dev_idx].camera
+            && cam.isoch_dci == Some(dci)
+        {
+            if let Some(ti) = trb_index_in_ring(trb_ptr, cam.isoch_ring.base_addr, ISOCH_RING_TRBS) {
+                let bs = cam.isoch_trb_buf[ti] as usize;
+                let pkt_len = cam.isoch_pkt_bytes as usize;
+                let n = if cc == CC_SUCCESS || cc == CC_SHORT_PACKET {
+                    pkt_len.saturating_sub(residual as usize).min(ISOCH_SLOT_BYTES)
+                } else {
+                    0
+                };
+                if n > 0
+                    && bs < ISOCH_BUF_SLOTS
+                    && let Some(stream) = cam.core.stream.as_mut()
+                    && stream.running
+                {
+                    let isoch_mem = cam.isoch_dma.shared();
+                    let mut pkt = [0u8; ISOCH_SLOT_BYTES];
+                    dma::read_barrier();
+                    isoch_mem.read_bytes(ISOCH_BUF_OFF + bs * ISOCH_SLOT_BYTES, &mut pkt[..n]);
+                    let slot_bytes = stream.slot_bytes as usize;
+                    if cam.frame_scratch.len() < slot_bytes {
+                        cam.frame_scratch.resize(slot_bytes, 0);
+                    }
+                    if let PacketOutcome::FrameReady { bytes, seq } =
+                        stream.reassembler.push_packet(&pkt[..n], &mut cam.frame_scratch[..slot_bytes])
+                    {
+                        let now_ns = silica_rt::clock().now();
+                        if let Some((slot_idx, _meta)) = cam.core.publish_frame(bytes, seq, now_ns)
+                            && let Some(conn) = &cam.ring_conn
+                        {
+                            let dst_off = (slot_idx as usize).saturating_mul(slot_bytes);
+                            let copy_len = (bytes as usize).min(slot_bytes);
+                            if dst_off.checked_add(copy_len).is_some_and(|e| e <= conn.ring_bytes) {
+                                conn.mapped.region().write_bytes(dst_off, &cam.frame_scratch[..copy_len]);
+                                let _ = sys::signal(conn.ready_cap.cap());
+                            }
+                        }
+                    }
+                }
+                // Re-arm Isoch IN TRB cleanly while stream is still running.
+                if cam.core.stream.as_ref().is_some_and(|s| s.running) && bs < ISOCH_BUF_SLOTS {
+                    let isoch_mem = cam.isoch_dma.shared();
+                    let buf_addr = cam.isoch_dma.device_address() + (ISOCH_BUF_OFF + bs * ISOCH_SLOT_BYTES) as u64;
+                    let trb = Trb::isoch(buf_addr, cam.isoch_pkt_bytes, 0, 0, true, true, None);
+                    let enq = push_ring_trb(&mut cam.isoch_ring, &isoch_mem, 0, trb);
+                    cam.isoch_trb_buf[enq.index] = bs as u8;
+                    self.ring_doorbell(slot_id, dci);
                 }
             }
             return;
@@ -970,10 +1119,14 @@ impl Xhci {
             ep0_ring: ProducerRing::new(dev_base + OFF_EP0_RING as u64, EP0_RING_TRBS),
             hids: [const { None }; MAX_HID_INTERFACES],
             hub: None,
+            camera: None,
         });
 
         let res = self.configure_device(dev_idx);
-        let kept = res.is_ok() && (self.devices[dev_idx].hids.iter().any(Option::is_some) || self.devices[dev_idx].hub.is_some());
+        let kept = res.is_ok()
+            && (self.devices[dev_idx].hids.iter().any(Option::is_some)
+                || self.devices[dev_idx].hub.is_some()
+                || self.devices[dev_idx].camera.is_some());
         if !kept {
             self.teardown_device_at(dev_idx);
             return res;
@@ -1043,7 +1196,8 @@ impl Xhci {
         let cfg = ConfigSummary::parse(&cfg_buf[..ncfg]).ok_or(DeviceError::Protocol("unparseable USB Config"))?;
 
         let is_hub = (dev_desc.dev_class == CLASS_HUB || cfg.is_hub) && topo.hub_depth < MAX_HUB_DEPTH;
-        if cfg.hid_count == 0 && !is_hub {
+        let uvc_desc = if cfg.has_video { UvcDescriptor::parse(&cfg_buf[..ncfg]) } else { None };
+        if cfg.hid_count == 0 && !is_hub && uvc_desc.is_none() {
             return Ok(());
         }
 
@@ -1066,10 +1220,290 @@ impl Xhci {
                 "xhci: port {} route {:#x} slot {slot_id} ({:04x}:{:04x}) '{label}' ({nh} HID)",
                 topo.root_port, topo.route_string, dev_desc.vendor_id, dev_desc.product_id
             );
-        } else if is_hub {
+        }
+        if let Some(uvc) = uvc_desc {
+            self.setup_uvc_camera(dev_idx, &dev_desc, &name_buf[..name_len], uvc)?;
+        } else if is_hub && cfg.hid_count == 0 {
             self.setup_hub_device(dev_idx, &dev_desc, &cfg)?;
         }
         Ok(())
+    }
+
+    fn setup_uvc_camera(
+        &mut self,
+        dev_idx: usize,
+        dev_desc: &DeviceDescriptor,
+        product_name: &[u8],
+        uvc: UvcDescriptor,
+    ) -> Result<(), DeviceError> {
+        let isoch_dma = self.dma.memory(ISOCH_DMA_BITS, true)?;
+        zero_range(&isoch_dma.shared(), 0, isoch_dma.len());
+        let isoch_ring = ProducerRing::new(isoch_dma.device_address(), ISOCH_RING_TRBS);
+        let label = core::str::from_utf8(product_name).ok().filter(|s| !s.is_empty()).unwrap_or("USB Camera");
+        let cam_id = self.next_cam_id;
+        self.next_cam_id = self.next_cam_id.wrapping_add(1).max(1);
+        let root_badge = BADGE_CAMERA_BIT | u64::from(cam_id);
+        let modes_len = uvc.modes.len();
+        let vs_iface = uvc.vs_iface;
+        let core = CameraCore::new(String::from(label), dev_desc.vendor_id, dev_desc.product_id, uvc);
+
+        // Select idle alt 0 on VideoStreaming interface until a client calls `start`.
+        let _ = self.control_no_data(dev_idx, setup_set_interface(vs_iface, 0));
+
+        let mut published_id = None;
+        let mut ep_cap = None;
+        if let Some(root_cap) = derive_ep_cap(self.hid_endpoint.cap(), root_badge)
+            && let Some(pub_cap) = derive_ep_cap(root_cap.cap(), 0)
+        {
+            match self.bus.publish(manager::Class::Camera, "uvc", pub_cap) {
+                Ok(rep) => {
+                    println!("xhci: published uvc camera '{label}' ({modes_len} modes) as {:#x}", rep.id);
+                    published_id = Some(rep.id);
+                    ep_cap = Some(root_cap);
+                }
+                Err(e) => println!("xhci: publish uvc camera failed: {e:?}"),
+            }
+        }
+
+        self.devices[dev_idx].camera = Some(ActiveCamera {
+            cam_id,
+            core,
+            published_id,
+            ep_cap,
+            isoch_dma,
+            isoch_ring,
+            isoch_dci: None,
+            isoch_trb_buf: [0; ISOCH_RING_TRBS],
+            isoch_pkt_bytes: 0,
+            isoch_bw_cost: 0,
+            ring_conn: None,
+            delegations: Vec::new(),
+            frame_scratch: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn start_camera_isoch(&mut self, dev_idx: usize) -> Result<(), CamError> {
+        let slot_id = self.devices[dev_idx].slot_id;
+        let speed = self.devices[dev_idx].speed;
+        let dma_idx = self.devices[dev_idx].dma_idx;
+        let (vs_iface, mode) =
+            match self.devices[dev_idx].camera.as_ref().and_then(|c| c.core.stream.as_ref().map(|s| (c.core.desc.vs_iface, s.mode))) {
+                Some(v) => v,
+                None => return Err(CamError::NotOpen),
+            };
+
+        // 1. UVC 1.1 Probe (SET_CUR + GET_CUR) & Commit (SET_CUR) negotiation.
+        let mut probe = UvcProbeCommit::for_mode(&mode);
+        let probe_bytes = probe.encode();
+        let _ = self.control_write(dev_idx, UvcProbeCommit::setup_packet(vs_iface, VS_PROBE_CONTROL, false), &probe_bytes);
+        let mut resp = [0u8; UvcProbeCommit::LEN_UVC_1_1];
+        if let Ok(got) = self.control_read(dev_idx, UvcProbeCommit::setup_packet(vs_iface, VS_PROBE_CONTROL, true), &mut resp)
+            && let Some(parsed) = UvcProbeCommit::parse(&resp[..got])
+        {
+            probe = parsed;
+        }
+        let commit_bytes = probe.encode();
+        let _ = self.control_write(dev_idx, UvcProbeCommit::setup_packet(vs_iface, VS_COMMIT_CONTROL, false), &commit_bytes);
+
+        // 2. Choose lowest-bandwidth alt setting satisfying negotiated payload size.
+        let req_payload = probe.max_payload_transfer_size.clamp(64, ISOCH_SLOT_BYTES as u32);
+        let alt = self.devices[dev_idx]
+            .camera
+            .as_ref()
+            .and_then(|c| c.core.desc.select_alt_for_bandwidth(req_payload))
+            .ok_or(CamError::Hardware)?;
+        let dci = endpoint_dci(alt.ep_addr).filter(|&d| d > 1).ok_or(CamError::Hardware)?;
+        let iv = xhci_isoch_interval(speed, alt.interval);
+
+        // 3. Reserve periodic USB microframe bandwidth before committing HW alt setting.
+        let bw_cost = self.bw.try_reserve(speed, alt.bytes_per_interval, iv).ok_or(CamError::Busy)?;
+
+        // 4. Issue USB SET_INTERFACE(vs_iface, alt.alt_setting).
+        if self.control_no_data(dev_idx, setup_set_interface(vs_iface, alt.alt_setting)).is_err() {
+            self.bw.release(bw_cost);
+            return Err(CamError::Hardware);
+        }
+
+        // 5. Configure Isochronous IN Endpoint Context (`CErr = 0`) on xHC.
+        let ctx_size = self.caps.ctx_size();
+        let (in_mem, slot_in) = self.prep_input_from_slot(dma_idx);
+        let ring_base = {
+            let Some(cam) = self.devices[dev_idx].camera.as_mut() else {
+                self.bw.release(bw_cost);
+                return Err(CamError::Hardware);
+            };
+            zero_range(&cam.isoch_dma.shared(), 0, ISOCH_RING_TRBS * 16);
+            cam.isoch_ring.reset();
+            cam.isoch_ring.base_addr
+        };
+        let ep_ctx = encode_ep_ctx(
+            EP_TYPE_ISOCH_IN,
+            alt.max_packet_size.clamp(1, 1024),
+            alt.max_burst,
+            iv,
+            ring_base,
+            true,
+            alt.bytes_per_interval.min(u32::from(u16::MAX)) as u16,
+        );
+        write_words(&in_mem, input_ctx_offset(ctx_size, dci), &ep_ctx);
+        let cur_entries = (in_mem.read32(slot_in) >> 27) & 0x1F;
+        let max_dci = cur_entries.max(u32::from(dci));
+        in_mem.write32(slot_in, (in_mem.read32(slot_in) & !(0x1F << 27)) | (max_dci << 27));
+        if self.configure_ep(slot_id, &in_mem, (1 << 0) | (1u32 << dci), "Configure UVC Isoch EP").is_err() {
+            let _ = self.control_no_data(dev_idx, setup_set_interface(vs_iface, 0));
+            self.bw.release(bw_cost);
+            return Err(CamError::Hardware);
+        }
+
+        // 6. Arm 16 Isochronous IN TRBs and ring the endpoint doorbell.
+        let pkt_bytes = alt.bytes_per_interval.clamp(64, ISOCH_SLOT_BYTES as u32);
+        if let Some(cam) = self.devices[dev_idx].camera.as_mut() {
+            cam.isoch_dci = Some(dci);
+            cam.isoch_pkt_bytes = pkt_bytes;
+            cam.isoch_bw_cost = bw_cost;
+            let isoch_mem = cam.isoch_dma.shared();
+            let base = cam.isoch_dma.device_address();
+            for bs in 0..ISOCH_BUF_SLOTS {
+                let buf_addr = base + (ISOCH_BUF_OFF + bs * ISOCH_SLOT_BYTES) as u64;
+                let trb = Trb::isoch(buf_addr, pkt_bytes, 0, 0, true, true, None);
+                let enq = push_ring_trb(&mut cam.isoch_ring, &isoch_mem, 0, trb);
+                cam.isoch_trb_buf[enq.index] = bs as u8;
+            }
+        }
+        self.ring_doorbell(slot_id, dci);
+        Ok(())
+    }
+
+    fn stop_camera_isoch(&mut self, dev_idx: usize, drop_ring: bool) {
+        let slot_id = self.devices[dev_idx].slot_id;
+        let dma_idx = self.devices[dev_idx].dma_idx;
+        let (vs_iface, dci_opt, bw_cost) = match self.devices[dev_idx].camera.as_mut() {
+            Some(cam) => {
+                let dci = cam.isoch_dci.take();
+                let cost = core::mem::take(&mut cam.isoch_bw_cost);
+                cam.frame_scratch.fill(0);
+                if let Some(conn) = &cam.ring_conn {
+                    zero_lent_ring(&conn.mapped, conn.ring_bytes);
+                }
+                if drop_ring {
+                    cam.ring_conn = None;
+                }
+                (cam.core.desc.vs_iface, dci, cost)
+            }
+            None => return,
+        };
+        if bw_cost > 0 {
+            self.bw.release(bw_cost);
+        }
+        if let Some(dci) = dci_opt {
+            let _ = self.control_no_data(dev_idx, setup_set_interface(vs_iface, 0));
+            let (in_mem, _) = self.prep_input_from_slot(dma_idx);
+            in_mem.write32(0, 1u32 << dci); // Drop Isoch EP cleanly.
+            let _ = self.configure_ep(slot_id, &in_mem, 1 << 0, "Drop UVC Isoch EP");
+        }
+    }
+
+    fn reap_revoked_cameras(&mut self) {
+        for dev_idx in 0..self.devices.len() {
+            let mut needs_stop = false;
+            let mut drop_ring = false;
+            if let Some(cam) = self.devices[dev_idx].camera.as_mut() {
+                let mut i = 0;
+                while i < cam.delegations.len() {
+                    if !cam.delegations[i].is_alive() {
+                        let rem = cam.delegations.remove(i);
+                        if cam.core.revoke_delegation(rem.id) {
+                            needs_stop = true;
+                            drop_ring = true;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if let Some(conn) = &cam.ring_conn
+                    && !conn.is_alive()
+                {
+                    cam.core.stream = None;
+                    needs_stop = true;
+                    drop_ring = true;
+                }
+            }
+            if needs_stop {
+                self.stop_camera_isoch(dev_idx, drop_ring);
+            }
+        }
+    }
+
+    fn quiesce_camera(&mut self, dev_idx: usize) {
+        self.stop_camera_isoch(dev_idx, true);
+        if let Some(cam) = self.devices[dev_idx].camera.as_mut() {
+            if let Some(id) = cam.published_id.take() {
+                let _ = self.bus.unpublish(id);
+                println!("xhci: unpublished uvc camera ({id:#x})");
+            }
+            if let Some(cap) = cam.ep_cap.take() {
+                let _ = cap.revoke();
+            }
+            cam.core.stream = None;
+            cam.delegations.clear();
+        }
+    }
+
+    fn camera_dev_idx_for_badge(&self, badge: u64) -> Option<usize> {
+        let cam_id = if badge & UVC_DELEGATED_BIT != 0 { ((badge >> 32) & 0xFFFF) as u16 } else { (badge & 0xFFFF) as u16 };
+        self.devices.iter().position(|d| d.camera.as_ref().is_some_and(|c| c.cam_id == cam_id))
+    }
+
+    fn handle_camera_call(
+        &mut self,
+        badge: u64,
+        req: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn ReplyBuf,
+        rcaps: &mut CapList<Handle>,
+    ) -> usize {
+        self.reap_revoked_cameras();
+        let Some(dev_idx) = self.camera_dev_idx_for_badge(badge) else {
+            let ord = Header::decode(req).map_or(0, |h| h.ordinal);
+            return status_reply(reply.buf(), rcaps, ord, camera::VERSION, Status::PermissionDenied);
+        };
+        let is_live = self.devices[dev_idx].camera.as_ref().is_some_and(|c| c.core.is_caller_live(badge));
+        if !is_live {
+            let ord = Header::decode(req).map_or(0, |h| h.ordinal);
+            return status_reply(reply.buf(), rcaps, ord, camera::VERSION, Status::PermissionDenied);
+        }
+        if let Ok(h) = Header::decode(req)
+            && !h.reply
+        {
+            if h.ordinal == CamInfoRequest::ORDINAL {
+                if let Err(e) = CamInfoRequest::decode_message(req, caps) {
+                    return status_reply(reply.buf(), rcaps, CamInfoRequest::ORDINAL, camera::VERSION, refusal(e));
+                }
+                let Some(cam) = self.devices[dev_idx].camera.as_ref() else {
+                    return status_reply(reply.buf(), rcaps, CamInfoRequest::ORDINAL, camera::VERSION, Status::PermissionDenied);
+                };
+                let rep = CamInfoReply { name: cam.core.name.as_str(), vendor_id: cam.core.vendor_id, product_id: cam.core.product_id };
+                return rep
+                    .encode_message(reply.buf(), rcaps)
+                    .unwrap_or_else(|_| status_reply(reply.buf(), rcaps, CamInfoRequest::ORDINAL, camera::VERSION, Status::ReplyTooLarge));
+            }
+            if h.ordinal == ModesRequest::ORDINAL {
+                if let Err(e) = ModesRequest::decode_message(req, caps) {
+                    return status_reply(reply.buf(), rcaps, ModesRequest::ORDINAL, camera::VERSION, refusal(e));
+                }
+                let Some(cam) = self.devices[dev_idx].camera.as_ref() else {
+                    return status_reply(reply.buf(), rcaps, ModesRequest::ORDINAL, camera::VERSION, Status::PermissionDenied);
+                };
+                let list: Vec<camera::Mode> = cam.core.desc.modes.iter().map(|m| m.to_proto()).collect();
+                let rep = ModesReply { modes: Array::new(&list) };
+                return rep
+                    .encode_message(reply.buf(), rcaps)
+                    .unwrap_or_else(|_| status_reply(reply.buf(), rcaps, ModesRequest::ORDINAL, camera::VERSION, Status::ReplyTooLarge));
+            }
+        }
+        let mut rpc = CameraRpc { host: self, dev_idx, badge };
+        camera::dispatch(&mut rpc, req, caps, reply, rcaps)
     }
 
     fn configure_ep(&mut self, slot_id: u8, in_mem: &Mmio, add_flags: u32, what: &'static str) -> Result<(), DeviceError> {
@@ -1407,6 +1841,7 @@ impl Xhci {
         for hid_pos in 0..MAX_HID_INTERFACES {
             self.quiesce_hid(dev_idx, hid_pos);
         }
+        self.quiesce_camera(dev_idx);
     }
 
     /// Recursively tear down `root_slot` and any downstream devices attached through it.
@@ -1472,6 +1907,122 @@ impl input::Server<Handle> for DeviceRpc<'_> {
     }
 }
 
+struct CameraRpc<'a> {
+    host: &'a mut Xhci,
+    dev_idx: usize,
+    badge: u64,
+}
+
+impl camera::Server<Handle> for CameraRpc<'_> {
+    fn info<'a>(&'a mut self) -> CamInfoReply<'a> {
+        CamInfoReply { name: "", vendor_id: 0, product_id: 0 }
+    }
+
+    fn modes<'a>(&'a mut self) -> ModesReply<'a> {
+        ModesReply { modes: Array::new(&[]) }
+    }
+
+    fn open_stream(&mut self, mode_index: u32, ring: Handle, ready: Handle) -> Result<CamOpenStreamReply, CamError> {
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame && s.bits >= MIN_CAMERA_RING_BITS && s.bits <= MAX_CAMERA_RING_BITS && s.rights.has(rw) =>
+            {
+                s.bits
+            }
+            _ => return Err(CamError::BadMemory),
+        };
+        match sys::inspect_slot(slots::SPACE, ready.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {}
+            _ => return Err(CamError::BadMemory),
+        }
+        let ring_bytes = 1usize.checked_shl(u32::from(bits)).ok_or(CamError::BadMemory)?;
+        let mapped = mem::Lent::map(ring.cap(), bits, rw).map_err(|_| CamError::BadMemory)?;
+        let listen = self.host.signals.listen();
+        let ring_notice = watch_camera_cap(ring.cap(), listen);
+        let Some(cam) = self.host.devices[self.dev_idx].camera.as_mut() else {
+            return Err(CamError::Hardware);
+        };
+        let (mode, slot_bytes, slot_count) = cam.core.open_stream(self.badge, mode_index, ring_bytes)?;
+        zero_lent_ring(&mapped, ring_bytes);
+        cam.ring_conn = Some(CameraRingConn { ring_cap: ring, _ring_notice: ring_notice, ready_cap: ready, mapped, ring_bytes });
+        Ok(CamOpenStreamReply { mode, slot_bytes, slot_count })
+    }
+
+    fn start(&mut self) -> Result<CamStartReply, CamError> {
+        {
+            let Some(cam) = self.host.devices[self.dev_idx].camera.as_mut() else {
+                return Err(CamError::Hardware);
+            };
+            let _ = cam.core.start(self.badge)?;
+        }
+        if let Err(e) = self.host.start_camera_isoch(self.dev_idx) {
+            if let Some(cam) = self.host.devices[self.dev_idx].camera.as_mut() {
+                let _ = cam.core.stop(self.badge);
+            }
+            return Err(e);
+        }
+        Ok(CamStartReply {})
+    }
+
+    fn stop(&mut self) -> Result<CamStopReply, CamError> {
+        let was_running = {
+            let Some(cam) = self.host.devices[self.dev_idx].camera.as_mut() else {
+                return Err(CamError::Hardware);
+            };
+            cam.core.stop(self.badge)?
+        };
+        if was_running {
+            self.host.stop_camera_isoch(self.dev_idx, false);
+        } else if let Some(cam) = self.host.devices[self.dev_idx].camera.as_mut()
+            && let Some(conn) = &cam.ring_conn
+        {
+            zero_lent_ring(&conn.mapped, conn.ring_bytes);
+        }
+        Ok(CamStopReply {})
+    }
+
+    fn next_frame(&mut self) -> Result<NextFrameReply, CamError> {
+        let Some(cam) = self.host.devices[self.dev_idx].camera.as_mut() else {
+            return Err(CamError::Hardware);
+        };
+        let (slot_index, meta) = cam.core.next_frame(self.badge)?;
+        Ok(NextFrameReply { slot_index, meta })
+    }
+
+    fn close_stream(&mut self) -> Result<CloseStreamReply, CamError> {
+        {
+            let Some(cam) = self.host.devices[self.dev_idx].camera.as_mut() else {
+                return Err(CamError::Hardware);
+            };
+            let _ = cam.core.close_stream(self.badge)?;
+        }
+        self.host.stop_camera_isoch(self.dev_idx, true);
+        Ok(CloseStreamReply {})
+    }
+
+    fn delegate(&mut self, watch: Handle) -> Result<CamDelegateReply<Handle>, CamError> {
+        match sys::inspect_slot(slots::SPACE, watch.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Notification => {}
+            _ => return Err(CamError::BadMemory),
+        }
+        let ep_cap = self.host.hid_endpoint.cap();
+        let listen = self.host.signals.listen();
+        let Some(cam) = self.host.devices[self.dev_idx].camera.as_mut() else {
+            return Err(CamError::Hardware);
+        };
+        let del_id = cam.core.create_delegation(self.badge)?;
+        let del_badge = BADGE_CAMERA_BIT | uvc_delegated_badge(u32::from(cam.cam_id), del_id);
+        let Some(device) = derive_ep_cap(ep_cap, del_badge) else {
+            cam.core.revoke_delegation(del_id);
+            return Err(CamError::Busy);
+        };
+        let notice = watch_camera_cap(watch.cap(), listen);
+        cam.delegations.push(CameraDelegationWatch { id: del_id, watch, _notice: notice });
+        Ok(CamDelegateReply { device })
+    }
+}
+
 impl Events for Xhci {
     fn call(
         &mut self,
@@ -1481,6 +2032,9 @@ impl Events for Xhci {
         reply: &mut dyn silica_idl_rt::ReplyBuf,
         rcaps: &mut CapList<Handle>,
     ) -> usize {
+        if badge & BADGE_CAMERA_BIT != 0 {
+            return self.handle_camera_call(badge, req, caps, reply, rcaps);
+        }
         let client = self.router.lookup(badge).and_then(|r| {
             self.devices.iter_mut().find(|d| d.slot_id == r.slot_id)?.hids.get_mut(r.hid_idx as usize)?.as_mut().map(|h| &mut h.client)
         });
@@ -1490,6 +2044,9 @@ impl Events for Xhci {
     fn signals(&mut self, bits: u64) {
         if bits & silica_rt::END != 0 {
             self.shutdown_and_exit();
+        }
+        if bits & SIG_CAMERA_GRANT_REVOKED != 0 {
+            self.reap_revoked_cameras();
         }
         #[cfg(feature = "harness")]
         if bits & (XHCI_IRQ | MSI_SIGNAL) != 0 && inject::pending(Fault::Missed) {
@@ -1720,6 +2277,8 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         hid_endpoint,
         bus,
         router: BadgeRouter::new(),
+        bw: PeriodicBandwidthTracker::new(),
+        next_cam_id: 1,
     };
 
     host.run_command(Trb::cmd(TRB_NOOP_CMD, 0, 0, 0, 0), "xHCI No-Op")?;

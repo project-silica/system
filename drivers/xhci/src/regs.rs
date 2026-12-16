@@ -114,7 +114,9 @@ pub const USBLEGCTLSTS_RW1C_STATUS: u32 = (1 << 29) | (1 << 30) | (1 << 31);
 // Endpoint Context & Slot Context Constants (xHCI 1.2 §6.2.2 & §6.2.3)
 // ---------------------------------------------------------------------------
 
+pub const EP_TYPE_ISOCH_OUT: u8 = 1;
 pub const EP_TYPE_CONTROL: u8 = 4;
+pub const EP_TYPE_ISOCH_IN: u8 = 5;
 pub const EP_TYPE_INTERRUPT_IN: u8 = 7;
 
 /// Slot Context DW0 bit 25: Multi-TT (MTT).
@@ -438,21 +440,101 @@ pub const fn apply_hub_slot_ctx(slot: &mut [u32; 4], speed: UsbSpeed, num_ports:
     slot[2] = (slot[2] & !(0x3 << 16)) | ttt;
 }
 
+/// Convert USB Isochronous endpoint `bInterval` to xHCI Endpoint Context
+/// `Interval` (`125 us * 2^interval`, xHCI 1.2 §6.2.3.6 Table 6-12).
+///
+/// - Full-Speed Isoch: `bInterval` is `1..=16` (`2^(bInterval-1)` ms frames) ->
+///   `bInterval + 2` in `3..=18`.
+/// - High/Super-Speed Isoch: `bInterval` is `1..=16` (`2^(bInterval-1)` microframes) ->
+///   `bInterval - 1` in `0..=15`.
+pub const fn xhci_isoch_interval(speed: UsbSpeed, b_interval: u8) -> u8 {
+    let clamped = if b_interval == 0 {
+        1
+    } else if b_interval > 16 {
+        16
+    } else {
+        b_interval
+    };
+    match speed {
+        UsbSpeed::Low | UsbSpeed::Full => clamped + 2,
+        UsbSpeed::High | UsbSpeed::Super | UsbSpeed::SuperPlus => clamped - 1,
+    }
+}
+
+/// Periodic USB microframe bandwidth reservation tracker (bytes per 125 us microframe).
+///
+/// USB 2.0 High-Speed allows ~80% periodic bandwidth (~6144 B/microframe max;
+/// UVC typically uses up to 3072 B/microframe); USB 3.x SuperSpeed allows
+/// up to 49,152 B/microframe. Enforcing explicit reservations prevents
+/// over-subscribing periodic endpoints on shared host controllers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeriodicBandwidthTracker {
+    reserved_b_per_uframe: u32,
+}
+
+impl PeriodicBandwidthTracker {
+    /// Conservative HS/SS periodic bandwidth cap per 125 us microframe.
+    pub const MAX_HS_BYTES_PER_UFRAME: u32 = 4915;
+    pub const MAX_SS_BYTES_PER_UFRAME: u32 = 49_152;
+
+    pub const fn new() -> Self {
+        Self { reserved_b_per_uframe: 0 }
+    }
+
+    pub const fn reserved(&self) -> u32 {
+        self.reserved_b_per_uframe
+    }
+
+    /// Compute average bytes per 125 us microframe for an ESIT payload and xHCI `interval`.
+    pub const fn uframe_cost(bytes_per_interval: u32, xhci_interval: u8) -> u32 {
+        let shift = if xhci_interval > 15 { 15 } else { xhci_interval };
+        let period_uframes = 1u32 << shift;
+        let cost = bytes_per_interval.saturating_add(period_uframes - 1) / period_uframes;
+        if cost == 0 && bytes_per_interval > 0 { 1 } else { cost }
+    }
+
+    /// Attempt to reserve periodic bandwidth for an endpoint at `speed`.
+    pub fn try_reserve(&mut self, speed: UsbSpeed, bytes_per_interval: u32, xhci_interval: u8) -> Option<u32> {
+        let cap = if speed.is_superspeed() { Self::MAX_SS_BYTES_PER_UFRAME } else { Self::MAX_HS_BYTES_PER_UFRAME };
+        let cost = Self::uframe_cost(bytes_per_interval, xhci_interval);
+        let next = self.reserved_b_per_uframe.checked_add(cost)?;
+        if next > cap {
+            return None;
+        }
+        self.reserved_b_per_uframe = next;
+        Some(cost)
+    }
+
+    /// Release a previously reserved microframe bandwidth cost.
+    pub fn release(&mut self, cost: u32) {
+        self.reserved_b_per_uframe = self.reserved_b_per_uframe.saturating_sub(cost);
+    }
+}
+
 /// Encode an xHCI Endpoint Context (DW0..DW4) (xHCI 1.2 §6.2.3).
 ///
+/// Per xHCI 1.2 §6.2.3.1, `CErr` MUST be `0` for Isochronous endpoints
+/// (`EP_TYPE_ISOCH_IN` / `EP_TYPE_ISOCH_OUT`) and `3` for Control/Interrupt/Bulk.
 /// If `bytes_per_interval` is non-zero (e.g., from a SuperSpeed Endpoint Companion
 /// Descriptor), it is used directly as `Max ESIT Payload Lo`; otherwise
 /// `mps * (max_burst + 1)` is used for periodic endpoints and `0` for control endpoints.
 pub const fn encode_ep_ctx(ep_type: u8, mps: u16, max_burst: u8, interval: u8, dq: u64, dcs: bool, bytes_per_interval: u16) -> [u32; 5] {
     let dw0 = (interval as u32) << 16;
-    let cerr = 3u32 << 1;
+    let is_isoch = ep_type == EP_TYPE_ISOCH_IN || ep_type == EP_TYPE_ISOCH_OUT;
+    let cerr = if is_isoch { 0u32 } else { 3u32 << 1 };
     let dw1 = cerr | (((ep_type & 0x7) as u32) << 3) | ((max_burst as u32) << 8) | ((mps as u32) << 16);
     let tr_dp = (dq & !0xF) | (dcs as u64);
     let (avg_trb_len, max_esit) = if ep_type == EP_TYPE_CONTROL {
         (8u16, 0u16)
     } else {
-        let avg = if mps < 8 { 8 } else { mps };
         let esit = if bytes_per_interval != 0 { bytes_per_interval } else { mps.saturating_mul((max_burst as u16) + 1) };
+        let avg = if is_isoch {
+            if esit < 8 { 8 } else { esit }
+        } else if mps < 8 {
+            8
+        } else {
+            mps
+        };
         (avg, esit)
     };
     let dw4 = (avg_trb_len as u32) | ((max_esit as u32) << 16);

@@ -21,7 +21,16 @@ pub fn popover_size(kind: &PopoverKind, model: &ShellModel) -> (u32, u32) {
     match kind {
         PopoverKind::Clock => (364, 340),
         PopoverKind::Network => (320, 188),
-        PopoverKind::Sound => (332, if model.audio.outputs.is_empty() { 148 } else { 168 + model.audio.outputs.len().min(4) as u32 * 40 }),
+        PopoverKind::Sound => {
+            let mut h = 148u32;
+            if !model.audio.outputs.is_empty() {
+                h += 24 + model.audio.outputs.len().min(4) as u32 * 40;
+            }
+            if !model.audio.inputs.is_empty() {
+                h += 64 + model.audio.inputs.len().min(4) as u32 * 40;
+            }
+            (332, h.min(480))
+        }
         PopoverKind::Shield => (376, 286),
         PopoverKind::ControlCenter => (348, 342),
         PopoverKind::AppMenu(app) => (216, if model.windows.iter().any(|w| w.app_id.eq_ignore_ascii_case(app)) { 145 } else { 76 }),
@@ -223,6 +232,46 @@ fn build_sound_popover(model: &ShellModel) -> Node<ShellCommand> {
                     out.name.clone(),
                     if out.active { ButtonVariant::Primary } else { ButtonVariant::Soft },
                     Some(ShellCommand::SelectAudioOutput(out.id)),
+                )
+                .width(Length::FILL)
+                .radius(16),
+            );
+        }
+    }
+
+    if !model.audio.inputs.is_empty() {
+        children.push(
+            row(
+                "snd_in_hdr",
+                vec![
+                    label_styled(
+                        "snd_in_lbl",
+                        "Input device (Microphone)",
+                        TypeRamp::BODY_MEDIUM,
+                        TextColor::Secondary,
+                        TextOverflow::Clip,
+                    ),
+                    spacer("snd_in_sp"),
+                    button(
+                        "snd_in_mute",
+                        if model.audio.input_muted { "Unmute Mic" } else { "Mute Mic" },
+                        if model.audio.input_muted { ButtonVariant::Caution } else { ButtonVariant::Soft },
+                        Some(ShellCommand::SetInputMute(!model.audio.input_muted)),
+                    )
+                    .radius(14),
+                ],
+            )
+            .width(Length::FILL)
+            .align(Align::Center),
+        );
+        for inp in model.audio.inputs.iter().take(4) {
+            children.push(
+                button_with_icon(
+                    format!("snd_in_{}", inp.id).as_str(),
+                    if inp.active { SvgIcon::Check } else { SvgIcon::Volume },
+                    inp.name.clone(),
+                    if inp.active { ButtonVariant::Primary } else { ButtonVariant::Soft },
+                    Some(ShellCommand::SelectAudioInput(inp.id)),
                 )
                 .width(Length::FILL)
                 .radius(16),

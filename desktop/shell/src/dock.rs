@@ -354,7 +354,7 @@ impl DockView {
                 DockTarget::Shield,
                 PopoverKind::Shield,
                 SvgIcon::Shield,
-                if model.has_active_screencast() {
+                if model.has_active_media_capture() {
                     th.status_danger
                 } else if model.grants.is_empty() {
                     th.text_secondary
@@ -372,7 +372,7 @@ impl DockView {
                 glass::centered(canvas, atlas, Rect::new(x + 21, r.y, r.w - 24, r.h), 12, Weight::Medium, th.text_primary, value);
             }
         }
-        if model.has_active_screencast() {
+        if model.has_active_media_capture() {
             // Live red recording indicator on the Capability Shield chip (one-click revoke).
             fill_circle(canvas, (dl.shield.right() - 6) as f32, (dl.shield.y + 6) as f32, 3.2, th.status_danger);
         }
@@ -434,8 +434,8 @@ impl DockView {
                 DockTarget::Network => (format!("Network: {}", model.net.ipv4_str()), dl.network),
                 DockTarget::Sound => (format!("Sound: {vol_lbl}"), dl.sound),
                 DockTarget::Shield => {
-                    let msg = if model.has_active_screencast() {
-                        format!("Screen sharing active ({} grants) — Click to revoke", model.grants.len())
+                    let msg = if model.has_active_media_capture() {
+                        format!("{} active ({} grants) — Click to revoke", model.active_media_capture_summary(), model.grants.len())
                     } else {
                         format!("Active Capabilities ({})", model.grants.len())
                     };
@@ -509,8 +509,8 @@ impl DockView {
             self.a11y.push(A11yNode::new(dock_id, Role::Button, "Audio", vol_val, dl.sound).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
         self.a11y_targets.push((snd_nid, DockTarget::Sound));
 
-        let sh_val = if model.has_active_screencast() {
-            format!("{} grants (Screen sharing active)", model.grants.len())
+        let sh_val = if model.has_active_media_capture() {
+            format!("{} grants ({} active)", model.grants.len(), model.active_media_capture_summary())
         } else {
             format!("{} grants", model.grants.len())
         };

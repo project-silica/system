@@ -18,11 +18,13 @@ pub const DESC_SS_EP_COMPANION: u8 = 0x30;
 // USB Interface / Device Classes & Protocols.
 pub const CLASS_HID: u8 = 0x03;
 pub const CLASS_HUB: u8 = 0x09;
+pub const CLASS_VIDEO: u8 = 0x0E;
 pub const HID_SUBCLASS_BOOT: u8 = 0x01;
 pub const HID_PROTO_KEYBOARD: u8 = 0x01;
 pub const HID_PROTO_MOUSE: u8 = 0x02;
 pub const HUB_PROTO_HS_SINGLE_TT: u8 = 0x01;
 pub const HUB_PROTO_HS_MULTI_TT: u8 = 0x02;
+pub const EP_ATTR_ISOCH: u8 = 0x01;
 pub const EP_ATTR_INTERRUPT: u8 = 0x03;
 
 // Hub Class Port Feature Selectors (USB 2.0 §11.24.2 / USB 3.2 §10.16.2).
@@ -175,6 +177,7 @@ pub struct ConfigSummary {
     pub hid_count: usize,
     pub hids: [Option<HidInterface>; MAX_HID_INTERFACES],
     pub is_hub: bool,
+    pub has_video: bool,
     pub hub_iface: Option<u8>,
     pub hub_ep: Option<InterruptInEndpoint>,
     pub hub_mtt_alt: Option<u8>,
@@ -225,6 +228,7 @@ impl ConfigSummary {
             hid_count: 0,
             hids: [None; MAX_HID_INTERFACES],
             is_hub: false,
+            has_video: false,
             hub_iface: None,
             hub_ep: None,
             hub_mtt_alt: None,
@@ -272,6 +276,9 @@ impl ConfigSummary {
                         } else {
                             cur = CurrentIface::None;
                         }
+                    } else if class == CLASS_VIDEO {
+                        out.has_video = true;
+                        cur = CurrentIface::None;
                     } else {
                         cur = CurrentIface::None;
                     }

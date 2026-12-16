@@ -33,8 +33,8 @@ mod tests {
     use crate::dock::{DOCK_SURFACE_H, DockView};
     use crate::login::LoginView;
     use crate::model::{
-        AudioOutput, AudioSnapshot, HomeFileEntry, NetSnapshot, OverlayKind, PopoverKind, ShellApp, ShellGrant, ShellModel, ShellNotif,
-        ShellWindow,
+        AudioInput, AudioOutput, AudioSnapshot, HomeFileEntry, NetSnapshot, OverlayKind, PopoverKind, ShellApp, ShellGrant, ShellModel,
+        ShellNotif, ShellWindow,
     };
     use crate::notifications::{BANNER_SIZE, build_banner_view};
     use crate::popovers::{build_popover_view, popover_size};
@@ -143,10 +143,12 @@ mod tests {
         m.audio = AudioSnapshot {
             volume_pct: 72,
             muted: false,
+            input_muted: false,
             outputs: vec![
                 AudioOutput { id: 1, name: String::from("Built-in Speakers"), active: true },
                 AudioOutput { id: 2, name: String::from("HDMI Display Audio"), active: false },
             ],
+            inputs: vec![AudioInput { id: 1, name: String::from("Built-in Microphone"), active: true }],
         };
         m.net = NetSnapshot {
             ipv4: u32::from_be_bytes([10, 0, 2, 15]),
@@ -478,6 +480,34 @@ mod tests {
         assert!(
             dock.a11y.nodes().iter().any(|n| n.name == "Active Capabilities" && n.value.contains("Screen sharing active")),
             "Dock A11y must announce active screen sharing"
+        );
+
+        // Microphone and Camera grants also activate the live indicator and A11y announcement.
+        m.grants.pop();
+        m.grants.push(ShellGrant {
+            grant_id: 100,
+            app_id: String::from("servo"),
+            app_name: String::from("Servo"),
+            scope_label: String::from("Microphone"),
+        });
+        m.grants.push(ShellGrant {
+            grant_id: 101,
+            app_id: String::from("servo"),
+            app_name: String::from("Servo"),
+            scope_label: String::from("Camera"),
+        });
+        assert!(m.has_active_microphone());
+        assert!(m.has_active_camera());
+        assert!(m.has_active_media_capture());
+        let mut px_av = vec![0u32; 1280 * (DOCK_SURFACE_H as usize)];
+        {
+            let mut canvas = Canvas::new(&mut px_av, 1280, DOCK_SURFACE_H, 1280);
+            dock.render(&mut canvas, &mut atlas, &th, &m, false);
+        }
+        assert_ne!(px_normal, px_av, "Dock must show live red indicator when Microphone/Camera is active");
+        assert!(
+            dock.a11y.nodes().iter().any(|n| n.name == "Active Capabilities" && n.value.contains("Microphone + Camera active")),
+            "Dock A11y must announce active Microphone + Camera"
         );
     }
 }

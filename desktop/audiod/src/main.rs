@@ -1,13 +1,14 @@
 //! Capability-scoped PCM audio mixer service (`audiod`, `silica.audio.Mixer`).
 //!
-//! Discovers `Class::Audio` devices via `silica.device.Manager`, owns a single
-//! hardware playback ring (`SharedMemory`) on the active `silica.audio.Device`
-//! (`hda` / `virtio-sound`), maps client-lent PCM rings via `mem::Lent`
-//! (Move #3: revoking a client frame never faults `audiod`), mixes active
-//! streams with saturating arithmetic (`audiod::mix_s16le`), recovers
-//! transparently if the audio driver restarts (`<= 250 ms` via `gone` +
-//! `devmgr` `watch`), and stops hardware DMA with zero armed timers (`0` idle
-//! wakeups) whenever all streams are empty or closed.
+//! Discovers `Class::Audio` playback outputs and capture inputs via
+//! `silica.device.Manager`, owns single hardware playback & capture rings
+//! (`SharedMemory`) on the active `silica.audio.Device` (`hda` / `virtio-sound`),
+//! maps client-lent PCM rings via `mem::Lent` (Move #3: revoking a client frame
+//! never faults `audiod`), resamples & remixes arbitrary client rates/channels/
+//! formats, wakes hardware DMA immediately on `SIG_CLIENT_DATA` after idle
+//! silence (0 idle wakeups when silent), and tears down all playback & capture
+//! streams of a revoked delegated grant within one hardware period via kernel
+//! `CapNotice` (`SIG_GRANT_REVOKED`).
 //!
 //! Grants: 0 its `silica.audio.Mixer` endpoint, 1 `silica.device.Manager:audio+list`.
 #![no_std]
@@ -15,18 +16,20 @@
 #![forbid(unsafe_code)]
 
 use audiod::{
-    DEFAULT_CHANNELS, DEFAULT_PERIOD_FRAMES, DEFAULT_SAMPLE_RATE, HW_RING_BITS, MAX_OUTPUTS, MAX_RING_BITS, MAX_STREAMS, MixerCore,
-    OutputSlot, decode_s16le, encode_samples_to_hw, mix_s16le,
+    DEFAULT_CHANNELS, DEFAULT_PERIOD_FRAMES, DEFAULT_SAMPLE_RATE, HW_RING_BITS, InputSlot, MAX_CHANNELS, MAX_OUTPUTS, MAX_RING_BITS,
+    MAX_STREAMS, MixerCore, OutputSlot, StreamResampler, client_frame_bytes, decode_client_pcm, decode_hw_to_s16le, delegated_badge,
+    encode_client_pcm, encode_samples_to_hw, mix_s16le, remix_channels, sample_format_to_hw,
 };
 use silica_audio::protocol::{self as audio_dev, Direction, Format};
 use silica_audio::{
-    DIR_PLAYBACK, MIN_RING_BITS, OFF_CAPACITY, OFF_READ_POS, OFF_WAKE_FLAGS, OFF_WRITE_POS, available_frames, frame_bytes, frame_spans,
-    free_frames, ring_capacity_frames,
+    DIR_CAPTURE, DIR_PLAYBACK, MIN_RING_BITS, OFF_CAPACITY, OFF_READ_POS, OFF_WAKE_FLAGS, OFF_WRITE_POS, available_frames, frame_bytes,
+    frame_spans, free_frames, ring_capacity_frames,
 };
 use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, refusal, status_reply};
 use silica_protocols::audio::mixer::{
-    self, CloseStreamReply, Error, ListOutputsReply, ListOutputsRequest, OpenPlaybackReply, OutputInfo, SelectOutputReply,
-    SetMasterVolumeReply, SetStreamVolumeReply, StatsReply,
+    self, CloseStreamReply, DelegateReply, Error, InputInfo, ListInputsReply, ListInputsRequest, ListOutputsReply, ListOutputsRequest,
+    OpenCaptureReply, OpenPlaybackReply, OpenPlaybackV2Reply, OutputInfo, SampleFormat, SelectInputReply, SelectOutputReply,
+    SetInputMuteReply, SetMasterVolumeReply, SetStreamVolumeReply, StatsReply, StreamClockReply,
 };
 use silica_protocols::device::manager;
 use silica_protocols::scope;
@@ -48,6 +51,10 @@ const SIG_DEVMGR_RESTART: u64 = 1 << 0;
 const SIG_DEVICES_CHANGED: u64 = 1 << 16;
 const SIG_DEVICE_GONE: u64 = 1 << 17;
 const SIG_HW_PERIOD: u64 = 1 << 18;
+const SIG_HW_CAPTURE_PERIOD: u64 = 1 << 19;
+const SIG_CLIENT_DATA: u64 = 1 << 20;
+const SIG_GRANT_REVOKED: u64 = 1 << 21;
+const SIG_CAPTURE_DEVICE_GONE: u64 = 1 << 22;
 
 /// Maximum accepted hardware period length in frames.
 const MAX_HW_PERIOD_FRAMES: u32 = 4096;
@@ -68,6 +75,17 @@ fn lend(cap: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
+/// Register a kernel `CapNotice` on `watched` signalling `sig` on `slots::EVENTS`
+/// the instant `watched` is revoked or its last peer disappears.
+fn watch_gone(watched: Cap, sig: u64) -> Option<Handle> {
+    let slot = free_slot()?;
+    let notice = Handle::new(Cap(slot));
+    if sys::cap_notice(watched, slots::EVENTS, notice.cap(), sig).is_err() {
+        return None;
+    }
+    Some(notice)
+}
+
 /// Active hardware audio output connection and its single playback ring.
 struct HwOutput {
     id: u32,
@@ -84,15 +102,50 @@ struct HwOutput {
     last_hw_underruns: u64,
 }
 
-/// Client-lent playback stream ring mapping and wakeup notification.
+/// Active hardware audio capture input connection and its single capture ring.
+struct HwInput {
+    id: u32,
+    name: String,
+    device: audio_dev::Client<Channel, Handle>,
+    ring: SharedMemory,
+    format: Format,
+    sample_rate_hz: u32,
+    channels: u32,
+    period_frames: u32,
+    frame_bytes: usize,
+    cap_frames: u32,
+    read_pos: u32,
+}
+
+/// Active delegated mixer grant watched via kernel `CapNotice`.
+struct DelegationWatch {
+    id: u32,
+    watch: Handle,
+    _notice: Option<Handle>,
+}
+
+impl DelegationWatch {
+    fn is_alive(&self) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, self.watch.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification)
+    }
+}
+
+/// Client-lent playback or capture stream ring mapping and wakeup notification.
 struct ClientStream {
     id: u32,
+    is_capture: bool,
     ring: Handle,
+    _ring_notice: Option<Handle>,
     events: Handle,
     mapped: mem::Lent,
     cap_frames: u32,
+    sample_rate_hz: u32,
     channels: u32,
-    read_pos: u32,
+    format: SampleFormat,
+    frame_bytes: usize,
+    /// Playback: consumer read cursor. Capture: producer write cursor.
+    cursor: u32,
+    resampler: StreamResampler,
 }
 
 impl ClientStream {
@@ -103,25 +156,53 @@ impl ClientStream {
 }
 
 /// Reusable scratch buffers sized to the active hardware period geometry
-/// (zero per-period heap allocations on the audio mixing path).
+/// (zero per-period heap allocations on the audio mixing/capture paths).
 struct MixScratch {
     client_raw: Vec<u8>,
+    client_decoded: Vec<i16>,
+    client_remixed: Vec<i16>,
     client_pcm: [Vec<i16>; MAX_STREAMS],
     mix_out: Vec<i16>,
     hw_raw: Vec<u8>,
+    cap_hw_raw: Vec<u8>,
+    cap_hw_pcm: Vec<i16>,
+    cap_resampled: Vec<i16>,
+    cap_remixed: Vec<i16>,
+    cap_client_raw: Vec<u8>,
 }
 
 impl MixScratch {
     fn new() -> Self {
-        Self { client_raw: Vec::new(), client_pcm: core::array::from_fn(|_| Vec::new()), mix_out: Vec::new(), hw_raw: Vec::new() }
+        Self {
+            client_raw: Vec::new(),
+            client_decoded: Vec::new(),
+            client_remixed: Vec::new(),
+            client_pcm: core::array::from_fn(|_| Vec::new()),
+            mix_out: Vec::new(),
+            hw_raw: Vec::new(),
+            cap_hw_raw: Vec::new(),
+            cap_hw_pcm: Vec::new(),
+            cap_resampled: Vec::new(),
+            cap_remixed: Vec::new(),
+            cap_client_raw: Vec::new(),
+        }
     }
 
-    fn ensure_geometry(&mut self, period_frames: u32, channels: u32, hw_fb: usize) {
+    fn ensure_playback_geometry(&mut self, period_frames: u32, channels: u32, hw_fb: usize) {
         let samples = period_frames as usize * channels as usize;
-        let client_bytes = samples * 2;
+        // Up to 4x period for 192 kHz -> 48 kHz downsampling, 8 channels, 4 bytes/sample.
+        let max_in_frames = (period_frames as usize).saturating_mul(5).max(512);
+        let client_bytes = max_in_frames * MAX_CHANNELS * 4;
+        let client_samples = max_in_frames * MAX_CHANNELS;
         let hw_bytes = period_frames as usize * hw_fb;
         if self.client_raw.len() < client_bytes {
             self.client_raw.resize(client_bytes, 0);
+        }
+        if self.client_decoded.len() < client_samples {
+            self.client_decoded.resize(client_samples, 0);
+        }
+        if self.client_remixed.len() < max_in_frames * (channels as usize).max(2) {
+            self.client_remixed.resize(max_in_frames * (channels as usize).max(2), 0);
         }
         for buf in &mut self.client_pcm {
             if buf.len() < samples {
@@ -135,6 +216,29 @@ impl MixScratch {
             self.hw_raw.resize(hw_bytes, 0);
         }
     }
+
+    fn ensure_capture_geometry(&mut self, period_frames: u32, hw_channels: u32, hw_fb: usize) {
+        let hw_bytes = period_frames as usize * hw_fb;
+        let hw_samples = period_frames as usize * hw_channels as usize;
+        let max_out_frames = (period_frames as usize).saturating_mul(5).max(512);
+        let max_out_samples = max_out_frames * MAX_CHANNELS;
+        let max_out_bytes = max_out_samples * 4;
+        if self.cap_hw_raw.len() < hw_bytes {
+            self.cap_hw_raw.resize(hw_bytes, 0);
+        }
+        if self.cap_hw_pcm.len() < hw_samples {
+            self.cap_hw_pcm.resize(hw_samples, 0);
+        }
+        if self.cap_resampled.len() < max_out_frames * (hw_channels as usize).max(2) {
+            self.cap_resampled.resize(max_out_frames * (hw_channels as usize).max(2), 0);
+        }
+        if self.cap_remixed.len() < max_out_samples {
+            self.cap_remixed.resize(max_out_samples, 0);
+        }
+        if self.cap_client_raw.len() < max_out_bytes {
+            self.cap_client_raw.resize(max_out_bytes, 0);
+        }
+    }
 }
 
 /// Runtime state of the `audiod` service.
@@ -142,7 +246,9 @@ struct AudioService {
     devices: manager::Client<Channel, Handle>,
     core: MixerCore,
     hw: Option<HwOutput>,
+    hw_cap: Option<HwInput>,
     clients: Vec<ClientStream>,
+    delegations: Vec<DelegationWatch>,
     scratch: MixScratch,
     /// True after a `gone` death notice until the restarted driver reopens.
     pending_recovery: bool,
@@ -158,7 +264,9 @@ impl AudioService {
             devices,
             core: MixerCore::new(),
             hw: None,
+            hw_cap: None,
             clients: Vec::new(),
+            delegations: Vec::new(),
             scratch: MixScratch::new(),
             pending_recovery: false,
             caller_badge: 0,
@@ -173,21 +281,52 @@ impl AudioService {
         }
     }
 
-    /// Reap any client whose lent `Frame` capability was revoked.
-    fn reap_revoked_clients(&mut self) {
+    /// Reap any delegated grant whose `watch` notification was revoked (O(1) live
+    /// `CapRevoke`), plus any client stream whose lent `Frame` was revoked.
+    fn reap_revoked(&mut self) {
+        let mut revoked_ids = Vec::new();
+        let mut d_idx = 0;
+        while d_idx < self.delegations.len() {
+            if !self.delegations[d_idx].is_alive() {
+                let removed = self.delegations.remove(d_idx);
+                revoked_ids.push(removed.id);
+            } else {
+                d_idx += 1;
+            }
+        }
+        let mut any_closed = false;
+        for del_id in revoked_ids {
+            let closed_streams = self.core.revoke_delegation(del_id);
+            if !closed_streams.is_empty() {
+                any_closed = true;
+                self.clients.retain(|c| !closed_streams.contains(&c.id));
+            }
+        }
+
         let mut i = 0;
         while i < self.clients.len() {
             if !self.clients[i].is_alive() {
                 let removed = self.clients.remove(i);
                 self.core.force_close_stream(removed.id);
+                any_closed = true;
             } else {
                 i += 1;
             }
         }
+
+        if any_closed {
+            if !self.core.should_run_hw() && self.core.is_hw_running() {
+                self.stop_hw();
+            }
+            if !self.core.should_run_hw_capture() && self.core.is_hw_capture_running() {
+                self.stop_hw_capture();
+            }
+        }
     }
 
-    /// Query `devmgr` for all running `Class::Audio` devices and update `MixerCore`.
-    fn refresh_outputs(&mut self) {
+    /// Query `devmgr` for all running `Class::Audio` devices and update playback
+    /// outputs and capture inputs in `MixerCore`.
+    fn refresh_devices(&mut self) {
         let mut raw: Vec<(u32, String)> = Vec::new();
         let mut from = 0u32;
         while let Ok(listed) = self.devices.list(manager::Class::Audio, from) {
@@ -205,12 +344,15 @@ impl AudioService {
             from = listed.next;
         }
 
-        let mut slots = Vec::with_capacity(raw.len());
+        let mut out_slots = Vec::with_capacity(raw.len());
+        let mut in_slots = Vec::with_capacity(raw.len());
         for (id, driver_name) in raw {
+            let mut handled_out = false;
+            let mut handled_in = false;
             if let Some(hw) = &self.hw
                 && hw.id == id
             {
-                slots.push(OutputSlot {
+                out_slots.push(OutputSlot {
                     id,
                     name: hw.name.clone(),
                     sample_rate_hz: hw.sample_rate_hz,
@@ -218,41 +360,66 @@ impl AudioService {
                     period_frames: hw.period_frames,
                     active: false,
                 });
+                handled_out = true;
+            }
+            if let Some(hc) = &self.hw_cap
+                && hc.id == id
+            {
+                in_slots.push(InputSlot {
+                    id,
+                    name: hc.name.clone(),
+                    sample_rate_hz: hc.sample_rate_hz,
+                    channels: hc.channels,
+                    period_frames: hc.period_frames,
+                    active: false,
+                });
+                handled_in = true;
+            }
+            if !handled_out && let Some(cached) = self.core.outputs().iter().find(|o| o.id == id) {
+                out_slots.push(cached.clone());
+                handled_out = true;
+            }
+            if !handled_in && let Some(cached) = self.core.inputs().iter().find(|i| i.id == id) {
+                in_slots.push(cached.clone());
+                handled_in = true;
+            }
+            if handled_out && handled_in {
                 continue;
             }
-            if let Some(cached) = self.core.outputs().iter().find(|o| o.id == id) {
-                slots.push(cached.clone());
-                continue;
-            }
-            // Probe newly seen device geometry via a short-lived open without `gone`.
+            // Probe newly seen device capabilities via a short-lived open without `gone`.
             if let Ok(opened) = self.devices.open(id, None) {
                 let mut dev = audio_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, DRIVER_CALL_LIMIT));
                 if let Ok(rep) = dev.info() {
-                    if rep.info.directions & DIR_PLAYBACK == 0 {
-                        continue;
-                    }
                     let name = if rep.info.name.is_empty() { driver_name } else { String::from(rep.info.name) };
                     let sample_rate_hz = if rep.info.sample_rate_hz > 0 { rep.info.sample_rate_hz } else { DEFAULT_SAMPLE_RATE };
                     let channels = if rep.info.channels > 0 { rep.info.channels } else { DEFAULT_CHANNELS };
                     let period_frames = if rep.info.period_frames > 0 { rep.info.period_frames } else { DEFAULT_PERIOD_FRAMES };
-                    slots.push(OutputSlot { id, name, sample_rate_hz, channels, period_frames, active: false });
+                    if !handled_out && (rep.info.directions & DIR_PLAYBACK != 0) {
+                        out_slots.push(OutputSlot { id, name: name.clone(), sample_rate_hz, channels, period_frames, active: false });
+                    }
+                    if !handled_in && (rep.info.directions & DIR_CAPTURE != 0) {
+                        in_slots.push(InputSlot { id, name, sample_rate_hz, channels, period_frames, active: false });
+                    }
                     continue;
                 }
             }
-            slots.push(OutputSlot {
-                id,
-                name: driver_name,
-                sample_rate_hz: DEFAULT_SAMPLE_RATE,
-                channels: DEFAULT_CHANNELS,
-                period_frames: DEFAULT_PERIOD_FRAMES,
-                active: false,
-            });
+            if !handled_out {
+                out_slots.push(OutputSlot {
+                    id,
+                    name: driver_name,
+                    sample_rate_hz: DEFAULT_SAMPLE_RATE,
+                    channels: DEFAULT_CHANNELS,
+                    period_frames: DEFAULT_PERIOD_FRAMES,
+                    active: false,
+                });
+            }
         }
-        self.core.set_outputs(slots);
+        self.core.set_outputs(out_slots);
+        self.core.set_inputs(in_slots);
     }
 
-    /// Open a hardware `silica.audio.Device`, allocate its single playback ring,
-    /// and attach the playback stream.
+    /// Open a hardware `silica.audio.Device` for playback, allocate its single
+    /// playback ring, and attach the playback stream.
     fn open_hw_device(&mut self, id: u32, fallback_name: &str) -> Result<HwOutput, ()> {
         let gone = lend(slots::EVENTS, Rights::WRITE, SIG_DEVICE_GONE).ok_or(())?;
         let opened = self.devices.open(id, Some(gone)).map_err(|_| ())?;
@@ -295,7 +462,12 @@ impl AudioService {
         let initial_read = region.load_acquire32(OFF_READ_POS);
         region.store_release32(OFF_WRITE_POS, initial_read);
 
-        self.scratch.ensure_geometry(period_frames, channels, fb);
+        self.scratch.ensure_playback_geometry(period_frames, channels, fb);
+        for c in &mut self.clients {
+            if !c.is_capture {
+                c.resampler.set_dst_rate(sample_rate_hz);
+            }
+        }
         Ok(HwOutput {
             id,
             name,
@@ -312,60 +484,156 @@ impl AudioService {
         })
     }
 
-    /// Attach to the selected (or first available) hardware audio output.
-    /// If recovering from a driver restart, increments `device_restarts` and
-    /// immediately resumes active client playback streams.
-    fn refresh_and_attach_device(&mut self) {
-        self.refresh_outputs();
-        if self.hw.is_some() {
+    /// Open a hardware `silica.audio.Device` for capture, allocate its single
+    /// capture ring, and attach the capture stream.
+    fn open_hw_capture_device(&mut self, id: u32, fallback_name: &str) -> Result<HwInput, ()> {
+        let gone = lend(slots::EVENTS, Rights::WRITE, SIG_CAPTURE_DEVICE_GONE).ok_or(())?;
+        let opened = self.devices.open(id, Some(gone)).map_err(|_| ())?;
+        let mut device = audio_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, DRIVER_CALL_LIMIT));
+        let rep = device.info().map_err(|_| ())?;
+        if rep.info.directions & DIR_CAPTURE == 0 {
+            return Err(());
+        }
+        let name = if rep.info.name.is_empty() { String::from(fallback_name) } else { String::from(rep.info.name) };
+        let sample_rate_hz = rep.info.sample_rate_hz;
+        let channels = rep.info.channels;
+        let period_frames = rep.info.period_frames;
+        let format = rep.info.format;
+
+        let fb = frame_bytes(channels, format).ok_or(())?;
+        if sample_rate_hz == 0 || period_frames == 0 || period_frames > MAX_HW_PERIOD_FRAMES {
+            return Err(());
+        }
+
+        let ring_bytes = 1usize << HW_RING_BITS;
+        let expected_cap = ring_capacity_frames(ring_bytes, channels, format).ok_or(())?;
+        if expected_cap < period_frames.saturating_mul(2) {
+            return Err(());
+        }
+
+        let ring = SharedMemory::new(HW_RING_BITS).map_err(|_| ())?;
+        let region = ring.shared();
+        region.store_release32(OFF_WRITE_POS, 0);
+        region.store_release32(OFF_READ_POS, 0);
+        region.store_release32(OFF_WAKE_FLAGS, 1);
+        region.store_release32(OFF_CAPACITY, expected_cap);
+
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let ring_cap = lend(ring.frame(), rw, 0).ok_or(())?;
+        let events_cap = lend(slots::EVENTS, Rights::WRITE, SIG_HW_CAPTURE_PERIOD).ok_or(())?;
+        device.open_stream(Direction::Capture, ring_cap, events_cap).map_err(|_| ())?;
+
+        let driver_cap = region.load_acquire32(OFF_CAPACITY);
+        let cap_frames = if driver_cap >= period_frames && driver_cap <= expected_cap { driver_cap } else { expected_cap };
+        let initial_write = region.load_acquire32(OFF_WRITE_POS);
+        region.store_release32(OFF_READ_POS, initial_write);
+
+        self.scratch.ensure_capture_geometry(period_frames, channels, fb);
+        Ok(HwInput {
+            id,
+            name,
+            device,
+            ring,
+            format,
+            sample_rate_hz,
+            channels,
+            period_frames,
+            frame_bytes: fb,
+            cap_frames,
+            read_pos: initial_write,
+        })
+    }
+
+    /// Attach to the selected (or first available) hardware playback output and
+    /// capture input.
+    fn refresh_and_attach_devices(&mut self) {
+        self.refresh_devices();
+        if self.hw.is_none() {
+            let target = self
+                .core
+                .active_output()
+                .map(|o| (o.id, o.name.clone()))
+                .or_else(|| self.core.outputs().first().map(|o| (o.id, o.name.clone())));
+            if let Some((id, name)) = target
+                && let Ok(hw) = self.open_hw_device(id, &name)
+            {
+                let slot = OutputSlot {
+                    id: hw.id,
+                    name: hw.name.clone(),
+                    sample_rate_hz: hw.sample_rate_hz,
+                    channels: hw.channels,
+                    period_frames: hw.period_frames,
+                    active: true,
+                };
+                self.core.upsert_output(slot);
+                let _ = self.core.select_output(hw.id);
+                self.hw = Some(hw);
+                if self.pending_recovery {
+                    self.pending_recovery = false;
+                    self.core.on_device_restarted();
+                    println!("audiod: recovered audio output {id:#x} ({name})");
+                } else {
+                    self.core.set_hw_open(true);
+                    println!("audiod: opened audio output {id:#x} ({name})");
+                }
+                if self.core.should_run_hw() {
+                    self.start_hw();
+                }
+            }
+        }
+
+        if self.hw_cap.is_none() && self.core.has_capture_streams() {
+            self.ensure_hw_capture_attached();
+        }
+    }
+
+    fn ensure_hw_capture_attached(&mut self) {
+        if self.hw_cap.is_some() {
             return;
         }
-        let target = self
-            .core
-            .active_output()
-            .map(|o| (o.id, o.name.clone()))
-            .or_else(|| self.core.outputs().first().map(|o| (o.id, o.name.clone())));
+        let target =
+            self.core.active_input().map(|i| (i.id, i.name.clone())).or_else(|| self.core.inputs().first().map(|i| (i.id, i.name.clone())));
         let Some((id, name)) = target else { return };
-
-        if let Ok(hw) = self.open_hw_device(id, &name) {
-            let slot = OutputSlot {
-                id: hw.id,
-                name: hw.name.clone(),
-                sample_rate_hz: hw.sample_rate_hz,
-                channels: hw.channels,
-                period_frames: hw.period_frames,
+        if let Ok(hc) = self.open_hw_capture_device(id, &name) {
+            let slot = InputSlot {
+                id: hc.id,
+                name: hc.name.clone(),
+                sample_rate_hz: hc.sample_rate_hz,
+                channels: hc.channels,
+                period_frames: hc.period_frames,
                 active: true,
             };
-            self.core.upsert_output(slot);
-            let _ = self.core.select_output(hw.id);
-            self.hw = Some(hw);
-            if self.pending_recovery {
-                self.pending_recovery = false;
-                self.core.on_device_restarted();
-                println!("audiod: recovered audio output {id:#x} ({name})");
-            } else {
-                self.core.set_hw_open(true);
-                println!("audiod: opened audio output {id:#x} ({name})");
-            }
-            if self.core.should_run_hw() {
-                self.start_hw();
+            self.core.upsert_input(slot);
+            let _ = self.core.select_input(hc.id);
+            self.hw_cap = Some(hc);
+            self.core.set_hw_capture_open(true);
+            println!("audiod: opened audio capture input {id:#x} ({name})");
+            if self.core.should_run_hw_capture() {
+                self.start_hw_capture();
             }
         }
     }
 
-    /// Handle death of the active hardware audio driver: drop the stale handle
-    /// and ring while preserving all client streams, then attempt immediate
-    /// recovery (or wait for `devmgr` `watch` notification with zero polling).
+    /// Handle death of the active hardware playback driver.
     fn handle_device_gone(&mut self) {
         if let Some(hw) = self.hw.take() {
             println!("audiod: audio output {:#x} ({}) gone; waiting for restart", hw.id, hw.name);
         }
         self.core.on_device_gone();
         self.pending_recovery = true;
-        self.refresh_and_attach_device();
+        self.refresh_and_attach_devices();
     }
 
-    /// Start hardware DMA streaming after priming up to two periods.
+    /// Handle death of the active hardware capture driver.
+    fn handle_capture_device_gone(&mut self) {
+        if let Some(hc) = self.hw_cap.take() {
+            println!("audiod: audio capture input {:#x} ({}) gone; waiting for restart", hc.id, hc.name);
+        }
+        self.core.on_capture_device_gone();
+        self.refresh_and_attach_devices();
+    }
+
+    /// Start hardware playback DMA streaming after priming up to two periods.
     fn start_hw(&mut self) {
         if self.core.is_hw_running() || !self.core.should_run_hw() || self.hw.is_none() {
             return;
@@ -391,8 +659,7 @@ impl AudioService {
         }
     }
 
-    /// Stop hardware DMA streaming cleanly so the device generates zero
-    /// interrupts and `audiod` experiences zero idle wakeups.
+    /// Stop hardware playback DMA cleanly (0 idle wakeups when silent).
     fn stop_hw(&mut self) {
         if !self.core.is_hw_running() {
             return;
@@ -407,6 +674,46 @@ impl AudioService {
         };
         if matches!(res, Err(CallError::Transport(_))) {
             self.handle_device_gone();
+        }
+    }
+
+    /// Start hardware capture DMA streaming.
+    fn start_hw_capture(&mut self) {
+        if self.core.is_hw_capture_running() || !self.core.should_run_hw_capture() || self.hw_cap.is_none() {
+            return;
+        }
+        if let Some(hc) = &mut self.hw_cap {
+            let region = hc.ring.shared();
+            hc.read_pos = region.load_acquire32(OFF_WRITE_POS);
+            region.store_release32(OFF_READ_POS, hc.read_pos);
+            region.store_release32(OFF_WAKE_FLAGS, 1);
+        }
+        let res = match &mut self.hw_cap {
+            Some(hc) => hc.device.start(Direction::Capture),
+            None => return,
+        };
+        match res {
+            Ok(_) => self.core.set_hw_capture_running(true),
+            Err(CallError::Transport(_)) => self.handle_capture_device_gone(),
+            Err(CallError::Error(e)) => println!("audiod: hardware capture start failed: {e:?}"),
+        }
+    }
+
+    /// Stop hardware capture DMA cleanly when no capture streams remain.
+    fn stop_hw_capture(&mut self) {
+        if !self.core.is_hw_capture_running() {
+            return;
+        }
+        self.core.set_hw_capture_running(false);
+        let res = match &mut self.hw_cap {
+            Some(hc) => {
+                hc.ring.shared().store_release32(OFF_WAKE_FLAGS, 0);
+                hc.device.stop(Direction::Capture)
+            }
+            None => return,
+        };
+        if matches!(res, Err(CallError::Transport(_))) {
+            self.handle_capture_device_gone();
         }
     }
 
@@ -426,14 +733,17 @@ impl AudioService {
         }
     }
 
-    /// Check if any live idle client has newly queued PCM frames in its ring
-    /// and start or stop hardware DMA accordingly.
+    /// Check if any live idle playback client has newly queued PCM frames in its
+    /// ring (e.g. signalled via `SIG_CLIENT_DATA`) and start/stop hardware DMA.
     fn sync_playback_state(&mut self) {
-        self.reap_revoked_clients();
+        self.reap_revoked();
         for c in &self.clients {
+            if c.is_capture {
+                continue;
+            }
             let region = c.mapped.region();
             let wp = region.load_acquire32(OFF_WRITE_POS);
-            if available_frames(wp, c.read_pos, c.cap_frames) > 0 {
+            if available_frames(wp, c.cursor, c.cap_frames) > 0 {
                 self.core.set_stream_active(c.id, true);
             }
         }
@@ -446,12 +756,13 @@ impl AudioService {
         }
     }
 
-    /// Pull available PCM frames from each live client `mem::Lent` ring, mix
-    /// with `mix_s16le`, write into the hardware playback ring, signal clients
-    /// with free ring space, and stop hardware DMA after 2 empty periods.
+    /// Pull available PCM frames from each live playback client ring (decoding
+    /// `S16LE`/`S24LE`/`F32LE`, remixing channels, and resampling to HW rate),
+    /// mix with `mix_s16le`, write into the hardware playback ring, signal
+    /// clients with free ring space, and stop HW DMA after 2 empty periods.
     fn mix_periods_into_hw(&mut self, priming: bool) {
-        self.reap_revoked_clients();
-        if !priming && self.clients.is_empty() {
+        self.reap_revoked();
+        if !priming && !self.core.has_playback_streams() {
             if !self.core.should_run_hw() {
                 self.stop_hw();
             }
@@ -475,14 +786,13 @@ impl AudioService {
         }
 
         let period_frames = hw.period_frames;
-        let channels = hw.channels;
+        let hw_channels = hw.channels;
         let hw_format = hw.format;
         let hw_fb = hw.frame_bytes;
         let hw_cap = hw.cap_frames;
-        let period_samples = period_frames as usize * channels as usize;
-        let client_fb = channels as usize * 2;
+        let period_samples = period_frames as usize * hw_channels as usize;
         let hw_period_bytes = period_frames as usize * hw_fb;
-        self.scratch.ensure_geometry(period_frames, channels, hw_fb);
+        self.scratch.ensure_playback_geometry(period_frames, hw_channels, hw_fb);
 
         let mut wake_client = [false; MAX_STREAMS];
         let mut stop_after = false;
@@ -496,7 +806,7 @@ impl AudioService {
 
             for ci in 0..client_count {
                 let c = &mut self.clients[ci];
-                if c.channels != channels || !c.is_alive() {
+                if c.is_capture || !c.is_alive() {
                     continue;
                 }
                 let Some(slot) = self.core.stream(c.id) else { continue };
@@ -505,12 +815,19 @@ impl AudioService {
 
                 let region = c.mapped.region();
                 let wp = region.load_acquire32(OFF_WRITE_POS);
-                let avail = available_frames(wp, c.read_pos, c.cap_frames);
-                let take = avail.min(period_frames);
+                let avail = available_frames(wp, c.cursor, c.cap_frames);
+                if avail == 0 {
+                    continue;
+                }
+
+                let need = c.resampler.input_frames_for(period_frames as usize);
+                let max_buf_frames = self.scratch.client_raw.len() / c.frame_bytes.max(1);
+                let take = (avail as usize).min(need).min(max_buf_frames) as u32;
                 if take == 0 {
                     continue;
                 }
-                if let Some((o1, l1, o2, l2)) = frame_spans(c.read_pos, take, c.cap_frames, client_fb) {
+
+                if let Some((o1, l1, o2, l2)) = frame_spans(c.cursor, take, c.cap_frames, c.frame_bytes) {
                     let total_bytes = l1 + l2;
                     if l1 > 0 {
                         region.read_bytes(o1, &mut self.scratch.client_raw[..l1]);
@@ -518,17 +835,33 @@ impl AudioService {
                     if l2 > 0 {
                         region.read_bytes(o2, &mut self.scratch.client_raw[l1..total_bytes]);
                     }
-                    let decoded = decode_s16le(&self.scratch.client_raw[..total_bytes], &mut self.scratch.client_pcm[ci][..period_samples]);
-                    active_len[ci] = decoded;
-                    c.read_pos = c.read_pos.wrapping_add(take);
-                    region.store_release32(OFF_READ_POS, c.read_pos);
-                    had_audio = true;
-                    wake_client[ci] = true;
-                    self.core.set_stream_active(c.id, true);
+                    let decoded_samples =
+                        decode_client_pcm(&self.scratch.client_raw[..total_bytes], c.format, &mut self.scratch.client_decoded);
+                    let remixed_frames = remix_channels(
+                        &self.scratch.client_decoded[..decoded_samples],
+                        c.channels as usize,
+                        &mut self.scratch.client_remixed,
+                        hw_channels as usize,
+                    );
+                    let remixed_samples = remixed_frames * hw_channels as usize;
+                    let (consumed_frames, produced_frames) = c
+                        .resampler
+                        .process(&self.scratch.client_remixed[..remixed_samples], &mut self.scratch.client_pcm[ci][..period_samples]);
+
+                    if consumed_frames > 0 {
+                        c.cursor = c.cursor.wrapping_add(consumed_frames as u32);
+                        region.store_release32(OFF_READ_POS, c.cursor);
+                        self.core.record_stream_frames(c.id, consumed_frames as u64);
+                        wake_client[ci] = true;
+                    }
+                    if produced_frames > 0 {
+                        active_len[ci] = produced_frames * hw_channels as usize;
+                        had_audio = true;
+                        self.core.set_stream_active(c.id, true);
+                    }
                 }
             }
 
-            // Build borrowed input descriptor array for `mix_s16le`.
             let mut inputs: [(&[i16], u32, bool); MAX_STREAMS] = [(&[], 0, true); MAX_STREAMS];
             let mut n_inputs = 0usize;
             for ci in 0..client_count {
@@ -572,10 +905,8 @@ impl AudioService {
             }
         }
 
-        // Wake live clients whose rings had frames consumed (or have free space)
-        // when the client opted into period wakeups (`OFF_WAKE_FLAGS & 1 != 0`).
         for (ci, c) in self.clients.iter().enumerate() {
-            if !c.is_alive() {
+            if c.is_capture || !c.is_alive() {
                 continue;
             }
             let region = c.mapped.region();
@@ -583,15 +914,119 @@ impl AudioService {
                 continue;
             }
             let wp = region.load_acquire32(OFF_WRITE_POS);
-            let has_space = free_frames(wp, c.read_pos, c.cap_frames) >= period_frames;
+            let min_space = c.resampler.input_frames_for(period_frames as usize).min(c.cap_frames as usize) as u32;
+            let has_space = free_frames(wp, c.cursor, c.cap_frames) >= min_space.max(1);
             if (ci < MAX_STREAMS && wake_client[ci]) || has_space {
                 let _ = sys::signal(c.events.cap());
             }
         }
 
-        self.reap_revoked_clients();
+        self.reap_revoked();
         if stop_after || (!priming && !self.core.should_run_hw()) {
             self.stop_hw();
+        }
+    }
+
+    /// Drain newly captured hardware PCM periods from `self.hw_cap`, convert &
+    /// resample into every live capture client ring, and signal client `events`.
+    fn drain_capture_from_hw(&mut self) {
+        self.reap_revoked();
+        if !self.core.has_capture_streams() {
+            self.stop_hw_capture();
+            return;
+        }
+        let Some(hc) = &mut self.hw_cap else { return };
+        let hw_region = hc.ring.shared();
+        let hw_write = hw_region.load_acquire32(OFF_WRITE_POS);
+        let avail = available_frames(hw_write, hc.read_pos, hc.cap_frames);
+        if avail < hc.period_frames {
+            return;
+        }
+
+        let period_frames = hc.period_frames;
+        let hw_channels = hc.channels;
+        let hw_format = hc.format;
+        let hw_fb = hc.frame_bytes;
+        let hw_cap = hc.cap_frames;
+        let periods = (avail / period_frames).min(4);
+        let input_muted = self.core.input_muted();
+        self.scratch.ensure_capture_geometry(period_frames, hw_channels, hw_fb);
+
+        for _ in 0..periods {
+            let Some(hc) = &mut self.hw_cap else { break };
+            let Some((o1, l1, o2, l2)) = frame_spans(hc.read_pos, period_frames, hw_cap, hw_fb) else {
+                break;
+            };
+            let total_bytes = l1 + l2;
+            let hreg = hc.ring.shared();
+            if l1 > 0 {
+                hreg.read_bytes(o1, &mut self.scratch.cap_hw_raw[..l1]);
+            }
+            if l2 > 0 {
+                hreg.read_bytes(o2, &mut self.scratch.cap_hw_raw[l1..total_bytes]);
+            }
+            hc.read_pos = hc.read_pos.wrapping_add(period_frames);
+            hreg.store_release32(OFF_READ_POS, hc.read_pos);
+
+            let hw_samples = period_frames as usize * hw_channels as usize;
+            if input_muted {
+                self.scratch.cap_hw_pcm[..hw_samples].fill(0);
+            } else {
+                let decoded =
+                    decode_hw_to_s16le(&self.scratch.cap_hw_raw[..total_bytes], hw_format, &mut self.scratch.cap_hw_pcm[..hw_samples]);
+                if decoded < hw_samples {
+                    self.scratch.cap_hw_pcm[decoded..hw_samples].fill(0);
+                }
+            }
+
+            let client_count = self.clients.len();
+            for ci in 0..client_count {
+                let c = &mut self.clients[ci];
+                if !c.is_capture || !c.is_alive() {
+                    continue;
+                }
+                let (_consumed, out_frames) = c.resampler.process(&self.scratch.cap_hw_pcm[..hw_samples], &mut self.scratch.cap_resampled);
+                if out_frames == 0 {
+                    continue;
+                }
+                let resampled_samples = out_frames * hw_channels as usize;
+                let remixed_frames = remix_channels(
+                    &self.scratch.cap_resampled[..resampled_samples],
+                    hw_channels as usize,
+                    &mut self.scratch.cap_remixed,
+                    c.channels as usize,
+                );
+                if remixed_frames == 0 {
+                    continue;
+                }
+
+                let region = c.mapped.region();
+                let rp = region.load_acquire32(OFF_READ_POS);
+                let free = free_frames(c.cursor, rp, c.cap_frames) as usize;
+                let write_frames = remixed_frames.min(free);
+                if write_frames == 0 {
+                    continue;
+                }
+                let write_samples = write_frames * c.channels as usize;
+                let encoded_bytes =
+                    encode_client_pcm(&self.scratch.cap_remixed[..write_samples], c.format, &mut self.scratch.cap_client_raw);
+                if let Some((co1, cl1, co2, cl2)) = frame_spans(c.cursor, write_frames as u32, c.cap_frames, c.frame_bytes)
+                    && cl1 + cl2 == encoded_bytes
+                {
+                    if cl1 > 0 {
+                        region.write_bytes(co1, &self.scratch.cap_client_raw[..cl1]);
+                    }
+                    if cl2 > 0 {
+                        region.write_bytes(co2, &self.scratch.cap_client_raw[cl1..encoded_bytes]);
+                    }
+                    c.cursor = c.cursor.wrapping_add(write_frames as u32);
+                    region.store_release32(OFF_WRITE_POS, c.cursor);
+                    self.core.record_stream_frames(c.id, write_frames as u64);
+                    if region.load_acquire32(OFF_WAKE_FLAGS) & 1 != 0 {
+                        let _ = sys::signal(c.events.cap());
+                    }
+                }
+            }
         }
     }
 
@@ -624,25 +1059,41 @@ impl AudioService {
         }
     }
 
-    /// Clean shutdown on `silica_rt::END`: stop hardware DMA and exit 0.
-    fn shutdown(&mut self) -> ! {
-        self.stop_hw();
-        self.hw = None;
-        self.clients.clear();
-        silica_rt::exit(0)
-    }
-}
-
-impl mixer::Server<Handle> for AudioService {
-    fn open_playback<'a>(&'a mut self, label: &'a str, ring: Handle, events: Handle) -> Result<OpenPlaybackReply, Error> {
-        self.reap_revoked_clients();
-        if self.hw.is_none() && !self.pending_recovery {
-            self.refresh_and_attach_device();
-            if self.hw.is_none() && self.core.outputs().is_empty() {
-                return Err(Error::NoDevice);
-            }
+    /// Answer `list_inputs` directly so `InputInfo<'_>` can borrow dynamic
+    /// capture input names from `self.core.inputs()`.
+    fn answer_list_inputs(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
+        if let Err(e) = ListInputsRequest::decode_message(request, caps) {
+            return status_reply(reply, reply_caps, ListInputsRequest::ORDINAL, mixer::VERSION, refusal(e));
         }
+        let muted = self.core.input_muted();
+        let items: Vec<InputInfo<'_>> = self
+            .core
+            .inputs()
+            .iter()
+            .map(|i| InputInfo {
+                id: i.id,
+                name: i.name.as_str(),
+                sample_rate_hz: i.sample_rate_hz,
+                channels: i.channels,
+                active: i.active,
+                muted,
+            })
+            .collect();
+        let rep = ListInputsReply { inputs: Array::new(&items), muted };
+        match rep.encode_message(reply, reply_caps) {
+            Ok(n) => n,
+            Err(_) => status_reply(reply, reply_caps, ListInputsRequest::ORDINAL, mixer::VERSION, Status::ReplyTooLarge),
+        }
+    }
 
+    /// Validate a client-lent ring and notification capability pair and map the ring.
+    fn map_client_ring(
+        ring: &Handle,
+        events: &Handle,
+        channels: u32,
+        format: SampleFormat,
+        min_frames: u32,
+    ) -> Result<(mem::Lent, u32, usize), Error> {
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
         let bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
             Ok(Some(s)) if s.ty == ObjectType::Frame && s.bits >= MIN_RING_BITS && s.bits <= MAX_RING_BITS && s.rights.has(rw) => s.bits,
@@ -652,21 +1103,61 @@ impl mixer::Server<Handle> for AudioService {
             Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => {}
             _ => return Err(Error::BadMemory),
         }
-
-        let (sample_rate_hz, channels, period_frames) = self.core.active_geometry();
+        let hw_fmt = sample_format_to_hw(format).ok_or(Error::UnsupportedFormat)?;
+        let fb = client_frame_bytes(channels, format).ok_or(Error::UnsupportedFormat)?;
         let ring_bytes = 1usize.checked_shl(u32::from(bits)).ok_or(Error::BadMemory)?;
-        let cap_frames = ring_capacity_frames(ring_bytes, channels, Format::PcmS16le).ok_or(Error::BadMemory)?;
-        if cap_frames < period_frames {
+        let cap_frames = ring_capacity_frames(ring_bytes, channels, hw_fmt).ok_or(Error::BadMemory)?;
+        if cap_frames < min_frames.max(1) {
             return Err(Error::BadMemory);
         }
-
         let mapped = mem::Lent::map(ring.cap(), bits, rw).map_err(|_| Error::BadMemory)?;
-        let region = mapped.region();
-        region.store_release32(OFF_CAPACITY, cap_frames);
-        let read_pos = region.load_acquire32(OFF_READ_POS);
+        mapped.region().store_release32(OFF_CAPACITY, cap_frames);
+        Ok((mapped, cap_frames, fb))
+    }
 
-        let stream_id = self.core.open_stream(self.caller_badge, label)?;
-        self.clients.push(ClientStream { id: stream_id, ring, events, mapped, cap_frames, channels, read_pos });
+    /// Clean shutdown on `silica_rt::END`: stop hardware DMA and exit 0.
+    fn shutdown(&mut self) -> ! {
+        self.stop_hw();
+        self.stop_hw_capture();
+        self.hw = None;
+        self.hw_cap = None;
+        self.clients.clear();
+        self.delegations.clear();
+        silica_rt::exit(0)
+    }
+}
+
+impl mixer::Server<Handle> for AudioService {
+    fn open_playback<'a>(&'a mut self, label: &'a str, ring: Handle, events: Handle) -> Result<OpenPlaybackReply, Error> {
+        self.reap_revoked();
+        if self.hw.is_none() && !self.pending_recovery {
+            self.refresh_and_attach_devices();
+            if self.hw.is_none() && self.core.outputs().is_empty() {
+                return Err(Error::NoDevice);
+            }
+        }
+
+        let (sample_rate_hz, channels, period_frames) = self.core.active_geometry();
+        let (mapped, cap_frames, fb) = Self::map_client_ring(&ring, &events, channels, SampleFormat::S16le, period_frames)?;
+        let read_pos = mapped.region().load_acquire32(OFF_READ_POS);
+        let ring_notice = watch_gone(ring.cap(), SIG_GRANT_REVOKED);
+
+        let stream_id = self.core.open_stream_v2(self.caller_badge, false, label, sample_rate_hz, channels, SampleFormat::S16le)?;
+        self.clients.push(ClientStream {
+            id: stream_id,
+            is_capture: false,
+            ring,
+            _ring_notice: ring_notice,
+            events,
+            mapped,
+            cap_frames,
+            sample_rate_hz,
+            channels,
+            format: SampleFormat::S16le,
+            frame_bytes: fb,
+            cursor: read_pos,
+            resampler: StreamResampler::new(sample_rate_hz, sample_rate_hz, channels as usize),
+        });
 
         if self.core.should_run_hw() && !self.core.is_hw_running() {
             self.start_hw();
@@ -675,8 +1166,104 @@ impl mixer::Server<Handle> for AudioService {
         Ok(OpenPlaybackReply { stream_id, sample_rate_hz, channels, period_frames })
     }
 
+    fn open_playback_v2<'a>(
+        &'a mut self,
+        label: &'a str,
+        sample_rate_hz: u32,
+        channels: u32,
+        format: SampleFormat,
+        ring: Handle,
+        events: Handle,
+    ) -> Result<OpenPlaybackV2Reply<Handle>, Error> {
+        self.reap_revoked();
+        if self.hw.is_none() && !self.pending_recovery {
+            self.refresh_and_attach_devices();
+            if self.hw.is_none() && self.core.outputs().is_empty() {
+                return Err(Error::NoDevice);
+            }
+        }
+
+        let (hw_sample_rate_hz, hw_channels, period_frames) = self.core.active_geometry();
+        let min_frames = (((u64::from(period_frames) * u64::from(sample_rate_hz)) / u64::from(hw_sample_rate_hz.max(1))) as u32).max(16);
+        let (mapped, cap_frames, fb) = Self::map_client_ring(&ring, &events, channels, format, min_frames)?;
+        let read_pos = mapped.region().load_acquire32(OFF_READ_POS);
+        let wake = lend(slots::EVENTS, Rights::WRITE, SIG_CLIENT_DATA).ok_or(Error::TooManyStreams)?;
+        let ring_notice = watch_gone(ring.cap(), SIG_GRANT_REVOKED);
+
+        let stream_id = self.core.open_stream_v2(self.caller_badge, false, label, sample_rate_hz, channels, format)?;
+        self.clients.push(ClientStream {
+            id: stream_id,
+            is_capture: false,
+            ring,
+            _ring_notice: ring_notice,
+            events,
+            mapped,
+            cap_frames,
+            sample_rate_hz,
+            channels,
+            format,
+            frame_bytes: fb,
+            cursor: read_pos,
+            resampler: StreamResampler::new(sample_rate_hz, hw_sample_rate_hz, hw_channels as usize),
+        });
+
+        if self.core.should_run_hw() && !self.core.is_hw_running() {
+            self.start_hw();
+        }
+
+        Ok(OpenPlaybackV2Reply { stream_id, wake, hw_sample_rate_hz, hw_channels, period_frames })
+    }
+
+    fn open_capture<'a>(
+        &'a mut self,
+        label: &'a str,
+        sample_rate_hz: u32,
+        channels: u32,
+        format: SampleFormat,
+        ring: Handle,
+        events: Handle,
+    ) -> Result<OpenCaptureReply<Handle>, Error> {
+        self.reap_revoked();
+        self.refresh_devices();
+        self.ensure_hw_capture_attached();
+        if self.hw_cap.is_none() && self.core.inputs().is_empty() {
+            return Err(Error::NoDevice);
+        }
+
+        let (hw_sample_rate_hz, hw_channels, period_frames) = self.core.active_capture_geometry();
+        let min_frames = (((u64::from(period_frames) * u64::from(sample_rate_hz)) / u64::from(hw_sample_rate_hz.max(1))) as u32).max(16);
+        let (mapped, cap_frames, fb) = Self::map_client_ring(&ring, &events, channels, format, min_frames)?;
+        let write_pos = mapped.region().load_acquire32(OFF_WRITE_POS);
+        let wake = lend(slots::EVENTS, Rights::WRITE, SIG_CLIENT_DATA).ok_or(Error::TooManyStreams)?;
+        let ring_notice = watch_gone(ring.cap(), SIG_GRANT_REVOKED);
+
+        let stream_id = self.core.open_stream_v2(self.caller_badge, true, label, sample_rate_hz, channels, format)?;
+        self.clients.push(ClientStream {
+            id: stream_id,
+            is_capture: true,
+            ring,
+            _ring_notice: ring_notice,
+            events,
+            mapped,
+            cap_frames,
+            sample_rate_hz,
+            channels,
+            format,
+            frame_bytes: fb,
+            cursor: write_pos,
+            resampler: StreamResampler::new(hw_sample_rate_hz, sample_rate_hz, hw_channels as usize),
+        });
+
+        self.ensure_hw_capture_attached();
+        if self.core.should_run_hw_capture() && !self.core.is_hw_capture_running() {
+            self.start_hw_capture();
+        }
+
+        Ok(OpenCaptureReply { stream_id, wake, hw_sample_rate_hz, hw_channels, period_frames })
+    }
+
     fn close_stream(&mut self, stream_id: u32) -> Result<CloseStreamReply, Error> {
-        self.reap_revoked_clients();
+        self.reap_revoked();
         let has_control = (self.caller_scopes & scope::MIXER_CONTROL) != 0;
         self.core.close_stream(stream_id, self.caller_badge, has_control)?;
         if let Some(pos) = self.clients.iter().position(|c| c.id == stream_id) {
@@ -685,11 +1272,14 @@ impl mixer::Server<Handle> for AudioService {
         if !self.core.should_run_hw() && self.core.is_hw_running() {
             self.stop_hw();
         }
+        if !self.core.should_run_hw_capture() && self.core.is_hw_capture_running() {
+            self.stop_hw_capture();
+        }
         Ok(CloseStreamReply {})
     }
 
     fn set_stream_volume(&mut self, stream_id: u32, volume_pct: u32, muted: bool) -> Result<SetStreamVolumeReply, Error> {
-        self.reap_revoked_clients();
+        self.reap_revoked();
         let has_control = (self.caller_scopes & scope::MIXER_CONTROL) != 0;
         self.core.set_stream_volume(stream_id, self.caller_badge, has_control, volume_pct, muted)?;
         self.sync_playback_state();
@@ -697,13 +1287,12 @@ impl mixer::Server<Handle> for AudioService {
     }
 
     fn list_outputs<'a>(&'a mut self) -> ListOutputsReply<'a> {
-        // Handled directly in `Events::call` via `answer_list_outputs`.
         ListOutputsReply { outputs: Array::new(&[]), master_volume_pct: self.core.master_volume_pct(), muted: self.core.master_muted() }
     }
 
     fn select_output(&mut self, output_id: u32) -> Result<SelectOutputReply, Error> {
         if self.core.select_output(output_id).is_err() {
-            self.refresh_outputs();
+            self.refresh_devices();
             self.core.select_output(output_id)?;
         }
         let already_attached = self.hw.as_ref().is_some_and(|hw| hw.id == output_id);
@@ -731,11 +1320,100 @@ impl mixer::Server<Handle> for AudioService {
     }
 
     fn stats(&mut self) -> StatsReply {
-        self.reap_revoked_clients();
+        self.reap_revoked();
         if self.core.is_hw_running() {
             self.sync_hw_underruns();
         }
         StatsReply { stats: self.core.stats() }
+    }
+
+    fn list_inputs<'a>(&'a mut self) -> ListInputsReply<'a> {
+        ListInputsReply { inputs: Array::new(&[]), muted: self.core.input_muted() }
+    }
+
+    fn select_input(&mut self, input_id: u32) -> Result<SelectInputReply, Error> {
+        if self.core.select_input(input_id).is_err() {
+            self.refresh_devices();
+            self.core.select_input(input_id)?;
+        }
+        let already_attached = self.hw_cap.as_ref().is_some_and(|hc| hc.id == input_id);
+        if !already_attached {
+            self.stop_hw_capture();
+            self.hw_cap = None;
+            self.core.set_hw_capture_open(false);
+            if self.core.has_capture_streams() {
+                let name = self.core.active_input().map(|i| i.name.clone()).unwrap_or_default();
+                match self.open_hw_capture_device(input_id, &name) {
+                    Ok(hc) => {
+                        let hw_rate = hc.sample_rate_hz;
+                        for c in &mut self.clients {
+                            if c.is_capture {
+                                c.resampler = StreamResampler::new(hw_rate, c.sample_rate_hz, hc.channels as usize);
+                            }
+                        }
+                        self.hw_cap = Some(hc);
+                        self.core.set_hw_capture_open(true);
+                        if self.core.should_run_hw_capture() {
+                            self.start_hw_capture();
+                        }
+                    }
+                    Err(()) => return Err(Error::Hardware),
+                }
+            }
+        }
+        Ok(SelectInputReply {})
+    }
+
+    fn stream_clock(&mut self, stream_id: u32) -> Result<StreamClockReply, Error> {
+        self.reap_revoked();
+        let has_control = (self.caller_scopes & scope::MIXER_CONTROL) != 0;
+        let is_capture = self.core.stream(stream_id).is_some_and(|s| s.is_capture);
+        let (hw_latency, hw_rate) = if is_capture {
+            match &self.hw_cap {
+                Some(hc) => {
+                    let wp = hc.ring.shared().load_acquire32(OFF_WRITE_POS);
+                    (available_frames(wp, hc.read_pos, hc.cap_frames).saturating_add(hc.period_frames), hc.sample_rate_hz)
+                }
+                None => (0, DEFAULT_SAMPLE_RATE),
+            }
+        } else {
+            match &self.hw {
+                Some(hw) => {
+                    let rp = hw.ring.shared().load_acquire32(OFF_READ_POS);
+                    (available_frames(hw.write_pos, rp, hw.cap_frames), hw.sample_rate_hz)
+                }
+                None => (0, DEFAULT_SAMPLE_RATE),
+            }
+        };
+        let clock = self.core.stream_clock(stream_id, self.caller_badge, has_control, hw_latency, hw_rate)?;
+        Ok(StreamClockReply { clock })
+    }
+
+    fn delegate(&mut self, scopes: u64, watch: Handle) -> Result<DelegateReply<Handle>, Error> {
+        self.reap_revoked();
+        let allowed = scope::MIXER_PLAY | scope::MIXER_CAPTURE | scope::MIXER_CONTROL;
+        if scopes == 0 || (scopes & !allowed) != 0 || (scopes & !self.caller_scopes) != 0 {
+            return Err(Error::Refused);
+        }
+        match sys::inspect_slot(slots::SPACE, watch.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Notification => {}
+            _ => return Err(Error::BadMemory),
+        }
+        let del_id = self.core.create_delegation(scopes)?;
+        let badge = delegated_badge(del_id, scopes);
+        let rights = Rights(Rights::WRITE.0 | Rights::GRANT.0);
+        let Some(mixer) = lend(ENDPOINT, rights, badge) else {
+            let _ = self.core.revoke_delegation(del_id);
+            return Err(Error::TooManyStreams);
+        };
+        let notice = watch_gone(watch.cap(), SIG_GRANT_REVOKED);
+        self.delegations.push(DelegationWatch { id: del_id, watch, _notice: notice });
+        Ok(DelegateReply { mixer })
+    }
+
+    fn set_input_mute(&mut self, muted: bool) -> Result<SetInputMuteReply, Error> {
+        self.core.set_input_mute(muted);
+        Ok(SetInputMuteReply {})
     }
 }
 
@@ -748,13 +1426,22 @@ impl Events for AudioService {
         reply: &mut dyn ReplyBuf,
         reply_caps: &mut CapList<Handle>,
     ) -> usize {
+        self.reap_revoked();
         self.caller_badge = badge;
         self.caller_scopes = scope::of(badge);
+        if !self.core.is_caller_live(badge) {
+            let ord = Header::decode(request).map_or(0, |h| h.ordinal);
+            return status_reply(reply.buf(), reply_caps, ord, mixer::VERSION, Status::PermissionDenied);
+        }
         if let Ok(h) = Header::decode(request)
             && !h.reply
-            && h.ordinal == ListOutputsRequest::ORDINAL
         {
-            return self.answer_list_outputs(request, caps, reply.buf(), reply_caps);
+            if h.ordinal == ListOutputsRequest::ORDINAL {
+                return self.answer_list_outputs(request, caps, reply.buf(), reply_caps);
+            }
+            if h.ordinal == ListInputsRequest::ORDINAL {
+                return self.answer_list_inputs(request, caps, reply.buf(), reply_caps);
+            }
         }
         mixer::dispatch_scoped(self, Caller::new(self.caller_scopes), request, caps, reply, reply_caps)
     }
@@ -763,28 +1450,42 @@ impl Events for AudioService {
         if bits & silica_rt::END != 0 {
             self.shutdown();
         }
+        if bits & SIG_GRANT_REVOKED != 0 {
+            self.reap_revoked();
+        }
         if bits & SIG_DEVMGR_RESTART != 0 {
             self.register_watch();
-            self.refresh_and_attach_device();
+            self.refresh_and_attach_devices();
         }
         if bits & SIG_DEVICE_GONE != 0 {
             self.handle_device_gone();
         }
+        if bits & SIG_CAPTURE_DEVICE_GONE != 0 {
+            self.handle_capture_device_gone();
+        }
         if bits & SIG_DEVICES_CHANGED != 0 {
-            self.refresh_and_attach_device();
+            self.refresh_and_attach_devices();
+        }
+        if bits & SIG_CLIENT_DATA != 0 {
+            self.sync_playback_state();
+            if self.core.is_hw_running() {
+                self.mix_periods_into_hw(false);
+            }
         }
         if bits & SIG_HW_PERIOD != 0 && self.core.is_hw_running() {
             self.mix_periods_into_hw(false);
         }
+        if bits & SIG_HW_CAPTURE_PERIOD != 0 && self.core.is_hw_capture_running() {
+            self.drain_capture_from_hw();
+        }
     }
 
     fn deadline(&self) -> Option<u64> {
-        // Zero armed timers when silent (and event-driven when active): 0 idle wakeups.
         None
     }
 
     fn timer(&mut self) {
-        if !self.core.should_run_hw() {
+        if !self.core.should_run_hw() && !self.core.should_run_hw_capture() {
             self.core.note_idle_wakeup();
         }
     }
@@ -794,7 +1495,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     let devices = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));
     let mut service = AudioService::new(devices);
     service.register_watch();
-    service.refresh_and_attach_device();
+    service.refresh_and_attach_devices();
     if service.hw.is_none() {
         println!("audiod: no audio output yet; watching device manager");
     }

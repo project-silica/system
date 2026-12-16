@@ -80,6 +80,7 @@ members = [
     "drivers/virtio-console",
     "drivers/fbdisplay",
     "drivers/xhci",
+    "drivers/uvc",
     "drivers/i225",
     "drivers/hda",
     "drivers/virtio-gpu",
@@ -100,7 +101,7 @@ members = [
     "desktop/apps/settings",
 ]
 # The libraries also build on the host, for clippy; the programs need the Silica target.
-default-members = ["rt", "shm", "native", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/golden", "png", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/shell", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/text", "desktop/apps/settings"]
+default-members = ["rt", "shm", "native", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/uvc", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/golden", "png", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/shell", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/text", "desktop/apps/settings"]
 
 [workspace.package]
 version = "0.0.0"
@@ -137,6 +138,7 @@ silica-remote = { path = "remote/proto" }
 silica-protocols = { path = "protocols" }
 silica-audio = { path = "audio" }
 silica-input = { path = "input" }
+uvc = { path = "drivers/uvc" }
 silica-ui = { path = "desktop/ui" }
 silica-golden = { path = "desktop/golden" }
 silica-png = { path = "png" }

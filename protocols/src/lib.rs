@@ -31,6 +31,11 @@ pub mod audio {
     include!(concat!(env!("OUT_DIR"), "/silica_audio_mixer.rs"));
 }
 
+/// `silica.camera.Device`.
+pub mod camera {
+    include!(concat!(env!("OUT_DIR"), "/silica_camera_device.rs"));
+}
+
 /// `silica.ui.A11y`, `silica.ui.Surface`, `silica.ui.Compositor`, `silica.ui.Notifications`, and shared UI event ring records.
 pub mod ui {
     include!(concat!(env!("OUT_DIR"), "/silica_ui_a11y.rs"));
@@ -243,6 +248,8 @@ pub mod scope {
     /// `silica.device.Manager`: `publish` and `unpublish` hotplugged child
     /// devices (granted only to bus host drivers such as `xhci`).
     pub const DEVICE_BUS: u64 = 1 << 12;
+    /// `silica.device.Manager`: `list`, `open` and `watch` of camera devices.
+    pub const DEVICE_CAMERA: u64 = 1 << 13;
 
     /// `silica.block.Partitions`: `list`.
     pub const PARTITIONS_LIST: u64 = 1 << 0;
@@ -410,6 +417,7 @@ pub mod scope {
                 ("tpm", DEVICE_TPM),
                 ("audio", DEVICE_AUDIO),
                 ("bus", DEVICE_BUS),
+                ("camera", DEVICE_CAMERA),
             ],
             "silica.block.Partitions" => &[("list", PARTITIONS_LIST), ("open", PARTITIONS_OPEN)],
             "silica.fs.Directory" => {

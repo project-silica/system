@@ -970,8 +970,7 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
         }
 
         mixer.close_stream(opened.stream_id).map_err(|e| format!("mixer.close_stream: {e:?}"))?;
-        // Allow hardware DMA stop & ring cleanup to settle before quiet-idle check.
-        sleep_ns(timer, 150 * MILLI);
+        sleep_ns(timer, 80 * MILLI);
 
         if mixed == 0 {
             return Err(format!("mixer mixed 0 frames across {out_count} output(s)"));
@@ -979,7 +978,109 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
         if underruns != 0 {
             return Err(format!("mixer reported {underruns} underruns during playback"));
         }
-        println!("desktopcheck: audio mixed {mixed} frames across {out_count} output(s) with 0 underruns");
+
+        // Phase 5: verify open_playback_v2 resampling (44.1 kHz mono), stream_clock,
+        // >20 ms idle-pause resume via `wake` notification, list_inputs, and live CapRevoke.
+        let in_count = mixer.list_inputs().map_err(|e| format!("mixer.list_inputs: {e:?}"))?.inputs.len();
+        mixer.set_input_mute(true).map_err(|e| format!("mixer.set_input_mute(true): {e:?}"))?;
+        mixer.set_input_mute(false).map_err(|e| format!("mixer.set_input_mute(false): {e:?}"))?;
+
+        {
+            let ring2 = SharedMemory::new(AUDIO_RING_BITS).map_err(|e| format!("audio v2 ring alloc: {e:?}"))?;
+            let ev2 = new_note()?;
+            let v2 = mixer
+                .open_playback_v2(
+                    "desktopcheck-v2",
+                    44_100,
+                    1,
+                    mixer::SampleFormat::S16le,
+                    lend(ring2.frame(), RW, 0)?,
+                    lend(ev2.cap(), Rights::WRITE, 1)?,
+                )
+                .map_err(|e| format!("mixer.open_playback_v2: {e:?}"))?;
+            let mem2 = ring2.shared();
+            let cap2 = mem2.load_acquire32(OFF_CAPACITY);
+            let mut wp2 = mem2.load_acquire32(OFF_READ_POS);
+            let mut ph2 = 0u32;
+            push_audio_frames(&mem2, &mut wp2, cap2, 2, 1600, &mut ph2);
+            let _ = sys::signal(v2.wake.cap());
+            sleep_ns(timer, 60 * MILLI);
+            let clk = mixer.stream_clock(v2.stream_id).map_err(|e| format!("mixer.stream_clock: {e:?}"))?.clock;
+            if clk.frames_processed == 0 || clk.sample_rate_hz != 44_100 {
+                return Err(format!("unexpected stream_clock for 44.1kHz mono v2 stream: {clk:?}"));
+            }
+            // Wait >60 ms with empty ring so audiod stops HW DMA (idle silence).
+            sleep_ns(timer, 80 * MILLI);
+            let paused_mixed = mixer.stats().map_err(|e| format!("mixer.stats(paused): {e:?}"))?.stats.frames_mixed;
+            // Push new PCM frames and signal `wake` -> HW DMA MUST resume cleanly!
+            push_audio_frames(&mem2, &mut wp2, cap2, 2, 1600, &mut ph2);
+            let _ = sys::signal(v2.wake.cap());
+            sleep_ns(timer, 60 * MILLI);
+            let resumed_mixed = mixer.stats().map_err(|e| format!("mixer.stats(resumed): {e:?}"))?.stats.frames_mixed;
+            mixer.close_stream(v2.stream_id).map_err(|e| format!("mixer.close_stream(v2): {e:?}"))?;
+            if resumed_mixed <= paused_mixed {
+                return Err(format!("audiod failed to resume playback after >20ms pause ({paused_mixed} -> {resumed_mixed})"));
+            }
+        }
+
+        // Phase 5 security check: live CapRevoke via Mixer::delegate tears down active playback & capture immediately.
+        {
+            let watch_root = new_note()?;
+            let watch_gate = lend(watch_root.cap(), Rights::READ, 0)?;
+            let watch_child = lend(watch_gate.cap(), Rights::READ, 0)?;
+            let scopes = silica_protocols::scope::MIXER_PLAY | silica_protocols::scope::MIXER_CAPTURE;
+            let del = mixer.delegate(scopes, watch_child).map_err(|e| format!("mixer.delegate: {e:?}"))?;
+            let mut del_client = MixerClient::from(Channel::owned_within(del.mixer, RPC_LIMIT));
+
+            let del_ring = SharedMemory::new(AUDIO_RING_BITS).map_err(|e| format!("del ring alloc: {e:?}"))?;
+            let del_ev = new_note()?;
+            let del_play = del_client
+                .open_playback_v2(
+                    "delegated-play",
+                    48_000,
+                    2,
+                    mixer::SampleFormat::S16le,
+                    lend(del_ring.frame(), RW, 0)?,
+                    lend(del_ev.cap(), Rights::WRITE, 1)?,
+                )
+                .map_err(|e| format!("delegated open_playback_v2: {e:?}"))?;
+            let _del_cap = if in_count >= 1 {
+                let cap_ring = SharedMemory::new(AUDIO_RING_BITS).map_err(|e| format!("cap ring alloc: {e:?}"))?;
+                let cap_ev = new_note()?;
+                let c = del_client
+                    .open_capture(
+                        "delegated-mic",
+                        16_000,
+                        1,
+                        mixer::SampleFormat::S16le,
+                        lend(cap_ring.frame(), RW, 0)?,
+                        lend(cap_ev.cap(), Rights::WRITE, 1)?,
+                    )
+                    .map_err(|e| format!("delegated open_capture: {e:?}"))?;
+                Some((cap_ring, cap_ev, c))
+            } else {
+                None
+            };
+
+            // Revoke the delegation watch token -> audiod MUST tear down all delegated streams immediately!
+            let _ = watch_gate.revoke();
+            drop(watch_gate);
+            sleep_ns(timer, 50 * MILLI);
+
+            let after_st = mixer.stats().map_err(|e| format!("mixer.stats(after revoke): {e:?}"))?.stats;
+            if after_st.active_streams != 0 {
+                return Err(format!("audiod failed to tear down delegated streams on CapRevoke (active={})", after_st.active_streams));
+            }
+            if del_client.stream_clock(del_play.stream_id).is_ok() {
+                return Err(String::from("revoked delegated mixer endpoint still accepted stream_clock RPC"));
+            }
+        }
+
+        // Allow hardware DMA stop & ring cleanup to settle before quiet-idle check.
+        sleep_ns(timer, 150 * MILLI);
+        println!(
+            "desktopcheck: audio mixed {mixed} frames across {out_count} output(s), {in_count} input(s) (v2 resample + pause-resume + live CapRevoke PASS)"
+        );
     } else {
         println!("desktopcheck: no hardware audio outputs present; verified mixer control path");
     }
