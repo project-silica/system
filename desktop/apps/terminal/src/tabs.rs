@@ -20,13 +20,23 @@ impl TerminalWindow {
     pub fn new(w: u32, h: u32) -> Self {
         Self { sessions: alloc::vec![TerminalState::new(w, h)], active: 0, nodes: Vec::new() }
     }
+    /// Update the live system accent palette across every open terminal tab.
+    pub fn set_accent(&mut self, accent: AccentColor) -> bool {
+        let mut changed = false;
+        for session in &mut self.sessions {
+            changed |= session.set_accent(accent);
+        }
+        changed
+    }
     fn select(&mut self, i: usize) -> TerminalAction {
         let (w, h) = self.pixel_size();
         let tiled = self.maximized_or_tiled;
+        let accent = self.accent;
         let count = self.sessions.len();
         if i == count {
             let mut tab = TerminalState::new(w, h);
             tab.set_user(&self.user);
+            tab.set_accent(accent);
             self.sessions.push(tab);
         } else if i == count + 1 {
             self.search = if self.search.is_some() { None } else { Some(String::new()) };
