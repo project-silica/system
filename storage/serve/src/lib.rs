@@ -19,13 +19,16 @@
 
 extern crate alloc;
 
+mod locks;
+
 use alloc::vec::Vec;
+use locks::{Locks, Refused};
 use silica_fs::{Error as FsError, Kind, ROOT, Volume};
 use silica_idl_rt::{Array, Caller, CapList, Header, Status, encode_error_reply, status_reply};
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::file::{self as file, Error as FileError};
 use silica_protocols::scope;
-use silica_rt::ipc::Handle;
+use silica_rt::ipc::{Handle, free_slot};
 use silica_rt::mem::Lent;
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
@@ -165,6 +168,29 @@ pub trait Host {
     }
 }
 
+/// A lock's holder: the notification its owner lent, and the kernel's word
+/// for when that goes.
+struct Holder {
+    /// Declared first, so it goes first: letting go of `note` here signals
+    /// nothing.
+    _notice: Handle,
+    note: Handle,
+    /// The kernel's number for the notification.
+    object: u64,
+}
+
+impl locks::Holder for Holder {
+    fn alive(&self) -> bool {
+        sys::inspect_slot(slots::SPACE, self.note.cap().0).is_ok_and(|s| s.is_some())
+    }
+    fn tell(&self) {
+        let _ = sys::signal(self.note.cap());
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.object == other.object
+    }
+}
+
 /// The server of one volume.
 pub struct Server<H: Host> {
     /// What it serves.
@@ -176,16 +202,39 @@ pub struct Server<H: Host> {
     who: Who,
     /// Directories watched, and whom to signal.
     watchers: Vec<(u64, Handle)>,
+    /// Files locked, and who waits for them.
+    locks: Locks<Holder>,
+    /// Signalled with `unlocked` when a lock's holder goes.
+    listen: Cap,
+    unlocked: u64,
     buf: Vec<u8>,
     /// `buf` holds a key just returned: wiped before the next call.
     key_in_buf: bool,
 }
 
 impl<H: Host> Server<H> {
-    /// A server of `host` whose clients call `endpoint`.
-    pub fn new(host: H, endpoint: Cap) -> Server<H> {
+    /// A server of `host` whose clients call `endpoint`, and which is to
+    /// have its [`Server::unlocked`] called when `listen` is signalled with
+    /// the bits `unlocked`.
+    pub fn new(host: H, endpoint: Cap, listen: Cap, unlocked: u64) -> Server<H> {
         let object = sys::inspect_slot(slots::SPACE, endpoint.0).ok().flatten().map_or(0, |s| s.object);
-        Server { host, endpoint, object, who: Who::of(0), watchers: Vec::new(), buf: Vec::new(), key_in_buf: false }
+        Server {
+            host,
+            endpoint,
+            object,
+            who: Who::of(0),
+            watchers: Vec::new(),
+            locks: Locks::new(),
+            listen,
+            unlocked,
+            buf: Vec::new(),
+            key_in_buf: false,
+        }
+    }
+
+    /// The holder of some lock is gone: give it to who waits.
+    pub fn unlocked(&mut self) {
+        self.locks.settle(None);
     }
 
     /// Directory `id` changed: tell whoever watches it. A watcher whose
@@ -501,6 +550,23 @@ impl<H: Host> file::Server<Handle> for Server<H> {
     fn sync(&mut self) -> Result<file::SyncReply, FileError> {
         self.file()?.sync().map_err(file_error)?;
         Ok(file::SyncReply {})
+    }
+
+    fn lock(&mut self, shared: bool, holder: Handle, wait: bool) -> Result<file::LockReply, FileError> {
+        let id = self.who.id;
+        self.file()?.stat(id).map_err(file_error)?;
+        let note = sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten().ok_or(FileError::Invalid)?;
+        // One that cannot be signalled could not be told of its lock.
+        if note.ty != ObjectType::Notification || note.rights.0 & Rights::WRITE.0 == 0 {
+            return Err(FileError::Invalid);
+        }
+        let notice = Handle::new(Cap(free_slot().ok_or(FileError::NoRoom)?));
+        sys::cap_notice(holder.cap(), self.listen, notice.cap(), self.unlocked).map_err(|_| FileError::NoRoom)?;
+        let held = self.locks.lock(id, shared, Holder { _notice: notice, note: holder, object: note.object }, wait).map_err(|e| match e {
+            Refused::Twice => FileError::Invalid,
+            Refused::NoRoom => FileError::NoRoom,
+        })?;
+        Ok(file::LockReply { held })
     }
 
     fn restrict(&mut self, rights: u32) -> Result<file::RestrictReply<Handle>, FileError> {
