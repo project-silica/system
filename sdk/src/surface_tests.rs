@@ -54,6 +54,8 @@ struct World {
     created_min: Option<(u32, u32)>,
     /// The event ring the client lent.
     ring: Option<Mmio>,
+    /// GPU buffers attached: slot, size, stride in bytes.
+    gpu_attached: Vec<(u32, u32, u32, u32)>,
     /// Sizes attached, in order.
     attached: Vec<(u32, u32)>,
     front: Option<usize>,
@@ -327,12 +329,16 @@ impl surface::Server<MockCap> for World {
     fn attach_gpu_buffer(
         &mut self,
         _: MockCap,
+        width: u32,
+        height: u32,
+        stride: u32,
         _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
-        _: u32,
+        slot: u32,
     ) -> Result<surface::AttachGpuBufferReply, surface::Error> {
+        if slot == 0 && self.acked_size != Some((width, height)) {
+            return Err(surface::Error::InvalidSize);
+        }
+        self.gpu_attached.push((slot, width, height, stride));
         Ok(surface::AttachGpuBufferReply {})
     }
 }
@@ -704,7 +710,15 @@ fn custom_channel_factory_event_signal_and_seqlock_state_are_used() {
     let ring = world(|w| w.ring).expect("ring");
     world(|w| w.sent.push((12, 900, 700)));
     let mut slot = silica_shm::seqlock::SeqSlotWriter::<STATE_SLOT_WORDS>::new(ring, STATE_SLOT_OFFSET).expect("slot");
-    let st = SurfaceState { width: 900, height: 700, flags: CONFIGURE_FOCUSED | CONFIGURE_DARK, serial: 12, scale_pct: 150, accent: 3 };
+    let st = SurfaceState {
+        width: 900,
+        height: 700,
+        flags: CONFIGURE_FOCUSED | CONFIGURE_DARK,
+        serial: 12,
+        scale_pct: 150,
+        accent: 3,
+        keymap: 2,
+    };
     slot.write(&st.encode_words());
     let mut out = Vec::new();
     s.poll_events(&mut out);
@@ -794,4 +808,34 @@ fn a_present_names_the_configure_its_frame_was_drawn_for() {
     assert!(s.present(&[]));
     assert_eq!(world(|w| w.drawn_for.clone()), [7, 8, 9]);
     assert!(!s.behind());
+}
+
+#[test]
+fn a_gpu_drawn_surface_acknowledges_a_size_with_the_frame_that_has_it() {
+    let mut s = Surface::<Mock>::on(1, spec(), 800, 600);
+    s.set_gpu_drawn();
+    assert!(s.connect());
+    assert!(world(|w| w.attached.is_empty() && w.acked.is_empty()), "no pixel memory, nothing acknowledged before a frame");
+    let buffer = || MockCap::Plain("Endpoint");
+
+    assert!(!s.attach_gpu(1, buffer(), 3200, 1), "the first buffer comes first");
+    let serial = s.configured();
+    assert!(s.attach_gpu(0, buffer(), 3200, 1) && s.present_gpu(0, &[], serial, 1 << 40));
+    assert!(s.attach_gpu(1, buffer(), 3200, 1) && s.present_gpu(1, &[], serial, 1 << 40));
+    assert_eq!(world(|w| (w.gpu_attached.clone(), w.paced_presents)), (vec![(0, 800, 600, 3200), (1, 800, 600, 3200)], 2));
+    assert!(!s.behind());
+
+    // A new size: the old frames stay on screen, unacknowledged, until a frame has it.
+    send_configure(1000, 700, 0, 8, 100);
+    s.poll_events(&mut Vec::new());
+    assert_eq!((s.width(), s.height()), (1000, 700));
+    assert_eq!(world(|w| w.acked.clone()), vec![serial]);
+    assert!(!s.attach_gpu(1, buffer(), 4000, 1), "the second buffer has the first one's size");
+    assert!(s.attach_gpu(0, buffer(), 4000, 1) && s.present_gpu(0, &[], s.configured(), 1 << 40));
+    assert_eq!(world(|w| w.acked.clone()), vec![serial, 8]);
+
+    // The same size again is acknowledged at once.
+    send_configure(1000, 700, 1, 9, 100);
+    s.poll_events(&mut Vec::new());
+    assert_eq!(world(|w| w.acked.clone()), vec![serial, 8, 9]);
 }

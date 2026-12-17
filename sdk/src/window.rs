@@ -11,15 +11,14 @@ use silica_protocols::ui::surface::{Cursor, Tile};
 use silica_rt::sys::{self, Wait};
 use silica_rt::{ProcessInfo, slots};
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_DISMISS, ACTION_FOCUS, Role, STATE_FOCUSED};
-use silica_ui::chrome::{
-    WindowHeaderA11yIds, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2, graft_header_a11y,
-};
+use silica_ui::chrome::{WindowHeaderA11yIds, WindowHeaderHits, WindowHeaderOpts, draw_window_header_v2, graft_header_a11y};
 use silica_ui::font::GlyphAtlas;
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::tokens::{Theme, ThemeKind, theme};
 
 use crate::Surface;
 use crate::grants::Grants;
+pub use crate::header::{DEFAULT_HEADER_HEIGHT, HeaderAction, HeaderState};
 pub use crate::surface::{HeaderControl, next_expand_tile, next_split_tile};
 pub use crate::surface::{MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, surface_frame_bits, tile_from_configure_flags};
 use crate::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
@@ -28,8 +27,6 @@ use crate::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
 pub const MIN_SURFACE_WIDTH: u32 = 240;
 /// Minimum supported surface height in logical pixels.
 pub const MIN_SURFACE_HEIGHT: u32 = 160;
-/// Default single-row frosted-glass window header height in pixels.
-pub const DEFAULT_HEADER_HEIGHT: u32 = 36;
 /// Standard two-row tabbed frosted-glass window header height in pixels.
 pub const TABBED_HEADER_HEIGHT: u32 = 68;
 /// Outer corner radius of Silica desktop windows in pixels.
@@ -53,109 +50,6 @@ pub const fn clamp_surface_size(width: u32, height: u32) -> (u32, u32) {
         height
     };
     (w, h)
-}
-
-/// High-level action produced by interacting with the window header chrome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HeaderAction {
-    /// Event was not consumed by header chrome.
-    None,
-    /// Visual hover or press state changed; repaint header.
-    Redraw,
-    /// User activated the Minimize window control.
-    Minimize,
-    /// User activated the Split window control.
-    Split,
-    /// User activated the Expand window control.
-    Expand,
-    /// User activated the Close window control.
-    Close,
-}
-
-/// Tracks hover and press state of the four Silica window header controls.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HeaderState {
-    /// Control currently under the pointer, if any.
-    pub hovered: Option<HeaderControl>,
-    /// Control currently pressed by the primary pointer button, if any.
-    pub pressed: Option<HeaderControl>,
-}
-
-impl HeaderState {
-    /// Hit-test `(x, y)` against `hits` to find which window control is targeted.
-    pub fn hit_test(hits: &WindowHeaderHits, x: i32, y: i32) -> Option<HeaderControl> {
-        if hits.close.contains(x, y) {
-            Some(HeaderControl::Close)
-        } else if hits.expand.contains(x, y) {
-            Some(HeaderControl::Expand)
-        } else if hits.split.contains(x, y) {
-            Some(HeaderControl::Split)
-        } else if hits.minimize.contains(x, y) {
-            Some(HeaderControl::Minimize)
-        } else {
-            None
-        }
-    }
-
-    fn to_ui_button(ctrl: Option<HeaderControl>) -> Option<WindowHeaderButton> {
-        ctrl.map(|c| match c {
-            HeaderControl::Minimize => WindowHeaderButton::Minimize,
-            HeaderControl::Split => WindowHeaderButton::Split,
-            HeaderControl::Expand => WindowHeaderButton::Expand,
-            HeaderControl::Close => WindowHeaderButton::Close,
-        })
-    }
-
-    /// Update hover/press state from a [`UiEvent`] and return any resulting [`HeaderAction`].
-    pub fn handle_event(&mut self, ev: UiEvent, hits: &WindowHeaderHits) -> HeaderAction {
-        match ev {
-            UiEvent::PointerMove { x, y, .. } => {
-                let next_hover = Self::hit_test(hits, x, y);
-                if next_hover != self.hovered {
-                    self.hovered = next_hover;
-                    HeaderAction::Redraw
-                } else {
-                    HeaderAction::None
-                }
-            }
-            UiEvent::PointerLeave => {
-                if self.hovered.is_some() {
-                    self.hovered = None;
-                    HeaderAction::Redraw
-                } else {
-                    HeaderAction::None
-                }
-            }
-            UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => {
-                if let Some(ctrl) = Self::hit_test(hits, x, y) {
-                    self.hovered = Some(ctrl);
-                    self.pressed = Some(ctrl);
-                    HeaderAction::Redraw
-                } else {
-                    HeaderAction::None
-                }
-            }
-            UiEvent::PointerButton { button: 1, pressed: false, x, y, .. } => {
-                let prev = self.pressed.take();
-                self.hovered = Self::hit_test(hits, x, y);
-                if let Some(ctrl) = prev {
-                    if self.hovered == Some(ctrl) {
-                        match ctrl {
-                            HeaderControl::Minimize => HeaderAction::Minimize,
-                            HeaderControl::Split => HeaderAction::Split,
-                            HeaderControl::Expand => HeaderAction::Expand,
-                            HeaderControl::Close => HeaderAction::Close,
-                        }
-                    } else {
-                        HeaderAction::Redraw
-                    }
-                } else {
-                    HeaderAction::None
-                }
-            }
-            _ => HeaderAction::None,
-        }
-    }
 }
 
 /// Configuration for opening an [`AppWindow`].
