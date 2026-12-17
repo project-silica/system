@@ -146,3 +146,16 @@ pub fn run_vma_jit_and_native_checks(check: fn(&str, bool), rw_file_fd: RawFd) {
         let _ = __silica_sys_native_obj_destroy(note_id);
     }
 }
+
+/// Set (`Some`) or remove (`None`) a variable of the environment, while no
+/// other thread runs.
+pub fn set_var(name: &str, value: Option<&str>) {
+    // SAFETY: called from the first thread before it starts another, so
+    // nothing reads the environment meanwhile.
+    unsafe {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+}

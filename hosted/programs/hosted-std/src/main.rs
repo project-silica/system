@@ -164,11 +164,9 @@ thread_local! {
 }
 
 fn environment_and_seed() {
-    // SAFETY: no other thread runs yet.
-    unsafe { std::env::set_var("HOSTED_STD", "set here") };
+    arch::set_var("HOSTED_STD", Some("set here"));
     check("a variable it sets is in its environment", std::env::vars().any(|(k, v)| k == "HOSTED_STD" && v == "set here"));
-    // SAFETY: as above.
-    unsafe { std::env::remove_var("HOSTED_STD") };
+    arch::set_var("HOSTED_STD", None);
     check("a variable it removes is gone", std::env::var("HOSTED_STD").is_err());
     // A thread draws its seed once: one thread's hashers differ even when
     // the seed is a constant, two threads' first ones only when it is not.
