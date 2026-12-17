@@ -169,7 +169,7 @@ fn large_frames_go_back() {
 fn requests_between_the_powers_of_two_hold_little_more() {
     let mut h = heap(64 << 20);
     for (size, most) in
-        [(8193, 10912), (12 << 10, 13104), (17 << 10, 21840), (80 << 10, 2 * UNIT), (5 * UNIT, 5 * UNIT), (21 * UNIT - 5, 21 * UNIT)]
+        [(8193, 10912), (12 << 10, 13104), (17 << 10, 21840), (80 << 10, 2 * UNIT), (5 * UNIT, 5 * UNIT), (21 * UNIT - 5, 22 * UNIT)]
     {
         let got: Vec<*mut u8> = (0..12).map(|_| h.alloc(layout(size))).collect();
         for (k, p) in got.iter().enumerate() {
@@ -197,25 +197,28 @@ fn requests_between_the_powers_of_two_hold_little_more() {
     }
 }
 
-/// The units a block has no use for serve other requests, and a request of
-/// over half a chunk has none made for it alone.
+/// A request over 128 KiB is frames of its own, which go back to the
+/// program's memory when it is freed, whatever else the heap holds. (As
+/// buddy blocks of a chunk they stayed until the chunk's every other block
+/// was freed too: Servo held 50 MiB in such blocks when it ran out.)
 #[test]
-fn the_rest_of_a_block_is_not_lost() {
+fn medium_requests_give_their_memory_back() {
     let mut h = heap(64 << 20);
-    let whole: Vec<*mut u8> = (0..3).map(|_| h.alloc(layout(32 * UNIT))).collect();
-    // SAFETY: handed out above, unused. (One chunk is kept.)
-    whole.iter().for_each(|p| unsafe { h.dealloc(*p, layout(32 * UNIT)) });
-    assert_eq!(held(&h), 32 * UNIT);
-    let one = h.alloc(layout(17 * UNIT));
-    let small: Vec<*mut u8> = (0..15).map(|_| h.alloc(layout(UNIT))).collect();
-    assert_eq!(held(&h), 32 * UNIT, "units left over were not used");
-    let big: Vec<*mut u8> = (0..8).map(|_| h.alloc(layout(17 * UNIT))).collect();
-    assert_eq!(held(&h), (32 + 8 * 17) * UNIT, "a chunk was made for half of it");
-    assert!(small.iter().chain(&big).all(|p| !p.is_null()));
-    for p in big.into_iter().chain(small).chain([one]) {
+    // A small request keeps a chunk in use throughout.
+    let small = h.alloc(layout(UNIT));
+    assert!(!small.is_null());
+    let before = held(&h);
+    let sizes = [(128 << 10) + 1, 256 << 10, 300 << 10, 1 << 20, (2 << 20) - 1];
+    let got: Vec<*mut u8> = sizes.iter().map(|s| h.alloc(layout(*s))).collect();
+    assert!(got.iter().all(|p| !p.is_null()));
+    assert_eq!(held(&h) - before, sizes.iter().map(|s| s.div_ceil(UNIT) * UNIT).sum::<usize>(), "held more than asked");
+    for (p, s) in got.into_iter().zip(sizes) {
         // SAFETY: handed out above, unused.
-        unsafe { h.dealloc_unsized(p) };
+        unsafe { h.dealloc(p, layout(s)) };
     }
+    assert_eq!(held(&h), before, "freed requests stayed the heap's");
+    // SAFETY: as above.
+    unsafe { h.dealloc(small, layout(UNIT)) };
     h.trim();
     assert_eq!(held(&h), 0);
 }
@@ -410,13 +413,13 @@ fn random_requests_never_overlap_or_corrupt() {
 
 /// Chunks whose every unit is free again go back to the program's memory
 /// (which, with its buddy tree, serves any size with them), but for one
-/// spare: after 8 MiB of 256 KiB blocks is given back, the heap holds one
+/// spare: after 8 MiB of 128 KiB blocks is given back, the heap holds one
 /// chunk at most, and the next request is served from it without a new
 /// frame. Before, chunks were kept once made: the 8 MiB stayed the heap's.
 #[test]
 fn free_chunks_go_back_but_one_stays() {
     let mut h = heap(16 << 20);
-    phase(&mut h, 256 << 10, 8 << 20);
+    phase(&mut h, 128 << 10, 8 << 20);
     assert!(held(&h) <= 1 << CHUNK_MAX_BITS, "the heap kept {} bytes with nothing in use", held(&h));
     assert!(h.src.unmapped > 0, "no chunk went back");
     let made = h.src.made;

@@ -11,15 +11,19 @@
 //!   when its last piece is freed (a class keeps one empty unit for its
 //!   next request, so a piece taken and freed in turn costs no more than a
 //!   list push and pop).
-//! - Requests of up to 2 MiB are buddy blocks, less the units at the end
+//! - Requests of up to 128 KiB are buddy blocks, less the units at the end
 //!   they have no use for, which stay free.
 //! - Larger ones are frames of their own, given back to the program's
-//!   memory when freed: one for each of the four highest bits of the size,
+//!   memory when freed, so that what a program lets go of serves its other
+//!   needs (a process it starts, a frame it draws into): as buddy blocks
+//!   they stayed in their chunk until every other block of it was freed
+//!   too, and Servo held 50 MiB free in blocks of 256 KiB to 1 MiB when it
+//!   ran out. One frame for each of the four highest bits of the size,
 //!   next to each other, so that a request holds at most an eighth more
 //!   than it asked for (one frame rounded up to a power of two held up to
 //!   twice as much). Where the program's memory has no block of such a size
-//!   left, smaller ones take its place. So are those over 1 MiB that find
-//!   no chunk free, and any that no chunk can be made for.
+//!   left, smaller ones take its place. So are those that no chunk can be
+//!   made for.
 //!
 //! So memory freed at one size serves any other: what the heap holds is
 //! its peak of small and medium memory taken together, not the sum of each
@@ -615,15 +619,10 @@ impl<S: Source> Core<S> {
         }
         match size(layout) {
             Size::Class(c) => self.piece(c),
-            Size::Units(n) => {
-                // More than half the largest chunk, and none is free: a chunk
-                // made for it would stand half empty.
-                let alone = n > 1 << (ORDERS - 2) && n < 1 << (ORDERS - 1) && self.free[ORDERS - 1] == 0;
-                match if alone { None } else { self.blocks(n) } {
-                    Some(i) => self.at(i) as *mut u8,
-                    None => self.large(n, (n.next_power_of_two().trailing_zeros() + UNIT_BITS) as u8),
-                }
-            }
+            Size::Units(n) => match self.blocks(n) {
+                Some(i) => self.at(i) as *mut u8,
+                None => self.large(n, (n.next_power_of_two().trailing_zeros() + UNIT_BITS) as u8),
+            },
             Size::Large { units, bits } => self.large(units, bits),
             Size::TooLarge => null_mut(),
         }
@@ -720,6 +719,9 @@ enum Size {
     TooLarge,
 }
 
+/// The largest request that is a buddy block of a chunk (128 KiB).
+const BLOCKS_MAX_BITS: u8 = UNIT_BITS as u8 + 1;
+
 /// Frames a large request is made of, at most, in memory not yet in pieces.
 const FRAMES: u32 = 4;
 
@@ -730,7 +732,8 @@ fn class_size(class: usize) -> usize {
 
 /// Where a request is served from: the class whose pieces hold it, aligned
 /// as it asks (those of a power of two are aligned to their size); the units
-/// that hold it; or over 2 MiB, units to its size's [`FRAMES`] highest bits.
+/// that hold it, up to [`BLOCKS_MAX_BITS`]; or above, units to its size's
+/// [`FRAMES`] highest bits.
 fn size(layout: Layout) -> Size {
     let size = layout.size().max(layout.align()).max(1 << MIN_SHIFT);
     let Some(rounded) = size.checked_next_power_of_two() else { return Size::TooLarge };
@@ -742,7 +745,7 @@ fn size(layout: Layout) -> Size {
             Some(b) if layout.align() <= 1 << MIN_SHIFT => Size::Class(POWERS + b),
             _ => Size::Class(power),
         }
-    } else if bits <= CHUNK_MAX_BITS as u32 {
+    } else if bits <= BLOCKS_MAX_BITS as u32 {
         Size::Units(size.div_ceil(UNIT) as u32)
     } else if bits <= MAX_BITS as u32 {
         let units = size.div_ceil(UNIT);
