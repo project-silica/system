@@ -200,6 +200,7 @@ mod ffi {
         pub fn __silica_sys_native_obj_destroy(handle_id: u64) -> i32;
         pub fn __silica_sys_native_watch_low(mark: u64, cap: u64);
         pub fn __silica_sys_native_trim() -> u64;
+        pub safe fn __silica_sys_mem_available() -> u64;
         pub fn __silica_sys_native_notify_signal(cap: u64) -> i32;
         pub fn __silica_sys_native_notify_wait(cap: u64, wait_mode: u32, wait_ns: u64, badge_out: *mut u64) -> i32;
         pub fn __silica_sys_native_mem_alloc(bits: u8, cap_out: *mut u64, addr_out: *mut usize) -> u64;
@@ -582,6 +583,14 @@ impl Drop for OwnedObject {
             self.id = 0;
         }
     }
+}
+
+/// Bytes of its memory the program can still take.
+pub fn memory_available() -> u64 {
+    #[cfg(target_os = "silica")]
+    return ffi::__silica_sys_mem_available();
+    #[cfg(not(target_os = "silica"))]
+    0
 }
 
 /// Own the program's single low-memory notification for its entire registration.

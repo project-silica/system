@@ -7,10 +7,10 @@
 //! sender gives them away, and they arrive in fresh slots of the receiver's
 //! CapSpace, owned by a [`Handle`] each.
 
+use crate::lock::Lock;
 use crate::slots;
 use crate::sys::{self, Cap, Error, IpcBuffer, MsgInfo, Pass, Wait};
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, ReplyBuf, Transport, TransportError};
 
 /// Slots the allocator manages: one bit each, set while the slot is free.
@@ -104,30 +104,7 @@ pub struct Message(Option<alloc::boxed::Box<[u8; MAX_MESSAGE]>>);
 /// service failed for want of an unbroken block).
 const POOLED: usize = 2;
 
-struct Pool {
-    lock: AtomicBool,
-    free: UnsafeCell<[Option<alloc::boxed::Box<[u8; MAX_MESSAGE]>>; POOLED]>,
-}
-
-// SAFETY: `free` is reached only with `lock` held (`Pool::with`).
-#[allow(unsafe_code)]
-unsafe impl Sync for Pool {}
-
-static POOL: Pool = Pool { lock: AtomicBool::new(false), free: UnsafeCell::new([const { None }; POOLED]) };
-
-impl Pool {
-    fn with<R>(&self, f: impl FnOnce(&mut [Option<alloc::boxed::Box<[u8; MAX_MESSAGE]>>; POOLED]) -> R) -> R {
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        // SAFETY: the lock is held; nothing else reaches `free` until it is
-        // let go below, and `f` cannot keep the reference.
-        #[allow(unsafe_code)]
-        let r = f(unsafe { &mut *self.free.get() });
-        self.lock.store(false, Ordering::Release);
-        r
-    }
-}
+pub(crate) static POOL: Lock<[Option<alloc::boxed::Box<[u8; MAX_MESSAGE]>>; POOLED]> = Lock::new([const { None }; POOLED]);
 
 impl Message {
     fn take() -> Message {

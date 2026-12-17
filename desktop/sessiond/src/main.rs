@@ -893,6 +893,7 @@ impl SessionService {
             }
             PowerAction::LogOut => {
                 self.loader_grants.clear();
+                self.drop_unused_libraries();
                 for mut app in self.running.drain(..) {
                     let id = app.app_id.clone();
                     app.revoke_all_grants();
@@ -907,6 +908,7 @@ impl SessionService {
             PowerAction::Restart | PowerAction::ShutDown => {
                 self.save_preferences();
                 self.loader_grants.clear();
+                self.drop_unused_libraries();
                 for mut app in self.running.drain(..) {
                     app.revoke_all_grants();
                     let _ = app.child.destroy();
@@ -1048,10 +1050,13 @@ impl SessionService {
             if !Self::valid_soname(interp) {
                 return Err(Error::SpawnFailed);
             }
-            let Some(bytes) = self.read_library_bytes(&authorized_lib_bundles, interp) else {
+            let found = authorized_lib_bundles.iter().find_map(|bundle| self.read_library(bundle, interp).ok());
+            let Some((memory, len)) = found else {
                 println!("sessiond: app '{}' missing interpreter '{}'", manifest.id, interp);
                 return Err(Error::SpawnFailed);
             };
+            let mut bytes = vec![0; len as usize];
+            memory.shared().read_bytes(0, &mut bytes);
             Some(bytes)
         } else {
             None
@@ -1487,6 +1492,7 @@ impl SessionService {
         let mut app = self.running.swap_remove(pos);
         let app_id = app.app_id.clone();
         self.loader_grants.remove(&app.child_id);
+        self.drop_unused_libraries();
         self.picked_sessions.retain(|s| s.caller_child_id != app.child_id);
         if self.pending_picker.as_ref().is_some_and(|p| p.caller_child_id == app.child_id) {
             self.cancel_pending_picker(picker_proto::Error::Cancelled);
@@ -1801,26 +1807,23 @@ impl SessionService {
             && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
     }
 
-    fn read_library_bytes(&mut self, bundles: &[[u8; PKG_DIGEST]], soname: &str) -> Option<Vec<u8>> {
-        const MAX_SO_BYTES: usize = 32 * 1024 * 1024;
-        for bundle_id in bundles {
-            let Ok(opened) = self.pkgstore.open(bundle_id) else { continue };
-            let mut root = dir::Client::<Channel, Handle>::from(Channel::owned_within(opened.root, SERVICE_CALL_LIMIT));
-            let file_handle = if let Ok(lib_dir) = root.open_dir("lib", DIR_RO_RIGHTS) {
-                let mut ld = dir::Client::<Channel, Handle>::from(Channel::owned_within(lib_dir.dir, SERVICE_CALL_LIMIT));
-                ld.open_file(soname, FILE_RO_RIGHTS).ok().map(|r| r.file)
-            } else {
-                None
-            }
-            .or_else(|| root.open_file(soname, FILE_RO_RIGHTS).ok().map(|r| r.file));
-            if let Some(fh) = file_handle {
-                let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(fh, SERVICE_CALL_LIMIT));
-                if let Some(bytes) = read_file_bounded(&mut f, MAX_SO_BYTES) {
-                    return Some(bytes);
-                }
-            }
-        }
-        None
+    /// The library `soname` of one bundle, in the memory its programs share.
+    fn read_library(&mut self, bundle: &[u8; PKG_DIGEST], soname: &str) -> Result<(mem::Memory, u64), pkg_loader::Error> {
+        let opened = self.pkgstore.open(bundle).map_err(|_| pkg_loader::Error::NotFound)?;
+        let mut root = dir::Client::<Channel, Handle>::from(Channel::owned_within(opened.root, SERVICE_CALL_LIMIT));
+        let in_lib = root.open_dir("lib", DIR_RO_RIGHTS).ok().and_then(|lib| {
+            let mut lib = dir::Client::<Channel, Handle>::from(Channel::owned_within(lib.dir, SERVICE_CALL_LIMIT));
+            lib.open_file(soname, FILE_RO_RIGHTS).ok()
+        });
+        let opened = match in_lib {
+            Some(f) => f,
+            None => root.open_file(soname, FILE_RO_RIGHTS).map_err(|_| pkg_loader::Error::NotFound)?,
+        };
+        let mut f = file::Client::<Channel, Handle>::from(Channel::owned_within(opened.file, SERVICE_CALL_LIMIT));
+        read_into_memory(&mut f).map_err(|why| {
+            println!("sessiond: library {soname}: {why}");
+            pkg_loader::Error::Io
+        })
     }
 
     fn load_library_frame(&mut self, child_id: u64, soname: &str) -> Result<(u64, Handle), pkg_loader::Error> {
@@ -1830,39 +1833,27 @@ impl SessionService {
         let Some(bundles) = self.loader_grants.get(&child_id).cloned() else {
             return Err(pkg_loader::Error::NotFound);
         };
-        let ro_rx = Rights(Rights::READ.0 | Rights::EXEC.0);
-        for bundle_id in &bundles {
-            let key = (*bundle_id, String::from(soname));
-            if let Some((mem_buf, len)) = self.loader_frames.get(&key) {
-                let h = derive_handle(mem_buf.frame(), ro_rx, 0).ok_or(pkg_loader::Error::Io)?;
-                return Ok((*len, h));
-            }
-        }
-        for bundle_id in bundles {
-            if let Some(bytes) = self.read_library_bytes(&[bundle_id], soname) {
-                let len = bytes.len() as u64;
-                let pages = bytes.len().div_ceil(4096).max(1).next_power_of_two();
-                let bits = (pages.trailing_zeros() + 12) as u8;
-                let mem_buf = match mem::Memory::new(bits) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        println!("sessiond: loader({soname}) Memory::new(bits={bits}) failed: {e:?}");
-                        return Err(pkg_loader::Error::Io);
-                    }
+        for bundle in bundles {
+            let key = (bundle, String::from(soname));
+            if !self.loader_frames.contains_key(&key) {
+                match self.read_library(&bundle, soname) {
+                    Ok(library) => self.loader_frames.insert(key.clone(), library),
+                    Err(pkg_loader::Error::NotFound) => continue,
+                    Err(e) => return Err(e),
                 };
-                mem_buf.shared().write_bytes(0, &bytes);
-                let h = match derive_handle(mem_buf.frame(), ro_rx, 0) {
-                    Some(h) => h,
-                    None => {
-                        println!("sessiond: loader({soname}) derive_handle(ro_rx) failed");
-                        return Err(pkg_loader::Error::Io);
-                    }
-                };
-                self.loader_frames.insert((bundle_id, String::from(soname)), (mem_buf, len));
-                return Ok((len, h));
             }
+            let Some((memory, len)) = self.loader_frames.get(&key) else { continue };
+            let frame = derive_handle(memory.frame(), Rights(Rights::READ.0 | Rights::EXEC.0), 0).ok_or(pkg_loader::Error::Io)?;
+            return Ok((*len, frame));
         }
         Err(pkg_loader::Error::NotFound)
+    }
+
+    /// Give back the libraries no running program may load: the last program
+    /// of their bundle ended, or the bundle was replaced since.
+    fn drop_unused_libraries(&mut self) {
+        let Self { loader_frames, loader_grants, .. } = self;
+        loader_frames.retain(|(bundle, _), _| loader_grants.values().any(|granted| granted.contains(bundle)));
     }
 
     fn answer_loader_rpc(
@@ -2709,6 +2700,32 @@ fn read_file_bounded(f: &mut file::Client<Channel, Handle>, max_bytes: usize) ->
         out.extend_from_slice(rep.data);
     }
     (out.len() == size).then_some(out)
+}
+
+/// The whole of a file in memory of its own, put there by the file's service.
+/// At most half of the memory there is, as for a program's image.
+fn read_into_memory(f: &mut file::Client<Channel, Handle>) -> Result<(mem::Memory, u64), &'static str> {
+    const PIECE: u64 = 4 << 20;
+    let size = f.stat().map_err(|_| "its size is not known")?.stat.size;
+    let bytes = size.max(4096).checked_next_power_of_two().filter(|_| size > 0).ok_or("it has no contents")?;
+    if bytes > mem::available() / 2 {
+        return Err("there is not enough memory for it");
+    }
+    let memory = mem::Memory::new(bytes.trailing_zeros() as u8).map_err(|_| "there is not enough memory for it")?;
+    let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+    let mut done = 0;
+    while done < size {
+        let lent = derive_handle(memory.frame(), rw, 0).ok_or("no slot for a capability")?;
+        let want = PIECE.min(size - done) as u32;
+        match f.read_frame(done, lent, done as u32, want) {
+            Ok(rep) if rep.read > 0 && rep.read <= want => done += u64::from(rep.read),
+            _ => return Err("it cannot be read"),
+        }
+    }
+    // What the file's service was lent, it has no more: the memory is the
+    // library as it was read, whatever becomes of that service.
+    memory.take_back().map_err(|_| "it cannot be taken back from its service")?;
+    Ok((memory, size))
 }
 
 fn load_workspace_state(keep: &Mmio, core: &mut SessionCore) {

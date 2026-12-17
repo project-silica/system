@@ -110,6 +110,7 @@ pub extern crate alloc;
 mod arch;
 pub mod heap;
 pub mod ipc;
+mod lock;
 pub mod log;
 pub mod mem;
 pub use silica_shm::mmio;

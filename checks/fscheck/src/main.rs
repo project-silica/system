@@ -461,6 +461,19 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
         return Err(String::from("read_frame wrote into a frame lent to read"));
     }
     f.stat().map_err(|e| format!("the service after frames it had to refuse: {e:?}"))?;
+
+    // A frame lent to be read into and then taken back, as the session
+    // manager reads a library that programs then run: a service that kept
+    // what it was lent writes nothing into it afterwards.
+    let library = Memory::new(12).map_err(|e| format!("Memory::new: {e:?}"))?;
+    let kept = lend(library.frame(), rw)?;
+    library.take_back().map_err(|e| format!("take_back: {e:?}"))?;
+    outside(f.read_frame(0, kept, 0, 16).map(|r| r.read), "read_frame into a frame taken back")?;
+    let mut after = [0u8; 16];
+    library.shared().read_bytes(0, &mut after);
+    if after != [0; 16] {
+        return Err(String::from("a frame taken back was written by who it had been lent to"));
+    }
     drop(f);
     t.unlink("framed").map_err(|e| format!("unlink: {e:?}"))?;
     pass("frames_confined");

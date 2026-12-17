@@ -14,10 +14,10 @@
 //! root task's are all the memory of the machine.
 
 use crate::ipc::{free_slot, release_slot};
+use crate::lock::Lock;
 use crate::mmio::Mmio;
 use crate::slots;
 use crate::sys::{self, Cap, Error, ObjectType};
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod blocks;
@@ -25,26 +25,10 @@ mod va;
 
 /// The program's blocks (`blocks`), under a lock: a program's threads
 /// allocate at once, and the heap asks for chunks holding its own lock.
-struct Tree {
-    lock: AtomicBool,
-    blocks: UnsafeCell<blocks::Blocks>,
-}
-
-// SAFETY: `blocks` is only touched holding `lock`.
-#[allow(unsafe_code)]
-unsafe impl Sync for Tree {}
-
-static TREE: Tree = Tree { lock: AtomicBool::new(false), blocks: UnsafeCell::new(blocks::Blocks::new()) };
+pub(crate) static TREE: Lock<blocks::Blocks> = Lock::new(blocks::Blocks::new());
 
 fn with<R>(f: impl FnOnce(&mut blocks::Blocks) -> R) -> R {
-    while TREE.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: the lock is held, so this is the only reference.
-    #[allow(unsafe_code)]
-    let r = f(unsafe { &mut *TREE.blocks.get() });
-    TREE.lock.store(false, Ordering::Release);
-    r
+    TREE.with(f)
 }
 
 /// The kernel's side of the tree: the program's own CapSpace.
@@ -301,59 +285,19 @@ impl Object {
     }
 }
 
-/// A `VaPool` protected by a minimal spinlock (zero heap allocations so the
-/// heap itself can call [`reserve`] while holding its own lock).
-struct VaLock {
-    lock: AtomicBool,
-    pool: UnsafeCell<va::VaPool>,
-}
-
-// SAFETY: `pool` is only touched while `lock` is held.
-#[allow(unsafe_code)]
-unsafe impl Sync for VaLock {}
-
-impl VaLock {
-    const fn new(base: u64, end: u64) -> Self {
-        Self { lock: AtomicBool::new(false), pool: UnsafeCell::new(va::VaPool::new(base, end)) }
-    }
-
-    #[inline(never)]
-    fn alloc(&self, bytes: u64, align: u64) -> Option<u64> {
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        // SAFETY: `lock` is held exclusively by this caller.
-        #[allow(unsafe_code)]
-        let r = unsafe { &mut *self.pool.get() }.alloc(bytes, align);
-        self.lock.store(false, Ordering::Release);
-        r
-    }
-
-    #[inline(never)]
-    fn free(&self, addr: u64, bytes: u64) {
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        // SAFETY: `lock` is held exclusively by this caller.
-        #[allow(unsafe_code)]
-        unsafe { &mut *self.pool.get() }.free(addr, bytes);
-        self.lock.store(false, Ordering::Release);
-    }
-}
-
 /// Where this program's own mappings go: 64 GiB to 512 GiB (448 GiB, below
 /// the lowest 2^39 IOMMU address limit so drivers can hand the same addresses
 /// to devices). Backed by a coalescing free-list interval allocator so callers
 /// that explicitly unmap and call [`unreserve`] recycle VA space without leaks.
 const RESERVE_BASE: u64 = 0x10_0000_0000;
 const RESERVE_END: u64 = 0x80_0000_0000;
-static RESERVE_POOL: VaLock = VaLock::new(RESERVE_BASE, RESERVE_END);
+pub(crate) static RESERVE_POOL: Lock<va::VaPool> = Lock::new(va::VaPool::new(RESERVE_BASE, RESERVE_END));
 
 /// `bytes` of this program's address space that nothing else will be mapped
 /// in, at a multiple of `align` (a power of two, at least a page): where to
 /// map a frame.
 pub fn reserve(bytes: usize, align: usize) -> Option<usize> {
-    RESERVE_POOL.alloc(bytes as u64, align.max(4096) as u64).map(|a| a as usize)
+    RESERVE_POOL.with(|p| p.alloc(bytes as u64, align.max(4096) as u64)).map(|a| a as usize)
 }
 
 /// Return a previously [`reserve`]d virtual address range `[addr, addr + bytes)`
@@ -364,7 +308,7 @@ pub fn reserve(bytes: usize, align: usize) -> Option<usize> {
 /// [`Mmio`] handle may ever access this range again.
 #[allow(unsafe_code)]
 pub unsafe fn unreserve(addr: usize, bytes: usize) {
-    RESERVE_POOL.free(addr as u64, bytes as u64);
+    RESERVE_POOL.with(|p| p.free(addr as u64, bytes as u64));
 }
 
 /// Where memory lent by other programs is mapped ([`map_peer`], [`Lent`]):
@@ -375,7 +319,7 @@ pub unsafe fn unreserve(addr: usize, bytes: usize) {
 pub const PEER_BASE: u64 = 0x80_0000_0000;
 /// One past the end of that range (16 TiB).
 pub const PEER_END: u64 = 0x1000_0000_0000;
-static PEER_POOL: VaLock = VaLock::new(PEER_BASE, PEER_END);
+pub(crate) static PEER_POOL: Lock<va::VaPool> = Lock::new(va::VaPool::new(PEER_BASE, PEER_END));
 
 /// Map `frame`, of `2^bits` bytes, lent by another program, with `rights`,
 /// and say where. See [`PEER_BASE`] for what happens when the lender takes
@@ -383,9 +327,9 @@ static PEER_POOL: VaLock = VaLock::new(PEER_BASE, PEER_END);
 pub fn map_peer(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
     let size = 1u64.checked_shl(bits as u32).ok_or(Error::BadArg)?;
     let align = size.min(1 << sys::LARGE_BITS);
-    let start = PEER_POOL.alloc(size, align).ok_or(Error::NoMemory)?;
+    let start = PEER_POOL.with(|p| p.alloc(size, align)).ok_or(Error::NoMemory)?;
     if let Err(e) = sys::map(slots::ASPACE, frame, start as usize, rights) {
-        PEER_POOL.free(start, size);
+        PEER_POOL.with(|p| p.free(start, size));
         return Err(e);
     }
     Ok(start as usize)
@@ -430,9 +374,9 @@ impl Lent {
     pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<Lent, Error> {
         let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
         let align = (size as u64).min(1 << sys::LARGE_BITS);
-        let at = PEER_POOL.alloc(size as u64, align).ok_or(Error::NoMemory)? as usize;
+        let at = PEER_POOL.with(|p| p.alloc(size as u64, align)).ok_or(Error::NoMemory)? as usize;
         if let Err(e) = sys::map(slots::ASPACE, frame, at, rights) {
-            PEER_POOL.free(at as u64, size as u64);
+            PEER_POOL.with(|p| p.free(at as u64, size as u64));
             return Err(e);
         }
         // SAFETY: just mapped among lent memory, whose range no other
@@ -456,7 +400,7 @@ impl Drop for Lent {
         let cleared = unsafe { sys::unmap_range(slots::ASPACE, at, len) };
         // A range that could not be emptied is not used again.
         if cleared.is_ok() {
-            PEER_POOL.free(at as u64, len as u64);
+            PEER_POOL.with(|p| p.free(at as u64, len as u64));
         }
     }
 }
@@ -558,6 +502,20 @@ impl Memory {
     /// from (a device address space maps a copy, a peer gets a derived one).
     pub fn frame(&self) -> Cap {
         self.frame.as_ref().map_or(Cap::NONE, Object::cap)
+    }
+
+    /// Take the memory back from everyone it was lent to: every capability
+    /// derived from its frame is deleted, and what was mapped through one is
+    /// unmapped. This program's own mapping stays.
+    pub fn take_back(&self) -> Result<(), Error> {
+        // SAFETY: what goes are mappings made from derived capabilities,
+        // other programs' and `Lent` ones, and both are only ever reached
+        // one access at a time, which faults; `addr` is mapped from the
+        // original.
+        #[allow(unsafe_code)]
+        unsafe {
+            sys::cap_revoke(self.frame())
+        }
     }
 
     /// Unmap it and give the memory back.
