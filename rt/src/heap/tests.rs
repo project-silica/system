@@ -134,7 +134,9 @@ fn memory_freed_at_one_size_serves_another() {
         phase(&mut h, 2048, 8 << 20);
         phase(&mut h, 32 << 10, 8 << 20);
         phase(&mut h, 256 << 10, 8 << 20);
-        after.push(held(&h));
+        // Record pages too: a heap that takes new address space each round
+        // maps pages of records for it that it keeps.
+        after.push(h.src.held());
     }
     assert!(after[0] <= 10 << 20, "the heap holds {} bytes for 8 MiB at a time", after[0]);
     assert_eq!(after[0], after[2], "the heap grew from round to round: {after:?}");
@@ -301,30 +303,40 @@ fn a_large_request_refused_leaves_nothing() {
 }
 
 /// A unit whose pieces are all free goes back to the blocks, unless it is
-/// its class's only one with room: a piece taken and given back in turn
-/// does not make and give back units.
+/// its class's only one with room and its chunk holds something else; in a
+/// chunk otherwise free it goes back too, and the chunk is the spare. So a
+/// piece taken and given back in turn makes and gives back no frames, and
+/// a class's kept unit never holds a chunk on its own.
 #[test]
 fn an_empty_unit_goes_back_but_one_stays() {
     let mut h = heap(16 << 20);
     let pieces: Vec<*mut u8> = (0..(2 * UNIT / 16)).map(|_| h.alloc(layout(16))).collect();
-    let held_two = held(&h);
     for p in &pieces {
         // SAFETY: handed out above, unused.
         unsafe { h.dealloc(*p, layout(16)) };
     }
-    // One unit went back: a 64 KiB block now needs no new chunk.
+    // Nothing in use: no more than the spare chunk is held.
+    assert!(held(&h) <= 1 << CHUNK_MAX_BITS, "{} bytes held with nothing in use", held(&h));
+    // A freed unit serves a 64 KiB block without a new chunk.
     let made = h.src.made;
     let block = h.alloc(layout(64 << 10));
     assert!(!block.is_null());
     assert_eq!(h.src.made, made, "a freed unit did not serve the block");
-    // And the class's kept unit serves its pieces.
+    // A piece taken and given back over and over makes frames once at most.
+    let p = h.alloc(layout(16));
+    // SAFETY: handed out above, unused.
+    unsafe { h.dealloc(p, layout(16)) };
+    let made = h.src.made;
+    let held_one = held(&h);
     for _ in 0..1000 {
         let p = h.alloc(layout(16));
         // SAFETY: handed out above, unused.
         unsafe { h.dealloc(p, layout(16)) };
     }
-    assert_eq!(h.src.made, made);
-    assert_eq!(held(&h), held_two);
+    assert_eq!(h.src.made, made, "a hot take-and-give pair made frames");
+    assert_eq!(held(&h), held_one);
+    // SAFETY: as above.
+    unsafe { h.dealloc(block, layout(64 << 10)) };
 }
 
 /// Running out is a null pointer, never a panic, and memory freed after
@@ -475,4 +487,33 @@ fn unsized_free_and_usable_size_cover_every_tier() {
     // every Block (64 KiB..2 MiB) and Large (4 MiB) frame has been unmapped.
     assert!(held(&h) <= 6 * UNIT, "unexpected bytes retained after unsized free + trim: {}", held(&h));
     assert!(h.src.live.values().all(|b| *b <= CHUNK_MAX_BITS), "large frames must all be unmapped");
+}
+
+/// Address space given back at one size serves another: the ranges of
+/// sixteen freed 256 KiB requests (4 MiB, so a whole aligned 2 MiB of it)
+/// make the 2 MiB range of a request, without the window taking new address space (and pages
+/// of records with it). Before, ranges were kept by size alone.
+#[test]
+fn address_space_freed_at_one_size_serves_another() {
+    let mut h = heap(64 << 20);
+    let small = h.alloc(layout(64));
+    assert!(!small.is_null());
+    let quarter: Vec<*mut u8> = (0..16).map(|_| h.alloc(layout(256 << 10))).collect();
+    assert!(quarter.iter().all(|p| !p.is_null()));
+    for p in quarter {
+        // SAFETY: handed out above, unused.
+        unsafe { h.dealloc(p, layout(256 << 10)) };
+    }
+    let next = h.next;
+    let whole = h.alloc(layout(2 << 20));
+    assert!(!whole.is_null());
+    assert_eq!(h.next, next, "a 2 MiB request took new address space with 2 MiB of it free");
+    let blocks: Vec<*mut u8> = (0..40).map(|_| h.alloc(layout(UNIT))).collect();
+    assert!(blocks.iter().all(|p| !p.is_null()));
+    // SAFETY: as above.
+    unsafe {
+        h.dealloc(whole, layout(2 << 20));
+        blocks.into_iter().for_each(|p| h.dealloc(p, layout(UNIT)));
+        h.dealloc(small, layout(64));
+    }
 }

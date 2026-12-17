@@ -269,15 +269,20 @@ impl<S: Source> Core<S> {
         r.prev = 0;
     }
 
-    /// `2^bits` bytes of the window aligned to their size, for a frame:
-    /// one given back at that size, or never used.
+    /// `2^bits` bytes of the window aligned to their size, for a frame: one
+    /// given back at that size, the lower part of a larger one given back
+    /// (its other parts listed free), or never used.
     fn range(&mut self, bits: u8) -> Option<usize> {
-        let i = self.ranges[bits as usize];
-        if i != 0 {
-            let n = self.rec(i).next;
-            self.ranges[bits as usize] = n;
+        if let Some(from) = (bits as usize..self.ranges.len()).find(|b| self.ranges[*b] != 0) {
+            let i = self.ranges[from];
+            self.unlist_range(i, from as u8);
             self.rec(i).kind = Kind::None;
-            return Some(self.at(i));
+            let at = self.at(i);
+            for half in (bits..from as u8).rev() {
+                // Its buddy is the part taken: it is listed, not merged.
+                self.give_range(at + (1 << half), half);
+            }
+            return Some(at);
         }
         let at = self.next.next_multiple_of(1 << bits);
         if at.checked_add(1 << bits)? > self.end {
@@ -287,14 +292,74 @@ impl<S: Source> Core<S> {
         Some(at)
     }
 
-    fn give_range(&mut self, at: usize, bits: u8) {
+    /// Address space given back: with its buddy, when that is free too, a
+    /// range twice the size, and so on up. Kept by size alone, ranges given
+    /// back at one size were never used for another, and the window took
+    /// new address space for it, and a page of records for each new 64 MiB
+    /// that stayed (the heap churn check: a program's heap grew by two such
+    /// pages from one round of the same requests to the next).
+    fn give_range(&mut self, mut at: usize, mut bits: u8) {
+        while (bits as usize) < self.ranges.len() - 1 {
+            let buddy = at ^ (1 << bits);
+            if !self.free_range(buddy, bits) {
+                break;
+            }
+            let b = self.index(buddy);
+            self.unlist_range(b, bits);
+            self.rec(b).kind = Kind::None;
+            at = at.min(buddy);
+            bits += 1;
+        }
         let i = self.index(at);
+        // The first record of a range split off a larger one may be on a
+        // page never mapped; without memory for it, the range is address
+        // space only, and stays unused.
+        if self.record(i).is_none() {
+            return;
+        }
         let head = self.ranges[bits as usize];
+        if head != 0 {
+            self.rec(head).prev = i;
+        }
         let r = self.rec(i);
         r.kind = Kind::Range;
         r.order = bits;
         r.next = head;
+        r.prev = 0;
         self.ranges[bits as usize] = i;
+    }
+
+    /// Whether `2^bits` bytes at `at` are a range given back whole.
+    fn free_range(&self, at: usize, bits: u8) -> bool {
+        let units = 1usize << (self.bits as u32 - UNIT_BITS);
+        let start = self.base + (units * RECORD).next_multiple_of(1 << CHUNK_MAX_BITS);
+        if at < start || at + (1 << bits) > self.next {
+            return false;
+        }
+        let i = self.index(at);
+        let page = i as usize / PER_PAGE;
+        if self.pages[page / 64] & (1 << (page % 64)) == 0 {
+            return false;
+        }
+        // SAFETY: as in `rec`: the record's page is mapped (just checked),
+        // and records are only written through `&mut self`.
+        let r = unsafe { &*((self.base + i as usize * RECORD) as *const Record<S::Frame>) };
+        r.kind == Kind::Range && r.order == bits
+    }
+
+    /// Take range `i` of `2^bits` bytes off its list.
+    fn unlist_range(&mut self, i: u32, bits: u8) {
+        let (prev, next) = (self.rec(i).prev, self.rec(i).next);
+        if prev == 0 {
+            self.ranges[bits as usize] = next;
+        } else {
+            self.rec(prev).next = next;
+        }
+        if next != 0 {
+            self.rec(next).prev = prev;
+        }
+        let r = self.rec(i);
+        (r.next, r.prev) = (0, 0);
     }
 
     /// A new chunk with a free block of at least `order`: as large as the
@@ -434,6 +499,23 @@ impl<S: Source> Core<S> {
         self.give_block(i, order);
     }
 
+    /// Whether giving back unit `i` would leave its chunk wholly free: each
+    /// buddy on the way up is free at its order.
+    fn frees_chunk(&mut self, i: u32) -> bool {
+        let chunk_order = (self.rec(i).chunk_bits - CHUNK_MIN_BITS) as usize;
+        let (mut i, mut order) = (i, 0);
+        while order < chunk_order {
+            let b = i ^ (1 << order);
+            let r = self.rec(b);
+            if r.kind != Kind::Free || r.order as usize != order {
+                return false;
+            }
+            i = i.min(b);
+            order += 1;
+        }
+        true
+    }
+
     /// Give back the spare chunk kept for the next request (none is kept
     /// after this until a chunk is wholly free again): what a program short
     /// of memory does (`mem::trim`). Returns the bytes given back.
@@ -528,9 +610,14 @@ impl<S: Source> Core<S> {
             self.push(List::Partial(class), i);
         } else if (free + 1) as usize == UNIT / size {
             // All free: the unit goes back, unless it is the class's only
-            // unit with room (kept for the class's next request).
+            // unit with room (kept for the class's next request) and its
+            // chunk holds something else. Kept in a chunk otherwise free,
+            // it held the whole chunk: which chunks a program kept came to
+            // depend on the order of its requests (the heap churn check: a
+            // chunk more after the second round of the same requests). Given
+            // back, the chunk is the spare the next request is served from.
             let only = self.partial[class] == i && self.rec(i).next == 0;
-            if !only {
+            if !only || self.frees_chunk(i) {
                 self.unlink(List::Partial(class), i);
                 self.rec(i).kind = Kind::Block;
                 self.unblock(i, 0);
