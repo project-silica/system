@@ -8,6 +8,8 @@
 //! parent takes `work` away, and every later use of it is an error the
 //! program sees.
 
+#![feature(rename_noreplace)]
+
 mod arch;
 
 use std::cell::Cell;
@@ -199,6 +201,42 @@ fn files_moved_and_cut() {
     check("it removes a directory with all in it", kind(fs::metadata("tree")) == Some(ErrorKind::NotFound));
 }
 
+fn files_locked() {
+    let open = || fs::OpenOptions::new().read(true).write(true).create(true).open("locked.txt").unwrap();
+    let (one, two) = (open(), open());
+    let would_block = |r: Result<(), fs::TryLockError>| matches!(r, Err(fs::TryLockError::WouldBlock));
+    one.lock().unwrap();
+    check("a file one has locked, another cannot lock", would_block(two.try_lock()) && would_block(two.try_lock_shared()));
+    check("a lock is its file's, whichever descriptor asks", one.try_clone().unwrap().try_lock().is_ok());
+    let got = Arc::new(AtomicUsize::new(0));
+    let (by, three) = (Arc::clone(&got), open());
+    let waits = thread::spawn(move || {
+        three.lock().unwrap();
+        by.store(1, Ordering::SeqCst);
+        three.unlock().unwrap();
+    });
+    thread::sleep(Duration::from_millis(20));
+    check("who wants a locked file waits", got.load(Ordering::SeqCst) == 0);
+    drop(one);
+    waits.join().unwrap();
+    check("and has it when the one before is closed", got.load(Ordering::SeqCst) == 1);
+    let one = open();
+    one.lock_shared().unwrap();
+    check("two share a lock, and a third cannot have it alone", two.try_lock_shared().is_ok() && would_block(open().try_lock()));
+    one.unlock().unwrap();
+    check("one left sharing it can have it alone", two.try_lock().is_ok() && would_block(one.try_lock_shared()));
+    two.unlock().unwrap();
+    check("who may only read a file cannot lock it", kind(fs::File::open("locked.txt").unwrap().lock_shared()) == Some(ErrorKind::PermissionDenied));
+    fs::write("beside.txt", "beside").unwrap();
+    check("a file is not moved over another when that is not wanted", kind(fs::rename_noreplace("beside.txt", "locked.txt")) == Some(ErrorKind::AlreadyExists));
+    let (a, b) = (fs::metadata("beside.txt").unwrap(), fs::metadata("locked.txt").unwrap());
+    fs::rename_noreplace("beside.txt", "moved.txt").unwrap();
+    let c = fs::metadata("moved.txt").unwrap();
+    check("a file is the same one by any name", a.volume() != 0 && (a.volume(), a.ino()) == (c.volume(), c.ino()) && a.volume() == b.volume() && a.ino() != b.ino());
+    fs::remove_file("moved.txt").unwrap();
+    fs::remove_file("locked.txt").unwrap();
+}
+
 fn threads_meet_and_end() {
     static ONCE: OnceLock<usize> = OnceLock::new();
     let made = Arc::new(AtomicUsize::new(0));
@@ -333,6 +371,7 @@ fn main() {
     fs::remove_file("big.bin").unwrap();
     check("it removes what it made", kind(fs::metadata("sub")) == Some(ErrorKind::NotFound));
     files_moved_and_cut();
+    files_locked();
 
     // Nothing beyond what it was given.
     check("no path leads above its directory", kind(fs::read("../given.txt")) == Some(ErrorKind::PermissionDenied));
@@ -451,6 +490,11 @@ fn main() {
         let line = served.join().unwrap();
         check("it serves a connection: read a line, wrote it back", line.as_deref() == Some("hello from the host\n"));
     }
+
+    // Locked by this program until it ends, which its parent looks for.
+    let locked = fs::OpenOptions::new().write(true).open("given.txt").unwrap();
+    locked.lock().unwrap();
+    std::mem::forget(locked);
 
     // The parent takes its directory away.
     fs::write("ready", "").unwrap();

@@ -58,6 +58,7 @@ const SECOND: u64 = 1_000_000_000;
 /// harness's own limit.
 const LIMIT_NS: u64 = 60 * SECOND;
 const READ: u32 = 1;
+const WRITE: u32 = 2;
 
 type Dir = dir::Client<Channel, Handle>;
 
@@ -134,6 +135,21 @@ fn where_stuck(name: &str, child: &silica_proc::Child) {
     }
 }
 
+/// Whether this program can have `given.txt` of `work` to itself, waiting
+/// for it up to a second if it is to.
+fn lockable(work: &mut Dir, wait: bool) -> Result<bool, String> {
+    let h = work.open_file("given.txt", READ | WRITE).map_err(|e| format!("opening given.txt: {e:?}"))?.file;
+    let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
+    let held = file::Client::<Channel, Handle>::from(Channel::new(h.cap()))
+        .lock(false, lend(note.cap(), Rights::WRITE)?, wait)
+        .map_err(|e| format!("lock: {e:?}"))?
+        .held
+        || wait && sys::recv(note.cap(), Wait::Until(silica_rt::clock().now() + SECOND)).is_ok();
+    // SAFETY: nothing of this program's waits on it any longer.
+    unsafe { note.destroy() };
+    Ok(held)
+}
+
 fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Option<&(Object, Handle)>) -> Result<(), String> {
     let image = image(slot)?;
     let (mut work, work_cap) = directory(root, &format!("hosted-{name}"), "given.txt", b"given by the parent\n")?;
@@ -194,6 +210,11 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
         };
         if m.signals().is_some() {
             if !revoked && work.open_file("ready", READ).is_ok() {
+                // Its lock is on a file it can no longer reach, and is still
+                // its own: only its end (below) lets go of it.
+                if name == "std" && lockable(&mut work, false)? {
+                    break Err(String::from("a file hosted-std has locked was locked again"));
+                }
                 theirs.revoke().map_err(|e| format!("revoke: {e:?}"))?;
                 revoked = true;
                 println!("hostedcheck: hosted-{name} is ready: its work directory is taken away");
@@ -218,7 +239,11 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     // SAFETY: the notification's only other holder, the file service's
     // watch, signals a slot nobody waits on once it is gone.
     unsafe { note.destroy() };
-    result
+    result?;
+    if name == "std" && !lockable(&mut work, true)? {
+        return Err(String::from("a file hosted-std had locked is locked after its end"));
+    }
+    Ok(())
 }
 
 fn main(info: &'static ProcessInfo) -> i64 {

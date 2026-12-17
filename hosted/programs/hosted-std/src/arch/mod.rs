@@ -2,15 +2,16 @@
 
 use std::os::fd::RawFd;
 
+// What Silica's `sys/mman.h` has: protections are the kernel's rights.
 const PROT_NONE: i32 = 0;
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
 const PROT_EXEC: i32 = 4;
-const MAP_SHARED: i32 = 0x01;
-const MAP_PRIVATE: i32 = 0x02;
-const MAP_FIXED: i32 = 0x10;
-const MAP_ANONYMOUS: i32 = 0x20;
-const MADV_DONTNEED: i32 = 4;
+const MAP_SHARED: i32 = 2;
+const MAP_PRIVATE: i32 = 1;
+const MAP_FIXED: i32 = 4;
+const MAP_ANONYMOUS: i32 = 8;
+const MADV_DONTNEED: i32 = 5;
 const MAP_FAILED: *mut core::ffi::c_void = !0usize as *mut core::ffi::c_void;
 
 unsafe extern "C" {
@@ -39,8 +40,8 @@ pub struct PollFd {
     pub revents: i16,
 }
 
-pub const POLLIN: i16 = 0x0001;
-pub const POLLOUT: i16 = 0x0004;
+pub const POLLIN: i16 = 1;
+pub const POLLOUT: i16 = 2;
 
 pub fn posix_poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
     // SAFETY: `fds` points to `fds.len()` valid `PollFd` entries (or empty slice with nfds=0).
