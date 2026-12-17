@@ -50,6 +50,48 @@ thread_local! {
     static MINE: Cell<u64> = const { Cell::new(0) };
 }
 
+/// A thread waits for a pipe and many sockets, and another writes a byte into
+/// the pipe at some moment around the start of each wait, also while the
+/// sockets are being looked at. Whether every wait ended by the byte.
+fn polls_meet_writers(listener: &TcpListener) -> bool {
+    const ROUNDS: usize = 5_000;
+    let pair = || {
+        let (mut hears, mut bell) = std::io::pipe().expect("pipe");
+        let (tell, heard) = mpsc::channel();
+        thread::scope(move |scope| {
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    for _ in 0..round % 1024 {
+                        std::hint::spin_loop();
+                    }
+                    bell.write_all(&[1]).expect("ring");
+                    if heard.recv().is_err() {
+                        break;
+                    }
+                }
+            });
+            (0..ROUNDS).all(|round| {
+                let mut fds = [listener.as_raw_fd(); 64].map(|fd| arch::PollFd { fd, events: arch::POLLIN, revents: 0 });
+                fds[0].fd = hears.as_raw_fd();
+                // At its end it looks again, and then finds the byte too.
+                let began = Instant::now();
+                let woken = arch::posix_poll(&mut fds, 2000) == 1 && began.elapsed() < Duration::from_secs(1);
+                if !woken {
+                    println!("hosted-std: the byte of round {round} woke nobody");
+                }
+                hears.read_exact(&mut [0]).expect("hear");
+                if woken {
+                    tell.send(()).expect("tell");
+                }
+                woken
+            })
+        })
+    };
+    // One pair at a time, as any other that waits hides what this looks for,
+    // and each new thread on the next processor.
+    (0..4).all(|_| pair())
+}
+
 fn run_phase3_net_mode() {
     println!("hosted-net: started");
     // 1. Attack: `net:loopback-listen` refuses LAN / wildcard binds.
@@ -74,6 +116,9 @@ fn run_phase3_net_mode() {
     let mut lpfd = [arch::PollFd { fd: l4.as_raw_fd(), events: arch::POLLIN, revents: 0 }];
     check("idle listening poll returns 0", arch::posix_poll(&mut lpfd, 30) == 0);
     check("idle listening poll slept >= 25ms", t1.elapsed() >= Duration::from_millis(25));
+
+    // What is written while another thread begins to wait for it wakes that.
+    check("poll hears every byte written to a pipe", polls_meet_writers(&l4));
 
     // 5. IPv4 & IPv6 TCP connect + poll(POLLIN) accept + getsockname/getpeername + setsockopt/getsockopt.
     for (listener, addr, tag) in [(&l4, a4, b"v4-ok" as &[u8]), (&l6, a6, b"v6-ok" as &[u8])] {
