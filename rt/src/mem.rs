@@ -63,6 +63,51 @@ impl blocks::Ops for Kernel {
         let _ = unsafe { sys::cap_delete(Cap(slot)) };
         release_slot(slot);
     }
+
+    fn table(&mut self, block: u64, bits: u8) -> Option<blocks::Table> {
+        let bytes = 1usize << bits;
+        let frame = free_slot()?;
+        let mapped = sys::retype(Cap(block), ObjectType::Frame, bits, slots::SPACE, frame, 1)
+            .ok()
+            .and_then(|()| reserve(bytes, bytes.min(1 << sys::LARGE_BITS)))
+            .and_then(|at| {
+                let rw = sys::Rights(sys::Rights::READ.0 | sys::Rights::WRITE.0);
+                // SAFETY: nothing was mapped at `at`, which nothing names.
+                #[allow(unsafe_code)]
+                sys::map(slots::ASPACE, Cap(frame), at, rw).inspect_err(|_| unsafe { unreserve(at, bytes) }).ok()?;
+                Some(at)
+            });
+        let Some(at) = mapped else {
+            // SAFETY: the block holds at most the frame above, mapped nowhere.
+            #[allow(unsafe_code)]
+            let _ = unsafe { sys::cap_revoke(Cap(block)) };
+            release_slot(frame);
+            return None;
+        };
+        // SAFETY: `bytes` of zeroed memory, aligned to a page, mapped for
+        // this table alone until `drop_table`; all zeros is a `Record`.
+        #[allow(unsafe_code)]
+        let records = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::with_exposed_provenance_mut::<blocks::Record>(at),
+                bytes / size_of::<blocks::Record>(),
+            )
+        };
+        Some(blocks::Table { records, block, frame })
+    }
+
+    fn drop_table(&mut self, table: blocks::Table) -> u64 {
+        let blocks::Table { records, block, frame } = table;
+        let (at, bytes) = (records.as_ptr().expose_provenance(), size_of_val(records));
+        // SAFETY: the table was the only use of this memory, and is gone.
+        #[allow(unsafe_code)]
+        unsafe {
+            let _ = sys::cap_revoke(Cap(block));
+            unreserve(at, bytes);
+        }
+        release_slot(frame);
+        block
+    }
 }
 
 /// Bytes [`alloc()`] can still give out: the free blocks, which a block
@@ -76,7 +121,7 @@ pub fn available() -> u64 {
 /// large ones stay whole for large requests. A source the table has no
 /// room for is not used. Call it while the program has one thread.
 pub fn add_source(untyped: Cap, bits: u8) {
-    with(|b| b.add_source(untyped.0, bits));
+    with(|b| b.add_source(&mut Kernel, untyped.0, bits));
 }
 
 /// An empty Untyped of `2^bits` bytes, or `NoMemory`.
