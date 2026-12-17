@@ -585,6 +585,12 @@ pub const MAX_WINDOW_GEOMETRIES: usize = 32;
 /// Maximum stored notifications in the in-memory notification history.
 pub const MAX_NOTIFICATIONS: usize = 32;
 
+/// Whether `tag` is written as a BCP 47 language tag is, as `pt-BR`: apps are
+/// started with it among their options.
+fn is_language_tag(tag: &str) -> bool {
+    tag.len() <= 16 && tag.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Owned typed desktop preferences matching `silica.session.Manager::Preferences`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreferencesState {
@@ -660,7 +666,7 @@ impl PreferencesState {
             100
         };
         self.timezone = String::from(silica_ui::tz::find_zone(&self.timezone).id);
-        if self.locale.is_empty() || self.locale.len() > 16 || self.locale.contains('\n') {
+        if !is_language_tag(&self.locale) {
             self.locale = String::from("en-US");
         }
         self.keyboard_layout = String::from(silica_ui::keymap::KeymapId::from_id(&self.keyboard_layout).id());
@@ -1678,6 +1684,20 @@ mod tests {
         let dirty = decode_state("theme=garbage\napps=../etc,terminal,terminal,files");
         assert!(!dirty.dark_theme);
         assert_eq!(dirty.apps, vec![String::from("terminal"), String::from("files")]);
+    }
+
+    #[test]
+    fn a_language_is_a_tag_and_not_more_options_for_an_app() {
+        let set = |locale: &str| {
+            let mut prefs = PreferencesState { locale: String::from(locale), ..PreferencesState::default() };
+            prefs.sanitize();
+            prefs.locale
+        };
+        assert_eq!(set("pt-BR"), "pt-BR");
+        assert_eq!(set("zh-Hant-TW"), "zh-Hant-TW");
+        for bad in ["", "en dirs=x:5", "en\nus", "-en", "en--US", "en_US.UTF-8"] {
+            assert_eq!(set(bad), "en-US", "{bad:?}");
+        }
     }
 
     #[test]
