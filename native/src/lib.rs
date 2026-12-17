@@ -179,6 +179,14 @@ mod ffi {
         pub fn __silica_sys_native_first_grant() -> u64;
         pub fn __silica_sys_native_arg(idx: usize) -> u64;
         pub fn __silica_sys_native_option(key_ptr: *const u8, key_len: usize, out_ptr: *mut u8, out_cap: usize) -> isize;
+        pub fn __silica_sys_native_name_cap(
+            slot: u64,
+            name_ptr: *const u8,
+            name_len: usize,
+            is_dir: bool,
+            out_ptr: *mut u8,
+            out_cap: usize,
+        ) -> isize;
         pub fn __silica_sys_native_cap_inspect(slot: u64, ty_out: *mut u32, size_bits_out: *mut u8) -> i32;
         pub fn __silica_sys_native_cap_free_slot() -> u64;
         pub fn __silica_sys_native_cap_release_slot(slot: u64);
@@ -343,6 +351,33 @@ pub fn process_option(key: &str) -> Option<String> {
     {
         let _ = key;
         None
+    }
+}
+
+/// Give a `silica.fs.File` or `silica.fs.Directory` capability received while
+/// running (one the user picked, for example) a path in this program's file
+/// tree. The path ends in `name` and is valid until the program exits.
+///
+/// The error is the C library's number for what went wrong.
+pub fn name_file(cap: CapHandle, name: &str, is_dir: bool) -> Result<String, i32> {
+    #[cfg(target_os = "silica")]
+    {
+        let mut path = vec![0u8; name.len() + 32];
+        // SAFETY: `name` and `path` are live for the call; the runtime writes at most `path.len()` bytes
+        // and takes the slot over only when it succeeds.
+        let len =
+            unsafe { ffi::__silica_sys_native_name_cap(cap.slot(), name.as_ptr(), name.len(), is_dir, path.as_mut_ptr(), path.len()) };
+        if len < 0 {
+            return Err(-len as i32);
+        }
+        let _ = cap.into_raw();
+        path.truncate(len as usize);
+        Ok(String::from_utf8_lossy(&path).into_owned())
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = (cap, name, is_dir);
+        Err(0)
     }
 }
 
