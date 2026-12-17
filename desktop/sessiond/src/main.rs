@@ -2698,7 +2698,8 @@ fn read_file_bounded(f: &mut file::Client<Channel, Handle>, max_bytes: usize) ->
     if size == 0 || size > max_bytes {
         return None;
     }
-    let mut out = Vec::with_capacity(size.min(64 * 1024));
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).ok()?;
     while out.len() < size {
         let want = FILE_READ_CHUNK.min(size - out.len()) as u32;
         let rep = f.read(out.len() as u64, want).ok()?;
