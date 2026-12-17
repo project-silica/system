@@ -112,13 +112,14 @@ impl LaunchMemoryPlan {
         } else {
             16
         };
-        let space_bits = if mem_bits >= 30 {
-            13
-        } else if mem_bits >= 26 {
-            12
-        } else {
-            10
-        };
+        // Slots for every 64 KiB of the memory to be a frame and the Untyped
+        // it was made from (64 bytes a slot: 1/512 of the memory): with
+        // fewer, a program that uses its memory in frames of 64 KiB to 1 MiB
+        // (thread stacks, a heap's medium requests) ran out of slots with
+        // memory to spare (Servo, 8,192 slots for 1 GiB).
+        let by_memory = mem_bits.saturating_sub(15);
+        let least = if mem_bits >= 26 { 12 } else { 10 };
+        let space_bits = if by_memory > least { by_memory } else { least };
         let stack_bits = if mem_bits >= 30 {
             21
         } else if mem_bits >= 26 {
@@ -1770,6 +1771,8 @@ mod tests {
         // Large apps already declaring MAX_MEMORY_BITS (e.g. Servo = 30) stay capped at MAX_MEMORY_BITS.
         let browser = launch_memory_plan(30, true, 80 << 20, &[(3840, 2160)], plenty);
         assert_eq!(browser.mem_bits, 30);
+        // Enough slots for all of it in 64 KiB frames, each with its Untyped.
+        assert_eq!(browser.space_bits, 15);
     }
 
     #[test]
