@@ -441,10 +441,11 @@ impl<P: Platform> Surface<P> {
         self.event_signal = bit;
     }
 
-    /// Say that this program's frames come from the GPU, before
+    /// Say that this program's frames come from a graphics driver, before
     /// [`Surface::connect`]: no pixel memory is set aside, a configured size is
     /// acknowledged when a frame of that size is attached
-    /// ([`Surface::attach_gpu`]), and what was on screen stays until then.
+    /// ([`Surface::attach_gpu`], [`Surface::attach_frame`]), and what was on
+    /// screen stays until then.
     pub const fn set_gpu_drawn(&mut self) {
         self.gpu_drawn = true;
     }
@@ -1061,6 +1062,24 @@ impl<P: Platform> Surface<P> {
     /// `1` has the geometry of buffer `0`. Attach a buffer once it holds a
     /// frame: buffer `0` is shown at once.
     pub fn attach_gpu(&mut self, slot: u32, buffer: P::Handle, stride: u32, format: u32) -> bool {
+        self.attach_drawn(slot, |surface, w, h| surface.attach_gpu_buffer(buffer, w, h, stride, format, slot).map(|_| ()))
+    }
+
+    /// Lend `frame`, memory of this program that a software driver draws into
+    /// (BGRA8888, `stride` in bytes, readable), as [`Surface::attach_gpu`] lends
+    /// a GPU's buffer.
+    pub fn attach_frame(&mut self, slot: u32, frame: P::Handle, stride: u32) -> bool {
+        self.attach_drawn(slot, |surface, w, h| match slot {
+            0 => surface.attach(frame, w, h, stride / 4).map(|_| ()),
+            _ => surface.attach_back(frame).map(|_| ()),
+        })
+    }
+
+    fn attach_drawn(
+        &mut self,
+        slot: u32,
+        lend: impl FnOnce(&mut surface::Client<P::Chan, P::Handle>, u32, u32) -> Result<(), CallError<surface::Error>>,
+    ) -> bool {
         let (w, h) = (self.width, self.height);
         let applied = self.applied;
         let Some(conn) = self.conn.as_mut() else { return false };
@@ -1073,7 +1092,7 @@ impl<P: Platform> Surface<P> {
             return false;
         }
         let Some(conn) = self.conn.as_mut() else { return false };
-        let r = conn.surface.attach_gpu_buffer(buffer, w, h, stride, format, slot);
+        let r = lend(&mut conn.surface, w, h);
         let attached = self.note(r).is_some();
         if attached {
             self.gpu_attached = (w, h);
@@ -1081,7 +1100,7 @@ impl<P: Platform> Surface<P> {
         attached
     }
 
-    /// Show GPU buffer `slot`, drawn for the configure `drawn_for`
+    /// Show attached buffer `slot`, drawn for the configure `drawn_for`
     /// ([`Surface::configured`] when the frame was started), and have
     /// `frame_done_bit` raised on `slots::EVENTS` once it is composited.
     pub fn present_gpu(&mut self, slot: u32, damage: &[WireRect], drawn_for: u64, frame_done_bit: u64) -> bool {

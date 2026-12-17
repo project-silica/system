@@ -839,3 +839,20 @@ fn a_gpu_drawn_surface_acknowledges_a_size_with_the_frame_that_has_it() {
     s.poll_events(&mut Vec::new());
     assert_eq!(world(|w| w.acked.clone()), vec![serial, 8, 9]);
 }
+
+#[test]
+fn a_surface_drawn_by_a_software_driver_lends_the_drivers_frames() {
+    let mut s = Surface::<Mock>::on(1, spec(), 800, 600);
+    s.set_gpu_drawn();
+    assert!(s.connect());
+    let (front, back) = (Mock::pixels(21).unwrap(), Mock::pixels(21).unwrap());
+    let lend = |b| Mock::lend_pixels(b).unwrap();
+
+    assert!(!s.attach_frame(1, lend(&back), 3200), "the first frame comes first");
+    let serial = s.configured();
+    assert!(s.attach_frame(0, lend(&front), 3200) && s.present_gpu(0, &[], serial, 1 << 40));
+    assert_eq!(world(|w| (w.attached.clone(), w.acked.clone(), w.shown)), (vec![(800, 600)], vec![serial], world(|w| w.front)));
+    assert!(s.attach_frame(1, lend(&back), 3200) && s.present_gpu(1, &[], serial, 1 << 40));
+    assert_eq!(world(|w| w.shown), world(|w| w.back));
+    assert!(world(|w| w.gpu_attached.is_empty() && w.back.is_some() && w.back != w.front));
+}
