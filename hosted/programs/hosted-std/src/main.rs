@@ -479,6 +479,7 @@ fn main() {
         }
     }
     arch::run_fault_checks(check);
+    arch::run_child_checks(check);
 
     // TCP, as far as its capability goes: one port to listen on, which is
     // its owner's choice, and no connecting out.
