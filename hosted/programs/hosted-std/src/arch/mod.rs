@@ -1,5 +1,8 @@
 //! Architecture-specific JIT & raw POSIX VMA / Silica native FFI tests for `hosted-std`.
 
+#[cfg(target_arch = "x86_64")]
+pub mod faults;
+
 use std::os::fd::RawFd;
 
 // What Silica's `sys/mman.h` has: protections are the kernel's rights.
@@ -29,7 +32,56 @@ unsafe extern "C" {
     fn __silica_sys_native_cap_delete(slot: u64) -> i32;
     fn __silica_sys_native_cap_notice(watched: u64, note: u64, notice: u64, bits: u64) -> i32;
     fn __silica_sys_native_notify_wait(cap: u64, mode: u32, ns: u64, badge_out: *mut u64) -> i32;
+    fn __silica_sys_native_peer_map(frame: u64, bits: u8, writable: i32, addr_out: *mut usize) -> u64;
+    fn __silica_sys_native_peer_unmap(id: u64) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout_ms: i32) -> i32;
+    fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
+    fn ioctl(fd: i32, request: u64, ...) -> i32;
+}
+
+#[repr(C)]
+struct IoVec {
+    base: *mut core::ffi::c_void,
+    len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    name: *mut core::ffi::c_void,
+    iov: *mut IoVec,
+    control: *mut core::ffi::c_void,
+    name_len: u32,
+    control_len: u32,
+    iov_len: i32,
+    flags: i32,
+}
+
+/// Receive one datagram into two buffers: its length as received, and whether
+/// the rest of it was cut off.
+pub fn receive_datagram(fd: i32, first: &mut [u8], second: &mut [u8]) -> (isize, bool) {
+    const MSG_TRUNC: i32 = 0x10;
+    let mut iov =
+        [IoVec { base: first.as_mut_ptr().cast(), len: first.len() }, IoVec { base: second.as_mut_ptr().cast(), len: second.len() }];
+    let mut msg = MsgHdr {
+        name: core::ptr::null_mut(),
+        iov: iov.as_mut_ptr(),
+        control: core::ptr::null_mut(),
+        name_len: 0,
+        control_len: 0,
+        iov_len: 2,
+        flags: 0,
+    };
+    // SAFETY: both buffers are the caller's and live through the call.
+    let n = unsafe { recvmsg(fd, &mut msg, 0) };
+    (n, msg.flags & MSG_TRUNC != 0)
+}
+
+/// `ioctl(FIONBIO)`: whether the socket's reads return at once.
+pub fn return_at_once(fd: i32, on: bool) -> bool {
+    const FIONBIO: u64 = 1;
+    let mut on = i32::from(on);
+    // SAFETY: `FIONBIO` reads one `int`.
+    unsafe { ioctl(fd, FIONBIO, &mut on as *mut i32) == 0 }
 }
 
 #[repr(C)]
@@ -146,6 +198,33 @@ pub fn run_vma_jit_and_native_checks(check: fn(&str, bool), rw_file_fd: RawFd) {
         let _ = __silica_sys_native_obj_destroy(ep_id);
         let _ = __silica_sys_native_obj_destroy(note_id);
     }
+}
+
+/// The program's faults: those it expects, and one that is whoever started
+/// it's to answer although the thread has a handler.
+#[cfg(target_arch = "x86_64")]
+pub fn run_fault_checks(check: fn(&str, bool)) {
+    let expected = faults::expected();
+    check(expected.err().unwrap_or("a fault a thread expects has it go on elsewhere, with its registers"), expected.is_ok());
+
+    const FRAME: u32 = 5;
+    let (mut frame, mut lent) = (0u64, 0usize);
+    // SAFETY: integers and the places the answers go to; the frame is this
+    // program's own, and is mapped as lent memory is.
+    unsafe {
+        let id = __silica_sys_native_obj_new(FRAME, 12, &mut frame);
+        let derived = __silica_sys_native_cap_free_slot();
+        let derives = id != 0 && __silica_sys_native_cap_derive(derived, frame, 0xF, 0) == 0;
+        let mapped = __silica_sys_native_peer_map(derived, 12, 1, &mut lent);
+        check("memory is mapped as if another program lent it", derives && mapped != 0);
+        (lent as *mut u8).write_volatile(7);
+        check("it is taken back", __silica_sys_native_cap_revoke(frame) == 0);
+        check("lent memory taken back reads as zeros in a thread with a handler", faults::lent_memory_taken_back(lent));
+        __silica_sys_native_peer_unmap(mapped);
+        __silica_sys_native_cap_release_slot(derived);
+        __silica_sys_native_obj_destroy(id);
+    }
+    check("a thread gives its handler up", faults::none());
 }
 
 /// Set (`Some`) or remove (`None`) a variable of the environment, while no

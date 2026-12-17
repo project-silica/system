@@ -130,6 +130,18 @@ fn run_phase3_net_mode() {
         let mut cbuf = [0u8; 32];
         let cn = u1.recv(&mut cbuf).expect("udp recv");
         check("UDP connected send/recv works", &cbuf[..cn] == b"conn-udp");
+
+        u2.send(&[7u8; 100]).expect("udp send");
+        let (mut a, mut b) = ([0u8; 6], [0u8; 4]);
+        let cut = arch::receive_datagram(u1.as_raw_fd(), &mut a, &mut b);
+        check("recvmsg says a datagram was cut", cut == (10, true) && a == [7; 6] && b == [7; 4]);
+        u2.send(b"whole").expect("udp send");
+        check(
+            "recvmsg says a datagram is whole",
+            arch::receive_datagram(u1.as_raw_fd(), &mut a, &mut b) == (5, false) && &a[..5] == b"whole",
+        );
+        check("ioctl makes reads return at once", arch::return_at_once(u1.as_raw_fd(), true));
+        check("a read with nothing there returns at once", kind(u1.recv(&mut cbuf)) == Some(ErrorKind::WouldBlock));
     }
 
     // 8. Dual-stack DNS ToSocketAddrs for "localhost:8080" returns both 127.0.0.1 and ::1.
@@ -226,13 +238,22 @@ fn files_locked() {
     one.unlock().unwrap();
     check("one left sharing it can have it alone", two.try_lock().is_ok() && would_block(one.try_lock_shared()));
     two.unlock().unwrap();
-    check("who may only read a file cannot lock it", kind(fs::File::open("locked.txt").unwrap().lock_shared()) == Some(ErrorKind::PermissionDenied));
+    check(
+        "who may only read a file cannot lock it",
+        kind(fs::File::open("locked.txt").unwrap().lock_shared()) == Some(ErrorKind::PermissionDenied),
+    );
     fs::write("beside.txt", "beside").unwrap();
-    check("a file is not moved over another when that is not wanted", kind(fs::rename_noreplace("beside.txt", "locked.txt")) == Some(ErrorKind::AlreadyExists));
+    check(
+        "a file is not moved over another when that is not wanted",
+        kind(fs::rename_noreplace("beside.txt", "locked.txt")) == Some(ErrorKind::AlreadyExists),
+    );
     let (a, b) = (fs::metadata("beside.txt").unwrap(), fs::metadata("locked.txt").unwrap());
     fs::rename_noreplace("beside.txt", "moved.txt").unwrap();
     let c = fs::metadata("moved.txt").unwrap();
-    check("a file is the same one by any name", a.volume() != 0 && (a.volume(), a.ino()) == (c.volume(), c.ino()) && a.volume() == b.volume() && a.ino() != b.ino());
+    check(
+        "a file is the same one by any name",
+        a.volume() != 0 && (a.volume(), a.ino()) == (c.volume(), c.ino()) && a.volume() == b.volume() && a.ino() != b.ino(),
+    );
     fs::remove_file("moved.txt").unwrap();
     fs::remove_file("locked.txt").unwrap();
 }
@@ -280,6 +301,11 @@ fn main() {
     if std::env::var("mode").as_deref() == Ok("net") {
         run_phase3_net_mode();
         return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(mode) = std::env::var("fault").ok() {
+        arch::faults::unexpected(&mode);
+        std::process::exit(2);
     }
     println!("hosted-std: started");
     check("its options are its environment", std::env::var("mode").as_deref() == Ok("std"));
@@ -453,6 +479,8 @@ fn main() {
             check("thread stack churn join succeeds", h.join().unwrap() == i * 3 + 1);
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    arch::run_fault_checks(check);
 
     // TCP, as far as its capability goes: one port to listen on, which is
     // its owner's choice, and no connecting out.
