@@ -559,7 +559,7 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     let mut reader = as_file(t.open_file("locked", READ).map_err(|e| format!("open_file: {e:?}"))?.file);
     denied("an exclusive lock with read", reader.lock(false, one.lent()?, false))?;
     denied("a shared lock with read", reader.lock(true, one.lent()?, true))?;
-    let bad = |what: &str, r: Result<file::LockReply, CallError<FileError>>| match r {
+    let bad = |what: &str, r: Result<file::LockReply<Handle>, CallError<FileError>>| match r {
         // Of the wrong type, it does not reach the service's code.
         Err(CallError::Error(FileError::Invalid) | CallError::Transport(TransportError::MalformedRequest)) => Ok(()),
         other => Err(format!("{what}: {other:?}, not invalid")),
@@ -634,7 +634,7 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     }
     let last = Holder::new()?;
     says("a lock of another file, with one file's locks used up", last.lock(&mut other, false, false)?, true)?;
-    drop(many);
+    drop((many, last));
     let last = Holder::new()?;
     says("an exclusive lock once those were let go", last.lock(&mut f, false, false)?, true)?;
 
@@ -664,6 +664,32 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     for name in names(t)?.iter().filter(|n| n.starts_with("many-")) {
         t.unlink(name).map_err(|e| format!("unlink: {e:?}"))?;
     }
+
+    // Locks end with the service, and both who holds one and who waits hear
+    // of it from the kernel: neither goes on as if nothing had happened.
+    let [holds, waits] = [Holder::new()?, Holder::new()?];
+    let ask = |h: &Holder, f: &mut File| f.lock(false, h.lent()?, true).map_err(|e| format!("lock: {e:?}"));
+    let held = ask(&holds, &mut other)?;
+    let waited = ask(&waits, &mut other)?;
+    if !held.held || waited.held {
+        return Err(String::from("two exclusive locks of one file"));
+    }
+    if sys::signal(held.service.cap()).is_ok() || sys::recv(held.service.cap(), Wait::Poll) != Err(sys::Error::NoRights) {
+        return Err(String::from("what says the service is there can be used on it"));
+    }
+    let notice = Handle::new(Cap(free_slot().ok_or("no free slot")?));
+    sys::cap_notice(waited.service.cap(), waits.0.cap(), notice.cap(), 1).map_err(|e| format!("watching the service: {e:?}"))?;
+    let mut system = system::Client::<Channel, Handle>::from(Channel::new(grant(2)));
+    if waits.told_now() {
+        return Err(String::from("the service was said to be gone while it was there"));
+    }
+    other.sync().map_err(|e| format!("sync: {e:?}"))?;
+    restart(&mut system, &mut other)?;
+    if !waits.told() || sys::inspect_slot(slots::SPACE, held.service.cap().0).is_ok_and(|s| s.is_some()) {
+        return Err(String::from("a lock outlived the service that gave it"));
+    }
+    says("a lock from the service started again", last.lock(&mut other, false, false)?, true)?;
+    drop((holds, waits));
 
     // A file removed is gone, locked or not.
     t.unlink("locked").map_err(|e| format!("unlink: {e:?}"))?;

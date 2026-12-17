@@ -936,7 +936,7 @@ impl file::Server<Handle> for Store {
         Err(FileError::ReadOnly)
     }
 
-    fn lock(&mut self, _shared: bool, _holder: Handle, _wait: bool) -> Result<file::LockReply, FileError> {
+    fn lock(&mut self, _shared: bool, _holder: Handle, _wait: bool) -> Result<file::LockReply<Handle>, FileError> {
         Err(FileError::ReadOnly)
     }
 

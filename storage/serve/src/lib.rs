@@ -552,7 +552,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         Ok(file::SyncReply {})
     }
 
-    fn lock(&mut self, shared: bool, holder: Handle, wait: bool) -> Result<file::LockReply, FileError> {
+    fn lock(&mut self, shared: bool, holder: Handle, wait: bool) -> Result<file::LockReply<Handle>, FileError> {
         let id = self.who.id;
         self.file()?.stat(id).map_err(file_error)?;
         let note = sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten().ok_or(FileError::Invalid)?;
@@ -567,7 +567,8 @@ impl<H: Host> file::Server<Handle> for Server<H> {
                 Refused::Twice => FileError::Invalid,
                 Refused::NoRoom => FileError::NoRoom,
             })?;
-        Ok(file::LockReply { held })
+        // It can do nothing with this one but see it go.
+        Ok(file::LockReply { held, service: Handle::mint(self.listen, Rights(0), 0) })
     }
 
     fn restrict(&mut self, rights: u32) -> Result<file::RestrictReply<Handle>, FileError> {
