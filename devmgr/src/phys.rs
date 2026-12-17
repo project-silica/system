@@ -40,10 +40,42 @@ pub struct DeviceMemory {
     pieces: Vec<Piece>,
 }
 
+/// The two halves of the Untyped `whole`, of `2^bits` bytes, of which nothing
+/// was made: both, or nothing is made of it still.
+fn split(whole: Cap, bits: u8) -> Result<[Cap; 2], Error> {
+    let low = free_slot().ok_or(Error::NoMemory)?;
+    let Some(high) = free_slot() else {
+        release_slot(low);
+        return Err(Error::NoMemory);
+    };
+    let half = |slot| sys::retype(whole, ObjectType::Untyped, bits - 1, slots::SPACE, slot, 1);
+    if let Err(e) = half(low).and_then(|()| half(high)) {
+        // SAFETY: at most the lower half was made, and nobody was told of it.
+        #[allow(unsafe_code)]
+        let _ = unsafe { sys::cap_revoke(whole) };
+        release_slot(low);
+        release_slot(high);
+        return Err(e);
+    }
+    Ok([Cap(low), Cap(high)])
+}
+
 impl DeviceMemory {
     /// No memory yet.
     pub fn new() -> DeviceMemory {
         DeviceMemory { pieces: Vec::new() }
+    }
+
+    /// Cut the whole piece `i` in two, which take their places beside it.
+    fn halve(&mut self, i: usize) -> Result<(), Error> {
+        self.pieces.try_reserve(2).map_err(|_| Error::NoMemory)?;
+        let p = self.pieces[i];
+        let bits = p.bits - 1;
+        for (half, cap) in (0u64..).zip(split(p.cap, p.bits)?) {
+            self.pieces.push(Piece { base: p.base + (half << bits), bits, cap, untyped: cap, kind: Kind::Whole });
+        }
+        self.pieces[i].kind = Kind::Halved;
+        Ok(())
     }
 
     /// The Untyped `cap` covers `2^bits` bytes of device memory at `base`.
@@ -78,54 +110,24 @@ impl DeviceMemory {
                     return Ok(Cap(slot));
                 }
                 _ => {
-                    // Halve it atomically: allocate both slots first and roll
-                    // back the first half if the second retype fails, so `p`
-                    // never ends up partially split.
-                    self.pieces.try_reserve(2).map_err(|_| Error::NoMemory)?;
-                    let s0 = free_slot().ok_or(Error::NoMemory)?;
-                    let Some(s1) = free_slot() else {
-                        release_slot(s0);
-                        return Err(Error::NoMemory);
-                    };
-                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s0, 1) {
-                        release_slot(s0);
-                        release_slot(s1);
-                        return Err(e);
-                    }
-                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s1, 1) {
-                        // SAFETY: `s0` was just retyped from `p.cap` and has
-                        // not been handed out or recorded anywhere.
-                        #[allow(unsafe_code)]
-                        let _ = unsafe { sys::cap_revoke(p.cap) };
-                        release_slot(s0);
-                        release_slot(s1);
-                        return Err(e);
-                    }
-                    for (half, slot) in [(0u64, s0), (1u64, s1)] {
-                        self.pieces.push(Piece {
-                            base: p.base + (half << (p.bits - 1)),
-                            bits: p.bits - 1,
-                            cap: Cap(slot),
-                            untyped: Cap(slot),
-                            kind: Kind::Whole,
-                        });
-                    }
-                    self.pieces[i].kind = Kind::Halved;
+                    self.halve(i)?;
                 }
             }
         }
     }
 
-    /// The Device Untyped of `2^bits` bytes at physical address `base` (a multiple
-    /// of its size), for handing a large BAR (such as a Virtio-GPU host-visible SHM
-    /// BAR) to its driver so it can carve isolated per-client sub-Frames.
+    /// The device memory of `2^bits` bytes at physical address `base` (a multiple
+    /// of its size) as its two halves, for handing a large BAR (such as a
+    /// Virtio-GPU host-visible SHM BAR) to its driver so it can carve isolated
+    /// per-client sub-Frames. What they are made from stays here, to take them
+    /// back with whatever the driver made of them.
     ///
     /// # Safety
     /// If the range was previously handed out, its prior driver must have exited so
     /// revoking stale sub-children from `p.cap` cannot unmap live driver mappings.
     #[allow(unsafe_code)]
-    pub unsafe fn untyped(&mut self, base: u64, bits: u8) -> Result<Cap, Error> {
-        if !(12..=46).contains(&bits) || base & ((1 << bits) - 1) != 0 {
+    pub unsafe fn halves(&mut self, base: u64, bits: u8) -> Result<[Cap; 2], Error> {
+        if !(13..=46).contains(&bits) || base & ((1 << bits) - 1) != 0 {
             return Err(Error::BadArg);
         }
         let Some(end) = base.checked_add(1u64 << bits) else {
@@ -138,54 +140,20 @@ impl DeviceMemory {
             let p = self.pieces[i];
             match p.kind {
                 Kind::Handed if p.bits == bits => {
-                    // Driver restarted: revoke the previous child Untyped and every sub-Frame
-                    // it carved, then retype a fresh strictly-smaller child Untyped (half the
-                    // BAR from offset 0; the kernel requires child Untypeds to be < parent bits).
+                    // Driver restarted: what it had goes, and every Frame it carved.
                     // SAFETY: caller guarantees the prior driver has exited, so revoking
                     // stale sub-children from `p.cap` cannot unmap live driver mappings.
-                    let _ = unsafe { sys::cap_revoke(p.cap) };
-                    let child_slot = free_slot().ok_or(Error::NoMemory)?;
-                    sys::retype(p.cap, ObjectType::Untyped, bits - 1, slots::SPACE, child_slot, 1)
-                        .inspect_err(|_| release_slot(child_slot))?;
-                    return Ok(Cap(child_slot));
+                    unsafe { sys::cap_revoke(p.cap) }?;
+                    return split(p.cap, bits);
                 }
                 Kind::Frame | Kind::Handed => return Err(Error::InUse),
                 Kind::Whole if p.bits == bits => {
-                    let child_slot = free_slot().ok_or(Error::NoMemory)?;
-                    sys::retype(p.cap, ObjectType::Untyped, bits - 1, slots::SPACE, child_slot, 1)
-                        .inspect_err(|_| release_slot(child_slot))?;
+                    let halves = split(p.cap, bits)?;
                     self.pieces[i].kind = Kind::Handed;
-                    return Ok(Cap(child_slot));
+                    return Ok(halves);
                 }
                 _ => {
-                    self.pieces.try_reserve(2).map_err(|_| Error::NoMemory)?;
-                    let s0 = free_slot().ok_or(Error::NoMemory)?;
-                    let Some(s1) = free_slot() else {
-                        release_slot(s0);
-                        return Err(Error::NoMemory);
-                    };
-                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s0, 1) {
-                        release_slot(s0);
-                        release_slot(s1);
-                        return Err(e);
-                    }
-                    if let Err(e) = sys::retype(p.cap, ObjectType::Untyped, p.bits - 1, slots::SPACE, s1, 1) {
-                        // SAFETY: `s0` was just retyped from `p.cap` and has not been handed out.
-                        let _ = unsafe { sys::cap_revoke(p.cap) };
-                        release_slot(s0);
-                        release_slot(s1);
-                        return Err(e);
-                    }
-                    for (half, slot) in [(0u64, s0), (1u64, s1)] {
-                        self.pieces.push(Piece {
-                            base: p.base + (half << (p.bits - 1)),
-                            bits: p.bits - 1,
-                            cap: Cap(slot),
-                            untyped: Cap(slot),
-                            kind: Kind::Whole,
-                        });
-                    }
-                    self.pieces[i].kind = Kind::Halved;
+                    self.halve(i)?;
                 }
             }
         }
