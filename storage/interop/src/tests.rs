@@ -407,9 +407,13 @@ fn fat_of_each_width_read_written_and_checked_by_its_own_tools() {
         args.extend_from_slice(extra);
         args.extend_from_slice(&[img.to_str().unwrap(), kib]);
         tool("mkfs.fat", &args);
-        // What mtools put there is read as it was.
-        for e in fs::read_dir(&src).unwrap() {
-            tool("mcopy", &["-s", "-i", img.to_str().unwrap(), e.unwrap().path().to_str().unwrap(), "::"]);
+        // What mtools put there is read as it was. The longest names go
+        // first: mcopy adds one cluster to a full directory, and here that
+        // is 16 entries where the longest name takes 17.
+        let mut given: Vec<_> = fs::read_dir(&src).unwrap().map(|e| e.unwrap().path()).collect();
+        given.sort_by_key(|p| (std::cmp::Reverse(p.as_os_str().len()), p.clone()));
+        for p in given {
+            tool("mcopy", &["-s", "-i", img.to_str().unwrap(), p.to_str().unwrap(), "::"]);
         }
         let (format, mut v) = open(&img, false);
         assert_eq!(format, Format::Fat, "FAT{bits}");

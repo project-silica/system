@@ -1,7 +1,7 @@
 //! Architecture-specific JIT & raw POSIX VMA / Silica native FFI tests for `hosted-std`.
 
 #[cfg(target_arch = "x86_64")]
-pub mod faults;
+mod faults;
 
 use std::os::fd::RawFd;
 
@@ -226,6 +226,19 @@ pub fn run_fault_checks(check: fn(&str, bool)) {
     }
     check("a thread gives its handler up", faults::none());
 }
+
+/// Take a fault nothing recovers, for whoever started the program to see.
+#[cfg(target_arch = "x86_64")]
+pub fn unexpected_fault(mode: &str) {
+    faults::unexpected(mode);
+}
+
+// Faults are recovered on x86-64 only: elsewhere there is nothing to check.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn run_fault_checks(_: fn(&str, bool)) {}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn unexpected_fault(_: &str) {}
 
 /// Set (`Some`) or remove (`None`) a variable of the environment, while no
 /// other thread runs.

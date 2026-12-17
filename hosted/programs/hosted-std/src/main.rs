@@ -302,9 +302,8 @@ fn main() {
         run_phase3_net_mode();
         return;
     }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(mode) = std::env::var("fault").ok() {
-        arch::faults::unexpected(&mode);
+    if let Ok(mode) = std::env::var("fault") {
+        arch::unexpected_fault(&mode);
         std::process::exit(2);
     }
     println!("hosted-std: started");
@@ -479,7 +478,6 @@ fn main() {
             check("thread stack churn join succeeds", h.join().unwrap() == i * 3 + 1);
         }
     }
-    #[cfg(target_arch = "x86_64")]
     arch::run_fault_checks(check);
 
     // TCP, as far as its capability goes: one port to listen on, which is
