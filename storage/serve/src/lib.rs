@@ -562,10 +562,11 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         }
         let notice = Handle::new(Cap(free_slot().ok_or(FileError::NoRoom)?));
         sys::cap_notice(holder.cap(), self.listen, notice.cap(), self.unlocked).map_err(|_| FileError::NoRoom)?;
-        let held = self.locks.lock(id, shared, Holder { _notice: notice, note: holder, object: note.object }, wait).map_err(|e| match e {
-            Refused::Twice => FileError::Invalid,
-            Refused::NoRoom => FileError::NoRoom,
-        })?;
+        let held =
+            self.locks.lock(id, shared, Holder { _notice: notice, note: holder, object: note.object }, wait).map_err(|e| match e {
+                Refused::Twice => FileError::Invalid,
+                Refused::NoRoom => FileError::NoRoom,
+            })?;
         Ok(file::LockReply { held })
     }
 
