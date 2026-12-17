@@ -39,6 +39,12 @@ unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: usize, timeout_ms: i32) -> i32;
     fn recvmsg(fd: i32, msg: *mut MsgHdr, flags: i32) -> isize;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+    safe fn __silica_sys_mem_available() -> u64;
+}
+
+/// Bytes of its memory the program has not used.
+pub fn memory_available() -> u64 {
+    __silica_sys_mem_available()
 }
 
 #[repr(C)]

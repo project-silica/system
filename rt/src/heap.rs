@@ -6,13 +6,20 @@
 //! allocator: a block of 2^k units, aligned to its size, split from a
 //! larger free one and merged with its free buddy when it is given back.
 //! - Requests of up to 32 KiB come from size classes, powers of two from
-//!   16 bytes: a unit is cut into pieces of one class, and goes back to the
-//!   buddy allocator when its last piece is freed (a class keeps one empty
-//!   unit for its next request, so a piece taken and freed in turn costs no
-//!   more than a list push and pop).
-//! - Requests of 64 KiB to 2 MiB are buddy blocks.
+//!   16 bytes and, above 8 KiB, a third, fifth and sixth of a unit: a unit
+//!   is cut into pieces of one class, and goes back to the buddy allocator
+//!   when its last piece is freed (a class keeps one empty unit for its
+//!   next request, so a piece taken and freed in turn costs no more than a
+//!   list push and pop).
+//! - Requests of up to 2 MiB are buddy blocks, less the units at the end
+//!   they have no use for, which stay free.
 //! - Larger ones are frames of their own, given back to the program's
-//!   memory when freed.
+//!   memory when freed: one for each of the four highest bits of the size,
+//!   next to each other, so that a request holds at most an eighth more
+//!   than it asked for (one frame rounded up to a power of two held up to
+//!   twice as much). Where the program's memory has no block of such a size
+//!   left, smaller ones take its place. So are those over 1 MiB that find
+//!   no chunk free, and any that no chunk can be made for.
 //!
 //! So memory freed at one size serves any other: what the heap holds is
 //! its peak of small and medium memory taken together, not the sum of each
@@ -35,17 +42,21 @@
 //! an error and its infallible ones into a panic that names the request.
 #![allow(unsafe_code)]
 
+use crate::lock::Lock;
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 const UNIT_BITS: u32 = 16;
 const UNIT: usize = 1 << UNIT_BITS;
 const MIN_SHIFT: u32 = 4;
-/// Size classes: 16 bytes to 32 KiB.
-const CLASSES: usize = 12;
+/// The size classes of a power of two: 16 bytes to 32 KiB.
+const POWERS: usize = 12;
+/// The sizes between those above 8 KiB: as many as fit a unit, whole, and
+/// aligned as any request is that asks for nothing more. A class holds a
+/// unit for itself, so smaller programs have no more than these.
+const BETWEEN: [usize; 3] = [(UNIT / 6) & !15, (UNIT / 5) & !15, (UNIT / 3) & !15];
+const CLASSES: usize = POWERS + BETWEEN.len();
 const CHUNK_MIN_BITS: u8 = 16;
 const CHUNK_MAX_BITS: u8 = 21;
 /// Buddy orders: a block of 2^order units, 64 KiB to 2 MiB.
@@ -69,14 +80,17 @@ enum Kind {
     None = 0,
     /// The first unit of a free buddy block (`order`).
     Free,
-    /// The first unit of a buddy block handed out whole (`order`).
+    /// The first unit of a buddy block handed out (`order`). A request of
+    /// several, next to each other, has its size in `units` of the first.
     Block,
     /// A unit cut into pieces of class `class`.
     Pieces,
-    /// The start of a frame of its own (a request over 2 MiB): `frame`.
+    /// The start of a request in frames of its own: `units` of them, the
+    /// first unit of each frame holding its `frame`, in a range of the window
+    /// of `2^order` bytes.
     Large,
-    /// The start of a range of the window a frame was in, free to map a
-    /// frame of the same size again (`order` holds its size in bits).
+    /// The start of a range of the window, free to map frames in again
+    /// (`order` holds its size in bits).
     Range,
 }
 
@@ -86,16 +100,20 @@ struct Record<F> {
     kind: Kind,
     class: u8,
     order: u8,
-    /// Bits of the chunk the unit is in (0: none).
+    /// Bits of the chunk the unit is in, or of the `Large` request's frame
+    /// that starts at it (0: none).
     chunk_bits: u8,
     /// `Pieces`: how many are free.
     free: u16,
+    /// A request of units, `Block` or `Large`: how many.
+    units: u32,
     /// List links, as unit indices (0: none; index 0 is the records' own).
     next: u32,
     prev: u32,
     /// `Pieces`: the first free piece.
     head: usize,
-    /// The first unit of a chunk: the chunk's frame; `Large`: its frame.
+    /// The first unit of a chunk, or of one of a `Large` request's frames:
+    /// that frame.
     frame: MaybeUninit<F>,
 }
 
@@ -106,6 +124,8 @@ pub(crate) trait Source {
     type Frame;
     /// `2^bits` bytes of address space aligned to 2 MiB, nothing mapped.
     fn window(&mut self, bits: u8) -> Option<usize>;
+    /// Bytes it can still give, in blocks of any size.
+    fn available(&self) -> u64;
     /// A new frame of `2^bits` bytes, zeroed, mapped readable and writable
     /// at `at`.
     fn map(&mut self, at: usize, bits: u8) -> Option<Self::Frame>;
@@ -317,6 +337,46 @@ impl<S: Source> Core<S> {
         self.push(List::Free(order), i);
     }
 
+    /// `units` units, at a multiple of the power of two that holds them: the
+    /// blocks they are made of, largest first, from a block of that size
+    /// whose other units stay free.
+    fn blocks(&mut self, units: u32) -> Option<u32> {
+        let order = units.next_power_of_two().trailing_zeros() as usize;
+        let first = self.block(order)?;
+        self.rec(first).units = units;
+        let (mut i, mut left) = (first, units);
+        for half in (0..order).rev() {
+            if left == 2 << half {
+                break; // the rest is whole
+            }
+            let upper = i + (1 << half);
+            if left <= 1 << half {
+                self.give_block(upper, half);
+            } else {
+                self.rec(i).order = half as u8;
+                left -= 1 << half;
+                i = upper;
+            }
+            let r = self.rec(i);
+            r.kind = Kind::Block;
+            r.order = half as u8;
+        }
+        Some(first)
+    }
+
+    /// Give back the units of a request `blocks` served, at unit `i`.
+    fn unblocks(&mut self, i: u32) {
+        let end = i + core::mem::take(&mut self.rec(i).units);
+        let mut i = i;
+        while i < end {
+            let r = self.rec(i);
+            debug_assert!(r.kind == Kind::Block);
+            let order = r.order;
+            self.unblock(i, order as usize);
+            i += 1 << order;
+        }
+    }
+
     /// A block of 2^order units, split from the smallest free one that holds
     /// it, from a new chunk if none does.
     fn block(&mut self, order: usize) -> Option<u32> {
@@ -410,17 +470,17 @@ impl<S: Source> Core<S> {
     }
 
     fn piece(&mut self, class: usize) -> *mut u8 {
-        let size = 1usize << (class as u32 + MIN_SHIFT);
+        let size = class_size(class);
         let mut i = self.partial[class];
         if i == 0 {
             let Some(u) = self.block(0) else { return null_mut() };
             let base = self.at(u);
             // The unit's pieces, threaded in address order.
             let mut head = 0;
-            for at in (0..UNIT).step_by(size).rev() {
+            for at in (0..UNIT / size).rev().map(|k| k * size) {
                 let p = (base + at) as *mut usize;
                 // SAFETY: a piece of a unit this heap owns and hands out
-                // nothing of, mapped, aligned to its size (at least 16).
+                // nothing of, mapped, aligned to 16 bytes at least.
                 unsafe { p.write(head) };
                 head = p as usize;
             }
@@ -447,7 +507,7 @@ impl<S: Source> Core<S> {
     /// `p` is a piece of class `class` this heap handed out and nothing
     /// uses any more.
     unsafe fn unpiece(&mut self, p: *mut u8, class: usize) {
-        let size = 1usize << (class as u32 + MIN_SHIFT);
+        let size = class_size(class);
         let i = self.index(p as usize);
         let (free, head) = {
             let r = self.rec(i);
@@ -474,36 +534,78 @@ impl<S: Source> Core<S> {
         }
     }
 
-    fn large(&mut self, bits: u8) -> *mut u8 {
+    /// `units` units in frames of their own, in a range of `2^bits` bytes:
+    /// the largest that fit, or smaller ones where the memory has none.
+    fn large(&mut self, units: u32, bits: u8) -> *mut u8 {
+        if (units as u64) << UNIT_BITS > self.src.available() {
+            return null_mut();
+        }
         let Some(at) = self.range(bits) else { return null_mut() };
         let i = self.index(at);
         if self.record(i).is_none() {
             return null_mut(); // its range is address space only
         }
-        let Some(frame) = self.src.map(at, bits) else {
-            self.give_range(at, bits);
-            return null_mut();
-        };
+        let (mut done, mut most) = (0, MAX_BITS);
+        while done < units {
+            let fit = (units - done).ilog2().min(done.trailing_zeros()) as u8 + UNIT_BITS as u8;
+            most = most.min(fit.max(UNIT_BITS as u8));
+            let frame = match self.record(i + done) {
+                Some(_) => self.src.map(at + ((done as usize) << UNIT_BITS), most),
+                None => None,
+            };
+            if let Some(frame) = frame {
+                let r = self.rec(i + done);
+                r.frame = MaybeUninit::new(frame);
+                r.chunk_bits = most;
+                done += 1 << (most as u32 - UNIT_BITS);
+            } else if most as u32 > UNIT_BITS {
+                most -= 1;
+            } else {
+                // SAFETY: the frames mapped just now, handed to nobody.
+                unsafe { self.unmap_frames(i, done) };
+                self.give_range(at, bits);
+                return null_mut();
+            }
+        }
         let r = self.rec(i);
         r.kind = Kind::Large;
         r.order = bits;
-        r.frame = MaybeUninit::new(frame);
+        r.units = units;
         at as *mut u8
     }
 
+    /// Give back the frames of the `units` units from unit `i` on.
+    ///
     /// # Safety
-    /// `p` is a frame of `2^bits` bytes this heap handed out and nothing
-    /// uses any more.
-    unsafe fn unlarge(&mut self, p: *mut u8, bits: u8) {
+    /// `large` mapped them, each held by the record of its first unit, and
+    /// nothing uses their memory.
+    unsafe fn unmap_frames(&mut self, i: u32, units: u32) {
+        let mut done = 0;
+        while done < units {
+            let r = self.rec(i + done);
+            let bits = core::mem::take(&mut r.chunk_bits);
+            // SAFETY: the caller's promise: the record holds the frame,
+            // read out once, and nothing uses its memory.
+            unsafe {
+                let frame = r.frame.assume_init_read();
+                self.src.unmap(frame);
+            }
+            done += 1 << (bits as u32 - UNIT_BITS);
+        }
+    }
+
+    /// # Safety
+    /// `p` is a large request this heap handed out and nothing uses any
+    /// more.
+    unsafe fn unlarge(&mut self, p: *mut u8) {
         let i = self.index(p as usize);
         let r = self.rec(i);
-        debug_assert!(r.kind == Kind::Large && r.order == bits);
+        debug_assert!(r.kind == Kind::Large);
         r.kind = Kind::None;
-        // SAFETY: `Large` records hold the frame written by `large`, read
-        // out once here (the kind no longer says it holds one).
-        let frame = unsafe { r.frame.assume_init_read() };
-        // SAFETY: the caller's promise: nothing uses the frame's memory.
-        unsafe { self.src.unmap(frame) };
+        let (units, bits) = (r.units, r.order);
+        // SAFETY: a `Large` record says which frames `large` mapped, and it
+        // no longer does; the caller's promise for their memory.
+        unsafe { self.unmap_frames(i, units) };
         self.give_range(p as usize, bits);
     }
 
@@ -513,8 +615,16 @@ impl<S: Source> Core<S> {
         }
         match size(layout) {
             Size::Class(c) => self.piece(c),
-            Size::Order(o) => self.block(o).map_or(null_mut(), |i| self.at(i) as *mut u8),
-            Size::Frame(b) => self.large(b),
+            Size::Units(n) => {
+                // More than half the largest chunk, and none is free: a chunk
+                // made for it would stand half empty.
+                let alone = n > 1 << (ORDERS - 2) && n < 1 << (ORDERS - 1) && self.free[ORDERS - 1] == 0;
+                match if alone { None } else { self.blocks(n) } {
+                    Some(i) => self.at(i) as *mut u8,
+                    None => self.large(n, (n.next_power_of_two().trailing_zeros() + UNIT_BITS) as u8),
+                }
+            }
+            Size::Large { units, bits } => self.large(units, bits),
             Size::TooLarge => null_mut(),
         }
     }
@@ -538,9 +648,8 @@ impl<S: Source> Core<S> {
         }
         let r = self.rec(i);
         match r.kind {
-            Kind::Pieces => 1usize << (r.class as u32 + MIN_SHIFT),
-            Kind::Block => UNIT << (r.order as u32),
-            Kind::Large => 1usize << (r.order as u32),
+            Kind::Pieces => class_size(r.class as usize),
+            Kind::Block | Kind::Large => (r.units as usize) << UNIT_BITS,
             Kind::None | Kind::Free | Kind::Range => 0,
         }
     }
@@ -565,16 +674,16 @@ impl<S: Source> Core<S> {
         if self.pages[page / 64] & (1 << (page % 64)) == 0 {
             return;
         }
-        let (kind, class, order) = {
+        let (kind, class) = {
             let r = self.rec(i);
-            (r.kind, r.class, r.order)
+            (r.kind, r.class)
         };
         match kind {
             // SAFETY: caller's promise (`p` came from `piece(class)`).
             Kind::Pieces => unsafe { self.unpiece(p, class as usize) },
-            Kind::Block => self.unblock(i, order as usize),
-            // SAFETY: caller's promise (`p` came from `large(order)`).
-            Kind::Large => unsafe { self.unlarge(p, order) },
+            Kind::Block => self.unblocks(i),
+            // SAFETY: caller's promise (`p` came from `large`).
+            Kind::Large => unsafe { self.unlarge(p) },
             Kind::None | Kind::Free | Kind::Range => {}
         }
     }
@@ -585,14 +694,8 @@ impl<S: Source> Core<S> {
         match size(layout) {
             // SAFETY: the caller's promise, passed on.
             Size::Class(c) => unsafe { self.unpiece(p, c) },
-            Size::Order(o) => {
-                let i = self.index(p as usize);
-                debug_assert!(self.rec(i).kind == Kind::Block);
-                self.unblock(i, o);
-            }
-            // SAFETY: the caller's promise, passed on.
-            Size::Frame(b) => unsafe { self.unlarge(p, b) },
-            Size::TooLarge => {}
+            // SAFETY: as above; the record says whether it is blocks or large.
+            _ => unsafe { self.dealloc_unsized(p) },
         }
     }
 }
@@ -607,23 +710,44 @@ enum List {
 
 enum Size {
     Class(usize),
-    Order(usize),
-    Frame(u8),
+    /// This many units, of a chunk.
+    Units(u32),
+    /// This many units, in an address range of this many bits.
+    Large {
+        units: u32,
+        bits: u8,
+    },
     TooLarge,
 }
 
-/// Where a request is served from: its size and alignment rounded to a
-/// power of two.
+/// Frames a large request is made of, at most, in memory not yet in pieces.
+const FRAMES: u32 = 4;
+
+/// The size of a class's pieces.
+fn class_size(class: usize) -> usize {
+    if class < POWERS { 1 << (class as u32 + MIN_SHIFT) } else { BETWEEN[class - POWERS] }
+}
+
+/// Where a request is served from: the class whose pieces hold it, aligned
+/// as it asks (those of a power of two are aligned to their size); the units
+/// that hold it; or over 2 MiB, units to its size's [`FRAMES`] highest bits.
 fn size(layout: Layout) -> Size {
     let size = layout.size().max(layout.align()).max(1 << MIN_SHIFT);
     let Some(rounded) = size.checked_next_power_of_two() else { return Size::TooLarge };
     let bits = rounded.trailing_zeros();
     if bits < UNIT_BITS {
-        Size::Class((bits - MIN_SHIFT) as usize)
+        let power = (bits - MIN_SHIFT) as usize;
+        let between = BETWEEN.iter().position(|b| size <= *b && *b < rounded && size > rounded / 2);
+        match between {
+            Some(b) if layout.align() <= 1 << MIN_SHIFT => Size::Class(POWERS + b),
+            _ => Size::Class(power),
+        }
     } else if bits <= CHUNK_MAX_BITS as u32 {
-        Size::Order((bits - UNIT_BITS) as usize)
+        Size::Units(size.div_ceil(UNIT) as u32)
     } else if bits <= MAX_BITS as u32 {
-        Size::Frame(bits as u8)
+        let units = size.div_ceil(UNIT);
+        let step = 1 << (units.ilog2() + 1).saturating_sub(FRAMES);
+        Size::Large { units: units.next_multiple_of(step) as u32, bits: bits as u8 }
     } else {
         Size::TooLarge
     }
@@ -637,6 +761,10 @@ impl Source for System {
 
     fn window(&mut self, bits: u8) -> Option<usize> {
         crate::mem::reserve(1 << bits, 1 << CHUNK_MAX_BITS)
+    }
+
+    fn available(&self) -> u64 {
+        crate::mem::available()
     }
 
     fn map(&mut self, at: usize, bits: u8) -> Option<crate::mem::Object> {
@@ -657,18 +785,16 @@ impl Source for System {
 }
 
 /// The heap. `silica_rt` installs one as the program's global allocator.
-pub struct Heap {
-    lock: AtomicBool,
-    core: UnsafeCell<Core<System>>,
-}
+pub struct Heap(Lock<Core<System>>);
 
-// SAFETY: `core` is only touched holding `lock`.
-unsafe impl Sync for Heap {}
+// SAFETY: the addresses a `Core` keeps are of memory that is its own,
+// whichever thread reaches it.
+unsafe impl Send for Core<System> {}
 
 impl Heap {
     /// An empty heap.
     pub const fn new() -> Heap {
-        Heap { lock: AtomicBool::new(false), core: UnsafeCell::new(Core::new(System, WINDOW_BITS)) }
+        Heap(Lock::new(Core::new(System, WINDOW_BITS)))
     }
 
     /// Give back the spare chunk ([`Core::trim`]); the bytes given back.
@@ -693,14 +819,14 @@ impl Heap {
         self.with(|c| unsafe { c.dealloc_unsized(p) })
     }
 
+    /// Its lock, to make what waiters sleep on (`lock::prepare`).
+    #[cfg(target_os = "silica")]
+    pub(crate) fn lock(&self) -> &Lock<Core<System>> {
+        &self.0
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut Core<System>) -> R) -> R {
-        while self.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-            core::hint::spin_loop();
-        }
-        // SAFETY: the lock is held, so this is the only reference.
-        let r = f(unsafe { &mut *self.core.get() });
-        self.lock.store(false, Ordering::Release);
-        r
+        self.0.with(f)
     }
 }
 

@@ -17,8 +17,7 @@
 //! Asking for random numbers before the generator is seeded ends the
 //! program: an unseeded generator has nothing to give.
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::lock::Lock;
 
 /// Where in the start-up page (after the `ProcessInfo`) the parent puts the
 /// child's 32-byte seed.
@@ -73,7 +72,7 @@ fn words(bytes: &[u8]) -> [u32; 8] {
 }
 
 /// The generator's state: its key, and what it has made and not yet given.
-struct State {
+pub(crate) struct State {
     key: [u32; 8],
     buf: [u8; BUF],
     /// The first byte of `buf` not yet given out (`BUF`: none left).
@@ -107,28 +106,11 @@ impl State {
     }
 }
 
-/// The program's generator, behind a spin lock (threads share it).
-struct Generator {
-    lock: AtomicBool,
-    state: UnsafeCell<State>,
-}
-
-// SAFETY: `state` is only touched holding `lock`.
-#[allow(unsafe_code)]
-unsafe impl Sync for Generator {}
-
-static GENERATOR: Generator =
-    Generator { lock: AtomicBool::new(false), state: UnsafeCell::new(State { key: [0; 8], buf: [0; BUF], at: BUF, seeded: false }) };
+/// The program's generator (its threads share it).
+pub(crate) static GENERATOR: Lock<State> = Lock::new(State { key: [0; 8], buf: [0; BUF], at: BUF, seeded: false });
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
-    while GENERATOR.lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: the lock is held, so this is the only reference.
-    #[allow(unsafe_code)]
-    let r = f(unsafe { &mut *GENERATOR.state.get() });
-    GENERATOR.lock.store(false, Ordering::Release);
-    r
+    GENERATOR.with(f)
 }
 
 /// Key the generator with `seed` (the runtime does it before `main`).

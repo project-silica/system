@@ -183,6 +183,7 @@ impl Thread {
         tp: usize,
         run: bool,
     ) -> Result<Thread, Error> {
+        crate::lock::prepare()?;
         let object = Object::new(ObjectType::Thread, 0)?;
         let mut t = Thread { object: Some(object), ipc: None };
         let ipc = Memory::new(sys::IPC_BUFFER_BITS)?;

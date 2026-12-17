@@ -18,6 +18,10 @@ struct Fake {
     /// Frames made and given back, ever.
     made: usize,
     unmapped: usize,
+    /// The largest frame it has memory for, in bits.
+    largest: u8,
+    /// Bytes it says it has and has not (another thread takes them first).
+    claims: usize,
 }
 
 impl Fake {
@@ -30,7 +34,7 @@ impl Fake {
         // SAFETY: a non-zero layout; the arena is leaked (tests are short).
         let arena = unsafe { std::alloc::alloc(layout) } as usize;
         assert_ne!(arena, 0);
-        Fake { arena, live: BTreeMap::new(), limit, made: 0, unmapped: 0 }
+        Fake { arena, live: BTreeMap::new(), limit, made: 0, unmapped: 0, largest: BITS, claims: 0 }
     }
 
     fn held(&self) -> usize {
@@ -46,6 +50,10 @@ impl Source for Fake {
         Some(self.arena)
     }
 
+    fn available(&self) -> u64 {
+        (self.limit - self.held() + self.claims) as u64
+    }
+
     fn map(&mut self, at: usize, bits: u8) -> Option<(usize, u8)> {
         let size = 1usize << bits;
         assert!(at >= self.arena && at + size <= self.arena + (1 << BITS), "a frame outside the window");
@@ -53,7 +61,7 @@ impl Source for Fake {
         if let Some((&a, &b)) = self.live.range(..at + size).next_back() {
             assert!(a + (1 << b) <= at, "a frame mapped over another");
         }
-        if self.held() + size > self.limit {
+        if self.held() + size > self.limit || bits > self.largest {
             return None;
         }
         // SAFETY: inside the arena, mapped to nothing else (checked).
@@ -152,6 +160,141 @@ fn large_frames_go_back() {
     a.sort();
     b.sort();
     assert_eq!(a, b, "a frame of a size freed before took fresh address space");
+}
+
+/// Between the powers of two, too, a request holds little more than it asks
+/// for, all of it usable, and its neighbours and it leave each other alone.
+/// (65 KiB held 128, and a browser of 560 MiB held 80 of such room.)
+#[test]
+fn requests_between_the_powers_of_two_hold_little_more() {
+    let mut h = heap(64 << 20);
+    for (size, most) in
+        [(8193, 10912), (12 << 10, 13104), (17 << 10, 21840), (80 << 10, 2 * UNIT), (5 * UNIT, 5 * UNIT), (21 * UNIT - 5, 21 * UNIT)]
+    {
+        let got: Vec<*mut u8> = (0..12).map(|_| h.alloc(layout(size))).collect();
+        for (k, p) in got.iter().enumerate() {
+            assert!(!p.is_null());
+            let usable = h.usable_size(*p);
+            assert!((size..=most).contains(&usable), "{size} bytes hold {usable}");
+            // SAFETY: handed out above, `usable` bytes of it.
+            unsafe { p.write_bytes(k as u8, usable) };
+        }
+        for (k, p) in got.into_iter().enumerate() {
+            // SAFETY: as above; still the test's.
+            unsafe {
+                assert!(core::slice::from_raw_parts(p, size).iter().all(|b| *b == k as u8), "{size}-byte requests share memory");
+                if k % 2 == 0 { h.dealloc(p, layout(size)) } else { h.dealloc_unsized(p) }
+            }
+        }
+    }
+    h.trim();
+    // A unit is kept for each of the three classes.
+    assert!(held(&h) <= 3 * UNIT + (2 << 20), "{} bytes kept", held(&h));
+    // What asks for its alignment has it.
+    for (size, align) in [(9000, 4096), (17 << 10, 32), (80 << 10, 64 << 10), (5 * UNIT, 8 * UNIT)] {
+        let p = h.alloc(Layout::from_size_align(size, align).unwrap());
+        assert!(!p.is_null() && (p as usize).is_multiple_of(align), "{size} bytes not aligned to {align}");
+    }
+}
+
+/// The units a block has no use for serve other requests, and a request of
+/// over half a chunk has none made for it alone.
+#[test]
+fn the_rest_of_a_block_is_not_lost() {
+    let mut h = heap(64 << 20);
+    let whole: Vec<*mut u8> = (0..3).map(|_| h.alloc(layout(32 * UNIT))).collect();
+    // SAFETY: handed out above, unused. (One chunk is kept.)
+    whole.iter().for_each(|p| unsafe { h.dealloc(*p, layout(32 * UNIT)) });
+    assert_eq!(held(&h), 32 * UNIT);
+    let one = h.alloc(layout(17 * UNIT));
+    let small: Vec<*mut u8> = (0..15).map(|_| h.alloc(layout(UNIT))).collect();
+    assert_eq!(held(&h), 32 * UNIT, "units left over were not used");
+    let big: Vec<*mut u8> = (0..8).map(|_| h.alloc(layout(17 * UNIT))).collect();
+    assert_eq!(held(&h), (32 + 8 * 17) * UNIT, "a chunk was made for half of it");
+    assert!(small.iter().chain(&big).all(|p| !p.is_null()));
+    for p in big.into_iter().chain(small).chain([one]) {
+        // SAFETY: handed out above, unused.
+        unsafe { h.dealloc_unsized(p) };
+    }
+    h.trim();
+    assert_eq!(held(&h), 0);
+}
+
+/// A request over 2 MiB holds at most an eighth more than it asked for, in
+/// at most four frames, all of it usable and all of it given back. (One
+/// frame rounded up to a power of two held 16 MiB for a full-HD picture of
+/// 8.3: a browser showing a few ran out of memory half used.)
+#[test]
+fn large_requests_hold_what_they_ask_for() {
+    let mut h = heap(64 << 20);
+    let before = held(&h);
+    for size in [(2 << 20) + 1, 3 << 20, 1920 * 1080 * 4, (8 << 20) + 1, (16 << 20) - 1, 17 << 20, 33 << 20] {
+        let made = h.src.made;
+        let p = h.alloc(layout(size));
+        assert!(!p.is_null(), "{size} bytes refused");
+        let got = held(&h) - before;
+        assert!(got >= size && got <= (size + size / 8).next_multiple_of(UNIT), "{size} bytes hold {got}");
+        assert_eq!(h.usable_size(p), got);
+        // (Pages of records are made once, with the first of these.)
+        assert!(h.src.made - made <= 4 + 2, "{} frames for {size} bytes", h.src.made - made);
+        // SAFETY: handed out above, `got` bytes of it.
+        unsafe {
+            p.write_bytes(0x5A, got);
+            assert_eq!((*p, *p.add(got - 1)), (0x5A, 0x5A));
+            if size % 2 == 0 {
+                h.dealloc(p, layout(size));
+            } else {
+                h.dealloc_unsized(p);
+            }
+        }
+        assert_eq!(held(&h), before, "{size} bytes were not all given back");
+        assert_eq!(h.usable_size(p), 0);
+    }
+}
+
+/// Memory that is free, but in pieces, serves a large request: in frames as
+/// small as it takes.
+#[test]
+fn free_memory_in_pieces_serves_a_large_request() {
+    let mut h = heap(64 << 20);
+    h.src.largest = 18;
+    let before = held(&h);
+    let p = h.alloc(layout(5 << 20));
+    assert!(!p.is_null(), "5 MiB refused for want of an unbroken block");
+    assert_eq!((held(&h) - before, h.usable_size(p)), (5 << 20, 5 << 20));
+    // SAFETY: handed out above, unused.
+    unsafe { h.dealloc(p, layout(5 << 20)) };
+    assert_eq!(held(&h), before);
+    let p = h.alloc(layout(1 << 20));
+    assert!(!p.is_null(), "1 MiB refused for want of an unbroken block");
+    // SAFETY: as above.
+    unsafe { h.dealloc(p, layout(1 << 20)) };
+    assert_eq!(held(&h), before);
+    h.src.largest = 15;
+    assert!(h.alloc(layout(5 << 20)).is_null());
+    assert_eq!(held(&h), before);
+}
+
+/// A large request there is no room for makes no frame, and one whose later
+/// frames cannot be had gives back those it made; both keep their addresses.
+#[test]
+fn a_large_request_refused_leaves_nothing() {
+    let mut h = heap(12 << 20);
+    let before = held(&h);
+    assert!(h.alloc(layout(13 << 20)).is_null());
+    assert_eq!((held(&h), h.src.unmapped), (before, 0), "frames were made for a request that cannot be served");
+    h.src.claims = 4 << 20;
+    assert!(h.alloc(layout(12 << 20)).is_null());
+    assert_eq!(held(&h), before, "a refused request kept frames");
+    assert!(h.src.unmapped > 0, "no frame was made");
+    let next = h.next;
+    assert!(h.alloc(layout(12 << 20)).is_null());
+    assert_eq!(h.next, next, "a refused request took new addresses");
+    let p = h.alloc(layout(9 << 20));
+    assert!(!p.is_null(), "a smaller request of the same range is refused");
+    // SAFETY: handed out above, unused.
+    unsafe { h.dealloc(p, layout(9 << 20)) };
+    assert_eq!(held(&h), before);
 }
 
 /// A unit whose pieces are all free goes back to the blocks, unless it is

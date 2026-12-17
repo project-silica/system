@@ -342,6 +342,40 @@ fn threads_meet_and_end() {
     );
 }
 
+/// A thread's memory is the program's again once it has ended, and a thread
+/// there is no memory for is refused: whoever started it would wait for
+/// ever for what it was to do.
+fn threads_and_memory() {
+    let round = |n| (0..n).for_each(|_| thread::spawn(|| ()).join().unwrap());
+    round(50);
+    let before = arch::memory_available();
+    round(1000);
+    let lost = before.saturating_sub(arch::memory_available());
+    check("a thousand threads ended leave nothing behind", lost < 256 << 10);
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let mut held = Vec::with_capacity(1024);
+    let refused = loop {
+        let gate = gate.clone();
+        let t = thread::Builder::new().stack_size(64 << 10).spawn(move || {
+            let mut open = gate.0.lock().unwrap();
+            while !*open {
+                open = gate.1.wait(open).unwrap();
+            }
+        });
+        match t {
+            Ok(t) if held.len() < 1024 => held.push(t),
+            Ok(_) => break None,
+            Err(e) => break Some(e.kind()),
+        }
+    };
+    check("a thread there is no memory for is refused", held.len() > 16 && refused == Some(ErrorKind::WouldBlock));
+    *gate.0.lock().unwrap() = true;
+    gate.1.notify_all();
+    check("those it had memory for all run and end", held.into_iter().all(|t| t.join().is_ok()));
+    check("and it can start others then", thread::Builder::new().spawn(|| 7).is_ok_and(|t| t.join().is_ok_and(|v| v == 7)));
+}
+
 fn main() {
     if std::env::var("mode").as_deref() == Ok("net") {
         run_phase3_net_mode();
@@ -510,6 +544,7 @@ fn main() {
     thread::sleep(Duration::from_millis(1));
     check("the system time goes forward", std::time::SystemTime::now() > before);
     threads_meet_and_end();
+    threads_and_memory();
 
     // Phase 2: Real Frame-backed VMA, W^X enforcement, JIT RW->RX, PROT_NONE,
     // MAP_FIXED, partial munmap, MADV_DONTNEED, VA recycling, stack guard reclamation,
