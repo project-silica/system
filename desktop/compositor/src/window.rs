@@ -234,6 +234,7 @@ pub struct Configure {
     pub focused: bool,
     pub dark_theme: bool,
     pub accent: u8,
+    pub keymap: silica_ui::keymap::KeymapId,
     pub tile: Tile,
     pub closed: bool,
 }
@@ -252,6 +253,7 @@ impl Configure {
             serial: self.serial,
             scale_pct: if self.scale_pct > u16::MAX as u32 { u16::MAX } else { self.scale_pct as u16 },
             accent: self.accent,
+            keymap: self.keymap.index(),
         }
     }
 }
@@ -506,7 +508,7 @@ impl WindowState {
     }
 
     /// This window's latest state, as published in the seqlock state slot.
-    pub fn configure(&self, dark_theme: bool, accent: u8) -> Configure {
+    pub fn configure(&self, dark_theme: bool, accent: u8, keymap: silica_ui::keymap::KeymapId) -> Configure {
         let (width, height) = self.configured_size();
         Configure {
             serial: self.configure_serial,
@@ -516,6 +518,7 @@ impl WindowState {
             focused: self.focused,
             dark_theme,
             accent,
+            keymap,
             tile: self.tile,
             closed: self.pending_close,
         }

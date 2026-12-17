@@ -151,11 +151,38 @@ impl Thread {
         unsafe { Self::start_on(next_sched(), entry, arg, stack_top, tp) }
     }
 
+    /// [`Thread::start`], but the thread does not run until [`Thread::run`].
+    ///
+    /// # Safety
+    /// Same safety requirements as [`Thread::start`].
+    pub unsafe fn make(entry: extern "C" fn(usize) -> !, arg: usize, stack_top: usize, tp: usize) -> Result<Thread, Error> {
+        // SAFETY: caller's invariants passed through.
+        unsafe { Self::make_on(next_sched(), entry, arg, stack_top, tp, false) }
+    }
+
+    /// Let a thread from [`Thread::make`] run.
+    pub fn run(&self) -> Result<(), Error> {
+        sys::thread_resume(self.cap())
+    }
+
     /// Start a thread bound explicitly to scheduling context `sched`.
     ///
     /// # Safety
     /// Same safety requirements as [`Thread::start`].
     pub unsafe fn start_on(sched: Cap, entry: extern "C" fn(usize) -> !, arg: usize, stack_top: usize, tp: usize) -> Result<Thread, Error> {
+        // SAFETY: caller's invariants passed through.
+        unsafe { Self::make_on(sched, entry, arg, stack_top, tp, true) }
+    }
+
+    /// The thread, running if `run`. The caller's promises are [`Thread::start`]'s.
+    unsafe fn make_on(
+        sched: Cap,
+        entry: extern "C" fn(usize) -> !,
+        arg: usize,
+        stack_top: usize,
+        tp: usize,
+        run: bool,
+    ) -> Result<Thread, Error> {
         let object = Object::new(ObjectType::Thread, 0)?;
         let mut t = Thread { object: Some(object), ipc: None };
         let ipc = Memory::new(sys::IPC_BUFFER_BITS)?;
@@ -180,7 +207,7 @@ impl Thread {
             r.write(tp);
             r.add(1).write(entry as usize);
             r.add(2).write(arg);
-            sys::thread_start(cap, block::thread_entry(), record, record as u64, true)?;
+            sys::thread_start(cap, block::thread_entry(), record, record as u64, run)?;
         }
         Ok(t)
     }

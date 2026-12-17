@@ -226,8 +226,13 @@ pub mod grant {
     /// granted only to bus host drivers (e.g. `xhci`) to publish/unpublish
     /// hotplugged child devices.
     pub const BUS: u64 = 11;
+    /// The upper half of the BAR that the driver divides itself
+    /// ([`Device::window`](super::Device::window)), whose lower half is in
+    /// the BAR's own place: an Untyped is made only of a larger one, so a
+    /// whole BAR that stays the device manager's is handed over as two.
+    pub const WINDOW_UPPER: u64 = 12;
     /// How many grants a driver gets.
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
 }
 
 /// What can be wrong with a device or with what the driver was given.
@@ -272,7 +277,7 @@ pub struct Device {
     pub starts: u32,
     config: Mmio,
     bars: [Option<Mmio>; 6],
-    bar_untypeds: [Option<(Cap, u8)>; 6],
+    window: Option<(usize, [Cap; 2], u8)>,
 }
 
 /// The capability a driver was granted as grant `n`.
@@ -308,12 +313,12 @@ impl Device {
         #[allow(unsafe_code)]
         let config = unsafe { Mmio::new(at, 1 << bits) };
         let mut bars = [None; 6];
-        let mut bar_untypeds = [None; 6];
+        let mut window = None;
         for (i, bar) in bars.iter_mut().enumerate() {
             let cap = granted(grant::BAR0 + i as u64);
             match sys::inspect_slot(slots::SPACE, cap.0) {
                 Ok(Some(s)) if s.ty == ObjectType::Untyped => {
-                    bar_untypeds[i] = Some((cap, s.bits));
+                    window = Some((i, [cap, granted(grant::WINDOW_UPPER)], s.bits));
                     continue;
                 }
                 Ok(Some(s)) if s.ty == ObjectType::Frame => {
@@ -349,7 +354,7 @@ impl Device {
             starts: info.args[4] as u32,
             config,
             bars,
-            bar_untypeds,
+            window,
         })
     }
 
@@ -380,7 +385,7 @@ impl Device {
     /// by the device manager: how a test or a fuzzer plays a device against
     /// the code that reads one.
     pub fn over(config: Mmio, bars: [Option<Mmio>; 6], lines: u32) -> Device {
-        Device { id: 0, lines: 0..lines, dma_top: 0, starts: 0, config, bars, bar_untypeds: [None; 6] }
+        Device { id: 0, lines: 0..lines, dma_top: 0, starts: 0, config, bars, window: None }
     }
 
     /// MSI-X table entry `index` of the device, and the line that carries
@@ -406,10 +411,11 @@ impl Device {
         self.bars.get(index).copied().flatten()
     }
 
-    /// The Device Untyped behind memory BAR `index`, if `devmgr` handed it as
-    /// a subdivisible pool (for example, a Virtio-GPU host-visible SHM BAR).
-    pub fn bar_untyped(&self, index: usize) -> Option<(Cap, u8)> {
-        self.bar_untypeds.get(index).copied().flatten()
+    /// The memory behind BAR `index`, for the driver to divide among its
+    /// clients, if the device manager handed it over so (a GPU's window of
+    /// host memory, say).
+    pub fn window(&self, index: usize) -> Option<BarPool> {
+        self.window.filter(|w| w.0 == index).map(|(_, halves, bits)| BarPool::new(halves, bits))
     }
 }
 
@@ -427,6 +433,8 @@ struct PoolPiece {
     cap: Cap,
     untyped: Cap,
     kind: PoolKind,
+    /// A `Frame`: the processor may cache it.
+    cached: bool,
 }
 
 /// Safe binary-buddy splitter over a PCI BAR Device `Untyped` (such as
@@ -439,10 +447,12 @@ pub struct BarPool {
 }
 
 impl BarPool {
-    /// Wrap a BAR Device `Untyped` `(cap, bits)` granted via [`Device::bar_untyped`].
-    pub fn new(cap: Cap, bits: u8) -> Self {
-        let pieces = silica_rt::alloc::vec![PoolPiece { offset: 0, bits, cap, untyped: cap, kind: PoolKind::Whole }];
-        Self { pieces, total_bytes: 1u64.checked_shl(bits as u32).unwrap_or(0) }
+    /// The BAR whose halves are the device Untypeds `halves`, of `2^bits`
+    /// bytes each.
+    fn new(halves: [Cap; 2], bits: u8) -> Self {
+        let half = 1u64 << bits;
+        let whole = |(i, cap): (u64, Cap)| PoolPiece { offset: i * half, bits, cap, untyped: cap, kind: PoolKind::Whole, cached: false };
+        Self { pieces: (0..).zip(halves).map(whole).collect(), total_bytes: 2 * half }
     }
 
     /// Total byte span of the BAR pool.
@@ -456,8 +466,11 @@ impl BarPool {
     }
 
     /// Carve (or return existing) isolated `ObjectType::Frame` capability of
-    /// `2^bits` bytes at naturally aligned `offset` within this BAR.
-    pub fn frame(&mut self, offset: u64, bits: u8) -> Result<Cap, sys::Error> {
+    /// `2^bits` bytes at naturally aligned `offset` within this BAR. With
+    /// `cached`, the processor may cache what is there, as the device says
+    /// of memory it shares; every mapping of the frame is then so. `InUse`
+    /// while the same bytes are a frame of the other kind.
+    pub fn frame(&mut self, offset: u64, bits: u8, cached: bool) -> Result<Cap, sys::Error> {
         use silica_rt::ipc::{free_slot, release_slot};
         if !(12..=34).contains(&bits) || offset & ((1u64 << bits) - 1) != 0 {
             return Err(sys::Error::BadArg);
@@ -475,12 +488,17 @@ impl BarPool {
             let i = self.pieces.iter().position(covers).ok_or(sys::Error::BadArg)?;
             let p = self.pieces[i];
             match p.kind {
-                PoolKind::Frame if p.bits == bits => return Ok(p.cap),
+                PoolKind::Frame if p.bits == bits && p.cached == cached => return Ok(p.cap),
                 PoolKind::Frame => return Err(sys::Error::InUse),
                 PoolKind::Whole if p.bits == bits => {
                     let slot = free_slot().ok_or(sys::Error::NoMemory)?;
-                    sys::retype(p.cap, ObjectType::Frame, bits, slots::SPACE, slot, 1).inspect_err(|_| release_slot(slot))?;
-                    self.pieces[i] = PoolPiece { cap: Cap(slot), untyped: p.cap, kind: PoolKind::Frame, ..p };
+                    if cached {
+                        sys::retype_cached_frame(p.cap, bits, slots::SPACE, slot)
+                    } else {
+                        sys::retype(p.cap, ObjectType::Frame, bits, slots::SPACE, slot, 1)
+                    }
+                    .inspect_err(|_| release_slot(slot))?;
+                    self.pieces[i] = PoolPiece { cap: Cap(slot), untyped: p.cap, kind: PoolKind::Frame, cached, ..p };
                     return Ok(Cap(slot));
                 }
                 _ => {
@@ -510,6 +528,7 @@ impl BarPool {
                             cap: Cap(slot),
                             untyped: Cap(slot),
                             kind: PoolKind::Whole,
+                            cached: false,
                         });
                     }
                     self.pieces[i].kind = PoolKind::Halved;

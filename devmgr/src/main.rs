@@ -1538,16 +1538,18 @@ impl Manager {
             } else {
                 (bar.base, bar.bits)
             };
-            if driver == "virtio-gpu" && bits >= 24 {
+            if driver == "virtio-gpu" && bits >= 24 && handed_bar_handles.is_empty() {
                 // Large GPU host-visible SHM BAR (>= 16 MiB): grant as a Device Untyped
                 // so `virtio-gpu` can carve isolated per-client sub-Frames with zero
                 // cross-client BAR exposure and O(1) `cap_revoke` teardown.
                 // SAFETY: no driver is currently running for this device (`spawn`).
                 #[allow(unsafe_code)]
-                let ut =
-                    unsafe { self.memory.untyped(base, bits) }.map_err(|_| "its host-visible BAR is not in the machine's device memory")?;
-                handed_bar_handles.push(Handle::new(ut));
-                grants[silica_driver::grant::BAR0 as usize + i] = Grant::give(ut);
+                let halves =
+                    unsafe { self.memory.halves(base, bits) }.map_err(|_| "its host-visible BAR is not in the machine's device memory")?;
+                for (half, at) in halves.into_iter().zip([silica_driver::grant::BAR0 + i as u64, silica_driver::grant::WINDOW_UPPER]) {
+                    handed_bar_handles.push(Handle::new(half));
+                    grants[at as usize] = Grant::give(half);
+                }
             } else {
                 let frame = self.memory.frame(base, bits).map_err(|_| "its registers are not in the machine's device memory")?;
                 grants[silica_driver::grant::BAR0 as usize + i] = Grant::lend(frame, RW);

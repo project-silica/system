@@ -23,6 +23,16 @@ pub enum KeymapId {
 impl KeymapId {
     pub const ALL: [Self; 7] = [Self::Us, Self::Uk, Self::De, Self::Fr, Self::Es, Self::Jp, Self::Ar];
 
+    /// The layout with wire value `index` (its place in [`Self::ALL`]; US when unknown).
+    pub const fn from_index(index: u8) -> Self {
+        if (index as usize) < Self::ALL.len() { Self::ALL[index as usize] } else { Self::Us }
+    }
+
+    /// Place in [`Self::ALL`], the value published in `SurfaceState::keymap`.
+    pub const fn index(self) -> u8 {
+        self as u8
+    }
+
     /// Parse a canonical layout identifier (falls back to `KeymapId::Us`).
     pub fn from_id(id: &str) -> Self {
         match id {

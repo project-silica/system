@@ -120,8 +120,8 @@ pub const MAX_CONTEXTS_PER_CLIENT: u32 = 16;
 pub const MAX_TOTAL_CONTEXTS: usize = 64;
 /// Maximum total live 3D/blob resources across all clients.
 pub const MAX_TOTAL_RESOURCES: usize = 1024;
-/// Maximum total live pending fences across all clients.
-pub const MAX_TOTAL_FENCES: usize = 256;
+/// Maximum fences one client has at a time, until it destroys them.
+pub const MAX_FENCES_PER_CLIENT: usize = 64;
 /// Maximum fence rings per context (Venus uses multiple timeline rings).
 pub const MAX_FENCE_RINGS: usize = 64;
 /// Default max single GPU buffer allocation (256 MiB).
@@ -570,6 +570,7 @@ pub enum Gpu3dError {
     Unsupported,
     Destroyed,
     Busy,
+    Hardware,
 }
 
 #[derive(Clone, Debug)]
@@ -578,20 +579,24 @@ pub struct DelegationRecord {
     pub mem_budget_bytes: u64,
     pub mem_used_bytes: u64,
     pub ctx_count: u32,
-    pub revoked: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct ContextRecord {
+    /// What capabilities to it name, and to nothing else ever.
+    pub serial: u64,
+    /// What the device calls it, while it lives.
     pub ctx_id: u32,
     pub delegation_id: u32,
     pub capset_id: u32,
     pub completed_fences: [u64; MAX_FENCE_RINGS],
-    pub destroyed: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct ResourceRecord {
+    /// What capabilities to it name, and to nothing else ever.
+    pub serial: u64,
+    /// What the device calls it, while it lives.
     pub res_id: u32,
     pub owner_delegation: u32,
     pub owner_ctx: u32,
@@ -607,18 +612,25 @@ pub struct ResourceRecord {
     pub shm_range: Option<(u64, u64)>,
     pub map_cache: u32,
     pub attached_ctxs: Vec<u32>,
-    pub destroyed: bool,
+}
+
+/// How far the submission of a fence is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceState {
+    Pending,
+    Done,
+    Failed,
 }
 
 #[derive(Clone, Debug)]
 pub struct FenceRecord {
-    pub id: u32,
+    /// Its place among all fences of the device, and what capabilities to it
+    /// name.
     pub seq: u64,
     pub ctx_id: u32,
     pub delegation_id: u32,
     pub ring_idx: u8,
-    pub signaled: bool,
-    pub destroyed: bool,
+    pub state: FenceState,
 }
 
 /// Hardware cleanup plan returned when a context or delegation is destroyed/revoked.
@@ -634,8 +646,8 @@ pub struct TeardownPlan {
     pub unref_res_ids: Vec<u32>,
     /// Contexts that must be destroyed (`CTX_DESTROY`).
     pub destroy_ctx_ids: Vec<u32>,
-    /// Fence IDs cancelled/destroyed.
-    pub cancelled_fence_ids: Vec<u32>,
+    /// Fences cancelled/destroyed.
+    pub cancelled_fences: Vec<u64>,
 }
 
 /// Pure `#![no_std]` state machine enforcing capability isolation, memory budgets,
@@ -656,8 +668,20 @@ pub struct Gpu3dState {
     next_delegation_id: u32,
     next_ctx_id: u32,
     next_res_id: u32,
-    next_fence_id: u32,
     next_fence_seq: u64,
+    next_serial: u64,
+}
+
+/// A number for the device to call a new object by: the next from `next` on,
+/// `first` again after the last, that `live` does not have.
+fn device_id(next: &mut u32, first: u32, live: impl Fn(u32) -> bool) -> u32 {
+    loop {
+        let id = *next;
+        *next = id.checked_add(1).unwrap_or(first);
+        if !live(id) {
+            return id;
+        }
+    }
 }
 
 impl Gpu3dState {
@@ -677,7 +701,6 @@ impl Gpu3dState {
             mem_budget_bytes: host_visible_bytes.max(512 * 1024 * 1024),
             mem_used_bytes: 0,
             ctx_count: 0,
-            revoked: false,
         }];
         Self {
             supports_3d,
@@ -695,8 +718,8 @@ impl Gpu3dState {
             next_delegation_id: 1,
             next_ctx_id: 1,
             next_res_id: RES_3D_BASE,
-            next_fence_id: 1,
             next_fence_seq: 1,
+            next_serial: 1,
         }
     }
 
@@ -715,25 +738,34 @@ impl Gpu3dState {
             mem_budget_bytes: mem_budget_bytes.min(1024 * 1024 * 1024),
             mem_used_bytes: 0,
             ctx_count: 0,
-            revoked: false,
         });
         Ok(id)
     }
 
     fn delegation(&self, id: u32) -> Result<&DelegationRecord, Gpu3dError> {
-        let d = self.delegations.iter().find(|d| d.id == id).ok_or(Gpu3dError::Refused)?;
-        if d.revoked {
-            return Err(Gpu3dError::Refused);
-        }
-        Ok(d)
+        self.delegations.iter().find(|d| d.id == id).ok_or(Gpu3dError::Refused)
     }
 
     fn delegation_mut(&mut self, id: u32) -> Result<&mut DelegationRecord, Gpu3dError> {
-        let d = self.delegations.iter_mut().find(|d| d.id == id).ok_or(Gpu3dError::Refused)?;
-        if d.revoked {
-            return Err(Gpu3dError::Refused);
-        }
-        Ok(d)
+        self.delegations.iter_mut().find(|d| d.id == id).ok_or(Gpu3dError::Refused)
+    }
+
+    fn serial(&mut self) -> u64 {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        serial
+    }
+
+    /// The client and the context that a capability naming `serial` is to.
+    pub fn context_of(&self, serial: u64) -> Result<(u32, u32), Gpu3dError> {
+        let c = self.contexts.iter().find(|c| c.serial == serial).ok_or(Gpu3dError::Destroyed)?;
+        Ok((c.delegation_id, c.ctx_id))
+    }
+
+    /// The owner of and the resource that a capability naming `serial` is to.
+    pub fn resource_of(&self, serial: u64) -> Result<(u32, u32), Gpu3dError> {
+        let r = self.resources.iter().find(|r| r.serial == serial).ok_or(Gpu3dError::Destroyed)?;
+        Ok((r.owner_delegation, r.res_id))
     }
 
     pub fn create_context(&mut self, delegation_id: u32, capset_id: u32) -> Result<u32, Gpu3dError> {
@@ -743,8 +775,7 @@ impl Gpu3dState {
         if capset_id != 0 && !self.capsets.iter().any(|c| c.capset_id == capset_id) {
             return Err(Gpu3dError::Unsupported);
         }
-        let live_ctxs = self.contexts.iter().filter(|c| !c.destroyed).count();
-        if live_ctxs >= MAX_TOTAL_CONTEXTS {
+        if self.contexts.len() >= MAX_TOTAL_CONTEXTS {
             return Err(Gpu3dError::Busy);
         }
         {
@@ -753,19 +784,16 @@ impl Gpu3dState {
                 return Err(Gpu3dError::Busy);
             }
         }
-        let ctx_id = self.next_ctx_id;
-        self.next_ctx_id = self.next_ctx_id.checked_add(1).ok_or(Gpu3dError::OutOfMemory)?;
+        let ctx_id = device_id(&mut self.next_ctx_id, 1, |id| self.contexts.iter().any(|c| c.ctx_id == id));
+        let serial = self.serial();
         self.delegation_mut(delegation_id)?.ctx_count += 1;
-        self.contexts.push(ContextRecord { ctx_id, delegation_id, capset_id, completed_fences: [0; MAX_FENCE_RINGS], destroyed: false });
+        self.contexts.push(ContextRecord { serial, ctx_id, delegation_id, capset_id, completed_fences: [0; MAX_FENCE_RINGS] });
         Ok(ctx_id)
     }
 
     pub fn check_context(&self, delegation_id: u32, ctx_id: u32) -> Result<&ContextRecord, Gpu3dError> {
         let _ = self.delegation(delegation_id)?;
         let ctx = self.contexts.iter().find(|c| c.ctx_id == ctx_id).ok_or(Gpu3dError::Destroyed)?;
-        if ctx.destroyed {
-            return Err(Gpu3dError::Destroyed);
-        }
         if ctx.delegation_id != delegation_id {
             return Err(Gpu3dError::Refused);
         }
@@ -793,8 +821,7 @@ impl Gpu3dState {
         if blob_mem != 0 && !matches!(blob_mem, BLOB_MEM_GUEST | BLOB_MEM_HOST3D | BLOB_MEM_HOST3D_GUEST) {
             return Err(Gpu3dError::InvalidArg);
         }
-        let live_res = self.resources.iter().filter(|r| !r.destroyed).count();
-        if live_res >= MAX_TOTAL_RESOURCES {
+        if self.resources.len() >= MAX_TOTAL_RESOURCES {
             return Err(Gpu3dError::OutOfMemory);
         }
         let next_used = {
@@ -805,12 +832,13 @@ impl Gpu3dState {
             }
             next_used
         };
-        let res_id = self.next_res_id;
-        self.next_res_id = self.next_res_id.checked_add(1).ok_or(Gpu3dError::OutOfMemory)?;
+        let res_id = device_id(&mut self.next_res_id, RES_3D_BASE, |id| self.resources.iter().any(|r| r.res_id == id));
+        let serial = self.serial();
         self.delegation_mut(delegation_id)?.mem_used_bytes = next_used;
 
         let attached = alloc::vec![ctx_id];
         self.resources.push(ResourceRecord {
+            serial,
             res_id,
             owner_delegation: delegation_id,
             owner_ctx: ctx_id,
@@ -826,7 +854,6 @@ impl Gpu3dState {
             shm_range: None,
             map_cache: MAP_CACHE_NONE,
             attached_ctxs: attached,
-            destroyed: false,
         });
         Ok(res_id)
     }
@@ -844,11 +871,7 @@ impl Gpu3dState {
     }
 
     pub fn resource(&self, res_id: u32) -> Result<&ResourceRecord, Gpu3dError> {
-        let r = self.resources.iter().find(|r| r.res_id == res_id).ok_or(Gpu3dError::Destroyed)?;
-        if r.destroyed {
-            return Err(Gpu3dError::Destroyed);
-        }
-        Ok(r)
+        self.resources.iter().find(|r| r.res_id == res_id).ok_or(Gpu3dError::Destroyed)
     }
 
     pub fn check_resource_access(&self, caller_delegation: u32, res_id: u32, allow_exported: bool) -> Result<&ResourceRecord, Gpu3dError> {
@@ -873,7 +896,7 @@ impl Gpu3dState {
         if width == 0 || height == 0 || width > crate::MAX_DIM || height > crate::MAX_DIM || stride < width.saturating_mul(4) {
             return Err(Gpu3dError::InvalidArg);
         }
-        let r = self.resources.iter_mut().find(|r| r.res_id == res_id && !r.destroyed).ok_or(Gpu3dError::Destroyed)?;
+        let r = self.resources.iter_mut().find(|r| r.res_id == res_id).ok_or(Gpu3dError::Destroyed)?;
         if r.owner_delegation != caller_delegation {
             return Err(Gpu3dError::Refused);
         }
@@ -892,12 +915,19 @@ impl Gpu3dState {
     pub fn attach_resource_to_ctx(&mut self, caller_delegation: u32, ctx_id: u32, res_id: u32) -> Result<bool, Gpu3dError> {
         let _ = self.check_context(caller_delegation, ctx_id)?;
         let _ = self.check_resource_access(caller_delegation, res_id, true)?;
-        let r = self.resources.iter_mut().find(|r| r.res_id == res_id && !r.destroyed).ok_or(Gpu3dError::Destroyed)?;
+        let r = self.resources.iter_mut().find(|r| r.res_id == res_id).ok_or(Gpu3dError::Destroyed)?;
         if r.attached_ctxs.contains(&ctx_id) {
             return Ok(false);
         }
         r.attached_ctxs.push(ctx_id);
         Ok(true)
+    }
+
+    /// Undo an attachment the device refused.
+    pub fn detach_resource_from_ctx(&mut self, ctx_id: u32, res_id: u32) {
+        if let Some(r) = self.resources.iter_mut().find(|r| r.res_id == res_id) {
+            r.attached_ctxs.retain(|&c| c != ctx_id);
+        }
     }
 
     pub fn map_host_blob(&mut self, caller_delegation: u32, res_id: u32) -> Result<(u64, u64, bool), Gpu3dError> {
@@ -924,7 +954,7 @@ impl Gpu3dState {
 
     pub fn unmap_host_blob(&mut self, caller_delegation: u32, res_id: u32) -> Result<Option<(u64, u64)>, Gpu3dError> {
         let _ = self.check_resource_access(caller_delegation, res_id, false)?;
-        let r = self.resources.iter_mut().find(|r| r.res_id == res_id && !r.destroyed).ok_or(Gpu3dError::Destroyed)?;
+        let r = self.resources.iter_mut().find(|r| r.res_id == res_id).ok_or(Gpu3dError::Destroyed)?;
         if let Some((off, len)) = r.shm_range.take() {
             self.shm.free(off);
             r.map_cache = MAP_CACHE_NONE;
@@ -954,187 +984,127 @@ impl Gpu3dState {
         Ok(())
     }
 
-    pub fn alloc_fence(&mut self, delegation_id: u32, ctx_id: u32, ring_idx: u8) -> Result<(u32, u64), Gpu3dError> {
+    /// A fence for a submission on `ring_idx` of `ctx_id`: its sequence.
+    pub fn alloc_fence(&mut self, delegation_id: u32, ctx_id: u32, ring_idx: u8) -> Result<u64, Gpu3dError> {
         let _ = self.check_context(delegation_id, ctx_id)?;
         if (ring_idx as usize) >= MAX_FENCE_RINGS {
             return Err(Gpu3dError::InvalidArg);
         }
-        // Reap destroyed/signaled fence slots if we approach the cap.
-        if self.fences.len() >= MAX_TOTAL_FENCES {
-            self.fences.retain(|f| !f.destroyed && !f.signaled);
-        }
-        if self.fences.len() >= MAX_TOTAL_FENCES {
+        if self.fences.iter().filter(|f| f.delegation_id == delegation_id).count() >= MAX_FENCES_PER_CLIENT {
             return Err(Gpu3dError::Busy);
         }
-        let id = self.next_fence_id;
-        self.next_fence_id = self.next_fence_id.wrapping_add(1).max(1);
         let seq = self.next_fence_seq;
-        self.next_fence_seq = self.next_fence_seq.wrapping_add(1).max(1);
-        self.fences.push(FenceRecord { id, seq, ctx_id, delegation_id, ring_idx, signaled: false, destroyed: false });
-        Ok((id, seq))
+        self.next_fence_seq += 1;
+        self.fences.push(FenceRecord { seq, ctx_id, delegation_id, ring_idx, state: FenceState::Pending });
+        Ok(seq)
     }
 
-    /// Mark fence `seq` (and any earlier fences on the same `(ctx_id, ring_idx)`) complete.
-    /// Returns the list of newly signaled fence IDs so the driver can signal client `Notification`s.
-    pub fn complete_fence(&mut self, ctx_id: u32, ring_idx: u8, seq: u64) -> Vec<u32> {
+    /// The device answered the submission of fence `seq`, which it refused
+    /// unless `ok`: that fence and any earlier ones on the same `(ctx_id,
+    /// ring_idx)` are complete. Returns them, so the driver can signal
+    /// client `Notification`s.
+    pub fn complete_fence(&mut self, ctx_id: u32, ring_idx: u8, seq: u64, ok: bool) -> Vec<u64> {
         if let Some(ctx) = self.contexts.iter_mut().find(|c| c.ctx_id == ctx_id)
-            && (ring_idx as usize) < MAX_FENCE_RINGS
-            && seq > ctx.completed_fences[ring_idx as usize]
+            && let Some(done) = ctx.completed_fences.get_mut(ring_idx as usize)
         {
-            ctx.completed_fences[ring_idx as usize] = seq;
+            *done = seq.max(*done);
         }
-        let mut newly_signaled = Vec::new();
+        let mut complete = Vec::new();
         for f in &mut self.fences {
-            if !f.destroyed && !f.signaled && f.ctx_id == ctx_id && f.ring_idx == ring_idx && f.seq <= seq {
-                f.signaled = true;
-                newly_signaled.push(f.id);
+            if f.state == FenceState::Pending && f.ctx_id == ctx_id && f.ring_idx == ring_idx && f.seq <= seq {
+                f.state = if ok || f.seq < seq { FenceState::Done } else { FenceState::Failed };
+                complete.push(f.seq);
             }
         }
-        newly_signaled
+        complete
     }
 
-    pub fn fence_status(&self, caller_delegation: u32, fence_id: u32) -> Result<(u64, u8, bool), Gpu3dError> {
-        let _ = self.delegation(caller_delegation)?;
-        let f = self.fences.iter().find(|f| f.id == fence_id && !f.destroyed).ok_or(Gpu3dError::Destroyed)?;
-        if f.delegation_id != caller_delegation {
-            return Err(Gpu3dError::Refused);
+    /// The ring of fence `seq` and whether it is complete; `Hardware` if the
+    /// device refused what it was submitted with.
+    pub fn fence_status(&self, seq: u64) -> Result<(u8, bool), Gpu3dError> {
+        let f = self.fences.iter().find(|f| f.seq == seq).ok_or(Gpu3dError::Destroyed)?;
+        match f.state {
+            FenceState::Failed => Err(Gpu3dError::Hardware),
+            state => Ok((f.ring_idx, state == FenceState::Done)),
         }
-        Ok((f.seq, f.ring_idx, f.signaled))
     }
 
-    pub fn destroy_fence(&mut self, caller_delegation: u32, fence_id: u32) -> Result<(), Gpu3dError> {
-        let _ = self.delegation(caller_delegation)?;
-        let f = self.fences.iter_mut().find(|f| f.id == fence_id && !f.destroyed).ok_or(Gpu3dError::Destroyed)?;
-        if f.delegation_id != caller_delegation {
-            return Err(Gpu3dError::Refused);
-        }
-        f.destroyed = true;
+    pub fn destroy_fence(&mut self, seq: u64) -> Result<(), Gpu3dError> {
+        let i = self.fences.iter().position(|f| f.seq == seq).ok_or(Gpu3dError::Destroyed)?;
+        self.fences.swap_remove(i);
         Ok(())
+    }
+
+    /// Forget resource `i` and add what the device has to undo to `plan`.
+    fn forget_resource(&mut self, i: usize, plan: &mut TeardownPlan) {
+        let r = self.resources.swap_remove(i);
+        if let Some((off, len)) = r.shm_range {
+            self.shm.free(off);
+            plan.unmap_res_ids.push(r.res_id);
+            plan.unmap_shm_ranges.push((off, len));
+        }
+        plan.detach_pairs.extend(r.attached_ctxs.iter().map(|&ctx| (ctx, r.res_id)));
+        plan.unref_res_ids.push(r.res_id);
+        if let Some(d) = self.delegations.iter_mut().find(|d| d.id == r.owner_delegation) {
+            d.mem_used_bytes = d.mem_used_bytes.saturating_sub(r.size);
+        }
     }
 
     pub fn destroy_resource(&mut self, caller_delegation: u32, res_id: u32) -> Result<TeardownPlan, Gpu3dError> {
         let _ = self.delegation(caller_delegation)?;
-        let mut plan = TeardownPlan::default();
-        let r = self.resources.iter_mut().find(|r| r.res_id == res_id && !r.destroyed).ok_or(Gpu3dError::Destroyed)?;
-        if r.owner_delegation != caller_delegation {
+        let i = self.resources.iter().position(|r| r.res_id == res_id).ok_or(Gpu3dError::Destroyed)?;
+        if self.resources[i].owner_delegation != caller_delegation {
             return Err(Gpu3dError::Refused);
         }
-        r.destroyed = true;
-        let owner = r.owner_delegation;
-        let sz = r.size;
-        if let Some((off, len)) = r.shm_range.take() {
-            self.shm.free(off);
-            plan.unmap_res_ids.push(res_id);
-            plan.unmap_shm_ranges.push((off, len));
-        }
-        for &cid in &r.attached_ctxs {
-            plan.detach_pairs.push((cid, res_id));
-        }
-        r.attached_ctxs.clear();
-        plan.unref_res_ids.push(res_id);
-        if let Some(d) = self.delegations.iter_mut().find(|d| d.id == owner) {
-            d.mem_used_bytes = d.mem_used_bytes.saturating_sub(sz);
-        }
+        let mut plan = TeardownPlan::default();
+        self.forget_resource(i, &mut plan);
         Ok(plan)
     }
 
     pub fn destroy_context(&mut self, caller_delegation: u32, ctx_id: u32) -> Result<TeardownPlan, Gpu3dError> {
         let _ = self.check_context(caller_delegation, ctx_id)?;
-        Ok(self.teardown_context_internal(ctx_id))
+        let mut plan = TeardownPlan::default();
+        self.forget_context(ctx_id, &mut plan);
+        Ok(plan)
     }
 
-    fn teardown_context_internal(&mut self, ctx_id: u32) -> TeardownPlan {
-        let mut plan = TeardownPlan::default();
-        let Some(ctx) = self.contexts.iter_mut().find(|c| c.ctx_id == ctx_id && !c.destroyed) else {
-            return plan;
-        };
-        ctx.destroyed = true;
-        let owner = ctx.delegation_id;
+    /// Forget context `ctx_id` and all it owns, and add what the device has
+    /// to undo to `plan`.
+    fn forget_context(&mut self, ctx_id: u32, plan: &mut TeardownPlan) {
+        let Some(i) = self.contexts.iter().position(|c| c.ctx_id == ctx_id) else { return };
+        let owner = self.contexts.swap_remove(i).delegation_id;
         if let Some(d) = self.delegations.iter_mut().find(|d| d.id == owner) {
             d.ctx_count = d.ctx_count.saturating_sub(1);
         }
-        let mut freed_bytes = 0u64;
+        while let Some(i) = self.resources.iter().position(|r| r.owner_ctx == ctx_id) {
+            self.forget_resource(i, plan);
+        }
         for r in &mut self.resources {
-            if r.destroyed {
-                continue;
-            }
-            if r.owner_ctx == ctx_id {
-                r.destroyed = true;
-                freed_bytes = freed_bytes.saturating_add(r.size);
-                if let Some((off, len)) = r.shm_range.take() {
-                    self.shm.free(off);
-                    plan.unmap_res_ids.push(r.res_id);
-                    plan.unmap_shm_ranges.push((off, len));
-                }
-                for &cid in &r.attached_ctxs {
-                    plan.detach_pairs.push((cid, r.res_id));
-                }
-                r.attached_ctxs.clear();
-                plan.unref_res_ids.push(r.res_id);
-            } else if let Some(pos) = r.attached_ctxs.iter().position(|&c| c == ctx_id) {
+            if let Some(pos) = r.attached_ctxs.iter().position(|&c| c == ctx_id) {
                 r.attached_ctxs.remove(pos);
                 plan.detach_pairs.push((ctx_id, r.res_id));
             }
         }
-        if let Some(d) = self.delegations.iter_mut().find(|d| d.id == owner) {
-            d.mem_used_bytes = d.mem_used_bytes.saturating_sub(freed_bytes);
-        }
-        for f in &mut self.fences {
-            if !f.destroyed && f.ctx_id == ctx_id {
-                f.destroyed = true;
-                plan.cancelled_fence_ids.push(f.id);
+        self.fences.retain(|f| {
+            if f.ctx_id == ctx_id {
+                plan.cancelled_fences.push(f.seq);
             }
-        }
+            f.ctx_id != ctx_id
+        });
         plan.destroy_ctx_ids.push(ctx_id);
-        plan
     }
 
-    /// Revoke a delegated client in O(N_client) upon kernel `CapNotice` (`SIG_GPU_GRANT_REVOKED`).
+    /// Revoke a delegated client upon kernel `CapNotice` (`SIG_GPU_GRANT_REVOKED`).
     /// Never disturbs any other delegation (e.g. compositor or sibling apps).
     pub fn revoke_delegation(&mut self, delegation_id: u32) -> TeardownPlan {
         let mut plan = TeardownPlan::default();
         if delegation_id == 0 {
             return plan;
         }
-        if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation_id) {
-            if d.revoked {
-                return plan;
-            }
-            d.revoked = true;
-        } else {
-            return plan;
+        while let Some(ctx_id) = self.contexts.iter().find(|c| c.delegation_id == delegation_id).map(|c| c.ctx_id) {
+            self.forget_context(ctx_id, &mut plan);
         }
-        let ctx_ids: Vec<u32> =
-            self.contexts.iter().filter(|c| !c.destroyed && c.delegation_id == delegation_id).map(|c| c.ctx_id).collect();
-        for cid in ctx_ids {
-            let p = self.teardown_context_internal(cid);
-            plan.unmap_res_ids.extend(p.unmap_res_ids);
-            plan.unmap_shm_ranges.extend(p.unmap_shm_ranges);
-            plan.detach_pairs.extend(p.detach_pairs);
-            plan.unref_res_ids.extend(p.unref_res_ids);
-            plan.destroy_ctx_ids.extend(p.destroy_ctx_ids);
-            plan.cancelled_fence_ids.extend(p.cancelled_fence_ids);
-        }
-        // Also reap any stray resources owned by this delegation.
-        for r in &mut self.resources {
-            if !r.destroyed && r.owner_delegation == delegation_id {
-                r.destroyed = true;
-                if let Some((off, len)) = r.shm_range.take() {
-                    self.shm.free(off);
-                    plan.unmap_res_ids.push(r.res_id);
-                    plan.unmap_shm_ranges.push((off, len));
-                }
-                for &cid in &r.attached_ctxs {
-                    plan.detach_pairs.push((cid, r.res_id));
-                }
-                r.attached_ctxs.clear();
-                plan.unref_res_ids.push(r.res_id);
-            }
-        }
-        if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation_id) {
-            d.mem_used_bytes = 0;
-            d.ctx_count = 0;
-        }
+        self.delegations.retain(|d| d.id != delegation_id);
         plan
     }
 
@@ -1243,8 +1213,8 @@ mod tests {
         assert_eq!(st.validate_submit_3d(hostile_del, hostile_ctx, 4092, 8, 4096, 0), Err(Gpu3dError::InvalidArg));
 
         // Hostile client submits a valid command with a pending fence.
-        let (f_id, f_seq) = st.alloc_fence(hostile_del, hostile_ctx, 0).unwrap();
-        assert_eq!(st.fence_status(hostile_del, f_id).unwrap(), (f_seq, 0, false));
+        let fence = st.alloc_fence(hostile_del, hostile_ctx, 0).unwrap();
+        assert_eq!(st.fence_status(fence), Ok((0, false)));
 
         // Attack 5: live CapRevoke under load tears down ONLY hostile_del and preserves compositor!
         let plan = st.revoke_delegation(hostile_del);
@@ -1252,18 +1222,60 @@ mod tests {
         assert_eq!(plan.unmap_shm_ranges.len(), 1);
         assert_eq!(plan.unref_res_ids, alloc::vec![h_res1]);
         assert_eq!(plan.destroy_ctx_ids, alloc::vec![hostile_ctx]);
-        assert_eq!(plan.cancelled_fence_ids, alloc::vec![f_id]);
+        assert_eq!(plan.cancelled_fences, alloc::vec![fence]);
         assert_eq!(st.mem_used(hostile_del), 0);
         assert_eq!(st.active_context_count(hostile_del), 0);
 
         // Post-revocation calls from hostile client are refused immediately.
         assert_eq!(st.create_context(hostile_del, CAPSET_VENUS), Err(Gpu3dError::Refused));
-        assert_eq!(st.fence_status(hostile_del, f_id), Err(Gpu3dError::Refused));
+        assert_eq!(st.fence_status(fence), Err(Gpu3dError::Destroyed));
 
         // Compositor's context and buffer remain 100% healthy and untouched!
         assert!(st.check_context(0, comp_ctx).is_ok());
         assert!(st.check_resource_access(0, comp_res, false).is_ok());
         assert_eq!(st.mem_used(0), 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn attack_one_clients_fences_leave_the_others_theirs() {
+        let mut st = venus_state();
+        let comp_ctx = st.create_context(0, CAPSET_VENUS).unwrap();
+        let hostile = st.create_delegation(0, 1 << 20).unwrap();
+        let ctx = st.create_context(hostile, CAPSET_VENUS).unwrap();
+        while st.alloc_fence(hostile, ctx, 0).is_ok() {}
+        assert!(st.alloc_fence(0, comp_ctx, 0).is_ok());
+    }
+
+    #[test]
+    fn attack_nothing_is_kept_of_what_was_destroyed() {
+        let mut st = venus_state();
+        for _ in 0..2000 {
+            let del = st.create_delegation(0, 1 << 20).unwrap();
+            let ctx = st.create_context(del, CAPSET_VENUS).unwrap();
+            let res = st.alloc_resource(del, ctx, 4096, 1, BLOB_MEM_HOST3D, 0, 0, 0, 0, 0).unwrap();
+            st.alloc_resource(del, ctx, 4096, 1, BLOB_MEM_HOST3D, 0, 0, 0, 0, 0).unwrap();
+            let fence = st.alloc_fence(del, ctx, 0).unwrap();
+            st.destroy_fence(fence).unwrap();
+            st.destroy_resource(del, res).unwrap();
+            st.revoke_delegation(del);
+        }
+        let kept = (st.delegations.len(), st.contexts.len(), st.resources.len(), st.fences.len());
+        assert_eq!(kept, (1, 0, 0, 0));
+    }
+
+    #[test]
+    fn attack_a_capability_never_comes_to_name_another_object() {
+        let mut st = venus_state();
+        let ctx = st.create_context(0, CAPSET_VENUS).unwrap();
+        let blob = |st: &mut Gpu3dState| st.alloc_resource(0, ctx, 4096, 1, BLOB_MEM_HOST3D, 0, 0, 0, 0, 0).unwrap();
+        let first = blob(&mut st);
+        let named = st.resource(first).unwrap().serial;
+        let kept = blob(&mut st);
+        st.destroy_resource(0, first).unwrap();
+        // The device's numbers come round; one in use is not given again.
+        st.next_res_id = u32::MAX;
+        assert_eq!([blob(&mut st), blob(&mut st), blob(&mut st)], [u32::MAX, first, kept + 1]);
+        assert_eq!(st.resource_of(named), Err(Gpu3dError::Destroyed));
     }
 
     #[test]
@@ -1279,10 +1291,12 @@ mod tests {
         st.export_resource(app_del, buf, 1280, 720, 1280 * 4, 1).unwrap();
         assert_eq!(st.attach_resource_to_ctx(0, comp_ctx, buf), Ok(true));
         // Hardware fence completion advances completed_fences cleanly.
-        let (f1, s1) = st.alloc_fence(app_del, app_ctx, 1).unwrap();
-        let (f2, s2) = st.alloc_fence(app_del, app_ctx, 1).unwrap();
-        assert_eq!(st.complete_fence(app_ctx, 1, s2), alloc::vec![f1, f2]);
-        assert_eq!(st.fence_status(app_del, f1).unwrap(), (s1, 1, true));
+        let f1 = st.alloc_fence(app_del, app_ctx, 1).unwrap();
+        let f2 = st.alloc_fence(app_del, app_ctx, 1).unwrap();
+        assert_eq!(st.complete_fence(app_ctx, 1, f2, false), alloc::vec![f1, f2]);
+        assert_eq!(st.fence_status(f1), Ok((1, true)));
+        // What the device refused is not said to be done.
+        assert_eq!(st.fence_status(f2), Err(Gpu3dError::Hardware));
     }
 
     #[test]

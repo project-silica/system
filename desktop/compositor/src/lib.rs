@@ -789,8 +789,18 @@ impl CompositorCore {
 
     /// Switch the active international keyboard layout table by ID (`"us"`, `"uk"`, `"de"`, `"fr"`, `"es"`, `"jp"`, `"ar"`).
     pub fn set_keyboard_layout(&mut self, layout_id: &str) {
-        self.keymap = KeymapId::from_id(layout_id);
+        let keymap = KeymapId::from_id(layout_id);
         self.keyboard.pending_dead = None;
+        if self.keymap == keymap {
+            return;
+        }
+        self.keymap = keymap;
+        let dark = self.theme.is_dark();
+        for i in 0..self.windows.len() {
+            self.windows[i].reconfigure();
+            let (wid, ev) = (self.windows[i].id, self.windows[i].configure_event(dark));
+            self.push_surface_event(wid, ev);
+        }
     }
 
     /// Whether the session is currently locked (hides all non-Login user windows).
@@ -2237,7 +2247,7 @@ impl CompositorCore {
     pub fn configure_for(&self, id: u32) -> Option<Configure> {
         let dark = self.theme.is_dark();
         let accent = self.accent;
-        self.windows.iter().find(|w| w.id == id).map(|w| w.configure(dark, accent))
+        self.windows.iter().find(|w| w.id == id).map(|w| w.configure(dark, accent, self.keymap))
     }
 
     /// Acknowledge a configure serial: its size is the one the next `attach`
@@ -5302,7 +5312,11 @@ mod tests {
         assert!(c.take_windows_changed());
 
         // Keyboard layout switching (German QWERTZ swaps Y and Z).
+        let before = c.latest_surface_state(w2).unwrap();
         c.set_keyboard_layout("de");
+        let after = c.latest_surface_state(w2).unwrap();
+        assert_eq!((before.keymap, KeymapId::from_index(after.keymap)), (0, KeymapId::De), "clients learn the layout");
+        assert!(after.serial > before.serial);
         let _ = c.drain_surface_events();
         c.handle_key(hid::KEY_Z, true, 1_000);
         let evs = c.drain_surface_events();

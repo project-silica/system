@@ -21,6 +21,7 @@ struct Kernel {
     slots: HashMap<u64, Untyped>,
     next: u64,
     carves: usize,
+    tables: usize,
 }
 
 impl Kernel {
@@ -61,6 +62,20 @@ impl Ops for Kernel {
             self.slots.get_mut(&p).unwrap().children -= 1;
         }
     }
+
+    fn table(&mut self, block: u64, bits: u8) -> Option<Table> {
+        assert_eq!((self.slots[&block].bits, self.slots[&block].children), (bits, 0), "a table in no empty block");
+        self.slots.get_mut(&block).unwrap().children = 1;
+        self.tables += 1;
+        let records = std::vec![EMPTY; (1 << bits) / size_of::<Record>()];
+        Some(Table { records: records.leak(), block, frame: 0 })
+    }
+
+    fn drop_table(&mut self, table: Table) -> u64 {
+        self.slots.get_mut(&table.block).unwrap().children = 0;
+        self.tables -= 1;
+        table.block
+    }
 }
 
 /// Memory given back at one size serves another: a source used up in
@@ -71,7 +86,7 @@ fn memory_freed_at_one_size_serves_another() {
     let mut k = Kernel::default();
     let mut b = Blocks::new();
     let src = k.source(0, 22);
-    assert!(b.add_source(src, 22));
+    assert!(b.add_source(&mut k, src, 22));
     let small: Vec<u64> = core::iter::from_fn(|| b.alloc(&mut k, 16).ok()).collect();
     assert_eq!(small.len(), 64, "a 4 MiB source holds 64 blocks of 64 KiB");
     assert_eq!(b.available(), 0);
@@ -102,7 +117,7 @@ fn random_use_keeps_the_tree_whole() {
     let mut total = 0u64;
     for (base, bits) in [(0u64, 22u8), (1 << 30, 20), (2 << 30, 24)] {
         let s = k.source(base, bits);
-        assert!(b.add_source(s, bits));
+        assert!(b.add_source(&mut k, s, bits));
         total += 1 << bits;
     }
     let mut held: Vec<(u64, u8)> = Vec::new();
@@ -143,9 +158,9 @@ fn random_use_keeps_the_tree_whole() {
 fn no_room_for_records_refuses_without_harm() {
     let mut k = Kernel::default();
     let mut b = Blocks::new();
-    for i in 0..NODES as u64 - 1 {
+    for i in 0..FIRST as u64 - 1 {
         let s = k.source(i << 30, 13);
-        assert!(b.add_source(s, 13));
+        assert!(b.add_source(&mut k, s, 13));
     }
     let carves = k.carves;
     assert_eq!(b.alloc(&mut k, 12), Err(Error::NoMemory));
@@ -170,6 +185,69 @@ impl Ops for FailingKernel {
     fn delete(&mut self, slot: u64) {
         self.inner.delete(slot);
     }
+
+    fn table(&mut self, block: u64, bits: u8) -> Option<Table> {
+        self.inner.table(block, bits)
+    }
+
+    fn drop_table(&mut self, table: Table) -> u64 {
+        self.inner.drop_table(table)
+    }
+}
+
+/// As many blocks as the memory holds, not as a table made beforehand has
+/// room for: 64 MiB in pages. (A browser had 1,000 blocks and 750 MiB free,
+/// and was refused a page.)
+#[test]
+fn blocks_are_limited_by_memory_alone() {
+    let bits = if cfg!(miri) { 24 } else { 26 };
+    let mut k = Kernel::default();
+    let mut b = Blocks::new();
+    let src = k.source(0, bits);
+    assert!(b.add_source(&mut k, src, bits));
+    let mut held: Vec<u64> = core::iter::from_fn(|| b.alloc(&mut k, 12).ok()).collect();
+    assert_eq!(b.available(), 0, "every page was given");
+    assert_eq!(k.tables, 1, "one table, the last");
+    let table = b.len() * size_of::<Record>();
+    assert_eq!((held.len() << 12) + table, 1 << bits, "all but the table is the program's");
+    assert!(table < 1 << (bits - 5), "a page's records take less than a 32nd of it");
+    // Given back in another order than they were taken.
+    let half = held.split_off(held.len() / 2);
+    for s in half.into_iter().chain(held.into_iter().rev()) {
+        assert!(b.free(&mut k, s));
+    }
+    assert_eq!(b.available() as usize + table, 1 << bits);
+}
+
+/// A table that cannot be had (no memory for it) leaves the tree as it was,
+/// and the blocks the records still hold are given.
+#[test]
+fn a_table_refused_leaves_the_tree_whole() {
+    struct NoTables(Kernel);
+    impl Ops for NoTables {
+        fn carve(&mut self, parent: u64, bits: u8) -> Result<u64, Error> {
+            self.0.carve(parent, bits)
+        }
+        fn delete(&mut self, slot: u64) {
+            self.0.delete(slot);
+        }
+        fn table(&mut self, _: u64, _: u8) -> Option<Table> {
+            None
+        }
+        fn drop_table(&mut self, _: Table) -> u64 {
+            unreachable!("no table was made")
+        }
+    }
+    let mut k = NoTables(Kernel::default());
+    let mut b = Blocks::new();
+    let src = k.0.source(0, 24);
+    assert!(b.add_source(&mut k, src, 24));
+    let held: Vec<u64> = core::iter::from_fn(|| b.alloc(&mut k, 12).ok()).collect();
+    assert!(held.len() > FIRST / 3, "{} blocks", held.len());
+    for s in held {
+        assert!(b.free(&mut k, s));
+    }
+    assert_eq!((b.records(), b.available()), (1, 1 << 24));
 }
 
 /// A carve failure partway down a multi-level split rolls back every split
@@ -181,7 +259,7 @@ fn mid_split_carve_failure_rolls_back_cleanly() {
         let mut fk = FailingKernel { inner: Kernel::default(), carves_left };
         let mut b = Blocks::new();
         let src = fk.inner.source(0, 16);
-        assert!(b.add_source(src, 16));
+        assert!(b.add_source(&mut fk, src, 16));
         assert_eq!(b.alloc(&mut fk, 12), Err(Error::NoMemory), "carves_left={carves_left}");
         assert_eq!(b.records(), 1, "carves_left={carves_left}: all split records coalesced");
         assert_eq!(b.available(), 1 << 16, "carves_left={carves_left}: no bytes lost");
@@ -196,16 +274,16 @@ fn mid_split_carve_failure_rolls_back_cleanly() {
 fn upfront_record_check_prevents_partial_split() {
     let mut k = Kernel::default();
     let mut b = Blocks::new();
-    for i in 0..NODES as u64 - 4 {
+    for i in 0..FIRST as u64 - 4 {
         let s = k.source(i << 30, 12);
-        assert!(b.add_source(s, 12));
+        assert!(b.add_source(&mut k, s, 12));
         assert!(b.alloc(&mut k, 12).is_ok());
     }
     // 1 free 14-bit source + 3 unused records (needs 4 records to split 14 -> 12).
-    let src = k.source((NODES as u64) << 30, 14);
-    assert!(b.add_source(src, 14));
+    let src = k.source((FIRST as u64) << 30, 14);
+    assert!(b.add_source(&mut k, src, 14));
     let before = k.carves;
     assert_eq!(b.alloc(&mut k, 12), Err(Error::NoMemory));
     assert_eq!(k.carves, before, "no carve started when full split cannot fit");
-    assert_eq!(b.records(), NODES - 3);
+    assert_eq!(b.records(), FIRST - 3);
 }

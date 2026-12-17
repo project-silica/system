@@ -1341,7 +1341,7 @@ impl SessionService {
         let mut args = [0u64; 8];
         args[0] = u64::from(self.core.dark_theme());
         args[1] = initial_tab;
-        let mut options = format!("app_id={}", manifest.id);
+        let mut options = format!("app_id={} locale={}", manifest.id, self.core.prefs().locale);
         if !dir_names.is_empty() {
             options.push_str(" dirs=");
             for (i, name) in dir_names.iter().enumerate() {

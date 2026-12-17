@@ -179,6 +179,14 @@ mod ffi {
         pub fn __silica_sys_native_first_grant() -> u64;
         pub fn __silica_sys_native_arg(idx: usize) -> u64;
         pub fn __silica_sys_native_option(key_ptr: *const u8, key_len: usize, out_ptr: *mut u8, out_cap: usize) -> isize;
+        pub fn __silica_sys_native_name_cap(
+            slot: u64,
+            name_ptr: *const u8,
+            name_len: usize,
+            is_dir: bool,
+            out_ptr: *mut u8,
+            out_cap: usize,
+        ) -> isize;
         pub fn __silica_sys_native_cap_inspect(slot: u64, ty_out: *mut u32, size_bits_out: *mut u8) -> i32;
         pub fn __silica_sys_native_cap_free_slot() -> u64;
         pub fn __silica_sys_native_cap_release_slot(slot: u64);
@@ -261,23 +269,7 @@ mod ffi {
         ) -> i32;
         pub fn __silica_sys_native_proc_prepare(image_ptr: *const u8, image_len: usize) -> u64;
         pub fn __silica_sys_native_proc_prepare_free(prep_handle: u64) -> i32;
-        pub fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx) -> u64;
-        pub fn __silica_sys_native_proc_spawn(
-            image_ptr: *const u8,
-            image_len: usize,
-            mem_bits: u8,
-            aspace_bits: u8,
-            space_bits: u8,
-            stack_bits: u8,
-            id: u64,
-            exit_ep: u64,
-            fault_ep: u64,
-            grants_ptr: *const NativeGrant,
-            grant_count: usize,
-            args_ptr: *const u64,
-            opts_ptr: *const u8,
-            opts_len: usize,
-        ) -> u64;
+        pub fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx, child_out: *mut u64) -> i32;
         pub fn __silica_sys_native_proc_destroy(child_handle: u64) -> i32;
         pub fn __silica_sys_native_proc_answer_peer_fault(child_handle: u64, label: u64, w0: u64, w1: u64, w2: u64, w3: u64) -> i32;
     }
@@ -343,6 +335,33 @@ pub fn process_option(key: &str) -> Option<String> {
     {
         let _ = key;
         None
+    }
+}
+
+/// Give a `silica.fs.File` or `silica.fs.Directory` capability received while
+/// running (one the user picked, for example) a path in this program's file
+/// tree. The path ends in `name` and is valid until the program exits.
+///
+/// The error is the C library's number for what went wrong.
+pub fn name_file(cap: CapHandle, name: &str, is_dir: bool) -> Result<String, i32> {
+    #[cfg(target_os = "silica")]
+    {
+        let mut path = vec![0u8; name.len() + 32];
+        // SAFETY: `name` and `path` are live for the call; the runtime writes at most `path.len()` bytes
+        // and takes the slot over only when it succeeds.
+        let len =
+            unsafe { ffi::__silica_sys_native_name_cap(cap.slot(), name.as_ptr(), name.len(), is_dir, path.as_mut_ptr(), path.len()) };
+        if len < 0 {
+            return Err(-len as i32);
+        }
+        let _ = cap.into_raw();
+        path.truncate(len as usize);
+        Ok(String::from_utf8_lossy(&path).into_owned())
+    }
+    #[cfg(not(target_os = "silica"))]
+    {
+        let _ = (cap, name, is_dir);
+        Err(0)
     }
 }
 
@@ -1283,7 +1302,10 @@ pub struct ChildProc {
 impl ChildProc {
     /// Spawn an isolated child process with extended options (`PreparedImage`,
     /// `ASPACE_ISOLATED`, per-CPU `sched_extra`, and `PT_INTERP`).
-    pub fn spawn_ex(spec: &ChildSpecEx<'_>) -> Option<Self> {
+    ///
+    /// `exit_ep` is where its end is heard, and is required: a program that
+    /// cannot say that it ended is one nobody can wait for ([`ChildWatch`]).
+    pub fn spawn_ex(spec: &ChildSpecEx<'_>) -> std::io::Result<Self> {
         #[cfg(target_os = "silica")]
         {
             let raw = ffi::NativeSpawnEx {
@@ -1309,46 +1331,41 @@ impl ChildProc {
                 opts_ptr: spec.options.as_ptr(),
                 opts_len: spec.options.len(),
             };
-            // SAFETY: `raw` and all slices referenced by it remain live for the duration of the call.
-            let id = unsafe { ffi::__silica_sys_native_proc_spawn_ex(&raw) };
-            (id != 0).then_some(Self { id })
+            let mut id = 0u64;
+            // SAFETY: `raw` and all slices referenced by it remain live for the duration of the call, and `id` is a local.
+            match unsafe { ffi::__silica_sys_native_proc_spawn_ex(&raw, &mut id) } {
+                0 => Ok(Self { id }),
+                e => Err(std::io::Error::from_raw_os_error(e)),
+            }
         }
         #[cfg(not(target_os = "silica"))]
         {
             let _ = spec;
-            None
+            Err(std::io::ErrorKind::Unsupported.into())
         }
     }
 
-    pub fn spawn(spec: &ChildSpec<'_>) -> Option<Self> {
-        #[cfg(target_os = "silica")]
-        {
-            // SAFETY: `spec`'s image, grants, args and options slices are live for the call, with their lengths passed beside them.
-            let id = unsafe {
-                ffi::__silica_sys_native_proc_spawn(
-                    spec.image.as_ptr(),
-                    spec.image.len(),
-                    spec.mem_bits,
-                    spec.aspace_bits,
-                    spec.space_bits,
-                    spec.stack_bits,
-                    spec.id,
-                    spec.exit_ep,
-                    spec.fault_ep,
-                    spec.grants.as_ptr(),
-                    spec.grants.len(),
-                    spec.args.as_ptr(),
-                    spec.options.as_ptr(),
-                    spec.options.len(),
-                )
-            };
-            if id != 0 { Some(Self { id }) } else { None }
-        }
-        #[cfg(not(target_os = "silica"))]
-        {
-            let _ = spec;
-            None
-        }
+    /// [`ChildProc::spawn_ex`] of an image that needs no interpreter, on this
+    /// program's own processor time.
+    pub fn spawn(spec: &ChildSpec<'_>) -> std::io::Result<Self> {
+        Self::spawn_ex(&ChildSpecEx {
+            image: spec.image,
+            prepared: None,
+            interp: &[],
+            mem_bits: spec.mem_bits,
+            aspace_bits: spec.aspace_bits,
+            space_bits: spec.space_bits,
+            stack_bits: spec.stack_bits,
+            isolated: false,
+            id: spec.id,
+            exit_ep: spec.exit_ep,
+            fault_ep: spec.fault_ep,
+            sched_cap: 0,
+            sched_extra: &[],
+            grants: spec.grants,
+            args: spec.args,
+            options: spec.options,
+        })
     }
 
     /// Answer a peer-lent-memory page fault if `msg` lies in `PEER_BASE..PEER_END`.
@@ -1394,6 +1411,64 @@ impl ChildProc {
 impl Drop for ChildProc {
     fn drop(&mut self) {
         let _ = self.destroy_inner();
+    }
+}
+
+/// How a child ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildEnd {
+    /// It exited, with this status.
+    Exited(i64),
+    /// The kernel stopped it at a fault at this address.
+    Faulted(u64),
+}
+
+/// The endpoint a child's exit and faults arrive on, and a thread that waits
+/// there. A caller waiting for the child's answer waits on the endpoint the
+/// child serves, which outlives it: whoever is told of the end drops that
+/// endpoint, and the kernel fails the call.
+#[derive(Debug)]
+pub struct ChildWatch {
+    endpoint: u64,
+    stop: CapHandle,
+}
+
+impl ChildWatch {
+    /// The badge of the watch's own message. No child has it: theirs are
+    /// their `id`s, which are below [`FAULT_BADGE`].
+    const STOP: u64 = 1 << 63;
+
+    /// Call `ended` from a thread of its own when the first child given
+    /// [`ChildWatch::endpoint`] ends; not at all once the watch is dropped.
+    pub fn new(ended: impl FnOnce(ChildEnd) + Send + 'static) -> std::io::Result<Self> {
+        let object = OwnedObject::new(ObjectType::Endpoint, 0).ok_or(std::io::ErrorKind::OutOfMemory)?;
+        let stop = object.derive(rights::WRITE, Self::STOP).ok_or(std::io::ErrorKind::OutOfMemory)?;
+        let endpoint = object.slot();
+        std::thread::Builder::new().name("child-watch".into()).stack_size(256 * 1024).spawn(move || {
+            let Some(message) = raw_recv(object.slot(), WaitMode::Forever) else { return };
+            if message.badge & Self::STOP != 0 {
+                return;
+            }
+            // A fault's message has the address after the instruction.
+            ended(if message.badge & FAULT_BADGE != 0 {
+                ChildEnd::Faulted(message.words[1])
+            } else {
+                ChildEnd::Exited(message.words[0] as i64)
+            });
+        })?;
+        Ok(Self { endpoint, stop })
+    }
+
+    /// For `exit_ep` and `fault_ep` of the child.
+    pub fn endpoint(&self) -> u64 {
+        self.endpoint
+    }
+}
+
+impl Drop for ChildWatch {
+    fn drop(&mut self) {
+        // Refused if the thread is gone, and the endpoint with it.
+        let _ = raw_send_caps(self.stop.slot(), 0, &[], Vec::new());
     }
 }
 

@@ -40,11 +40,13 @@ use silica_block::client::Disk;
 use silica_block::partitions;
 use silica_fs::{Error as FsError, Volume};
 use silica_fs_serve::{Host, MOUNT_LABEL, Server, dir_error};
+use silica_idl_rt::CapList;
 use silica_interop::Format;
 use silica_protocols::fs::directory::Error as DirError;
 use silica_protocols::fs::volumes;
-use silica_rt::ipc::{Channel, Handle, serve};
-use silica_rt::sys::{self, Cap, MsgInfo};
+use silica_rt::ipc::{Channel, Events, Handle, serve_events};
+use silica_rt::mem::Object;
+use silica_rt::sys::{self, Cap, MsgInfo, ObjectType};
 use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
@@ -94,6 +96,40 @@ fn mount() -> Result<(Format, Box<dyn Volume>), DirError> {
     })
 }
 
+/// What the process's notification is signalled with: a lock's holder is
+/// gone.
+const UNLOCKED: u64 = 1;
+
+struct Service {
+    server: Server<Foreign>,
+    #[cfg(feature = "harness")]
+    asked: harness::Asked,
+}
+
+impl Events for Service {
+    fn call(
+        &mut self,
+        badge: u64,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut dyn silica_idl_rt::ReplyBuf,
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        #[cfg(feature = "harness")]
+        self.asked.call(request);
+        let n = self.server.call(badge, request, caps, reply, reply_caps);
+        if self.server.host.volume.as_ref().is_ok_and(|v| v.failed()) {
+            println!("ERROR: volfs: the device failed under a write; the volume is closed");
+            silica_rt::exit(1);
+        }
+        n
+    }
+
+    fn signals(&mut self, _signals: u64) {
+        self.server.unlocked();
+    }
+}
+
 fn main(info: &'static ProcessInfo) -> i64 {
     if info.grants > 2
         && let Ok(Some(more)) = sys::inspect_slot(slots::SPACE, MORE.0)
@@ -115,15 +151,14 @@ fn main(info: &'static ProcessInfo) -> i64 {
     #[cfg(feature = "harness")]
     let asked = volume.as_mut().map(|v| harness::mounted(&mut **v)).unwrap_or_default();
     let _ = sys::send(slots::PARENT, MsgInfo::new(MOUNT_LABEL, 2), [said[0].into(), said[1].into(), 0, 0]);
-    let mut server = Server::new(Foreign { volume }, ENDPOINT);
-    serve(ENDPOINT, |badge, request, caps, reply, reply_caps| {
+    let Ok(signals) = Object::new(ObjectType::Notification, 0) else {
+        println!("ERROR: volfs: no memory for a notification");
+        return 1;
+    };
+    let mut service = Service {
+        server: Server::new(Foreign { volume }, ENDPOINT, signals.cap(), UNLOCKED),
         #[cfg(feature = "harness")]
-        asked.call(request);
-        let n = server.call(badge, request, caps, reply, reply_caps);
-        if server.host.volume.as_ref().is_ok_and(|v| v.failed()) {
-            println!("ERROR: volfs: the device failed under a write; the volume is closed");
-            silica_rt::exit(1);
-        }
-        n
-    })
+        asked,
+    };
+    serve_events(ENDPOINT, signals.cap(), &mut service)
 }

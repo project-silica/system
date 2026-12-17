@@ -25,7 +25,7 @@ use silica_shm::ring;
 use silica_shm::seqlock::SeqSlotReader;
 
 use crate::platform::{Grant, Platform};
-use silica_ui::a11y::{A11yTree, encode_a11y_frame};
+use silica_ui::a11y::{A11yNode, A11yTree, encode_a11y_frame};
 use silica_ui::gamma::Canvas;
 
 /// Largest surface width the compositor configures or accepts, in pixels.
@@ -378,8 +378,13 @@ pub struct Surface<P: Platform> {
     focused: bool,
     dark_theme: bool,
     accent: u8,
+    keymap: u8,
     tile: Tile,
     cursor: Cursor,
+    /// Frames come from the GPU ([`Surface::set_gpu_drawn`]).
+    gpu_drawn: bool,
+    /// Size of the GPU buffers the compositor holds (`(0, 0)`: none).
+    gpu_attached: (u32, u32),
 }
 
 impl<P: Platform> Surface<P> {
@@ -420,8 +425,11 @@ impl<P: Platform> Surface<P> {
             focused: true,
             dark_theme: false,
             accent: 0,
+            keymap: 0,
             tile: Tile::Floating,
             cursor: Cursor::Default,
+            gpu_drawn: false,
+            gpu_attached: (0, 0),
         };
         (s.width, s.height) = Self::clamp(width, height);
         s
@@ -431,6 +439,14 @@ impl<P: Platform> Surface<P> {
     /// (default [`SIG_SURFACE_EVENTS`]). Must be set before [`Surface::connect`].
     pub const fn set_event_signal(&mut self, bit: u64) {
         self.event_signal = bit;
+    }
+
+    /// Say that this program's frames come from the GPU, before
+    /// [`Surface::connect`]: no pixel memory is set aside, a configured size is
+    /// acknowledged when a frame of that size is attached
+    /// ([`Surface::attach_gpu`]), and what was on screen stays until then.
+    pub const fn set_gpu_drawn(&mut self) {
+        self.gpu_drawn = true;
     }
 
     /// Configure this surface as a `SurfaceRole::Panel` (`Compositor::create_panel`)
@@ -529,6 +545,11 @@ impl<P: Platform> Surface<P> {
         self.accent
     }
 
+    /// Keyboard layout in use, for naming a key pressed with Ctrl, Alt or Super.
+    pub const fn keymap(&self) -> silica_ui::keymap::KeymapId {
+        silica_ui::keymap::KeymapId::from_index(self.keymap)
+    }
+
     /// Current tile state.
     pub const fn tile(&self) -> Tile {
         self.tile
@@ -542,6 +563,14 @@ impl<P: Platform> Surface<P> {
     /// Seed the theme used until the first configure arrives.
     pub const fn set_initial_dark_theme(&mut self, dark: bool) {
         self.dark_theme = dark;
+    }
+
+    /// Take the window down, as dropping this would, but keep what it is made
+    /// of: [`Surface::connect`] makes it again.
+    pub fn disconnect(&mut self) {
+        self.conn = None;
+        self.cursor = Cursor::Default;
+        P::trim();
     }
 
     fn drop_conn(&mut self, why: Lost) {
@@ -647,10 +676,10 @@ impl<P: Platform> Surface<P> {
         // Read initial configure from the seqlock slot (falling back to the initial ring Configure).
         let ring_init = events.pop().ok().flatten().and_then(|raw| UiEvent::decode(&raw));
         let init_state = state_slot.read().and_then(|(_, w)| SurfaceState::decode_words(&w)).filter(|s| s.serial != 0);
-        let (cw, chh, flags, serial, scale_pct, accent) = if let Some(st) = init_state {
-            (st.width, st.height, st.flags, st.serial, st.scale_pct, st.accent)
+        let (cw, chh, flags, serial, scale_pct, accent, keymap) = if let Some(st) = init_state {
+            (st.width, st.height, st.flags, st.serial, st.scale_pct, st.accent, st.keymap)
         } else if let Some(UiEvent::Configure { width: cw, height: chh, flags, serial, scale_pct }) = ring_init {
-            (cw, chh, flags, u64::from(serial), scale_pct, 0)
+            (cw, chh, flags, u64::from(serial), scale_pct, 0, 0)
         } else {
             return false;
         };
@@ -660,12 +689,14 @@ impl<P: Platform> Surface<P> {
         self.focused = flags & CONFIGURE_FOCUSED != 0;
         self.dark_theme = flags & CONFIGURE_DARK != 0;
         self.accent = accent;
+        self.keymap = keymap;
         self.tile = tile_from_configure_flags(flags);
         let (w, h) = if cw > 0 && chh > 0 { Self::clamp(cw, chh) } else { (w, h) };
         let _ = events.sleep();
 
         let mut pixels = PixelBuffers::<P>::new();
-        if pixels.attach(&mut surf, w, h, Some(serial)).is_err() {
+        self.gpu_attached = (0, 0);
+        if !self.gpu_drawn && pixels.attach(&mut surf, w, h, Some(serial)).is_err() {
             return false;
         }
 
@@ -766,12 +797,20 @@ impl<P: Platform> Surface<P> {
     /// Push the current frame's accessibility tree to the compositor via `Surface::set_a11y_tree @16`.
     /// Uses one reusable client-owned read-only lent frame; skips redundant pushes for unchanged generations.
     pub fn push_a11y_tree(&mut self, tree: &A11yTree) -> bool {
-        let generation = tree.generation();
+        self.push_a11y(tree.nodes(), tree.generation())
+    }
+
+    /// Push a tree the program built in one piece, with its own node ids.
+    pub fn push_a11y_nodes(&mut self, nodes: &[A11yNode]) -> bool {
+        self.push_a11y(nodes, 0)
+    }
+
+    fn push_a11y(&mut self, nodes: &[A11yNode], generation: u64) -> bool {
         let Some(conn) = self.conn.as_mut() else { return false };
         if generation != 0 && generation == conn.last_a11y_gen {
             return true;
         }
-        let encoded = encode_a11y_frame(tree.nodes(), 4 * 1024 * 1024);
+        let encoded = encode_a11y_frame(nodes, 4 * 1024 * 1024);
         if encoded.len() > 4 * 1024 * 1024 {
             return false;
         }
@@ -808,7 +847,13 @@ impl<P: Platform> Surface<P> {
             (self.width, self.height) = (w, h);
             return false;
         };
-        if conn.pixels.width == w && conn.pixels.height == h {
+        let held = if self.gpu_drawn { self.gpu_attached } else { (conn.pixels.width, conn.pixels.height) };
+        if self.gpu_drawn && held != (w, h) {
+            (self.width, self.height) = (w, h);
+            self.apply_regions();
+            return self.is_connected();
+        }
+        if held == (w, h) {
             if let Some(serial) = serial {
                 let r = conn.surface.ack_configure(serial);
                 self.note(r);
@@ -885,6 +930,7 @@ impl<P: Platform> Surface<P> {
                         && st.serial >= self.applied
                     {
                         self.accent = st.accent;
+                        self.keymap = st.keymap;
                     }
                     if width > 0 && height > 0 {
                         self.apply_configure(width, height, serial);
@@ -904,6 +950,7 @@ impl<P: Platform> Surface<P> {
                 self.focused = st.flags & CONFIGURE_FOCUSED != 0;
                 self.dark_theme = st.flags & CONFIGURE_DARK != 0;
                 self.accent = st.accent;
+                self.keymap = st.keymap;
                 self.tile = tile_from_configure_flags(st.flags);
                 self.scale_pct = u32::from(st.scale_pct).clamp(100, 400);
                 self.applied = st.serial;
@@ -1002,6 +1049,55 @@ impl<P: Platform> Surface<P> {
         true
     }
 
+    /// Serial of the latest configure applied: what a program that draws on
+    /// the GPU notes when it starts a frame and names in [`Surface::present_gpu`].
+    pub const fn configured(&self) -> u64 {
+        self.applied
+    }
+
+    /// Lend the GPU buffer `buffer` (a `silica.gpu.Buffer` exported at this
+    /// geometry, `stride` in bytes) as buffer `slot`. Buffer `0` comes first
+    /// and must have the configured size, which is acknowledged here; buffer
+    /// `1` has the geometry of buffer `0`. Attach a buffer once it holds a
+    /// frame: buffer `0` is shown at once.
+    pub fn attach_gpu(&mut self, slot: u32, buffer: P::Handle, stride: u32, format: u32) -> bool {
+        let (w, h) = (self.width, self.height);
+        let applied = self.applied;
+        let Some(conn) = self.conn.as_mut() else { return false };
+        if slot == 0 {
+            let r = conn.surface.ack_configure(applied);
+            if self.note(r).is_none() {
+                return false;
+            }
+        } else if self.gpu_attached != (w, h) {
+            return false;
+        }
+        let Some(conn) = self.conn.as_mut() else { return false };
+        let r = conn.surface.attach_gpu_buffer(buffer, w, h, stride, format, slot);
+        let attached = self.note(r).is_some();
+        if attached {
+            self.gpu_attached = (w, h);
+        }
+        attached
+    }
+
+    /// Show GPU buffer `slot`, drawn for the configure `drawn_for`
+    /// ([`Surface::configured`] when the frame was started), and have
+    /// `frame_done_bit` raised on `slots::EVENTS` once it is composited.
+    pub fn present_gpu(&mut self, slot: u32, damage: &[WireRect], drawn_for: u64, frame_done_bit: u64) -> bool {
+        let note = P::derive(P::events(), Grant::Signal, frame_done_bit);
+        let (width, height) = self.gpu_attached;
+        let Some(conn) = self.conn.as_mut() else { return false };
+        let full = [WireRect { x: 0, y: 0, width, height }];
+        let damage = if damage.is_empty() { &full[..] } else { damage };
+        let r = conn.surface.present(Array::new(damage), note, slot, drawn_for);
+        if self.note(r).is_none() {
+            return false;
+        }
+        self.presented = drawn_for;
+        true
+    }
+
     /// Ask the compositor for a tile transition or a close.
     pub fn request_action(&mut self, tile: Tile, close: bool) -> bool {
         let Some(conn) = self.conn.as_mut() else { return false };
@@ -1025,6 +1121,11 @@ impl<P: Platform> Surface<P> {
             HeaderControl::Close => (self.tile, true),
         };
         self.request_action(tile, close).then_some(tile)
+    }
+
+    /// The pointer shape over this window.
+    pub const fn cursor(&self) -> Cursor {
+        self.cursor
     }
 
     /// Set the pointer shape over this window (sent only when it changes).

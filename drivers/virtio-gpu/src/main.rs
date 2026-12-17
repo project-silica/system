@@ -78,29 +78,14 @@ const BADGE_TAG_GPU_DEV: u64 = 1;
 const BADGE_TAG_GPU_CTX: u64 = 2;
 const BADGE_TAG_GPU_BUF: u64 = 3;
 const BADGE_TAG_GPU_FENCE: u64 = 4;
-const BADGE_BUF_EXPORTED: u64 = 1 << 40;
+/// On a buffer's capability: it is one that was exported, to use the buffer
+/// and not to do with it what its owner may.
+const BADGE_BUF_EXPORTED: u64 = 1 << 55;
+/// What of the badge names the object: a number no other object ever has.
+const BADGE_OBJECT: u64 = BADGE_BUF_EXPORTED - 1;
 
-#[inline]
-const fn gpu_dev_badge(delegation_id: u32) -> u64 {
-    (BADGE_TAG_GPU_DEV << BADGE_TAG_SHIFT) | (delegation_id as u64)
-}
-
-#[inline]
-const fn gpu_ctx_badge(delegation_id: u32, ctx_id: u32) -> u64 {
-    (BADGE_TAG_GPU_CTX << BADGE_TAG_SHIFT) | (((delegation_id as u64) & 0xFFFF) << 24) | ((ctx_id as u64) & 0xFF_FFFF)
-}
-
-#[inline]
-const fn gpu_buf_badge(delegation_id: u32, res_id: u32, exported: bool) -> u64 {
-    (BADGE_TAG_GPU_BUF << BADGE_TAG_SHIFT)
-        | if exported { BADGE_BUF_EXPORTED } else { 0 }
-        | (((delegation_id as u64) & 0xFFFF) << 24)
-        | ((res_id as u64) & 0xFF_FFFF)
-}
-
-#[inline]
-const fn gpu_fence_badge(delegation_id: u32, fence_id: u32) -> u64 {
-    (BADGE_TAG_GPU_FENCE << BADGE_TAG_SHIFT) | (((delegation_id as u64) & 0xFFFF) << 24) | ((fence_id as u64) & 0xFF_FFFF)
+const fn badge(tag: u64, object: u64) -> u64 {
+    tag << BADGE_TAG_SHIFT | object
 }
 
 fn derive_service_cap(badge: u64) -> Option<Handle> {
@@ -148,6 +133,7 @@ struct GpuWatch {
 /// In-flight async fenced `CMD_SUBMIT_3D` descriptor tracked on `controlq`.
 struct PendingSubmit3d {
     token: u64,
+    delegation_id: u32,
     ctx_id: u32,
     ring_idx: u8,
     fence_seq: u64,
@@ -157,15 +143,19 @@ struct PendingSubmit3d {
     cmd_shared: Option<(Handle, Shared)>,
 }
 
-/// Client `Notification` registered to fire when `fence_id` completes on hardware.
+/// Client `Notification` registered to fire when fence `seq` completes on hardware.
 struct FenceNotify {
-    fence_id: u32,
+    seq: u64,
     notify: Handle,
 }
 
 /// Desired virtqueue sizes (power of two; clamped to device offered size).
 const CONTROL_QUEUE_SIZE: u16 = 64;
 const CURSOR_QUEUE_SIZE: u16 = 32;
+/// Fenced submissions in `controlq` at a time, of three descriptors each: of
+/// one client, and of all.
+const MAX_FENCED_PER_CLIENT: usize = 4;
+const MAX_FENCED_SUBMITS: usize = 12;
 
 /// Normal command timeout (5 s; shortened to `ARMED_TIMEOUT_NS` when a harness fault is armed).
 const CMD_TIMEOUT_NS: u64 = 5_000_000_000;
@@ -531,9 +521,9 @@ impl Gpu {
                 if let Some((_h, sh)) = pending.cmd_shared {
                     self.dma.unshare(sh);
                 }
-                let _ = decode_nodata_resp(&hdr_raw);
-                let signaled_ids = self.gpu3d.complete_fence(pending.ctx_id, pending.ring_idx, pending.fence_seq);
-                self.fire_fence_notifies(&signaled_ids);
+                let ok = decode_nodata_resp(&hdr_raw).is_ok();
+                let complete = self.gpu3d.complete_fence(pending.ctx_id, pending.ring_idx, pending.fence_seq, ok);
+                self.fire_fence_notifies(&complete);
                 continue;
             }
             match self.present_pool.complete_token(tok, written) {
@@ -661,18 +651,89 @@ impl Gpu {
         Ok(copy_len)
     }
 
-    fn fire_fence_notifies(&mut self, fence_ids: &[u32]) {
-        if fence_ids.is_empty() {
-            return;
-        }
+    fn fire_fence_notifies(&mut self, fences: &[u64]) {
         self.gpu3d_fence_notifies.retain(|entry| {
-            if fence_ids.contains(&entry.fence_id) {
+            let complete = fences.contains(&entry.seq);
+            if complete {
                 let _ = sys::signal(entry.notify.cap());
-                false
-            } else {
-                true
             }
+            !complete
         });
+    }
+
+    /// A new fence for a submission, and the client's capability to it.
+    fn fence_for(&mut self, client: u32, ctx_id: u32, ring_idx: u8) -> Result<(u64, Handle), gpu_ctx::Error> {
+        let seq = self.gpu3d.alloc_fence(client, ctx_id, ring_idx).map_err(map_ctx_err)?;
+        let Some(cap) = derive_service_cap(badge(BADGE_TAG_GPU_FENCE, seq)) else {
+            let _ = self.gpu3d.destroy_fence(seq);
+            return Err(gpu_ctx::Error::OutOfMemory);
+        };
+        Ok((seq, cap))
+    }
+
+    /// Signal `notify` when fence `seq` completes, in place of what was
+    /// given for it before: one is kept for each fence.
+    fn notify_fence(&mut self, seq: u64, notify: Handle) {
+        self.gpu3d_fence_notifies.retain(|n| n.seq != seq);
+        self.gpu3d_fence_notifies.push(FenceNotify { seq, notify });
+    }
+
+    /// A capability for a client to its resource `res_id`, or to what it
+    /// `exported` of it.
+    fn buffer_cap(&self, res_id: u32, exported: bool) -> Option<Handle> {
+        let serial = self.gpu3d.resource(res_id).ok()?.serial;
+        derive_service_cap(badge(BADGE_TAG_GPU_BUF, serial) | if exported { BADGE_BUF_EXPORTED } else { 0 })
+    }
+
+    /// The owner and number of the buffer the caller has, if it is its own.
+    fn own_buffer(&self) -> Result<(u32, u32), gpu_buf::Error> {
+        if self.caller & BADGE_BUF_EXPORTED != 0 {
+            return Err(gpu_buf::Error::Refused);
+        }
+        self.gpu3d.resource_of(self.caller & BADGE_OBJECT).map_err(map_buf_err)
+    }
+
+    /// The frame of the GPU's window that shows host resource `res_id` of
+    /// `owner`, placed there by the device unless it already is. Nothing of
+    /// the window stays taken when it fails.
+    fn map_window(&mut self, owner: u32, res_id: u32) -> Result<Cap, gpu_buf::Error> {
+        let (at, len, placed) = self.gpu3d.map_host_blob(owner, res_id).map_err(map_buf_err)?;
+        let frame = self.place_in_window(res_id, at, len, placed);
+        if frame.is_err() && placed {
+            let _ = self.unmap_window(owner, res_id);
+        }
+        frame
+    }
+
+    fn place_in_window(&mut self, res_id: u32, at: u64, len: u64, placed: bool) -> Result<Cap, gpu_buf::Error> {
+        if placed {
+            let cmd = encode_resource_map_blob(res_id, at);
+            let mut raw = [0u8; RESP_MAP_INFO_LEN];
+            let written = self
+                .control_cmd_resp(&cmd, &mut raw, io_limit(CMD_TIMEOUT_NS), "RESOURCE_MAP_BLOB")
+                .map_err(|_| gpu_buf::Error::Hardware)?;
+            let cache = decode_map_info(&raw[..written]).map_err(|_| gpu_buf::Error::Hardware)?;
+            self.gpu3d.set_resource_map_cache(res_id, cache);
+        }
+        let cached = self.gpu3d.resource(res_id).map_err(map_buf_err)?.map_cache == gpu3d::MAP_CACHE_CACHED;
+        if !len.is_power_of_two() {
+            return Err(gpu_buf::Error::Hardware);
+        }
+        let at = self.gpu3d_shm_bar_off.checked_add(at).ok_or(gpu_buf::Error::Hardware)?;
+        let pool = self.gpu3d_shm_pool.as_mut().ok_or(gpu_buf::Error::Unsupported)?;
+        pool.frame(at, len.trailing_zeros() as u8, cached).map_err(|_| gpu_buf::Error::Hardware)
+    }
+
+    /// Take host resource `res_id` out of the GPU's window, and out of every
+    /// program that mapped it.
+    fn unmap_window(&mut self, caller: u32, res_id: u32) -> Result<(), gpu_buf::Error> {
+        let Some((at, len)) = self.gpu3d.unmap_host_blob(caller, res_id).map_err(map_buf_err)? else { return Ok(()) };
+        if let Some(pool) = self.gpu3d_shm_pool.as_mut() {
+            pool.release(self.gpu3d_shm_bar_off.saturating_add(at), len.trailing_zeros() as u8);
+        }
+        let cmd = encode_resource_unmap_blob(res_id);
+        let _ = self.control_nodata(&cmd, io_limit(CMD_TIMEOUT_NS), "RESOURCE_UNMAP_BLOB");
+        Ok(())
     }
 
     fn execute_teardown(&mut self, plan: TeardownPlan, timeout_ns: u64) {
@@ -704,8 +765,8 @@ impl Gpu {
             let cmd = encode_ctx_destroy(ctx_id);
             let _ = self.control_nodata(&cmd, timeout_ns, "CTX_DESTROY");
         }
-        if !plan.cancelled_fence_ids.is_empty() {
-            self.gpu3d_fence_notifies.retain(|n| !plan.cancelled_fence_ids.contains(&n.fence_id));
+        if !plan.cancelled_fences.is_empty() {
+            self.gpu3d_fence_notifies.retain(|n| !plan.cancelled_fences.contains(&n.seq));
         }
     }
 
@@ -1445,6 +1506,7 @@ fn map_dev_err(e: Gpu3dError) -> gpu_dev::Error {
         Gpu3dError::Unsupported => gpu_dev::Error::Unsupported,
         Gpu3dError::Destroyed => gpu_dev::Error::Refused,
         Gpu3dError::Busy => gpu_dev::Error::Busy,
+        Gpu3dError::Hardware => gpu_dev::Error::Hardware,
     }
 }
 
@@ -1456,6 +1518,7 @@ fn map_ctx_err(e: Gpu3dError) -> gpu_ctx::Error {
         Gpu3dError::Unsupported => gpu_ctx::Error::Unsupported,
         Gpu3dError::Destroyed => gpu_ctx::Error::Destroyed,
         Gpu3dError::Busy => gpu_ctx::Error::OutOfMemory,
+        Gpu3dError::Hardware => gpu_ctx::Error::Hardware,
     }
 }
 
@@ -1467,6 +1530,7 @@ fn map_buf_err(e: Gpu3dError) -> gpu_buf::Error {
         Gpu3dError::Unsupported => gpu_buf::Error::Unsupported,
         Gpu3dError::Destroyed => gpu_buf::Error::Destroyed,
         Gpu3dError::Busy => gpu_buf::Error::Hardware,
+        Gpu3dError::Hardware => gpu_buf::Error::Hardware,
     }
 }
 
@@ -1535,14 +1599,15 @@ impl gpu_dev::Server<Handle> for Gpu {
         _flags: u32,
         name: &'a str,
     ) -> Result<gpu_dev::CreateContextReply<Handle>, gpu_dev::Error> {
-        let del_id = (self.caller & 0xFFFF_FFFF) as u32;
+        let del_id = (self.caller & BADGE_OBJECT) as u32;
         let ctx_id = self.gpu3d.create_context(del_id, capset_id).map_err(map_dev_err)?;
         let cmd = encode_ctx_create(ctx_id, capset_id, self.gpu3d.supports_context_init, name);
         if self.control_nodata(&cmd, io_limit(CMD_TIMEOUT_NS), "CTX_CREATE").is_err() {
             let _ = self.gpu3d.destroy_context(del_id, ctx_id);
             return Err(gpu_dev::Error::Hardware);
         }
-        let Some(ep) = derive_service_cap(gpu_ctx_badge(del_id, ctx_id)) else {
+        let serial = self.gpu3d.check_context(del_id, ctx_id).map_err(map_dev_err)?.serial;
+        let Some(ep) = derive_service_cap(badge(BADGE_TAG_GPU_CTX, serial)) else {
             let plan = self.gpu3d.destroy_context(del_id, ctx_id).unwrap_or_default();
             self.execute_teardown(plan, SHUTDOWN_TIMEOUT_NS);
             return Err(gpu_dev::Error::OutOfMemory);
@@ -1551,7 +1616,7 @@ impl gpu_dev::Server<Handle> for Gpu {
     }
 
     fn delegate(&mut self, watch: Handle, mem_budget_bytes: u64) -> Result<gpu_dev::DelegateReply<Handle>, gpu_dev::Error> {
-        let caller_del = (self.caller & 0xFFFF_FFFF) as u32;
+        let caller_del = (self.caller & BADGE_OBJECT) as u32;
         let valid_watch = matches!(sys::inspect_slot(slots::SPACE, watch.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification);
         if !valid_watch {
             return Err(gpu_dev::Error::BadMemory);
@@ -1562,7 +1627,7 @@ impl gpu_dev::Server<Handle> for Gpu {
             let _ = self.gpu3d.revoke_delegation(del_id);
             return Err(gpu_dev::Error::OutOfMemory);
         };
-        let Some(ep) = derive_service_cap(gpu_dev_badge(del_id)) else {
+        let Some(ep) = derive_service_cap(badge(BADGE_TAG_GPU_DEV, del_id.into())) else {
             let _ = self.gpu3d.revoke_delegation(del_id);
             return Err(gpu_dev::Error::OutOfMemory);
         };
@@ -1583,8 +1648,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
         if !self.gpu3d.supports_blob {
             return Err(gpu_ctx::Error::Unsupported);
         }
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let ctx_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
         let bm = match blob_mem {
             gpu_ctx::BlobMem::Guest => BLOB_MEM_GUEST,
             gpu_ctx::BlobMem::Host3d => BLOB_MEM_HOST3D,
@@ -1655,7 +1719,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
         let attach = encode_ctx_attach_resource(ctx_id, res_id);
         let _ = self.control_nodata(&attach, io_limit(CMD_TIMEOUT_NS), "CTX_ATTACH_RESOURCE");
 
-        let Some(ep) = derive_service_cap(gpu_buf_badge(del_id, res_id, false)) else {
+        let Some(ep) = self.buffer_cap(res_id, false) else {
             let plan = self.gpu3d.destroy_resource(del_id, res_id).unwrap_or_default();
             self.execute_teardown(plan, SHUTDOWN_TIMEOUT_NS);
             if let Some((_, sh)) = shared_opt {
@@ -1684,8 +1748,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
         flags: u32,
         backing: Option<Handle>,
     ) -> Result<gpu_ctx::CreateResource3dReply<Handle>, gpu_ctx::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let ctx_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
         if width == 0 || height == 0 || depth == 0 || width > virtio_gpu::MAX_DIM || height > virtio_gpu::MAX_DIM {
             return Err(gpu_ctx::Error::InvalidArg);
         }
@@ -1727,7 +1790,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
         }
         let attach = encode_ctx_attach_resource(ctx_id, res_id);
         let _ = self.control_nodata(&attach, io_limit(CMD_TIMEOUT_NS), "CTX_ATTACH_RESOURCE");
-        let Some(ep) = derive_service_cap(gpu_buf_badge(del_id, res_id, false)) else {
+        let Some(ep) = self.buffer_cap(res_id, false) else {
             let plan = self.gpu3d.destroy_resource(del_id, res_id).unwrap_or_default();
             self.execute_teardown(plan, SHUTDOWN_TIMEOUT_NS);
             return Err(gpu_ctx::Error::OutOfMemory);
@@ -1736,8 +1799,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
     }
 
     fn attach_buffer(&mut self, buffer: Handle) -> Result<gpu_ctx::AttachBufferReply, gpu_ctx::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let ctx_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
         let self_obj = sys::inspect_slot(slots::SPACE, granted(grant::SERVICE).0).ok().flatten().map(|s| s.object);
         let buf_slot = sys::inspect_slot(slots::SPACE, buffer.cap().0).ok().flatten().ok_or(gpu_ctx::Error::InvalidArg)?;
         if buf_slot.ty != ObjectType::Endpoint || Some(buf_slot.object) != self_obj {
@@ -1746,11 +1808,12 @@ impl gpu_ctx::Server<Handle> for Gpu {
         if (buf_slot.badge >> BADGE_TAG_SHIFT) != BADGE_TAG_GPU_BUF {
             return Err(gpu_ctx::Error::InvalidArg);
         }
-        let res_id = (buf_slot.badge & 0xFF_FFFF) as u32;
+        let (_, res_id) = self.gpu3d.resource_of(buf_slot.badge & BADGE_OBJECT).map_err(map_ctx_err)?;
         let newly_attached = self.gpu3d.attach_resource_to_ctx(del_id, ctx_id, res_id).map_err(map_ctx_err)?;
         if newly_attached {
             let cmd = encode_ctx_attach_resource(ctx_id, res_id);
             if self.control_nodata(&cmd, io_limit(CMD_TIMEOUT_NS), "CTX_ATTACH_RESOURCE").is_err() {
+                self.gpu3d.detach_resource_from_ctx(ctx_id, res_id);
                 return Err(gpu_ctx::Error::Hardware);
             }
         }
@@ -1766,8 +1829,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
         want_fence: bool,
         notify: Option<Handle>,
     ) -> Result<gpu_ctx::Submit3dReply<Handle>, gpu_ctx::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let ctx_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
         let bits = match sys::inspect_slot(slots::SPACE, cmd_frame.cap().0) {
             Ok(Some(s)) if s.ty == ObjectType::Frame && (s.rights.0 & Rights::READ.0) != 0 => s.bits,
             _ => return Err(gpu_ctx::Error::BadMemory),
@@ -1785,21 +1847,18 @@ impl gpu_ctx::Server<Handle> for Gpu {
             }
         }
 
-        let (fence_info, fence_ep) = if want_fence {
-            let (fid, fseq) = self.gpu3d.alloc_fence(del_id, ctx_id, ring_idx).map_err(map_ctx_err)?;
-            let ep = derive_service_cap(gpu_fence_badge(del_id, fid)).ok_or(gpu_ctx::Error::OutOfMemory)?;
-            if let Some(n) = notify {
-                self.gpu3d_fence_notifies.push(FenceNotify { fence_id: fid, notify: n });
+        if want_fence {
+            // The queue is everyone's, and how long these are in it is up to
+            // whoever submits them: each client has a few, and there is
+            // always room for the rest.
+            let pending = &self.gpu3d_pending_submits;
+            if pending.len() >= MAX_FENCED_SUBMITS || pending.iter().filter(|p| p.delegation_id == del_id).count() >= MAX_FENCED_PER_CLIENT
+            {
+                return Err(gpu_ctx::Error::OutOfMemory);
             }
-            (Some((fid, fseq)), Some(ep))
-        } else {
-            (None, None)
-        };
-
-        let hdr = encode_submit_3d_hdr(ctx_id, len, fence_info.map(|(_, s)| s), ring_idx);
+        }
         let hdr_dma = self.dma.memory(12, false).map_err(|_| gpu_ctx::Error::OutOfMemory)?;
         let resp_dma = self.dma.memory(12, true).map_err(|_| gpu_ctx::Error::OutOfMemory)?;
-        hdr_dma.shared().write_bytes(0, &hdr);
         resp_dma.shared().write_bytes(0, &[0u8; CTRL_HDR_LEN]);
 
         // Zero-copy IOMMU share of caller's command frame when possible; bounded DMA copy fallback otherwise.
@@ -1821,7 +1880,6 @@ impl gpu_ctx::Server<Handle> for Gpu {
             (addr, None, Some(buf))
         };
 
-        dma::write_barrier();
         let timeout_ns = io_limit(CMD_TIMEOUT_NS);
         if self.controlq.room() < 3 && self.wait_present_until(|g| g.controlq.room() >= 3, timeout_ns, "SUBMIT_3D room").is_err() {
             if let Some((_, sh)) = cmd_shared {
@@ -1829,6 +1887,17 @@ impl gpu_ctx::Server<Handle> for Gpu {
             }
             return Err(gpu_ctx::Error::Hardware);
         }
+        let fence = match want_fence.then(|| self.fence_for(del_id, ctx_id, ring_idx)).transpose() {
+            Ok(fence) => fence,
+            Err(e) => {
+                if let Some((_, sh)) = cmd_shared {
+                    self.dma.unshare(sh);
+                }
+                return Err(e);
+            }
+        };
+        hdr_dma.shared().write_bytes(0, &encode_submit_3d_hdr(ctx_id, len, fence.as_ref().map(|f| f.0), ring_idx));
+        dma::write_barrier();
         let token = self.alloc_token();
         let bufs = [
             Buffer { address: hdr_dma.device_address(), len: CMD_SUBMIT_3D_HDR_LEN as u32, device_writes: false },
@@ -1839,13 +1908,20 @@ impl gpu_ctx::Server<Handle> for Gpu {
             if let Some((_, sh)) = cmd_shared {
                 self.dma.unshare(sh);
             }
+            if let Some((seq, _)) = fence {
+                let _ = self.gpu3d.destroy_fence(seq);
+            }
             return Err(gpu_ctx::Error::Hardware);
         }
         self.controlq.notify();
 
-        if let Some((_fid, fseq)) = fence_info {
+        if let Some((fseq, ep)) = fence {
+            if let Some(notify) = notify {
+                self.notify_fence(fseq, notify);
+            }
             self.gpu3d_pending_submits.push(PendingSubmit3d {
                 token,
+                delegation_id: del_id,
                 ctx_id,
                 ring_idx,
                 fence_seq: fseq,
@@ -1854,7 +1930,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
                 _cmd_dma: cmd_dma_opt,
                 cmd_shared,
             });
-            Ok(gpu_ctx::Submit3dReply { fence: fence_ep, fence_seq: fseq })
+            Ok(gpu_ctx::Submit3dReply { fence: Some(ep), fence_seq: fseq })
         } else {
             let wait_res = self.wait_admin_token(token, timeout_ns, "SUBMIT_3D");
             if let Some((_, sh)) = cmd_shared {
@@ -1880,8 +1956,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
         stride: u32,
         layer_stride: u32,
     ) -> Result<gpu_ctx::TransferToHost3dReply, gpu_ctx::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let ctx_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
         let _ = self.gpu3d.check_context(del_id, ctx_id).map_err(map_ctx_err)?;
         let _ = self.gpu3d.check_resource_access(del_id, res_id, true).map_err(map_ctx_err)?;
         dma::write_barrier();
@@ -1900,8 +1975,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
         stride: u32,
         layer_stride: u32,
     ) -> Result<gpu_ctx::TransferFromHost3dReply, gpu_ctx::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let ctx_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
         let _ = self.gpu3d.check_context(del_id, ctx_id).map_err(map_ctx_err)?;
         let _ = self.gpu3d.check_resource_access(del_id, res_id, true).map_err(map_ctx_err)?;
         let b = GpuBox3d { x: box3d.x, y: box3d.y, z: box3d.z, w: box3d.width, h: box3d.height, d: box3d.depth };
@@ -1911,8 +1985,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
     }
 
     fn completed_fence(&mut self, ring_idx: u8) -> Result<gpu_ctx::CompletedFenceReply, gpu_ctx::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let ctx_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
         let _ = self.drain_controlq();
         let ctx = self.gpu3d.check_context(del_id, ctx_id).map_err(map_ctx_err)?;
         if (ring_idx as usize) >= gpu3d::MAX_FENCE_RINGS {
@@ -1922,8 +1995,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
     }
 
     fn destroy(&mut self) -> Result<gpu_ctx::DestroyReply, gpu_ctx::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let ctx_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
         let plan = self.gpu3d.destroy_context(del_id, ctx_id).map_err(map_ctx_err)?;
         self.execute_teardown(plan, io_limit(CMD_TIMEOUT_NS));
         Ok(gpu_ctx::DestroyReply {})
@@ -1932,8 +2004,7 @@ impl gpu_ctx::Server<Handle> for Gpu {
 
 impl gpu_buf::Server<Handle> for Gpu {
     fn info(&mut self) -> Result<gpu_buf::InfoReply, gpu_buf::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let res_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, res_id) = self.gpu3d.resource_of(self.caller & BADGE_OBJECT).map_err(map_buf_err)?;
         let exported = (self.caller & BADGE_BUF_EXPORTED) != 0;
         let r = if exported {
             self.gpu3d.resource(res_id).map_err(map_buf_err)?
@@ -1957,8 +2028,7 @@ impl gpu_buf::Server<Handle> for Gpu {
     }
 
     fn map(&mut self) -> Result<gpu_buf::MapReply<Handle>, gpu_buf::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let res_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, res_id) = self.gpu3d.resource_of(self.caller & BADGE_OBJECT).map_err(map_buf_err)?;
         let exported = (self.caller & BADGE_BUF_EXPORTED) != 0;
         let r = if exported {
             self.gpu3d.resource(res_id).map_err(map_buf_err)?
@@ -1978,30 +2048,8 @@ impl gpu_buf::Server<Handle> for Gpu {
         // then carve an isolated power-of-two `Frame` capability from the SHM BAR Device Untyped
         // covering ONLY `[shm_off, shm_off + shm_len)` (zero cross-client SHM exposure).
         if blob_mem == BLOB_MEM_HOST3D {
-            let (shm_off, shm_len, newly_mapped) = self.gpu3d.map_host_blob(owner_del, res_id).map_err(map_buf_err)?;
-            let mut cache = self.gpu3d.resource(res_id).map_or(gpu3d::MAP_CACHE_CACHED, |r| r.map_cache);
-            if newly_mapped {
-                let cmd = encode_resource_map_blob(res_id, shm_off);
-                let mut raw = [0u8; RESP_MAP_INFO_LEN];
-                let written = self.control_cmd_resp(&cmd, &mut raw, io_limit(CMD_TIMEOUT_NS), "RESOURCE_MAP_BLOB").map_err(|_| {
-                    let _ = self.gpu3d.unmap_host_blob(owner_del, res_id);
-                    gpu_buf::Error::Hardware
-                })?;
-                cache = decode_map_info(&raw[..written]).map_err(|_| {
-                    let _ = self.gpu3d.unmap_host_blob(owner_del, res_id);
-                    gpu_buf::Error::Hardware
-                })?;
-                self.gpu3d.set_resource_map_cache(res_id, cache);
-            }
-            let Some(ref mut pool) = self.gpu3d_shm_pool else {
-                return Err(gpu_buf::Error::Unsupported);
-            };
-            if !shm_len.is_power_of_two() || shm_len < 4096 {
-                return Err(gpu_buf::Error::Hardware);
-            }
-            let bits = shm_len.trailing_zeros() as u8;
-            let bar_off = self.gpu3d_shm_bar_off.checked_add(shm_off).ok_or(gpu_buf::Error::Hardware)?;
-            let frame_cap = pool.frame(bar_off, bits).map_err(|_| gpu_buf::Error::Hardware)?;
+            let frame_cap = self.map_window(owner_del, res_id)?;
+            let cache = self.gpu3d.resource(res_id).map_err(map_buf_err)?.map_cache;
             let rights = if exported { Rights::READ } else { Rights(Rights::READ.0 | Rights::WRITE.0) };
             let cap = derive_frame_handle(frame_cap, rights).ok_or(gpu_buf::Error::Hardware)?;
             return Ok(gpu_buf::MapReply { frame: cap, map_cache: cache });
@@ -2010,36 +2058,20 @@ impl gpu_buf::Server<Handle> for Gpu {
     }
 
     fn unmap(&mut self) -> Result<gpu_buf::UnmapReply, gpu_buf::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let res_id = (self.caller & 0xFF_FFFF) as u32;
-        if let Some((shm_off, shm_len)) = self.gpu3d.unmap_host_blob(del_id, res_id).map_err(map_buf_err)? {
-            if let Some(ref mut pool) = self.gpu3d_shm_pool
-                && shm_len.is_power_of_two()
-                && shm_len >= 4096
-            {
-                let bits = shm_len.trailing_zeros() as u8;
-                pool.release(self.gpu3d_shm_bar_off.saturating_add(shm_off), bits);
-            }
-            let cmd = encode_resource_unmap_blob(res_id);
-            let _ = self.control_nodata(&cmd, io_limit(CMD_TIMEOUT_NS), "RESOURCE_UNMAP_BLOB");
-        }
+        let (del_id, res_id) = self.own_buffer()?;
+        self.unmap_window(del_id, res_id)?;
         Ok(gpu_buf::UnmapReply {})
     }
 
     fn export(&mut self, width: u32, height: u32, stride: u32, format: u32) -> Result<gpu_buf::ExportReply<Handle>, gpu_buf::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let res_id = (self.caller & 0xFF_FFFF) as u32;
+        let (del_id, res_id) = self.own_buffer()?;
         self.gpu3d.export_resource(del_id, res_id, width, height, stride, format).map_err(map_buf_err)?;
-        let shared = derive_service_cap(gpu_buf_badge(del_id, res_id, true)).ok_or(gpu_buf::Error::Hardware)?;
+        let shared = self.buffer_cap(res_id, true).ok_or(gpu_buf::Error::Hardware)?;
         Ok(gpu_buf::ExportReply { shared })
     }
 
     fn destroy(&mut self) -> Result<gpu_buf::DestroyReply, gpu_buf::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let res_id = (self.caller & 0xFF_FFFF) as u32;
-        if (self.caller & BADGE_BUF_EXPORTED) != 0 {
-            return Err(gpu_buf::Error::Refused);
-        }
+        let (del_id, res_id) = self.own_buffer()?;
         let plan = self.gpu3d.destroy_resource(del_id, res_id).map_err(map_buf_err)?;
         self.execute_teardown(plan, io_limit(CMD_TIMEOUT_NS));
         Ok(gpu_buf::DestroyReply {})
@@ -2048,16 +2080,14 @@ impl gpu_buf::Server<Handle> for Gpu {
 
 impl gpu_fence::Server<Handle> for Gpu {
     fn status(&mut self) -> Result<gpu_fence::StatusReply, gpu_fence::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let fence_id = (self.caller & 0xFF_FFFF) as u32;
+        let seq = self.caller & BADGE_OBJECT;
         let _ = self.drain_controlq();
-        let (seq, ring_idx, signaled) = self.gpu3d.fence_status(del_id, fence_id).map_err(map_fence_err)?;
+        let (ring_idx, signaled) = self.gpu3d.fence_status(seq).map_err(map_fence_err)?;
         Ok(gpu_fence::StatusReply { seq, ring_idx, signaled })
     }
 
     fn signal_on(&mut self, notify: Handle) -> Result<gpu_fence::SignalOnReply, gpu_fence::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let fence_id = (self.caller & 0xFF_FFFF) as u32;
+        let seq = self.caller & BADGE_OBJECT;
         let ok = matches!(
             sys::inspect_slot(slots::SPACE, notify.cap().0),
             Ok(Some(s)) if s.ty == ObjectType::Notification && (s.rights.0 & Rights::WRITE.0) != 0
@@ -2066,20 +2096,19 @@ impl gpu_fence::Server<Handle> for Gpu {
             return Err(gpu_fence::Error::InvalidArg);
         }
         let _ = self.drain_controlq();
-        let (_, _, signaled) = self.gpu3d.fence_status(del_id, fence_id).map_err(map_fence_err)?;
+        let (_, signaled) = self.gpu3d.fence_status(seq).map_err(map_fence_err)?;
         if signaled {
             let _ = sys::signal(notify.cap());
             return Ok(gpu_fence::SignalOnReply { already_signaled: true });
         }
-        self.gpu3d_fence_notifies.push(FenceNotify { fence_id, notify });
+        self.notify_fence(seq, notify);
         Ok(gpu_fence::SignalOnReply { already_signaled: false })
     }
 
     fn destroy(&mut self) -> Result<gpu_fence::DestroyReply, gpu_fence::Error> {
-        let del_id = ((self.caller >> 24) & 0xFFFF) as u32;
-        let fence_id = (self.caller & 0xFF_FFFF) as u32;
-        self.gpu3d.destroy_fence(del_id, fence_id).map_err(map_fence_err)?;
-        self.gpu3d_fence_notifies.retain(|n| n.fence_id != fence_id);
+        let seq = self.caller & BADGE_OBJECT;
+        self.gpu3d.destroy_fence(seq).map_err(map_fence_err)?;
+        self.gpu3d_fence_notifies.retain(|n| n.seq != seq);
         Ok(gpu_fence::DestroyReply {})
     }
 }
@@ -2251,9 +2280,8 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         4096
     };
     let (gpu3d_shm_pool, gpu3d_shm_bar_off, host_visible_bytes) = if let Some((bar_idx, bar_off, shm_len)) = probe_shm_host_visible(&device)
-        && let Some((ut_cap, ut_bits)) = device.bar_untyped(bar_idx)
+        && let Some(pool) = device.window(bar_idx)
     {
-        let pool = BarPool::new(ut_cap, ut_bits);
         let usable = shm_len.min(pool.len().saturating_sub(bar_off));
         (Some(pool), bar_off, usable)
     } else {
@@ -2395,8 +2423,8 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
 
     // Publish `Class::Gpu` on `devmgr` when 3D/Venus or Blob resources are offered.
     if (supports_3d || supports_blob)
-        && let Some(root_ep) = derive_service_cap(gpu_dev_badge(0))
-        && let Some(pub_ep) = derive_service_cap(gpu_dev_badge(0))
+        && let Some(root_ep) = derive_service_cap(badge(BADGE_TAG_GPU_DEV, 0))
+        && let Some(pub_ep) = derive_service_cap(badge(BADGE_TAG_GPU_DEV, 0))
         && let Some(bus) = gpu.gpu3d_bus.as_mut()
     {
         match bus.publish(dev_mgr::Class::Gpu, "virtio-gpu", pub_ep) {

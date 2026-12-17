@@ -8,16 +8,21 @@
 //! parent takes `work` away, and every later use of it is an error the
 //! program sees.
 
+#![feature(rename_noreplace)]
+
 mod arch;
 
 use std::cell::Cell;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, IoSlice, IoSliceMut, Read, Write};
+use std::hash::BuildHasher;
+use std::io::{BufRead, BufReader, ErrorKind, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::silica::prelude::*;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +50,48 @@ thread_local! {
     static MINE: Cell<u64> = const { Cell::new(0) };
 }
 
+/// A thread waits for a pipe and many sockets, and another writes a byte into
+/// the pipe at some moment around the start of each wait, also while the
+/// sockets are being looked at. Whether every wait ended by the byte.
+fn polls_meet_writers(listener: &TcpListener) -> bool {
+    const ROUNDS: usize = 5_000;
+    let pair = || {
+        let (mut hears, mut bell) = std::io::pipe().expect("pipe");
+        let (tell, heard) = mpsc::channel();
+        thread::scope(move |scope| {
+            scope.spawn(move || {
+                for round in 0..ROUNDS {
+                    for _ in 0..round % 1024 {
+                        std::hint::spin_loop();
+                    }
+                    bell.write_all(&[1]).expect("ring");
+                    if heard.recv().is_err() {
+                        break;
+                    }
+                }
+            });
+            (0..ROUNDS).all(|round| {
+                let mut fds = [listener.as_raw_fd(); 64].map(|fd| arch::PollFd { fd, events: arch::POLLIN, revents: 0 });
+                fds[0].fd = hears.as_raw_fd();
+                // At its end it looks again, and then finds the byte too.
+                let began = Instant::now();
+                let woken = arch::posix_poll(&mut fds, 2000) == 1 && began.elapsed() < Duration::from_secs(1);
+                if !woken {
+                    println!("hosted-std: the byte of round {round} woke nobody");
+                }
+                hears.read_exact(&mut [0]).expect("hear");
+                if woken {
+                    tell.send(()).expect("tell");
+                }
+                woken
+            })
+        })
+    };
+    // One pair at a time, as any other that waits hides what this looks for,
+    // and each new thread on the next processor.
+    (0..4).all(|_| pair())
+}
+
 fn run_phase3_net_mode() {
     println!("hosted-net: started");
     // 1. Attack: `net:loopback-listen` refuses LAN / wildcard binds.
@@ -69,6 +116,9 @@ fn run_phase3_net_mode() {
     let mut lpfd = [arch::PollFd { fd: l4.as_raw_fd(), events: arch::POLLIN, revents: 0 }];
     check("idle listening poll returns 0", arch::posix_poll(&mut lpfd, 30) == 0);
     check("idle listening poll slept >= 25ms", t1.elapsed() >= Duration::from_millis(25));
+
+    // What is written while another thread begins to wait for it wakes that.
+    check("poll hears every byte written to a pipe", polls_meet_writers(&l4));
 
     // 5. IPv4 & IPv6 TCP connect + poll(POLLIN) accept + getsockname/getpeername + setsockopt/getsockopt.
     for (listener, addr, tag) in [(&l4, a4, b"v4-ok" as &[u8]), (&l6, a6, b"v6-ok" as &[u8])] {
@@ -125,6 +175,18 @@ fn run_phase3_net_mode() {
         let mut cbuf = [0u8; 32];
         let cn = u1.recv(&mut cbuf).expect("udp recv");
         check("UDP connected send/recv works", &cbuf[..cn] == b"conn-udp");
+
+        u2.send(&[7u8; 100]).expect("udp send");
+        let (mut a, mut b) = ([0u8; 6], [0u8; 4]);
+        let cut = arch::receive_datagram(u1.as_raw_fd(), &mut a, &mut b);
+        check("recvmsg says a datagram was cut", cut == (10, true) && a == [7; 6] && b == [7; 4]);
+        u2.send(b"whole").expect("udp send");
+        check(
+            "recvmsg says a datagram is whole",
+            arch::receive_datagram(u1.as_raw_fd(), &mut a, &mut b) == (5, false) && &a[..5] == b"whole",
+        );
+        check("ioctl makes reads return at once", arch::return_at_once(u1.as_raw_fd(), true));
+        check("a read with nothing there returns at once", kind(u1.recv(&mut cbuf)) == Some(ErrorKind::WouldBlock));
     }
 
     // 8. Dual-stack DNS ToSocketAddrs for "localhost:8080" returns both 127.0.0.1 and ::1.
@@ -145,10 +207,149 @@ fn run_phase3_net_mode() {
     println!("hosted-net: all passed");
 }
 
+/// What a thread leaves behind: counted when its thread-local data goes.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
+struct Leaves;
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        LEFT.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    static LEAVES: Leaves = const { Leaves };
+}
+
+fn environment_and_seed() {
+    arch::set_var("HOSTED_STD", Some("set here"));
+    check("a variable it sets is in its environment", std::env::vars().any(|(k, v)| k == "HOSTED_STD" && v == "set here"));
+    arch::set_var("HOSTED_STD", None);
+    check("a variable it removes is gone", std::env::var("HOSTED_STD").is_err());
+    // A thread draws its seed once: one thread's hashers differ even when
+    // the seed is a constant, two threads' first ones only when it is not.
+    let first = || thread::spawn(|| RandomState::new().hash_one("seed")).join().unwrap();
+    check("two threads' hash maps are seeded differently", first() != first());
+}
+
+fn files_moved_and_cut() {
+    let mut f = fs::OpenOptions::new().read(true).write(true).create_new(true).open("cut.txt").unwrap();
+    f.write_all(b"hello silica").unwrap();
+    f.sync_all().unwrap();
+    f.seek(SeekFrom::Start(6)).unwrap();
+    let mut s = String::new();
+    f.read_to_string(&mut s).unwrap();
+    check("it reads from where it seeks to", s == "silica");
+    f.set_len(5).unwrap();
+    check("it cuts a file short", f.metadata().unwrap().len() == 5 && fs::read("cut.txt").unwrap() == b"hello");
+    drop(f);
+    check("a new file does not replace one there", kind(fs::File::create_new("cut.txt")) == Some(ErrorKind::AlreadyExists));
+    check("it copies a file", fs::copy("cut.txt", "copy.txt").ok() == Some(5) && fs::read("copy.txt").unwrap() == b"hello");
+    fs::create_dir_all("tree/branch").unwrap();
+    fs::rename("copy.txt", "tree/branch/moved.txt").unwrap();
+    check("it moves a file to another directory", names("tree/branch") == ["moved.txt"] && fs::metadata("copy.txt").is_err());
+    check(
+        "a path is made whole",
+        fs::canonicalize("tree/./branch/moved.txt").ok().as_deref() == Some("/work/tree/branch/moved.txt".as_ref()),
+    );
+    fs::remove_dir_all("tree").unwrap();
+    fs::remove_file("cut.txt").unwrap();
+    check("it removes a directory with all in it", kind(fs::metadata("tree")) == Some(ErrorKind::NotFound));
+}
+
+fn files_locked() {
+    let open = || fs::OpenOptions::new().read(true).write(true).create(true).open("locked.txt").unwrap();
+    let (one, two) = (open(), open());
+    let would_block = |r: Result<(), fs::TryLockError>| matches!(r, Err(fs::TryLockError::WouldBlock));
+    one.lock().unwrap();
+    check("a file one has locked, another cannot lock", would_block(two.try_lock()) && would_block(two.try_lock_shared()));
+    check("a lock is its file's, whichever descriptor asks", one.try_clone().unwrap().try_lock().is_ok());
+    let got = Arc::new(AtomicUsize::new(0));
+    let (by, three) = (Arc::clone(&got), open());
+    let waits = thread::spawn(move || {
+        three.lock().unwrap();
+        by.store(1, Ordering::SeqCst);
+        three.unlock().unwrap();
+    });
+    thread::sleep(Duration::from_millis(20));
+    check("who wants a locked file waits", got.load(Ordering::SeqCst) == 0);
+    drop(one);
+    waits.join().unwrap();
+    check("and has it when the one before is closed", got.load(Ordering::SeqCst) == 1);
+    let one = open();
+    one.lock_shared().unwrap();
+    check("two share a lock, and a third cannot have it alone", two.try_lock_shared().is_ok() && would_block(open().try_lock()));
+    one.unlock().unwrap();
+    check("one left sharing it can have it alone", two.try_lock().is_ok() && would_block(one.try_lock_shared()));
+    two.unlock().unwrap();
+    check(
+        "who may only read a file cannot lock it",
+        kind(fs::File::open("locked.txt").unwrap().lock_shared()) == Some(ErrorKind::PermissionDenied),
+    );
+    fs::write("beside.txt", "beside").unwrap();
+    check(
+        "a file is not moved over another when that is not wanted",
+        kind(fs::rename_noreplace("beside.txt", "locked.txt")) == Some(ErrorKind::AlreadyExists),
+    );
+    let (a, b) = (fs::metadata("beside.txt").unwrap(), fs::metadata("locked.txt").unwrap());
+    fs::rename_noreplace("beside.txt", "moved.txt").unwrap();
+    let c = fs::metadata("moved.txt").unwrap();
+    check(
+        "a file is the same one by any name",
+        a.volume() != 0 && (a.volume(), a.ino()) == (c.volume(), c.ino()) && a.volume() == b.volume() && a.ino() != b.ino(),
+    );
+    fs::remove_file("moved.txt").unwrap();
+    fs::remove_file("locked.txt").unwrap();
+}
+
+fn threads_meet_and_end() {
+    static ONCE: OnceLock<usize> = OnceLock::new();
+    let made = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(RwLock::new(Vec::new()));
+    let threads: Vec<_> = (0..4usize)
+        .map(|n| {
+            let (made, seen) = (Arc::clone(&made), Arc::clone(&seen));
+            thread::spawn(move || {
+                LEAVES.with(|_| ());
+                ONCE.get_or_init(|| made.fetch_add(1, Ordering::SeqCst) + 7);
+                seen.write().unwrap().push(n);
+                seen.read().unwrap().contains(&n)
+            })
+        })
+        .collect();
+    check("threads read what they wrote under a read-write lock", threads.into_iter().all(|t| t.join().unwrap()));
+    check("every writer's value is there", seen.read().unwrap().iter().sum::<usize>() == 6);
+    check("what is made once is made once", made.load(Ordering::SeqCst) == 1 && ONCE.get() == Some(&7));
+    check("a thread's data is dropped when it ends", LEFT.load(Ordering::SeqCst) == 4);
+
+    let woken = Arc::new(AtomicUsize::new(0));
+    let (main, by) = (thread::current(), Arc::clone(&woken));
+    let waker = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(5));
+        by.store(1, Ordering::SeqCst);
+        main.unpark();
+    });
+    while woken.load(Ordering::SeqCst) == 0 {
+        thread::park();
+    }
+    waker.join().unwrap();
+    check("a parked thread is woken", true);
+    check("it has a processor to run on", thread::available_parallelism().is_ok_and(|n| n.get() >= 1));
+    check(
+        "there is no starting a program by its path",
+        kind(std::process::Command::new("/bin/sh").spawn()) == Some(ErrorKind::Unsupported),
+    );
+}
+
 fn main() {
     if std::env::var("mode").as_deref() == Ok("net") {
         run_phase3_net_mode();
         return;
+    }
+    if let Ok(mode) = std::env::var("fault") {
+        arch::unexpected_fault(&mode);
+        std::process::exit(2);
     }
     println!("hosted-std: started");
     check("its options are its environment", std::env::var("mode").as_deref() == Ok("std"));
@@ -161,6 +362,7 @@ fn main() {
     });
     check("std::panic::catch_unwind unwinds cleanly via libunwind", unwind_res.is_err());
     let main_addr = main as *const () as usize;
+    environment_and_seed();
     check("PIE+ASLR randomizes load address above default 0x400000", main_addr != 0x400000 && main_addr > 0x1000_0000);
     let os_bytes = OsStr::from_bytes(b"silica-native");
     let _raw_cap: RawCap = 0;
@@ -238,6 +440,8 @@ fn main() {
     fs::remove_dir("sub").unwrap();
     fs::remove_file("big.bin").unwrap();
     check("it removes what it made", kind(fs::metadata("sub")) == Some(ErrorKind::NotFound));
+    files_moved_and_cut();
+    files_locked();
 
     // Nothing beyond what it was given.
     check("no path leads above its directory", kind(fs::read("../given.txt")) == Some(ErrorKind::PermissionDenied));
@@ -305,6 +509,7 @@ fn main() {
     let before = std::time::SystemTime::now();
     thread::sleep(Duration::from_millis(1));
     check("the system time goes forward", std::time::SystemTime::now() > before);
+    threads_meet_and_end();
 
     // Phase 2: Real Frame-backed VMA, W^X enforcement, JIT RW->RX, PROT_NONE,
     // MAP_FIXED, partial munmap, MADV_DONTNEED, VA recycling, stack guard reclamation,
@@ -318,6 +523,8 @@ fn main() {
             check("thread stack churn join succeeds", h.join().unwrap() == i * 3 + 1);
         }
     }
+    arch::run_fault_checks(check);
+    arch::run_child_checks(check);
 
     // TCP, as far as its capability goes: one port to listen on, which is
     // its owner's choice, and no connecting out.
@@ -355,6 +562,11 @@ fn main() {
         let line = served.join().unwrap();
         check("it serves a connection: read a line, wrote it back", line.as_deref() == Some("hello from the host\n"));
     }
+
+    // Locked by this program until it ends, which its parent looks for.
+    let locked = fs::OpenOptions::new().write(true).open("given.txt").unwrap();
+    locked.lock().unwrap();
+    std::mem::forget(locked);
 
     // The parent takes its directory away.
     fs::write("ready", "").unwrap();

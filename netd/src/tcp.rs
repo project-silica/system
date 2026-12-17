@@ -157,8 +157,8 @@ struct Conn {
     owner: u64,
     tcp: Connection<Vec<u8>>,
     streams: Option<Streams>,
-    /// The listener it waits on, until accepted, and whether that
-    /// listener's program was told it is there.
+    /// The listener it waits on, until accepted, and whether the program it
+    /// is for was told that it is made.
     listener: Option<u32>,
     announced: bool,
     /// The program let go of it: it goes once TCP is done with it.
@@ -792,15 +792,16 @@ impl Tcp {
                     let _ = sys::signal(s.wake.cap.cap());
                 }
             }
-            // A connection waiting to be accepted, ready: its listener's
-            // program is told, once.
-            if let Some(l) = c.listener
-                && !c.announced
-                && matches!(c.tcp.state(), State::Established | State::CloseWait)
-            {
+            // A connection made: the program that asked for it is told, once,
+            // or the listener's program if it waits to be accepted.
+            if !c.announced && matches!(c.tcp.state(), State::Established | State::CloseWait) {
                 c.announced = true;
-                if let Some(l) = self.listeners.iter().find(|x| x.id == l) {
-                    let _ = sys::signal(l.ready.cap.cap());
+                let waiting = match c.listener {
+                    Some(l) => self.listeners.iter().find(|x| x.id == l).map(|l| &l.ready),
+                    None => c.streams.as_ref().map(|s| &s.wake),
+                };
+                if let Some(w) = waiting {
+                    let _ = sys::signal(w.cap.cap());
                 }
             }
             // Its segments, while there is room for them.
@@ -1203,7 +1204,17 @@ impl Tcp {
         let wake = Watched::new(wake, self.note)?;
         let streams = Streams { rx, tx, wake, offset, bits, rx_closed: false, tx_closed: false };
         let record = self.record(&tcp);
-        self.add_conn(Conn { id, record, owner, tcp, streams: Some(streams), listener: None, announced: true, released: false, due: true });
+        self.add_conn(Conn {
+            id,
+            record,
+            owner,
+            tcp,
+            streams: Some(streams),
+            listener: None,
+            announced: false,
+            released: false,
+            due: true,
+        });
         Ok(proto::ConnectV2Reply { connection: id, local: ip_to_sock(local, port), requests })
     }
 

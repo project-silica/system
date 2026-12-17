@@ -88,6 +88,10 @@ pub struct SurfaceState {
     pub serial: u64,
     pub scale_pct: u16,
     pub accent: u8,
+    /// Keyboard layout, as its index in `silica_ui::keymap::KeymapId::ALL` (`0`: US).
+    /// `Key` records carry no character while Ctrl, Alt or Super is held; a client
+    /// that names shortcuts by character looks the key up in this layout.
+    pub keymap: u8,
 }
 
 impl SurfaceState {
@@ -119,7 +123,16 @@ impl SurfaceState {
     pub const fn encode_words(self) -> [u32; STATE_SLOT_WORDS] {
         let serial_lo = (self.serial & 0xFFFF_FFFF) as u32;
         let serial_hi = (self.serial >> 32) as u32;
-        [self.width, self.height, self.flags & CONFIGURE_FLAGS_MASK, serial_lo, serial_hi, self.scale_pct as u32, self.accent as u32, 0]
+        [
+            self.width,
+            self.height,
+            self.flags & CONFIGURE_FLAGS_MASK,
+            serial_lo,
+            serial_hi,
+            self.scale_pct as u32,
+            self.accent as u32,
+            self.keymap as u32,
+        ]
     }
 
     /// Decode from the 8 payload words of the seqlock state slot, rejecting hostile/invalid states.
@@ -133,7 +146,15 @@ impl SurfaceState {
         if serial == 0 || scale_pct == 0 || scale_pct > 1000 || (flags & !CONFIGURE_FLAGS_MASK) != 0 {
             return None;
         }
-        Some(Self { width, height, flags, serial, scale_pct: scale_pct as u16, accent: (accent & 0xFF) as u8 })
+        Some(Self {
+            width,
+            height,
+            flags,
+            serial,
+            scale_pct: scale_pct as u16,
+            accent: (accent & 0xFF) as u8,
+            keymap: (words[7] & 0xFF) as u8,
+        })
     }
 }
 
@@ -403,6 +424,7 @@ mod tests {
             serial: 0x1_0000_002A,
             scale_pct: 200,
             accent: 3,
+            keymap: 2,
         };
         assert_eq!(SurfaceState::decode_words(&st.encode_words()), Some(st));
         assert!(st.focused() && st.dark() && st.closed() && st.tile() == 4);

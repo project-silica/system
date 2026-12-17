@@ -1067,9 +1067,16 @@ pub fn raw_reply_caps(label: u64, words: [u64; 4], word_count: usize, mut caps: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate std;
+    use std::sync::Mutex;
+
+    /// Held by a test that takes or gives back slots: the program has one
+    /// set of them, and tests run beside each other.
+    static SLOTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn inconsistent_receive_extent_leaves_destination_untouched() {
+        let _slots = SLOTS.lock().unwrap();
         let mut page = [0u64; 1024];
         // SAFETY: the aligned test page is exclusive and outlives the buffer.
         #[allow(unsafe_code)]
@@ -1110,6 +1117,7 @@ mod tests {
 
     #[test]
     fn collect_refills_zeroed_slots_after_transient_exhaustion() {
+        let _slots = SLOTS.lock().unwrap();
         let mut page = [0u64; 1024];
         // SAFETY: this test owns the aligned page for the life of the buffer.
         #[allow(unsafe_code)]

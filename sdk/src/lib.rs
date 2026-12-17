@@ -67,8 +67,11 @@
 
 extern crate alloc;
 
+#[cfg(feature = "native")]
+pub mod clipboard;
 #[cfg(feature = "rt")]
 pub mod grants;
+pub mod header;
 #[cfg(feature = "rt")]
 pub mod kit_app;
 pub mod platform;
@@ -93,6 +96,7 @@ pub use grants::{
     SLOT_FIRST_DIR, SLOT_FONTS, SLOT_GPU, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM,
     SLOT_TCP, SLOT_VOLUMES,
 };
+pub use header::{DEFAULT_HEADER_HEIGHT, Header, HeaderAction, HeaderLook, HeaderState};
 pub use silica_protocols::ui::a11y::Action as A11yAction;
 pub use silica_protocols::ui::events::UiEvent;
 pub use silica_protocols::ui::surface::Tile;
@@ -115,8 +119,8 @@ pub type NativeSurface = surface::Surface<platform::native::Native>;
 pub use kit_app::{KitApp, KitWindow, UpdateCtx, ViewCtx, run_kit_app, run_kit_app_with_config};
 #[cfg(feature = "rt")]
 pub use window::{
-    App, AppWindow, DEFAULT_HEADER_HEIGHT, EventCtx, HeaderAction, HeaderState, MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH, RenderCtx,
-    TABBED_HEADER_HEIGHT, WINDOW_CORNER_RADIUS, WindowConfig, WindowError, clamp_surface_size, run_app, run_app_with_config,
+    App, AppWindow, EventCtx, MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH, RenderCtx, TABBED_HEADER_HEIGHT, WINDOW_CORNER_RADIUS, WindowConfig,
+    WindowError, clamp_surface_size, run_app, run_app_with_config,
 };
 
 /// Declare the entry point of a Silica native application.

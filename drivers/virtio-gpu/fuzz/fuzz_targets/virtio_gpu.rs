@@ -288,14 +288,17 @@ fuzz_target!(|data: &[u8]| {
                 4 if !ctxs.is_empty() => {
                     let cid = ctxs[(a as usize) % ctxs.len()];
                     let _ = st.validate_submit_3d(del, cid, b * 4, (u32::from(c) + 1) * 4, 65536, c & 63);
-                    if let Ok((fid, seq)) = st.alloc_fence(del, cid, c & 63) {
-                        fences.push((fid, cid, c & 63, seq));
+                    if let Ok(seq) = st.alloc_fence(del, cid, c & 63) {
+                        fences.push((cid, c & 63, seq));
                     }
                 }
                 5 if !fences.is_empty() => {
-                    let (fid, cid, ridx, seq) = fences[(a as usize) % fences.len()];
-                    let _ = st.complete_fence(cid, ridx, seq);
-                    let _ = st.fence_status(del, fid);
+                    let (cid, ridx, seq) = fences[(a as usize) % fences.len()];
+                    let _ = st.complete_fence(cid, ridx, seq, c & 1 == 0);
+                    let _ = st.fence_status(seq);
+                    if b & 1 != 0 {
+                        let _ = st.destroy_fence(seq);
+                    }
                 }
                 6 if !ress.is_empty() => {
                     let rid = ress[(a as usize) % ress.len()];

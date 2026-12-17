@@ -507,6 +507,197 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
         return Err(String::from("a watched directory did not signal its change"));
     }
     pass("watch");
+    locks(&mut t, &mover.memory)
+}
+
+/// A lock's holder: the notification whose life the lock's is.
+struct Holder(Handle);
+
+impl Holder {
+    fn new() -> Result<Holder, String> {
+        let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
+        lend(note.cap(), Rights::ALL).map(Holder)
+    }
+
+    fn lent(&self) -> Result<Handle, String> {
+        lend(self.0.cap(), Rights::WRITE)
+    }
+
+    /// Ask for a lock: whether it is held.
+    fn lock(&self, f: &mut File, shared: bool, wait: bool) -> Result<bool, String> {
+        f.lock(shared, self.lent()?, wait).map(|r| r.held).map_err(|e| format!("lock: {e:?}"))
+    }
+
+    /// Whether the service said the lock is held, within the time it has.
+    fn told(&self) -> bool {
+        sys::recv(self.0.cap(), Wait::Until(now() + RECOVERY_NS)).is_ok()
+    }
+
+    /// Whether it has said so already, when it had reason not to.
+    fn told_now(&self) -> bool {
+        sys::recv(self.0.cap(), Wait::Poll).is_ok()
+    }
+}
+
+/// The lock is let go by taking the notification back from the service.
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.0.revoke();
+    }
+}
+
+/// Locks: between those who may write, in the order they ask, each for as
+/// long as its holder is there and no longer.
+fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
+    let mut f = as_file(t.create_file("locked").map_err(|e| format!("create_file: {e:?}"))?.file);
+    let mut other = as_file(t.create_file("other").map_err(|e| format!("create_file: {e:?}"))?.file);
+    let says = |what: &str, got: bool, want: bool| if got == want { Ok(()) } else { Err(format!("{what}: {got}, not {want}")) };
+
+    // Who may only read cannot hold up who writes; what holds a lock must
+    // be something the service can watch and signal.
+    let one = Holder::new()?;
+    let mut reader = as_file(t.open_file("locked", READ).map_err(|e| format!("open_file: {e:?}"))?.file);
+    denied("an exclusive lock with read", reader.lock(false, one.lent()?, false))?;
+    denied("a shared lock with read", reader.lock(true, one.lent()?, true))?;
+    let bad = |what: &str, r: Result<file::LockReply<Handle>, CallError<FileError>>| match r {
+        // Of the wrong type, it does not reach the service's code.
+        Err(CallError::Error(FileError::Invalid) | CallError::Transport(TransportError::MalformedRequest)) => Ok(()),
+        other => Err(format!("{what}: {other:?}, not invalid")),
+    };
+    bad("a lock held by an endpoint", f.lock(false, lend(grant(2), Rights::ALL)?, false))?;
+    bad("a lock held by a notification lent to wait on", f.lock(false, lend(one.0.cap(), Rights::READ)?, false))?;
+
+    // One holds it alone; who does not wait leaves nothing behind.
+    says("an exclusive lock of a file nobody has locked", one.lock(&mut f, false, false)?, true)?;
+    bad("a second lock of one file by one holder", f.lock(true, one.lent()?, true))?;
+    let two = Holder::new()?;
+    says("a shared lock beside an exclusive one", two.lock(&mut f, true, false)?, false)?;
+    says("an exclusive lock beside an exclusive one", two.lock(&mut f, false, false)?, false)?;
+    says("an exclusive lock of another file", two.lock(&mut other, false, false)?, true)?;
+    f.write(0, b"locks stop no write").map_err(|e| format!("write to a locked file: {e:?}"))?;
+    drop(one);
+    let one = Holder::new()?;
+    says("an exclusive lock after its holder went", one.lock(&mut f, false, false)?, true)?;
+    if two.told_now() {
+        return Err(String::from("a lock refused was kept, and given later"));
+    }
+    drop((one, two));
+
+    // Those who wait get it in the order they asked: a stream of shared
+    // ones does not keep an exclusive one out.
+    let [a, b, c, d, e] = [Holder::new()?, Holder::new()?, Holder::new()?, Holder::new()?, Holder::new()?];
+    says("a shared lock", a.lock(&mut f, true, true)?, true)?;
+    says("a second shared lock", b.lock(&mut f, true, true)?, true)?;
+    says("an exclusive lock beside shared ones", c.lock(&mut f, false, true)?, false)?;
+    says("a shared lock behind an exclusive one that waits", d.lock(&mut f, true, true)?, false)?;
+    says("a second one", e.lock(&mut f, true, true)?, false)?;
+    drop(a);
+    f.stat().map_err(|e| format!("stat: {e:?}"))?;
+    if c.told_now() || d.told_now() || e.told_now() {
+        return Err(String::from("a lock was given while a shared one before it was held"));
+    }
+    drop(b);
+    if !c.told() {
+        return Err(String::from("the first to wait was not told the lock is its own"));
+    }
+    if d.told_now() || e.told_now() {
+        return Err(String::from("a shared lock was given beside an exclusive one"));
+    }
+    drop(c);
+    if !d.told() || !e.told() {
+        return Err(String::from("those who waited for a shared lock were not both told"));
+    }
+    // One that waits and goes is not waited for.
+    let [g, h] = [Holder::new()?, Holder::new()?];
+    says("an exclusive lock beside shared ones", g.lock(&mut f, false, true)?, false)?;
+    says("a shared lock behind it", h.lock(&mut f, true, true)?, false)?;
+    drop(g);
+    if !h.told() {
+        return Err(String::from("a lock was kept from who waited by one that had gone"));
+    }
+    drop((d, e, h));
+
+    // What a program can have locked is bounded, the bound is clean, and
+    // it takes nothing from who locks another file.
+    let mut many = Vec::new();
+    loop {
+        let holder = Holder::new()?;
+        match f.lock(true, holder.lent()?, true) {
+            Ok(r) => says("one more shared lock", r.held, true)?,
+            Err(CallError::Error(FileError::NoRoom)) => break,
+            Err(e) => return Err(format!("the {}th lock of a file: {e:?}", many.len())),
+        }
+        many.push(holder);
+        if many.len() > 1000 {
+            return Err(String::from("there is no end to the locks one file can have"));
+        }
+    }
+    let last = Holder::new()?;
+    says("a lock of another file, with one file's locks used up", last.lock(&mut other, false, false)?, true)?;
+    drop((many, last));
+    let last = Holder::new()?;
+    says("an exclusive lock once those were let go", last.lock(&mut f, false, false)?, true)?;
+
+    // Nor does a program that locks all it can, of as many files as it
+    // likes, take from the service what its other callers need.
+    let all = Holder::new()?;
+    let mut locked = 0;
+    loop {
+        let mut file = as_file(t.create_file(&format!("many-{locked}")).map_err(|e| format!("create_file: {e:?}"))?.file);
+        match file.lock(false, all.lent()?, true) {
+            Ok(_) => locked += 1,
+            Err(CallError::Error(FileError::NoRoom)) => break,
+            Err(e) => return Err(format!("the {locked}th lock: {e:?}")),
+        }
+        if locked > 5000 {
+            return Err(String::from("there is no end to the files one program can have locked"));
+        }
+    }
+    let frame = lend(one_frame.frame(), Rights::READ)?;
+    f.write_frame(0, frame, 0, 8).map_err(|e| format!("write_frame with every lock taken: {e:?}"))?;
+    t.create_dir("made").map_err(|e| format!("create_dir with every lock taken: {e:?}"))?;
+    t.unlink("made").map_err(|e| format!("unlink: {e:?}"))?;
+    let note = Holder::new()?;
+    t.watch(note.lent()?).map_err(|e| format!("watch with every lock taken: {e:?}"))?;
+    println!("fscheck: {locked} locks at once");
+    drop((all, note));
+    for name in names(t)?.iter().filter(|n| n.starts_with("many-")) {
+        t.unlink(name).map_err(|e| format!("unlink: {e:?}"))?;
+    }
+
+    // Locks end with the service, and both who holds one and who waits hear
+    // of it from the kernel: neither goes on as if nothing had happened.
+    let [holds, waits] = [Holder::new()?, Holder::new()?];
+    let ask = |h: &Holder, f: &mut File| f.lock(false, h.lent()?, true).map_err(|e| format!("lock: {e:?}"));
+    let held = ask(&holds, &mut other)?;
+    let waited = ask(&waits, &mut other)?;
+    if !held.held || waited.held {
+        return Err(String::from("two exclusive locks of one file"));
+    }
+    if sys::signal(held.service.cap()).is_ok() || sys::recv(held.service.cap(), Wait::Poll) != Err(sys::Error::NoRights) {
+        return Err(String::from("what says the service is there can be used on it"));
+    }
+    let notice = Handle::new(Cap(free_slot().ok_or("no free slot")?));
+    sys::cap_notice(waited.service.cap(), waits.0.cap(), notice.cap(), 1).map_err(|e| format!("watching the service: {e:?}"))?;
+    let mut system = system::Client::<Channel, Handle>::from(Channel::new(grant(2)));
+    if waits.told_now() {
+        return Err(String::from("the service was said to be gone while it was there"));
+    }
+    other.sync().map_err(|e| format!("sync: {e:?}"))?;
+    restart(&mut system, &mut other)?;
+    if !waits.told() || sys::inspect_slot(slots::SPACE, held.service.cap().0).is_ok_and(|s| s.is_some()) {
+        return Err(String::from("a lock outlived the service that gave it"));
+    }
+    says("a lock from the service started again", last.lock(&mut other, false, false)?, true)?;
+    drop((holds, waits));
+
+    // A file removed is gone, locked or not.
+    t.unlink("locked").map_err(|e| format!("unlink: {e:?}"))?;
+    if !matches!(f.lock(true, Holder::new()?.lent()?, true), Err(CallError::Error(FileError::Gone))) {
+        return Err(String::from("a removed file was locked"));
+    }
+    t.unlink("other").map_err(|e| format!("unlink: {e:?}"))?;
+    pass("locks");
     Ok(())
 }
 

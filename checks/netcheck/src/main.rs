@@ -144,6 +144,13 @@ fn verify_loopback_tcp_and_udp(cap: Cap) -> Result<(), &'static str> {
         }
         let mut client = tcp.connect_v2(bound.clone()).map_err(|e| why(e, "loopback connect_v2 failed"))?;
         let deadline = clock.now() + 3 * SECOND;
+        // The stack says when the connection is made: its program waits for
+        // that without writing to it. (Bit 0 is the listener's.)
+        while tcp.wait(Some(deadline)) & !1 == 0 {
+            if clock.now() >= deadline {
+                return Err("a connection was made and its program was not told");
+            }
+        }
         let mut server = loop {
             if let Some(s) = tcp.accept(lid).map_err(|e| why(e, "loopback accept failed"))? {
                 break s;

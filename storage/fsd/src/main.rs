@@ -256,6 +256,12 @@ fn volume(recovery: Option<&[u8; 32]>, booted: Option<Booted>) -> Result<Fs<Stor
     Ok(fs)
 }
 
+/// What the service's notification is signalled with: the device manager's
+/// word that a disk gained or lost its driver, and the kernel's that a
+/// lock's holder is gone.
+const DISKS: u64 = 1;
+const UNLOCKED: u64 = 2;
+
 struct Service(Server<Machine>);
 
 impl Events for Service {
@@ -275,10 +281,12 @@ impl Events for Service {
         n
     }
 
-    /// The device manager's word that a disk gained or lost its driver:
-    /// the data partition may be there now.
-    fn signals(&mut self, _signals: u64) {
-        if self.0.host.fs.is_none() {
+    fn signals(&mut self, signals: u64) {
+        if signals & UNLOCKED != 0 {
+            self.0.unlocked();
+        }
+        // The data partition may be there now.
+        if signals & DISKS != 0 && self.0.host.fs.is_none() {
             self.mount(false);
         }
     }
@@ -308,7 +316,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         return 1;
     };
     if let Some(slot) = free_slot() {
-        if sys::cap_derive(slots::SPACE, slot, changed.cap(), Rights::WRITE, 1).is_ok() {
+        if sys::cap_derive(slots::SPACE, slot, changed.cap(), Rights::WRITE, DISKS).is_ok() {
             let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));
             let _ = devices.watch(manager::Class::Block, Handle::new(Cap(slot)));
         } else {
@@ -316,7 +324,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     }
     let booted = boot_slot();
-    let mut service = Service(Server::new(Machine { fs: None, booted }, ENDPOINT));
+    let mut service = Service(Server::new(Machine { fs: None, booted }, ENDPOINT, changed.cap(), UNLOCKED));
     service.mount(true);
     serve_events(ENDPOINT, changed.cap(), &mut service)
 }

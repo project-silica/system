@@ -13,6 +13,10 @@
 //! `work` it was given is revoked while it runs: every later use of it
 //! fails, as `EACCES`, which the program waits to see before it exits.
 //!
+//! `hosted-std` is also started to make a fault that no handler of its own
+//! answers: this program must be told of it as of one in a program that has
+//! none.
+//!
 //! `TEST hosted.<std|c> PASS` once a program exited with 0; `HOSTEDCHECK
 //! OK` once both did.
 //!
@@ -58,6 +62,7 @@ const SECOND: u64 = 1_000_000_000;
 /// harness's own limit.
 const LIMIT_NS: u64 = 60 * SECOND;
 const READ: u32 = 1;
+const WRITE: u32 = 2;
 
 type Dir = dir::Client<Channel, Handle>;
 
@@ -134,6 +139,21 @@ fn where_stuck(name: &str, child: &silica_proc::Child) {
     }
 }
 
+/// Whether this program can have `given.txt` of `work` to itself, waiting
+/// for it up to a second if it is to.
+fn lockable(work: &mut Dir, wait: bool) -> Result<bool, String> {
+    let h = work.open_file("given.txt", READ | WRITE).map_err(|e| format!("opening given.txt: {e:?}"))?.file;
+    let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
+    let held = file::Client::<Channel, Handle>::from(Channel::new(h.cap()))
+        .lock(false, lend(note.cap(), Rights::WRITE)?, wait)
+        .map_err(|e| format!("lock: {e:?}"))?
+        .held
+        || wait && sys::recv(note.cap(), Wait::Until(silica_rt::clock().now() + SECOND)).is_ok();
+    // SAFETY: nothing of this program's waits on it any longer.
+    unsafe { note.destroy() };
+    Ok(held)
+}
+
 fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Option<&(Object, Handle)>) -> Result<(), String> {
     let image = image(slot)?;
     let (mut work, work_cap) = directory(root, &format!("hosted-{name}"), "given.txt", b"given by the parent\n")?;
@@ -178,7 +198,7 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
         sched_extra: &sched_extra,
         ..Program::new(&image, id)
     };
-    let child = spawn(parent, &prog).map_err(|e| format!("hosted-{name} did not start: {e:?}"))?;
+    let mut child = spawn(parent, &prog).map_err(|e| format!("hosted-{name} did not start: {e:?}"))?;
     drop(dns_handle);
     println!("hostedcheck: hosted-{name} started");
     let deadline = silica_rt::clock().now() + LIMIT_NS;
@@ -194,6 +214,11 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
         };
         if m.signals().is_some() {
             if !revoked && work.open_file("ready", READ).is_ok() {
+                // Its lock is on a file it can no longer reach, and is still
+                // its own: only its end (below) lets go of it.
+                if name == "std" && lockable(&mut work, false)? {
+                    break Err(String::from("a file hosted-std has locked was locked again"));
+                }
                 theirs.revoke().map_err(|e| format!("revoke: {e:?}"))?;
                 revoked = true;
                 println!("hostedcheck: hosted-{name} is ready: its work directory is taken away");
@@ -201,7 +226,15 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
             continue;
         }
         if m.badge == id | FAULT_BADGE {
-            break Err(format!("hosted-{name} faulted"));
+            if child.answer_peer_fault(&m) {
+                continue;
+            }
+            break Err(format!(
+                "hosted-{name} faulted: {} at {:#x}, address {:#x}",
+                m.info.label() - sys::FAULT_LABEL,
+                m.words[0],
+                m.words[1]
+            ));
         }
         if m.badge == id && m.info.label() == EXIT_LABEL {
             let status = m.words[0] as i64;
@@ -218,6 +251,36 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     // SAFETY: the notification's only other holder, the file service's
     // watch, signals a slot nobody waits on once it is gone.
     unsafe { note.destroy() };
+    result?;
+    if name == "std" && !lockable(&mut work, true)? {
+        return Err(String::from("a file hosted-std had locked is locked after its end"));
+    }
+    Ok(())
+}
+
+/// What the kernel is to say of `hosted-std` started with `fault=<.0>`: the
+/// kind of fault, and its address (for the breakpoint, which the processor
+/// refuses a program, the exception's number).
+const FAULTS: [(&str, sys::Fault, u64); 3] =
+    [("declined", sys::Fault::Page, 0x1_2340), ("inherited", sys::Fault::Page, 0x1_2340), ("breakpoint", sys::Fault::Exception, 13)];
+
+/// Start `hosted-std` so that it makes the fault `(name, kind, address)`,
+/// which is for this program to hear of, whatever handler it set.
+fn faults(parent: &Parent, (name, kind, address): (&str, sys::Fault, u64), id: u64) -> Result<(), String> {
+    let image = image(IMAGES[0].1)?;
+    let options = format!("fault={name}");
+    let prog = Program { mem_bits: 24, options: options.as_bytes(), aspace_bits: 17, ..Program::new(&image, id) };
+    let child = spawn(parent, &prog).map_err(|e| format!("fault={name} did not start: {e:?}"))?;
+    let told = sys::recv(parent.exit, Wait::Until(silica_rt::clock().now() + LIMIT_NS));
+    let result = match told {
+        Ok(m) if m.badge == id | FAULT_BADGE && m.info.label() == sys::FAULT_LABEL + kind as u64 && m.words[1] == address => Ok(()),
+        Ok(m) => Err(format!("fault={name}: told {:#x} {:#x} of {:#x?}", m.badge, m.info.label(), m.words)),
+        Err(e) => {
+            where_stuck(name, &child);
+            Err(format!("fault={name}: told nothing: {e:?}"))
+        }
+    };
+    child.destroy().map_err(|e| format!("fault={name} cannot be destroyed: {e:?}"))?;
     result
 }
 
@@ -239,6 +302,15 @@ fn main(info: &'static ProcessInfo) -> i64 {
     for (id, (name, slot)) in IMAGES.into_iter().enumerate() {
         match run(&parent, &mut root, name, slot, id as u64 + 1, logs[id].as_ref()) {
             Ok(()) => println!("TEST hosted.{name} PASS"),
+            Err(e) => {
+                println!("ERROR: hostedcheck: {e}");
+                failed += 1;
+            }
+        }
+    }
+    for (i, fault) in FAULTS.into_iter().enumerate() {
+        match faults(&parent, fault, (IMAGES.len() + i) as u64 + 1) {
+            Ok(()) => println!("TEST hosted.fault.{} PASS", fault.0),
             Err(e) => {
                 println!("ERROR: hostedcheck: {e}");
                 failed += 1;
