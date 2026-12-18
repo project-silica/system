@@ -55,11 +55,17 @@ pub fn start(info: &'static RootInfo, secret: [u64; 4]) -> Result<Root, &'static
         silica_rt::println!("ERROR: the boot loader found no source of randomness it trusts: random numbers are predictable");
     }
     let descs = &info.untyped[..info.untyped_count as usize];
-    // All of the machine's memory.
+    // All of the machine's memory, adding NUMA node 0 first so early root
+    // allocations stay local to the boot processor's domain (two passes: no
+    // heap exists until `mem::add_source` runs).
     let mut added = 0;
-    for (i, d) in descs.iter().enumerate().filter(|(_, d)| d.kind == KIND_RAM) {
-        mem::add_source(Cap(SLOT_FIRST_UNTYPED + i as u64), d.bits);
-        added += 1;
+    for pass in 0..2 {
+        for (i, d) in descs.iter().enumerate().filter(|(_, d)| d.kind == KIND_RAM) {
+            if (d.numa_node == 0) == (pass == 0) {
+                mem::add_source(Cap(SLOT_FIRST_UNTYPED + i as u64), d.bits);
+                added += 1;
+            }
+        }
     }
     if added == 0 {
         return Err("the kernel handed over no memory");

@@ -359,6 +359,17 @@ pub struct Program<'a> {
     /// consecutive child CapSpace slots starting at `ProcessInfo::sched_more`)
     /// so multi-threaded processes and nested spawners scale across cores.
     pub sched_extra: &'a [Cap],
+    /// Grant `Rights::GRANT` on `slots::SCHED` so a trusted launcher (e.g.
+    /// `sessiond`) can mint attenuated child fair `SchedContext`s without
+    /// holding global `Hw(FLAG_SCHED)`.
+    pub sched_grant: bool,
+    /// Carve a fresh isolated fair `SchedContext` for this child out of the
+    /// child's own `objects` Untyped (Move #3: the child pays for its own
+    /// `SchedContext`, avoiding parent buddy fragmentation), configured from
+    /// `sched.unwrap_or(parent.sched)` via attenuated `sched_fair_mask`.
+    /// Falls back cleanly to sharing `sched.unwrap_or(parent.sched)` if the
+    /// parent's capability lacks `Rights::GRANT`.
+    pub mint_sched: bool,
     /// Its address space isolated against speculative execution
     /// (`libsys::ASPACE_ISOLATED`): for a program that holds secrets. Every
     /// switch into or out of it flushes the processor's predictors.
@@ -404,6 +415,8 @@ impl<'a> Program<'a> {
             options: &[],
             sched: None,
             sched_extra: &[],
+            sched_grant: false,
+            mint_sched: false,
             isolated: false,
             says_serving: None,
             stack_bits: STACK_BITS,
@@ -686,6 +699,7 @@ fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
     let need = size(ObjectType::AddressSpace, prog.aspace_bits)?
         + size(ObjectType::CapSpace, prog.space_bits)?
         + size(ObjectType::Thread, 0)?
+        + if prog.mint_sched { size(ObjectType::SchedContext, 0)? } else { 0 }
         + (1 << prog.stack_bits)
         + (1 << 12)
         + (1 << sys::IPC_BUFFER_BITS)
@@ -1026,7 +1040,11 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     // thread and IPC buffer still to come, in the slots after those: the same
     // Untypeds the child adds as its own memory, as many as it reads.
     let thread_bits = storage(ObjectType::Thread, 0)?;
-    let mut rest = leftover(carve(carve(carve(mark.get(), 12), thread_bits), sys::IPC_BUFFER_BITS), c.objects_bits);
+    let mut after_objs = carve(carve(carve(mark.get(), 12), thread_bits), sys::IPC_BUFFER_BITS);
+    if prog.mint_sched {
+        after_objs = carve(after_objs, storage(ObjectType::SchedContext, 0)?);
+    }
+    let mut rest = leftover(after_objs, c.objects_bits);
     let more = sources.max(1) - 1;
     rest.truncate(silica_rt::UNTYPED_EXTRA_MAX.saturating_sub(more) as usize);
     let extra = rest.len() as u64;
@@ -1114,6 +1132,25 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         configured?;
     }
     sys::cap_move(c.space, slots::IPC_BUFFER.0, tmp)?;
+    // If requested, carve a fresh isolated fair `SchedContext` for this child
+    // out of `c.objects` BEFORE carving leftover Untypeds (`rest`).
+    let parent_sched = prog.sched.unwrap_or(p.sched);
+    let sched_rights = if prog.sched_grant { Rights(Rights::READ.0 | Rights::GRANT.0) } else { Rights::READ };
+    let mut minted_child_sched = false;
+    if prog.mint_sched && sys::retype(c.objects, ObjectType::SchedContext, 0, p.space, own.0, 1).is_ok() {
+        if sys::sched_fair_mask(own, libsys::SCHED_DEFAULT_WEIGHT, 0, parent_sched).is_ok() {
+            // Duplicate (sibling under `c.objects`, not child of `own`) so
+            // deleting our working slot `own` below does not revoke the child's
+            // capability; `child.destroy()` revoking `c.objects` still reclaims it.
+            sys::cap_duplicate(c.space, slots::SCHED.0, own, sched_rights, 0)?;
+            sys::thread_bind(c.thread, own)?;
+            minted_child_sched = true;
+        }
+        // SAFETY: `own` is a working slot carved above; the child holds its
+        // sibling capability under `c.objects` (or minting failed and we drop it).
+        #[allow(unsafe_code)]
+        let _ = unsafe { sys::cap_delete(own) };
+    }
     // The objects are all made: the rest of their block is the child's. Each
     // piece is carved where `leftover` says, aligned to its size; were the
     // kernel's mark past where `carve` reckons, a piece that no longer fits
@@ -1157,14 +1194,15 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     // holds it readable, to bind what it makes and to pass on; its first
     // thread has no time until it is bound, and runs on the context's
     // processor.
-    let sched = prog.sched.unwrap_or(p.sched);
-    sys::cap_derive(c.space, slots::SCHED.0, sched, Rights::READ, 0)?;
-    for (i, &extra_sched) in prog.sched_extra.iter().take(sched_extra_count as usize).enumerate() {
-        if extra_sched != Cap::NONE {
-            sys::cap_derive(c.space, sched_at + i as u64, extra_sched, Rights::READ, 0)?;
+    if !minted_child_sched {
+        sys::cap_derive(c.space, slots::SCHED.0, parent_sched, sched_rights, 0)?;
+        for (i, &extra_sched) in prog.sched_extra.iter().take(sched_extra_count as usize).enumerate() {
+            if extra_sched != Cap::NONE {
+                sys::cap_derive(c.space, sched_at + i as u64, extra_sched, Rights::READ, 0)?;
+            }
         }
+        sys::thread_bind(c.thread, parent_sched)?;
     }
-    sys::thread_bind(c.thread, sched)?;
     let mut installed = 0;
     let result = (|| {
         for (i, g) in grants.iter().enumerate() {
@@ -1535,6 +1573,9 @@ pub enum Placement {
     Fixed(u32),
     /// Wherever its parent chooses.
     Any,
+    /// Co-locate with other services sharing the same group ID on the same
+    /// last-level cache (LLC) domain to keep IPC and shared rings L3-hot.
+    CoLocate(u16),
 }
 
 /// The processor each of `wanted` runs on, on a machine of `cpus`
@@ -1552,28 +1593,46 @@ pub fn place(wanted: &[Placement], cpus: usize) -> Vec<(usize, bool)> {
 /// while keeping processor 0 reserved for fixed placements when `cpus > 1`.
 pub fn place_by_llc(wanted: &[Placement], cpu_llc: &[u16]) -> Vec<(usize, bool)> {
     let cpus = cpu_llc.len();
-    // Build a spread order over 1..cpus that visits one CPU per distinct LLC
-    // domain per pass (falls back to 1..cpus when all CPUs share an LLC).
-    let mut order: Vec<usize> = Vec::new();
+    place_by_topology(wanted, cpu_llc, &silica_rt::alloc::vec![0u8; cpus], &silica_rt::alloc::vec![libsys::root::CPU_KIND_STANDARD; cpus])
+}
+
+/// Full topology-aware placement using LLC domain (`cpu_llc`), NUMA node
+/// (`cpu_numa`), and core performance class (`cpu_kind`):
+/// - Prefers `CPU_KIND_STANDARD` (P-cores) before `CPU_KIND_EFFICIENCY` (E-cores).
+/// - Spreads `Placement::Any` and distinct `Placement::CoLocate` groups across
+///   distinct `(numa, llc)` domains before reusing a domain.
+/// - Places all members of the same `Placement::CoLocate(group)` onto CPUs in
+///   the same LLC domain so data-plane chains share L3 cache.
+pub fn place_by_topology(wanted: &[Placement], cpu_llc: &[u16], cpu_numa: &[u8], cpu_kind: &[u8]) -> Vec<(usize, bool)> {
+    let cpus = cpu_llc.len();
+    // Group CPUs `1..cpus` by `(llc_id, numa_node)`, sorting P-cores first within each bucket.
+    let mut buckets: Vec<(u16, u8, Vec<usize>)> = Vec::new();
     if cpus > 1 {
-        let mut buckets: Vec<(u16, Vec<usize>)> = Vec::new();
         for (cpu, &llc) in cpu_llc.iter().enumerate().skip(1) {
-            if let Some(b) = buckets.iter_mut().find(|(id, _)| *id == llc) {
-                b.1.push(cpu);
+            let numa = cpu_numa.get(cpu).copied().unwrap_or(0);
+            if let Some(b) = buckets.iter_mut().find(|(id, n, _)| *id == llc && *n == numa) {
+                b.2.push(cpu);
             } else {
-                buckets.push((llc, silica_rt::alloc::vec![cpu]));
+                buckets.push((llc, numa, silica_rt::alloc::vec![cpu]));
             }
         }
-        let max_len = buckets.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
-        for round in 0..max_len {
-            for (_, v) in &buckets {
-                if let Some(&cpu) = v.get(round) {
-                    order.push(cpu);
-                }
+        for (_, _, list) in &mut buckets {
+            list.sort_by_key(|&c| (cpu_kind.get(c).copied().unwrap_or(0), c));
+        }
+    }
+    // Build a spread order visiting one CPU per distinct `(llc, numa)` bucket per round,
+    // with P-core buckets ahead of E-core-only buckets.
+    let mut order: Vec<usize> = Vec::new();
+    let max_len = buckets.iter().map(|(_, _, v)| v.len()).max().unwrap_or(0);
+    for round in 0..max_len {
+        for (_, _, v) in &buckets {
+            if let Some(&cpu) = v.get(round) {
+                order.push(cpu);
             }
         }
     }
     let mut next = 0usize;
+    let mut group_bucket: Vec<(u16, usize, usize)> = Vec::new(); // (group, bucket_idx, cursor)
     wanted
         .iter()
         .map(|w| match *w {
@@ -1585,13 +1644,31 @@ pub fn place_by_llc(wanted: &[Placement], cpu_llc: &[u16]) -> Vec<(usize, bool)>
                 next = (next + 1) % order.len();
                 (c, false)
             }
+            Placement::CoLocate(_) if buckets.is_empty() => (0, false),
+            Placement::CoLocate(group) => {
+                if let Some((_, bidx, cur)) = group_bucket.iter_mut().find(|(g, _, _)| *g == group) {
+                    let list = &buckets[*bidx].2;
+                    let c = list[*cur % list.len()];
+                    *cur += 1;
+                    (c, false)
+                } else {
+                    let seed = order[next];
+                    next = (next + 1) % order.len();
+                    let bidx = buckets.iter().position(|(_, _, v)| v.contains(&seed)).unwrap_or(0);
+                    let list = &buckets[bidx].2;
+                    let start = list.iter().position(|&x| x == seed).unwrap_or(0);
+                    group_bucket.push((group, bidx, start + 1));
+                    (seed, false)
+                }
+            }
         })
         .collect()
 }
 
 #[cfg(test)]
 mod placement {
-    use super::{Placement as P, place, place_by_llc};
+    use super::{Placement as P, place, place_by_llc, place_by_topology};
+    use libsys::root::{CPU_KIND_EFFICIENCY, CPU_KIND_STANDARD};
 
     #[test]
     fn named_processors_are_kept_missing_ones_fall_back_and_any_is_spread_past_the_first() {
@@ -1609,5 +1686,30 @@ mod placement {
         let llc = [0, 0, 0, 0, 1, 1, 1, 1];
         let got: crate::Vec<usize> = place_by_llc(&[P::Any, P::Any, P::Any, P::Any], &llc).into_iter().map(|(c, _)| c).collect();
         assert_eq!(got, [1, 4, 2, 5]);
+    }
+
+    #[test]
+    fn colocate_keeps_chain_in_same_llc_and_prefers_p_cores() {
+        let llc = [0, 0, 0, 0, 1, 1, 1, 1];
+        let numa = [0, 0, 0, 0, 1, 1, 1, 1];
+        // CPUs 1, 5 are E-cores; CPUs 2, 3, 4, 6, 7 are P-cores.
+        let kind = [
+            CPU_KIND_STANDARD,
+            CPU_KIND_EFFICIENCY,
+            CPU_KIND_STANDARD,
+            CPU_KIND_STANDARD,
+            CPU_KIND_STANDARD,
+            CPU_KIND_EFFICIENCY,
+            CPU_KIND_STANDARD,
+            CPU_KIND_STANDARD,
+        ];
+        let wanted = [P::CoLocate(1), P::CoLocate(2), P::CoLocate(1), P::CoLocate(2)];
+        let got: crate::Vec<usize> = place_by_topology(&wanted, &llc, &numa, &kind).into_iter().map(|(c, _)| c).collect();
+        // Group 1 lands on LLC 0 P-cores (2, 3); Group 2 lands on LLC 1 P-cores (4, 6).
+        assert_eq!(llc[got[0]], llc[got[2]]);
+        assert_eq!(llc[got[1]], llc[got[3]]);
+        assert_ne!(llc[got[0]], llc[got[1]]);
+        assert_eq!(kind[got[0]], CPU_KIND_STANDARD);
+        assert_eq!(kind[got[1]], CPU_KIND_STANDARD);
     }
 }

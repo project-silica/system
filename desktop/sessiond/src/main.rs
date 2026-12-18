@@ -1367,15 +1367,9 @@ impl SessionService {
         } else {
             Vec::new()
         };
-        let sched_pool: Vec<Cap> = (0..silica_rt::thread::sched_count()).filter_map(silica_rt::thread::sched_cap).collect();
-        let (primary_sched, sched_extra): (Option<Cap>, Vec<Cap>) = if sched_pool.len() > 1 {
-            let pick = (child_id as usize) % sched_pool.len();
-            let primary = sched_pool[pick];
-            let extras = sched_pool.iter().enumerate().filter(|&(i, _)| i != pick).map(|(_, &c)| c).collect();
-            (Some(primary), extras)
-        } else {
-            (sched_pool.first().copied(), Vec::new())
-        };
+        // Mint an isolated per-app fair `SchedContext` from `slots::SCHED[GRANT]`
+        // (with extra per-CPU slots retained as fallback if `GRANT` is absent).
+        let sched_extra: Vec<Cap> = (1..silica_rt::thread::sched_count()).filter_map(silica_rt::thread::sched_cap).collect();
         let mut plan = launch_memory_plan(manifest.memory_bits, has_ui, elf_bytes_for_plan, &displays, mem::available());
         let prep_ref = self.prepared_apps.get(&bundle_id).map(|(p, _, _)| p);
         let raw_slice: &[u8] = fallback_image.as_deref().unwrap_or(&[]);
@@ -1387,8 +1381,9 @@ impl SessionService {
                 stack_bits: plan.stack_bits,
                 grants: &child_grants,
                 events: Some(events.cap()),
-                sched: primary_sched,
+                sched: Some(silica_rt::slots::SCHED),
                 sched_extra: &sched_extra,
+                mint_sched: true,
                 args,
                 options: options.as_bytes(),
                 prepared: prep_ref,
