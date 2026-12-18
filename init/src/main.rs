@@ -622,6 +622,7 @@ impl Manager {
         } else {
             Vec::new()
         };
+        let sched_grant = s.provides == Some("silica.session.Manager");
         let program = Program {
             grants: &grants,
             args,
@@ -630,6 +631,7 @@ impl Manager {
             keep: self.kept[i].as_ref().map(|p| p.cap()),
             sched: Some(self.sched[i].cap()),
             sched_extra: &sched_extra,
+            sched_grant,
             time: Some((self.time.frame(), self.services[i].sets_time)),
             options: &self.options[i],
             mem_bits,
@@ -1951,19 +1953,36 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             })
         })
         .collect();
-    // Where each service runs (its declaration's `cpu=`, or spread across LLC domains).
+    // Where each service runs (its declaration's `cpu=`, or co-located by
+    // data-plane chain and spread across LLC/NUMA/P-core topology).
     let cpus = (root.parent.cpus as usize).min(info.cpu_llc.len());
-    let placed = place(&services, &info.cpu_llc[..cpus]);
-    // Time for each service: one share of the processor it runs on
-    // (processor time is a capability, and the service manager holds
-    // every processor's). A program that makes many threads takes that
-    // one share, not one a thread (the 2026-11-24 audit).
+    let placed = place(&services, info, cpus);
+    // Multi-CPU fair mask for `sessiond` and its isolated per-app contexts:
+    // keep CPU 0 for housekeeping when `cpus >= 3`, and span all CPUs on 1-2 CPU
+    // machines so multi-threaded apps use every available core via work-stealing.
+    let app_cpu_mask: u64 = if cpus >= 3 { ((1u64 << cpus.min(63)) - 1) & !1u64 } else { (1u64 << cpus.min(63)) - 1 };
+    // Time for each service: latency-critical audio/compositor services get
+    // CBS deadline reservations on >= 3-CPU machines (falling back cleanly to
+    // fair weight on overload or 1-2 CPU machines); `sessiond` gets a
+    // multi-CPU fair context with `GRANT` to mint isolated per-app contexts.
     let sched = services
         .iter()
         .zip(&placed)
         .map(|(s, &cpu)| {
             let g = Object::new(ObjectType::SchedContext, 0).unwrap_or_else(|_| fail!("no memory for {}'s scheduling context", s.name));
-            if let Err(e) = sys::sched_fair(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, cpu, sys::Cap(libsys::root::SLOT_SCHED)) {
+            let sched_auth = sys::Cap(libsys::root::SLOT_SCHED);
+            let configured = if s.provides == Some("silica.session.Manager") {
+                sys::sched_fair_mask(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, app_cpu_mask, sched_auth)
+            } else if cpus >= 3 && s.name == "audiod" {
+                sys::sched_deadline(g.cap(), 1_000_000, 5_000_000, cpu, sched_auth)
+                    .or_else(|_| sys::sched_fair(g.cap(), 2 * libsys::SCHED_DEFAULT_WEIGHT, cpu, sched_auth))
+            } else if cpus >= 3 && s.name == "compositor" {
+                sys::sched_deadline(g.cap(), 8_000_000, 16_000_000, cpu, sched_auth)
+                    .or_else(|_| sys::sched_fair(g.cap(), 2 * libsys::SCHED_DEFAULT_WEIGHT, cpu, sched_auth))
+            } else {
+                sys::sched_fair(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, cpu, sched_auth)
+            };
+            if let Err(e) = configured {
                 fail!("cannot give {} a share of processor {cpu}: {e:?}", s.name);
             }
             g
@@ -2445,18 +2464,22 @@ impl core::fmt::Display for Hex<'_> {
 }
 
 /// The processor each of `services` runs on (`cpu=`, manifest.rs;
-/// `silica_proc::place`), saying so of one declared for a processor this
-/// machine does not have, which runs on processor 0.
-fn place(services: &[Service], cpu_llc: &[u16]) -> Vec<usize> {
-    let cpus = cpu_llc.len();
+/// `silica_proc::place_by_topology`), co-locating tightly coupled data-plane
+/// chains onto shared LLC domains and preferring P-cores.
+fn place(services: &[Service], info: &RootInfo, cpus: usize) -> Vec<usize> {
     let wanted: Vec<silica_proc::Placement> = services
         .iter()
         .map(|s| match s.cpu {
             Cpu::Fixed(n) => silica_proc::Placement::Fixed(n),
-            Cpu::Any => silica_proc::Placement::Any,
+            Cpu::Any => match s.name {
+                "virtio-net" | "e1000e" | "i225" | "netd" => silica_proc::Placement::CoLocate(1),
+                "nvme" | "virtio-blk" | "ahci" | "partitions" | "fsd" => silica_proc::Placement::CoLocate(2),
+                "virtio-gpu" | "compositor" => silica_proc::Placement::CoLocate(3),
+                _ => silica_proc::Placement::Any,
+            },
         })
         .collect();
-    let placed = silica_proc::place_by_llc(&wanted, cpu_llc);
+    let placed = silica_proc::place_by_topology(&wanted, &info.cpu_llc[..cpus], &info.cpu_numa[..cpus], &info.cpu_kind[..cpus]);
     for (s, (_, missing)) in services.iter().zip(&placed) {
         if *missing {
             println!("init: {} is declared for a processor this machine does not have ({cpus}); it runs on processor 0", s.name);
