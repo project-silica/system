@@ -376,6 +376,21 @@ fn threads_and_memory() {
     check("and it can start others then", thread::Builder::new().spawn(|| 7).is_ok_and(|t| t.join().is_ok_and(|v| v == 7)));
 }
 
+/// A thread gets the stack it asks for, whatever the size. 2 MiB, the size the
+/// C library's thread attributes start out with, was taken for "no size asked"
+/// and given the 512 KiB of a thread that names none.
+fn asked_for_stack() {
+    fn down(n: usize) -> usize {
+        let mut frame = [0u8; 16 << 10];
+        frame[n % frame.len()] = n as u8;
+        let frame = std::hint::black_box(&mut frame);
+        if n == 0 { frame[0] as usize } else { down(n - 1) + frame[n % frame.len()] as usize }
+    }
+    // 96 frames of 16 KiB: 1.5 MiB of the 2 MiB.
+    let t = thread::Builder::new().stack_size(2 << 20).spawn(|| down(96));
+    check("a thread that asks for 2 MiB of stack has it", t.is_ok_and(|t| t.join().is_ok()));
+}
+
 fn main() {
     if std::env::var("mode").as_deref() == Ok("net") {
         run_phase3_net_mode();
@@ -545,6 +560,7 @@ fn main() {
     check("the system time goes forward", std::time::SystemTime::now() > before);
     threads_meet_and_end();
     threads_and_memory();
+    asked_for_stack();
 
     // Phase 2: Real Frame-backed VMA, W^X enforcement, JIT RW->RX, PROT_NONE,
     // MAP_FIXED, partial munmap, MADV_DONTNEED, VA recycling, stack guard reclamation,
