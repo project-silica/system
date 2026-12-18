@@ -159,6 +159,37 @@ pub fn run_vma_jit_and_native_checks(check: fn(&str, bool), rw_file_fd: RawFd) {
     check("outer pages survive partial munmap", unsafe { *mid == 0xA5 && *mid.add(7 * 4096) == 0xA5 });
     check("full munmap releases remaining VMA fragments", unsafe { munmap(base, 16 * 4096) == 0 });
 
+    // 3b. What pages hold under PROT_NONE is theirs still when part of them is
+    // opened again: the frames behind them are split, never refilled.
+    // 2 MiB, the largest frame there is, so that opening one page splits it.
+    const SPAN: usize = 2 << 20;
+    // SAFETY: maps 2 MiB of its own RW, changes its protection, reads it, unmaps it.
+    let held = unsafe { mmap(core::ptr::null_mut(), SPAN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
+    check("mmap(RW, 2 MiB) for PROT_NONE contents", held != MAP_FAILED);
+    let held = held as *mut u8;
+    let pattern = |i: usize| (i % 251) as u8 ^ 0x3C;
+    unsafe {
+        for i in 0..SPAN {
+            *held.add(i) = pattern(i);
+        }
+    }
+    check("mprotect(PROT_NONE) of all of it, then READ of all of it", unsafe {
+        mprotect(held as *mut _, SPAN, PROT_NONE) == 0 && mprotect(held as *mut _, SPAN, PROT_READ | PROT_WRITE) == 0
+    });
+    check("pages under PROT_NONE keep their contents when opened again", unsafe { (0..SPAN).all(|i| *held.add(i) == pattern(i)) });
+    check("mprotect(PROT_NONE) of all of it, then READ of its first page and of the rest", unsafe {
+        mprotect(held as *mut _, SPAN, PROT_NONE) == 0
+            && mprotect(held as *mut _, 4096, PROT_READ) == 0
+            && mprotect(held.add(4096) as *mut _, SPAN - 4096, PROT_READ) == 0
+    });
+    let changed = |i: usize| unsafe { *held.add(i) != pattern(i) };
+    let lost = (0..SPAN).filter(|&i| changed(i)).count();
+    if let (Some(first), Some(last)) = ((0..SPAN).find(|&i| changed(i)), (0..SPAN).rfind(|&i| changed(i))) {
+        println!("hosted-std: {lost} bytes under PROT_NONE changed, from {first:#x} to {last:#x}");
+    }
+    check("pages under PROT_NONE keep their contents when part of them is opened again", lost == 0);
+    check("munmap of the PROT_NONE test pages", unsafe { munmap(held as *mut _, SPAN) == 0 });
+
     // 4. VA recycling: 128 consecutive 64 KiB mmap/munmap cycles reuse VA addresses cleanly.
     let mut first_va = 0usize;
     let mut reused_va = false;
