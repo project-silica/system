@@ -860,7 +860,7 @@ impl Source for System {
     fn map(&mut self, at: usize, bits: u8) -> Option<crate::mem::Object> {
         use crate::sys;
         let frame = crate::mem::Object::new(sys::ObjectType::Frame, bits).ok()?;
-        if sys::map(crate::slots::ASPACE, frame.cap(), at, sys::Rights(sys::Rights::READ.0 | sys::Rights::WRITE.0)).is_err() {
+        if crate::mem::map_growing(frame.cap(), at, sys::Rights(sys::Rights::READ.0 | sys::Rights::WRITE.0)).is_err() {
             // SAFETY: never mapped; nothing uses it.
             unsafe { frame.destroy() };
             return None;

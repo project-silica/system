@@ -36,7 +36,7 @@ struct Kernel;
 
 impl blocks::Ops for Kernel {
     fn carve(&mut self, parent: u64, bits: u8) -> Result<u64, Error> {
-        let slot = free_slot().ok_or(Error::NoMemory)?;
+        let slot = crate::ipc::take_free_slot().ok_or(Error::NoMemory)?;
         sys::retype(Cap(parent), ObjectType::Untyped, bits, slots::SPACE, slot, 1).inspect_err(|_| release_slot(slot))?;
         Ok(slot)
     }
@@ -50,7 +50,7 @@ impl blocks::Ops for Kernel {
 
     fn table(&mut self, block: u64, bits: u8) -> Option<blocks::Table> {
         let bytes = 1usize << bits;
-        let frame = free_slot()?;
+        let frame = crate::ipc::take_free_slot()?;
         let mapped = sys::retype(Cap(block), ObjectType::Frame, bits, slots::SPACE, frame, 1)
             .ok()
             .and_then(|()| reserve(bytes, bytes.min(1 << sys::LARGE_BITS)))
@@ -110,7 +110,13 @@ pub fn add_source(untyped: Cap, bits: u8) {
 
 /// An empty Untyped of `2^bits` bytes, or `NoMemory`.
 pub fn alloc(bits: u8) -> Result<Cap, Error> {
-    let r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
+    if crate::ipc::slots_low() {
+        crate::ipc::try_grow_cspace(true);
+    }
+    let mut r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
+    if matches!(r, Err(Error::NoMemory)) && crate::ipc::try_grow_cspace(true) {
+        r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
+    }
     watch();
     r
 }
@@ -285,6 +291,62 @@ impl Object {
     }
 }
 
+/// Grow this process's `AddressSpace` page-table pool on demand by donating
+/// a 64 KiB RAM `Frame` (`+15` page-table pages) via `Syscall::Grow`.
+pub fn grow_aspace() -> Result<(), Error> {
+    const CHUNK_BITS: u8 = 16; // 64 KiB = 1 header page + 15 page-table pages
+    let obj = Object::new(ObjectType::Frame, CHUNK_BITS)?;
+    let slot = obj.cap();
+    match sys::grow(slots::ASPACE, slot) {
+        Ok(()) => {
+            // `Grow` consumed `slot` into the AddressSpace; keep the backing
+            // Untyped block alive for the lifetime of this process.
+            release_slot(slot.0);
+            let _ = obj;
+            Ok(())
+        }
+        Err(e) => {
+            // SAFETY: `Grow` failed, so `obj` was not attached anywhere.
+            #[allow(unsafe_code)]
+            unsafe {
+                obj.destroy()
+            };
+            Err(e)
+        }
+    }
+}
+
+/// Map `frame` at `at` in `slots::ASPACE`, automatically growing the
+/// address space's page-table pool via [`grow_aspace`] on `Error::NoMemory`.
+pub fn map_growing(frame: Cap, at: usize, rights: sys::Rights) -> Result<(), Error> {
+    match sys::map(slots::ASPACE, frame, at, rights) {
+        Err(Error::NoMemory) => {
+            grow_aspace()?;
+            sys::map(slots::ASPACE, frame, at, rights)
+        }
+        r => r,
+    }
+}
+
+/// Atomically update PTE permissions for `[at, at + len)` in `slots::ASPACE`,
+/// automatically growing the page-table pool if splitting a large leaf needs
+/// a new table page (`Error::NoMemory`).
+///
+/// # Safety
+/// Same as [`sys::protect`].
+#[allow(unsafe_code)]
+pub unsafe fn protect_growing(at: usize, len: usize, rights: sys::Rights) -> Result<(), Error> {
+    // SAFETY: caller's contract matches `sys::protect`.
+    match unsafe { sys::protect(slots::ASPACE, at, len, rights) } {
+        Err(Error::NoMemory) => {
+            grow_aspace()?;
+            // SAFETY: as above.
+            unsafe { sys::protect(slots::ASPACE, at, len, rights) }
+        }
+        r => r,
+    }
+}
+
 /// Where this program's own mappings go: 64 GiB to 512 GiB (448 GiB, below
 /// the lowest 2^39 IOMMU address limit so drivers can hand the same addresses
 /// to devices). Backed by a coalescing free-list interval allocator so callers
@@ -328,7 +390,7 @@ pub fn map_peer(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Erro
     let size = 1u64.checked_shl(bits as u32).ok_or(Error::BadArg)?;
     let align = size.min(1 << sys::LARGE_BITS);
     let start = PEER_POOL.with(|p| p.alloc(size, align)).ok_or(Error::NoMemory)?;
-    if let Err(e) = sys::map(slots::ASPACE, frame, start as usize, rights) {
+    if let Err(e) = map_growing(frame, start as usize, rights) {
         PEER_POOL.with(|p| p.free(start, size));
         return Err(e);
     }
@@ -375,7 +437,7 @@ impl Lent {
         let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
         let align = (size as u64).min(1 << sys::LARGE_BITS);
         let at = PEER_POOL.with(|p| p.alloc(size as u64, align)).ok_or(Error::NoMemory)? as usize;
-        if let Err(e) = sys::map(slots::ASPACE, frame, at, rights) {
+        if let Err(e) = map_growing(frame, at, rights) {
             PEER_POOL.with(|p| p.free(at as u64, size as u64));
             return Err(e);
         }

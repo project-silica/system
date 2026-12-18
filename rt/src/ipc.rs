@@ -10,14 +10,22 @@
 use crate::lock::Lock;
 use crate::slots;
 use crate::sys::{self, Cap, Error, IpcBuffer, MsgInfo, Pass, Wait};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, ReplyBuf, Transport, TransportError};
 
 /// Slots the allocator manages: one bit each, set while the slot is free.
 /// Zero-initialized so the bitmap sits in `.bss` (0 bytes in the ELF image).
-/// A CapSpace larger than this has its further slots left to the program.
-const MANAGED: usize = 16384;
+/// Raised to 32768 slots (4 KiB `.bss`) so `CapSpace` growth via `Syscall::Grow`
+/// supports multi-process browser workloads with thousands of FDs and buffers.
+const MANAGED: usize = 32768;
 static FREE: [AtomicU64; MANAGED / 64] = [const { AtomicU64::new(0) }; MANAGED / 64];
+/// Current upper bound of valid CapSpace indices (grows on demand via `Syscall::Grow`).
+static CAPSPACE_LIMIT: AtomicU64 = AtomicU64::new(0);
+static GROWING: AtomicBool = AtomicBool::new(false);
+/// Two scratch slots reserved at init so `grow_cspace()` always has slots to
+/// carve a new chunk even when every normal slot is exhausted.
+static GROW_SCRATCH_UT: AtomicU64 = AtomicU64::new(0);
+static GROW_SCRATCH_FR: AtomicU64 = AtomicU64::new(0);
 /// Count of IPC receive-slot entries across all threads that are currently `0`
 /// because `free_slot()` returned `None` during transient CapSpace exhaustion.
 /// Fast path checks this single atomic and skips scanning `IpcBuffer` when `0`.
@@ -57,16 +65,20 @@ fn refill_accept(buf: &IpcBuffer) {
 /// (`thread`).
 pub(crate) fn init(buffer: u64, first_free: u64, slots: u64) {
     crate::thread::start_main(buffer);
-    for s in first_free..slots.min(MANAGED as u64) {
+    CAPSPACE_LIMIT.store(slots, Ordering::Relaxed);
+    let mut start = first_free;
+    if start + 2 < slots {
+        GROW_SCRATCH_UT.store(start, Ordering::Relaxed);
+        GROW_SCRATCH_FR.store(start + 1, Ordering::Relaxed);
+        start += 2;
+    }
+    for s in start..slots.min(MANAGED as u64) {
         release_slot(s);
     }
     crate::thread::accept_all(&self::buffer());
 }
 
-/// A slot of this program's CapSpace that nothing uses, now reserved for
-/// the caller, or `None` when the CapSpace is full. Give it back with
-/// [`release_slot`], or by dropping the [`Handle`] of the capability put in it.
-pub fn free_slot() -> Option<u64> {
+pub(crate) fn take_free_slot() -> Option<u64> {
     for (i, word) in FREE.iter().enumerate() {
         let mut w = word.load(Ordering::Relaxed);
         while w != 0 {
@@ -76,6 +88,110 @@ pub fn free_slot() -> Option<u64> {
                 Err(now) => w = now,
             }
         }
+    }
+    None
+}
+
+/// True when fewer than 32 free CapSpace slots remain and `slots::SPACE` can
+/// still grow. Checked by `mem::alloc` BEFORE locking `mem::TREE` so `carve()`
+/// never re-enters `TREE` via `try_grow_cspace()`.
+pub(crate) fn slots_low() -> bool {
+    let cur = CAPSPACE_LIMIT.load(Ordering::Relaxed);
+    if cur == 0 || cur >= MANAGED as u64 {
+        return false;
+    }
+    let mut n = 0u32;
+    for word in FREE.iter() {
+        n += word.load(Ordering::Relaxed).count_ones();
+        if n >= 32 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Expand `slots::SPACE` on demand via `Syscall::Grow`.
+/// MUST NOT be called while holding `mem::TREE`.
+pub(crate) fn try_grow_cspace(proactive: bool) -> bool {
+    if GROWING.swap(true, Ordering::Acquire) {
+        return false;
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GROWING.store(false, Ordering::Release);
+        }
+    }
+    let _reset = Reset;
+    let cur = CAPSPACE_LIMIT.load(Ordering::Acquire);
+    if cur == 0 || cur >= MANAGED as u64 {
+        return false;
+    }
+    // Check if another thread already freed/grew slots before we took the lock.
+    if !proactive && FREE.iter().any(|w| w.load(Ordering::Relaxed) != 0) {
+        return true;
+    }
+    let s_ut = GROW_SCRATCH_UT.swap(0, Ordering::AcqRel);
+    let s_fr = GROW_SCRATCH_FR.swap(0, Ordering::AcqRel);
+    if s_ut != 0 {
+        release_slot(s_ut);
+    }
+    if s_fr != 0 {
+        release_slot(s_fr);
+    }
+    // Prefer a 64 KiB chunk (1023 slots); fall back to 4 KiB (63 slots) under
+    // tight memory budgets so small sandboxes can still expand cleanly.
+    let mut grown = false;
+    for bits in [16u8, 12u8] {
+        let chunk_slots = (1u64 << (bits - 6)) - 1;
+        match crate::mem::Object::new(sys::ObjectType::Frame, bits) {
+            Ok(obj) => {
+                let fslot = obj.cap();
+                match sys::grow(slots::SPACE, fslot) {
+                    Ok(()) => {
+                        release_slot(fslot.0);
+                        let _ = obj;
+                        let end = (cur + chunk_slots).min(MANAGED as u64);
+                        CAPSPACE_LIMIT.store(end, Ordering::Release);
+                        for s in cur..end {
+                            release_slot(s);
+                        }
+                        grown = true;
+                        break;
+                    }
+                    Err(_) => {
+                        // SAFETY: `Grow` failed so `obj` is unused.
+                        #[allow(unsafe_code)]
+                        unsafe {
+                            obj.destroy()
+                        };
+                        break;
+                    }
+                }
+            }
+            Err(Error::NoMemory) => continue,
+            Err(_) => break,
+        }
+    }
+    // Replenish the 2 scratch slots for the next growth cycle.
+    if let Some(a) = take_free_slot() {
+        GROW_SCRATCH_UT.store(a, Ordering::Release);
+    }
+    if let Some(b) = take_free_slot() {
+        GROW_SCRATCH_FR.store(b, Ordering::Release);
+    }
+    grown
+}
+
+/// A slot of this program's CapSpace that nothing uses, now reserved for
+/// the caller, or `None` when the CapSpace is full. Give it back with
+/// [`release_slot`], or by dropping the [`Handle`] of the capability put in it.
+pub fn free_slot() -> Option<u64> {
+    if let Some(s) = take_free_slot() {
+        return Some(s);
+    }
+    if try_grow_cspace(false) {
+        return take_free_slot();
     }
     None
 }
