@@ -144,6 +144,7 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
         ipv6: ndp::Ipv6State::new(Mac::ZERO, now),
         neighbors6: ndp::NeighborCache::new(),
         held6: [const { None }; HELD],
+        held6_mask: 0,
         dhcpv6_xid: [
             (silica_rt::random::u64() & 0xFF) as u8,
             ((silica_rt::random::u64() >> 8) & 0xFF) as u8,
@@ -156,6 +157,7 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
         neighbours: Neighbours::new(),
         defended: 0,
         held: [const { None }; HELD],
+        held_mask: 0,
         ip_id: (silica_rt::random::u64() & 0xFFFF) as u16,
         rx_buf: silica_rt::alloc::vec![0u8; BUFFER],
         out: [0; BUFFER],
@@ -502,6 +504,7 @@ struct Stack {
     ipv6: ndp::Ipv6State,
     neighbors6: ndp::NeighborCache,
     held6: [Option<Held6>; HELD],
+    held6_mask: u16,
     dhcpv6_xid: [u8; 3],
     dhcpv6_sent: bool,
     dhcpv6_next: u64,
@@ -513,6 +516,7 @@ struct Stack {
     /// When another host was last told this address is ours (a conflict).
     defended: u64,
     held: [Option<Held>; HELD],
+    held_mask: u16,
     ip_id: u16,
     /// Scratch buffer for received frames copied out of shared DMA memory.
     rx_buf: Vec<u8>,
@@ -791,15 +795,18 @@ impl Stack {
             self.ask_time(now);
         }
         // Drain caller-lent holder-paid UDP TX rings (loopback works even offline).
-        let (ipv6_ll, ipv6_global) = if self.nic.is_some() { (Some(self.ipv6.link_local), self.ipv6.global) } else { (None, None) };
-        let udp_tx = self.udp_dns.pump_udp_tx(self.lease.as_ref(), ipv6_ll, ipv6_global, 16);
-        for d in udp_tx {
-            self.dispatch_udp_tx(d.local, d.local_port, d.dst, d.dst_port, &d.data);
+        if self.udp_dns.has_udp_sockets() {
+            let (ipv6_ll, ipv6_global) = if self.nic.is_some() { (Some(self.ipv6.link_local), self.ipv6.global) } else { (None, None) };
+            let udp_tx = self.udp_dns.pump_udp_tx(self.lease.as_ref(), ipv6_ll, ipv6_global, 64);
+            for d in udp_tx {
+                self.dispatch_udp_tx(d.local, d.local_port, d.dst, d.dst_port, &d.data);
+            }
+            self.udp_dns.flush_udp_rx();
         }
-        if self.nic.is_some() {
+        if self.nic.is_some() && self.udp_dns.has_dns_tcp_work() {
             let local_v4 = self.lease.map(|l| l.address);
             let local_v6 = self.ipv6.global.or(Some(self.ipv6.link_local));
-            let mut ud = core::mem::replace(&mut self.udp_dns, udp_dns::UdpDns::new(ENDPOINT, self.note));
+            let mut ud = core::mem::replace(&mut self.udp_dns, udp_dns::UdpDns::new_empty(ENDPOINT, self.note));
             ud.pump_dns_tcp(now, local_v4, local_v6, self);
             self.udp_dns = ud;
         }
@@ -819,6 +826,7 @@ impl Stack {
             };
         if is_local {
             self.udp_dns.deliver_to_socket(local, local_port, dst, dst_port, data);
+            self.udp_dns.flush_udp_rx();
         } else if self.nic.is_some() {
             match dst {
                 IpAddr::V4(v4) => self.send_udp(v4, local_port, dst_port, data),
@@ -844,11 +852,15 @@ impl Stack {
             if self.dhcpv6_next != 0 {
                 d = d.min(self.dhcpv6_next);
             }
-            for h in self.held.iter().flatten() {
-                d = d.min(h.asked + SECOND).min(h.since + RESOLVE_WAIT);
+            if self.held_mask != 0 {
+                for h in self.held.iter().flatten() {
+                    d = d.min(h.asked + SECOND).min(h.since + RESOLVE_WAIT);
+                }
             }
-            for h in self.held6.iter().flatten() {
-                d = d.min(h.asked + SECOND).min(h.since + RESOLVE_WAIT);
+            if self.held6_mask != 0 {
+                for h in self.held6.iter().flatten() {
+                    d = d.min(h.asked + SECOND).min(h.since + RESOLVE_WAIT);
+                }
             }
             d = d.min(self.neighbours.refresh_at());
             if let Some(p) = &self.probe {
@@ -868,17 +880,20 @@ impl Stack {
     }
 
     fn timers(&mut self, now: u64) {
-        for k in 0..HELD {
-            let Some(h) = &self.held[k] else { continue };
-            if now >= h.since + RESOLVE_WAIT {
-                println!("netd: {} does not answer ARP; what was for it is dropped", h.hop);
-                self.held[k] = None;
-                self.dropped.unresolved += 1;
-            } else if now >= h.asked + SECOND {
-                let hop = h.hop;
-                self.ask(hop);
-                if let Some(h) = self.held[k].as_mut() {
-                    h.asked = now;
+        if self.held_mask != 0 {
+            for k in 0..HELD {
+                let Some(h) = &self.held[k] else { continue };
+                if now >= h.since + RESOLVE_WAIT {
+                    println!("netd: {} does not answer ARP; what was for it is dropped", h.hop);
+                    self.held[k] = None;
+                    self.held_mask &= !(1u16 << k);
+                    self.dropped.unresolved += 1;
+                } else if now >= h.asked + SECOND {
+                    let hop = h.hop;
+                    self.ask(hop);
+                    if let Some(h) = self.held[k].as_mut() {
+                        h.asked = now;
+                    }
                 }
             }
         }
@@ -902,16 +917,19 @@ impl Stack {
             self.dhcpv6_next = 0;
             self.send_dhcpv6_solicit();
         }
-        for k in 0..HELD {
-            let Some(h) = &self.held6[k] else { continue };
-            if now >= h.since + RESOLVE_WAIT {
-                self.held6[k] = None;
-                self.dropped.unresolved += 1;
-            } else if now >= h.asked + SECOND {
-                let hop = h.hop;
-                self.send_ns(hop);
-                if let Some(h) = self.held6[k].as_mut() {
-                    h.asked = now;
+        if self.held6_mask != 0 {
+            for k in 0..HELD {
+                let Some(h) = &self.held6[k] else { continue };
+                if now >= h.since + RESOLVE_WAIT {
+                    self.held6[k] = None;
+                    self.held6_mask &= !(1u16 << k);
+                    self.dropped.unresolved += 1;
+                } else if now >= h.asked + SECOND {
+                    let hop = h.hop;
+                    self.send_ns(hop);
+                    if let Some(h) = self.held6[k].as_mut() {
+                        h.asked = now;
+                    }
                 }
             }
         }
@@ -1278,6 +1296,7 @@ impl Stack {
                     self.dropped.unresolved += 1;
                 }
                 self.held[k] = Some(Held { hop, since: now, asked: now, len, packet });
+                self.held_mask |= 1u16 << k;
                 self.ask(hop);
             }
         }
@@ -1504,6 +1523,7 @@ impl Stack {
                     self.dropped.unresolved += 1;
                 }
                 self.held6[k] = Some(Held6 { hop, since: now, asked: now, len, packet });
+                self.held6_mask |= 1u16 << k;
                 self.send_ns(hop);
             }
         }
@@ -1542,10 +1562,14 @@ impl Stack {
     }
 
     fn learned6(&mut self, ip: Ipv6, mac: Mac) {
+        if self.held6_mask == 0 {
+            return;
+        }
         for k in 0..HELD {
             if self.held6[k].as_ref().is_some_and(|h| h.hop == ip)
                 && let Some(h) = self.held6[k].take()
             {
+                self.held6_mask &= !(1u16 << k);
                 self.frame_out_v6(mac, &h.packet[..h.len]);
             }
         }
@@ -1557,11 +1581,14 @@ impl Stack {
 
     /// `ip` was learned to be at `mac`: what waited for it goes.
     fn learned(&mut self, ip: Ipv4, mac: Mac) {
-        for k in 0..HELD {
-            if self.held[k].as_ref().is_some_and(|h| h.hop == ip)
-                && let Some(h) = self.held[k].take()
-            {
-                self.frame_out(mac, &h.packet[..h.len]);
+        if self.held_mask != 0 {
+            for k in 0..HELD {
+                if self.held[k].as_ref().is_some_and(|h| h.hop == ip)
+                    && let Some(h) = self.held[k].take()
+                {
+                    self.held_mask &= !(1u16 << k);
+                    self.frame_out(mac, &h.packet[..h.len]);
+                }
             }
         }
         // Any kept connections waiting for this hop's Ethernet address can be
@@ -1872,6 +1899,24 @@ impl Stack {
                     self.dhcpv6_next = now;
                 }
             }
+            icmpv6::Message::PacketTooBig { mtu, quoted } => {
+                let Some(q) = icmpv6::parse_quoted_v6(quoted) else { return };
+                if !self.ipv6.is_mine(q.src) {
+                    return;
+                }
+                let mtu16 = mtu.clamp(1280, u32::from(u16::MAX)) as u16;
+                match q.proto {
+                    ipv6::TCP => {
+                        if let Some(t) = self.tcp.as_mut() {
+                            t.path_mtu(IpAddr::V6(q.src), q.src_port, IpAddr::V6(q.dst), q.dst_port, mtu16, q.tcp_seq);
+                        }
+                    }
+                    ipv6::UDP => {
+                        self.udp_dns.on_udp_pmtu(IpAddr::V6(q.src), q.src_port, mtu16);
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -1899,12 +1944,15 @@ impl Stack {
                 }
             }
             icmp::UNREACHABLE => {
-                // A router says a segment was too large for the path: the
-                // connection it quotes cuts smaller, if it is ours and the
-                // segment is one in flight (`Connection::path_mtu`).
-                let (Some((mtu, q)), Some(l), Some(t)) = (icmp::too_big(m), self.lease, self.tcp.as_mut()) else { return };
-                if q.src == l.address {
+                let Some(l) = self.lease else { return };
+                if let (Some((mtu, q)), Some(t)) = (icmp::too_big(m), self.tcp.as_mut())
+                    && q.src == l.address
+                {
                     t.path_mtu(IpAddr::V4(q.src), q.src_port, IpAddr::V4(q.dst), q.dst_port, mtu, q.seq);
+                } else if let Some((mtu, q)) = icmp::too_big_udp(m)
+                    && q.src == l.address
+                {
+                    self.udp_dns.on_udp_pmtu(IpAddr::V4(q.src), q.src_port, mtu);
                 }
             }
             _ => {}
@@ -2283,6 +2331,14 @@ impl udp_proto::Server<Handle> for Stack {
 
     fn get_options(&mut self) -> Result<udp_proto::GetOptionsReply, udp_proto::Error> {
         self.udp_dns.udp_get_options(self.caller)
+    }
+
+    fn set_gso(&mut self, segment_size: u16) -> Result<udp_proto::SetGsoReply, udp_proto::Error> {
+        self.udp_dns.udp_set_gso(self.caller, segment_size)
+    }
+
+    fn path_mtu(&mut self) -> Result<udp_proto::PathMtuReply, udp_proto::Error> {
+        self.udp_dns.udp_path_mtu(self.caller)
     }
 }
 

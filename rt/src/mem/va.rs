@@ -9,7 +9,7 @@ const PAGE: u64 = 4096;
 
 /// Maximum disjoint free intervals tracked before dropping the highest
 /// fragment; coalescing keeps the active count small in practice.
-const MAX_FREE: usize = 128;
+const MAX_FREE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Interval {
@@ -22,22 +22,25 @@ impl Interval {
 }
 
 /// Coalescing first-fit free-list interval allocator over `[base, end)`.
+/// Zero-initialized so static pools live strictly in `.bss` (`0` bytes in `.data`),
+/// and non-generic so all pools share one compiled copy of `alloc`/`free`/`insert`.
 pub(crate) struct VaPool {
-    base: u64,
-    end: u64,
     bump: u64,
     free: [Interval; MAX_FREE],
     nfree: usize,
 }
 
 impl VaPool {
-    pub(crate) const fn new(base: u64, end: u64) -> Self {
-        Self { base, end, bump: base, free: [Interval::EMPTY; MAX_FREE], nfree: 0 }
+    pub(crate) const fn new() -> Self {
+        Self { bump: 0, free: [Interval::EMPTY; MAX_FREE], nfree: 0 }
     }
 
     /// Reserve `bytes` aligned to `align` (a power of two, clamped to >= 4 KiB).
     #[inline(never)]
-    pub(crate) fn alloc(&mut self, bytes: u64, align: u64) -> Option<u64> {
+    pub(crate) fn alloc(&mut self, base: u64, end: u64, bytes: u64, align: u64) -> Option<u64> {
+        if self.bump == 0 {
+            self.bump = base;
+        }
         let size = bytes.max(PAGE).checked_add(PAGE - 1)? & !(PAGE - 1);
         let align = align.max(PAGE);
         if !align.is_power_of_two() {
@@ -60,7 +63,7 @@ impl VaPool {
 
         let aligned = self.bump.checked_add(mask)? & !mask;
         let alloc_end = aligned.checked_add(size)?;
-        if alloc_end > self.end {
+        if alloc_end > end {
             return None;
         }
         let old = self.bump;
@@ -72,7 +75,7 @@ impl VaPool {
     /// Return `[addr, addr + bytes)` back to the pool, coalescing with
     /// adjacent free intervals and retracting `bump` when the tail frees.
     #[inline(never)]
-    pub(crate) fn free(&mut self, addr: u64, bytes: u64) {
+    pub(crate) fn free(&mut self, base: u64, addr: u64, bytes: u64) {
         if bytes == 0 {
             return;
         }
@@ -83,7 +86,7 @@ impl VaPool {
         let Some(end) = start.checked_add(size) else {
             return;
         };
-        if start < self.base || end > self.bump {
+        if start < base || end > self.bump {
             return;
         }
         self.insert(start, end);
@@ -136,72 +139,76 @@ mod tests {
 
     #[test]
     fn disjoint_insert_before_multiple_free_intervals_preserves_all() {
-        let mut p = VaPool::new(0x1000_0000, 0x1010_0000);
-        let a = p.alloc(0x1000, 0x1000).unwrap();
-        let _b = p.alloc(0x1000, 0x1000).unwrap();
-        let c = p.alloc(0x1000, 0x1000).unwrap();
-        let _d = p.alloc(0x1000, 0x1000).unwrap();
-        let e = p.alloc(0x1000, 0x1000).unwrap();
-        let _f = p.alloc(0x1000, 0x1000).unwrap();
+        let mut p = VaPool::new();
+        let (b0, e0) = (0x1000_0000, 0x1010_0000);
+        let a = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
+        let _b = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
+        let c = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
+        let _d = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
+        let e = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
+        let _f = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
         // Free c and e first (nfree = 2), then insert disjoint a BEFORE both.
-        p.free(c, 0x1000);
-        p.free(e, 0x1000);
-        p.free(a, 0x1000);
+        p.free(b0, c, 0x1000);
+        p.free(b0, e, 0x1000);
+        p.free(b0, a, 0x1000);
         assert_eq!(p.nfree, 3);
         assert_eq!(p.free[0], Interval { start: a, end: a + 0x1000 });
         assert_eq!(p.free[1], Interval { start: c, end: c + 0x1000 });
         assert_eq!(p.free[2], Interval { start: e, end: e + 0x1000 });
         // Re-allocating must return 3 distinct addresses: a, c, e.
-        let r1 = p.alloc(0x1000, 0x1000).unwrap();
-        let r2 = p.alloc(0x1000, 0x1000).unwrap();
-        let r3 = p.alloc(0x1000, 0x1000).unwrap();
+        let r1 = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
+        let r2 = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
+        let r3 = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
         assert_eq!((r1, r2, r3), (a, c, e));
     }
 
     #[test]
     fn coalesces_adjacent_frees_and_reuses_at_different_sizes() {
-        let mut p = VaPool::new(0x1000_0000, 0x1010_0000); // 1 MiB
-        let a = p.alloc(0x40000, 0x1000).unwrap();
-        let b = p.alloc(0x40000, 0x1000).unwrap();
-        let c = p.alloc(0x40000, 0x1000).unwrap();
-        let d = p.alloc(0x40000, 0x1000).unwrap();
-        assert!(p.alloc(0x1000, 0x1000).is_none(), "pool exhausted");
+        let mut p = VaPool::new();
+        let (b0, e0) = (0x1000_0000, 0x1010_0000); // 1 MiB
+        let a = p.alloc(b0, e0, 0x40000, 0x1000).unwrap();
+        let b = p.alloc(b0, e0, 0x40000, 0x1000).unwrap();
+        let c = p.alloc(b0, e0, 0x40000, 0x1000).unwrap();
+        let d = p.alloc(b0, e0, 0x40000, 0x1000).unwrap();
+        assert!(p.alloc(b0, e0, 0x1000, 0x1000).is_none(), "pool exhausted");
 
-        p.free(c, 0x40000);
-        p.free(b, 0x40000);
-        let big = p.alloc(0x80000, 0x1000).expect("coalesced 512 KiB range");
+        p.free(b0, c, 0x40000);
+        p.free(b0, b, 0x40000);
+        let big = p.alloc(b0, e0, 0x80000, 0x1000).expect("coalesced 512 KiB range");
         assert_eq!(big, b);
 
-        p.free(a, 0x40000);
-        p.free(big, 0x80000);
-        p.free(d, 0x40000);
+        p.free(b0, a, 0x40000);
+        p.free(b0, big, 0x80000);
+        p.free(b0, d, 0x40000);
         assert_eq!(p.nfree, 0);
         assert_eq!(p.bump, 0x1000_0000);
-        let full = p.alloc(0x100000, 0x100000).expect("full 1 MiB re-alloc");
+        let full = p.alloc(b0, e0, 0x100000, 0x100000).expect("full 1 MiB re-alloc");
         assert_eq!(full, 0x1000_0000);
     }
 
     #[test]
     fn preserves_alignment_padding_for_smaller_allocations() {
-        let mut p = VaPool::new(0x1000_0000, 0x1040_0000);
-        let a = p.alloc(0x1000, 0x1000).unwrap();
+        let mut p = VaPool::new();
+        let (b0, e0) = (0x1000_0000, 0x1040_0000);
+        let a = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
         assert_eq!(a, 0x1000_0000);
-        let b = p.alloc(0x20_0000, 0x20_0000).unwrap();
+        let b = p.alloc(b0, e0, 0x20_0000, 0x20_0000).unwrap();
         assert_eq!(b, 0x1020_0000);
-        let c = p.alloc(0x1000, 0x1000).unwrap();
+        let c = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
         assert_eq!(c, 0x1000_1000);
     }
 
     #[test]
     fn repeated_mixed_size_churn_never_exhausts() {
-        let mut p = VaPool::new(0x80_0000_0000, 0x80_0100_0000); // 16 MiB
+        let mut p = VaPool::new();
+        let (b0, e0) = (0x80_0000_0000, 0x80_0100_0000); // 16 MiB
         for _ in 0..5000 {
-            let x = p.alloc(0x40_0000, 0x20_0000).expect("4 MiB");
-            let y = p.alloc(0x10_0000, 0x1000).expect("1 MiB");
-            let z = p.alloc(0x2000, 0x1000).expect("8 KiB");
-            p.free(y, 0x10_0000);
-            p.free(z, 0x2000);
-            p.free(x, 0x40_0000);
+            let x = p.alloc(b0, e0, 0x40_0000, 0x20_0000).expect("4 MiB");
+            let y = p.alloc(b0, e0, 0x10_0000, 0x1000).expect("1 MiB");
+            let z = p.alloc(b0, e0, 0x2000, 0x1000).expect("8 KiB");
+            p.free(b0, y, 0x10_0000);
+            p.free(b0, z, 0x2000);
+            p.free(b0, x, 0x40_0000);
         }
         assert_eq!(p.bump, 0x80_0000_0000);
         assert_eq!(p.nfree, 0);

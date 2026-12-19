@@ -1,0 +1,34 @@
+[package]
+name = "browsercheck"
+description = "In-OS QEMU verification suite exercising Silica's browser foundations: CPU features, PI futexes, CapSpace Grow, ThreadRegs minidumps, lazy multi-MIME clipboard, privacy HUD, File byte-range locks + map_ro, UDP GSO/GRO + PMTUD + TCP v2 + DoT, and Pressure leases + wake-locks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.silica.service]
+needs = [
+    "silica.ui.Compositor:surface+shell",
+    "silica.fs.Directory:read+write+create+delete",
+    "silica.net.Tcp:connect+udp+loopback-listen",
+    "silica.session.Manager:observe+control",
+]
+memory = 25
+start = "check:browser"
+restart = "never"
+
+[[bin]]
+name = "browsercheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-proc = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-tls = { workspace = true }
+
+[lints]
+workspace = true

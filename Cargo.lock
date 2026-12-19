@@ -47,6 +47,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "browsercheck"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-proc",
+ "silica-protocols",
+ "silica-rt",
+ "silica-tls",
+]
+
+[[package]]
 name = "bytemuck"
 version = "1.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

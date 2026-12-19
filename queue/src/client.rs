@@ -694,6 +694,7 @@ impl<C: Control> Queue<C> {
     /// Put a request record in the ring. The driver is told by
     /// [`Queue::kick`], once for any number of requests. Its tag must be
     /// below [`EVENTS`] and not in use.
+    #[inline(always)]
     pub fn submit(&mut self, request: &Raw) -> Result<(), Error> {
         let tag = tag_of(request);
         if self.in_flight.len as u32 >= QUEUE || tag >= EVENTS || self.in_flight.contains(tag) {
@@ -752,6 +753,7 @@ impl<C: Control> Queue<C> {
 
     /// The next completion (or provider's event: a tag from [`EVENTS`]
     /// up), if one is there.
+    #[inline(always)]
     pub fn poll(&mut self) -> Result<Option<Completion>, Error> {
         if let Some(c) = self.take()? {
             return Ok(Some(c));

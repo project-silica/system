@@ -268,8 +268,11 @@ enum OutputBacking {
 struct OutputState {
     desc: OutputDesc,
     resource_id: u32,
-    /// Whether `desc.scanout_id` is currently bound to `resource_id` via `SET_SCANOUT`.
+    /// Whether `desc.scanout_id` is currently bound to a resource via `SET_SCANOUT`.
     scanout_bound: bool,
+    /// Resource ID currently bound to `desc.scanout_id` (either `resource_id` for
+    /// compositor scanout or an imported GPU `res_id` during direct scanout).
+    active_scanout_res: u32,
     backing: OutputBacking,
     /// Client's attached frame capability and size in bits.
     attached: Option<(Handle, u8)>,
@@ -437,6 +440,7 @@ impl Gpu {
                 desc,
                 resource_id: res_id,
                 scanout_bound: false,
+                active_scanout_res: 0,
                 backing: OutputBacking::None,
                 attached: None,
                 frame_bytes: 0,
@@ -1275,6 +1279,7 @@ impl device::Server<Handle> for Gpu {
                 }
                 let out = &mut self.outputs[idx];
                 out.scanout_bound = true;
+                out.active_scanout_res = res_id;
                 out.backing = OutputBacking::ZeroCopy { shared, attached_len };
                 out.attached = Some((pixels, bits));
                 out.frame_bytes = frame_bytes;
@@ -1308,6 +1313,7 @@ impl device::Server<Handle> for Gpu {
         }
         let out = &mut self.outputs[idx];
         out.scanout_bound = true;
+        out.active_scanout_res = res_id;
         out.backing = OutputBacking::Copied { backing, lent };
         out.attached = Some((pixels, bits));
         out.frame_bytes = frame_bytes;
@@ -1338,13 +1344,22 @@ impl device::Server<Handle> for Gpu {
             return Err(Error::NotAttached);
         }
         let gpu_rect = GpuRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
-        let (mode_w, mode_h, resource_id, frame_bytes) = (out.desc.width, out.desc.height, out.resource_id, out.frame_bytes);
+        let (mode_w, mode_h, resource_id, frame_bytes, scanout_id, active_res) =
+            (out.desc.width, out.desc.height, out.resource_id, out.frame_bytes, out.desc.scanout_id, out.active_scanout_res);
         let non_empty = validate_present(mode_w, mode_h, gpu_rect, offset, stride, frame_bytes as u64).map_err(|_| Error::Outside)?;
         if !non_empty {
             if let Some(n) = done {
                 let _ = sys::signal(n.cap());
             }
             return Ok(PresentOutputReply {});
+        }
+        if active_res != resource_id {
+            let full = GpuRect { x: 0, y: 0, width: mode_w, height: mode_h };
+            let scanout = encode_set_scanout(full, scanout_id, resource_id);
+            if let Err(e) = self.control_nodata(&scanout, io_limit(CMD_TIMEOUT_NS), "SET_SCANOUT") {
+                self.give_up(e);
+            }
+            self.outputs[idx].active_scanout_res = resource_id;
         }
 
         // Fast path: zero-copy IOMMU transfer (ZERO CPU pixel copies, ZERO driver backing RAM).
@@ -1394,6 +1409,46 @@ impl device::Server<Handle> for Gpu {
             self.give_up(e);
         }
         Ok(PresentOutputReply {})
+    }
+
+    fn present_gpu(&mut self, output: u32, res_id: u32, rect: Rect, done: Option<Handle>) -> Result<device::PresentGpuReply, Error> {
+        let idx = output as usize;
+        let Some(out) = self.outputs.get(idx) else {
+            return Err(Error::NoSuchOutput);
+        };
+        if !out.scanout_bound || out.attached.is_none() || self.caller != out.attacher {
+            return Err(Error::NotAttached);
+        }
+        let (mode_w, mode_h, scanout_id, active_res) = (out.desc.width, out.desc.height, out.desc.scanout_id, out.active_scanout_res);
+        // Validate that `res_id` is a live GPU resource covering this output's scanout mode.
+        let r = self.gpu3d.resource(res_id).map_err(|_| Error::BadMemory)?;
+        if r.width < mode_w || r.height < mode_h {
+            return Err(Error::Outside);
+        }
+        if rect.x.checked_add(rect.width).is_none_or(|e| e > mode_w) || rect.y.checked_add(rect.height).is_none_or(|e| e > mode_h) {
+            return Err(Error::Outside);
+        }
+        let gpu_rect = if rect.width == 0 || rect.height == 0 {
+            GpuRect { x: 0, y: 0, width: mode_w, height: mode_h }
+        } else {
+            GpuRect { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+        };
+        if active_res != res_id {
+            let full = GpuRect { x: 0, y: 0, width: mode_w, height: mode_h };
+            let scanout = encode_set_scanout(full, scanout_id, res_id);
+            if let Err(e) = self.control_nodata(&scanout, io_limit(CMD_TIMEOUT_NS), "SET_SCANOUT direct GPU") {
+                self.give_up(e);
+            }
+            self.outputs[idx].active_scanout_res = res_id;
+        }
+        let flush = encode_resource_flush(gpu_rect, res_id);
+        if let Err(e) = self.control_nodata(&flush, io_limit(CMD_TIMEOUT_NS), "RESOURCE_FLUSH direct GPU") {
+            self.give_up(e);
+        }
+        if let Some(n) = done {
+            let _ = sys::signal(n.cap());
+        }
+        Ok(device::PresentGpuReply {})
     }
 
     fn set_cursor(&mut self, output: u32, pixels: Option<Handle>, x: i32, y: i32, hot_x: u32, hot_y: u32) -> Result<SetCursorReply, Error> {
@@ -2039,6 +2094,32 @@ impl gpu_ctx::Server<Handle> for Gpu {
             None
         };
         Ok(gpu_ctx::ImportBufferReply { res_id, size, width, height, stride, format, map_cache, frame })
+    }
+
+    fn import_fence(&mut self, fence: Handle, notify: Handle) -> Result<gpu_ctx::ImportFenceReply, gpu_ctx::Error> {
+        let _ = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
+        let self_obj = sys::inspect_slot(slots::SPACE, granted(grant::SERVICE).0).ok().flatten().map(|s| s.object);
+        let f_slot = sys::inspect_slot(slots::SPACE, fence.cap().0).ok().flatten().ok_or(gpu_ctx::Error::InvalidArg)?;
+        if f_slot.ty != ObjectType::Endpoint || Some(f_slot.object) != self_obj || (f_slot.badge >> BADGE_TAG_SHIFT) != BADGE_TAG_GPU_FENCE
+        {
+            return Err(gpu_ctx::Error::InvalidArg);
+        }
+        let n_ok = matches!(
+            sys::inspect_slot(slots::SPACE, notify.cap().0),
+            Ok(Some(s)) if s.ty == ObjectType::Notification && (s.rights.0 & Rights::WRITE.0) != 0
+        );
+        if !n_ok {
+            return Err(gpu_ctx::Error::InvalidArg);
+        }
+        let seq = f_slot.badge & BADGE_OBJECT;
+        let _ = self.drain_controlq();
+        let (_, signaled) = self.gpu3d.fence_status(seq).map_err(map_ctx_err)?;
+        if signaled {
+            let _ = sys::signal(notify.cap());
+            return Ok(gpu_ctx::ImportFenceReply { already_signaled: true });
+        }
+        self.notify_fence(seq, notify);
+        Ok(gpu_ctx::ImportFenceReply { already_signaled: false })
     }
 }
 

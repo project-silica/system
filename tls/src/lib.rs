@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+pub mod dot;
 pub mod handshake;
 pub mod hkdf;
 pub mod record;

@@ -127,100 +127,24 @@ impl Mmio {
     /// the address allows. Panics when the range does not lie inside.
     pub fn read_bytes(&self, offset: usize, out: &mut [u8]) {
         assert!(offset.checked_add(out.len()).is_some_and(|end| end <= self.len), "device memory copy outside its range");
-        let len = out.len();
-        if len == 0 {
+        if out.is_empty() {
             return;
         }
-        let base = self.base + offset;
-        let dst = out.as_mut_ptr();
-        let mut i = 0;
-        // Peel to 16-byte alignment of the source once, then copy 64-byte
-        // cache-line chunks via volatile u128 loads without per-step branches.
-        let align = core::mem::align_of::<u128>();
-        let lead = ((align - (base & (align - 1))) & (align - 1)).min(len);
-        while i < lead {
-            // SAFETY: `i < len`, inside the checked range.
-            unsafe { *dst.add(i) = core::ptr::read_volatile((base + i) as *const u8) };
-            i += 1;
-        }
-        while len - i >= 64 {
-            // SAFETY: `base + i` is aligned to `u128` and `i + 64 <= len`.
-            unsafe {
-                let src = (base + i) as *const u128;
-                let d = dst.add(i) as *mut u128;
-                let a = core::ptr::read_volatile(src);
-                let b = core::ptr::read_volatile(src.add(1));
-                let c = core::ptr::read_volatile(src.add(2));
-                let e = core::ptr::read_volatile(src.add(3));
-                core::ptr::write_unaligned(d, a);
-                core::ptr::write_unaligned(d.add(1), b);
-                core::ptr::write_unaligned(d.add(2), c);
-                core::ptr::write_unaligned(d.add(3), e);
-            }
-            i += 64;
-        }
-        while len - i >= 16 {
-            // SAFETY: `base + i` is aligned to `u128` and `i + 16 <= len`.
-            unsafe {
-                let v = core::ptr::read_volatile((base + i) as *const u128);
-                core::ptr::write_unaligned(dst.add(i) as *mut u128, v);
-            }
-            i += 16;
-        }
-        while i < len {
-            // SAFETY: `i < len`, inside the checked range.
-            unsafe { *dst.add(i) = core::ptr::read_volatile((base + i) as *const u8) };
-            i += 1;
-        }
+        // SAFETY: `[self.base + offset, self.base + offset + out.len())` was
+        // bounds-checked above against `self.len`, and `out` is a valid mutable slice.
+        unsafe { crate::arch::mmio_copy::read_bytes(self.base.wrapping_add(offset), out.as_mut_ptr(), out.len()) };
     }
 
-    /// Copy `bytes` to `offset`, each byte written once, 16 bytes at a time
+    /// Copy `bytes` to `offset`, each byte written once, 32/16 bytes at a time
     /// where the address allows. Panics when the range does not lie inside.
     pub fn write_bytes(&self, offset: usize, bytes: &[u8]) {
         assert!(offset.checked_add(bytes.len()).is_some_and(|end| end <= self.len), "device memory copy outside its range");
-        let len = bytes.len();
-        if len == 0 {
+        if bytes.is_empty() {
             return;
         }
-        let base = self.base + offset;
-        let src = bytes.as_ptr();
-        let mut i = 0;
-        let align = core::mem::align_of::<u128>();
-        let lead = ((align - (base & (align - 1))) & (align - 1)).min(len);
-        while i < lead {
-            // SAFETY: `i < len`, inside the checked range.
-            unsafe { core::ptr::write_volatile((base + i) as *mut u8, *src.add(i)) };
-            i += 1;
-        }
-        while len - i >= 64 {
-            // SAFETY: `base + i` is aligned to `u128` and `i + 64 <= len`.
-            unsafe {
-                let s = src.add(i) as *const u128;
-                let dst = (base + i) as *mut u128;
-                let a = core::ptr::read_unaligned(s);
-                let b = core::ptr::read_unaligned(s.add(1));
-                let c = core::ptr::read_unaligned(s.add(2));
-                let e = core::ptr::read_unaligned(s.add(3));
-                core::ptr::write_volatile(dst, a);
-                core::ptr::write_volatile(dst.add(1), b);
-                core::ptr::write_volatile(dst.add(2), c);
-                core::ptr::write_volatile(dst.add(3), e);
-            }
-            i += 64;
-        }
-        while len - i >= 16 {
-            // SAFETY: `base + i` is aligned to `u128` and `i + 16 <= len`.
-            unsafe {
-                let v = core::ptr::read_unaligned(src.add(i) as *const u128);
-                core::ptr::write_volatile((base + i) as *mut u128, v);
-            }
-            i += 16;
-        }
-        while i < len {
-            // SAFETY: `i < len`, inside the checked range.
-            unsafe { core::ptr::write_volatile((base + i) as *mut u8, *src.add(i)) };
-            i += 1;
-        }
+        // SAFETY: `[self.base + offset, self.base + offset + bytes.len())` was
+        // bounds-checked above against `self.len`, and `bytes` is a valid readable slice.
+        unsafe { crate::arch::mmio_copy::write_bytes(self.base.wrapping_add(offset), bytes.as_ptr(), bytes.len()) };
     }
 
     /// Stream `len` bytes from `src[src_off..]` into write-combining device

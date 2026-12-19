@@ -189,6 +189,19 @@ enum PendingPickerKind {
     OpenDirectory,
     OpenFilesSession,
     RequestScreencast,
+    OpenFileV2,
+    SaveFileV2,
+}
+
+/// A queued per-caller Picker request awaiting the active modal dialog to finish
+/// (bounded to 8 globally, max 1 queued per caller).
+struct QueuedPicker {
+    parked: Parked,
+    caller_badge: u64,
+    caller_child_id: u64,
+    kind: PendingPickerKind,
+    mode: picker::PickerMode,
+    write: bool,
 }
 
 /// Parked asynchronous Picker call driven by `SIG_PICKER_EVENTS` in `sessiond`'s main loop.
@@ -273,6 +286,10 @@ struct SessionService {
     net_revoke_root: Option<OwnedObject>,
     /// Active non-blocking Picker modal parked on a kernel reply token (at most one at a time).
     pending_picker: Option<PendingPicker>,
+    /// Concurrent per-caller Picker requests queued behind `pending_picker` (max 8 globally, 1/caller).
+    queued_pickers: VecDeque<QueuedPicker>,
+    /// Monotonic counter for opt-in app-scoped crash minidumps (`crashes/<app>-<seq>.minidump`).
+    crash_seq: u32,
     /// Active unlimited multi-file picker sessions awaiting `next_picked_file @6` draining.
     picked_sessions: Vec<PickedSession>,
     next_picked_session_id: u32,
@@ -329,6 +346,8 @@ impl SessionService {
             low_mem_note: None,
             net_revoke_root: OwnedObject::new(ObjectType::Notification, 0).ok(),
             pending_picker: None,
+            queued_pickers: VecDeque::new(),
+            crash_seq: 0,
             picked_sessions: Vec::new(),
             next_picked_session_id: 1,
             standalone_grants: Vec::new(),
@@ -382,6 +401,59 @@ impl SessionService {
             Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => home.create_dir("Downloads").ok().map(|r| r.dir),
             Err(_) => None,
         }
+    }
+
+    fn open_user_fonts(&mut self) -> Option<Handle> {
+        let home_h = self.open_user_home(false)?;
+        let mut home = dir::Client::<Channel, Handle>::from(Channel::owned_within(home_h, SERVICE_CALL_LIMIT));
+        home.open_dir("Fonts", DIR_RO_RIGHTS).ok().map(|r| r.dir)
+    }
+
+    /// Persist a bounded Silica crash minidump (`SLMD` v1, <= 4 KiB) to the
+    /// user's `crashes/` directory (opt-in app-scoped telemetry, never ambient).
+    fn persist_minidump(&mut self, app_id: &str, dump: &[u8]) {
+        if dump.len() > 4096 {
+            return;
+        }
+        let Some(home_h) = self.open_user_home(true) else {
+            return;
+        };
+        let mut home = dir::Client::<Channel, Handle>::from(Channel::owned_within(home_h, SERVICE_CALL_LIMIT));
+        let crashes_h = match home.open_dir("crashes", DIR_RW_RIGHTS) {
+            Ok(r) => r.dir,
+            Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => match home.create_dir("crashes") {
+                Ok(r) => r.dir,
+                Err(_) => return,
+            },
+            Err(_) => return,
+        };
+        let mut dir_c = dir::Client::<Channel, Handle>::from(Channel::owned_within(crashes_h, SERVICE_CALL_LIMIT));
+        self.crash_seq = self.crash_seq.wrapping_add(1) % 16;
+        let safe_id: String = app_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(32).collect();
+        let fname = format!("{}-{}.minidump", if safe_id.is_empty() { "app" } else { &safe_id }, self.crash_seq);
+        if let Ok(created) = dir_c.create_file(&fname) {
+            let mut file = file::Client::<Channel, Handle>::from(Channel::owned_within(created.file, SERVICE_CALL_LIMIT));
+            let _ = file.write(0, dump);
+            let _ = file.sync();
+        }
+    }
+
+    /// Push live Capability Shield privacy indicators (Camera / Microphone / Screen Share)
+    /// to the compositor's tamper-proof HUD overlay.
+    fn sync_privacy_indicators(&mut self) {
+        let mut cam = false;
+        let mut mic = false;
+        let mut screen = false;
+        for g in self.core.active_grants() {
+            if g.scope_label == "Camera" {
+                cam = true;
+            } else if g.scope_label == "Microphone" {
+                mic = true;
+            } else if g.scope_label.starts_with("Screen sharing:") {
+                screen = true;
+            }
+        }
+        let _ = self.compositor.set_privacy_indicators(cam, mic, screen);
     }
 
     fn poll_pressure(&mut self) {
@@ -1324,6 +1396,18 @@ impl SessionService {
                         scope_labels.push(cap.scope_label());
                         template_gates.push(vec![g, bundle_rep.root]);
                     }
+                    // Optional read-only user `~/Fonts` grant (zero-copy `File::map_ro` ready).
+                    if let Some(uf_handle) = self.open_user_fonts()
+                        && let Some(g) = derive_handle(uf_handle.cap(), rights, 0)
+                    {
+                        let slot_idx = (SLOT_FIRST_DIR as usize) + next_dir_idx;
+                        if slot_idx < child_grants.len() {
+                            next_dir_idx += 1;
+                            child_grants[slot_idx] = Grant::lend(g.cap(), rights);
+                            dir_entries.push((String::from("user-fonts"), slot_idx as u64));
+                            template_gates.push(vec![g, uf_handle]);
+                        }
+                    }
                 }
                 AppCap::Certs => {
                     if let Some(&certs_id) = self.library_bundles.get("silica-certs")
@@ -1545,6 +1629,7 @@ impl SessionService {
         self.running.push(RunningApp { app_id: manifest.id.clone(), bundle_id, child_id, child, events, activation, grants: live_grants });
         println!("sessiond: launched '{}' v{} (child {})", manifest.id, manifest.version, child_id);
         self.notify_pref_watchers();
+        self.sync_privacy_indicators();
         Ok(())
     }
 
@@ -1566,6 +1651,7 @@ impl SessionService {
         self.runtime_grant_objects.retain(|(gid, _)| *gid != grant_id);
         println!("sessiond: revoked grant {} ({} / {})", entry.grant_id, entry.app_name, entry.scope_label);
         self.notify_pref_watchers();
+        self.sync_privacy_indicators();
         Ok(())
     }
 
@@ -1576,6 +1662,7 @@ impl SessionService {
         let locked = self.core.state() == State::Locked;
         self.sync_prefs_to_compositor();
         let _ = self.compositor.set_locked(locked);
+        self.sync_privacy_indicators();
         for app in &self.running {
             if let Some(sig_cap) = derive_handle(app.events.cap(), Rights::WRITE, SIG_COMPOSITOR_RESTART) {
                 let _ = sys::signal(sig_cap.cap());
@@ -1594,7 +1681,12 @@ impl SessionService {
             if self.running[pos].child.answer_peer_fault(msg) {
                 return;
             }
-            println!("sessiond: app '{}' faulted (ip={:#x}, addr={:#x}); reclaiming", self.running[pos].app_id, msg.words[0], msg.words[1]);
+            let fault_app_id = self.running[pos].app_id.clone();
+            if let Ok(regs) = self.running[pos].child.capture_regs() {
+                let dump = silica_proc::format_minidump(&fault_app_id, msg.words[0], msg.words[1], msg.words[2], msg.words[3], &[regs]);
+                self.persist_minidump(&fault_app_id, &dump);
+            }
+            println!("sessiond: app '{}' faulted (ip={:#x}, addr={:#x}); reclaiming", fault_app_id, msg.words[0], msg.words[1]);
             true
         } else if msg.info.label() == EXIT_LABEL {
             let status = msg.words[0] as i64;
@@ -1610,6 +1702,7 @@ impl SessionService {
         let _ = self.pressure.drop_caller_leases(app.child_id);
         self.drop_unused_libraries();
         self.picked_sessions.retain(|s| s.caller_child_id != app.child_id);
+        self.cancel_queued_pickers_for(app.child_id, picker_proto::Error::Cancelled);
         if self.pending_picker.as_ref().is_some_and(|p| p.caller_child_id == app.child_id) {
             self.cancel_pending_picker(picker_proto::Error::Cancelled);
         }
@@ -1621,6 +1714,7 @@ impl SessionService {
         let _ = mem::trim();
 
         let should_restart = self.core.on_app_exited(&app_id, crashed);
+        self.sync_privacy_indicators();
         if should_restart {
             let now = silica_rt::clock().now();
             let restarts = self.app_restart_entry(&app_id);
@@ -2213,6 +2307,58 @@ impl SessionService {
                         parked,
                     );
                 }
+                picker_proto::OpenFileV2Request::ORDINAL => {
+                    if !caller.has(scope::PICKER_OPEN) {
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
+                    }
+                    let req = match picker_proto::OpenFileV2Request::decode_message(request, caps) {
+                        Ok(r) => r,
+                        Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e)),
+                    };
+                    if req.meta.initial_dir.contains("..") {
+                        return encode_error_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, &picker_proto::Error::Invalid)
+                            .unwrap_or(0);
+                    }
+                    let mime_types: Vec<String> = req.mime_types.iter().map(String::from).collect();
+                    return self.start_async_picker(
+                        badge,
+                        caller_child_id,
+                        PendingPickerKind::OpenFileV2,
+                        picker::PickerMode::OpenSingle { mime_types },
+                        false,
+                        hdr.ordinal,
+                        reply,
+                        reply_caps,
+                        parked,
+                    );
+                }
+                picker_proto::SaveFileV2Request::ORDINAL => {
+                    if !caller.has(scope::PICKER_SAVE) {
+                        return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, Status::PermissionDenied);
+                    }
+                    let req = match picker_proto::SaveFileV2Request::decode_message(request, caps) {
+                        Ok(r) => r,
+                        Err(e) => return status_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, refusal(e)),
+                    };
+                    if req.meta.initial_dir.contains("..") {
+                        return encode_error_reply(reply, reply_caps, hdr.ordinal, picker_proto::VERSION, &picker_proto::Error::Invalid)
+                            .unwrap_or(0);
+                    }
+                    let suggested_name =
+                        if req.suggested_name.is_empty() { String::from("untitled.txt") } else { String::from(req.suggested_name) };
+                    let mime_type = String::from(req.mime_type);
+                    return self.start_async_picker(
+                        badge,
+                        caller_child_id,
+                        PendingPickerKind::SaveFileV2,
+                        picker::PickerMode::Save { suggested_name, mime_type },
+                        true,
+                        hdr.ordinal,
+                        reply,
+                        reply_caps,
+                        parked,
+                    );
+                }
                 _ => {}
             }
         }
@@ -2232,8 +2378,23 @@ impl SessionService {
         reply_caps: &mut CapList<Handle>,
         parked: &mut Option<Parked>,
     ) -> usize {
-        if self.core.state() != State::Active || self.pending_picker.is_some() {
+        if self.core.state() != State::Active {
             return encode_error_reply(reply, reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Unavailable).unwrap_or(0);
+        }
+        if self.pending_picker.is_some() {
+            // Queue concurrent per-caller picker requests (bounded to 8 globally, max 1 per caller).
+            let already = self.pending_picker.as_ref().is_some_and(|p| p.caller_child_id == caller_child_id && caller_child_id != 0)
+                || self.queued_pickers.iter().any(|q| q.caller_child_id == caller_child_id && caller_child_id != 0);
+            if already || self.queued_pickers.len() >= 8 {
+                return encode_error_reply(reply, reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Unavailable)
+                    .unwrap_or(0);
+            }
+            let Some(token) = parked.take() else {
+                return encode_error_reply(reply, reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Unavailable)
+                    .unwrap_or(0);
+            };
+            self.queued_pickers.push_back(QueuedPicker { parked: token, caller_badge: badge, caller_child_id, kind, mode, write });
+            return 0;
         }
         let home_handle = if matches!(kind, PendingPickerKind::RequestScreencast) {
             None
@@ -2264,15 +2425,94 @@ impl SessionService {
         0
     }
 
+    fn cancel_queued_pickers_for(&mut self, child_id: u64, err: picker_proto::Error) {
+        let mut i = 0;
+        while i < self.queued_pickers.len() {
+            if child_id == 0 || self.queued_pickers[i].caller_child_id == child_id {
+                if let Some(q) = self.queued_pickers.remove(i) {
+                    let ordinal = Self::picker_ordinal(q.kind);
+                    let mut reply = [0u8; 64];
+                    let mut reply_caps = CapList::new();
+                    let n = encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &err).unwrap_or(0);
+                    q.parked.answer(&reply[..n], reply_caps);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn promote_next_picker(&mut self) {
+        while self.pending_picker.is_none()
+            && self.core.state() == State::Active
+            && let Some(next) = self.queued_pickers.pop_front()
+        {
+            if !next.parked.waiting() {
+                continue;
+            }
+            let home_handle = if matches!(next.kind, PendingPickerKind::RequestScreencast) {
+                None
+            } else {
+                match self.open_user_home(next.write) {
+                    Some(h) => Some(h),
+                    None => {
+                        let ordinal = Self::picker_ordinal(next.kind);
+                        let mut reply = [0u8; 64];
+                        let mut reply_caps = CapList::new();
+                        let n = encode_error_reply(
+                            &mut reply,
+                            &mut reply_caps,
+                            ordinal,
+                            picker_proto::VERSION,
+                            &picker_proto::Error::Unavailable,
+                        )
+                        .unwrap_or(0);
+                        next.parked.answer(&reply[..n], reply_caps);
+                        continue;
+                    }
+                }
+            };
+            match picker::ActivePicker::open(
+                COMPOSITOR,
+                home_handle,
+                next.mode,
+                self.core.prefs().dark_theme,
+                self.core.prefs().accent,
+                SERVICE_CALL_LIMIT,
+            ) {
+                Ok(modal) => {
+                    self.pending_picker = Some(PendingPicker {
+                        parked: next.parked,
+                        caller_badge: next.caller_badge,
+                        caller_child_id: next.caller_child_id,
+                        kind: next.kind,
+                        modal,
+                    });
+                }
+                Err(e) => {
+                    let ordinal = Self::picker_ordinal(next.kind);
+                    let mut reply = [0u8; 64];
+                    let mut reply_caps = CapList::new();
+                    let n = encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &e).unwrap_or(0);
+                    next.parked.answer(&reply[..n], reply_caps);
+                }
+            }
+        }
+    }
+
     fn cancel_pending_picker(&mut self, err: picker_proto::Error) {
-        let Some(pending) = self.pending_picker.take() else {
-            return;
-        };
-        let ordinal = Self::picker_ordinal(pending.kind);
-        let mut reply = [0u8; 64];
-        let mut reply_caps = CapList::new();
-        let n = encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &err).unwrap_or(0);
-        pending.parked.answer(&reply[..n], reply_caps);
+        if let Some(pending) = self.pending_picker.take() {
+            let ordinal = Self::picker_ordinal(pending.kind);
+            let mut reply = [0u8; 64];
+            let mut reply_caps = CapList::new();
+            let n = encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &err).unwrap_or(0);
+            pending.parked.answer(&reply[..n], reply_caps);
+        }
+        if self.core.state() != State::Active {
+            self.cancel_queued_pickers_for(0, err);
+        } else {
+            self.promote_next_picker();
+        }
     }
 
     const fn picker_ordinal(kind: PendingPickerKind) -> u32 {
@@ -2283,6 +2523,8 @@ impl SessionService {
             PendingPickerKind::OpenDirectory => picker_proto::OpenDirectoryRequest::ORDINAL,
             PendingPickerKind::OpenFilesSession => picker_proto::OpenFilesSessionRequest::ORDINAL,
             PendingPickerKind::RequestScreencast => picker_proto::RequestScreencastRequest::ORDINAL,
+            PendingPickerKind::OpenFileV2 => picker_proto::OpenFileV2Request::ORDINAL,
+            PendingPickerKind::SaveFileV2 => picker_proto::SaveFileV2Request::ORDINAL,
         }
     }
 
@@ -2311,23 +2553,37 @@ impl SessionService {
         let mut reply_caps = CapList::new();
 
         let n = match (pending.kind, outcome) {
-            (PendingPickerKind::OpenFile, picker::PickerOutcome::Files(mut files)) => {
+            (PendingPickerKind::OpenFile | PendingPickerKind::OpenFileV2, picker::PickerOutcome::Files(mut files)) => {
                 if let Some((file, name)) = files.drain(..).next() {
-                    let rep = picker_proto::OpenFileReply { file, name: name.as_str() };
-                    rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
-                        status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
-                    })
+                    if pending.kind == PendingPickerKind::OpenFileV2 {
+                        let rep = picker_proto::OpenFileV2Reply { file, name: name.as_str() };
+                        rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
+                            status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
+                        })
+                    } else {
+                        let rep = picker_proto::OpenFileReply { file, name: name.as_str() };
+                        rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
+                            status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
+                        })
+                    }
                 } else {
                     encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Cancelled)
                         .unwrap_or(0)
                 }
             }
-            (PendingPickerKind::SaveFile, picker::PickerOutcome::Files(mut files)) => {
+            (PendingPickerKind::SaveFile | PendingPickerKind::SaveFileV2, picker::PickerOutcome::Files(mut files)) => {
                 if let Some((file, name)) = files.drain(..).next() {
-                    let rep = picker_proto::SaveFileReply { file, name: name.as_str() };
-                    rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
-                        status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
-                    })
+                    if pending.kind == PendingPickerKind::SaveFileV2 {
+                        let rep = picker_proto::SaveFileV2Reply { file, name: name.as_str() };
+                        rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
+                            status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
+                        })
+                    } else {
+                        let rep = picker_proto::SaveFileReply { file, name: name.as_str() };
+                        rep.encode_message(&mut reply, &mut reply_caps).unwrap_or_else(|_| {
+                            status_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, Status::ReplyTooLarge)
+                        })
+                    }
                 } else {
                     encode_error_reply(&mut reply, &mut reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Cancelled)
                         .unwrap_or(0)
@@ -2395,6 +2651,7 @@ impl SessionService {
                 .unwrap_or(0),
         };
         pending.parked.answer(&reply[..n], reply_caps);
+        self.promote_next_picker();
     }
 
     /// Mint an O(1)-revocable `silica.ui.Screencast` capability bound to a Capability Shield grant.
@@ -2427,6 +2684,7 @@ impl SessionService {
             self.standalone_grants.push((live, watch_obj));
         }
         self.notify_pref_watchers();
+        self.sync_privacy_indicators();
         Ok((opened.stream, grant_id))
     }
 
@@ -2868,6 +3126,24 @@ impl picker_proto::Server<Handle> for SessionService {
         _include_outputs: bool,
         _include_windows: bool,
     ) -> Result<picker_proto::RequestScreencastReply<'a, Handle>, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
+
+    fn open_file_v2<'a>(
+        &'a mut self,
+        _meta: picker_proto::DialogMeta<'a>,
+        _mime_types: Array<'a, &'a str>,
+    ) -> Result<picker_proto::OpenFileV2Reply<'a, Handle>, picker_proto::Error> {
+        Err(picker_proto::Error::Unavailable)
+    }
+
+    fn save_file_v2<'a>(
+        &'a mut self,
+        _meta: picker_proto::DialogMeta<'a>,
+        _suggested_name: &'a str,
+        _mime_type: &'a str,
+        _atomic_replace: bool,
+    ) -> Result<picker_proto::SaveFileV2Reply<'a, Handle>, picker_proto::Error> {
         Err(picker_proto::Error::Unavailable)
     }
 }

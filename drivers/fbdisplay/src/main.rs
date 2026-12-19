@@ -119,6 +119,10 @@ impl device::Server<Handle> for Display {
         Err(Error::Outside)
     }
 
+    fn present_gpu(&mut self, _: u32, _: u32, _: Rect, _: Option<Handle>) -> Result<device::PresentGpuReply, Error> {
+        Err(Error::BadMemory)
+    }
+
     fn outputs<'a>(&'a mut self) -> OutputsReply<'a> {
         OutputsReply { outputs: Array::new(&self.output) }
     }

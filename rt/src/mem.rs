@@ -108,6 +108,50 @@ pub fn add_source(untyped: Cap, bits: u8) {
     with(|b| b.add_source(&mut Kernel, untyped.0, bits));
 }
 
+/// Optional runtime elastic `MemoryLease` hooks registered by processes that
+/// hold a `silica.system.Pressure:lease` capability (e.g. apps / browser
+/// renderers). Stored as raw function pointers so `silica-rt` stays free of
+/// protocol dependencies.
+type AcquireLeaseFn = fn(u8) -> Option<(Cap, u8)>;
+type ReleaseLeaseFn = fn(Cap, u8);
+
+static LEASE_ACQUIRE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LEASE_RELEASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LEASE_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Register runtime elastic memory lease acquire/release callbacks.
+pub fn set_lease_hooks(acquire: Option<AcquireLeaseFn>, release: Option<ReleaseLeaseFn>) {
+    LEASE_ACQUIRE.store(acquire.map_or(0, |f| f as usize), Ordering::Release);
+    LEASE_RELEASE.store(release.map_or(0, |f| f as usize), Ordering::Release);
+}
+
+/// Add a dynamically leased Untyped of `2^bits` bytes that [`trim_leases`]
+/// will return to the parent broker once all children merge free.
+pub fn add_leased_source(untyped: Cap, bits: u8) {
+    with(|b| b.add_leased_source(&mut Kernel, untyped.0, bits));
+    watch();
+}
+
+/// Trim heap slack and return any completely free dynamically leased Untyped
+/// blocks back to the registered parent broker, returning total bytes released.
+pub fn trim_leases() -> u64 {
+    let mut freed = trim();
+    let rel_ptr = LEASE_RELEASE.load(Ordering::Acquire);
+    if rel_ptr == 0 || LEASE_BUSY.swap(true, Ordering::AcqRel) {
+        return freed;
+    }
+    // SAFETY: `rel_ptr` was stored from a `ReleaseLeaseFn` in `set_lease_hooks`.
+    #[allow(unsafe_code)]
+    let release: ReleaseLeaseFn = unsafe { core::mem::transmute(rel_ptr) };
+    while let Some((slot, bits)) = with(|b| b.take_free_leased()) {
+        release(Cap(slot), bits);
+        freed = freed.saturating_add(1u64 << bits);
+    }
+    LEASE_BUSY.store(false, Ordering::Release);
+    watch();
+    freed
+}
+
 /// An empty Untyped of `2^bits` bytes, or `NoMemory`.
 pub fn alloc(bits: u8) -> Result<Cap, Error> {
     if crate::ipc::slots_low() {
@@ -116,6 +160,21 @@ pub fn alloc(bits: u8) -> Result<Cap, Error> {
     let mut r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
     if matches!(r, Err(Error::NoMemory)) && crate::ipc::try_grow_cspace(true) {
         r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
+    }
+    if matches!(r, Err(Error::NoMemory)) {
+        let acq_ptr = LEASE_ACQUIRE.load(Ordering::Acquire);
+        if acq_ptr != 0 && !LEASE_BUSY.swap(true, Ordering::AcqRel) {
+            // SAFETY: `acq_ptr` was stored from an `AcquireLeaseFn` in `set_lease_hooks`.
+            #[allow(unsafe_code)]
+            let acquire: AcquireLeaseFn = unsafe { core::mem::transmute(acq_ptr) };
+            let ask = bits.max(20);
+            let leased = acquire(ask);
+            LEASE_BUSY.store(false, Ordering::Release);
+            if let Some((ut, got_bits)) = leased {
+                with(|b| b.add_leased_source(&mut Kernel, ut.0, got_bits));
+                r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
+            }
+        }
     }
     watch();
     r
@@ -353,13 +412,13 @@ pub unsafe fn protect_growing(at: usize, len: usize, rights: sys::Rights) -> Res
 /// that explicitly unmap and call [`unreserve`] recycle VA space without leaks.
 const RESERVE_BASE: u64 = 0x10_0000_0000;
 const RESERVE_END: u64 = 0x80_0000_0000;
-pub(crate) static RESERVE_POOL: Lock<va::VaPool> = Lock::new(va::VaPool::new(RESERVE_BASE, RESERVE_END));
+pub(crate) static RESERVE_POOL: Lock<va::VaPool> = Lock::new(va::VaPool::new());
 
 /// `bytes` of this program's address space that nothing else will be mapped
 /// in, at a multiple of `align` (a power of two, at least a page): where to
 /// map a frame.
 pub fn reserve(bytes: usize, align: usize) -> Option<usize> {
-    RESERVE_POOL.with(|p| p.alloc(bytes as u64, align.max(4096) as u64)).map(|a| a as usize)
+    RESERVE_POOL.with(|p| p.alloc(RESERVE_BASE, RESERVE_END, bytes as u64, align.max(4096) as u64)).map(|a| a as usize)
 }
 
 /// Return a previously [`reserve`]d virtual address range `[addr, addr + bytes)`
@@ -370,7 +429,7 @@ pub fn reserve(bytes: usize, align: usize) -> Option<usize> {
 /// [`Mmio`] handle may ever access this range again.
 #[allow(unsafe_code)]
 pub unsafe fn unreserve(addr: usize, bytes: usize) {
-    RESERVE_POOL.with(|p| p.free(addr as u64, bytes as u64));
+    RESERVE_POOL.with(|p| p.free(RESERVE_BASE, addr as u64, bytes as u64));
 }
 
 /// Where memory lent by other programs is mapped ([`map_peer`], [`Lent`]):
@@ -381,7 +440,7 @@ pub unsafe fn unreserve(addr: usize, bytes: usize) {
 pub const PEER_BASE: u64 = 0x80_0000_0000;
 /// One past the end of that range (16 TiB).
 pub const PEER_END: u64 = 0x1000_0000_0000;
-pub(crate) static PEER_POOL: Lock<va::VaPool> = Lock::new(va::VaPool::new(PEER_BASE, PEER_END));
+pub(crate) static PEER_POOL: Lock<va::VaPool> = Lock::new(va::VaPool::new());
 
 /// Map `frame`, of `2^bits` bytes, lent by another program, with `rights`,
 /// and say where. See [`PEER_BASE`] for what happens when the lender takes
@@ -389,9 +448,9 @@ pub(crate) static PEER_POOL: Lock<va::VaPool> = Lock::new(va::VaPool::new(PEER_B
 pub fn map_peer(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
     let size = 1u64.checked_shl(bits as u32).ok_or(Error::BadArg)?;
     let align = size.min(1 << sys::LARGE_BITS);
-    let start = PEER_POOL.with(|p| p.alloc(size, align)).ok_or(Error::NoMemory)?;
+    let start = PEER_POOL.with(|p| p.alloc(PEER_BASE, PEER_END, size, align)).ok_or(Error::NoMemory)?;
     if let Err(e) = map_growing(frame, start as usize, rights) {
-        PEER_POOL.with(|p| p.free(start, size));
+        PEER_POOL.with(|p| p.free(PEER_BASE, start, size));
         return Err(e);
     }
     Ok(start as usize)
@@ -436,9 +495,9 @@ impl Lent {
     pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<Lent, Error> {
         let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
         let align = (size as u64).min(1 << sys::LARGE_BITS);
-        let at = PEER_POOL.with(|p| p.alloc(size as u64, align)).ok_or(Error::NoMemory)? as usize;
+        let at = PEER_POOL.with(|p| p.alloc(PEER_BASE, PEER_END, size as u64, align)).ok_or(Error::NoMemory)? as usize;
         if let Err(e) = map_growing(frame, at, rights) {
-            PEER_POOL.with(|p| p.free(at as u64, size as u64));
+            PEER_POOL.with(|p| p.free(PEER_BASE, at as u64, size as u64));
             return Err(e);
         }
         // SAFETY: just mapped among lent memory, whose range no other
@@ -462,7 +521,7 @@ impl Drop for Lent {
         let cleared = unsafe { sys::unmap_range(slots::ASPACE, at, len) };
         // A range that could not be emptied is not used again.
         if cleared.is_ok() {
-            PEER_POOL.with(|p| p.free(at as u64, len as u64));
+            PEER_POOL.with(|p| p.free(PEER_BASE, at as u64, len as u64));
         }
     }
 }

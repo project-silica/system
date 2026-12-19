@@ -35,6 +35,7 @@ pub fn siphash24(key: &[u8; 16], data: &[u8]) -> u64 {
 
 /// SipHash-2-4 of `prefix`'s eight bytes (little-endian) and then `data`,
 /// under `key`: a number and a name without copying them together.
+#[inline(always)]
 pub fn siphash24_prefixed(key: &[u8; 16], prefix: u64, data: &[u8]) -> u64 {
     let mut v = start(key);
     absorb(&mut v, prefix);

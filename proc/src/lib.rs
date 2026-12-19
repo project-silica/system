@@ -243,6 +243,12 @@ impl Child {
         false
     }
 
+    /// Capture the full architectural register snapshot of `self.thread` via
+    /// `Syscall::ThreadRegs` (for Crashpad/Breakpad-compatible minidumps).
+    pub fn capture_regs(&self) -> Result<[u64; sys::THREAD_REGS_WORDS], Error> {
+        capture_thread_regs(self.thread)
+    }
+
     /// Take back what slot `index` of the child's CapSpace holds (grant
     /// `n` is at `slots::FIRST_GRANT + n`) into the parent's empty slot
     /// `to`, keeping its place in the derivation tree: what a parent does
@@ -278,6 +284,59 @@ impl Child {
         }
         Ok(())
     }
+}
+
+/// Capture a thread's full architectural register file via `Syscall::ThreadRegs`
+/// (`sys::thread_regs_read`) into a caller-owned temporary `Frame` (destroyed
+/// immediately after readback).
+pub fn capture_thread_regs(thread: Cap) -> Result<[u64; sys::THREAD_REGS_WORDS], Error> {
+    let page = Object::new(ObjectType::Frame, 12)?;
+    let r = sys::thread_regs_read(thread, page.cap(), 0, false);
+    if let Err(e) = r {
+        // SAFETY: `page` is not mapped anywhere.
+        #[allow(unsafe_code)]
+        unsafe {
+            page.destroy()
+        };
+        return Err(e);
+    }
+    let mut regs = [0u64; sys::THREAD_REGS_WORDS];
+    if let Ok(mapped) = mem::Lent::map(page.cap(), 12, Rights::READ) {
+        let mut raw = [0u8; sys::THREAD_REGS_WORDS * 8];
+        mapped.region().read_bytes(0, &mut raw);
+        for (i, chunk) in raw.as_chunks::<8>().0.iter().enumerate() {
+            regs[i] = u64::from_le_bytes(*chunk);
+        }
+    }
+    // SAFETY: `mapped` has been dropped; `page` is unmapped.
+    #[allow(unsafe_code)]
+    unsafe {
+        page.destroy()
+    };
+    Ok(regs)
+}
+
+/// Format a structured Silica Crash Minidump (`SLMD` v1) carrying fault metadata
+/// and full GPR register snapshots for one or more threads.
+pub fn format_minidump(app_id: &str, ip: u64, addr: u64, code: u64, sp: u64, thread_regs: &[[u64; sys::THREAD_REGS_WORDS]]) -> Vec<u8> {
+    let id_bytes = app_id.as_bytes();
+    let id_len = id_bytes.len().min(64);
+    let total = 8 + 4 + id_len + 32 + 4 + thread_regs.len() * sys::THREAD_REGS_WORDS * 8;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"SLMD\x01\x00\x00\x00");
+    out.extend_from_slice(&(id_len as u32).to_le_bytes());
+    out.extend_from_slice(&id_bytes[..id_len]);
+    out.extend_from_slice(&ip.to_le_bytes());
+    out.extend_from_slice(&addr.to_le_bytes());
+    out.extend_from_slice(&code.to_le_bytes());
+    out.extend_from_slice(&sp.to_le_bytes());
+    out.extend_from_slice(&(thread_regs.len() as u32).to_le_bytes());
+    for regs in thread_regs {
+        for &w in regs {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    out
 }
 
 /// The seed a parent gives a child for its `start`th start: a keyed
@@ -581,6 +640,7 @@ impl Prepared {
                 at += size;
             }
         }
+        prep.writable.sort_by_key(|w| core::cmp::Reverse(w.bits));
         Ok(prep)
     }
 
@@ -815,7 +875,15 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     // waits in a working slot for the address space it is mapped in.
     let mut first =
         [(storage(ObjectType::CapSpace, space_bits)?, 0u8), (storage(ObjectType::AddressSpace, aspace_bits)?, 1), (stack_bits, 2)];
-    first.sort_by_key(|&(bits, _)| core::cmp::Reverse(bits));
+    if first[0].0 < first[1].0 {
+        first.swap(0, 1);
+    }
+    if first[1].0 < first[2].0 {
+        first.swap(1, 2);
+    }
+    if first[0].0 < first[1].0 {
+        first.swap(0, 1);
+    }
     for (bits, which) in first {
         match which {
             0 => sys::retype(c.objects, ObjectType::CapSpace, space_bits, p.space, c.space.0, 1)?,
@@ -902,9 +970,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
                 return Err(e.into());
             }
         }
-        let mut writable: Vec<_> = prep.writable.iter().collect();
-        writable.sort_by_key(|w| core::cmp::Reverse(w.bits));
-        for wc in writable {
+        for wc in &prep.writable {
             let vaddr = (wc.vaddr as u64).checked_add(bias).ok_or(SpawnError::Segment)? as usize;
             if !wc.data.is_empty() {
                 place(
@@ -1717,5 +1783,22 @@ mod placement {
         assert_ne!(llc[got[0]], llc[got[1]]);
         assert_eq!(kind[got[0]], CPU_KIND_STANDARD);
         assert_eq!(kind[got[1]], CPU_KIND_STANDARD);
+    }
+
+    #[test]
+    fn minidump_encodes_header_fault_and_multi_thread_regs() {
+        use crate::sys;
+        let mut r0 = [0u64; sys::THREAD_REGS_WORDS];
+        let mut r1 = [0u64; sys::THREAD_REGS_WORDS];
+        r0[0] = 0x1122_3344_5566_7788;
+        r1[1] = 0xCAFE_BABE_DEAD_BEEF;
+        let dump = crate::format_minidump("browser-tab", 0x401000, 0x0, 14, 0x7fff00, &[r0, r1]);
+        assert_eq!(&dump[..8], b"SLMD\x01\x00\x00\x00");
+        let id_len = u32::from_le_bytes(dump[8..12].try_into().unwrap()) as usize;
+        assert_eq!(&dump[12..12 + id_len], b"browser-tab");
+        let off = 12 + id_len;
+        assert_eq!(u64::from_le_bytes(dump[off..off + 8].try_into().unwrap()), 0x401000);
+        assert_eq!(u32::from_le_bytes(dump[off + 32..off + 36].try_into().unwrap()), 2);
+        assert_eq!(dump.len(), off + 36 + 2 * sys::THREAD_REGS_WORDS * 8);
     }
 }

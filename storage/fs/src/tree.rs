@@ -146,7 +146,10 @@ impl Tree {
 
     /// Call `f` with the value of `key`, if it has one.
     pub fn get<D: Disk, R>(&mut self, dev: &mut Dev<D>, key: &Key, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>, Error> {
-        let mut at = self.root;
+        self.get_from(dev, self.root, key, f)
+    }
+
+    fn get_from<D: Disk, R>(&mut self, dev: &mut Dev<D>, mut at: Child, key: &Key, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>, Error> {
         for depth in 1..=MAX_DEPTH {
             match self.node(dev, at)? {
                 Node::Leaf(leaf) => {
@@ -264,6 +267,15 @@ impl Tree {
         if depth > MAX_DEPTH {
             return Err(Error::Corrupt);
         }
+        if let Some(Node::Leaf(leaf)) = self.mem[id as usize].as_mut() {
+            let fits = match leaf.search(key) {
+                Ok(i) => leaf.replace(i, val),
+                Err(i) => leaf.insert(i, key, val),
+            };
+            if fits {
+                return Ok(None);
+            }
+        }
         let mut node = self.take(id);
         let r = self.put_node(dev, freed, &mut node, key, val, depth);
         self.mem[id as usize] = Some(node);
@@ -313,12 +325,15 @@ impl Tree {
 
     /// Remove `key`. `false`: it had no value (and nothing changed).
     pub fn del<D: Disk>(&mut self, dev: &mut Dev<D>, freed: &mut Vec<u64>, key: &Key) -> Result<bool, Error> {
-        if self.get(dev, key, |_| ())?.is_none() {
+        if matches!(self.root, Child::Disk(_)) && self.get(dev, key, |_| ())?.is_none() {
             return Ok(false);
         }
         let id = self.own(dev, freed, self.root)?;
         self.root = Child::Mem(id);
-        self.del_in(dev, freed, id, key, 1)?;
+        let removed = self.del_in(dev, freed, id, key, 1)?;
+        if !removed {
+            return Ok(false);
+        }
         // A root with one child is a level nothing needs.
         while let Child::Mem(id) = self.root {
             match self.mem[id as usize].as_ref() {
@@ -336,9 +351,17 @@ impl Tree {
         Ok(true)
     }
 
-    fn del_in<D: Disk>(&mut self, dev: &mut Dev<D>, freed: &mut Vec<u64>, id: u32, key: &Key, depth: usize) -> Result<(), Error> {
+    fn del_in<D: Disk>(&mut self, dev: &mut Dev<D>, freed: &mut Vec<u64>, id: u32, key: &Key, depth: usize) -> Result<bool, Error> {
         if depth > MAX_DEPTH {
             return Err(Error::Corrupt);
+        }
+        if let Some(Node::Leaf(leaf)) = self.mem[id as usize].as_mut() {
+            return if let Ok(i) = leaf.search(key) {
+                leaf.remove(i);
+                Ok(true)
+            } else {
+                Ok(false)
+            };
         }
         let mut node = self.take(id);
         let r = self.del_node(dev, freed, &mut node, key, depth);
@@ -355,25 +378,39 @@ impl Tree {
         }
     }
 
-    fn del_node<D: Disk>(&mut self, dev: &mut Dev<D>, freed: &mut Vec<u64>, node: &mut Node, key: &Key, depth: usize) -> Result<(), Error> {
+    fn del_node<D: Disk>(
+        &mut self,
+        dev: &mut Dev<D>,
+        freed: &mut Vec<u64>,
+        node: &mut Node,
+        key: &Key,
+        depth: usize,
+    ) -> Result<bool, Error> {
         let inner = match node {
             Node::Leaf(leaf) => {
-                if let Ok(i) = leaf.search(key) {
+                return if let Ok(i) = leaf.search(key) {
                     leaf.remove(i);
-                }
-                return Ok(());
+                    Ok(true)
+                } else {
+                    Ok(false)
+                };
             }
             Node::Inner(inner) => inner,
         };
         let i = inner.child_for(key);
+        if matches!(inner.kids[i], Child::Disk(_)) && self.get_from(dev, inner.kids[i], key, |_| ())?.is_none() {
+            return Ok(false);
+        }
         let kid = self.own(dev, freed, inner.kids[i])?;
         inner.kids[i] = Child::Mem(kid);
-        self.del_in(dev, freed, kid, key, depth + 1)?;
+        if !self.del_in(dev, freed, kid, key, depth + 1)? {
+            return Ok(false);
+        }
         // A child left a quarter full joins a neighbour when the two fit
         // in one node, so what is deleted gives its blocks back; a child
         // left empty with no neighbour to join goes on its own.
         if self.fill(kid) >= 64 {
-            return Ok(());
+            return Ok(true);
         }
         let n = inner.kids.len();
         for (left, right) in [(i, i + 1), (i.wrapping_sub(1), i)] {
@@ -399,7 +436,7 @@ impl Tree {
             inner.kids[left] = Child::Mem(l);
             inner.keys.remove(right);
             inner.kids.remove(right);
-            return Ok(());
+            return Ok(true);
         }
         let empty = match self.mem[kid as usize].as_ref() {
             Some(Node::Leaf(leaf)) => leaf.len() == 0,
@@ -411,7 +448,7 @@ impl Tree {
             inner.keys.remove(i);
             inner.kids.remove(i);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Whether the nodes at `a` and `b` fit in one.
