@@ -34,8 +34,8 @@ use silica_protocols::ui::compositor::{
     self as comp_proto, Anchor, AppGrantReply, CaptureFrameReply, ControlWindowReply, CreatePanelReply, CreatePopupReply,
     CreatePopupV2Reply, CreateWindowReply, DisplayInfo, DisplayInfoV2, DisplaysReply, DisplaysV2Reply, Error as CompError, InjectImeReply,
     InjectInputReply, OpenA11yReply, OpenScreencastReply, PollHotkeyReply, SetAccentReply, SetKeyboardLayoutReply, SetLockedReply,
-    SetReduceTransparencyReply, SetThemeReply, SettledReply, Stats as WireStats, StatsReply, SurfaceRole, Theme as WireTheme,
-    WatchSettledReply, WatchWindowsReply, WindowAction, WindowInfo, WindowsReply, WindowsRequest,
+    SetPrivacyIndicatorsReply, SetReduceTransparencyReply, SetThemeReply, SettledReply, Stats as WireStats, StatsReply, SurfaceRole,
+    Theme as WireTheme, WatchSettledReply, WatchWindowsReply, WindowAction, WindowInfo, WindowsReply, WindowsRequest,
 };
 use silica_protocols::ui::events::{EVENT_RING_VERSION, RECORD_SIZE as UI_EVENT_RECORD_SIZE, STATE_SLOT_OFFSET, STATE_SLOT_WORDS, UiEvent};
 use silica_protocols::ui::screencast::{
@@ -43,11 +43,12 @@ use silica_protocols::ui::screencast::{
     StopReply,
 };
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachBackReply, AttachGpuBufferReply, AttachReply, ClipboardGetReply, ClipboardOfferMimeReply,
-    ClipboardOfferReply, ClipboardReadReply, ClipboardSetReply, ClipboardTypesReply, ClipboardTypesRequest, Cursor, DragAcceptReply,
-    DragReadReply, DragTypesReply, DragTypesRequest, Error as SurfError, ImeReadReply, LockPointerReply,
-    MaterialRegion as SurfMaterialRegion, PatchA11yTreeReply, PresentGpuReply, PresentReply, Rect as SurfRect, RequestActionReply,
-    SetA11yTreeReply, SetCursorReply, SetCustomCursorReply, SetRegionsReply, SetTextInputReply, SetWindowTitleReply, StartDragReply, Tile,
+    self, AckConfigureReply, AttachBackReply, AttachGpuBufferReply, AttachReply, ClipboardFulfillReply, ClipboardGetReply,
+    ClipboardOfferLazyReply, ClipboardOfferMimeReply, ClipboardOfferReply, ClipboardPasteLazyReply, ClipboardPasteStatusReply,
+    ClipboardReadReply, ClipboardSetReply, ClipboardTypesReply, ClipboardTypesRequest, Cursor, DragAcceptReply, DragReadReply,
+    DragTypesReply, DragTypesRequest, Error as SurfError, ImeReadReply, LockPointerReply, MaterialRegion as SurfMaterialRegion,
+    PatchA11yTreeReply, PresentGpuReply, PresentReply, Rect as SurfRect, RequestActionReply, SetA11yTreeReply, SetCursorReply,
+    SetCustomCursorReply, SetRegionsReply, SetTextInputReply, SetWindowTitleReply, StartDragReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -84,6 +85,8 @@ const SIG_VSYNC_DONE: u64 = 1 << 23;
 const SIG_GPU_CHANGED: u64 = 1 << 24;
 /// Active `Class::Gpu` driver exited; drop GPU context and fall back to CPU compositing.
 const SIG_GPU_GONE: u64 = 1 << 25;
+/// An asynchronous client `acquire_fence` passed to `Surface::present_gpu` completed on GPU hardware.
+const SIG_GPU_FENCE: u64 = 1 << 26;
 
 /// Single-endpoint badge routing bits (bit 63 is always 0 for service-manager grants).
 const BADGE_CHILD_BIT: u64 = 1 << 63;
@@ -184,10 +187,16 @@ struct SurfacePixels {
     frame: Handle,
     mapped: mem::Lent,
     /// Optional zero-copy exported `silica.gpu.Buffer` capability + compositor-attached `res_id`.
-    _gpu_buf: Option<(Handle, u32)>,
+    gpu_buf: Option<(Handle, u32)>,
     width: u32,
     height: u32,
     stride: u32,
+}
+
+impl SurfacePixels {
+    fn gpu_res_id(&self) -> Option<u32> {
+        self.gpu_buf.as_ref().map(|&(_, id)| id)
+    }
 }
 
 /// Size bits of a client-lent pixel frame, checked to be a readable `Frame`
@@ -291,6 +300,15 @@ impl SurfaceEvents {
     }
 }
 
+/// Deferred GPU present awaiting hardware completion of its verified `acquire_fence`.
+struct PendingGpuPresent {
+    damage: Vec<Rect>,
+    frame_done: Option<Handle>,
+    buffer: u32,
+    drawn_for: u64,
+    release_note: Option<Handle>,
+}
+
 /// Per-surface kernel capability/memory bindings paired with `CompositorCore` state.
 struct SurfaceRuntime {
     id: u32,
@@ -299,6 +317,7 @@ struct SurfaceRuntime {
     pending_events: Vec<UiEvent>,
     pending_frame_done: Option<Handle>,
     active_release_note: Option<Handle>,
+    pending_gpu_present: Option<PendingGpuPresent>,
 }
 
 impl SurfaceRuntime {
@@ -332,6 +351,28 @@ impl ScreencastStream {
     fn is_alive(&self) -> bool {
         matches!(sys::inspect_slot(slots::SPACE, self.watch.cap().0), Ok(Some(s)) if s.ty == ObjectType::Notification)
     }
+}
+
+const MAX_PENDING_PASTES: usize = 8;
+
+/// Holder-paid lazy clipboard offer owned by the focused source surface.
+struct LazyClipboardSource {
+    source_sid: u32,
+    request_note: Handle,
+    _ring_handle: Handle,
+    ring: mem::Lent,
+}
+
+enum PasteState {
+    Pending { dst: Handle, dst_bits: u8, done: Handle },
+    Done(u32),
+    Closed,
+}
+
+struct PendingClipboardPaste {
+    request_id: u64,
+    paster_sid: u32,
+    state: PasteState,
 }
 
 /// Runtime state of the `compositor` service.
@@ -374,6 +415,11 @@ struct CompositorService {
     /// `watch_settled` waiters: one per caller badge (a new watch replaces
     /// the caller's previous one), so callers bound their number.
     settled_waiters: Vec<(u64, Handle)>,
+    /// Active lazy multi-MIME clipboard source, if any.
+    lazy_clipboard: Option<LazyClipboardSource>,
+    /// Bounded pending lazy clipboard pastes (`<= MAX_PENDING_PASTES`).
+    pending_pastes: Vec<PendingClipboardPaste>,
+    next_paste_id: u64,
 }
 
 impl CompositorService {
@@ -406,6 +452,20 @@ impl CompositorService {
             apps,
             keep,
             settled_waiters: Vec::new(),
+            lazy_clipboard: None,
+            pending_pastes: Vec::new(),
+            next_paste_id: 1,
+        }
+    }
+
+    /// Clear any active lazy clipboard source and mark all pending pastes closed,
+    /// waking their `done` notifications immediately.
+    fn clear_lazy_clipboard(&mut self) {
+        self.lazy_clipboard = None;
+        for p in &mut self.pending_pastes {
+            if let PasteState::Pending { done, .. } = core::mem::replace(&mut p.state, PasteState::Closed) {
+                let _ = sys::signal(done.cap());
+            }
         }
     }
 
@@ -460,6 +520,10 @@ impl CompositorService {
         while i < self.surfaces.len() {
             if self.surfaces[i].has_ended() {
                 let removed = self.surfaces.remove(i);
+                if self.lazy_clipboard.as_ref().is_some_and(|l| l.source_sid == removed.id) {
+                    self.clear_lazy_clipboard();
+                }
+                self.pending_pastes.retain(|p| p.paster_sid != removed.id);
                 self.core.remove_surface(removed.id);
                 continue;
             }
@@ -1113,13 +1177,32 @@ impl CompositorService {
 
         if let Some(disp) = &mut self.display {
             let surfaces = &self.surfaces;
-            let mut present_list: Vec<(usize, Rect)> = Vec::new();
+            let mut present_list: Vec<(usize, Rect, Option<u32>)> = Vec::new();
             for (idx, out) in disp.outputs.iter_mut().enumerate() {
                 if !self.core.output_dirty(idx) {
                     continue;
                 }
                 let width = out.width;
+                let height = out.height;
                 let hw_cursor = out.hw_cursor;
+                // Zero-copy direct GPU scanout fast path: when an unoccluded fullscreen
+                // surface has an imported GPU resource matching the output dimensions,
+                // skip CPU composition and flip the GPU scanout plane directly.
+                if disp.v3
+                    && let Some(cand_sid) = self.core.direct_scanout_candidate(idx, hw_cursor)
+                    && let Some(res_id) = surfaces
+                        .iter()
+                        .find(|s| s.id == cand_sid)
+                        .and_then(|s| s.pixels.shown())
+                        .filter(|p| p.width == width && p.height == height)
+                        .and_then(SurfacePixels::gpu_res_id)
+                {
+                    let rects = self.core.consume_output_damage(idx);
+                    for dirty in rects {
+                        present_list.push((idx, dirty, Some(res_id)));
+                    }
+                    continue;
+                }
                 let fb = out.bgra.as_deref_mut().unwrap_or_else(|| out.scanout.words_mut());
                 let dirty_rects = self.core.compose_output_rects(idx, fb, width, hw_cursor, |sid, sy, sx0, dst| {
                     surfaces.iter().find(|s| s.id == sid).and_then(|s| s.pixels.shown()).is_some_and(|p| p.read_row(sy, sx0, dst))
@@ -1139,22 +1222,39 @@ impl CompositorService {
                             }
                         }
                     }
-                    present_list.push((idx, dirty));
+                    present_list.push((idx, dirty, None));
                 }
             }
 
             let total_presents = present_list.len();
-            for (p_idx, (idx, dirty)) in present_list.into_iter().enumerate() {
+            for (p_idx, (idx, dirty, direct_gpu_res)) in present_list.into_iter().enumerate() {
                 let is_last = p_idx + 1 == total_presents;
                 let out = &disp.outputs[idx];
                 let drect = DisplayRect { x: dirty.x as u32, y: dirty.y as u32, width: dirty.w, height: dirty.h };
                 let offset = (u64::from(dirty.y as u32) * u64::from(out.width) + u64::from(dirty.x as u32)) * 4;
                 let res = if disp.v3 {
                     let done = if is_last && !force_sync { lend(slots::EVENTS, Rights::WRITE, SIG_VSYNC_DONE) } else { None };
-                    if done.is_some() {
-                        armed_vsync = true;
+                    if let Some(gpu_res_id) = direct_gpu_res {
+                        match disp.client.present_gpu(out.id, gpu_res_id, drect, done) {
+                            Ok(_) => {
+                                if is_last && !force_sync {
+                                    armed_vsync = true;
+                                }
+                                Ok(())
+                            }
+                            Err(CallError::Error(_)) => {
+                                // Software-only display (e.g. fbdisplay): mark dirty to repaint on CPU scanout.
+                                self.core.mark_all_outputs_dirty();
+                                Ok(())
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        if done.is_some() {
+                            armed_vsync = true;
+                        }
+                        disp.client.present_output(out.id, drect, offset, out.width, done).map(|_| ())
                     }
-                    disp.client.present_output(out.id, drect, offset, out.width, done).map(|_| ())
                 } else {
                     disp.client.present(drect, offset, out.width).map(|_| ())
                 };
@@ -1354,6 +1454,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             pending_events: Vec::new(),
             pending_frame_done: None,
             active_release_note: None,
+            pending_gpu_present: None,
         });
         // The window's first `Configure` is in its seqlock & ring before the reply.
         self.flush_surface_events();
@@ -1390,6 +1491,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             pending_events: Vec::new(),
             pending_frame_done: None,
             active_release_note: None,
+            pending_gpu_present: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1435,6 +1537,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             pending_events: Vec::new(),
             pending_frame_done: None,
             active_release_note: None,
+            pending_gpu_present: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1769,6 +1872,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             pending_events: Vec::new(),
             pending_frame_done: None,
             active_release_note: None,
+            pending_gpu_present: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1829,6 +1933,19 @@ impl comp_proto::Server<Handle> for CompositorService {
         self.flush_surface_events();
         Ok(InjectImeReply {})
     }
+
+    fn set_privacy_indicators(
+        &mut self,
+        camera: bool,
+        microphone: bool,
+        screen_share: bool,
+    ) -> Result<SetPrivacyIndicatorsReply, CompError> {
+        self.core.set_privacy_indicators(camera, microphone, screen_share);
+        if self.core.any_dirty() {
+            self.flush_outputs();
+        }
+        Ok(SetPrivacyIndicatorsReply {})
+    }
 }
 
 impl surface::Server<Handle> for CompositorService {
@@ -1849,7 +1966,7 @@ impl surface::Server<Handle> for CompositorService {
         sr.pixels = SurfaceBuffers::new();
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
         let _notice = watch_gone(pixels.cap());
-        sr.pixels.attach(SurfacePixels { _notice, frame: pixels, mapped, _gpu_buf: None, width, height, stride });
+        sr.pixels.attach(SurfacePixels { _notice, frame: pixels, mapped, gpu_buf: None, width, height, stride });
         self.core.attach_surface(sid, width, height, stride)?;
         Ok(AttachReply {})
     }
@@ -1867,7 +1984,7 @@ impl surface::Server<Handle> for CompositorService {
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
         let _notice = watch_gone(pixels.cap());
         let shown_back = sr.pixels.shown_index() == 1;
-        drop(sr.pixels.attach_back(SurfacePixels { _notice, frame: pixels, mapped, _gpu_buf: None, width, height, stride })?);
+        drop(sr.pixels.attach_back(SurfacePixels { _notice, frame: pixels, mapped, gpu_buf: None, width, height, stride })?);
         if shown_back {
             // The frame on screen changed: recomposite the whole surface.
             self.core.show_surface(sid, &[]);
@@ -2035,6 +2152,7 @@ impl surface::Server<Handle> for CompositorService {
     fn clipboard_set<'a>(&'a mut self, text: &'a str) -> Result<ClipboardSetReply, SurfError> {
         let sid = self.active_surface_id;
         self.core.clipboard_set(sid, text)?;
+        self.clear_lazy_clipboard();
         Ok(ClipboardSetReply {})
     }
 
@@ -2074,6 +2192,7 @@ impl surface::Server<Handle> for CompositorService {
         lent.region().read_bytes(0, &mut buf);
         let types: Vec<String> = mime_types.iter().take(8).map(String::from).collect();
         self.core.clipboard_offer(sid, types, buf)?;
+        self.clear_lazy_clipboard();
         Ok(ClipboardOfferReply {})
     }
 
@@ -2309,7 +2428,7 @@ impl surface::Server<Handle> for CompositorService {
             _notice,
             frame: backing_frame,
             mapped,
-            _gpu_buf: Some((buffer, attached_res_id)),
+            gpu_buf: Some((buffer, attached_res_id)),
             width,
             height,
             stride: stride_px,
@@ -2335,7 +2454,7 @@ impl surface::Server<Handle> for CompositorService {
         frame_done: Option<Handle>,
         buffer: u32,
         drawn_for: u64,
-        _acquire_fence: Option<Handle>,
+        acquire_fence: Option<Handle>,
         release_note: Option<Handle>,
     ) -> Result<PresentGpuReply, SurfError> {
         let sid = self.active_surface_id;
@@ -2346,6 +2465,25 @@ impl surface::Server<Handle> for CompositorService {
             },
             None => None,
         };
+        if let Some(fence) = acquire_fence {
+            // Verify and wait asynchronously on `acquire_fence` strictly via our
+            // trusted GPU driver context (`Context::import_fence @10`).
+            let gpu = self.gpu.as_mut().ok_or(SurfError::BadMemory)?;
+            let note = lend(slots::EVENTS, Rights::WRITE, SIG_GPU_FENCE).ok_or(SurfError::BadMemory)?;
+            let rep = gpu.ctx.import_fence(fence, note).map_err(|_| SurfError::BadMemory)?;
+            if !rep.already_signaled {
+                let mut rects = Vec::with_capacity(damage.len());
+                for r in damage.iter() {
+                    rects.push(Rect::new(r.x, r.y, r.width, r.height));
+                }
+                if let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) {
+                    sr.pending_gpu_present =
+                        Some(PendingGpuPresent { damage: rects, frame_done, buffer, drawn_for, release_note: next_release });
+                    return Ok(PresentGpuReply {});
+                }
+                return Err(SurfError::Closed);
+            }
+        }
         let prev_release = self.surfaces.iter_mut().find(|s| s.id == sid).and_then(|sr| {
             let prev = sr.active_release_note.take();
             sr.active_release_note = next_release;
@@ -2393,6 +2531,7 @@ impl surface::Server<Handle> for CompositorService {
         bytes.resize(byte_len, 0);
         lent.region().read_bytes(0, &mut bytes);
         self.core.clipboard_offer_mime(sid, String::from(mime_type), bytes, clear_others)?;
+        self.clear_lazy_clipboard();
         Ok(ClipboardOfferMimeReply {})
     }
 
@@ -2443,6 +2582,166 @@ impl surface::Server<Handle> for CompositorService {
         let upserts = if rem_end < buf.len() { decode_a11y_frame(&buf[rem_end..]).ok_or(SurfError::InvalidSize)? } else { Vec::new() };
         self.core.patch_pushed_a11y(sid, base_generation, new_generation, upserts, &removals)?;
         Ok(PatchA11yTreeReply {})
+    }
+
+    fn clipboard_offer_lazy<'a>(
+        &'a mut self,
+        mime_types: Array<'a, &'a str>,
+        request_note: Handle,
+        ring: Handle,
+    ) -> Result<ClipboardOfferLazyReply, SurfError> {
+        let sid = self.active_surface_id;
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let note_ok = matches!(
+            sys::inspect_slot(slots::SPACE, request_note.cap().0),
+            Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE)
+        );
+        if !note_ok {
+            return Err(SurfError::BadMemory);
+        }
+        let ring_bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Frame && s.rights.has(rw) && s.bits >= 12 => s.bits,
+            _ => return Err(SurfError::BadMemory),
+        };
+        let types: Vec<String> = mime_types.iter().take(16).map(String::from).collect();
+        let lent = mem::Lent::map(ring.cap(), ring_bits, rw).map_err(|_| SurfError::BadMemory)?;
+        self.core.clipboard_offer_lazy(sid, types)?;
+        self.clear_lazy_clipboard();
+        self.lazy_clipboard = Some(LazyClipboardSource { source_sid: sid, request_note, _ring_handle: ring, ring: lent });
+        Ok(ClipboardOfferLazyReply {})
+    }
+
+    fn clipboard_paste_lazy<'a>(&'a mut self, mime_type: &'a str, dst: Handle, done: Handle) -> Result<ClipboardPasteLazyReply, SurfError> {
+        let sid = self.active_surface_id;
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let dst_bits = match sys::inspect_slot(slots::SPACE, dst.cap().0) {
+            Ok(Some(s)) if s.ty == ObjectType::Frame && s.rights.has(rw) && s.bits >= 12 => s.bits,
+            _ => return Err(SurfError::BadMemory),
+        };
+        let done_ok = matches!(
+            sys::inspect_slot(slots::SPACE, done.cap().0),
+            Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE)
+        );
+        if !done_ok {
+            return Err(SurfError::BadMemory);
+        }
+        // Eager fast path when no lazy clipboard source is active.
+        if self.lazy_clipboard.is_none() {
+            let bytes = self.core.clipboard_read(sid, mime_type)?;
+            let cap_bytes = 1usize.checked_shl(u32::from(dst_bits)).unwrap_or(0);
+            if bytes.len() > cap_bytes {
+                return Err(SurfError::InvalidSize);
+            }
+            let lent = mem::Lent::map(dst.cap(), dst_bits, rw).map_err(|_| SurfError::BadMemory)?;
+            lent.region().write_bytes(0, bytes);
+            let _ = sys::signal(done.cap());
+            return Ok(ClipboardPasteLazyReply { request_id: 0, immediate_len: bytes.len() as u32 });
+        }
+        if !self.core.clipboard_has_mime(sid, mime_type)? {
+            return Err(SurfError::Denied);
+        }
+        // Replace any prior pending paste from this surface and bound total queue.
+        self.pending_pastes.retain(|p| p.paster_sid != sid);
+        if self.pending_pastes.len() >= MAX_PENDING_PASTES {
+            if let Some(pos) = self.pending_pastes.iter().position(|p| !matches!(p.state, PasteState::Pending { .. })) {
+                self.pending_pastes.remove(pos);
+            } else {
+                return Err(SurfError::Denied);
+            }
+        }
+        let req_id = self.next_paste_id;
+        self.next_paste_id = self.next_paste_id.wrapping_add(1).max(1);
+        let mime_bytes = mime_type.as_bytes();
+        let mime_len = mime_bytes.len().min(128);
+        let mut hdr = [0u8; 140];
+        hdr[0..8].copy_from_slice(&req_id.to_le_bytes());
+        hdr[8..12].copy_from_slice(&(mime_len as u32).to_le_bytes());
+        hdr[12..12 + mime_len].copy_from_slice(&mime_bytes[..mime_len]);
+        if let Some(lazy) = &self.lazy_clipboard {
+            lazy.ring.region().write_bytes(0, &hdr);
+            let _ = sys::signal(lazy.request_note.cap());
+        }
+        self.pending_pastes.push(PendingClipboardPaste {
+            request_id: req_id,
+            paster_sid: sid,
+            state: PasteState::Pending { dst, dst_bits, done },
+        });
+        Ok(ClipboardPasteLazyReply { request_id: req_id, immediate_len: 0 })
+    }
+
+    fn clipboard_fulfill(&mut self, request_id: u64, payload: Option<Handle>, len: u32) -> Result<ClipboardFulfillReply, SurfError> {
+        let sid = self.active_surface_id;
+        if self.lazy_clipboard.as_ref().map(|l| l.source_sid) != Some(sid) {
+            return Err(SurfError::Denied);
+        }
+        let Some(p) = self.pending_pastes.iter_mut().find(|p| p.request_id == request_id) else {
+            return Err(SurfError::Outside);
+        };
+        let PasteState::Pending { dst, dst_bits, done } = core::mem::replace(&mut p.state, PasteState::Closed) else {
+            return Err(SurfError::Outside);
+        };
+        let byte_len = len as usize;
+        let Some(src_handle) = payload else {
+            let _ = sys::signal(done.cap());
+            return Ok(ClipboardFulfillReply {});
+        };
+        let dst_cap = 1usize.checked_shl(u32::from(dst_bits)).unwrap_or(0);
+        if byte_len > MAX_CLIPBOARD_TOTAL_BYTES || byte_len > dst_cap {
+            let _ = sys::signal(done.cap());
+            return Err(SurfError::InvalidSize);
+        }
+        let src_bits = match sys::inspect_slot(slots::SPACE, src_handle.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(Rights::READ)
+                    && 1usize.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= byte_len) =>
+            {
+                s.bits
+            }
+            _ => {
+                let _ = sys::signal(done.cap());
+                return Err(SurfError::BadMemory);
+            }
+        };
+        let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let src_lent = mem::Lent::map(src_handle.cap(), src_bits, Rights::READ).map_err(|_| {
+            let _ = sys::signal(done.cap());
+            SurfError::BadMemory
+        })?;
+        let dst_lent = mem::Lent::map(dst.cap(), dst_bits, rw).map_err(|_| {
+            let _ = sys::signal(done.cap());
+            SurfError::BadMemory
+        })?;
+        // Direct Frame -> Frame copy in 16 KiB stack chunks (zero compositor heap allocation).
+        let mut chunk = [0u8; 16384];
+        let mut off = 0usize;
+        while off < byte_len {
+            let n = (byte_len - off).min(chunk.len());
+            src_lent.region().read_bytes(off, &mut chunk[..n]);
+            dst_lent.region().write_bytes(off, &chunk[..n]);
+            off += n;
+        }
+        p.state = PasteState::Done(len);
+        let _ = sys::signal(done.cap());
+        Ok(ClipboardFulfillReply {})
+    }
+
+    fn clipboard_paste_status(&mut self, request_id: u64) -> Result<ClipboardPasteStatusReply, SurfError> {
+        let sid = self.active_surface_id;
+        let Some(pos) = self.pending_pastes.iter().position(|p| p.request_id == request_id && p.paster_sid == sid) else {
+            return Err(SurfError::Outside);
+        };
+        match self.pending_pastes[pos].state {
+            PasteState::Pending { .. } => Ok(ClipboardPasteStatusReply { done: false, len: 0 }),
+            PasteState::Done(len) => {
+                self.pending_pastes.remove(pos);
+                Ok(ClipboardPasteStatusReply { done: true, len })
+            }
+            PasteState::Closed => {
+                self.pending_pastes.remove(pos);
+                Err(SurfError::Closed)
+            }
+        }
     }
 }
 
@@ -2767,6 +3066,30 @@ impl Events for CompositorService {
         if bits & SIG_SURFACE_GONE != 0 {
             // Reap revoked surfaces/buffers/screencasts via kernel `cap_notice` and repaint what was under them.
             self.reap_revoked_surfaces();
+            self.flush_outputs();
+        }
+        if bits & SIG_GPU_FENCE != 0 {
+            let mut ready: Vec<(u32, PendingGpuPresent)> = Vec::new();
+            for sr in &mut self.surfaces {
+                if let Some(p) = sr.pending_gpu_present.take() {
+                    ready.push((sr.id, p));
+                }
+            }
+            for (sid, p) in ready {
+                let prev_release = self.surfaces.iter_mut().find(|s| s.id == sid).and_then(|sr| {
+                    let _ = sr.pixels.commit(p.buffer);
+                    if let Some(done) = p.frame_done {
+                        sr.pending_frame_done = Some(done);
+                    }
+                    let prev = sr.active_release_note.take();
+                    sr.active_release_note = p.release_note;
+                    prev
+                });
+                let _ = self.core.present_surface(sid, &p.damage, p.drawn_for);
+                if let Some(prev) = prev_release {
+                    let _ = sys::signal(prev.cap());
+                }
+            }
             self.flush_outputs();
         }
         if bits & SIG_VSYNC_DONE != 0 {

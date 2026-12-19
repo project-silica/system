@@ -368,6 +368,28 @@ impl surface::Server<MockCap> for World {
     fn patch_a11y_tree(&mut self, _: MockCap, _: u32, _: u64, _: u64) -> Result<surface::PatchA11yTreeReply, surface::Error> {
         Ok(surface::PatchA11yTreeReply {})
     }
+    fn clipboard_offer_lazy<'a>(
+        &'a mut self,
+        _: Array<'a, &'a str>,
+        _: MockCap,
+        _: MockCap,
+    ) -> Result<surface::ClipboardOfferLazyReply, surface::Error> {
+        Ok(surface::ClipboardOfferLazyReply {})
+    }
+    fn clipboard_paste_lazy<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: MockCap,
+        _: MockCap,
+    ) -> Result<surface::ClipboardPasteLazyReply, surface::Error> {
+        Err(surface::Error::Denied)
+    }
+    fn clipboard_fulfill(&mut self, _: u64, _: Option<MockCap>, _: u32) -> Result<surface::ClipboardFulfillReply, surface::Error> {
+        Ok(surface::ClipboardFulfillReply {})
+    }
+    fn clipboard_paste_status(&mut self, _: u64) -> Result<surface::ClipboardPasteStatusReply, surface::Error> {
+        Ok(surface::ClipboardPasteStatusReply { done: true, len: 0 })
+    }
 }
 
 impl compositor::Server<MockCap> for World {
@@ -527,6 +549,9 @@ impl compositor::Server<MockCap> for World {
         Err(compositor::Error::Unsupported)
     }
     fn set_accent(&mut self, _: u32) -> Result<compositor::SetAccentReply, compositor::Error> {
+        Err(compositor::Error::Unsupported)
+    }
+    fn set_privacy_indicators(&mut self, _: bool, _: bool, _: bool) -> Result<compositor::SetPrivacyIndicatorsReply, compositor::Error> {
         Err(compositor::Error::Unsupported)
     }
 }

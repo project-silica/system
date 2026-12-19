@@ -132,6 +132,8 @@ impl Host for Machine {
 }
 
 /// Read a fixed-length file lent read-only by `init` (`files = [...]`).
+#[cold]
+#[inline(never)]
 fn boot_slot() -> Option<Booted> {
     let info = sys::inspect_slot(slots::SPACE, BOOTED).ok().flatten().filter(|s| s.ty == ObjectType::Frame)?;
     let lent = Lent::map(Cap(BOOTED), info.bits, Rights::READ).ok()?;
@@ -141,6 +143,8 @@ fn boot_slot() -> Option<Booted> {
 }
 
 /// Format a 16-byte GPT GUID in the same lowercase text form as `partitions`.
+#[cold]
+#[inline(never)]
 fn format_guid(g: &[u8; 16]) -> String {
     let le32 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
     let le16_1 = u16::from_le_bytes([g[4], g[5]]);
@@ -157,6 +161,8 @@ fn format_guid(g: &[u8; 16]) -> String {
 /// GUID), only the `DATA` partition on that disk is accepted; if two disks
 /// carry the same GUID, neither is mounted (fail closed). When booted from a
 /// live image without `boot.slot`, the first `DATA` partition is used.
+#[cold]
+#[inline(never)]
 fn data_partition(booted: Option<Booted>) -> Result<u32, &'static str> {
     let mut server = partitions::Client::<Channel, Handle>::from(Channel::new(PARTITIONS));
     let want_guid = booted.map(|b| format_guid(&b.disk));
@@ -201,6 +207,8 @@ fn data_partition(booted: Option<Booted>) -> Result<u32, &'static str> {
 /// sealed to this machine's key, or, on an image that says so (`clear`),
 /// to none; a sealed machine never takes a volume in the clear for its
 /// own, or whoever can write the disk could give it one.
+#[cold]
+#[inline(never)]
 fn volume(recovery: Option<&[u8; 32]>, booted: Option<Booted>) -> Result<Fs<Store>, &'static str> {
     let id = data_partition(booted)?;
     let disk = Disk::open_partition(PARTITIONS, id).map_err(|_| "the data partition cannot be opened")?;
@@ -257,14 +265,16 @@ fn volume(recovery: Option<&[u8; 32]>, booted: Option<Booted>) -> Result<Fs<Stor
 }
 
 /// What the service's notification is signalled with: the device manager's
-/// word that a disk gained or lost its driver, and the kernel's that a
-/// lock's holder is gone.
+/// word that a disk gained or lost its driver, the kernel's that a lock's
+/// holder is gone, and `silica_rt::mem::watch_low` for live cache trimming.
 const DISKS: u64 = 1;
 const UNLOCKED: u64 = 2;
+const LOW_MEM: u64 = 4;
 
 struct Service(Server<Machine>);
 
 impl Events for Service {
+    #[inline(never)]
     fn call(
         &mut self,
         badge: u64,
@@ -285,6 +295,15 @@ impl Events for Service {
         if signals & UNLOCKED != 0 {
             self.0.unlocked();
         }
+        // Live elastic memory-pressure trimming (M5-09): shed clean cached
+        // pages, tree nodes, and RO map cache without losing dirty data.
+        if signals & LOW_MEM != 0 {
+            if let Some(fs) = self.0.host.fs.as_mut() {
+                fs.trim_clean(1);
+            }
+            self.0.evict_ro_maps();
+            let _ = silica_rt::mem::trim();
+        }
         // The data partition may be there now.
         if signals & DISKS != 0 && self.0.host.fs.is_none() {
             self.mount(false);
@@ -296,6 +315,8 @@ impl Service {
     /// Mount the volume if its partition is there. A machine whose disks
     /// are still on their way has none yet, which is said only when
     /// `first`; whoever watches the root hears when it comes.
+    #[cold]
+    #[inline(never)]
     fn mount(&mut self, first: bool) {
         match volume(None, self.0.host.booted) {
             Ok(fs) => {
@@ -326,5 +347,15 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     let booted = boot_slot();
     let mut service = Service(Server::new(Machine { fs: None, booted }, ENDPOINT, changed.cap(), UNLOCKED));
     service.mount(true);
+    // Arm low-memory watch at 1/8 of remaining available memory so `fsd` trims
+    // clean page/tree caches proactively under pressure instead of failing.
+    if let Some(slot) = free_slot() {
+        if sys::cap_derive(slots::SPACE, slot, changed.cap(), Rights::WRITE, LOW_MEM).is_ok() {
+            let mark = (silica_rt::mem::available() / 8).max(512 * 1024);
+            silica_rt::mem::watch_low(mark, Cap(slot));
+        } else {
+            release_slot(slot);
+        }
+    }
     serve_events(ENDPOINT, changed.cap(), &mut service)
 }

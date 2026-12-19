@@ -26,8 +26,9 @@
 
 use crate::sys::Error;
 
-/// Records that are part of the program, a power of two.
-pub(crate) const FIRST: usize = 512;
+/// Records that are part of the program, a power of two (8 KiB in `.bss`,
+/// growing dynamically to `512`, `1024`, ... on demand).
+pub(crate) const FIRST: usize = 256;
 /// Records kept for the splits that the block of a larger table may take:
 /// two a level, from the largest block to the smallest (a page).
 const SPARE: usize = 2 * (64 - 12);
@@ -58,9 +59,14 @@ pub(crate) struct Record {
     bucket: u32,
     bits: u8,
     state: u8,
+    /// True when this root source was leased dynamically via `MemoryLease`
+    /// and may be returned to the parent broker once all children merge free.
+    leased: bool,
 }
 
-const EMPTY: Record = Record { slot: 0, up: NONE, buddy: NONE, prev: NONE, next: NONE, chain: NONE, bucket: NONE, bits: 0, state: UNUSED };
+const EMPTY: Record =
+    Record { slot: 0, up: NONE, buddy: NONE, prev: NONE, next: NONE, chain: NONE, bucket: NONE, bits: 0, state: UNUSED, leased: false };
+const ZERO: Record = Record { slot: 0, up: 0, buddy: 0, prev: 0, next: 0, chain: 0, bucket: 0, bits: 0, state: UNUSED, leased: false };
 
 /// A table made by [`Ops::table`].
 pub(crate) struct Table {
@@ -99,11 +105,40 @@ pub(crate) struct Blocks {
     lists: [u32; 64],
     sizes: u64,
     bytes: u64,
+    /// Lazy initialization flag so static `TREE` stays 100% zero-initialized in
+    /// `.bss` (zero `.data` bytes copied on `spawn`).
+    inited: bool,
 }
 
 impl Blocks {
     pub(crate) const fn new() -> Blocks {
-        Blocks { first: [EMPTY; FIRST], grown: None, unused: NONE, unused_count: 0, fresh: 0, lists: [NONE; 64], sizes: 0, bytes: 0 }
+        Blocks {
+            first: [ZERO; FIRST],
+            grown: None,
+            unused: 0,
+            unused_count: 0,
+            fresh: 0,
+            lists: [0; 64],
+            sizes: 0,
+            bytes: 0,
+            inited: false,
+        }
+    }
+
+    #[inline(always)]
+    fn ensure_init(&mut self) {
+        if !self.inited {
+            self.init_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slow(&mut self) {
+        self.first.fill(EMPTY);
+        self.unused = NONE;
+        self.lists.fill(NONE);
+        self.inited = true;
     }
 
     fn table(&mut self) -> &mut [Record] {
@@ -217,6 +252,18 @@ impl Blocks {
     /// Add the Untyped in `slot`, of `2^bits` bytes, as a source. False
     /// when the table has no room (the source is then not used).
     pub(crate) fn add_source(&mut self, ops: &mut impl Ops, slot: u64, bits: u8) -> bool {
+        self.add_source_inner(ops, slot, bits, false)
+    }
+
+    /// Add a dynamically leased Untyped in `slot` of `2^bits` bytes that may
+    /// later be detached and returned via [`Blocks::take_free_leased`] once
+    /// all of its children are freed and coalesced.
+    pub(crate) fn add_leased_source(&mut self, ops: &mut impl Ops, slot: u64, bits: u8) -> bool {
+        self.add_source_inner(ops, slot, bits, true)
+    }
+
+    fn add_source_inner(&mut self, ops: &mut impl Ops, slot: u64, bits: u8, leased: bool) -> bool {
+        self.ensure_init();
         let Ok(slot) = u32::try_from(slot) else { return false };
         if bits > 63 {
             return false;
@@ -225,8 +272,30 @@ impl Blocks {
             self.grow(ops);
         }
         let Some(i) = self.record(slot, bits, NONE) else { return false };
+        self.at(i).leased = leased;
         self.list(i);
         true
+    }
+
+    /// Detach one completely free dynamically leased root source, returning
+    /// `(slot, bits)` so the caller can return it to the parent broker.
+    pub(crate) fn take_free_leased(&mut self) -> Option<(u64, u8)> {
+        let mut sizes = self.sizes;
+        while sizes != 0 {
+            let sz = sizes.trailing_zeros() as usize;
+            sizes &= sizes - 1;
+            let mut i = self.lists[sz];
+            while i != NONE {
+                let r = self.get(i);
+                if r.up == NONE && r.leased {
+                    self.unlist(i, USED);
+                    self.forget(i);
+                    return Some((u64::from(r.slot), r.bits));
+                }
+                i = r.next;
+            }
+        }
+        None
     }
 
     /// Bytes in free blocks.

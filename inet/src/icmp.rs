@@ -92,6 +92,39 @@ pub struct QuotedTcp {
     pub seq: u32,
 }
 
+/// The UDP datagram an ICMPv4 Fragmentation Needed error quotes ([`too_big_udp`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotedUdp {
+    pub src: crate::Ipv4,
+    pub dst: crate::Ipv4,
+    pub src_port: u16,
+    pub dst_port: u16,
+}
+
+/// Parse an ICMPv4 Type 3 Code 4 ("Fragmentation needed") message quoting a UDP
+/// datagram (RFC 1191 / RFC 8899 QUIC DPLPMTUD).
+pub fn too_big_udp(m: &Message<'_>) -> Option<(u16, QuotedUdp)> {
+    if m.kind != UNREACHABLE || m.code != FRAGMENTATION_NEEDED {
+        return None;
+    }
+    let d = m.data;
+    if d.len() < 20 || d[0] >> 4 != 4 || d[9] != crate::ipv4::UDP {
+        return None;
+    }
+    let ihl = usize::from(d[0] & 0xF) * 4;
+    let u = d.get(ihl..ihl.checked_add(4)?).filter(|_| ihl >= 20)?;
+    let quoted_len = u16::from_be_bytes([d[2], d[3]]);
+    let mtu = match u16::from_be_bytes([m.rest[2], m.rest[3]]) {
+        0 => quoted_len / 2,
+        n => n,
+    };
+    let ip = |at: usize| crate::Ipv4([d[at], d[at + 1], d[at + 2], d[at + 3]]);
+    Some((
+        mtu,
+        QuotedUdp { src: ip(12), dst: ip(16), src_port: u16::from_be_bytes([u[0], u[1]]), dst_port: u16::from_be_bytes([u[2], u[3]]) },
+    ))
+}
+
 /// Write an echo request or reply (`kind`) carrying `data`; returns its
 /// length.
 pub fn echo(out: &mut [u8], kind: u8, id: u16, seq: u16, data: &[u8]) -> Option<usize> {
@@ -151,5 +184,8 @@ mod tests {
         let mut udp = quote;
         udp[9] = 17;
         assert!(too_big(&Message { data: &udp, ..m }).is_none());
+        let (umtu, uq) = too_big_udp(&Message { data: &udp, ..m }).unwrap();
+        assert_eq!(umtu, 1400);
+        assert_eq!((uq.src, uq.dst, uq.src_port, uq.dst_port), (crate::Ipv4([10, 0, 2, 15]), crate::Ipv4([10, 0, 2, 2]), 40000, 80));
     }
 }

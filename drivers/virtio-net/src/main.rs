@@ -352,18 +352,17 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     inject::interrupts(signals.sender(RX | TX)?);
     // A frame takes a header and its data: two descriptors each way.
     let mut rx = transport.queue(&dma, 0, QUEUE_SIZE, 2, Some(rx_v))?;
-    let mut tx = transport.queue(&dma, 1, QUEUE_SIZE, 2, Some(tx_v))?;
-    // Watch both RX and TX queues when each has a dedicated non-shared MSI-X
-    // entry (`entries >= 3`: vector 0 = RX, vector 1 = TX, vector 2 = CONFIG),
-    // matching `virtio-blk` so config/link-change interrupts are never masked
-    // or conflated with a queue's used index.
-    if entries >= 3 {
-        if let Err(e) = rx.watch(&interrupts[0]) {
-            println!("virtio-net: rx completions wait for the interrupt alone: {e:?}");
-        }
-        if let Err(e) = tx.watch(&interrupts[1]) {
-            println!("virtio-net: tx completions wait for the interrupt alone: {e:?}");
-        }
+    let tx = transport.queue(&dma, 1, QUEUE_SIZE, 2, Some(tx_v))?;
+    // Watch the RX queue when it has a dedicated non-shared MSI-X entry
+    // (`entries >= 3`: vector 0 = RX, vector 1 = TX, vector 2 = CONFIG), so an
+    // idling processor sees arriving frames without waiting for an interrupt
+    // while config/link-change interrupts on vector 2 are never masked.
+    // Sent frames are not watched: watching TX costs transmit throughput and
+    // adds a second idle-watch word on the network CPU.
+    if entries >= 3
+        && let Err(e) = rx.watch(&interrupts[0])
+    {
+        println!("virtio-net: rx completions wait for the interrupt alone: {e:?}");
     }
     // The link's changes, and a device asking to be reset (`needs_reset`).
     transport.config_interrupt(cfg_v)?;

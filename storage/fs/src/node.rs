@@ -144,6 +144,7 @@ impl Leaf {
 
     /// `Ok(i)`: item `i` has `key`. `Err(i)`: none has, and it would be
     /// item `i`.
+    #[inline]
     pub fn search(&self, key: &Key) -> Result<usize, usize> {
         let (mut lo, mut hi) = (0, self.len());
         while lo < hi {
@@ -160,9 +161,11 @@ impl Leaf {
         Err(lo)
     }
 
-    /// Move the values together at the end of the page.
+    /// Move the values together at the end of the page without heap allocation.
+    #[cold]
+    #[inline(never)]
     fn compact(&mut self) {
-        let mut fresh = crate::zeroed();
+        let mut fresh = [0u8; BLOCK];
         let n = self.len();
         let mut heap = BLOCK;
         for i in 0..n {
@@ -177,11 +180,12 @@ impl Leaf {
         fresh[0] = KIND_LEAF;
         wr16(&mut fresh[..], 2, n);
         wr16(&mut fresh[..], 4, heap);
-        self.buf = fresh;
+        self.buf.copy_from_slice(&fresh);
     }
 
     /// Make `key` item `i` with value `val`; `false` (and nothing changed)
     /// when the leaf has no room.
+    #[inline]
     pub fn insert(&mut self, i: usize, key: &Key, val: &[u8]) -> bool {
         debug_assert!(val.len() <= MAX_VAL);
         let n = self.len();
@@ -204,20 +208,27 @@ impl Leaf {
         true
     }
 
+    #[inline]
     pub fn remove(&mut self, i: usize) {
         let n = self.len();
         let at = HDR + i * SLOT;
+        let off = rd16(&self.buf[..], at + Key::LEN);
         let len = rd16(&self.buf[..], at + Key::LEN + 2);
         self.buf.copy_within(at + SLOT..HDR + n * SLOT, at);
         wr16(&mut self.buf[..], 2, n - 1);
         self.live -= len;
         if n == 1 {
             wr16(&mut self.buf[..], 4, BLOCK);
+        } else if off == self.heap() {
+            // Reclaim tail-of-heap immediately (common for create->rename->unlink),
+            // avoiding periodic full-page compaction.
+            wr16(&mut self.buf[..], 4, off + len);
         }
     }
 
     /// Give item `i` the value `val`; `false` when it does not fit (the
     /// item is then gone: the caller splits and inserts it).
+    #[inline]
     pub fn replace(&mut self, i: usize, val: &[u8]) -> bool {
         let at = HDR + i * SLOT + Key::LEN;
         if rd16(&self.buf[..], at + 2) == val.len() {

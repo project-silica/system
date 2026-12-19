@@ -101,6 +101,27 @@ impl<N, H> PowerLedger<N, H> {
     pub fn notify_watchers(&mut self, mut signal: impl FnMut(&N) -> bool) {
         self.watchers.retain(|w| signal(w));
     }
+
+    /// Update live platform power/battery/thermal telemetry (from dynamic ACPI
+    /// FADT/EC/thermal probes) and wake all subscribed `silica.power.Manager`
+    /// watchers when state changes.
+    pub fn update_telemetry(
+        &mut self,
+        source: PowerSource,
+        battery_pct: u8,
+        charging: bool,
+        thermal_mc: i32,
+        mut signal_watcher: impl FnMut(&N) -> bool,
+    ) {
+        let pct = battery_pct.min(100);
+        if self.source != source || self.battery_pct != pct || self.charging != charging || self.thermal_mc != thermal_mc {
+            self.source = source;
+            self.battery_pct = pct;
+            self.charging = charging;
+            self.thermal_mc = thermal_mc;
+            self.watchers.retain(|w| signal_watcher(w));
+        }
+    }
 }
 
 #[cfg(test)]

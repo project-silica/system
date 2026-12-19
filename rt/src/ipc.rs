@@ -72,8 +72,15 @@ pub(crate) fn init(buffer: u64, first_free: u64, slots: u64) {
         GROW_SCRATCH_FR.store(start + 1, Ordering::Relaxed);
         start += 2;
     }
-    for s in start..slots.min(MANAGED as u64) {
-        release_slot(s);
+    let end = slots.min(MANAGED as u64);
+    let mut s = start;
+    while s < end {
+        let word = (s / 64) as usize;
+        let lo = s % 64;
+        let hi = (end - (word as u64 * 64)).min(64);
+        let mask = if hi - lo == 64 { u64::MAX } else { ((1u64 << (hi - lo)) - 1) << lo };
+        FREE[word].store(mask, Ordering::Relaxed);
+        s = (word as u64 + 1) * 64;
     }
     crate::thread::accept_all(&self::buffer());
 }

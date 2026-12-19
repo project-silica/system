@@ -7,6 +7,7 @@
 use crate::checksum::Sum;
 use crate::{Ipv6, Mac, Malformed, be16, be32, ipv6};
 
+pub const PACKET_TOO_BIG: u8 = 2;
 pub const ECHO_REQUEST: u8 = 128;
 pub const ECHO_REPLY: u8 = 129;
 pub const ROUTER_SOLICITATION: u8 = 133;
@@ -61,7 +62,18 @@ pub struct RouterAdv {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotedV6 {
+    pub proto: u8,
+    pub src: Ipv6,
+    pub dst: Ipv6,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub tcp_seq: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Message<'a> {
+    PacketTooBig { mtu: u32, quoted: &'a [u8] },
     EchoRequest { id: u16, seq: u16, data: &'a [u8] },
     EchoReply { id: u16, seq: u16, data: &'a [u8] },
     NeighborSolicitation { target: Ipv6, src_mac: Option<Mac> },
@@ -93,6 +105,12 @@ pub fn parse(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Message<'_>, Malformed> {
     let kind = p[0];
     let code = p[1];
     match kind {
+        PACKET_TOO_BIG => {
+            if code != 0 || p.len() < 8 {
+                return Err(Malformed::Truncated);
+            }
+            Ok(Message::PacketTooBig { mtu: be32(p, 4), quoted: &p[8..] })
+        }
         ECHO_REQUEST | ECHO_REPLY => {
             if code != 0 {
                 return Err(Malformed::BadHeader);
@@ -305,6 +323,28 @@ pub fn build_neighbor_advertisement(
     Some(finalize(buf, src, dst))
 }
 
+/// Extract the quoted IPv6 TCP or UDP 4-tuple (plus TCP sequence number when
+/// `proto == ipv6::TCP`) from an ICMPv6 Type 2 Packet Too Big payload (RFC 4443 / RFC 8201).
+pub fn parse_quoted_v6(quoted: &[u8]) -> Option<QuotedV6> {
+    if quoted.len() < ipv6::HEADER + 4 || (quoted[0] >> 4) != 6 {
+        return None;
+    }
+    let proto = quoted[6];
+    let src = read_ipv6(quoted, 8);
+    let dst = read_ipv6(quoted, 24);
+    let l4 = &quoted[ipv6::HEADER..];
+    match proto {
+        ipv6::TCP => {
+            if l4.len() < 8 {
+                return None;
+            }
+            Some(QuotedV6 { proto, src, dst, src_port: be16(l4, 0), dst_port: be16(l4, 2), tcp_seq: be32(l4, 4) })
+        }
+        ipv6::UDP => Some(QuotedV6 { proto, src, dst, src_port: be16(l4, 0), dst_port: be16(l4, 2), tcp_seq: 0 }),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +410,39 @@ mod tests {
         assert_eq!(parsed.prefixes[0].prefix_len, 64);
         assert_eq!(parsed.dns_count, 1);
         assert_eq!(parsed.dns[0].0[0..4], [0x20, 0x01, 0x48, 0x60]);
+    }
+
+    #[test]
+    fn icmpv6_packet_too_big_parses_tcp_and_udp() {
+        let src = Ipv6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let dst = Ipv6([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]);
+        let mut msg = [0u8; 8 + ipv6::HEADER + 8];
+        msg[0] = PACKET_TOO_BIG;
+        msg[4..8].copy_from_slice(&1280u32.to_be_bytes());
+        msg[8] = 0x60;
+        msg[8 + 6] = ipv6::TCP;
+        msg[8 + 8..8 + 24].copy_from_slice(&src.0);
+        msg[8 + 24..8 + 40].copy_from_slice(&dst.0);
+        msg[8 + 40..8 + 42].copy_from_slice(&51234u16.to_be_bytes());
+        msg[8 + 42..8 + 44].copy_from_slice(&443u16.to_be_bytes());
+        msg[8 + 44..8 + 48].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        let n = finalize(&mut msg, dst, src);
+        let Message::PacketTooBig { mtu, quoted } = parse(&msg[..n], dst, src).unwrap() else {
+            panic!("expected PacketTooBig");
+        };
+        assert_eq!(mtu, 1280);
+        let q = parse_quoted_v6(quoted).unwrap();
+        assert_eq!(q, QuotedV6 { proto: ipv6::TCP, src, dst, src_port: 51234, dst_port: 443, tcp_seq: 0xDEAD_BEEF });
+
+        // UDP variant
+        msg[2..4].fill(0);
+        msg[8 + 6] = ipv6::UDP;
+        let n2 = finalize(&mut msg, dst, src);
+        let Message::PacketTooBig { mtu: mtu2, quoted: q2 } = parse(&msg[..n2], dst, src).unwrap() else {
+            panic!("expected UDP PacketTooBig");
+        };
+        assert_eq!(mtu2, 1280);
+        let uq = parse_quoted_v6(q2).unwrap();
+        assert_eq!(uq, QuotedV6 { proto: ipv6::UDP, src, dst, src_port: 51234, dst_port: 443, tcp_seq: 0 });
     }
 }

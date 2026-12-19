@@ -295,6 +295,7 @@ impl<H: Host> Server<H> {
         }
     }
 
+    #[inline(never)]
     fn move_entry(&mut self, name: &str, to: Handle, new_name: &str, replace: bool) -> Result<(), DirError> {
         // What the caller passed must be one of this server's own
         // capabilities, to a directory, that lets its holder add to it.
@@ -341,6 +342,7 @@ impl<H: Host> Server<H> {
         Ok((lent, (len as usize).min(CALL_MAX)))
     }
 
+    #[inline(never)]
     fn answer_entries<R: silica_idl_rt::ReplyBuf + ?Sized>(
         &mut self,
         request: &[u8],
@@ -383,6 +385,7 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         })
     }
 
+    #[inline]
     fn open_file(&mut self, name: &str, rights: u32) -> Result<dir::OpenFileReply<Handle>, DirError> {
         let who = self.who;
         let (id, kind) = self.host.volume()?.lookup(who.id, name).map_err(dir_error)?;
@@ -393,6 +396,7 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::OpenFileReply { file })
     }
 
+    #[inline(never)]
     fn open_dir(&mut self, name: &str, rights: u32) -> Result<dir::OpenDirReply<Handle>, DirError> {
         let who = self.who;
         let (id, kind) = self.host.volume()?.lookup(who.id, name).map_err(dir_error)?;
@@ -403,6 +407,7 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::OpenDirReply { dir })
     }
 
+    #[inline]
     fn create_file(&mut self, name: &str) -> Result<dir::CreateFileReply<Handle>, DirError> {
         let who = self.who;
         let id = self.host.volume()?.create(who.id, name, Kind::File, now()).map_err(dir_error)?;
@@ -411,6 +416,7 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::CreateFileReply { file })
     }
 
+    #[inline(never)]
     fn create_dir(&mut self, name: &str) -> Result<dir::CreateDirReply<Handle>, DirError> {
         let who = self.who;
         let id = self.host.volume()?.create(who.id, name, Kind::Directory, now()).map_err(dir_error)?;
@@ -419,6 +425,7 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::CreateDirReply { dir })
     }
 
+    #[inline]
     fn unlink(&mut self, name: &str) -> Result<dir::UnlinkReply, DirError> {
         let id = self.who.id;
         self.host.volume()?.unlink(id, name, now()).map_err(dir_error)?;
@@ -426,6 +433,7 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::UnlinkReply {})
     }
 
+    #[inline]
     fn rename(&mut self, old_name: &str, new_name: &str) -> Result<dir::RenameReply, DirError> {
         let id = self.who.id;
         self.host.volume()?.rename(id, old_name, id, new_name, now()).map_err(dir_error)?;
@@ -433,11 +441,13 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::RenameReply {})
     }
 
+    #[inline(never)]
     fn sync(&mut self) -> Result<dir::SyncReply, DirError> {
         self.host.volume()?.sync().map_err(dir_error)?;
         Ok(dir::SyncReply {})
     }
 
+    #[inline(never)]
     fn stats(&mut self) -> Result<dir::StatsReply, DirError> {
         let u = self.host.volume()?.usage();
         Ok(dir::StatsReply { total_blocks: u.total_blocks, free_blocks: u.free_blocks, generation: u.generation })
@@ -447,22 +457,26 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         unreachable!("entries is answered by Server::answer_entries")
     }
 
+    #[inline(never)]
     fn rename_to(&mut self, name: &str, to: Handle, new_name: &str) -> Result<dir::RenameToReply, DirError> {
         self.move_entry(name, to, new_name, true)?;
         Ok(dir::RenameToReply {})
     }
 
+    #[inline(never)]
     fn move_new(&mut self, name: &str, to: Handle, new_name: &str) -> Result<dir::MoveNewReply, DirError> {
         self.move_entry(name, to, new_name, false)?;
         Ok(dir::MoveNewReply {})
     }
 
+    #[inline(never)]
     fn restrict(&mut self, rights: u32) -> Result<dir::RestrictReply<Handle>, DirError> {
         let who = self.who;
         let dir = Who { scopes: who.scopes & u64::from(rights), ..who }.mint(self.endpoint).ok_or(DirError::NoRoom)?;
         Ok(dir::RestrictReply { dir })
     }
 
+    #[inline(never)]
     fn watch(&mut self, changed: Handle) -> Result<dir::WatchReply, DirError> {
         let id = self.who.id;
         // The root is watched with no volume too: for the volume.
@@ -484,10 +498,14 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::WatchReply {})
     }
 
+    #[cold]
+    #[inline(never)]
     fn check(&mut self, data: bool) -> Result<dir::CheckReply, DirError> {
         self.host.check(data)
     }
 
+    #[cold]
+    #[inline(never)]
     fn recovery_key(&mut self) -> Result<dir::RecoveryKeyReply<'_>, DirError> {
         self.buf.clear();
         // Wiped before the next call whether or not the key was set: the
@@ -497,6 +515,8 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::RecoveryKeyReply { key: &self.buf })
     }
 
+    #[cold]
+    #[inline(never)]
     fn recover(&mut self, key: &[u8]) -> Result<dir::RecoverReply, DirError> {
         self.host.recover(key)?;
         self.changed(ROOT);
@@ -511,6 +531,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         Ok(file::StatReply { stat: file::Stat { id: s.id, size: s.size, generation: s.generation, modified_ns: s.modified_ns } })
     }
 
+    #[inline]
     fn read(&mut self, offset: u64, len: u32) -> Result<file::ReadReply<'_>, FileError> {
         let id = self.who.id;
         let len = (len as usize).min(silica_fs::BLOCK);
@@ -535,6 +556,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         Ok(file::WriteReply { written: data.len() as u32 })
     }
 
+    #[inline(never)]
     fn read_frame(&mut self, offset: u64, frame: Handle, frame_offset: u32, len: u32) -> Result<file::ReadFrameReply, FileError> {
         let id = self.who.id;
         let (lent, len) = Self::lent(&frame, frame_offset, len, Rights(Rights::READ.0 | Rights::WRITE.0))?;
@@ -546,6 +568,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         Ok(file::ReadFrameReply { read: read as u32 })
     }
 
+    #[inline(never)]
     fn write_frame(&mut self, offset: u64, frame: Handle, frame_offset: u32, len: u32) -> Result<file::WriteFrameReply, FileError> {
         let id = self.who.id;
         let (lent, len) = Self::lent(&frame, frame_offset, len, Rights::READ)?;
@@ -565,6 +588,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         Ok(file::WriteFrameReply { written: done as u32 })
     }
 
+    #[inline(never)]
     fn truncate(&mut self, size: u64) -> Result<file::TruncateReply, FileError> {
         let id = self.who.id;
         self.file()?.truncate(id, size, now()).map_err(file_error)?;
@@ -572,16 +596,19 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         Ok(file::TruncateReply {})
     }
 
+    #[inline(never)]
     fn sync(&mut self) -> Result<file::SyncReply, FileError> {
         self.file()?.sync().map_err(file_error)?;
         Ok(file::SyncReply {})
     }
 
+    #[inline(never)]
     fn lock(&mut self, shared: bool, holder: Handle, wait: bool) -> Result<file::LockReply<Handle>, FileError> {
         let r = self.lock_range_inner(0, 0, shared, holder, wait)?;
         Ok(file::LockReply { held: r.held, service: r.service })
     }
 
+    #[inline(never)]
     fn lock_range(
         &mut self,
         offset: u64,
@@ -596,6 +623,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         self.lock_range_inner(offset, len, shared, holder, wait)
     }
 
+    #[inline(never)]
     fn map_ro(&mut self, offset: u64, len: u64) -> Result<file::MapRoReply<Handle>, FileError> {
         let id = self.who.id;
         let stat = self.file()?.stat(id).map_err(file_error)?;
@@ -626,11 +654,13 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         Ok(file::MapRoReply { frame, frame_offset: 0, mapped_len: mapped_len as u32 })
     }
 
+    #[inline(never)]
     fn sync_range(&mut self, _offset: u64, _len: u64) -> Result<file::SyncRangeReply, FileError> {
         self.file()?.sync().map_err(file_error)?;
         Ok(file::SyncRangeReply {})
     }
 
+    #[inline(never)]
     fn allocate(&mut self, offset: u64, len: u64) -> Result<file::AllocateReply, FileError> {
         let id = self.who.id;
         let end = offset.checked_add(len).ok_or(FileError::Invalid)?;
@@ -642,6 +672,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         Ok(file::AllocateReply {})
     }
 
+    #[inline(never)]
     fn restrict(&mut self, rights: u32) -> Result<file::RestrictReply<Handle>, FileError> {
         let who = self.who;
         let file = Who { scopes: who.scopes & u64::from(rights) & 0b11, ..who }.mint(self.endpoint).ok_or(FileError::NoRoom)?;
@@ -650,6 +681,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
 }
 
 impl<H: Host> Server<H> {
+    #[inline(never)]
     fn lock_range_inner(
         &mut self,
         offset: u64,

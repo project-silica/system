@@ -39,6 +39,8 @@ const MAX_UDP_GLOBAL: usize = 1024;
 const UDP_RING_BITS: core::ops::RangeInclusive<u8> = 16..=22;
 /// Maximum single UDP datagram payload (IPv4 1500 MTU - 20 - 8).
 pub const MAX_DGRAM: usize = 1472;
+/// Maximum coalesced UDP GSO ring write when `set_gso` is enabled (64 KiB).
+pub const MAX_GSO_BYTES: usize = 65536;
 /// Fixed header preceding each datagram inside a holder-paid UDP ring:
 /// `[flags: u8, rsv: u8, port: u16 LE, len: u32 LE, hi: u64 LE, lo: u64 LE]`.
 pub const UDP_FRAME_HDR: usize = 24;
@@ -144,6 +146,12 @@ struct UdpSocket {
     rx: StreamProducer,
     tx: StreamConsumer,
     opts: udp_proto::UdpOptions,
+    /// Active UDP GSO/GRO segment size in bytes (`0` = disabled; `1..=1472` = enabled).
+    gso_segment_size: u16,
+    /// Learned path MTU in bytes (default 1500; clamped by ICMPv4/ICMPv6 Packet Too Big).
+    path_mtu: u16,
+    /// Pending RX notification coalescing flag (flushed once per RX burst via `flush_udp_rx`).
+    rx_dirty: bool,
     /// Scratch for `recv_from` / `recv_from_v2` RPC reads from the holder's own ring.
     tx_hdr: [u8; UDP_FRAME_HDR],
     tx_hdr_have: usize,
@@ -180,7 +188,13 @@ impl UdpSocket {
         let hdr = encode_dgram_hdr(src, src_port, data.len());
         self.rx.write(&hdr);
         self.rx.write(data);
-        let _ = sys::signal(self.ready.cap.cap());
+        self.rx_dirty = true;
+    }
+
+    fn max_payload_for(&self, dst: IpAddr) -> usize {
+        let hdr = if matches!(dst, IpAddr::V6(_)) { 48 } else { 28 };
+        let by_pmtu = usize::from(self.path_mtu).saturating_sub(hdr);
+        if self.opts.dont_fragment { by_pmtu.min(MAX_DGRAM) } else { MAX_DGRAM }
     }
 }
 
@@ -250,6 +264,9 @@ pub struct UdpDns {
     sockets: Vec<UdpSocket>,
     next_sock_id: u32,
     queries: Vec<Option<DnsQuery>>,
+    /// Bitmask of occupied slots in `queries` (`queries_mask == 0` skips all
+    /// hot-path cache-line scans over the 24 KiB `queries` table).
+    queries_mask: u64,
     next_query_id: u32,
     cache: Vec<DnsCacheEntry>,
     dns_tcp: Option<DnsTcp>,
@@ -259,15 +276,15 @@ pub struct UdpDns {
 }
 
 impl UdpDns {
-    pub fn new(endpoint: Cap, note: Cap) -> UdpDns {
-        let mut queries = Vec::with_capacity(MAX_DNS_QUERIES);
-        queries.resize_with(MAX_DNS_QUERIES, || None);
+    /// Zero-allocation placeholder for temporary `core::mem::replace` swaps.
+    pub fn new_empty(endpoint: Cap, note: Cap) -> UdpDns {
         UdpDns {
             note,
             endpoint,
             sockets: Vec::new(),
             next_sock_id: 1,
-            queries,
+            queries: Vec::new(),
+            queries_mask: 0,
             next_query_id: 1,
             cache: Vec::new(),
             dns_tcp: None,
@@ -277,8 +294,50 @@ impl UdpDns {
         }
     }
 
+    pub fn new(endpoint: Cap, note: Cap) -> UdpDns {
+        Self::new_empty(endpoint, note)
+    }
+
+    fn ensure_queries(&mut self) {
+        if self.queries.is_empty() {
+            self.queries.reserve(MAX_DNS_QUERIES);
+            self.queries.resize_with(MAX_DNS_QUERIES, || None);
+        }
+    }
+
+    fn set_query(&mut self, slot: usize, q: Option<DnsQuery>) {
+        if q.is_some() {
+            self.queries_mask |= 1u64 << slot;
+        } else {
+            self.queries_mask &= !(1u64 << slot);
+        }
+        self.queries[slot] = q;
+    }
+
+    fn take_query(&mut self, slot: usize) -> Option<DnsQuery> {
+        self.queries_mask &= !(1u64 << slot);
+        self.queries[slot].take()
+    }
+
+    pub fn has_udp_sockets(&self) -> bool {
+        !self.sockets.is_empty()
+    }
+
     pub fn udp_socket_count(&self) -> u32 {
         self.sockets.len() as u32
+    }
+
+    /// Fast O(1) check before borrowing `Stack` for DNS-over-TCP fallback:
+    /// avoids swapping `UdpDns` or touching the 24 KiB `queries` table on the
+    /// hot TCP/UDP data path when no DNS work exists.
+    pub fn has_dns_tcp_work(&self) -> bool {
+        if self.dns_tcp.is_some() {
+            return true;
+        }
+        if self.queries_mask == 0 {
+            return false;
+        }
+        self.queries.iter().any(|q| matches!(q.as_ref().map(|x| &x.state), Some(DnsState::Pending { need_tcp: true, .. })))
     }
 
     fn port_in_use(&self, bind: IpAddr, port: u16) -> bool {
@@ -401,6 +460,9 @@ impl UdpDns {
             rx,
             tx,
             opts: default_udp_options(),
+            gso_segment_size: 0,
+            path_mtu: 1500,
+            rx_dirty: false,
             tx_hdr: [0; UDP_FRAME_HDR],
             tx_hdr_have: 0,
             tx_body_want: 0,
@@ -477,7 +539,7 @@ impl UdpDns {
         if !allowed {
             return Err(udp_proto::Error::NotGranted);
         }
-        if data_len > MAX_DGRAM {
+        if data_len > sock.max_payload_for(dst) {
             return Err(udp_proto::Error::TooLarge);
         }
         let local = match dst {
@@ -517,7 +579,8 @@ impl UdpDns {
                                 break;
                             }
                             let (_dst, _port, len) = decode_dgram_hdr(&sock.tx_hdr);
-                            if len > MAX_DGRAM {
+                            let max_len = if sock.gso_segment_size > 0 { MAX_GSO_BYTES } else { MAX_DGRAM };
+                            if len > max_len {
                                 // Malformed ring framing: drop remaining bytes cleanly.
                                 sock.tx_hdr_have = 0;
                                 sock.tx_body_want = 0;
@@ -530,27 +593,31 @@ impl UdpDns {
                         _ => break,
                     }
                 }
-                if sock.tx_body_have < sock.tx_body_want {
-                    match sock.tx.read(&mut sock.tx_body[sock.tx_body_have..sock.tx_body_want]) {
+                let seg_cap = if sock.gso_segment_size > 0 { usize::from(sock.gso_segment_size).min(MAX_DGRAM) } else { MAX_DGRAM };
+                let chunk_want = sock.tx_body_want.min(seg_cap);
+                if sock.tx_body_have < chunk_want {
+                    match sock.tx.read(&mut sock.tx_body[sock.tx_body_have..chunk_want]) {
                         Ok(Read::Bytes(n)) if n > 0 => {
                             sock.tx_body_have += n;
-                            if sock.tx_body_have < sock.tx_body_want {
+                            if sock.tx_body_have < chunk_want {
                                 break;
                             }
                         }
                         _ => break,
                     }
                 }
-                let (dst, dst_port, len) = decode_dgram_hdr(&sock.tx_hdr);
+                let (dst, dst_port, _total_len) = decode_dgram_hdr(&sock.tx_hdr);
                 let mut data = Vec::new();
-                if data.try_reserve_exact(len).is_ok() {
-                    data.extend_from_slice(&sock.tx_body[..len]);
+                if data.try_reserve_exact(chunk_want).is_ok() {
+                    data.extend_from_slice(&sock.tx_body[..chunk_want]);
                 }
-                sock.tx_hdr_have = 0;
-                sock.tx_body_want = 0;
+                sock.tx_body_want -= chunk_want;
                 sock.tx_body_have = 0;
+                if sock.tx_body_want == 0 {
+                    sock.tx_hdr_have = 0;
+                }
 
-                if dst.is_unspecified() || dst_port == 0 || data.len() != len {
+                if dst.is_unspecified() || dst_port == 0 || data.len() != chunk_want {
                     continue;
                 }
                 let fake_badge = sock.peer_scope << scope::SHIFT;
@@ -622,6 +689,43 @@ impl UdpDns {
     pub fn udp_get_options(&self, badge: u64) -> Result<udp_proto::GetOptionsReply, udp_proto::Error> {
         let idx = self.live_socket_idx(badge).ok_or(udp_proto::Error::Closed)?;
         Ok(udp_proto::GetOptionsReply { options: self.sockets[idx].opts.clone() })
+    }
+
+    pub fn udp_set_gso(&mut self, badge: u64, segment_size: u16) -> Result<udp_proto::SetGsoReply, udp_proto::Error> {
+        let idx = self.live_socket_idx(badge).ok_or(udp_proto::Error::Closed)?;
+        if usize::from(segment_size) > MAX_DGRAM {
+            return Err(udp_proto::Error::BadArgument);
+        }
+        self.sockets[idx].gso_segment_size = segment_size;
+        Ok(udp_proto::SetGsoReply {})
+    }
+
+    pub fn udp_path_mtu(&self, badge: u64) -> Result<udp_proto::PathMtuReply, udp_proto::Error> {
+        let idx = self.live_socket_idx(badge).ok_or(udp_proto::Error::Closed)?;
+        Ok(udp_proto::PathMtuReply { mtu: self.sockets[idx].path_mtu })
+    }
+
+    /// Flush coalesced RX wakeups once per receive burst (GRO batching).
+    pub fn flush_udp_rx(&mut self) {
+        for sock in &mut self.sockets {
+            if sock.rx_dirty {
+                sock.rx_dirty = false;
+                let _ = sys::signal(sock.ready.cap.cap());
+            }
+        }
+    }
+
+    /// Clamp learned path MTU on matching UDP socket(s) after ICMPv4
+    /// Fragmentation Needed or ICMPv6 Packet Too Big.
+    pub fn on_udp_pmtu(&mut self, local: IpAddr, local_port: u16, mtu: u16) {
+        let min_mtu: u16 = if matches!(local, IpAddr::V6(_)) { 1280 } else { 576 };
+        let clamped = mtu.max(min_mtu);
+        for sock in &mut self.sockets {
+            if sock.matches(local, local_port) && clamped < sock.path_mtu {
+                sock.path_mtu = clamped;
+                sock.rx_dirty = true;
+            }
+        }
     }
 
     fn cache_lookup(&mut self, name: &str, kind: u32, now: u64) -> Option<DnsCacheHit> {
@@ -701,6 +805,7 @@ impl UdpDns {
             return Err(dns_proto::Error::Malformed);
         }
         let owner = owner_id(badge);
+        self.ensure_queries();
         if self.queries.iter().flatten().filter(|q| q.owner == owner).count() >= MAX_DNS_PER_CALLER {
             return Err(dns_proto::Error::NoRoom);
         }
@@ -734,7 +839,7 @@ impl UdpDns {
             };
             let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
             let _ = sys::signal(ready.cap.cap());
-            self.queries[slot] = Some(DnsQuery { id, owner, ready, state: DnsState::Done(Ok((addrs, count, 3600))) });
+            self.set_query(slot, Some(DnsQuery { id, owner, ready, state: DnsState::Done(Ok((addrs, count, 3600))) }));
             return Ok((id, None));
         }
 
@@ -742,7 +847,7 @@ impl UdpDns {
         if let Some(hit) = self.cache_lookup(trimmed, kind.raw(), now) {
             let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
             let _ = sys::signal(ready.cap.cap());
-            self.queries[slot] = Some(DnsQuery { id, owner, ready, state: DnsState::Done(hit) });
+            self.set_query(slot, Some(DnsQuery { id, owner, ready, state: DnsState::Done(hit) }));
             return Ok((id, None));
         }
 
@@ -754,29 +859,32 @@ impl UdpDns {
         let mut query = [0u8; MAX_DNS_WIRE];
         let n = dns::build_query_type(&mut query, txid, trimmed, qtype, true).ok_or(dns_proto::Error::InvalidName)?;
         let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
-        self.queries[slot] = Some(DnsQuery {
-            id,
-            owner,
-            ready,
-            state: DnsState::Pending {
-                name: String::from(trimmed),
-                kind,
-                rr_qtype: None,
-                phase_aaaa,
-                acc_addrs: [IpAddr::V4(Ipv4::UNSPECIFIED); dns::MAX_ADDRS],
-                acc_count: 0,
-                acc_ttl: u32::MAX,
-                txid,
-                local_port,
-                server,
-                server_idx,
-                query,
-                query_len: n as u16,
-                retry_at: now + DNS_RETRY,
-                timeout_at: now + DNS_TIMEOUT,
-                need_tcp: false,
-            },
-        });
+        self.set_query(
+            slot,
+            Some(DnsQuery {
+                id,
+                owner,
+                ready,
+                state: DnsState::Pending {
+                    name: String::from(trimmed),
+                    kind,
+                    rr_qtype: None,
+                    phase_aaaa,
+                    acc_addrs: [IpAddr::V4(Ipv4::UNSPECIFIED); dns::MAX_ADDRS],
+                    acc_count: 0,
+                    acc_ttl: u32::MAX,
+                    txid,
+                    local_port,
+                    server,
+                    server_idx,
+                    query,
+                    query_len: n as u16,
+                    retry_at: now + DNS_RETRY,
+                    timeout_at: now + DNS_TIMEOUT,
+                    need_tcp: false,
+                },
+            }),
+        );
         Ok((id, Some(slot)))
     }
 
@@ -799,6 +907,7 @@ impl UdpDns {
             return Err(dns_proto::Error::Malformed);
         }
         let owner = owner_id(badge);
+        self.ensure_queries();
         let caller_count = self.queries.iter().flatten().filter(|q| q.owner == owner).count();
         if caller_count >= MAX_DNS_PER_CALLER {
             return Err(dns_proto::Error::NoRoom);
@@ -812,29 +921,32 @@ impl UdpDns {
         let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
         let id = self.next_query_id;
         self.next_query_id = self.next_query_id.wrapping_add(1).max(1);
-        self.queries[slot] = Some(DnsQuery {
-            id,
-            owner,
-            ready,
-            state: DnsState::Pending {
-                name: String::from(trimmed),
-                kind: dns_proto::QueryKind::A,
-                rr_qtype: Some(qtype),
-                phase_aaaa: false,
-                acc_addrs: [IpAddr::V4(Ipv4::UNSPECIFIED); dns::MAX_ADDRS],
-                acc_count: 0,
-                acc_ttl: u32::MAX,
-                txid,
-                local_port,
-                server,
-                server_idx,
-                query,
-                query_len: n as u16,
-                retry_at: now + DNS_RETRY,
-                timeout_at: now + DNS_TIMEOUT,
-                need_tcp: false,
-            },
-        });
+        self.set_query(
+            slot,
+            Some(DnsQuery {
+                id,
+                owner,
+                ready,
+                state: DnsState::Pending {
+                    name: String::from(trimmed),
+                    kind: dns_proto::QueryKind::A,
+                    rr_qtype: Some(qtype),
+                    phase_aaaa: false,
+                    acc_addrs: [IpAddr::V4(Ipv4::UNSPECIFIED); dns::MAX_ADDRS],
+                    acc_count: 0,
+                    acc_ttl: u32::MAX,
+                    txid,
+                    local_port,
+                    server,
+                    server_idx,
+                    query,
+                    query_len: n as u16,
+                    retry_at: now + DNS_RETRY,
+                    timeout_at: now + DNS_TIMEOUT,
+                    need_tcp: false,
+                },
+            }),
+        );
         Ok((id, Some(slot)))
     }
 
@@ -843,7 +955,7 @@ impl UdpDns {
         if matches!(self.queries[slot].as_ref().map(|q| &q.state), Some(DnsState::Pending { .. })) {
             return Err(dns_proto::Error::WouldBlock);
         }
-        let Some(DnsQuery { state: DnsState::DoneRr(res), .. }) = self.queries[slot].take() else {
+        let Some(DnsQuery { state: DnsState::DoneRr(res), .. }) = self.take_query(slot) else {
             return Err(dns_proto::Error::NoSuch);
         };
         let (bytes, count, ttl_s) = res?;
@@ -856,7 +968,7 @@ impl UdpDns {
         if matches!(self.queries[slot].as_ref().map(|q| &q.state), Some(DnsState::Pending { .. })) {
             return Err(dns_proto::Error::WouldBlock);
         }
-        let Some(DnsQuery { state: DnsState::Done(res), .. }) = self.queries[slot].take() else {
+        let Some(DnsQuery { state: DnsState::Done(res), .. }) = self.take_query(slot) else {
             return Err(dns_proto::Error::NoSuch);
         };
         let (addrs, count, ttl_s) = res?;
@@ -878,7 +990,7 @@ impl UdpDns {
         if matches!(self.queries[slot].as_ref().map(|q| &q.state), Some(DnsState::Pending { .. })) {
             return Err(dns_proto::Error::WouldBlock);
         }
-        let Some(DnsQuery { state: DnsState::Done(res), .. }) = self.queries[slot].take() else {
+        let Some(DnsQuery { state: DnsState::Done(res), .. }) = self.take_query(slot) else {
             return Err(dns_proto::Error::NoSuch);
         };
         let (addrs, count, ttl_s) = res?;
@@ -891,7 +1003,7 @@ impl UdpDns {
 
     pub fn dns_cancel(&mut self, badge: u64, query_id: u32) -> Result<dns_proto::CancelReply, dns_proto::Error> {
         let slot = self.find_query_slot(badge, query_id).ok_or(dns_proto::Error::NoSuch)?;
-        self.queries[slot] = None;
+        self.set_query(slot, None);
         Ok(dns_proto::CancelReply {})
     }
 
@@ -1135,11 +1247,13 @@ impl UdpDns {
 
     pub fn deadline(&self) -> u64 {
         let mut d = u64::MAX;
-        for q in self.queries.iter().flatten() {
-            if let DnsState::Pending { retry_at, timeout_at, need_tcp, .. } = q.state {
-                d = d.min(timeout_at);
-                if !need_tcp {
-                    d = d.min(retry_at);
+        if self.queries_mask != 0 {
+            for q in self.queries.iter().flatten() {
+                if let DnsState::Pending { retry_at, timeout_at, need_tcp, .. } = q.state {
+                    d = d.min(timeout_at);
+                    if !need_tcp {
+                        d = d.min(retry_at);
+                    }
                 }
             }
         }
@@ -1153,6 +1267,9 @@ impl UdpDns {
     }
 
     pub fn on_time(&mut self, now: u64, lease: Option<&Lease>, ipv6_dns: &[Ipv6]) -> u64 {
+        if self.queries_mask == 0 {
+            return 0;
+        }
         let mut resend_mask = 0u64;
         for (slot, slot_opt) in self.queries.iter_mut().enumerate() {
             let Some(q) = slot_opt.as_mut() else { continue };
@@ -1188,6 +1305,9 @@ impl UdpDns {
     }
 
     pub fn address_gone(&mut self) {
+        if self.queries_mask == 0 {
+            return;
+        }
         for q in self.queries.iter_mut().flatten() {
             if let DnsState::Pending { server, .. } = q.state
                 && !server.is_v6()
@@ -1201,18 +1321,26 @@ impl UdpDns {
     pub fn forget_owner(&mut self, owner: u64) {
         let id = owner_id(owner);
         self.sockets.retain(|s| s.owner != id);
-        for slot in &mut self.queries {
+        if self.queries_mask == 0 {
+            return;
+        }
+        for (i, slot) in self.queries.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|q| q.owner == id) {
                 *slot = None;
+                self.queries_mask &= !(1u64 << i);
             }
         }
     }
 
     pub fn forget_ended(&mut self) {
         self.sockets.retain(|s| s.is_alive());
-        for slot in &mut self.queries {
+        if self.queries_mask == 0 {
+            return;
+        }
+        for (i, slot) in self.queries.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|q| !q.ready.is_alive()) {
                 *slot = None;
+                self.queries_mask &= !(1u64 << i);
             }
         }
     }

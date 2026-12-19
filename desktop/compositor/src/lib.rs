@@ -427,7 +427,11 @@ pub struct CompositorCore {
     clipboard: String,
     clipboard_types: Vec<String>,
     clipboard_mimes: BTreeMap<String, Vec<u8>>,
+    clipboard_lazy_owner: Option<u32>,
     pointer_locked_surface: Option<u32>,
+    privacy_camera: bool,
+    privacy_mic: bool,
+    privacy_screen: bool,
     drag_offer: Option<DragOffer>,
     dropped_offer: Option<(u32, DragOffer)>,
     // Optional explicit animation state (0 idle wakeups when settled)
@@ -493,7 +497,11 @@ impl CompositorCore {
             clipboard: String::new(),
             clipboard_types: Vec::new(),
             clipboard_mimes: BTreeMap::new(),
+            clipboard_lazy_owner: None,
             pointer_locked_surface: None,
+            privacy_camera: false,
+            privacy_mic: false,
+            privacy_screen: false,
             drag_offer: None,
             dropped_offer: None,
             animation: None,
@@ -1043,6 +1051,7 @@ impl CompositorCore {
         self.clipboard_mimes.insert(String::from("text/plain"), text.as_bytes().to_vec());
         self.clipboard_types.clear();
         self.clipboard_types.push(String::from("text/plain"));
+        self.clipboard_lazy_owner = None;
         Ok(())
     }
 
@@ -1077,6 +1086,7 @@ impl CompositorCore {
             self.clipboard_mimes.insert(t.clone(), payload.clone());
         }
         self.clipboard_types = mime_types;
+        self.clipboard_lazy_owner = None;
         Ok(())
     }
 
@@ -1116,7 +1126,38 @@ impl CompositorCore {
         }
         self.clipboard_mimes.insert(mime_type, payload);
         self.clipboard_types = self.clipboard_mimes.keys().cloned().collect();
+        self.clipboard_lazy_owner = None;
         Ok(())
+    }
+
+    /// Focus-gated lazy multi-MIME clipboard offer (`Surface::clipboard_offer_lazy @32`):
+    /// records the advertised MIME list without eagerly copying payload bytes into
+    /// compositor memory.
+    pub fn clipboard_offer_lazy(&mut self, surface_id: u32, mime_types: Vec<String>) -> Result<(), SurfaceError> {
+        if self.focused_window_id() != Some(surface_id) {
+            return Err(SurfaceError::Denied);
+        }
+        if mime_types.is_empty() || mime_types.len() > MAX_CLIPBOARD_MIMES || mime_types.iter().any(|t| t.is_empty() || t.len() > 128) {
+            return Err(SurfaceError::InvalidSize);
+        }
+        self.clipboard.clear();
+        self.clipboard_mimes.clear();
+        self.clipboard_types = mime_types;
+        self.clipboard_lazy_owner = Some(surface_id);
+        Ok(())
+    }
+
+    /// Surface currently owning a lazy clipboard offer, if any.
+    pub fn clipboard_lazy_owner(&self) -> Option<u32> {
+        self.clipboard_lazy_owner
+    }
+
+    /// Focus-gated check whether `mime_type` is offered by the active clipboard.
+    pub fn clipboard_has_mime(&self, surface_id: u32, mime_type: &str) -> Result<bool, SurfaceError> {
+        if self.focused_window_id() != Some(surface_id) {
+            return Err(SurfaceError::Denied);
+        }
+        Ok(self.clipboard_types.iter().any(|t| t == mime_type))
     }
 
     /// Query MIME types currently offered by the clipboard (`Surface::clipboard_types @18`).
@@ -1489,6 +1530,65 @@ impl CompositorCore {
     /// Whether a specific output has pending damage.
     pub fn output_dirty(&self, output_idx: usize) -> bool {
         self.damage.get(output_idx).is_some_and(DamageTracker::is_dirty)
+    }
+
+    /// Return the surface ID eligible for zero-copy direct GPU scanout on
+    /// `output_idx` when no lock screen, startup splash, animation, glass blur,
+    /// drag preview, or software cursor overlays the output and the topmost
+    /// visible surface fills the exact output rectangle.
+    /// Update tamper-proof Capability Shield privacy HUD indicators drawn above
+    /// all windows whenever Camera, Microphone, or Screen Share is active.
+    pub fn set_privacy_indicators(&mut self, camera: bool, mic: bool, screen: bool) {
+        if self.privacy_camera == camera && self.privacy_mic == mic && self.privacy_screen == screen {
+            return;
+        }
+        self.privacy_camera = camera;
+        self.privacy_mic = mic;
+        self.privacy_screen = screen;
+        if let Some(out) = self.outputs.iter().find(|o| o.primary).copied().or_else(|| self.outputs.first().copied()) {
+            let pill = Rect::new(out.x + out.width as i32 - 84, out.y + 8, 76, 28);
+            self.mark_desktop_damage(pill);
+        }
+    }
+
+    /// True when any tamper-proof Capability Shield privacy indicator must be visible.
+    pub fn any_privacy_indicator(&self) -> bool {
+        self.privacy_camera || self.privacy_mic || self.privacy_screen
+    }
+
+    pub fn direct_scanout_candidate(&self, output_idx: usize, hw_cursor: bool) -> Option<u32> {
+        if self.locked
+            || self.startup
+            || self.animation.is_some()
+            || self.any_privacy_indicator()
+            || (!hw_cursor && self.pointer_locked_surface.is_none())
+        {
+            return None;
+        }
+        if !matches!(self.grab, Grab::None) {
+            return None;
+        }
+        let out = *self.outputs.get(output_idx)?;
+        let out_rect = Rect::new(out.x, out.y, out.width, out.height);
+        let top =
+            self.windows.iter().rev().find(|w| w.visible && w.tile != Tile::Minimized && !w.drawn_rect().intersect(out_rect).is_empty())?;
+        if top.tile != Tile::Fullscreen || top.drawn_rect() != out_rect || !top.regions.material.is_empty() {
+            return None;
+        }
+        Some(top.id)
+    }
+
+    /// Consume and clamp pending dirty rectangles for `output_idx` after a
+    /// direct GPU scanout present bypassed CPU composition.
+    pub fn consume_output_damage(&mut self, output_idx: usize) -> Vec<Rect> {
+        let Some(&out) = self.outputs.get(output_idx) else {
+            return Vec::new();
+        };
+        let Some(dt) = self.damage.get_mut(output_idx) else {
+            return Vec::new();
+        };
+        let bounds = Rect::new(0, 0, out.width, out.height);
+        dt.take_rects().into_iter().map(|r| r.intersect(bounds)).filter(|r| !r.is_empty()).collect()
     }
 
     /// Mark all outputs completely dirty.
@@ -2015,6 +2115,10 @@ impl CompositorCore {
         let _ = removed.transition(WindowPhase::Dead);
         if self.pointer_locked_surface == Some(id) {
             self.pointer_locked_surface = None;
+        }
+        if self.clipboard_lazy_owner == Some(id) {
+            self.clipboard_lazy_owner = None;
+            self.clipboard_types.clear();
         }
 
         // Save last floating geometry for Normal apps.
@@ -3670,6 +3774,26 @@ impl CompositorCore {
                     let opacity = self.animation.map_or(255, |a| ((1000 - a.progress_milli) * 255 / 1000) as u8);
                     canvas.blend_rect(dirty, brand::BACKGROUND.with_alpha(opacity));
                     brand::draw(&mut canvas.with_clip(dirty), out.width as i32 / 2, (out.height as i32 - brand::SIZE as i32) / 2, opacity);
+                }
+
+                // 3b. Tamper-proof Capability Shield privacy HUD indicators (Camera / Mic / Screen Share).
+                if out.primary && self.any_privacy_indicator() && out.width >= 96 && out.height >= 40 {
+                    let count = u32::from(self.privacy_camera) + u32::from(self.privacy_mic) + u32::from(self.privacy_screen);
+                    let pill_w = 14 + count * 16;
+                    let pill = Rect::new(out.width as i32 - pill_w as i32 - 12, 12, pill_w, 20);
+                    fill_rounded_rect(&mut canvas, pill, 10.0, Color::rgba(18, 22, 28, 224));
+                    let mut dx = pill.x + 8;
+                    if self.privacy_camera {
+                        fill_rounded_rect(&mut canvas, Rect::new(dx, pill.y + 5, 10, 10), 5.0, Color::rgb(34, 197, 94));
+                        dx += 16;
+                    }
+                    if self.privacy_mic {
+                        fill_rounded_rect(&mut canvas, Rect::new(dx, pill.y + 5, 10, 10), 5.0, Color::rgb(245, 158, 11));
+                        dx += 16;
+                    }
+                    if self.privacy_screen {
+                        fill_rounded_rect(&mut canvas, Rect::new(dx, pill.y + 5, 10, 10), 5.0, Color::rgb(239, 68, 68));
+                    }
                 }
 
                 // 4. Software pointer cursor when hardware cursor plane is unavailable.
@@ -5653,6 +5777,9 @@ mod tests {
             fn set_reduce_transparency(&mut self, _enabled: bool) -> Result<SetReduceTransparencyReply, CompError> {
                 Ok(SetReduceTransparencyReply {})
             }
+            fn set_privacy_indicators(&mut self, _c: bool, _m: bool, _s: bool) -> Result<comp_proto::SetPrivacyIndicatorsReply, CompError> {
+                Ok(comp_proto::SetPrivacyIndicatorsReply {})
+            }
             fn displays_v2<'a>(&'a mut self) -> comp_proto::DisplaysV2Reply<'a> {
                 comp_proto::DisplaysV2Reply { displays: Array::new(&[]), theme: WireTheme::DaylightQuartz }
             }
@@ -6306,5 +6433,79 @@ mod app_identity_tests {
         assert!(n >= AppIdentities::min_capacity(PAGE), "{n} identities of the longest kind fit");
         assert!(t.encode().len() <= PAGE);
         assert_eq!(t.grant("0"), Ok((n, true)), "a shorter one may still fit");
+    }
+
+    #[test]
+    fn direct_scanout_selects_only_unoccluded_fullscreen_surface() {
+        use crate::{CompositorCore, OutputGeometry, Rect, SurfaceRole, Tile};
+        let mut c = CompositorCore::new();
+        c.set_outputs(vec![OutputGeometry {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            refresh_mhz: 60_000,
+            primary: true,
+            scale_pct: 100,
+        }]);
+        c.startup = false;
+        let sid = c.create_surface("browser", "browser", SurfaceRole::Normal, 1280, 800).unwrap();
+        let cfg = c.configure_for(sid).unwrap();
+        c.ack_configure(sid, cfg.serial).unwrap();
+        c.attach_surface(sid, cfg.width, cfg.height, cfg.width).unwrap();
+        c.present_surface(sid, &[], cfg.serial).unwrap();
+        // Windowed surface is not eligible for direct scanout.
+        assert_eq!(c.direct_scanout_candidate(0, true), None);
+        // Make it fullscreen covering the exact output rect.
+        if let Some(w) = c.windows.iter_mut().find(|w| w.id == sid) {
+            w.tile = Tile::Fullscreen;
+            w.rect = Rect::new(0, 0, 1280, 800);
+        }
+        assert_eq!(c.direct_scanout_candidate(0, true), Some(sid));
+        // Without hardware cursor (and without pointer lock), CPU cursor overlay disqualifies direct scanout.
+        assert_eq!(c.direct_scanout_candidate(0, false), None);
+        // Active camera/mic/screen-share privacy HUD must never be bypassed by fullscreen direct scanout.
+        c.set_privacy_indicators(true, false, false);
+        assert_eq!(c.direct_scanout_candidate(0, true), None);
+        c.set_privacy_indicators(false, false, false);
+        assert_eq!(c.direct_scanout_candidate(0, true), Some(sid));
+        // Locking screen immediately disqualifies direct scanout.
+        c.locked = true;
+        assert_eq!(c.direct_scanout_candidate(0, true), None);
+    }
+
+    #[test]
+    fn lazy_clipboard_is_focus_gated_multi_mime_and_clears_on_surface_exit() {
+        use crate::{CompositorCore, OutputGeometry, SurfaceError, SurfaceRole};
+        use alloc::string::String;
+        let mut c = CompositorCore::new();
+        c.set_outputs(vec![OutputGeometry {
+            id: 0,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+            refresh_mhz: 60_000,
+            primary: true,
+            scale_pct: 100,
+        }]);
+        c.startup = false;
+        let w1 = c.create_surface("src", "src", SurfaceRole::Normal, 640, 480).unwrap();
+        let w2 = c.create_surface("dst", "dst", SurfaceRole::Normal, 640, 480).unwrap();
+        // w2 is focused now; w1 cannot offer lazily.
+        assert_eq!(c.clipboard_offer_lazy(w1, vec![String::from("text/html")]), Err(SurfaceError::Denied));
+        // Focus w1 and offer multi-MIME lazily.
+        c.focus_window(w1);
+        c.clipboard_offer_lazy(w1, vec![String::from("text/html"), String::from("image/png")]).unwrap();
+        assert_eq!(c.clipboard_lazy_owner(), Some(w1));
+        c.focus_window(w2);
+        assert_eq!(c.clipboard_types(w2).unwrap(), &["text/html", "image/png"]);
+        assert_eq!(c.clipboard_has_mime(w2, "image/png"), Ok(true));
+        assert_eq!(c.clipboard_has_mime(w2, "application/pdf"), Ok(false));
+        // Removing the lazy source clears the offer immediately.
+        assert!(c.remove_surface(w1));
+        assert_eq!(c.clipboard_lazy_owner(), None);
+        assert!(c.clipboard_types(w2).unwrap().is_empty());
     }
 }
