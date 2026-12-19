@@ -85,6 +85,9 @@ pub struct Parent {
     /// task's `libsys::root::SLOT_CONTEXT`): what a child runs on when its
     /// `Program` names none.
     pub sched: Cap,
+    /// Sanitized CPU ISA feature block propagated to every spawned child's
+    /// `ProcessInfo::cpu_features`.
+    pub cpu_features: [u64; 4],
 }
 
 /// One capability to give the child.
@@ -172,6 +175,7 @@ impl Parent {
             clock: info.clock,
             time: if matches!(sys::inspect_slot(slots::SPACE, slots::TIME.0), Ok(Some(_))) { slots::TIME } else { Cap::NONE },
             sched: slots::SCHED,
+            cpu_features: info.cpu_features,
         }
     }
 }
@@ -1079,6 +1083,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         stack_size: 1u64 << stack_bits,
         sched_more: if sched_extra_count > 0 { sched_at } else { 0 },
         sched_extra: sched_extra_count,
+        cpu_features: p.cpu_features,
     };
     // The program's own page, read-write: the runtime takes the seed of its
     // random number generator from it and overwrites it (`silica_rt::random`).
@@ -1452,6 +1457,7 @@ mod tests {
             clock: [0; 3],
             time: Cap::NONE,
             sched: Cap::NONE,
+            cpu_features: [0; 4],
         };
         for bits in [0u8, 12, 57, 64, 255] {
             let mut prog = Program::new(&[], 1);

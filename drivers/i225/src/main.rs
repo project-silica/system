@@ -49,7 +49,10 @@ use silica_driver::mac::{self, Shown};
 use silica_driver::{Device, DeviceError, grant, granted};
 use silica_net::device::{Error, Info};
 use silica_net::service::{CLIENT, Completions, Refusal, Service, Ticket};
-use silica_net::{OFFLOAD_CHECKSUM, OFFLOAD_TCP4_SEGMENT, Op, Request, Status};
+use silica_net::{
+    OFFLOAD_CHECKSUM, OFFLOAD_RX_CHECKSUM, OFFLOAD_TCP4_SEGMENT, OFFLOAD_TCP6_SEGMENT, Op, RX_FLAG_IP_CSUM_VALID, RX_FLAG_L4_CSUM_VALID,
+    RX_LEN_MASK, Request, Status,
+};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::serve_events;
 use silica_rt::mmio::Mmio;
@@ -202,7 +205,16 @@ impl Nic {
         loop {
             match self.rx.pop_rx() {
                 Ok(Some(d)) => match receive(&d) {
-                    Ok(Ok(length)) => done(d.ticket, Ok(length)),
+                    Ok(Ok(length)) => {
+                        let mut val = length & RX_LEN_MASK;
+                        if d.ip_csum_ok() {
+                            val |= RX_FLAG_IP_CSUM_VALID;
+                        }
+                        if d.l4_csum_ok() {
+                            val |= RX_FLAG_L4_CSUM_VALID;
+                        }
+                        done(d.ticket, Ok(val));
+                    }
                     Ok(Err(())) => done(d.ticket, Err(Status::Io)),
                     Err(broken) => self.give_up(DeviceError::Protocol(broken.why())),
                 },
@@ -263,6 +275,7 @@ impl silica_net::service::Device for Nic {
                         checksum_start: r.offload.checksum_start,
                         checksum_offset: r.offload.checksum_offset,
                         segmentation: r.offload.segmentation,
+                        ipv6: r.offload.ipv6,
                         header_bytes: r.offload.header_bytes,
                         mss: r.offload.segment,
                     };
@@ -704,7 +717,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
             mtu: 1500,
             link_up: link.up,
             receive_bytes: RECEIVE_BYTES,
-            offloads: OFFLOAD_CHECKSUM | OFFLOAD_TCP4_SEGMENT,
+            offloads: OFFLOAD_CHECKSUM | OFFLOAD_TCP4_SEGMENT | OFFLOAD_RX_CHECKSUM | OFFLOAD_TCP6_SEGMENT,
             segment_bytes: 65535,
         },
         regs,

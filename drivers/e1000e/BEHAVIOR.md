@@ -10,7 +10,7 @@
 - **Reset & MAC Address**: Masks `IMC`, clears `RCTL`/`TCTL`, asserts `CTRL.RST`, waits via `settle` (`100 ms`), waits up to `10 ms` for `EECD.AUTO_RD`, reads `RAL0`/`RAH0` (or programs a locally administered unicast MAC derived from `device.id`), zeroes `MTA[0..128]`, and sets `CTRL.SLU`.
 - **Rings & Descriptors**: One RX ring and one TX ring of `RING = 256` × 16-byte descriptors (4 KiB page each).
   - RX uses legacy 16-byte descriptors with `RCTL.EN | RCTL.BAM | RCTL.SECRC`, 2048-byte fixed receive buffers (`RCTL.BSIZE = 0`), and `RCTL.LPE = 0` so no frame spans multiple descriptors.
-  - TX uses legacy data descriptors for plain frames (`TX_EOP | TX_IFCS | TX_RS`) and 82574L context (`DTYP=0, DEXT=1`) + extended data (`DTYP=1, DEXT=1`) descriptor pairs for `OFFLOAD_CHECKSUM` and `OFFLOAD_TCP4_SEGMENT` (`segment_bytes = 65535`).
+  - TX uses legacy data descriptors for plain frames (`TX_EOP | TX_IFCS | TX_RS`) and 82574L context (`DTYP=0, DEXT=1`) + extended data (`DTYP=1, DEXT=1`) descriptor pairs for `OFFLOAD_CHECKSUM`, `OFFLOAD_TCP4_SEGMENT`, and `OFFLOAD_TCP6_SEGMENT` (`segment_bytes = 65535`).
 - **Interrupt Moderation (`ITR` `0x000C4`, `EITR(0..4)` `0x000E8..0x000F8`)**:
   - This driver requires MSI-X, so legacy `ITR` (`0x000C4`) is cleared to `0`.
   - 82574L `EITR(v)` encodes the minimum inter-interrupt interval in bits `15:0` at 256 ns resolution (equivalently bits `15:2` in 1.024 us units with bits `1:0` = 0; bits `31:16` are reserved 0).
@@ -21,7 +21,7 @@
   - Programmed to `RXCSUM_IPOFLD | RXCSUM_TUOFLD` (`(1 << 8) | (1 << 9)`) before setting `RCTL.EN`.
   - Legacy RX descriptor write-back status bits `RX_IXSM` (bit 2), `RX_UDPCS` (bit 4), `RX_TCPCS` (bit 5), `RX_IPCS` (bit 6) and error bits `RX_ERR_TCPE` (bit 5), `RX_ERR_IPE` (bit 6) are inspected in `e1000e::receive`:
     - When `RX_IXSM` is clear and hardware checked IPv4 (`RX_IPCS`) with `RX_ERR_IPE`, or checked TCP/UDP (`RX_TCPCS | RX_UDPCS`) with `RX_ERR_TCPE`, the frame is rejected immediately as `Status::Io` without handing corrupt data to `netd`.
-    - `Done::ip_csum_ok()` and `Done::l4_csum_ok()` expose hardware-validated status; `silica.net.Device` v3 completions carry only the frame length (`Result<u32, Status>`), so `netd` continues to verify checksums until the class protocol adds RX checksum-validated completion flags.
+    - `Done::ip_csum_ok()` and `Done::l4_csum_ok()` set `RX_FLAG_IP_CSUM_VALID` / `RX_FLAG_L4_CSUM_VALID` in receive completion values (`OFFLOAD_RX_CHECKSUM`), allowing `netd` to skip redundant software checksum passes while keeping all structural checks enforced.
 
 ## Trust Boundaries & Failure Recovery
 - Hostile descriptor write-backs (`!EOP`, `length > 2048`) or dead-device reads (`ICR == 0xFFFF_FFFF` / `CTRL == 0xFFFF_FFFF`) stop `RCTL`/`TCTL` and exit with status 2 so `devmgr` resets and restarts the driver.

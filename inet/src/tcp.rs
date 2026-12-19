@@ -111,16 +111,32 @@ impl Segment<'_> {
 /// checksum is required; options are checked for their lengths, and those
 /// this stack does not use are skipped.
 pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Segment<'_>, Malformed> {
-    parse_ip(p, IpAddr::V4(src), IpAddr::V4(dst))
+    parse_ip_with(p, IpAddr::V4(src), IpAddr::V4(dst), true)
+}
+
+/// Read an IPv4 TCP segment whose L4 checksum was already verified (or elided
+/// on a local virtio bridge) by the NIC (`RX_FLAG_L4_CSUM_VALID`).
+pub fn parse_unchecked(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Segment<'_>, Malformed> {
+    parse_ip_with(p, IpAddr::V4(src), IpAddr::V4(dst), false)
 }
 
 /// Read a TCP segment carried in an IPv6 packet.
 pub fn parse_v6(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Segment<'_>, Malformed> {
-    parse_ip(p, IpAddr::V6(src), IpAddr::V6(dst))
+    parse_ip_with(p, IpAddr::V6(src), IpAddr::V6(dst), true)
+}
+
+/// Read an IPv6 TCP segment whose L4 checksum was already verified/elided by
+/// the NIC (`RX_FLAG_L4_CSUM_VALID`).
+pub fn parse_v6_unchecked(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Segment<'_>, Malformed> {
+    parse_ip_with(p, IpAddr::V6(src), IpAddr::V6(dst), false)
 }
 
 /// Read a dual-stack TCP segment sent from `src` to `dst`.
 pub fn parse_ip(p: &[u8], src: IpAddr, dst: IpAddr) -> Result<Segment<'_>, Malformed> {
+    parse_ip_with(p, src, dst, true)
+}
+
+fn parse_ip_with(p: &[u8], src: IpAddr, dst: IpAddr, verify_checksum: bool) -> Result<Segment<'_>, Malformed> {
     if p.len() < HEADER {
         return Err(Malformed::Truncated);
     }
@@ -132,7 +148,7 @@ pub fn parse_ip(p: &[u8], src: IpAddr, dst: IpAddr) -> Result<Segment<'_>, Malfo
         return Err(Malformed::Truncated);
     }
     let len = u16::try_from(p.len()).map_err(|_| Malformed::BadHeader)?;
-    if Sum::new().pseudo_ip(src, dst, crate::ipv4::TCP, len as u32).bytes(p).finish() != 0 {
+    if verify_checksum && Sum::new().pseudo_ip(src, dst, crate::ipv4::TCP, len as u32).bytes(p).finish() != 0 {
         return Err(Malformed::BadChecksum);
     }
     let header = Header { src_port: be16(p, 0), dst_port: be16(p, 2), seq: be32(p, 4), ack: be32(p, 8), flags: p[13], window: be16(p, 14) };
@@ -332,6 +348,8 @@ mod tests {
         assert_eq!(s.options, o);
         assert_eq!(s.data, b"hello");
         assert_eq!(s.len(), 6, "SYN takes one, FIN none here, and the data five");
+        let s = parse_unchecked(&b[..n], A, Ipv4([1, 2, 3, 4])).unwrap();
+        assert_eq!(s.data, b"hello", "parse_unchecked skips L4 checksum when NIC verified/elided it");
         assert_eq!(parse(&b[..n], A, Ipv4([1, 2, 3, 4])).unwrap_err(), Malformed::BadChecksum);
     }
 

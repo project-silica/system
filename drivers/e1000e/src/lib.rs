@@ -241,6 +241,7 @@ impl<T: Copy> Ring<T> {
         checksum_start: u16,
         checksum_offset: u16,
         segmentation: bool,
+        ipv6: bool,
         header_bytes: u16,
         mss: u16,
         ticket: T,
@@ -250,15 +251,16 @@ impl<T: Copy> Ring<T> {
             return false;
         }
         // Context descriptor (DTYP = 0x0, DEXT = 1).
-        // Always populate IPCSS/IPCSO/IPCSE for IPv4 so QEMU/82574L locates L3
-        // cleanly; POPTS_IXSM controls whether the IPv4 checksum is rewritten.
+        // For IPv4, populate IPCSS/IPCSO/IPCSE and set CTX_IP; for IPv6,
+        // omit CTX_IP and POPTS_IXSM (IPv6 has no L3 header checksum).
         let co = self.tail * DESC;
-        let (ipcss, ipcso, ipcse) = (14u8, 24u8, checksum_start.saturating_sub(1));
+        let is_v6 = ipv6 || (!segmentation && checksum_start == 54);
+        let (ipcss, ipcso, ipcse) = if is_v6 { (14u8, 0u8, 0u16) } else { (14u8, 24u8, checksum_start.saturating_sub(1)) };
         let tucss = checksum_start as u8;
         let tucso = (checksum_start + checksum_offset) as u8;
         let paylen = if segmentation { length.saturating_sub(u32::from(header_bytes)) } else { 0 };
         let is_tcp = segmentation || checksum_offset == 16;
-        let tucmd = TX_DEXT | CTX_IP | if is_tcp { CTX_TCP } else { 0 } | if segmentation { TX_TSE } else { 0 };
+        let tucmd = TX_DEXT | if is_v6 { 0 } else { CTX_IP } | if is_tcp { CTX_TCP } else { 0 } | if segmentation { TX_TSE } else { 0 };
         self.words.write8(co, ipcss);
         self.words.write8(co + 1, ipcso);
         self.words.write16(co + 2, ipcse);
@@ -275,7 +277,7 @@ impl<T: Copy> Ring<T> {
         // Extended data descriptor (DTYP = 0x1, DEXT = 1).
         let doff = self.tail * DESC;
         let dcmd = TX_EOP | TX_IFCS | TX_RS | TX_DEXT | if segmentation { TX_TSE } else { 0 };
-        let popts = POPTS_TXSM | if segmentation { POPTS_IXSM } else { 0 };
+        let popts = POPTS_TXSM | if segmentation && !is_v6 { POPTS_IXSM } else { 0 };
         self.words.write64(doff, address);
         self.words.write32(doff + 8, (length & 0xF_FFFF) | (1u32 << 20) | (u32::from(dcmd) << 24));
         self.words.write8(doff + 12, 0);

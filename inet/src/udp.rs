@@ -17,6 +17,16 @@ pub struct Datagram<'a> {
 
 /// Read a datagram (an IPv4 payload) sent from `src` to `dst`.
 pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Datagram<'_>, Malformed> {
+    parse_with(p, src, dst, true)
+}
+
+/// Read an IPv4 UDP datagram whose L4 checksum was verified/elided by NIC
+/// hardware (`RX_FLAG_L4_CSUM_VALID`).
+pub fn parse_unchecked(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Datagram<'_>, Malformed> {
+    parse_with(p, src, dst, false)
+}
+
+fn parse_with(p: &[u8], src: Ipv4, dst: Ipv4, verify_checksum: bool) -> Result<Datagram<'_>, Malformed> {
     if p.len() < HEADER {
         return Err(Malformed::Truncated);
     }
@@ -28,7 +38,7 @@ pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Datagram<'_>, Malformed> 
         return Err(Malformed::Truncated);
     }
     let p = &p[..len];
-    if be16(p, 6) != 0 && Sum::new().pseudo(src, dst, crate::ipv4::UDP, len as u16).bytes(p).finish() != 0 {
+    if verify_checksum && be16(p, 6) != 0 && Sum::new().pseudo(src, dst, crate::ipv4::UDP, len as u16).bytes(p).finish() != 0 {
         return Err(Malformed::BadChecksum);
     }
     Ok(Datagram { src_port: be16(p, 0), dst_port: be16(p, 2), data: &p[HEADER..] })
@@ -36,6 +46,16 @@ pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Datagram<'_>, Malformed> 
 
 /// Read a UDP datagram carried in an IPv6 packet (RFC 8200 §8.1: zero checksum is forbidden).
 pub fn parse_v6(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Datagram<'_>, Malformed> {
+    parse_v6_with(p, src, dst, true)
+}
+
+/// Read an IPv6 UDP datagram whose L4 checksum was verified/elided by NIC
+/// hardware (`RX_FLAG_L4_CSUM_VALID`).
+pub fn parse_v6_unchecked(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Datagram<'_>, Malformed> {
+    parse_v6_with(p, src, dst, false)
+}
+
+fn parse_v6_with(p: &[u8], src: Ipv6, dst: Ipv6, verify_checksum: bool) -> Result<Datagram<'_>, Malformed> {
     if p.len() < HEADER {
         return Err(Malformed::Truncated);
     }
@@ -47,7 +67,7 @@ pub fn parse_v6(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Datagram<'_>, Malforme
         return Err(Malformed::Truncated);
     }
     let p = &p[..len];
-    if be16(p, 6) == 0 || Sum::new().pseudo_v6(src, dst, crate::ipv6::UDP, len as u32).bytes(p).finish() != 0 {
+    if verify_checksum && (be16(p, 6) == 0 || Sum::new().pseudo_v6(src, dst, crate::ipv6::UDP, len as u32).bytes(p).finish() != 0) {
         return Err(Malformed::BadChecksum);
     }
     Ok(Datagram { src_port: be16(p, 0), dst_port: be16(p, 2), data: &p[HEADER..] })

@@ -95,6 +95,22 @@ pub struct Request {
 /// Offloads (`Info::offloads` bits).
 pub const OFFLOAD_CHECKSUM: u32 = 1;
 pub const OFFLOAD_TCP4_SEGMENT: u32 = 2;
+/// Hardware validates RX IPv4/L4 checksums (or host virtio bridge elides L4
+/// checksums via `NEEDS_CSUM`/`DATA_VALID`) and reports flags in the upper
+/// bits of receive completion values.
+pub const OFFLOAD_RX_CHECKSUM: u32 = 4;
+/// Hardware cuts TCP over IPv6 frames longer than the MTU (requires
+/// [`OFFLOAD_CHECKSUM`]).
+pub const OFFLOAD_TCP6_SEGMENT: u32 = 8;
+
+/// Receive completion value mask: low 24 bits hold the frame length; upper
+/// bits carry hardware offload indications when [`OFFLOAD_RX_CHECKSUM`] is set.
+pub const RX_LEN_MASK: u32 = 0x00FF_FFFF;
+/// Receive completion flag: NIC verified the IPv4 header checksum as valid.
+pub const RX_FLAG_IP_CSUM_VALID: u32 = 1 << 24;
+/// Receive completion flag: NIC verified (or host bridge elided) the L4
+/// (TCP/UDP) checksum as valid.
+pub const RX_FLAG_L4_CSUM_VALID: u32 = 1 << 25;
 
 /// What a transmit asks of the device: a checksum and segmentation, or
 /// neither ([`Offload::NONE`]). The positions are from the frame's start.
@@ -102,6 +118,10 @@ pub const OFFLOAD_TCP4_SEGMENT: u32 = 2;
 pub struct Offload {
     pub checksum: bool,
     pub segmentation: bool,
+    /// Whether the offloaded frame carries IPv6 (selects
+    /// [`OFFLOAD_TCP6_SEGMENT`] when `segmentation` is set and clears IPv4
+    /// header checksum insertion in NIC descriptors).
+    pub ipv6: bool,
     pub checksum_start: u16,
     pub checksum_offset: u16,
     pub segment: u16,
@@ -110,15 +130,15 @@ pub struct Offload {
 
 impl Offload {
     pub const NONE: Offload =
-        Offload { checksum: false, segmentation: false, checksum_start: 0, checksum_offset: 0, segment: 0, header_bytes: 0 };
+        Offload { checksum: false, segmentation: false, ipv6: false, checksum_start: 0, checksum_offset: 0, segment: 0, header_bytes: 0 };
 
     /// Whether a transmit of `length` bytes may ask this of an interface
     /// with `info`: only offloads it has, positions inside the frame,
-    /// segmentation of a frame with whole Ethernet, IPv4 and TCP headers,
+    /// segmentation of a frame with whole Ethernet, IPv4/IPv6 and TCP headers,
     /// at most `segment_bytes` long, in pieces that fit the MTU.
     pub fn allowed(&self, length: u32, info: &device::Info) -> bool {
         if !self.checksum {
-            return !self.segmentation && length <= info.mtu.saturating_add(HEADER);
+            return !self.segmentation && !self.ipv6 && length <= info.mtu.saturating_add(HEADER);
         }
         let start = u32::from(self.checksum_start);
         let checksum_fits =
@@ -126,11 +146,13 @@ impl Offload {
         if !self.segmentation {
             return checksum_fits && length <= info.mtu.saturating_add(HEADER);
         }
+        let seg_bit = if self.ipv6 { OFFLOAD_TCP6_SEGMENT } else { OFFLOAD_TCP4_SEGMENT };
+        let min_headers = if self.ipv6 { HEADER + 60 } else { HEADER + 40 };
         let headers = u32::from(self.header_bytes);
         checksum_fits
-            && info.offloads & OFFLOAD_TCP4_SEGMENT != 0
+            && info.offloads & seg_bit != 0
             && length <= info.segment_bytes
-            && headers >= HEADER + 40
+            && headers >= min_headers
             && headers < length
             && self.segment > 0
             && headers - HEADER + u32::from(self.segment) <= info.mtu
@@ -142,7 +164,7 @@ impl Request {
     pub fn encode(&self) -> [u8; REQUEST_BYTES] {
         let mut r = [0u8; REQUEST_BYTES];
         r[0] = self.op as u8;
-        r[1] = u8::from(self.offload.checksum) | u8::from(self.offload.segmentation) << 1;
+        r[1] = u8::from(self.offload.checksum) | u8::from(self.offload.segmentation) << 1 | u8::from(self.offload.ipv6) << 2;
         r[4..8].copy_from_slice(&self.memory.to_le_bytes());
         r[8..12].copy_from_slice(&self.offset.to_le_bytes());
         r[12..16].copy_from_slice(&self.length.to_le_bytes());
@@ -163,13 +185,14 @@ impl Request {
             1 => Op::Receive,
             _ => return None,
         };
-        // Bits beyond the two offloads, or offloads on a receive: not a request.
-        if r[1] > 3 || (op == Op::Receive && r[1] != 0) {
+        // Bits beyond the three offload flags, or offloads on a receive: not a request.
+        if r[1] > 7 || (op == Op::Receive && r[1] != 0) {
             return None;
         }
         let offload = Offload {
             checksum: r[1] & 1 != 0,
             segmentation: r[1] & 2 != 0,
+            ipv6: r[1] & 4 != 0,
             checksum_start: half(16),
             checksum_offset: half(18),
             segment: half(20),
@@ -232,7 +255,19 @@ mod tests {
     }
 
     fn tso() -> Offload {
-        Offload { checksum: true, segmentation: true, checksum_start: 34, checksum_offset: 16, segment: 1448, header_bytes: 66 }
+        Offload {
+            checksum: true,
+            segmentation: true,
+            ipv6: false,
+            checksum_start: 34,
+            checksum_offset: 16,
+            segment: 1448,
+            header_bytes: 66,
+        }
+    }
+
+    fn tso6() -> Offload {
+        Offload { checksum: true, segmentation: true, ipv6: true, checksum_start: 54, checksum_offset: 16, segment: 1428, header_bytes: 86 }
     }
 
     fn info(offloads: u32) -> device::Info {
@@ -243,8 +278,10 @@ mod tests {
     fn a_transmit_carries_its_offloads_and_a_receive_none() {
         let t = Request { op: Op::Transmit, memory: 1, offset: 0, length: 60_000, tag: 9, offload: tso() };
         assert_eq!(Request::decode(&t.encode()), Some(t));
+        let t6 = Request { op: Op::Transmit, memory: 1, offset: 0, length: 60_000, tag: 10, offload: tso6() };
+        assert_eq!(Request::decode(&t6.encode()), Some(t6));
         let mut raw = t.encode();
-        raw[1] = 4;
+        raw[1] = 8;
         assert_eq!(Request::decode(&raw), None, "an offload bit no version has");
         raw[0] = Op::Receive as u8;
         raw[1] = 1;
@@ -253,7 +290,7 @@ mod tests {
 
     #[test]
     fn only_what_the_interface_offers_and_only_inside_the_frame() {
-        let all = info(OFFLOAD_CHECKSUM | OFFLOAD_TCP4_SEGMENT);
+        let all = info(OFFLOAD_CHECKSUM | OFFLOAD_TCP4_SEGMENT | OFFLOAD_RX_CHECKSUM | OFFLOAD_TCP6_SEGMENT);
         assert!(Offload::NONE.allowed(1514, &info(0)));
         assert!(!Offload::NONE.allowed(1515, &all), "longer than the MTU without segmentation");
         let sum = Offload { segmentation: false, segment: 0, header_bytes: 0, ..tso() };
@@ -269,5 +306,12 @@ mod tests {
         assert!(!Offload { segment: 0, ..tso() }.allowed(65535, &all));
         assert!(!Offload { header_bytes: 53, ..tso() }.allowed(65535, &all), "no room for IPv4 and TCP headers");
         assert!(!Offload { header_bytes: 66, ..tso() }.allowed(66, &all), "headers and no payload");
+        // IPv6 checksum & TSO6 checks.
+        let sum6 = Offload { segmentation: false, segment: 0, header_bytes: 0, ..tso6() };
+        assert!(sum6.allowed(1514, &info(OFFLOAD_CHECKSUM)));
+        assert!(!Offload { checksum: false, ..sum6 }.allowed(1514, &all), "ipv6 without checksum");
+        assert!(tso6().allowed(65535, &all));
+        assert!(!tso6().allowed(65535, &info(OFFLOAD_CHECKSUM | OFFLOAD_TCP4_SEGMENT)), "tso6 not advertised");
+        assert!(!Offload { header_bytes: 73, ..tso6() }.allowed(65535, &all), "no room for IPv6 and TCP headers");
     }
 }

@@ -62,14 +62,21 @@ silica_rt::main!(main);
 
 /// The device sums a frame's checksum when the header asks (NEEDS_CSUM).
 const F_CSUM: u64 = 1 << 0;
+/// The driver handles RX frames with hardware-verified / partial checksums.
+const F_GUEST_CSUM: u64 = 1 << 1;
 const F_MTU: u64 = 1 << 3;
 const F_MAC: u64 = 1 << 5;
 /// The device cuts TCP over IPv4 frames (`gso_type` TCPV4; needs F_CSUM).
 const F_HOST_TSO4: u64 = 1 << 11;
+/// The device cuts TCP over IPv6 frames (`gso_type` TCPV6; needs F_CSUM).
+const F_HOST_TSO6: u64 = 1 << 12;
 const F_STATUS: u64 = 1 << 16;
 /// The header's flag: sum from `csum_start`, store at `csum_offset` past it.
 const NEEDS_CSUM: u8 = 1;
+/// The header's RX flag: host/device verified L4 checksum.
+const DATA_VALID: u8 = 2;
 const GSO_TCPV4: u8 = 1;
+const GSO_TCPV6: u8 = 4;
 /// Where in `tx_headers` the header of zeros lies, after the slots' own
 /// (at most 128 slots of 16 bytes), never written.
 const ZERO_HEADER: usize = 2048;
@@ -174,7 +181,7 @@ impl silica_net::service::Device for Nic {
                     let h = self.tx_headers.shared();
                     let at = slot as usize * 16;
                     let flags = if o.checksum { NEEDS_CSUM } else { 0 };
-                    let gso = if o.segmentation { GSO_TCPV4 } else { 0 };
+                    let gso = if o.segmentation { if o.ipv6 { GSO_TCPV6 } else { GSO_TCPV4 } } else { 0 };
                     h.write32(at, u32::from(flags) | u32::from(gso) << 8 | u32::from(o.header_bytes) << 16);
                     h.write32(at + 4, u32::from(o.segment) | u32::from(o.checksum_start) << 16);
                     h.write32(at + 8, u32::from(o.checksum_offset));
@@ -231,7 +238,16 @@ impl silica_net::service::Device for Nic {
                         self.rx_free.push(token as u16);
                         // The header, then the frame; anything shorter is no frame.
                         match written.checked_sub(HEADER) {
-                            Some(n) if n >= silica_net::HEADER => done(ticket, Ok(n)),
+                            Some(n) if n >= silica_net::HEADER => {
+                                let mut val = n & silica_net::RX_LEN_MASK;
+                                if self.info.offloads & silica_net::OFFLOAD_RX_CHECKSUM != 0 {
+                                    let hdr_flags = self.rx_headers.shared().read8(token as usize * 16);
+                                    if hdr_flags & (NEEDS_CSUM | DATA_VALID) != 0 {
+                                        val |= silica_net::RX_FLAG_L4_CSUM_VALID;
+                                    }
+                                }
+                                done(ticket, Ok(val));
+                            }
                             _ => done(ticket, Err(Status::Io)),
                         }
                     }
@@ -296,18 +312,20 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let device = Device::take(info)?;
     let dma = Dma::new(&device)?;
     let transport = Transport::new(&device)?;
-    // Optional features: TX offloads, MAC/MTU/link status, and event-index
-    // ring suppression (`F_RING_EVENT_IDX`). `VIRTIO_NET_F_GUEST_CSUM` (1 << 1)
-    // is intentionally omitted until `silica.net.Device` carries RX checksum
-    // flags: negotiating it allows the host to send `NEEDS_CSUM` partial
-    // checksums that `netd` would drop as `Malformed::BadChecksum`.
-    let features = transport.negotiate(&dma, F_CSUM | F_HOST_TSO4 | F_MTU | F_MAC | F_STATUS | F_RING_EVENT_IDX, 0)?;
+    let features =
+        transport.negotiate(&dma, F_CSUM | F_GUEST_CSUM | F_HOST_TSO4 | F_HOST_TSO6 | F_MTU | F_MAC | F_STATUS | F_RING_EVENT_IDX, 0)?;
     let mut offloads = 0;
     if features & F_CSUM != 0 {
         offloads |= silica_net::OFFLOAD_CHECKSUM;
         if features & F_HOST_TSO4 != 0 {
             offloads |= silica_net::OFFLOAD_TCP4_SEGMENT;
         }
+        if features & F_HOST_TSO6 != 0 {
+            offloads |= silica_net::OFFLOAD_TCP6_SEGMENT;
+        }
+    }
+    if features & F_GUEST_CSUM != 0 {
+        offloads |= silica_net::OFFLOAD_RX_CHECKSUM;
     }
     if transport.queues() < 2 {
         return Err(DeviceError::Missing("a receive and a transmit queue"));
@@ -397,7 +415,11 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
             link_up: true,
             receive_bytes: mtu + silica_net::HEADER,
             offloads,
-            segment_bytes: if offloads & silica_net::OFFLOAD_TCP4_SEGMENT != 0 { SEGMENT_BYTES } else { 0 },
+            segment_bytes: if offloads & (silica_net::OFFLOAD_TCP4_SEGMENT | silica_net::OFFLOAD_TCP6_SEGMENT) != 0 {
+                SEGMENT_BYTES
+            } else {
+                0
+            },
         },
         status_feature: features & F_STATUS != 0,
         transport,

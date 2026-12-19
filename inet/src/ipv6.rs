@@ -91,16 +91,24 @@ pub fn parse(p: &[u8]) -> Result<Packet<'_>, Malformed> {
 
 /// Write a fixed 40-byte IPv6 header into `out` and return the payload slice.
 pub fn header(out: &mut [u8], src: Ipv6, dst: Ipv6, next_header: u8, hop_limit: u8, payload_len: usize) -> Option<&mut [u8]> {
-    let plen = u16::try_from(payload_len).ok()?;
     let total = HEADER.checked_add(payload_len)?;
     let buf = out.get_mut(..total)?;
-    buf[0..4].copy_from_slice(&[0x60, 0x00, 0x00, 0x00]); // version 6, traffic class 0, flow label 0
-    buf[4..6].copy_from_slice(&plen.to_be_bytes());
-    buf[6] = next_header;
-    buf[7] = hop_limit;
-    buf[8..24].copy_from_slice(&src.0);
-    buf[24..40].copy_from_slice(&dst.0);
+    header_only(&mut buf[..HEADER], src, dst, next_header, hop_limit, payload_len)?;
     Some(&mut buf[HEADER..total])
+}
+
+/// Write a fixed 40-byte IPv6 header alone into the first 40 bytes of `out`
+/// for a payload of `payload_len` bytes written elsewhere (used by TX offload).
+pub fn header_only(out: &mut [u8], src: Ipv6, dst: Ipv6, next_header: u8, hop_limit: u8, payload_len: usize) -> Option<()> {
+    let plen = u16::try_from(payload_len).ok()?;
+    let h = out.get_mut(..HEADER)?;
+    h[0..4].copy_from_slice(&[0x60, 0x00, 0x00, 0x00]); // version 6, traffic class 0, flow label 0
+    h[4..6].copy_from_slice(&plen.to_be_bytes());
+    h[6] = next_header;
+    h[7] = hop_limit;
+    h[8..24].copy_from_slice(&src.0);
+    h[24..40].copy_from_slice(&dst.0);
+    Some(())
 }
 
 /// Build an IPv6 packet with `payload` copied in; returns total byte length.

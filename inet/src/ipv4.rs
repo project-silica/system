@@ -30,6 +30,17 @@ pub struct Packet<'a> {
 
 /// Read a packet from an Ethernet payload.
 pub fn parse(p: &[u8]) -> Result<Packet<'_>, Malformed> {
+    parse_with(p, true)
+}
+
+/// Read a packet whose IPv4 header checksum was already verified by NIC
+/// hardware (`RX_FLAG_IP_CSUM_VALID`). All structural, version, length, and
+/// fragmentation checks remain enforced.
+pub fn parse_unchecked(p: &[u8]) -> Result<Packet<'_>, Malformed> {
+    parse_with(p, false)
+}
+
+fn parse_with(p: &[u8], verify_checksum: bool) -> Result<Packet<'_>, Malformed> {
     if p.len() < HEADER {
         return Err(Malformed::Truncated);
     }
@@ -44,7 +55,7 @@ pub fn parse(p: &[u8]) -> Result<Packet<'_>, Malformed> {
     if p.len() < total {
         return Err(Malformed::Truncated);
     }
-    if checksum::of(&p[..ihl]) != 0 {
+    if verify_checksum && checksum::of(&p[..ihl]) != 0 {
         return Err(Malformed::BadChecksum);
     }
     let flags_fragment = be16(p, 6);
@@ -130,6 +141,10 @@ mod tests {
         let mut c = b;
         c[19] ^= 1;
         assert_eq!(parse(&c).unwrap_err(), Malformed::BadChecksum);
+        assert!(parse_unchecked(&c).is_ok(), "parse_unchecked skips header checksum when NIC verified it");
+        let mut c_frag = c;
+        c_frag[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert_eq!(parse_unchecked(&c_frag).unwrap_err(), Malformed::Fragment, "structural checks remain enforced");
         let fragment = |flags: u16| {
             let mut c = b;
             c[6..8].copy_from_slice(&flags.to_be_bytes());

@@ -1154,9 +1154,11 @@ pub struct TxOffload {
     pub checksum_start: u16,
     /// Byte offset of L4 checksum field from `checksum_start` (16 = TCP, 6 = UDP).
     pub checksum_offset: u16,
-    /// Whether TCP over IPv4 segmentation (TSO) is requested.
+    /// Whether TCP segmentation (TSO4 / TSO6) is requested.
     pub segmentation: bool,
-    /// Total Ethernet + IPv4 + TCP header bytes (used when `segmentation == true`).
+    /// Whether the packet carries IPv6 (clears `TXD_TUCMD_IPV4` and `TXD_POPTS_IXSM`).
+    pub ipv6: bool,
+    /// Total Ethernet + IPv4/IPv6 + TCP header bytes (used when `segmentation == true`).
     pub header_bytes: u16,
     /// Maximum Segment Size in bytes (used when `segmentation == true`).
     pub mss: u16,
@@ -1383,9 +1385,11 @@ impl<T: Copy, M: DescMem> Ring<T, M> {
             return Err(Broken::InvalidTransmit);
         }
         if offload.segmentation {
+            let min_iplen = if offload.ipv6 { 40 } else { 20 };
+            let min_hdr = if offload.ipv6 { HEADER + 60 } else { HEADER + 40 };
             if offload.mss == 0
-                || iplen < 20
-                || u32::from(offload.header_bytes) < HEADER + 40
+                || iplen < min_iplen
+                || u32::from(offload.header_bytes) < min_hdr
                 || u32::from(offload.header_bytes) >= length
                 || offload.header_bytes < offload.checksum_start
             {
@@ -1402,13 +1406,13 @@ impl<T: Copy, M: DescMem> Ring<T, M> {
             return Ok(false);
         }
 
+        let is_ipv4 = !offload.ipv6 && (offload.segmentation || iplen != 40);
         if emit_ctx {
             // Advanced TX Context Descriptor (DTYP=2, DEXT=1, IDX=0).
             let co = self.tail * DESC;
             let maclen = HEADER;
             let iplen = u32::from(offload.checksum_start) - maclen;
             let vlan_macip_lens = (iplen & 0x1FF) | ((maclen & 0x7F) << TXD_MACLEN_SHIFT);
-            let is_ipv4 = offload.segmentation || iplen != 40;
             let is_tcp = offload.segmentation || offload.checksum_offset == 16;
             let type_tucmd_mlhl =
                 TXD_DTYP_CTXT | TXD_DCMD_DEXT | if is_ipv4 { TXD_TUCMD_IPV4 } else { 0 } | if is_tcp { TXD_TUCMD_L4T_TCP } else { 0 };
@@ -1434,7 +1438,7 @@ impl<T: Copy, M: DescMem> Ring<T, M> {
             | TXD_DCMD_RS
             | if offload.segmentation { TXD_DCMD_TSE } else { 0 };
         let paylen = if offload.segmentation { length - u32::from(offload.header_bytes) } else { length };
-        let popts = TXD_POPTS_TXSM | if offload.segmentation { TXD_POPTS_IXSM } else { 0 };
+        let popts = TXD_POPTS_TXSM | if offload.segmentation && is_ipv4 { TXD_POPTS_IXSM } else { 0 };
         let olinfo_status = popts | ((paylen & 0x3_FFFF) << TXD_PAYLEN_SHIFT);
         self.mem.write64(doff, addr);
         self.mem.write32(doff + 8, cmd_type_len);
@@ -2270,6 +2274,7 @@ mod tests {
             checksum_start: 34,  // 14 Eth + 20 IPv4
             checksum_offset: 16, // TCP checksum
             segmentation: true,
+            ipv6: false,
             header_bytes: 66, // 14 + 20 + 32 (TCP with options)
             mss: 1448,
         };
@@ -2299,7 +2304,7 @@ mod tests {
         assert_eq!(d_olinfo >> TXD_PAYLEN_SHIFT, 16000 - 66);
 
         // Enqueue a UDP/IPv4 checksum-only offload at slots 1 & 2, and a plain frame at slot 3.
-        let udp_csum = TxOffload { checksum_start: 34, checksum_offset: 6, segmentation: false, header_bytes: 0, mss: 0 };
+        let udp_csum = TxOffload { checksum_start: 34, checksum_offset: 6, segmentation: false, ipv6: false, header_bytes: 0, mss: 0 };
         assert_eq!(tx.add_tx_offload(0x5000_0000, 512, udp_csum, 901, 12346), Ok(true));
         assert_eq!(tx.add_tx(0x6000_0000, 60, 902, 12347), Ok(true));
 
@@ -2331,8 +2336,8 @@ mod tests {
         let mut tx: Ring<u32, MockMem> = Ring::over(MockMem::new(RING * DESC)).unwrap();
         assert_eq!(tx.last_ctx(), None);
 
-        let tcp_tso = TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: true, header_bytes: 54, mss: 1460 };
-        let udp_csum = TxOffload { checksum_start: 34, checksum_offset: 6, segmentation: false, header_bytes: 0, mss: 0 };
+        let tcp_tso = TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: true, ipv6: false, header_bytes: 54, mss: 1460 };
+        let udp_csum = TxOffload { checksum_start: 34, checksum_offset: 6, segmentation: false, ipv6: false, header_bytes: 0, mss: 0 };
 
         // 1. Cold cache -> miss -> emits Context (slot 0) + Data (slot 1) = 2 descriptors.
         assert_eq!(tx.add_tx_offload(0x1000, 4096, tcp_tso, 1, 10), Ok(true));
@@ -2424,12 +2429,21 @@ mod tests {
         assert!(tx.is_empty());
 
         // Oversized iplen (> 511) and oversized/undersized TSO l4len rejected cleanly.
-        let huge_ip = TxOffload { checksum_start: 14 + 512, checksum_offset: 16, segmentation: false, header_bytes: 0, mss: 0 };
+        let huge_ip =
+            TxOffload { checksum_start: 14 + 512, checksum_offset: 16, segmentation: false, ipv6: false, header_bytes: 0, mss: 0 };
         assert_eq!(tx.add_tx_offload(0xD000, 1024, huge_ip, 3000, 3000), Err(Broken::InvalidTransmit));
-        let huge_l4 = TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: true, header_bytes: 34 + 256, mss: 1460 };
+        let huge_l4 =
+            TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: true, ipv6: false, header_bytes: 34 + 256, mss: 1460 };
         assert_eq!(tx.add_tx_offload(0xD000, 2048, huge_l4, 3001, 3001), Err(Broken::InvalidTransmit));
-        let tiny_l4 = TxOffload { checksum_start: 38, checksum_offset: 16, segmentation: true, header_bytes: 54, mss: 1460 };
+        let tiny_l4 = TxOffload { checksum_start: 38, checksum_offset: 16, segmentation: true, ipv6: false, header_bytes: 54, mss: 1460 };
         assert_eq!(tx.add_tx_offload(0xD000, 2048, tiny_l4, 3002, 3002), Err(Broken::InvalidTransmit));
+        // IPv6 TSO6 encodes IPV4=0 and POPTS=TXSM only (no IXSM).
+        let tso6 = TxOffload { checksum_start: 54, checksum_offset: 16, segmentation: true, ipv6: true, header_bytes: 86, mss: 1428 };
+        let ctx_slot = tx.tail;
+        assert_eq!(tx.add_tx_offload(0xE000, 16000, tso6, 3003, 3003), Ok(true));
+        let data_slot = (ctx_slot + 1) % RING;
+        assert_eq!(tx.mem().read32(ctx_slot * DESC + 8), TXD_DTYP_CTXT | TXD_DCMD_DEXT | TXD_TUCMD_L4T_TCP);
+        assert_eq!(tx.mem().read32(data_slot * DESC + 12) & (TXD_POPTS_IXSM | TXD_POPTS_TXSM), TXD_POPTS_TXSM);
     }
 
     #[test]
@@ -2440,7 +2454,7 @@ mod tests {
         for i in 0..almost_full {
             assert_eq!(tx.add_tx(0x1000, 64, i, u64::from(i) * 10), Ok(true));
         }
-        let csum = TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: false, header_bytes: 0, mss: 0 };
+        let csum = TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: false, ipv6: false, header_bytes: 0, mss: 0 };
         assert_eq!(tx.add_tx_offload(0x2000, 128, csum, 999, 9999), Ok(false));
         assert_eq!(tx.add_tx(0x2000, 64, almost_full, u64::from(almost_full) * 10), Ok(true));
         assert!(tx.is_full());
@@ -2523,14 +2537,21 @@ mod tests {
                                 checksum_start: 34,
                                 checksum_offset: if next_u64() & 1 == 0 { 16 } else { 6 },
                                 segmentation: false,
+                                ipv6: false,
                                 header_bytes: 0,
                                 mss: 0,
                             };
                             tx.add_tx_offload(0x9100_0000, 128 + (next_u64() % 1300) as u32, off, next_tx_id, tick).unwrap()
                         }
                         _ => {
-                            let off =
-                                TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: true, header_bytes: 54, mss: 1460 };
+                            let off = TxOffload {
+                                checksum_start: 34,
+                                checksum_offset: 16,
+                                segmentation: true,
+                                ipv6: false,
+                                header_bytes: 54,
+                                mss: 1460,
+                            };
                             tx.add_tx_offload(0x9200_0000, 2000 + (next_u64() % 16000) as u32, off, next_tx_id, tick).unwrap()
                         }
                     };

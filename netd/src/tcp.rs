@@ -276,6 +276,7 @@ pub struct Tcp {
     /// cuts ones of up to this much data (0: none).
     checksum_offload: bool,
     most_payload: u32,
+    most_payload_v6: u32,
     scratch: Vec<u8>,
     segment: Vec<u8>,
     /// Total send-buffer bytes grown past `BUFFER` across all live connections,
@@ -402,11 +403,11 @@ fn reason(e: Option<Failure>) -> u32 {
 }
 
 impl Tcp {
-    pub fn new(note: Cap, mtu: u16, records: Option<Mmio>, checksum_offload: bool, most_payload: u32) -> Tcp {
+    pub fn new(note: Cap, mtu: u16, records: Option<Mmio>, checksum_offload: bool, most_payload: u32, most_payload_v6: u32) -> Tcp {
         let slots = records.as_ref().map_or(0, |r| r.len() / RECORD);
         // A segment's TCP header and data: the most the interface cuts, else
         // the MTU's worth.
-        let segment = 60 + (most_payload as usize).max(usize::from(mtu));
+        let segment = 60 + (most_payload.max(most_payload_v6) as usize).max(usize::from(mtu));
         Tcp {
             records,
             recorded: vec![false; slots],
@@ -420,6 +421,7 @@ impl Tcp {
             mtu,
             checksum_offload,
             most_payload,
+            most_payload_v6,
             scratch: vec![0; 16 << 10],
             segment: vec![0; segment],
             grown: 0,
@@ -429,11 +431,12 @@ impl Tcp {
         }
     }
 
-    pub fn set_offloads(&mut self, mtu: u16, checksum_offload: bool, most_payload: u32) {
+    pub fn set_offloads(&mut self, mtu: u16, checksum_offload: bool, most_payload: u32, most_payload_v6: u32) {
         self.mtu = mtu;
         self.checksum_offload = checksum_offload;
         self.most_payload = most_payload;
-        let want = 60 + (most_payload as usize).max(usize::from(mtu));
+        self.most_payload_v6 = most_payload_v6;
+        let want = 60 + (most_payload.max(most_payload_v6) as usize).max(usize::from(mtu));
         if self.segment.len() < want {
             self.segment.resize(want, 0);
         }
@@ -501,8 +504,7 @@ impl Tcp {
         if let Some(n) = c.tcp.poll(silica_rt::clock().now(), &mut self.segment)
             && !ends.remote.is_loopback()
         {
-            let partial = self.checksum_offload && !ends.is_v6();
-            out.send(ends.local, ends.remote, &self.segment[..n], partial, c.tcp.mss() as u16);
+            out.send(ends.local, ends.remote, &self.segment[..n], self.checksum_offload, c.tcp.mss() as u16);
         }
         self.drop_conn(i);
         true
@@ -594,8 +596,9 @@ impl Tcp {
                 let r = silica_rt::random::u64();
                 let mut tcp = Connection::accept(ends, s, r as u32, (r >> 32) as u32, self.mtu, buffers);
                 tcp.set_min_rcv_scale(2);
-                if !ends.remote.is_loopback() && !ends.is_v6() {
-                    tcp.set_offloads(self.checksum_offload, self.most_payload);
+                if !ends.remote.is_loopback() {
+                    let max_seg = if ends.is_v6() { self.most_payload_v6 } else { self.most_payload };
+                    tcp.set_offloads(self.checksum_offload, max_seg);
                 }
                 let id = self.number();
                 let record = self.record(&tcp);
@@ -823,7 +826,7 @@ impl Tcp {
                     more = true;
                     c.due = true;
                 }
-            } else if self.checksum_offload && !ends.is_v6() {
+            } else if self.checksum_offload {
                 let max_len = segment.len();
                 let mut head = [0u8; 60];
                 while out.room() {
@@ -1196,8 +1199,9 @@ impl Tcp {
         let r = silica_rt::random::u64();
         let mut tcp = Connection::connect(ends, r as u32, (r >> 32) as u32, self.mtu, buffers);
         tcp.set_min_rcv_scale(2);
-        if !remote.is_loopback() && !ends.is_v6() {
-            tcp.set_offloads(self.checksum_offload, self.most_payload);
+        if !remote.is_loopback() {
+            let max_seg = if ends.is_v6() { self.most_payload_v6 } else { self.most_payload };
+            tcp.set_offloads(self.checksum_offload, max_seg);
         }
         let id = self.number();
         let requests = self.requests(id)?;
