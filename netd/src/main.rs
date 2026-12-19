@@ -138,6 +138,7 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
         _burst_memory: None,
         bursts: None,
         bursts_free: 0,
+        rx_checksum_offload: false,
         dhcp: None,
         lease: None,
         ipv6: ndp::Ipv6State::new(Mac::ZERO, now),
@@ -160,7 +161,7 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
         out: [0; BUFFER],
         probe: None,
         dropped: Dropped::default(),
-        tcp: Some(tcp::Tcp::new(note.cap(), 1500, None, false, 0)),
+        tcp: Some(tcp::Tcp::new(note.cap(), 1500, None, false, 0, 0)),
         udp_dns: udp_dns::UdpDns::new(ENDPOINT, note.cap()),
         delegations: Delegations::new(ENDPOINT, note.cap()),
         resets: Vec::new(),
@@ -493,6 +494,9 @@ struct Stack {
     _burst_memory: Option<Memory>,
     bursts: Option<Mmio>,
     bursts_free: u32,
+    /// Whether the attached NIC advertises [`silica_net::OFFLOAD_RX_CHECKSUM`]
+    /// and sets valid RX checksum flags in receive completion values.
+    rx_checksum_offload: bool,
     dhcp: Option<Client>,
     lease: Option<Lease>,
     ipv6: ndp::Ipv6State,
@@ -585,8 +589,11 @@ impl Stack {
             return;
         }
         let checksum_offload = info.offloads & silica_net::OFFLOAD_CHECKSUM != 0;
+        let rx_checksum_offload = info.offloads & silica_net::OFFLOAD_RX_CHECKSUM != 0;
         let cuts = checksum_offload && info.offloads & silica_net::OFFLOAD_TCP4_SEGMENT != 0 && info.segment_bytes as usize >= 2 * BUFFER;
-        let burst_memory = if cuts {
+        let cuts_v6 =
+            checksum_offload && info.offloads & silica_net::OFFLOAD_TCP6_SEGMENT != 0 && info.segment_bytes as usize >= 2 * BUFFER;
+        let burst_memory = if cuts || cuts_v6 {
             let Ok(m) = Memory::new(BURST.trailing_zeros() as u8 + BURSTS.trailing_zeros() as u8) else { return };
             if nic.add_memory(1, &m, false).is_err() {
                 return;
@@ -596,10 +603,13 @@ impl Stack {
             None
         };
         let most_payload = if cuts { (info.segment_bytes as usize).min(BURST) - ether::HEADER - ipv4::HEADER - 60 } else { 0 };
+        let most_payload_v6 = if cuts_v6 { (info.segment_bytes as usize).min(BURST) - ether::HEADER - ipv6::HEADER - 60 } else { 0 };
         println!(
-            "netd: offloads: checksums {}, TCP segmentation {}",
+            "netd: offloads: tx-csum {}, rx-csum {}, tso4 {}, tso6 {}",
             if checksum_offload { "on" } else { "off" },
-            if cuts { "on" } else { "off" }
+            if rx_checksum_offload { "on" } else { "off" },
+            if cuts { "on" } else { "off" },
+            if cuts_v6 { "on" } else { "off" }
         );
         let now = silica_rt::clock().now();
         let fixed = lease_from_config(&self.config);
@@ -632,7 +642,7 @@ impl Stack {
         self.resets_from = if resets.is_empty() { resets_from } else { None };
         self.resets = if resets.is_empty() { left_resets } else { resets };
         if let Some(t) = self.tcp.as_mut() {
-            t.set_offloads(info.mtu.min(1500) as u16, checksum_offload, most_payload as u32);
+            t.set_offloads(info.mtu.min(1500) as u16, checksum_offload, most_payload as u32, most_payload_v6 as u32);
             t.set_records(records);
         }
         self.id = id;
@@ -640,6 +650,7 @@ impl Stack {
         self._memory = Some(memory);
         self.bursts = burst_memory.as_ref().map(|m| m.shared());
         self._burst_memory = burst_memory;
+        self.rx_checksum_offload = rx_checksum_offload;
         self.mac = mac;
         self.free = u32::MAX >> (32 - SLOTS);
         self.bursts_free = (1 << BURSTS) - 1;
@@ -759,8 +770,9 @@ impl Stack {
                     }
                     continue;
                 }
-                if let Ok(n) = c.result {
-                    let n = (n as usize).min(BUFFER);
+                if let Ok(val) = c.result {
+                    let rx_flags = if self.rx_checksum_offload { val & !silica_net::RX_LEN_MASK } else { 0 };
+                    let n = ((val & silica_net::RX_LEN_MASK) as usize).min(BUFFER);
                     if let Some(m) = self.m.as_ref() {
                         m.read_bytes((c.tag as usize - 1) * BUFFER, &mut rx[..n]);
                     }
@@ -768,7 +780,7 @@ impl Stack {
                         println!("ERROR: netd: the interface takes no more receive buffers");
                         silica_rt::exit(1);
                     }
-                    self.receive(&rx[..n]);
+                    self.receive(&rx[..n], rx_flags);
                 } else if self.offer(c.tag).is_err() {
                     println!("ERROR: netd: the interface takes no more receive buffers");
                     silica_rt::exit(1);
@@ -1354,12 +1366,93 @@ impl Stack {
         let offload = silica_net::Offload {
             checksum: true,
             segmentation: cut,
+            ipv6: false,
             checksum_start: start,
             checksum_offset: 16,
             segment: if cut { mss } else { 0 },
             header_bytes: if cut { start + header as u16 } else { 0 },
         };
         let r = Request { op: Op::Transmit, memory, offset: at as u32, length: length as u32, tag, offload };
+        if self.nic.as_mut().is_none_or(|nic| nic.submit(&r).is_err()) {
+            if memory == 0 {
+                self.free |= 1 << (tag - SENT);
+            } else {
+                self.bursts_free |= 1 << (tag - SENT - SLOTS as u64);
+            }
+            self.dropped.no_slot += 1;
+        }
+    }
+
+    /// IPv6 mirror of [`Stack::send_tcp_parts`]: offloads TCP checksum and
+    /// optional TSO6 directly into a shared transmit or burst DMA slot.
+    #[allow(clippy::too_many_arguments)]
+    fn send_tcp_v6_parts(&mut self, now: u64, src: Ipv6, dst: Ipv6, tcp_head: &[u8], p1: &[u8], p2: &[u8], mss: u16) {
+        let Some(hop) = self.ipv6.next_hop(dst) else {
+            self.dropped.unresolved += 1;
+            return;
+        };
+        let seg_len = tcp_head.len() + p1.len() + p2.len();
+        let header = usize::from(tcp_head[12] >> 4) * 4;
+        let cut = seg_len - header > usize::from(mss);
+        let Some(mac) = self.neighbors6.lookup(hop, now) else {
+            if cut || seg_len > BUFFER - ether::HEADER - ipv6::HEADER {
+                self.dropped.unresolved += 1;
+                return;
+            }
+            let mut whole = [0u8; BUFFER];
+            let s = &mut whole[..seg_len];
+            s[..tcp_head.len()].copy_from_slice(tcp_head);
+            s[tcp_head.len()..tcp_head.len() + p1.len()].copy_from_slice(p1);
+            s[tcp_head.len() + p1.len()..].copy_from_slice(p2);
+            silica_inet::tcp::seal_ip(s, IpAddr::V6(src), IpAddr::V6(dst));
+            return self.send_ip_v6(src, dst, ipv6::TCP, ipv6::DEFAULT_HOP_LIMIT, s);
+        };
+        let mut head = [0u8; ether::HEADER + ipv6::HEADER];
+        let _ = ether::header(&mut head, mac, self.mac, ether::IPV6);
+        if ipv6::header_only(&mut head[ether::HEADER..], src, dst, ipv6::TCP, ipv6::DEFAULT_HOP_LIMIT, seg_len).is_none() {
+            return;
+        }
+        let len = head.len() + seg_len;
+        let (memory, at, tag, m) = if len <= BUFFER && !cut {
+            if self.free == 0 {
+                self.dropped.no_slot += 1;
+                return;
+            }
+            let Some(m) = self.m.as_ref() else { return };
+            let slot = self.free.trailing_zeros() as usize;
+            self.free &= !(1 << slot);
+            (0, (BUFFERS as usize + slot) * BUFFER, SENT + slot as u64, m)
+        } else {
+            let Some(m) = self.bursts.as_ref().filter(|_| self.bursts_free != 0 && len <= BURST) else {
+                self.dropped.no_slot += 1;
+                return;
+            };
+            let burst = self.bursts_free.trailing_zeros() as usize;
+            self.bursts_free &= !(1 << burst);
+            (1, burst * BURST, SENT + (SLOTS + burst) as u64, m)
+        };
+        m.write_bytes(at, &head);
+        let mut off = at + head.len();
+        m.write_bytes(off, tcp_head);
+        off += tcp_head.len();
+        if !p1.is_empty() {
+            m.write_bytes(off, p1);
+            off += p1.len();
+        }
+        if !p2.is_empty() {
+            m.write_bytes(off, p2);
+        }
+        let start = head.len() as u16;
+        let offload = silica_net::Offload {
+            checksum: true,
+            segmentation: cut,
+            ipv6: true,
+            checksum_start: start,
+            checksum_offset: 16,
+            segment: if cut { mss } else { 0 },
+            header_bytes: if cut { start + header as u16 } else { 0 },
+        };
+        let r = Request { op: Op::Transmit, memory, offset: at as u32, length: len as u32, tag, offload };
         if self.nic.as_mut().is_none_or(|nic| nic.submit(&r).is_err()) {
             if memory == 0 {
                 self.free |= 1 << (tag - SENT);
@@ -1505,7 +1598,7 @@ impl Stack {
     }
 
     /// A received Ethernet frame.
-    fn receive(&mut self, frame: &[u8]) {
+    fn receive(&mut self, frame: &[u8], rx_flags: u32) {
         let f = match ether::parse(frame) {
             Ok(f) => f,
             Err(e) => return self.dropped.malformed(e),
@@ -1514,18 +1607,23 @@ impl Stack {
             self.dropped.not_ours += 1;
             return;
         }
+        let ip_csum_ok = rx_flags & silica_net::RX_FLAG_IP_CSUM_VALID != 0;
+        let l4_csum_ok = rx_flags & silica_net::RX_FLAG_L4_CSUM_VALID != 0;
         let now = silica_rt::clock().now();
         match f.ethertype {
             ether::ARP => match arp::parse(f.payload) {
                 Ok(a) => self.arp(now, &a),
                 Err(e) => self.dropped.malformed(e),
             },
-            ether::IPV4 => match ipv4::parse(f.payload) {
-                Ok(p) => self.ip(now, f.src, &p),
-                Err(e) => self.dropped.malformed(e),
-            },
+            ether::IPV4 => {
+                let parsed = if ip_csum_ok { ipv4::parse_unchecked(f.payload) } else { ipv4::parse(f.payload) };
+                match parsed {
+                    Ok(p) => self.ip(now, f.src, &p, l4_csum_ok),
+                    Err(e) => self.dropped.malformed(e),
+                }
+            }
             ether::IPV6 => match ipv6::parse(f.payload) {
-                Ok(p) => self.ip6(now, f.src, &p),
+                Ok(p) => self.ip6(now, f.src, &p, l4_csum_ok),
                 Err(e) => self.dropped.malformed(e),
             },
             _ => self.dropped.not_ours += 1,
@@ -1565,7 +1663,7 @@ impl Stack {
         }
     }
 
-    fn ip(&mut self, now: u64, from: Mac, p: &ipv4::Packet<'_>) {
+    fn ip(&mut self, now: u64, from: Mac, p: &ipv4::Packet<'_>, l4_csum_ok: bool) {
         let ours = self.lease.is_some_and(|l| p.dst == l.address);
         let broadcast = p.dst == Ipv4::BROADCAST || self.lease.is_some_and(|l| p.dst.to_u32() | silica_inet::mask(l.prefix) == u32::MAX);
         // Before an address, a DHCP answer may come to the one offered.
@@ -1579,7 +1677,8 @@ impl Stack {
                 Ok(m) => self.icmp(now, from, p, &m),
                 Err(e) => self.dropped.malformed(e),
             },
-            ipv4::UDP => match udp::parse(p.payload, p.src, p.dst) {
+            ipv4::UDP => match if l4_csum_ok { udp::parse_unchecked(p.payload, p.src, p.dst) } else { udp::parse(p.payload, p.src, p.dst) }
+            {
                 Ok(d) if d.dst_port == dhcp::CLIENT_PORT && d.src_port == dhcp::SERVER_PORT => match dhcp::parse(d.data) {
                     Ok(r) => {
                         if let Some(dhcp) = self.dhcp.as_mut() {
@@ -1612,7 +1711,11 @@ impl Stack {
                 Ok(_) => self.dropped.not_ours += 1,
                 Err(e) => self.dropped.malformed(e),
             },
-            ipv4::TCP if ours => match silica_inet::tcp::parse(p.payload, p.src, p.dst) {
+            ipv4::TCP if ours => match if l4_csum_ok {
+                silica_inet::tcp::parse_unchecked(p.payload, p.src, p.dst)
+            } else {
+                silica_inet::tcp::parse(p.payload, p.src, p.dst)
+            } {
                 Ok(seg) => {
                     let Some(l) = self.lease else { return };
                     let (consumed, follow_up) = self.udp_dns.on_dns_tcp_segment(now, IpAddr::V4(l.address), IpAddr::V4(p.src), &seg);
@@ -1635,7 +1738,7 @@ impl Stack {
         }
     }
 
-    fn ip6(&mut self, now: u64, from: Mac, p: &ipv6::Packet<'_>) {
+    fn ip6(&mut self, now: u64, from: Mac, p: &ipv6::Packet<'_>, l4_csum_ok: bool) {
         let ours = self.ipv6.is_mine(p.dst);
         let mcast = p.dst.is_multicast();
         if !ours && !mcast {
@@ -1647,41 +1750,47 @@ impl Stack {
                 Ok(msg) => self.icmp6(now, from, p, &msg),
                 Err(e) => self.dropped.malformed(e),
             },
-            ipv6::UDP if ours => match udp::parse_v6(p.payload, p.src, p.dst) {
-                Ok(d) if d.dst_port == dhcpv6::CLIENT_PORT && d.src_port == dhcpv6::SERVER_PORT => {
-                    if let Ok(rep) = dhcpv6::parse_reply(d.data, self.dhcpv6_xid, self.mac) {
-                        if rep.msg_type == dhcpv6::MSG_ADVERTISE
-                            && let Some((addr, _)) = rep.addr
-                        {
-                            let mut body = [0u8; 160];
-                            if let Some(n) = dhcpv6::build_request(
-                                &mut body,
-                                self.dhcpv6_xid,
-                                self.mac,
-                                &rep.server_duid[..rep.server_duid_len],
-                                1,
-                                addr,
-                            ) {
-                                self.send_udp_v6(Ipv6::ALL_DHCP_RELAY_SERVERS, dhcpv6::CLIENT_PORT, dhcpv6::SERVER_PORT, &body[..n]);
+            ipv6::UDP if ours => {
+                match if l4_csum_ok { udp::parse_v6_unchecked(p.payload, p.src, p.dst) } else { udp::parse_v6(p.payload, p.src, p.dst) } {
+                    Ok(d) if d.dst_port == dhcpv6::CLIENT_PORT && d.src_port == dhcpv6::SERVER_PORT => {
+                        if let Ok(rep) = dhcpv6::parse_reply(d.data, self.dhcpv6_xid, self.mac) {
+                            if rep.msg_type == dhcpv6::MSG_ADVERTISE
+                                && let Some((addr, _)) = rep.addr
+                            {
+                                let mut body = [0u8; 160];
+                                if let Some(n) = dhcpv6::build_request(
+                                    &mut body,
+                                    self.dhcpv6_xid,
+                                    self.mac,
+                                    &rep.server_duid[..rep.server_duid_len],
+                                    1,
+                                    addr,
+                                ) {
+                                    self.send_udp_v6(Ipv6::ALL_DHCP_RELAY_SERVERS, dhcpv6::CLIENT_PORT, dhcpv6::SERVER_PORT, &body[..n]);
+                                }
+                            } else if rep.msg_type == dhcpv6::MSG_REPLY {
+                                self.ipv6.apply_dhcpv6(rep.addr, &rep.dns[..rep.dns_count], now);
                             }
-                        } else if rep.msg_type == dhcpv6::MSG_REPLY {
-                            self.ipv6.apply_dhcpv6(rep.addr, &rep.dns[..rep.dns_count], now);
                         }
                     }
-                }
-                Ok(d) => {
-                    let (consumed, follow_up) =
-                        self.udp_dns.on_udp_rx(now, IpAddr::V6(p.src), d.src_port, IpAddr::V6(p.dst), d.dst_port, d.data);
-                    if let Some(slot) = follow_up {
-                        self.send_dns_slot(slot);
+                    Ok(d) => {
+                        let (consumed, follow_up) =
+                            self.udp_dns.on_udp_rx(now, IpAddr::V6(p.src), d.src_port, IpAddr::V6(p.dst), d.dst_port, d.data);
+                        if let Some(slot) = follow_up {
+                            self.send_dns_slot(slot);
+                        }
+                        if !consumed {
+                            self.dropped.not_ours += 1;
+                        }
                     }
-                    if !consumed {
-                        self.dropped.not_ours += 1;
-                    }
+                    Err(e) => self.dropped.malformed(e),
                 }
-                Err(e) => self.dropped.malformed(e),
-            },
-            ipv6::TCP if ours => match silica_inet::tcp::parse_v6(p.payload, p.src, p.dst) {
+            }
+            ipv6::TCP if ours => match if l4_csum_ok {
+                silica_inet::tcp::parse_v6_unchecked(p.payload, p.src, p.dst)
+            } else {
+                silica_inet::tcp::parse_v6(p.payload, p.src, p.dst)
+            } {
                 Ok(seg) => {
                     let (consumed, follow_up) = self.udp_dns.on_dns_tcp_segment(now, IpAddr::V6(p.dst), IpAddr::V6(p.src), &seg);
                     if let Some(slot) = follow_up {
@@ -1821,17 +1930,24 @@ impl tcp::Out for Stack {
                 }
             }
             (IpAddr::V6(l), IpAddr::V6(r)) => {
-                self.send_ip_v6(l, r, ipv6::TCP, ipv6::DEFAULT_HOP_LIMIT, segment);
+                if partial {
+                    self.send_tcp_v6_parts(silica_rt::clock().now(), l, r, segment, &[], &[], mss);
+                } else {
+                    self.send_ip_v6(l, r, ipv6::TCP, ipv6::DEFAULT_HOP_LIMIT, segment);
+                }
             }
             _ => {}
         }
     }
 
-    fn send_parts(&mut self, now: u64, _local: IpAddr, remote: IpAddr, head: &[u8], p1: &[u8], p2: &[u8], mss: u16) {
-        if self.nic.is_some()
-            && let IpAddr::V4(r) = remote
-        {
-            self.send_tcp_parts(now, r, head, p1, p2, mss);
+    fn send_parts(&mut self, now: u64, local: IpAddr, remote: IpAddr, head: &[u8], p1: &[u8], p2: &[u8], mss: u16) {
+        if self.nic.is_none() {
+            return;
+        }
+        match (local, remote) {
+            (IpAddr::V4(_), IpAddr::V4(r)) => self.send_tcp_parts(now, r, head, p1, p2, mss),
+            (IpAddr::V6(l), IpAddr::V6(r)) => self.send_tcp_v6_parts(now, l, r, head, p1, p2, mss),
+            _ => {}
         }
     }
 }

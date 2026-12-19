@@ -220,10 +220,11 @@ fuzz_target!(|data: &[u8]| {
     let mut tx_hostile = false;
 
     let offloads = [
-        TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: true, header_bytes: 54, mss: 1460 },
-        TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: false, header_bytes: 0, mss: 0 },
-        TxOffload { checksum_start: 34, checksum_offset: 6, segmentation: false, header_bytes: 0, mss: 0 },
-        TxOffload { checksum_start: 54, checksum_offset: 16, segmentation: false, header_bytes: 0, mss: 0 },
+        TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: true, ipv6: false, header_bytes: 54, mss: 1460 },
+        TxOffload { checksum_start: 34, checksum_offset: 16, segmentation: false, ipv6: false, header_bytes: 0, mss: 0 },
+        TxOffload { checksum_start: 34, checksum_offset: 6, segmentation: false, ipv6: false, header_bytes: 0, mss: 0 },
+        TxOffload { checksum_start: 54, checksum_offset: 16, segmentation: false, ipv6: true, header_bytes: 0, mss: 0 },
+        TxOffload { checksum_start: 54, checksum_offset: 16, segmentation: true, ipv6: true, header_bytes: 74, mss: 1440 },
     ];
 
     while let Some(&op) = it.next() {

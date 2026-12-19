@@ -286,6 +286,10 @@ pub struct ProcessInfo {
     /// Number of additional `SchedContext` capabilities starting at
     /// [`ProcessInfo::sched_more`] (at most [`SCHED_EXTRA_MAX`]).
     pub sched_extra: u64,
+    /// Sanitized lowest-common-denominator CPU ISA feature block intersected
+    /// across all online processors (copied from `RootInfo::cpu_features`, 0
+    /// syscalls to read).
+    pub cpu_features: [u64; 4],
 }
 
 /// Where in the start-up page (after the [`ProcessInfo`] at its start) the
@@ -299,6 +303,19 @@ pub const OPTIONS_MAX: usize = 4096 - OPTIONS_OFFSET - 2;
 
 /// The start-up page's address (0: none, as in the root task).
 static INFO_PAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Sanitized CPU ISA feature block from [`ProcessInfo::cpu_features`] (0 syscalls).
+pub fn cpu_features() -> [u64; 4] {
+    let at = INFO_PAGE.load(Ordering::Relaxed) as usize;
+    if at == 0 {
+        return [0; 4];
+    }
+    // SAFETY: `INFO_PAGE` points to the live read-only `ProcessInfo` mapped at startup.
+    #[allow(unsafe_code)]
+    unsafe {
+        (*core::ptr::with_exposed_provenance::<ProcessInfo>(at)).cpu_features
+    }
+}
 
 /// The program's options, as its parent gave them (see [`OPTIONS_OFFSET`]).
 pub fn options() -> &'static str {

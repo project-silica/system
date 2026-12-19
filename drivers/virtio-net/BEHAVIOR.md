@@ -9,15 +9,13 @@
 - **Required**: `VIRTIO_F_VERSION_1` (plus `VIRTIO_F_ACCESS_PLATFORM` when the IOMMU confines DMA), enforced by `Transport::negotiate`.
 - **Optional (`wanted`)**:
   - `VIRTIO_NET_F_CSUM` (`1 << 0`): TX checksum offload (`OFFLOAD_CHECKSUM`).
+  - `VIRTIO_NET_F_GUEST_CSUM` (`1 << 1`): RX checksum offload (`OFFLOAD_RX_CHECKSUM`); `VIRTIO_NET_HDR_F_DATA_VALID` / `NEEDS_CSUM` are translated into `RX_FLAG_L4_CSUM_VALID` in the upper bits of receive completion values without mapping client frame payloads.
   - `VIRTIO_NET_F_HOST_TSO4` (`1 << 11`): TX TCP/IPv4 segmentation (`OFFLOAD_TCP4_SEGMENT`, requires `F_CSUM`, `segment_bytes = 65549`).
+  - `VIRTIO_NET_F_HOST_TSO6` (`1 << 12`): TX TCP/IPv6 segmentation (`OFFLOAD_TCP6_SEGMENT`, requires `F_CSUM`, `segment_bytes = 65549`).
   - `VIRTIO_NET_F_MTU` (`1 << 3`): Device-reported MTU (validated in `68..=65535`; defaults to 1500).
   - `VIRTIO_NET_F_MAC` (`1 << 5`): Device-reported Ethernet address (validated via `silica_driver::mac::usable`; falls back to locally administered unicast MAC from `device.id`).
   - `VIRTIO_NET_F_STATUS` (`1 << 16`): Link-state reporting via config offset 6 (`S_LINK_UP`).
   - `VIRTIO_F_RING_EVENT_IDX` (`1 << 29`): Event-index ring notifications (`avail_event` / `used_event`), suppressing redundant doorbells and completion interrupts under load while remaining compatible with devices that do not offer it.
-- **Intentionally NOT negotiated (`VIRTIO_NET_F_GUEST_CSUM`, `1 << 1`)**:
-  - Per virtio 1.2 §5.1.3 & §5.1.6.3, negotiating `F_GUEST_CSUM` permits the host (QEMU/vhost-net) to deliver RX packets with `VIRTIO_NET_HDR_F_NEEDS_CSUM` (bit 0) set, meaning the L4 checksum field contains only the partial pseudo-header sum rather than a valid full checksum.
-  - `silica.net.Device` v3 completions carry only the frame length (`Result<u32, Status>`) with no RX checksum-validated or needs-csum flags, and `netd` (`silica_inet::{ipv4,tcp,udp}::parse`) strictly validates full checksums on every received frame and drops incomplete checksums as `Malformed::BadChecksum`.
-  - Because `virtio-net` never maps client RX buffers into its own virtual address space, it cannot complete partial checksums in place without breaking zero-copy isolation. Leaving `F_GUEST_CSUM` unnegotiated guarantees the host delivers frames with complete, valid checksums (and avoids touching `rx_headers` in the RX hot path) until `silica.net.Device` adds RX checksum completion flags.
 
 ## Queues, MSI-X Vectors & Watched Completions
 - One RX virtqueue (queue 0, 256 descriptors = 128 two-descriptor slots) and one TX virtqueue (queue 1, 256 descriptors = 128 two-descriptor slots), each carrying a 12-byte `virtio_net_hdr` descriptor followed by the client data descriptor. Plain transmits share a single read-only zero header (`ZERO_HEADER`) to minimize cache footprint.
