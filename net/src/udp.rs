@@ -248,6 +248,17 @@ impl UdpSocket {
         }
     }
 
+    /// Configure per-socket UDP and IP options (`UdpOptions`).
+    pub fn set_options(&mut self, options: silica_protocols::net::udp::UdpOptions) -> Result<(), Failure> {
+        self.client.set_options(options)?;
+        Ok(())
+    }
+
+    /// Read active per-socket UDP and IP options (`UdpOptions`).
+    pub fn get_options(&mut self) -> Result<silica_protocols::net::udp::UdpOptions, Failure> {
+        Ok(self.client.get_options()?.options)
+    }
+
     /// Close the socket explicitly and release its port and ring mapping.
     pub fn close(mut self) -> Result<(), Failure> {
         self.closed = true;

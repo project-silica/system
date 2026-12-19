@@ -820,6 +820,34 @@ impl<D: Disk> Fs<D> {
         Ok(())
     }
 
+    /// Evict clean cached file pages and tree nodes down to `keep_quarters / 4`
+    /// of the configured cache limits (0 drops all clean cached pages and nodes
+    /// while leaving every dirty page untouched). Used under memory pressure.
+    pub fn trim_clean(&mut self, keep_quarters: usize) {
+        let q = keep_quarters.min(4);
+        let page_target = self.cfg.pages * q / 4;
+        let node_target = self.cfg.nodes * q / 4;
+        while self.pages.len().saturating_sub(self.dirty.len()) > page_target {
+            let Some((key, stamp)) = self.clean.pop_front() else { break };
+            if self.pages.get(&key).is_some_and(|p| !p.dirty && p.stamp == stamp) {
+                self.pages.remove(&key);
+            }
+        }
+        if self.clean.len() > 2 * self.pages.len() + 64 {
+            let pages = &self.pages;
+            self.clean.retain(|(key, stamp)| pages.get(key).is_some_and(|p| !p.dirty && p.stamp == *stamp));
+        }
+        self.tree.trim_clean(node_target);
+        if q == 0 {
+            self.names.clear();
+        }
+    }
+
+    /// `(clean_pages, dirty_pages, cached_tree_nodes)` currently resident in memory.
+    pub fn cached_counts(&self) -> (usize, usize, usize) {
+        (self.pages.len().saturating_sub(self.dirty.len()), self.dirty.len(), self.tree.cached_nodes())
+    }
+
     fn evict(&mut self) {
         while self.pages.len() > self.cfg.pages + self.dirty.len() {
             let Some((key, stamp)) = self.clean.pop_front() else { break };

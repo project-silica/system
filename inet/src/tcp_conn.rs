@@ -24,7 +24,7 @@
 //!
 //! Its buffers are given to it ([`Buffers`]); it does not allocate.
 
-use crate::tcp::{ACK, FIN, Header, Options, PSH, RST, SACK_BLOCKS, SYN, Segment};
+use crate::tcp::{ACK, CWR, ECE, FIN, Header, Options, PSH, RST, SACK_BLOCKS, SYN, Segment};
 use crate::{IpAddr, Ipv4, Ipv6, tcp};
 
 const MS: u64 = 1_000_000;
@@ -196,6 +196,10 @@ struct Undo {
     from: u32,
     cwnd: u32,
     ssthresh: u32,
+    cubic_w_max: u32,
+    cubic_w_last_max: u32,
+    cubic_epoch_ns: u64,
+    cubic_k_ms: u64,
     /// Segments sent again since, that no DSACK has reported yet.
     resent: u32,
 }
@@ -301,6 +305,20 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Ring<S> {
 }
 
 /// Whether sequence number `a` comes before `b` (RFC 9293's modular order).
+/// Integer cube root `floor(cbrt(x))` without floating point.
+fn icbrt(x: u64) -> u64 {
+    let (mut lo, mut hi) = (0u64, 2_642_245u64);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if mid.saturating_mul(mid).saturating_mul(mid) <= x {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 fn before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
@@ -376,13 +394,25 @@ pub struct Connection<S> {
     /// Its program let go of it ([`Connection::release`]).
     released: bool,
 
-    // Congestion: RFC 5681's window, halved once a round trip of losses;
-    // `recover` is where the recovery from them ends. Duplicates count
-    // only with a peer that does not SACK.
+    // Congestion: integer fixed-point CUBIC (RFC 9438) + ECN (RFC 3168).
+    // `recover` is where the recovery from a loss/ECN episode ends.
     cwnd: u32,
     /// Bytes acknowledged toward one window of congestion avoidance.
     avoidance_bytes: u32,
     ssthresh: u32,
+    /// CUBIC W_max (segments) and last W_max for fast convergence.
+    cubic_w_max: u32,
+    cubic_w_last_max: u32,
+    /// CUBIC epoch start timestamp (ns) and K (ms).
+    cubic_epoch_ns: u64,
+    cubic_k_ms: u64,
+    /// Nagle disable (`TCP_NODELAY`) and ECN (`ECE`/`CWR`) state.
+    nodelay: bool,
+    ecn: bool,
+    cwr_pending: bool,
+    /// RFC 5482 TCP_USER_TIMEOUT in nanoseconds (0 = default retry limit).
+    user_timeout_ns: u64,
+    retransmit_since: Option<u64>,
     dupacks: u32,
     recover: Option<u32>,
     first_repair: bool,
@@ -513,6 +543,15 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
             cwnd: 10 * mss,
             avoidance_bytes: 0,
             ssthresh: u32::MAX,
+            cubic_w_max: 0,
+            cubic_w_last_max: 0,
+            cubic_epoch_ns: 0,
+            cubic_k_ms: 0,
+            nodelay: true,
+            ecn: false,
+            cwr_pending: false,
+            user_timeout_ns: 0,
+            retransmit_since: None,
             dupacks: 0,
             recover: None,
             first_repair: false,
@@ -561,6 +600,29 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         self.keepalive_probes = 0;
         self.keepalive_due = false;
         self.keepalive_at = if idle_ns != 0 && self.state == State::Established { Some(now.saturating_add(idle_ns)) } else { None };
+    }
+
+    /// Enable or disable `TCP_NODELAY` (Nagle's algorithm, RFC 9293 §3.7.4).
+    pub fn set_nodelay(&mut self, nodelay: bool) {
+        self.nodelay = nodelay;
+    }
+
+    pub fn nodelay(&self) -> bool {
+        self.nodelay
+    }
+
+    /// Enable or disable ECN congestion signalling (`ECE`/`CWR`, RFC 3168).
+    pub fn set_ecn(&mut self, ecn: bool) {
+        self.ecn = ecn;
+    }
+
+    pub fn ecn(&self) -> bool {
+        self.ecn
+    }
+
+    /// Configure `TCP_USER_TIMEOUT` (RFC 5482) in milliseconds (`0` = default).
+    pub fn set_user_timeout(&mut self, ms: u32) {
+        self.user_timeout_ns = u64::from(ms).saturating_mul(1_000_000);
     }
 
     /// Open a connection to `ends.remote`: its SYN goes out on the next
@@ -961,6 +1023,11 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         if now < at {
             return;
         }
+        let first_at = *self.retransmit_since.get_or_insert(now);
+        if self.user_timeout_ns != 0 && now.saturating_sub(first_at) >= self.user_timeout_ns {
+            self.end(Some(Error::TimedOut));
+            return;
+        }
         self.retransmit_at = None;
         let limit = if matches!(self.state, State::SynSent | State::SynReceived) { SYN_RETRIES } else { RETRIES };
         if self.retries >= limit {
@@ -991,6 +1058,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         // A timeout's reduction is not undone (no F-RTO, RFC 5682).
         self.undo = None;
         self.avoidance_bytes = 0;
+        self.cubic_w_max = 0;
+        self.cubic_w_last_max = 0;
+        self.cubic_epoch_ns = 0;
+        self.cubic_k_ms = 0;
         self.dupacks = 0;
         self.timing = None;
         self.tlp_due = false;
@@ -1231,6 +1302,12 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         let fits = max_len.saturating_sub(60) as u32;
         let n = (waiting as u32).min(self.burst()).min(room).min(fits);
         let fin = fin_waits && n as usize == waiting && (n < room || waiting == 0);
+        // Nagle's algorithm (RFC 9293 §3.7.4): when `nodelay` is false and
+        // unacknowledged data is already in flight, hold a sub-MSS write
+        // unless it carries FIN or we are sending a TLP probe.
+        if !self.nodelay && !probing && !fin && waiting > 0 && (waiting as u32) < self.mss && self.snd_max != self.snd_una {
+            return None;
+        }
         if n == 0 && !fin {
             return None;
         }
@@ -1240,6 +1317,9 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         }
         if n as usize == waiting && n > 0 {
             flags |= PSH;
+        }
+        if core::mem::take(&mut self.cwr_pending) {
+            flags |= CWR;
         }
         let h = self.header(start, flags);
         let o = self.options(now);
@@ -1440,6 +1520,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         self.undo = None;
         self.cwnd = self.cwnd.max(u.cwnd);
         self.ssthresh = self.ssthresh.max(u.ssthresh);
+        self.cubic_w_max = u.cubic_w_max;
+        self.cubic_w_last_max = u.cubic_w_last_max;
+        self.cubic_epoch_ns = u.cubic_epoch_ns;
+        self.cubic_k_ms = u.cubic_k_ms;
         self.undone += 1;
     }
 
@@ -1514,27 +1598,43 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         lost
     }
 
-    /// Losses were found: the window is halved, once a round trip (RFC
-    /// 5681, RFC 6675): `recover` is where that round trip ends.
+    /// Losses (or ECN ECE) were found: CUBIC multiplicative decrease
+    /// (`beta = 0.7`, RFC 9438 §4.6–4.7) once per round trip.
     fn losses_found(&mut self) {
         if self.recover.is_none() {
             let flight = self.snd_max.wrapping_sub(self.snd_una);
-            self.undo = Some(Undo { from: self.snd_una, cwnd: self.cwnd, ssthresh: self.ssthresh, resent: 0 });
-            // Reordering not shown again for REO_PERSIST recoveries is
-            // taken to be gone (RFC 8985 6.2.4): losses are found sooner.
+            self.undo = Some(Undo {
+                from: self.snd_una,
+                cwnd: self.cwnd,
+                ssthresh: self.ssthresh,
+                cubic_w_max: self.cubic_w_max,
+                cubic_w_last_max: self.cubic_w_last_max,
+                cubic_epoch_ns: self.cubic_epoch_ns,
+                cubic_k_ms: self.cubic_k_ms,
+                resent: 0,
+            });
+            let reordering = self.reo_persist > 0 || self.reo_mult > 1 || self.reo_seen > 0;
             if self.reo_persist == 0 {
                 self.reo_mult = 1;
                 self.reo_seen = 0;
             } else {
                 self.reo_persist -= 1;
             }
-            self.ssthresh = (flight / 2).max(2 * self.mss);
+            let mss = self.mss.max(1);
+            let w_segs = (flight / mss).max(2);
+            // RFC 9438 §4.7 fast convergence.
+            self.cubic_w_max = if w_segs < self.cubic_w_last_max { (w_segs * 17) / 20 } else { w_segs };
+            self.cubic_w_last_max = w_segs;
+            self.cubic_epoch_ns = 0;
+            let ssthresh_segs = if reordering || self.ssthresh == u32::MAX { (w_segs / 2).max(2) } else { ((w_segs * 7) / 10).max(2) };
+            self.ssthresh = if reordering { (flight / 2).max(2 * mss) } else { ssthresh_segs.saturating_mul(mss) };
             self.cwnd = self.ssthresh;
+            // Exact K_ms = cbrt((W_max - ssthresh) / C) * 1000 so W_cubic(0) == ssthresh
+            // with zero discontinuity regardless of fast convergence or beta.
+            let drop_segs = self.cubic_w_max.saturating_sub(ssthresh_segs);
+            self.cubic_k_ms = icbrt(u64::from(drop_segs).saturating_mul(2_500_000_000));
             self.avoidance_bytes = 0;
             self.recover = Some(self.snd_max);
-            // RFC 6675 section 5, step 4.3: the first repair goes upon
-            // entering recovery. Packets still counted in flight may
-            // exceed the reduced window and draw no further ACK.
             self.first_repair = true;
             self.timing = None;
         }
@@ -1793,6 +1893,10 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         // interop suite's lossy path. A peer without SACK is still judged
         // by duplicates.
         let sacked = self.sacked(now, s);
+        if self.ecn && s.has(ECE) && self.recover.is_none() && self.snd_max != self.snd_una {
+            self.losses_found();
+            self.cwr_pending = true;
+        }
         if acked == 0 {
             let flight = self.snd_max.wrapping_sub(self.snd_una);
             let duplicate = s.data.is_empty() && !s.has(SYN) && !s.has(FIN) && flight > 0 && window == self.snd_wnd;
@@ -1800,6 +1904,7 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
                 self.duplicate_ack();
             }
         } else {
+            self.retransmit_since = None;
             self.new_ack(now, s, acked);
         }
         if self.sack && (sacked || acked > 0) {
@@ -1899,11 +2004,38 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
             }
             None if self.cwnd < self.ssthresh => self.cwnd = self.cwnd.saturating_add(acked.min(self.mss)),
             None => {
-                // RFC 5681 section 3.1: one MSS per window of bytes
-                // delivered, independent of how the peer groups its ACKs.
+                // Integer fixed-point CUBIC congestion avoidance (RFC 9438 §4.2)
+                // with Reno-friendly lower bound (RFC 5681). Always step `cwnd`
+                // in whole `MSS` increments via `avoidance_bytes` so we never
+                // create sub-MSS window slivers that emit runt segments.
+                let mut thresh = self.cwnd.max(self.mss);
+                if self.cubic_w_max > 0 && self.reo_persist == 0 {
+                    if self.cubic_epoch_ns == 0 {
+                        self.cubic_epoch_ns = now;
+                    }
+                    let mss = u64::from(self.mss.max(1));
+                    let rtt_ms = (self.srtt / 1_000_000).max(1);
+                    let t_ms = now.saturating_sub(self.cubic_epoch_ns) / 1_000_000;
+                    let t_plus = t_ms.saturating_add(rtt_ms);
+                    let diff = t_plus.abs_diff(self.cubic_k_ms).min(1_000_000);
+                    // delta_segs = 0.4 * (diff_ms / 1000)^3 = (4 * diff^3) / 10^10
+                    let d3 = (diff as u128).saturating_mul(diff as u128).saturating_mul(diff as u128);
+                    let delta_segs = ((d3.saturating_mul(4)) / 10_000_000_000u128).min(u32::MAX as u128) as u64;
+                    let w_cubic_segs = if t_plus >= self.cubic_k_ms {
+                        u64::from(self.cubic_w_max).saturating_add(delta_segs)
+                    } else {
+                        u64::from(self.cubic_w_max).saturating_sub(delta_segs)
+                    };
+                    let target_bytes = w_cubic_segs.saturating_mul(mss).min(u32::MAX as u64) as u32;
+                    if target_bytes > self.cwnd {
+                        let gap = u64::from(target_bytes - self.cwnd);
+                        let cubic_thresh = (u64::from(self.cwnd).saturating_mul(mss) / gap).min(u64::from(thresh)) as u32;
+                        thresh = cubic_thresh.max(2 * self.mss);
+                    }
+                }
                 self.avoidance_bytes = self.avoidance_bytes.saturating_add(acked);
-                if self.avoidance_bytes >= self.cwnd {
-                    self.avoidance_bytes -= self.cwnd;
+                if self.avoidance_bytes >= thresh {
+                    self.avoidance_bytes -= thresh;
                     self.cwnd = self.cwnd.saturating_add(self.mss);
                 }
             }
@@ -2324,5 +2456,53 @@ mod keepalive_tests {
         assert!(fin_ack.has(FIN) && fin_ack.has(ACK) && fin_ack.data.is_empty());
         c.on_segment(12, &fin_ack);
         assert_eq!(c.dupacks, 0, "empty FIN|ACK must not increment dupacks");
+    }
+
+    #[test]
+    fn cubic_ecn_and_nagle_behaviour() {
+        assert_eq!(icbrt(0), 0);
+        assert_eq!(icbrt(27), 3);
+        assert_eq!(icbrt(1_000_000_000), 1000);
+
+        let ends_c = Endpoints::v4(Ipv4([10, 0, 0, 1]), 1001, Ipv4([10, 0, 0, 2]), 443);
+        let ends_s = Endpoints::v4(Ipv4([10, 0, 0, 2]), 443, Ipv4([10, 0, 0, 1]), 1001);
+        let mut c = Connection::connect(ends_c, 1000, 1, 1500, Buffers { send: [0u8; 32768], receive: [0u8; 32768] });
+        let mut buf = [0u8; 2048];
+        let n = c.poll(0, &mut buf).unwrap();
+        let syn = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        let mut s = Connection::accept(ends_s, &syn, 2000, 2, 1500, Buffers { send: [0u8; 32768], receive: [0u8; 32768] });
+        let n = s.poll(1, &mut buf).unwrap();
+        let synack = tcp::parse_ip(&buf[..n], ends_s.local, ends_s.remote).unwrap();
+        c.on_segment(2, &synack);
+        let n = c.poll(2, &mut buf).unwrap();
+        let ack = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        s.on_segment(3, &ack);
+
+        // Nagle off (`nodelay = false`): first small write goes, second small write waits while unacked.
+        c.set_nodelay(false);
+        assert!(!c.nodelay());
+        assert_eq!(c.send(b"hi"), 2);
+        let n = c.poll(10, &mut buf).unwrap();
+        let seg1 = tcp::parse_ip(&buf[..n], ends_c.local, ends_c.remote).unwrap();
+        s.on_segment(10, &seg1);
+        assert_eq!(c.send(b"!!"), 2);
+        assert!(c.poll(11, &mut buf).is_none(), "Nagle must hold sub-MSS write while unacked data is in flight");
+        // Enabling TCP_NODELAY releases it immediately!
+        c.set_nodelay(true);
+        assert!(c.poll(12, &mut buf).is_some(), "TCP_NODELAY must emit queued sub-MSS write immediately");
+
+        // ECN: ECE triggers a CUBIC congestion response and sets CWR on the next outgoing segment.
+        c.set_ecn(true);
+        assert!(c.ecn());
+        c.ssthresh = 10 * c.mss; // steady state
+        c.cwnd = 20 * c.mss;
+        let _ = c.send(&[0x42; 16384]);
+        while c.poll(20, &mut buf).is_some() {}
+        let before_cwnd = c.info().cwnd;
+        let ece_hdr = Header { src_port: 443, dst_port: 1001, seq: s.sent_to(), ack: c.snd_una, flags: ACK | ECE, window: 32768 };
+        let ece_seg = Segment { header: ece_hdr, options: Options { timestamps: Some((c.ts_recent, 0)), ..Options::default() }, data: &[] };
+        c.on_segment(30, &ece_seg);
+        assert!(c.info().cwnd < before_cwnd, "ECE must reduce cwnd");
+        assert!(c.cwr_pending, "ECE must arm CWR flag");
     }
 }

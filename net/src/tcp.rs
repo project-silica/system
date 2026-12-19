@@ -56,7 +56,7 @@
 //! connection it had ends as reset (its reads say `Closed(reset)`, its
 //! writes fail). The program carries on accepting.
 
-use silica_protocols::net::tcp::{self as proto, Endpoint, SockAddr, TcpOptions};
+use silica_protocols::net::tcp::{self as proto, Endpoint, SockAddr, TcpOptions, TcpOptionsV2};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{Channel, Handle};
 use silica_rt::mem::{Memory, Object};
@@ -335,6 +335,23 @@ impl Tcp {
         }
         self.stack.set_options(s.id, options)?;
         Ok(())
+    }
+
+    /// Apply full per-connection TCP and IP socket options (`TcpOptionsV2`).
+    pub fn set_options_v2(&mut self, s: &Stream, options: TcpOptionsV2) -> Result<(), Failure> {
+        if s.generation != self.generation {
+            return Err(Failure::Refused(Error::NoSuch));
+        }
+        self.stack.set_options_v2(s.id, options)?;
+        Ok(())
+    }
+
+    /// Read active per-connection TCP and IP socket options (`TcpOptionsV2`).
+    pub fn get_options_v2(&mut self, s: &Stream) -> Result<TcpOptionsV2, Failure> {
+        if s.generation != self.generation {
+            return Err(Failure::Refused(Error::NoSuch));
+        }
+        Ok(self.stack.get_options_v2(s.id)?.options)
     }
 
     /// Let go of a connection: reset unless both ends finished in order.

@@ -66,6 +66,20 @@ impl Tree {
         self.depth
     }
 
+    /// Evict cached clean tree nodes down to `target` entries (e.g. under memory pressure).
+    pub fn trim_clean(&mut self, target: usize) {
+        while self.order.len() > target {
+            if let Some(old) = self.order.pop_front() {
+                self.cache.remove(&old);
+            }
+        }
+    }
+
+    /// Number of cached clean tree nodes.
+    pub fn cached_nodes(&self) -> usize {
+        self.cache.len()
+    }
+
     fn adopt(&mut self, node: Node) -> u32 {
         self.dirty += 1;
         match self.vacant.pop() {

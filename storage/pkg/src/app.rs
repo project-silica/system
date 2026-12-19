@@ -113,9 +113,18 @@ pub const SLOT_CAMERA: u64 = 18;
 /// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `gpu:render`
 /// (`silica.gpu.Device`, isolated hardware 3D/compute GPU capability).
 pub const SLOT_GPU: u64 = 19;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `downloads:rw`
+/// (`silica.fs.Directory` rooted strictly at `/home/<user>/Downloads`).
+pub const SLOT_DOWNLOADS: u64 = 20;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `system:pressure`
+/// (`silica.system.Pressure`, memory pressure telemetry & revocable leases).
+pub const SLOT_PRESSURE: u64 = 21;
+/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `power:observe`
+/// or `power:wakelock` (`silica.power.Manager`).
+pub const SLOT_POWER: u64 = 22;
 /// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
 /// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
-pub const SLOT_FIRST_DIR: u64 = 20;
+pub const SLOT_FIRST_DIR: u64 = 23;
 
 /// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +234,15 @@ pub enum AppCap {
     Fonts,
     /// `certs:ro` -> read-only `silica.fs.Directory` rooted at the signed OS `silica-certs` bundle.
     Certs,
+    /// `downloads:rw` -> read-write `silica.fs.Directory` rooted strictly at `/home/<user>/Downloads`
+    /// (available to third-party browsers and download managers, visible & revocable in Capability Shield).
+    Downloads,
+    /// `system:pressure` -> `silica.system.Pressure:observe+lease` (memory pressure + revocable leases).
+    Pressure,
+    /// `power:observe` -> `silica.power.Manager:observe` (battery/AC/thermal status).
+    PowerObserve,
+    /// `power:wakelock` -> `silica.power.Manager:observe+wakelock` (`CapNotice`-bound wake-locks).
+    PowerWakelock,
 }
 
 impl AppCap {
@@ -275,6 +293,10 @@ impl AppCap {
             "bundle:ro" => Ok(Self::BundleRo),
             "fonts:ro" => Ok(Self::Fonts),
             "certs:ro" => Ok(Self::Certs),
+            "downloads:rw" => Ok(Self::Downloads),
+            "system:pressure" => Ok(Self::Pressure),
+            "power:observe" => Ok(Self::PowerObserve),
+            "power:wakelock" => Ok(Self::PowerWakelock),
             "home:r" => Ok(Self::Home { write: false }),
             "home:rw" => Ok(Self::Home { write: true }),
             "volumes" => Ok(Self::Volumes),
@@ -330,6 +352,10 @@ impl AppCap {
             Self::BundleRo => String::from("bundle:ro"),
             Self::Fonts => String::from("fonts:ro"),
             Self::Certs => String::from("certs:ro"),
+            Self::Downloads => String::from("downloads:rw"),
+            Self::Pressure => String::from("system:pressure"),
+            Self::PowerObserve => String::from("power:observe"),
+            Self::PowerWakelock => String::from("power:wakelock"),
             Self::Home { write: false } => String::from("home:r"),
             Self::Home { write: true } => String::from("home:rw"),
             Self::Volumes => String::from("volumes"),
@@ -374,6 +400,10 @@ impl AppCap {
             Self::BundleRo => String::from("App bundle (read-only)"),
             Self::Fonts => String::from("System fonts (read-only)"),
             Self::Certs => String::from("TLS root certificates (read-only)"),
+            Self::Downloads => String::from("Downloads folder (read/write)"),
+            Self::Pressure => String::from("Memory pressure & leases"),
+            Self::PowerObserve => String::from("Power & battery status"),
+            Self::PowerWakelock => String::from("Prevent sleep (wake-lock)"),
             Self::Home { write: true } => String::from("Your files"),
             Self::Home { write: false } => String::from("Your files (read-only)"),
             Self::Volumes => String::from("External drives"),
@@ -835,6 +865,10 @@ impl AppManifest {
             AppCap::BundleRo => self.has_cap(&AppCap::BundleRo).then_some(SLOT_BUNDLE),
             AppCap::Fonts => self.has_cap(&AppCap::Fonts).then_some(SLOT_FONTS),
             AppCap::Certs => self.has_cap(&AppCap::Certs).then_some(SLOT_CERTS),
+            AppCap::Downloads => self.has_cap(&AppCap::Downloads).then_some(SLOT_DOWNLOADS),
+            AppCap::Pressure => self.has_cap(&AppCap::Pressure).then_some(SLOT_PRESSURE),
+            AppCap::PowerObserve => self.has_cap(&AppCap::PowerObserve).then_some(SLOT_POWER),
+            AppCap::PowerWakelock => self.has_cap(&AppCap::PowerWakelock).then_some(SLOT_POWER),
             AppCap::Home { write } => self.has_cap(&AppCap::Home { write: *write }).then_some(SLOT_HOME),
             AppCap::Volumes => self.has_cap(&AppCap::Volumes).then_some(SLOT_VOLUMES),
             AppCap::DeviceList => self.has_cap(&AppCap::DeviceList).then_some(SLOT_DEVICES),
@@ -1127,6 +1161,20 @@ caps = ["ui", "fonts:ro", "certs:ro"]
         assert_eq!(AppCap::Fonts.scope_label(), "System fonts (read-only)");
         assert_eq!(AppCap::Certs.scope_label(), "TLS root certificates (read-only)");
         assert_eq!(AppManifest::parse(&bm.to_toml()), Ok(bm));
+
+        let browser_toml = r#"
+id = "firefox"
+name = "Firefox"
+version = "1.0.0"
+bin = "bin/firefox"
+caps = ["ui", "downloads:rw", "system:pressure", "power:observe", "power:wakelock"]
+"#;
+        let fm = AppManifest::parse(browser_toml).expect("browser caps allowed for third-party apps");
+        assert_eq!(fm.grant_slot(&AppCap::Downloads), Some(SLOT_DOWNLOADS));
+        assert_eq!(fm.grant_slot(&AppCap::Pressure), Some(SLOT_PRESSURE));
+        assert_eq!(fm.grant_slot(&AppCap::PowerWakelock), Some(SLOT_POWER));
+        // Third-party apps still cannot request ambient home:rw!
+        assert!(matches!(AppCap::parse("home:rw"), Err(AppManifestError::ForbiddenCap(_))));
     }
 
     #[test]

@@ -1152,3 +1152,43 @@ fn dst_seeded_random_ops_and_crash_cuts() {
         fs.audit(true).unwrap();
     }
 }
+
+#[test]
+fn trim_clean_sheds_clean_pages_and_preserves_dirty_data() {
+    let (_ram, mut fs) = format(512);
+    let committed_id = fs.create(ROOT, "committed", Kind::File, 1).unwrap();
+    let committed_data = vec![0xA5u8; BLOCK * 8];
+    fs.write(committed_id, 0, &committed_data, 2).unwrap();
+    fs.sync().unwrap();
+
+    // Populate clean page cache by reading back.
+    let mut readback = vec![0u8; committed_data.len()];
+    assert_eq!(fs.read(committed_id, 0, &mut readback).unwrap(), committed_data.len());
+    assert_eq!(readback, committed_data);
+
+    // Also create uncommitted dirty pages.
+    let dirty_id = fs.create(ROOT, "dirty", Kind::File, 3).unwrap();
+    let dirty_data = vec![0x5Au8; BLOCK * 3];
+    fs.write(dirty_id, 0, &dirty_data, 4).unwrap();
+
+    let (clean_before, dirty_before, _nodes_before) = fs.cached_counts();
+    assert!(clean_before >= 8, "expected >=8 clean cached pages, got {clean_before}");
+    assert_eq!(dirty_before, 3);
+
+    // Simulate Pressure::Critical: shed all clean blocks while preserving dirty ones.
+    fs.trim_clean(0);
+    let (clean_after, dirty_after, nodes_after) = fs.cached_counts();
+    assert_eq!(clean_after, 0, "trim_clean(0) must evict all clean cached pages");
+    assert_eq!(dirty_after, 3, "trim_clean(0) must never drop dirty pages");
+    assert_eq!(nodes_after, 0, "trim_clean(0) must evict all clean cached tree nodes");
+
+    // Both committed and dirty files read back identically.
+    readback.fill(0);
+    assert_eq!(fs.read(committed_id, 0, &mut readback).unwrap(), committed_data.len());
+    assert_eq!(readback, committed_data);
+    let mut dirty_back = vec![0u8; dirty_data.len()];
+    assert_eq!(fs.read(dirty_id, 0, &mut dirty_back).unwrap(), dirty_data.len());
+    assert_eq!(dirty_back, dirty_data);
+    fs.sync().unwrap();
+    fs.audit(true).unwrap();
+}

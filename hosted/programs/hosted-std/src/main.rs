@@ -283,10 +283,10 @@ fn files_locked() {
     one.unlock().unwrap();
     check("one left sharing it can have it alone", two.try_lock().is_ok() && would_block(one.try_lock_shared()));
     two.unlock().unwrap();
-    check(
-        "who may only read a file cannot lock it",
-        kind(fs::File::open("locked.txt").unwrap().lock_shared()) == Some(ErrorKind::PermissionDenied),
-    );
+    let ro = fs::File::open("locked.txt").unwrap();
+    check("who may only read a file can share-lock it", ro.lock_shared().is_ok());
+    check("who may only read a file cannot exclusive-lock it", kind(ro.lock()) == Some(ErrorKind::PermissionDenied));
+    ro.unlock().unwrap();
     fs::write("beside.txt", "beside").unwrap();
     check(
         "a file is not moved over another when that is not wanted",

@@ -51,7 +51,7 @@ use silica_protocols::fs::file::{self, Error as FileError};
 use silica_protocols::pkg::store::{self, Error};
 use silica_protocols::scope;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot, serve};
-use silica_rt::mem::{Lent, Memory};
+use silica_rt::mem::{Lent, Memory, Object, SharedMemory};
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
 
@@ -192,6 +192,14 @@ struct Import {
     file: Option<(u32, FileClient, u64, Blake2s)>,
 }
 
+struct PkgRoMap {
+    sys_idx: usize,
+    file_idx: usize,
+    offset: u64,
+    mapped_len: u32,
+    mem: SharedMemory,
+}
+
 struct Store {
     root: DirClient,
     /// `pkg/bundles` and `pkg/blobs`, once the volume is there.
@@ -203,6 +211,8 @@ struct Store {
     system_bundles: Vec<SystemBundle>,
     keys: Vec<[u8; pkgsig::KEYS]>,
     memory: Memory,
+    alive_note: Object,
+    ro_maps: Vec<PkgRoMap>,
     views: Vec<View>,
     used: u64,
     import: Option<Import>,
@@ -940,6 +950,72 @@ impl file::Server<Handle> for Store {
         Err(FileError::ReadOnly)
     }
 
+    fn lock_range(
+        &mut self,
+        _offset: u64,
+        _len: u64,
+        shared: bool,
+        holder: Handle,
+        _wait: bool,
+    ) -> Result<file::LockRangeReply<Handle>, FileError> {
+        let _ = self.at_file.ok_or(FileError::Gone)?;
+        if !shared {
+            return Err(FileError::ReadOnly);
+        }
+        let note = sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten().ok_or(FileError::Invalid)?;
+        if note.ty != ObjectType::Notification || note.rights.0 & Rights::WRITE.0 == 0 {
+            return Err(FileError::Invalid);
+        }
+        Ok(file::LockRangeReply { held: true, service: Handle::mint(self.alive_note.cap(), Rights(0), 0) })
+    }
+
+    fn map_ro(&mut self, offset: u64, len: u64) -> Result<file::MapRoReply<Handle>, FileError> {
+        let (sys_idx, file_idx) = self.at_file.ok_or(FileError::Gone)?;
+        let span = *self.system_bundles.get(sys_idx).and_then(|b| b.files.get(file_idx)).ok_or(FileError::Gone)?;
+        let src = self.syspkgs_frame.as_ref().ok_or(FileError::Io)?;
+        let avail = (span.len as u64).saturating_sub(offset);
+        let mapped_len = (len.min(avail) as usize).min(1 << 20);
+        if let Some(m) = self
+            .ro_maps
+            .iter()
+            .find(|m| m.sys_idx == sys_idx && m.file_idx == file_idx && m.offset == offset && m.mapped_len as usize >= mapped_len)
+        {
+            return Ok(file::MapRoReply {
+                frame: Handle::mint(m.mem.frame(), Rights::READ, 0),
+                frame_offset: 0,
+                mapped_len: mapped_len as u32,
+            });
+        }
+        let bits = mapped_len.max(4096).next_power_of_two().trailing_zeros() as u8;
+        let mem = SharedMemory::new(bits).map_err(|_| FileError::NoRoom)?;
+        if mapped_len > 0 {
+            let off = offset as usize;
+            let dst = mem.shared();
+            let mut chunk = [0u8; 4096];
+            let mut done = 0usize;
+            while done < mapped_len {
+                let step = chunk.len().min(mapped_len - done);
+                src.region().read_bytes(span.offset + off + done, &mut chunk[..step]);
+                dst.write_bytes(done, &chunk[..step]);
+                done += step;
+            }
+        }
+        if self.ro_maps.len() >= 8 {
+            self.ro_maps.remove(0);
+        }
+        let frame = Handle::mint(mem.frame(), Rights::READ, 0);
+        self.ro_maps.push(PkgRoMap { sys_idx, file_idx, offset, mapped_len: mapped_len as u32, mem });
+        Ok(file::MapRoReply { frame, frame_offset: 0, mapped_len: mapped_len as u32 })
+    }
+
+    fn sync_range(&mut self, _offset: u64, _len: u64) -> Result<file::SyncRangeReply, FileError> {
+        Err(FileError::ReadOnly)
+    }
+
+    fn allocate(&mut self, _offset: u64, _len: u64) -> Result<file::AllocateReply, FileError> {
+        Err(FileError::ReadOnly)
+    }
+
     fn sync(&mut self) -> Result<file::SyncReply, FileError> {
         Err(FileError::ReadOnly)
     }
@@ -1036,6 +1112,10 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         println!("ERROR: pkgstore: no memory to move files through");
         return 1;
     };
+    let Ok(alive_note) = Object::new(ObjectType::Notification, 0) else {
+        println!("ERROR: pkgstore: no memory for lock service notification");
+        return 1;
+    };
     let user_keys = keys(KEYS);
     let system_keys = keys(SYSTEM_KEYS);
     if user_keys.is_empty() {
@@ -1052,6 +1132,8 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         system_bundles,
         keys: user_keys,
         memory,
+        alive_note,
+        ro_maps: Vec::new(),
         views: Vec::new(),
         used: 0,
         import: None,

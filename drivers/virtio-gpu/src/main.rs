@@ -2000,6 +2000,46 @@ impl gpu_ctx::Server<Handle> for Gpu {
         self.execute_teardown(plan, io_limit(CMD_TIMEOUT_NS));
         Ok(gpu_ctx::DestroyReply {})
     }
+
+    fn import_buffer(&mut self, buffer: Handle, want_frame: bool) -> Result<gpu_ctx::ImportBufferReply<Handle>, gpu_ctx::Error> {
+        let (del_id, ctx_id) = self.gpu3d.context_of(self.caller & BADGE_OBJECT).map_err(map_ctx_err)?;
+        let self_obj = sys::inspect_slot(slots::SPACE, granted(grant::SERVICE).0).ok().flatten().map(|s| s.object);
+        let buf_slot = sys::inspect_slot(slots::SPACE, buffer.cap().0).ok().flatten().ok_or(gpu_ctx::Error::InvalidArg)?;
+        if buf_slot.ty != ObjectType::Endpoint || Some(buf_slot.object) != self_obj {
+            return Err(gpu_ctx::Error::InvalidArg);
+        }
+        if (buf_slot.badge >> BADGE_TAG_SHIFT) != BADGE_TAG_GPU_BUF {
+            return Err(gpu_ctx::Error::InvalidArg);
+        }
+        let (_, res_id) = self.gpu3d.resource_of(buf_slot.badge & BADGE_OBJECT).map_err(map_ctx_err)?;
+        let newly_attached = self.gpu3d.attach_resource_to_ctx(del_id, ctx_id, res_id).map_err(map_ctx_err)?;
+        if newly_attached {
+            let cmd = encode_ctx_attach_resource(ctx_id, res_id);
+            if self.control_nodata(&cmd, io_limit(CMD_TIMEOUT_NS), "CTX_ATTACH_RESOURCE").is_err() {
+                self.gpu3d.detach_resource_from_ctx(ctx_id, res_id);
+                return Err(gpu_ctx::Error::Hardware);
+            }
+        }
+        let (size, width, height, stride, format, blob_mem, owner_del, mut map_cache) = {
+            let r = self.gpu3d.resource(res_id).map_err(map_ctx_err)?;
+            (r.size, r.width, r.height, r.stride, r.format, r.blob_mem, r.owner_delegation, r.map_cache)
+        };
+        let frame = if want_frame {
+            if let Some(backing) = self.gpu3d_res_backing.iter().find(|b| b.res_id == res_id) {
+                map_cache = gpu3d::MAP_CACHE_CACHED;
+                Some(derive_frame_handle(backing.frame.cap(), Rights::READ).ok_or(gpu_ctx::Error::Hardware)?)
+            } else if blob_mem == BLOB_MEM_HOST3D {
+                let frame_cap = self.map_window(owner_del, res_id).map_err(|_| gpu_ctx::Error::Hardware)?;
+                map_cache = self.gpu3d.resource(res_id).map_err(map_ctx_err)?.map_cache;
+                Some(derive_frame_handle(frame_cap, Rights::READ).ok_or(gpu_ctx::Error::Hardware)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(gpu_ctx::ImportBufferReply { res_id, size, width, height, stride, format, map_cache, frame })
+    }
 }
 
 impl gpu_buf::Server<Handle> for Gpu {

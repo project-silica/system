@@ -141,6 +141,8 @@ const fn kind_label(kind: Kind) -> &'static str {
         Kind::Pointer => "pointer",
         Kind::Tablet => "tablet",
         Kind::Composite => "composite",
+        Kind::Gamepad => "gamepad",
+        Kind::Touchscreen => "touchscreen",
         Kind::Unknown(_) => "input",
     }
 }

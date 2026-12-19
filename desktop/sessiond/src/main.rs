@@ -29,6 +29,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use sessiond::power::PowerLedger;
+use sessiond::pressure::PressureLedger;
 use sessiond::{
     CREDENTIAL_SALT_LEN, CredentialRecord, HOME_SUBDIRS, LaunchMemoryPlan, MAX_CREDENTIAL_RECORD_BYTES, MAX_PASSPHRASE_BYTES,
     MAX_PREFERENCES_BYTES, MAX_WORKSPACE_STATE_BYTES, PreferencesState, SessionCore, TpmCheck, WindowGeomRecord, ct_eq_32, decode_state,
@@ -41,8 +43,8 @@ use silica_idl_rt::{Array, Caller, CapList, Header, MAX_MESSAGE, Status, encode_
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{
     AppCap, AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES, MIN_MEMORY_BITS, SLOT_ACTIVATION, SLOT_AUDIO, SLOT_AUDIO_CAPTURE, SLOT_BUNDLE,
-    SLOT_CAMERA, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_GPU, SLOT_HOME, SLOT_LOADER,
-    SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
+    SLOT_CAMERA, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_DOWNLOADS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_GPU, SLOT_HOME,
+    SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_POWER, SLOT_PRESSURE, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Prepared, Program, Restarts, spawn};
 use silica_protocols::app::activation as app_act;
@@ -57,6 +59,7 @@ use silica_protocols::gpu::device as gpu_dev;
 use silica_protocols::net::tcp;
 use silica_protocols::pkg::loader as pkg_loader;
 use silica_protocols::pkg::store as pkg_store;
+use silica_protocols::power::manager as power_proto;
 use silica_protocols::scope;
 use silica_protocols::session::manager::{
     self as session_mgr, AppEntry, AppInfo, AppsReply, AppsRequest, CredentialStatusReply, Error, ForceQuitReply, GetPreferencesReply,
@@ -67,6 +70,7 @@ use silica_protocols::session::manager::{
 };
 use silica_protocols::session::picker as picker_proto;
 use silica_protocols::system::manager as sys_mgr;
+use silica_protocols::system::pressure as pressure_proto;
 use silica_protocols::tpm::device as tpm_dev;
 use silica_protocols::ui::compositor::{self, Theme as WireTheme};
 use silica_protocols::ui::notifications::{
@@ -110,6 +114,7 @@ const SIG_TPM_CHANGED: u64 = 1 << 18;
 const SIG_FS_CHANGED: u64 = 1 << 19;
 const SIG_PKGSTORE_CHANGED: u64 = 1 << 20;
 const SIG_LOW_MEM: u64 = 1 << 21;
+const SIG_WAKELOCK_GONE: u64 = 1 << 22;
 
 /// Keep-page layout (`slots::KEEP`, 4096 bytes):
 /// - `0..528`: workspace state (`SES1`)
@@ -138,6 +143,8 @@ const PREFS_TMP_FILE: &str = ".preferences.tmp";
 const BADGE_LOADER: u64 = 1 << 29;
 const BADGE_NOTIFY: u64 = 1 << 30;
 const BADGE_PICKER: u64 = 1 << 31;
+const BADGE_PRESSURE: u64 = BADGE_NOTIFY | BADGE_PICKER;
+const BADGE_POWER: u64 = BADGE_LOADER | BADGE_NOTIFY;
 const CLIENTS: u64 = 1 << 32;
 const CHILD_ID_MASK: u64 = (1 << 29) - 1;
 
@@ -273,9 +280,17 @@ struct SessionService {
     standalone_grants: Vec<(LiveGrant, OwnedObject)>,
     /// Backing notification objects kept alive for per-app runtime grants (e.g. screencast watch).
     runtime_grant_objects: Vec<(u64, OwnedObject)>,
-    /// Current caller badge (used during Notifications / Picker dispatch).
+    /// Current caller badge (used during Notifications / Picker / Pressure dispatch).
     active_badge: u64,
     listed_grants: Vec<GrantRecord<'static>>,
+    /// Total Untyped memory observed at sessiond startup (for pressure headroom ratio).
+    initial_mem_bytes: u64,
+    /// Active memory-pressure subscribers and revocable Untyped leases.
+    pressure: PressureLedger<Handle, OwnedObject>,
+    /// Active power/battery/thermal watchers and CapNotice-bound wake-locks.
+    power: PowerLedger<Handle, (Handle, Handle)>,
+    /// Per-app notification interaction event ring watchers (`watch_events @7`).
+    notif_event_watchers: Vec<(String, mem::Lent, Handle, usize)>,
 }
 
 impl SessionService {
@@ -320,7 +335,77 @@ impl SessionService {
             runtime_grant_objects: Vec::new(),
             active_badge: 0,
             listed_grants: Vec::new(),
+            initial_mem_bytes: mem::available().max(1),
+            pressure: PressureLedger::new(),
+            power: PowerLedger::new(),
+            notif_event_watchers: Vec::new(),
         }
+    }
+
+    fn emit_notif_event(&mut self, app_id: &str, id: u64, kind: u32, action_index: u32) {
+        let mut rec = [0u8; 16];
+        rec[0..8].copy_from_slice(&id.to_le_bytes());
+        rec[8..12].copy_from_slice(&kind.to_le_bytes());
+        rec[12..16].copy_from_slice(&action_index.to_le_bytes());
+        self.notif_event_watchers.retain_mut(|(owner, lent, note, cursor)| {
+            if owner != app_id {
+                return true;
+            }
+            let cap = lent.region().len();
+            if cap >= 16 {
+                let off = (*cursor * 16) % cap;
+                lent.region().write_bytes(off, &rec);
+                *cursor = cursor.wrapping_add(1);
+            }
+            sys::signal(note.cap()).is_ok()
+        });
+    }
+
+    fn answer_power_rpc(
+        &mut self,
+        badge: u64,
+        caller: Caller,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut [u8],
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        self.active_badge = badge;
+        power_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
+    }
+
+    fn open_user_downloads(&mut self) -> Option<Handle> {
+        let home_h = self.open_user_home(true)?;
+        let mut home = dir::Client::<Channel, Handle>::from(Channel::owned_within(home_h, SERVICE_CALL_LIMIT));
+        match home.open_dir("Downloads", DIR_RW_RIGHTS) {
+            Ok(r) => Some(r.dir),
+            Err(silica_idl_rt::CallError::Error(DirError::NotFound)) => home.create_dir("Downloads").ok().map(|r| r.dir),
+            Err(_) => None,
+        }
+    }
+
+    fn poll_pressure(&mut self) {
+        let free = mem::available();
+        let total = self.initial_mem_bytes.max(free);
+        let lvl = self.pressure.poll(free, total, |h| sys::signal(h.cap()).is_ok());
+        if lvl == pressure_proto::Level::Critical {
+            // Reclaim oldest revocable Untyped lease when critically low on memory.
+            let _ = self.pressure.pop_oldest_lease();
+            let _ = mem::trim();
+        }
+    }
+
+    fn answer_pressure_rpc(
+        &mut self,
+        badge: u64,
+        caller: Caller,
+        request: &[u8],
+        caps: CapList<Handle>,
+        reply: &mut [u8],
+        reply_caps: &mut CapList<Handle>,
+    ) -> usize {
+        self.active_badge = badge;
+        pressure_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
     }
 
     fn evict_unused_prepared(&mut self) {
@@ -1013,10 +1098,12 @@ impl SessionService {
         let mut child_grants = vec![Grant::none(); (SLOT_FIRST_DIR as usize) + dir_count];
         let mut scope_labels: Vec<String> = Vec::new();
         let mut template_gates: Vec<Vec<Handle>> = Vec::new();
-        let mut dir_names: Vec<String> = Vec::new();
+        let mut dir_entries: Vec<(String, u64)> = Vec::new();
         let mut next_dir_idx = 0usize;
         let mut net_scopes: u64 = 0;
         let mut net_labels: Vec<String> = Vec::new();
+        let mut power_scopes: u64 = 0;
+        let mut power_labels: Vec<String> = Vec::new();
 
         let activation = if manifest.single_instance { OwnedObject::new(ObjectType::Endpoint, 0).ok() } else { None };
         if let Some(ref act) = activation {
@@ -1249,6 +1336,31 @@ impl SessionService {
                         template_gates.push(vec![g, bundle_rep.root]);
                     }
                 }
+                AppCap::Downloads => {
+                    if let Some(dl_handle) = self.open_user_downloads()
+                        && let Some(g) = derive_handle(dl_handle.cap(), rights, 0)
+                    {
+                        child_grants[SLOT_DOWNLOADS as usize] = Grant::lend(g.cap(), rights);
+                        dir_entries.push((String::from("downloads"), SLOT_DOWNLOADS));
+                        scope_labels.push(cap.scope_label());
+                        template_gates.push(vec![g, dl_handle]);
+                    }
+                }
+                AppCap::Pressure => {
+                    let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
+                    let badge = BADGE_PRESSURE | child_id | ((scope::PRESSURE_OBSERVE | scope::PRESSURE_LEASE) << scope::SHIFT);
+                    child_grants[SLOT_PRESSURE as usize] = Grant::badged(g.cap(), rights, badge);
+                    scope_labels.push(cap.scope_label());
+                    template_gates.push(vec![g]);
+                }
+                AppCap::PowerObserve => {
+                    power_scopes |= scope::POWER_OBSERVE;
+                    power_labels.push(cap.scope_label());
+                }
+                AppCap::PowerWakelock => {
+                    power_scopes |= scope::POWER_OBSERVE | scope::POWER_WAKELOCK;
+                    power_labels.push(cap.scope_label());
+                }
                 AppCap::Home { write } if is_system => {
                     if let Some(home_handle) = self.open_user_home(*write)
                         && let Some(g) = derive_handle(home_handle.cap(), rights, 0)
@@ -1299,7 +1411,7 @@ impl SessionService {
                 AppCap::Dir { name, write } => {
                     let slot_idx = (SLOT_FIRST_DIR as usize) + next_dir_idx;
                     next_dir_idx += 1;
-                    dir_names.push(name.clone());
+                    dir_entries.push((name.clone(), slot_idx as u64));
                     if let Some(dir_handle) = self.open_app_sandbox_dir(&manifest.id, name, *write)
                         && let Some(g) = derive_handle(dir_handle.cap(), rights, 0)
                     {
@@ -1343,17 +1455,25 @@ impl SessionService {
             }
         }
 
+        if power_scopes != 0 {
+            let g = derive_handle(ENDPOINT, rights, 0).ok_or(Error::SpawnFailed)?;
+            let badge = BADGE_POWER | child_id | (power_scopes << scope::SHIFT);
+            child_grants[SLOT_POWER as usize] = Grant::badged(g.cap(), rights, badge);
+            scope_labels.push(power_labels.join(" + "));
+            template_gates.push(vec![g]);
+        }
+
         let mut args = [0u64; 8];
         args[0] = u64::from(self.core.dark_theme());
         args[1] = initial_tab;
         let mut options = format!("app_id={} locale={}", manifest.id, self.core.prefs().locale);
-        if !dir_names.is_empty() {
+        if !dir_entries.is_empty() {
             options.push_str(" dirs=");
-            for (i, name) in dir_names.iter().enumerate() {
+            for (i, (name, slot)) in dir_entries.iter().enumerate() {
                 if i > 0 {
                     options.push(',');
                 }
-                let _ = core::fmt::write(&mut options, format_args!("{name}:{}", SLOT_FIRST_DIR + i as u64));
+                let _ = core::fmt::write(&mut options, format_args!("{name}:{slot}"));
             }
         }
         if !extra_args.is_empty() {
@@ -1487,6 +1607,7 @@ impl SessionService {
         let mut app = self.running.swap_remove(pos);
         let app_id = app.app_id.clone();
         self.loader_grants.remove(&app.child_id);
+        let _ = self.pressure.drop_caller_leases(app.child_id);
         self.drop_unused_libraries();
         self.picked_sessions.retain(|s| s.caller_child_id != app.child_id);
         if self.pending_picker.as_ref().is_some_and(|p| p.caller_child_id == app.child_id) {
@@ -2343,6 +2464,12 @@ impl SessionService {
         }
         if bits & SIG_LOW_MEM != 0 {
             self.evict_unused_prepared();
+            self.poll_pressure();
+        }
+        if bits & SIG_WAKELOCK_GONE != 0
+            && self.power.settle(|(holder, _)| sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten().is_some())
+        {
+            self.power.notify_watchers(|w| sys::signal(w.cap()).is_ok());
         }
         if bits & picker::SIG_PICKER_EVENTS != 0 {
             self.step_active_picker();
@@ -2589,8 +2716,12 @@ impl notif_proto::Server<Handle> for SessionService {
     fn dismiss(&mut self, id: u64) -> Result<notif_proto::DismissReply, notif_proto::Error> {
         let is_shell = scope::has(self.active_badge, scope::NOTIFICATIONS_SHELL);
         let only_app = (!is_shell).then(|| self.caller_app_id(self.active_badge));
+        let owner_app = self.core.notifications().iter().find(|n| n.id == id).map(|n| n.app_id.clone());
         if !self.core.dismiss_notification(id, only_app.as_deref()) {
             return Err(notif_proto::Error::UnknownId);
+        }
+        if let Some(app_id) = owner_app {
+            self.emit_notif_event(&app_id, id, 2, 0);
         }
         self.notify_notif_watchers();
         Ok(notif_proto::DismissReply {})
@@ -2618,7 +2749,8 @@ impl notif_proto::Server<Handle> for SessionService {
     }
 
     fn respond(&mut self, id: u64, action_index: u32) -> Result<notif_proto::RespondReply, notif_proto::Error> {
-        let _item = self.core.respond_notification(id, action_index).ok_or(notif_proto::Error::UnknownId)?;
+        let item = self.core.respond_notification(id, action_index).ok_or(notif_proto::Error::UnknownId)?;
+        self.emit_notif_event(&item.app_id, id, 1, action_index);
         self.notify_notif_watchers();
         Ok(notif_proto::RespondReply {})
     }
@@ -2629,6 +2761,67 @@ impl notif_proto::Server<Handle> for SessionService {
         self.notify_notif_watchers();
         self.notify_pref_watchers();
         notif_proto::SetDndReply {}
+    }
+
+    fn watch_events(&mut self, ring: Handle, note: Handle) -> Result<notif_proto::WatchEventsReply, notif_proto::Error> {
+        let rinfo = sys::inspect_slot(slots::SPACE, ring.cap().0).ok().flatten();
+        let ninfo = sys::inspect_slot(slots::SPACE, note.cap().0).ok().flatten();
+        let Some(r) = rinfo.filter(|s| s.ty == ObjectType::Frame && s.bits >= 12 && s.rights.has(Rights::WRITE)) else {
+            return Err(notif_proto::Error::Invalid);
+        };
+        if !ninfo.is_some_and(|s| s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE)) {
+            return Err(notif_proto::Error::Invalid);
+        }
+        let lent = mem::Lent::map(ring.cap(), r.bits, Rights(Rights::READ.0 | Rights::WRITE.0)).map_err(|_| notif_proto::Error::Invalid)?;
+        let app_id = self.caller_app_id(self.active_badge);
+        if let Some(existing) = self.notif_event_watchers.iter_mut().find(|(a, _, _, _)| a == &app_id) {
+            existing.1 = lent;
+            existing.2 = note;
+            existing.3 = 0;
+        } else {
+            if self.notif_event_watchers.len() >= 16 {
+                return Err(notif_proto::Error::TooMany);
+            }
+            self.notif_event_watchers.push((app_id, lent, note, 0));
+        }
+        Ok(notif_proto::WatchEventsReply {})
+    }
+}
+
+impl power_proto::Server<Handle> for SessionService {
+    fn status(&mut self) -> Result<power_proto::StatusReply, power_proto::Error> {
+        let status = self.power.status(|(holder, _)| sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten().is_some());
+        Ok(power_proto::StatusReply { status })
+    }
+
+    fn watch(&mut self, note: Handle) -> Result<power_proto::WatchReply, power_proto::Error> {
+        let info = sys::inspect_slot(slots::SPACE, note.cap().0).ok().flatten();
+        if !info.is_some_and(|s| s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE)) {
+            return Err(power_proto::Error::Invalid);
+        }
+        self.power.watch(note, |h| sys::inspect_slot(slots::SPACE, h.cap().0).ok().flatten().is_some())?;
+        Ok(power_proto::WatchReply {})
+    }
+
+    fn acquire_wakelock(
+        &mut self,
+        kind: power_proto::WakeKind,
+        holder: Handle,
+    ) -> Result<power_proto::AcquireWakelockReply, power_proto::Error> {
+        let info = sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten();
+        if !info.is_some_and(|s| s.ty == ObjectType::Notification) {
+            return Err(power_proto::Error::Invalid);
+        }
+        let notice_slot = free_slot().ok_or(power_proto::Error::NoRoom)?;
+        let notice = Handle::new(Cap(notice_slot));
+        sys::cap_notice(holder.cap(), slots::EVENTS, notice.cap(), SIG_WAKELOCK_GONE).map_err(|_| power_proto::Error::NoRoom)?;
+        let lock_id = self.power.acquire_wakelock(
+            kind,
+            (holder, notice),
+            |(h, _)| sys::inspect_slot(slots::SPACE, h.cap().0).ok().flatten().is_some(),
+            |w| sys::signal(w.cap()).is_ok(),
+        )?;
+        Ok(power_proto::AcquireWakelockReply { lock_id })
     }
 }
 
@@ -2676,6 +2869,56 @@ impl picker_proto::Server<Handle> for SessionService {
         _include_windows: bool,
     ) -> Result<picker_proto::RequestScreencastReply<'a, Handle>, picker_proto::Error> {
         Err(picker_proto::Error::Unavailable)
+    }
+}
+
+impl pressure_proto::Server<Handle> for SessionService {
+    fn level(&mut self) -> Result<pressure_proto::LevelReply, pressure_proto::Error> {
+        let free = mem::available();
+        let total = self.initial_mem_bytes.max(free);
+        let level = self.pressure.effective_level(free, total);
+        Ok(pressure_proto::LevelReply { level, free_bytes: free, total_bytes: total })
+    }
+
+    fn subscribe(&mut self, note: Handle) -> Result<pressure_proto::SubscribeReply, pressure_proto::Error> {
+        let info = sys::inspect_slot(slots::SPACE, note.cap().0).ok().flatten();
+        if !info.is_some_and(|s| s.ty == ObjectType::Notification && (s.rights.0 & Rights::WRITE.0) != 0) {
+            return Err(pressure_proto::Error::Invalid);
+        }
+        self.pressure.subscribe(note, |h| sys::inspect_slot(slots::SPACE, h.cap().0).ok().flatten().is_some())?;
+        Ok(pressure_proto::SubscribeReply {})
+    }
+
+    fn acquire_lease(
+        &mut self,
+        bits: u8,
+        reclaim_note: Handle,
+    ) -> Result<pressure_proto::AcquireLeaseReply<Handle>, pressure_proto::Error> {
+        let info = sys::inspect_slot(slots::SPACE, reclaim_note.cap().0).ok().flatten();
+        if !info.is_some_and(|s| s.ty == ObjectType::Notification && (s.rights.0 & Rights::WRITE.0) != 0) {
+            return Err(pressure_proto::Error::Invalid);
+        }
+        let caller_id = self.active_badge & CHILD_ID_MASK;
+        self.pressure.validate_lease_request(caller_id, bits)?;
+        let obj = OwnedObject::new(ObjectType::Untyped, bits).map_err(|_| pressure_proto::Error::NoMemory)?;
+        let untyped = Handle::mint(obj.cap(), Rights::ALL, 0);
+        let lease_id = self.pressure.insert_lease(caller_id, bits, reclaim_note, obj);
+        Ok(pressure_proto::AcquireLeaseReply { lease_id, untyped })
+    }
+
+    fn release_lease(&mut self, lease_id: u64) -> Result<pressure_proto::ReleaseLeaseReply, pressure_proto::Error> {
+        let caller_id = self.active_badge & CHILD_ID_MASK;
+        let released = self.pressure.release_lease(caller_id, lease_id)?;
+        drop(released);
+        let _ = mem::trim();
+        Ok(pressure_proto::ReleaseLeaseReply {})
+    }
+
+    fn set_level(&mut self, level: pressure_proto::Level) -> Result<pressure_proto::SetLevelReply, pressure_proto::Error> {
+        let free = mem::available();
+        let total = self.initial_mem_bytes.max(free);
+        let _ = self.pressure.set_override(level, free, total, |h| sys::signal(h.cap()).is_ok());
+        Ok(pressure_proto::SetLevelReply {})
     }
 }
 
@@ -2818,6 +3061,14 @@ fn main(info: &'static ProcessInfo) -> i64 {
                     if badge & CLIENTS != 0 {
                         listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
                             service.answer_session_rpc(badge, caller, req, caps, reply, reply_caps)
+                        });
+                    } else if badge & BADGE_PRESSURE == BADGE_PRESSURE {
+                        listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
+                            service.answer_pressure_rpc(badge, caller, req, caps, reply, reply_caps)
+                        });
+                    } else if badge & BADGE_POWER == BADGE_POWER {
+                        listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
+                            service.answer_power_rpc(badge, caller, req, caps, reply, reply_caps)
                         });
                     } else if badge & BADGE_NOTIFY != 0 {
                         listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
