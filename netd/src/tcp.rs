@@ -148,6 +148,26 @@ struct Streams {
     tx_closed: bool,
 }
 
+fn default_tcp_options() -> proto::TcpOptionsV2 {
+    proto::TcpOptionsV2 {
+        nodelay: true,
+        keepalive: false,
+        keepidle_s: 7200,
+        keepintvl_s: 75,
+        keepcnt: 9,
+        rcvbuf_bytes: 0,
+        sndbuf_bytes: 0,
+        reuse_addr: false,
+        ttl: 64,
+        ipv6_only: false,
+        dscp_tos: 0,
+        user_timeout_ms: 0,
+        linger_s: -1,
+        dont_fragment: false,
+        ecn: false,
+    }
+}
+
 struct Conn {
     id: u32,
     /// Its record in the kept page, if it has one.
@@ -163,6 +183,8 @@ struct Conn {
     announced: bool,
     /// The program let go of it: it goes once TCP is done with it.
     released: bool,
+    /// Active per-connection TCP and IP socket options.
+    opts: proto::TcpOptionsV2,
     /// Something reached it since the last pass looked (a segment, its
     /// program's signal, a call, its timer) or that pass left it work:
     /// `pump` looks at it. The rest are passed over, so a pass costs what
@@ -611,6 +633,7 @@ impl Tcp {
                     listener: Some(lid),
                     announced: false,
                     released: false,
+                    opts: default_tcp_options(),
                     due: true,
                 });
                 return None;
@@ -1217,6 +1240,7 @@ impl Tcp {
             listener: None,
             announced: false,
             released: false,
+            opts: default_tcp_options(),
             due: true,
         });
         Ok(proto::ConnectV2Reply { connection: id, local: ip_to_sock(local, port), requests })
@@ -1242,7 +1266,39 @@ impl Tcp {
     pub fn set_options(&mut self, badge: u64, connection: u32, options: TcpOptions) -> Result<proto::SetOptionsReply, Error> {
         let owner = owner_id(badge);
         let c = self.conns.iter_mut().find(|c| c.id == connection && c.owner == owner && !c.released).ok_or(Error::NoSuch)?;
+        let mut v2 = c.opts.clone();
+        v2.nodelay = options.nodelay;
+        v2.keepalive = options.keepalive;
+        v2.keepidle_s = options.keepidle_s;
+        v2.keepintvl_s = options.keepintvl_s;
+        v2.keepcnt = options.keepcnt;
+        Self::apply_options_v2(c, v2);
+        self.deadline_dirty.set(true);
+        Ok(proto::SetOptionsReply {})
+    }
+
+    pub fn set_options_v2(&mut self, badge: u64, connection: u32, options: proto::TcpOptionsV2) -> Result<proto::SetOptionsV2Reply, Error> {
+        let owner = owner_id(badge);
+        let c = self.conns.iter_mut().find(|c| c.id == connection && c.owner == owner && !c.released).ok_or(Error::NoSuch)?;
+        Self::apply_options_v2(c, options);
+        self.deadline_dirty.set(true);
+        Ok(proto::SetOptionsV2Reply {})
+    }
+
+    pub fn get_options_v2(&self, badge: u64, connection: u32) -> Result<proto::GetOptionsV2Reply, Error> {
+        let owner = owner_id(badge);
+        let c = self.conns.iter().find(|c| c.id == connection && c.owner == owner && !c.released).ok_or(Error::NoSuch)?;
+        Ok(proto::GetOptionsV2Reply { options: c.opts.clone() })
+    }
+
+    fn apply_options_v2(c: &mut Conn, mut options: proto::TcpOptionsV2) {
+        if options.ttl == 0 {
+            options.ttl = 64;
+        }
         let now = silica_rt::clock().now();
+        c.tcp.set_nodelay(options.nodelay);
+        c.tcp.set_ecn(options.ecn);
+        c.tcp.set_user_timeout(options.user_timeout_ms);
         if options.keepalive {
             let idle = u64::from(options.keepidle_s.max(1)) * 1_000_000_000;
             let intvl = u64::from(options.keepintvl_s.max(1)) * 1_000_000_000;
@@ -1251,9 +1307,8 @@ impl Tcp {
         } else {
             c.tcp.set_keepalive(0, 1_000_000_000, 1, now);
         }
+        c.opts = options;
         c.due = true;
-        self.deadline_dirty.set(true);
-        Ok(proto::SetOptionsReply {})
     }
 
     pub fn close(&mut self, badge: u64, connection: u32) -> Result<proto::CloseReply, Error> {

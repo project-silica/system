@@ -361,13 +361,13 @@ fn check_udp_dns() -> Result<(), &'static str> {
             return Err("invalid DNS hostname was not refused InvalidName");
         }
     }
-    // Per-caller quota: 32 concurrent queries succeed, 33rd returns NoRoom, cancel frees slots.
-    let mut ids = [0u32; 32];
+    // Per-caller quota: 64 concurrent queries succeed, 65th returns NoRoom, cancel frees slots.
+    let mut ids = [0u32; 64];
     for slot in &mut ids {
         *slot = resolver.query("quota.invalid").map_err(|e| why(e, "dns query within quota failed"))?;
     }
     if resolver.query("over-quota.invalid") != Err(net_dns::Failure::Refused(net_dns::Error::NoRoom)) {
-        return Err("33rd concurrent DNS query was not refused NoRoom");
+        return Err("65th concurrent DNS query was not refused NoRoom");
     }
     for id in ids {
         resolver.cancel(id).map_err(|e| why(e, "dns cancel failed"))?;

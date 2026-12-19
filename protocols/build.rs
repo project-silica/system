@@ -13,6 +13,8 @@ fn main() {
         "gpu/fence.idl",
         "device/manager.idl",
         "system/manager.idl",
+        "system/pressure.idl",
+        "power/manager.idl",
         "input/device.idl",
         "display/device.idl",
         "ui/a11y.idl",

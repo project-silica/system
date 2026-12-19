@@ -2177,6 +2177,14 @@ impl proto::Server<Handle> for Stack {
         self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.set_options(self.caller, connection, options)
     }
 
+    fn set_options_v2(&mut self, connection: u32, options: proto::TcpOptionsV2) -> Result<proto::SetOptionsV2Reply, proto::Error> {
+        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.set_options_v2(self.caller, connection, options)
+    }
+
+    fn get_options_v2(&mut self, connection: u32) -> Result<proto::GetOptionsV2Reply, proto::Error> {
+        self.tcp.as_ref().ok_or(proto::Error::NoRoom)?.get_options_v2(self.caller, connection)
+    }
+
     fn open_udp_v2(&mut self, bind: proto::SockAddr, ring: Handle, ready: Handle) -> Result<proto::OpenUdpV2Reply<Handle>, proto::Error> {
         self.udp_dns.open_udp_v2(self.caller, bind, ring, ready)
     }
@@ -2268,6 +2276,14 @@ impl udp_proto::Server<Handle> for Stack {
     fn recv_from_v2<'a>(&'a mut self) -> Result<udp_proto::RecvFromV2Reply<'a>, udp_proto::Error> {
         self.udp_dns.recv_from_v2(self.caller)
     }
+
+    fn set_options(&mut self, options: udp_proto::UdpOptions) -> Result<udp_proto::SetOptionsReply, udp_proto::Error> {
+        self.udp_dns.udp_set_options(self.caller, options)
+    }
+
+    fn get_options(&mut self) -> Result<udp_proto::GetOptionsReply, udp_proto::Error> {
+        self.udp_dns.udp_get_options(self.caller)
+    }
 }
 
 impl dns_proto::Server<Handle> for Stack {
@@ -2309,6 +2325,22 @@ impl dns_proto::Server<Handle> for Stack {
 
     fn poll_v2<'a>(&'a mut self, query_id: u32) -> Result<dns_proto::PollV2Reply<'a>, dns_proto::Error> {
         self.udp_dns.dns_poll_v2(self.caller, query_id)
+    }
+
+    fn query_rr<'a>(&'a mut self, name: &'a str, qtype: u16, ready: Handle) -> Result<dns_proto::QueryRrReply, dns_proto::Error> {
+        let now = silica_rt::clock().now();
+        let ipv6_dns = self.ipv6.dns;
+        let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
+        let (query_id, slot) =
+            self.udp_dns.dns_query_rr(self.caller, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, qtype, ready)?;
+        if let Some(slot) = slot {
+            self.send_dns_slot(slot);
+        }
+        Ok(dns_proto::QueryRrReply { query_id })
+    }
+
+    fn poll_rr<'a>(&'a mut self, query_id: u32) -> Result<dns_proto::PollRrReply<'a>, dns_proto::Error> {
+        self.udp_dns.dns_poll_rr(self.caller, query_id)
     }
 }
 

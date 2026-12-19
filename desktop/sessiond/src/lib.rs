@@ -11,6 +11,9 @@
 
 extern crate alloc;
 
+pub mod power;
+pub mod pressure;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;

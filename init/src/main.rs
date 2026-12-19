@@ -599,6 +599,30 @@ impl Manager {
                 // Cap at 2^36 (64 GiB, matching silica_pkg::app::MAX_MEMORY_BITS).
                 mem_bits = mem_bits.max(bits.min(36));
             }
+        } else if s.provides == Some("silica.fs.Directory") {
+            // Elastic fsd page/tree cache sizing (M5-09): scale proportionally to
+            // host RAM (up to 1/16th of available memory, clamped to [s.memory, 28]
+            // i.e. 16 MiB..256 MiB) when enough RAM remains for boot/desktop peers.
+            let avail = silica_rt::mem::available();
+            let remaining_need: u64 = self
+                .services
+                .iter()
+                .enumerate()
+                .filter(|(j, other)| {
+                    *j != i
+                        && !self.running[*j].stopped
+                        && self.running[*j].child.is_none()
+                        && matches!(other.start, Start::Boot | Start::Desktop)
+                })
+                .map(|(_, other)| 1u64.checked_shl(u32::from(other.memory)).unwrap_or(0))
+                .fold(0u64, u64::saturating_add);
+            if avail > remaining_need.saturating_add(64u64 << 20) {
+                let share = avail / 16;
+                if share > 0 {
+                    let bits = (63 - share.leading_zeros()) as u8;
+                    mem_bits = mem_bits.max(bits.min(28));
+                }
+            }
         }
         let space_bits = if s.machine || mem_bits >= 30 {
             13

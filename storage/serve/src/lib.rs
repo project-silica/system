@@ -29,16 +29,18 @@ use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::file::{self as file, Error as FileError};
 use silica_protocols::scope;
 use silica_rt::ipc::{Handle, free_slot};
-use silica_rt::mem::Lent;
+use silica_rt::mem::{Lent, SharedMemory};
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 
-/// Most bytes of a file one `read_frame` or `write_frame` moves: a call
-/// that asks for more is answered with this much, and asks again, so no
+/// Most bytes of a file one `read_frame`, `write_frame`, or `map_ro` moves:
+/// a call that asks for more is answered with this much, and asks again, so no
 /// caller holds the server for longer than this takes.
 const CALL_MAX: usize = 1 << 20;
 /// Directories watched for changes, for all clients together.
 const WATCHERS: usize = 64;
+/// Cached read-only mapped file windows (revoked on mutation or eviction).
+const RO_MAPS: usize = 8;
 
 /// Whom a capability's badge says the caller is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +193,14 @@ impl locks::Holder for Holder {
     }
 }
 
+struct RoMap {
+    file: u64,
+    generation: u64,
+    offset: u64,
+    mapped_len: u32,
+    mem: SharedMemory,
+}
+
 /// The server of one volume.
 pub struct Server<H: Host> {
     /// What it serves.
@@ -204,6 +214,8 @@ pub struct Server<H: Host> {
     watchers: Vec<(u64, Handle)>,
     /// Files locked, and who waits for them.
     locks: Locks<Holder>,
+    /// Cached read-only `map_ro` windows (dropped on mutation or pressure).
+    ro_maps: Vec<RoMap>,
     /// Signalled with `unlocked` when a lock's holder goes.
     listen: Cap,
     unlocked: u64,
@@ -225,11 +237,21 @@ impl<H: Host> Server<H> {
             who: Who::of(0),
             watchers: Vec::new(),
             locks: Locks::new(),
+            ro_maps: Vec::new(),
             listen,
             unlocked,
             buf: Vec::new(),
             key_in_buf: false,
         }
+    }
+
+    /// Drop all cached `map_ro` windows (e.g. under memory pressure).
+    pub fn evict_ro_maps(&mut self) {
+        self.ro_maps.clear();
+    }
+
+    fn invalidate_ro(&mut self, file: u64) {
+        self.ro_maps.retain(|m| m.file != file);
     }
 
     /// The holder of some lock is gone: give it to who waits.
@@ -509,6 +531,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<file::WriteReply, FileError> {
         let id = self.who.id;
         self.file()?.write(id, offset, data, now()).map_err(file_error)?;
+        self.invalidate_ro(id);
         Ok(file::WriteReply { written: data.len() as u32 })
     }
 
@@ -538,12 +561,14 @@ impl<H: Host> file::Server<Handle> for Server<H> {
             fs.write(id, offset + done as u64, &self.buf[..n], stamp).map_err(file_error)?;
             done += n;
         }
+        self.invalidate_ro(id);
         Ok(file::WriteFrameReply { written: done as u32 })
     }
 
     fn truncate(&mut self, size: u64) -> Result<file::TruncateReply, FileError> {
         let id = self.who.id;
         self.file()?.truncate(id, size, now()).map_err(file_error)?;
+        self.invalidate_ro(id);
         Ok(file::TruncateReply {})
     }
 
@@ -553,22 +578,68 @@ impl<H: Host> file::Server<Handle> for Server<H> {
     }
 
     fn lock(&mut self, shared: bool, holder: Handle, wait: bool) -> Result<file::LockReply<Handle>, FileError> {
-        let id = self.who.id;
-        self.file()?.stat(id).map_err(file_error)?;
-        let note = sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten().ok_or(FileError::Invalid)?;
-        // One that cannot be signalled could not be told of its lock.
-        if note.ty != ObjectType::Notification || note.rights.0 & Rights::WRITE.0 == 0 {
-            return Err(FileError::Invalid);
+        let r = self.lock_range_inner(0, 0, shared, holder, wait)?;
+        Ok(file::LockReply { held: r.held, service: r.service })
+    }
+
+    fn lock_range(
+        &mut self,
+        offset: u64,
+        len: u64,
+        shared: bool,
+        holder: Handle,
+        wait: bool,
+    ) -> Result<file::LockRangeReply<Handle>, FileError> {
+        if !shared && self.who.scopes & file::scope::WRITE == 0 {
+            return Err(FileError::ReadOnly);
         }
-        let notice = Handle::new(Cap(free_slot().ok_or(FileError::NoRoom)?));
-        sys::cap_notice(holder.cap(), self.listen, notice.cap(), self.unlocked).map_err(|_| FileError::NoRoom)?;
-        let held =
-            self.locks.lock(id, shared, Holder { _notice: notice, note: holder, object: note.object }, wait).map_err(|e| match e {
-                Refused::Twice => FileError::Invalid,
-                Refused::NoRoom => FileError::NoRoom,
-            })?;
-        // It can do nothing with this one but see it go.
-        Ok(file::LockReply { held, service: Handle::mint(self.listen, Rights(0), 0) })
+        self.lock_range_inner(offset, len, shared, holder, wait)
+    }
+
+    fn map_ro(&mut self, offset: u64, len: u64) -> Result<file::MapRoReply<Handle>, FileError> {
+        let id = self.who.id;
+        let stat = self.file()?.stat(id).map_err(file_error)?;
+        let avail = stat.size.saturating_sub(offset);
+        let mapped_len = (len.min(avail) as usize).min(CALL_MAX);
+        if let Some(m) = self
+            .ro_maps
+            .iter()
+            .find(|m| m.file == id && m.generation == stat.generation && m.offset == offset && m.mapped_len as usize >= mapped_len)
+        {
+            return Ok(file::MapRoReply {
+                frame: Handle::mint(m.mem.frame(), Rights::READ, 0),
+                frame_offset: 0,
+                mapped_len: mapped_len as u32,
+            });
+        }
+        let bits = mapped_len.max(4096).next_power_of_two().trailing_zeros() as u8;
+        let mem = SharedMemory::new(bits).map_err(|_| FileError::NoRoom)?;
+        if mapped_len > 0 {
+            let shared = mem.shared();
+            let _ = self.file()?.read_with(id, offset, mapped_len, &mut |at, piece| shared.write_bytes(at, piece)).map_err(file_error)?;
+        }
+        if self.ro_maps.len() >= RO_MAPS {
+            self.ro_maps.remove(0);
+        }
+        let frame = Handle::mint(mem.frame(), Rights::READ, 0);
+        self.ro_maps.push(RoMap { file: id, generation: stat.generation, offset, mapped_len: mapped_len as u32, mem });
+        Ok(file::MapRoReply { frame, frame_offset: 0, mapped_len: mapped_len as u32 })
+    }
+
+    fn sync_range(&mut self, _offset: u64, _len: u64) -> Result<file::SyncRangeReply, FileError> {
+        self.file()?.sync().map_err(file_error)?;
+        Ok(file::SyncRangeReply {})
+    }
+
+    fn allocate(&mut self, offset: u64, len: u64) -> Result<file::AllocateReply, FileError> {
+        let id = self.who.id;
+        let end = offset.checked_add(len).ok_or(FileError::Invalid)?;
+        let stat = self.file()?.stat(id).map_err(file_error)?;
+        if end > stat.size {
+            self.file()?.truncate(id, end, now()).map_err(file_error)?;
+            self.invalidate_ro(id);
+        }
+        Ok(file::AllocateReply {})
     }
 
     fn restrict(&mut self, rights: u32) -> Result<file::RestrictReply<Handle>, FileError> {
@@ -578,9 +649,143 @@ impl<H: Host> file::Server<Handle> for Server<H> {
     }
 }
 
+impl<H: Host> Server<H> {
+    fn lock_range_inner(
+        &mut self,
+        offset: u64,
+        len: u64,
+        shared: bool,
+        holder: Handle,
+        wait: bool,
+    ) -> Result<file::LockRangeReply<Handle>, FileError> {
+        let id = self.who.id;
+        self.file()?.stat(id).map_err(file_error)?;
+        let note = sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten().ok_or(FileError::Invalid)?;
+        // One that cannot be signalled could not be told of its lock.
+        if note.ty != ObjectType::Notification || note.rights.0 & Rights::WRITE.0 == 0 {
+            return Err(FileError::Invalid);
+        }
+        let notice = Handle::new(Cap(free_slot().ok_or(FileError::NoRoom)?));
+        sys::cap_notice(holder.cap(), self.listen, notice.cap(), self.unlocked).map_err(|_| FileError::NoRoom)?;
+        let held = self
+            .locks
+            .lock_range(id, offset, len, shared, Holder { _notice: notice, note: holder, object: note.object }, wait)
+            .map_err(|e| match e {
+                Refused::Twice => FileError::Invalid,
+                Refused::NoRoom => FileError::NoRoom,
+            })?;
+        // It can do nothing with this one but see it go.
+        Ok(file::LockRangeReply { held, service: Handle::mint(self.listen, Rights(0), 0) })
+    }
+}
+
 /// Label of the message a foreign volume's process sends its parent (as it
 /// sends its exit) once it has tried to mount its volume, before its first
 /// wait for calls: word 0 is the volume's format as `silica.fs.Volumes`
 /// numbers it, or 0 when there is none to serve (its directory then says
 /// why to every call).
 pub const MOUNT_LABEL: u64 = 16;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use silica_idl_rt::{Caller, CapList, Capability, Header, Status};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct FakeCap(u32);
+    impl Capability for FakeCap {
+        fn object_type(&self) -> Option<&str> {
+            Some("Notification")
+        }
+    }
+
+    struct DummyFile {
+        scopes: u64,
+    }
+
+    impl file::Server<FakeCap> for DummyFile {
+        fn stat(&mut self) -> Result<file::StatReply, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn read(&mut self, _: u64, _: u32) -> Result<file::ReadReply<'_>, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<file::WriteReply, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn read_frame(&mut self, _: u64, _: FakeCap, _: u32, _: u32) -> Result<file::ReadFrameReply, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn write_frame(&mut self, _: u64, _: FakeCap, _: u32, _: u32) -> Result<file::WriteFrameReply, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn truncate(&mut self, _: u64) -> Result<file::TruncateReply, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn sync(&mut self) -> Result<file::SyncReply, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn restrict(&mut self, _: u32) -> Result<file::RestrictReply<FakeCap>, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn lock(&mut self, _shared: bool, _holder: FakeCap, _wait: bool) -> Result<file::LockReply<FakeCap>, FileError> {
+            Ok(file::LockReply { held: true, service: FakeCap(99) })
+        }
+        fn lock_range(
+            &mut self,
+            _offset: u64,
+            _len: u64,
+            shared: bool,
+            _holder: FakeCap,
+            _wait: bool,
+        ) -> Result<file::LockRangeReply<FakeCap>, FileError> {
+            if !shared && self.scopes & file::scope::WRITE == 0 {
+                return Err(FileError::ReadOnly);
+            }
+            Ok(file::LockRangeReply { held: true, service: FakeCap(99) })
+        }
+        fn map_ro(&mut self, _: u64, _: u64) -> Result<file::MapRoReply<FakeCap>, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn sync_range(&mut self, _: u64, _: u64) -> Result<file::SyncRangeReply, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn allocate(&mut self, _: u64, _: u64) -> Result<file::AllocateReply, FileError> {
+            Err(FileError::Invalid)
+        }
+    }
+
+    #[test]
+    fn ro_caller_shared_lock_range_succeeds_and_exclusive_rejected() {
+        let mut srv = DummyFile { scopes: file::scope::READ };
+        // Shared lock_range under READ-only scope succeeds.
+        let mut req_buf = [0u8; 64];
+        let mut req_caps = CapList::new();
+        let req_len = file::LockRangeRequest { offset: 0, len: 0, shared: true, holder: FakeCap(7), wait: false }
+            .encode_message(&mut req_buf, &mut req_caps)
+            .unwrap();
+        let mut rep_buf = [0u8; 64];
+        let mut rep_caps = CapList::new();
+        let rep_len =
+            file::dispatch_scoped(&mut srv, Caller(file::scope::READ), &req_buf[..req_len], req_caps, &mut rep_buf, &mut rep_caps);
+        let hdr = Header::decode(&rep_buf[..rep_len]).unwrap();
+        assert_eq!(hdr.status, Status::Ok, "RO caller must be able to acquire a shared lock_range");
+
+        // Exclusive lock_range under READ-only scope fails with ReadOnly.
+        let mut req_caps = CapList::new();
+        let req_len = file::LockRangeRequest { offset: 0, len: 0, shared: false, holder: FakeCap(8), wait: false }
+            .encode_message(&mut req_buf, &mut req_caps)
+            .unwrap();
+        let mut rep_caps = CapList::new();
+        let rep_len =
+            file::dispatch_scoped(&mut srv, Caller(file::scope::READ), &req_buf[..req_len], req_caps, &mut rep_buf, &mut rep_caps);
+        let hdr = Header::decode(&rep_buf[..rep_len]).unwrap();
+        assert_eq!(hdr.status, Status::Error);
+        let res = silica_idl_rt::decode_reply::<FakeCap, file::LockRangeReply<FakeCap>, FileError>(
+            &rep_buf[..rep_len],
+            rep_caps,
+            file::LockRangeRequest::<FakeCap>::ORDINAL,
+        );
+        assert_eq!(res, Err(silica_idl_rt::CallError::Error(FileError::ReadOnly)));
+    }
+}

@@ -92,10 +92,16 @@ pub mod device {
     pub use address::PciAddress;
 }
 
-/// `silica.system.Manager` and `silica.system.Slots`.
+/// `silica.system.Manager`, `silica.system.Slots`, and `silica.system.Pressure`.
 pub mod system {
     include!(concat!(env!("OUT_DIR"), "/silica_system_manager.rs"));
     include!(concat!(env!("OUT_DIR"), "/silica_system_slots.rs"));
+    include!(concat!(env!("OUT_DIR"), "/silica_system_pressure.rs"));
+}
+
+/// `silica.power.Manager`.
+pub mod power {
+    include!(concat!(env!("OUT_DIR"), "/silica_power_manager.rs"));
 }
 
 /// `silica.input.Device`.
@@ -309,6 +315,20 @@ pub mod scope {
     /// `silica.system.Slots`: make another disk an installed disk.
     pub const SLOTS_INSTALL: u64 = 1 << 2;
 
+    /// `silica.system.Pressure`: observe pressure level and subscribe.
+    pub const PRESSURE_OBSERVE: u64 = 1 << 0;
+    /// `silica.system.Pressure`: acquire and release revocable memory leases.
+    pub const PRESSURE_LEASE: u64 = 1 << 1;
+    /// `silica.system.Pressure`: set explicit pressure floor (supervisor/test).
+    pub const PRESSURE_CONTROL: u64 = 1 << 2;
+
+    /// `silica.power.Manager`: observe battery/AC/thermal status and watch changes.
+    pub const POWER_OBSERVE: u64 = 1 << 0;
+    /// `silica.power.Manager`: acquire `CapNotice`-bound wake-locks.
+    pub const POWER_WAKELOCK: u64 = 1 << 1;
+    /// `silica.power.Manager`: update telemetry / control suspend.
+    pub const POWER_CONTROL: u64 = 1 << 2;
+
     /// `silica.net.Tcp`: `connect`, to any address and port.
     pub const TCP_CONNECT: u64 = 1 << 0;
     /// `silica.net.Tcp`: the one port a capability names, in these 16 bits
@@ -438,6 +458,8 @@ pub mod scope {
             "silica.fs.Seal" => &[("seal", SEAL)],
             "silica.pkg.Store" => &[("read", PKG_READ), ("import", PKG_IMPORT), ("remove", PKG_REMOVE)],
             "silica.system.Slots" => &[("read", SLOTS_READ), ("update", SLOTS_UPDATE), ("install", SLOTS_INSTALL)],
+            "silica.system.Pressure" => &[("observe", PRESSURE_OBSERVE), ("lease", PRESSURE_LEASE), ("control", PRESSURE_CONTROL)],
+            "silica.power.Manager" => &[("observe", POWER_OBSERVE), ("wakelock", POWER_WAKELOCK), ("control", POWER_CONTROL)],
             "silica.net.Tcp" => &[
                 ("connect", TCP_CONNECT),
                 ("observe", TCP_OBSERVE),

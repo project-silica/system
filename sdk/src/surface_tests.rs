@@ -341,6 +341,33 @@ impl surface::Server<MockCap> for World {
         self.gpu_attached.push((slot, width, height, stride));
         Ok(surface::AttachGpuBufferReply {})
     }
+    fn present_gpu<'a>(
+        &'a mut self,
+        damage: Array<'a, surface::Rect>,
+        frame_done: Option<MockCap>,
+        buffer: u32,
+        drawn_for: u64,
+        _acquire_fence: Option<MockCap>,
+        _release_note: Option<MockCap>,
+    ) -> Result<surface::PresentGpuReply, surface::Error> {
+        self.present(damage, frame_done, buffer, drawn_for)?;
+        Ok(surface::PresentGpuReply {})
+    }
+    fn lock_pointer(&mut self, _: bool) -> Result<surface::LockPointerReply, surface::Error> {
+        Ok(surface::LockPointerReply {})
+    }
+    fn clipboard_offer_mime<'a>(
+        &'a mut self,
+        _: &'a str,
+        _: MockCap,
+        _: u32,
+        _: bool,
+    ) -> Result<surface::ClipboardOfferMimeReply, surface::Error> {
+        Ok(surface::ClipboardOfferMimeReply {})
+    }
+    fn patch_a11y_tree(&mut self, _: MockCap, _: u32, _: u64, _: u64) -> Result<surface::PatchA11yTreeReply, surface::Error> {
+        Ok(surface::PatchA11yTreeReply {})
+    }
 }
 
 impl compositor::Server<MockCap> for World {

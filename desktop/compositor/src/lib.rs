@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -65,6 +66,10 @@ pub const MIN_WIN_H: u32 = 200;
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 /// Maximum byte length stored in a typed `clipboard_offer` or `start_drag` payload (1 MiB).
 pub const MAX_CLIPBOARD_OFFER_BYTES: usize = 1 << 20;
+/// Maximum total byte length across all MIME entries in `clipboard_offer_mime` (64 MiB).
+pub const MAX_CLIPBOARD_TOTAL_BYTES: usize = 64 << 20;
+/// Maximum distinct MIME types stored concurrently in the system clipboard.
+pub const MAX_CLIPBOARD_MIMES: usize = 16;
 /// Outer corner radius (in pixels) applied to Silica Glass windows.
 const WINDOW_CORNER_RADIUS: u32 = Radii::WINDOW;
 /// Magnetic edge alignment threshold (in pixels) when gliding a window near screen borders.
@@ -421,7 +426,8 @@ pub struct CompositorCore {
     held_key: Option<HeldKey>,
     clipboard: String,
     clipboard_types: Vec<String>,
-    clipboard_bytes: Vec<u8>,
+    clipboard_mimes: BTreeMap<String, Vec<u8>>,
+    pointer_locked_surface: Option<u32>,
     drag_offer: Option<DragOffer>,
     dropped_offer: Option<(u32, DragOffer)>,
     // Optional explicit animation state (0 idle wakeups when settled)
@@ -486,7 +492,8 @@ impl CompositorCore {
             held_key: None,
             clipboard: String::new(),
             clipboard_types: Vec::new(),
-            clipboard_bytes: Vec::new(),
+            clipboard_mimes: BTreeMap::new(),
+            pointer_locked_surface: None,
             drag_offer: None,
             dropped_offer: None,
             animation: None,
@@ -1032,10 +1039,10 @@ impl CompositorCore {
         }
         self.clipboard.clear();
         self.clipboard.push_str(text);
+        self.clipboard_mimes.clear();
+        self.clipboard_mimes.insert(String::from("text/plain"), text.as_bytes().to_vec());
         self.clipboard_types.clear();
         self.clipboard_types.push(String::from("text/plain"));
-        self.clipboard_bytes.clear();
-        self.clipboard_bytes.extend_from_slice(text.as_bytes());
         Ok(())
     }
 
@@ -1065,8 +1072,50 @@ impl CompositorCore {
         } else {
             self.clipboard.clear();
         }
+        self.clipboard_mimes.clear();
+        for t in &mime_types {
+            self.clipboard_mimes.insert(t.clone(), payload.clone());
+        }
         self.clipboard_types = mime_types;
-        self.clipboard_bytes = payload;
+        Ok(())
+    }
+
+    /// Focus-gated per-MIME clipboard offer (`Surface::clipboard_offer_mime @30`).
+    /// Preserves existing MIME representations unless `clear_others` is true, up
+    /// to [`MAX_CLIPBOARD_TOTAL_BYTES`] (64 MiB) across all active MIME types.
+    pub fn clipboard_offer_mime(
+        &mut self,
+        surface_id: u32,
+        mime_type: String,
+        payload: Vec<u8>,
+        clear_others: bool,
+    ) -> Result<(), SurfaceError> {
+        if self.focused_window_id() != Some(surface_id) {
+            return Err(SurfaceError::Denied);
+        }
+        if mime_type.is_empty() || mime_type.len() > 128 || payload.len() > MAX_CLIPBOARD_TOTAL_BYTES {
+            return Err(SurfaceError::InvalidSize);
+        }
+        if !clear_others {
+            let existing_other_bytes: usize =
+                self.clipboard_mimes.iter().filter(|(k, _)| k.as_str() != mime_type.as_str()).map(|(_, v)| v.len()).sum();
+            let would_count = self.clipboard_mimes.len() + usize::from(!self.clipboard_mimes.contains_key(&mime_type));
+            if would_count > MAX_CLIPBOARD_MIMES || existing_other_bytes.saturating_add(payload.len()) > MAX_CLIPBOARD_TOTAL_BYTES {
+                return Err(SurfaceError::InvalidSize);
+            }
+        } else {
+            self.clipboard_mimes.clear();
+            self.clipboard.clear();
+        }
+        if (mime_type == "text/plain" || mime_type.starts_with("text/plain;"))
+            && payload.len() <= MAX_CLIPBOARD_BYTES
+            && let Ok(s) = core::str::from_utf8(&payload)
+        {
+            self.clipboard.clear();
+            self.clipboard.push_str(s);
+        }
+        self.clipboard_mimes.insert(mime_type, payload);
+        self.clipboard_types = self.clipboard_mimes.keys().cloned().collect();
         Ok(())
     }
 
@@ -1083,10 +1132,41 @@ impl CompositorCore {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
         }
-        if !self.clipboard_types.iter().any(|t| t == mime_type) {
-            return Err(SurfaceError::Denied);
+        self.clipboard_mimes.get(mime_type).map(Vec::as_slice).ok_or(SurfaceError::Denied)
+    }
+
+    /// Focus-gated pointer lock (`Surface::lock_pointer @29`).
+    /// Released unconditionally on Escape, focus change, or surface removal.
+    pub fn lock_pointer(&mut self, surface_id: u32, locked: bool) -> Result<(), SurfaceError> {
+        if locked {
+            if self.focused_window_id() != Some(surface_id) {
+                return Err(SurfaceError::Denied);
+            }
+            self.pointer_locked_surface = Some(surface_id);
+        } else if self.pointer_locked_surface == Some(surface_id) {
+            self.pointer_locked_surface = None;
         }
-        Ok(&self.clipboard_bytes)
+        Ok(())
+    }
+
+    /// Currently pointer-locked surface id, if any.
+    pub fn pointer_locked_surface(&self) -> Option<u32> {
+        self.pointer_locked_surface
+    }
+
+    /// Route relative pointer motion when a surface holds pointer lock.
+    /// Returns `true` if consumed by a pointer-locked surface.
+    pub fn handle_locked_pointer_rel(&mut self, dx: i32, dy: i32) -> bool {
+        let Some(sid) = self.pointer_locked_surface else {
+            return false;
+        };
+        if self.focused_window_id() != Some(sid) {
+            self.pointer_locked_surface = None;
+            return false;
+        }
+        let mods = self.keyboard.mods();
+        self.push_surface_event(sid, UiEvent::PointerMove { x: dx, y: dy, mods });
+        true
     }
 
     /// Start a drag-and-drop session carrying typed payload (`Surface::start_drag @20`).
@@ -1933,6 +2013,9 @@ impl CompositorCore {
         };
         let mut removed = self.windows.remove(pos);
         let _ = removed.transition(WindowPhase::Dead);
+        if self.pointer_locked_surface == Some(id) {
+            self.pointer_locked_surface = None;
+        }
 
         // Save last floating geometry for Normal apps.
         if removed.role == SurfaceRole::Normal && !removed.app_id.is_empty() {
@@ -2234,6 +2317,38 @@ impl CompositorCore {
         true
     }
 
+    /// Apply an incremental accessibility tree delta (`Surface::patch_a11y_tree @31`).
+    /// Fails `Outside` if `base_generation` does not match the window's current
+    /// generation or `new_generation <= base_generation`.
+    pub fn patch_pushed_a11y(
+        &mut self,
+        id: u32,
+        base_generation: u64,
+        new_generation: u64,
+        upserts: Vec<A11yNode>,
+        removals: &[u32],
+    ) -> Result<(), SurfaceError> {
+        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
+            return Err(SurfaceError::Closed);
+        };
+        if win.a11y_generation != base_generation || new_generation <= base_generation {
+            return Err(SurfaceError::Outside);
+        }
+        if !removals.is_empty() {
+            win.a11y_nodes.retain(|n| !removals.contains(&n.id));
+        }
+        for node in upserts {
+            if let Some(existing) = win.a11y_nodes.iter_mut().find(|n| n.id == node.id) {
+                *existing = node;
+            } else if win.a11y_nodes.len() < 4096 {
+                win.a11y_nodes.push(node);
+            }
+        }
+        win.a11y_generation = new_generation;
+        self.a11y_dirty = true;
+        Ok(())
+    }
+
     /// Enqueue a non-blocking `UiEvent::A11yPerform` record on surface `id`'s event ring.
     pub fn queue_a11y_perform(&mut self, id: u32, client_node_id: u32, action: A11yAction) -> bool {
         if !self.windows.iter().any(|w| w.id == id) {
@@ -2320,6 +2435,9 @@ impl CompositorCore {
     /// Apply focus flag changes and send each window whose focus changed a
     /// new `Configure` carrying it.
     fn apply_focus(&mut self, target: Option<u32>) {
+        if self.pointer_locked_surface.is_some() && self.pointer_locked_surface != target {
+            self.pointer_locked_surface = None;
+        }
         let mut to_emit = Vec::new();
         for w in &mut self.windows {
             let want = target == Some(w.id);
@@ -2570,6 +2688,11 @@ impl CompositorCore {
                     return ShellHotkey::None;
                 }
             }
+        }
+
+        // Esc unconditionally releases any active pointer lock first.
+        if down && usage == hid::KEY_ESC && self.pointer_locked_surface.is_some() {
+            self.pointer_locked_surface = None;
         }
 
         // Esc dismisses active popup grab stack (topmost first).
@@ -4663,6 +4786,69 @@ mod tests {
         let exact = "a".repeat(MAX_CLIPBOARD_BYTES);
         assert_eq!(c.clipboard_set(victim, &exact), Ok(()));
         assert_eq!(c.clipboard_get(victim).map(str::len), Ok(MAX_CLIPBOARD_BYTES));
+    }
+
+    #[test]
+    fn wave4c_multi_mime_clipboard_pointer_lock_and_incremental_a11y() {
+        let mut c = test_core();
+        let a = c.create_surface("Browser", "browser", SurfaceRole::Normal, 800, 600).unwrap();
+        attach_configured(&mut c, a);
+        c.show_surface(a, &[]);
+        let b = c.create_surface("Editor", "editor", SurfaceRole::Normal, 600, 400).unwrap();
+        attach_configured(&mut c, b);
+        c.show_surface(b, &[]);
+        c.focus_window(a);
+
+        // Multi-MIME clipboard keeps distinct payloads for text/plain and text/html.
+        assert_eq!(c.clipboard_offer_mime(a, String::from("text/plain"), b"hello".to_vec(), true), Ok(()));
+        assert_eq!(c.clipboard_offer_mime(a, String::from("text/html"), b"<b>hello</b>".to_vec(), false), Ok(()));
+        assert_eq!(c.clipboard_read(a, "text/plain"), Ok(&b"hello"[..]));
+        assert_eq!(c.clipboard_read(a, "text/html"), Ok(&b"<b>hello</b>"[..]));
+        assert_eq!(c.clipboard_get(a), Ok("hello"));
+        // Unfocused surface b is denied.
+        assert_eq!(c.clipboard_read(b, "text/html"), Err(SurfaceError::Denied));
+        assert_eq!(c.clipboard_offer_mime(b, String::from("text/plain"), b"steal".to_vec(), false), Err(SurfaceError::Denied));
+
+        // Pointer lock is focus-gated and Esc unlocks unconditionally.
+        assert_eq!(c.lock_pointer(b, true), Err(SurfaceError::Denied));
+        assert_eq!(c.lock_pointer(a, true), Ok(()));
+        assert_eq!(c.pointer_locked_surface(), Some(a));
+        assert!(c.handle_locked_pointer_rel(12, -7));
+        c.handle_key(hid::KEY_ESC, true, 100);
+        assert_eq!(c.pointer_locked_surface(), None);
+        // Focus switch also releases pointer lock.
+        assert_eq!(c.lock_pointer(a, true), Ok(()));
+        c.focus_window(b);
+        assert_eq!(c.pointer_locked_surface(), None);
+
+        // Incremental A11y patch updates generation & nodes without full tree re-upload.
+        let n1 = A11yNode {
+            id: 1,
+            parent: 0,
+            role: Role::Button,
+            state_flags: 0,
+            actions: ACTION_ACTIVATE,
+            bounds: Rect::new(0, 0, 100, 32),
+            name: String::from("OK"),
+            value: String::new(),
+        };
+        assert!(c.set_pushed_a11y(a, alloc::vec![n1.clone()], 1));
+        // Stale base_generation rejected.
+        assert_eq!(c.patch_pushed_a11y(a, 0, 2, Vec::new(), &[]), Err(SurfaceError::Outside));
+        // Valid delta updates node 1 and adds node 2.
+        let n1_upd = A11yNode { name: String::from("Submit"), ..n1 };
+        let n2 = A11yNode {
+            id: 2,
+            parent: 0,
+            role: Role::Label,
+            state_flags: 0,
+            actions: 0,
+            bounds: Rect::new(0, 40, 200, 20),
+            name: String::from("Status"),
+            value: String::from("Ready"),
+        };
+        assert_eq!(c.patch_pushed_a11y(a, 1, 2, alloc::vec![n1_upd, n2], &[]), Ok(()));
+        assert_eq!(c.patch_pushed_a11y(a, 2, 3, Vec::new(), &[1]), Ok(()));
     }
 
     #[test]

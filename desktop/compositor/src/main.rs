@@ -13,15 +13,14 @@
 
 use ::compositor::buffers::SurfaceBuffers;
 use ::compositor::{
-    AppIdentities, CompositorCore, EVENT_RING_CAPACITY, GrantError, MAX_CLIENT_REGIONS, MAX_CLIPBOARD_OFFER_BYTES, MAX_OUTPUTS,
-    MAX_SURFACES, MaterialRegionSpec, OutputGeometry, render_hw_cursor_shape_rgba_scaled, theme_to_wire, wire_to_material_kind,
-    wire_to_theme,
+    AppIdentities, CompositorCore, EVENT_RING_CAPACITY, GrantError, MAX_CLIENT_REGIONS, MAX_CLIPBOARD_OFFER_BYTES,
+    MAX_CLIPBOARD_TOTAL_BYTES, MAX_OUTPUTS, MAX_SURFACES, MaterialRegionSpec, OutputGeometry, render_hw_cursor_shape_rgba_scaled,
+    theme_to_wire, wire_to_material_kind, wire_to_theme,
 };
 use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status, encode_error_reply, refusal, status_reply};
 use silica_input::{Event as InputEvent, RING_RECORDS as INPUT_RING_RECORDS};
 use silica_protocols::device::manager;
 use silica_protocols::display::device::{self as display_dev, Format, Rect as DisplayRect};
-use silica_protocols::gpu::buffer as gpu_buf;
 use silica_protocols::gpu::context as gpu_ctx;
 use silica_protocols::gpu::device as gpu_dev;
 use silica_protocols::input::device as input_dev;
@@ -44,11 +43,11 @@ use silica_protocols::ui::screencast::{
     StopReply,
 };
 use silica_protocols::ui::surface::{
-    self, AckConfigureReply, AttachBackReply, AttachGpuBufferReply, AttachReply, ClipboardGetReply, ClipboardOfferReply,
-    ClipboardReadReply, ClipboardSetReply, ClipboardTypesReply, ClipboardTypesRequest, Cursor, DragAcceptReply, DragReadReply,
-    DragTypesReply, DragTypesRequest, Error as SurfError, ImeReadReply, MaterialRegion as SurfMaterialRegion, PresentReply,
-    Rect as SurfRect, RequestActionReply, SetA11yTreeReply, SetCursorReply, SetCustomCursorReply, SetRegionsReply, SetTextInputReply,
-    SetWindowTitleReply, StartDragReply, Tile,
+    self, AckConfigureReply, AttachBackReply, AttachGpuBufferReply, AttachReply, ClipboardGetReply, ClipboardOfferMimeReply,
+    ClipboardOfferReply, ClipboardReadReply, ClipboardSetReply, ClipboardTypesReply, ClipboardTypesRequest, Cursor, DragAcceptReply,
+    DragReadReply, DragTypesReply, DragTypesRequest, Error as SurfError, ImeReadReply, LockPointerReply,
+    MaterialRegion as SurfMaterialRegion, PatchA11yTreeReply, PresentGpuReply, PresentReply, Rect as SurfRect, RequestActionReply,
+    SetA11yTreeReply, SetCursorReply, SetCustomCursorReply, SetRegionsReply, SetTextInputReply, SetWindowTitleReply, StartDragReply, Tile,
 };
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
@@ -299,6 +298,7 @@ struct SurfaceRuntime {
     events: SurfaceEvents,
     pending_events: Vec<UiEvent>,
     pending_frame_done: Option<Handle>,
+    active_release_note: Option<Handle>,
 }
 
 impl SurfaceRuntime {
@@ -904,8 +904,10 @@ impl CompositorService {
                                     cursor_touched = true;
                                 }
                                 InputEvent::RelMotion { dx, dy } => {
-                                    self.core.handle_pointer_rel(i32::from(dx), i32::from(dy), all_hw_cursor);
-                                    cursor_touched = true;
+                                    if !self.core.handle_locked_pointer_rel(i32::from(dx), i32::from(dy)) {
+                                        self.core.handle_pointer_rel(i32::from(dx), i32::from(dy), all_hw_cursor);
+                                        cursor_touched = true;
+                                    }
                                 }
                                 InputEvent::AbsMotion { x, y } => {
                                     self.core.handle_pointer_abs(x, y, all_hw_cursor);
@@ -918,6 +920,19 @@ impl CompositorService {
                                 InputEvent::Wheel { dx, dy } => {
                                     self.core.handle_pointer_wheel(i32::from(dx), i32::from(dy));
                                 }
+                                InputEvent::Touch { slot: 0, phase, x, y } => {
+                                    self.core.handle_pointer_abs(x, y, all_hw_cursor);
+                                    if phase == 0 {
+                                        self.core.handle_pointer_button(silica_input::BTN_LEFT, true, now_ns);
+                                    } else if phase == 2 || phase == 3 {
+                                        self.core.handle_pointer_button(silica_input::BTN_LEFT, false, now_ns);
+                                    }
+                                    cursor_touched = true;
+                                }
+                                InputEvent::Gesture { dx, dy, .. } => {
+                                    self.core.handle_pointer_wheel(i32::from(dx), i32::from(dy));
+                                }
+                                InputEvent::Touch { .. } | InputEvent::Gamepad { .. } => {}
                             }
                         }
                     }
@@ -1338,6 +1353,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             events,
             pending_events: Vec::new(),
             pending_frame_done: None,
+            active_release_note: None,
         });
         // The window's first `Configure` is in its seqlock & ring before the reply.
         self.flush_surface_events();
@@ -1373,6 +1389,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             events,
             pending_events: Vec::new(),
             pending_frame_done: None,
+            active_release_note: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1417,6 +1434,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             events,
             pending_events: Vec::new(),
             pending_frame_done: None,
+            active_release_note: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1750,6 +1768,7 @@ impl comp_proto::Server<Handle> for CompositorService {
             events,
             pending_events: Vec::new(),
             pending_frame_done: None,
+            active_release_note: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -2266,34 +2285,29 @@ impl surface::Server<Handle> for CompositorService {
         if slot == 0 {
             self.core.check_attach(sid, width, height)?;
         }
-        // Inspect the exported `silica.gpu.Buffer` capability via RPC (no ambient IDs).
+        // Verify and import the exported `silica.gpu.Buffer` capability strictly
+        // through our own trusted GPU driver context (`Context::import_buffer @9`).
+        // The compositor NEVER makes IPC calls into an untrusted client-supplied
+        // endpoint (eliminating the confused-deputy / stalled-endpoint freeze).
         let buf_cap = buffer.cap();
-        let mut buf_client = gpu_buf::Client::<Channel, Handle>::from(Channel::within(buf_cap, DRIVER_CALL_LIMIT));
-        let info = buf_client.info().map_err(|_| SurfError::BadMemory)?.info;
         let need_bytes = u64::from(stride).checked_mul(u64::from(height)).ok_or(SurfError::InvalidSize)?;
-        if info.res_id == 0 || info.size < need_bytes {
+        let gpu = self.gpu.as_mut().ok_or(SurfError::BadMemory)?;
+        let dup = lend(buf_cap, Rights(Rights::WRITE.0 | Rights::GRANT.0), 0).ok_or(SurfError::BadMemory)?;
+        let imported = gpu.ctx.import_buffer(dup, true).map_err(|_| SurfError::BadMemory)?;
+        if imported.res_id == 0 || imported.size < need_bytes {
             return Err(SurfError::BadMemory);
         }
-        // Zero-copy attach into compositor's hardware GPU context when available.
-        let mut attached_res_id = info.res_id;
-        if let Some(gpu) = self.gpu.as_mut()
-            && let Some(dup) = lend(buf_cap, Rights(Rights::WRITE.0 | Rights::GRANT.0), 0)
-            && let Ok(rep) = gpu.ctx.attach_buffer(dup)
-        {
-            attached_res_id = rep.res_id;
-        }
-        // Map the buffer's backing `Frame` read-only so CPU fallback, optical glass backdrops,
-        // A11y/screenshot capture, and Screencast work seamlessly alongside GPU compositing.
-        let map_rep = buf_client.map().map_err(|_| SurfError::BadMemory)?;
-        let bits = lent_frame_bits(&map_rep.frame, stride_px, height)?;
-        let mapped = mem::Lent::map(map_rep.frame.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
-        let _notice = watch_gone(map_rep.frame.cap());
+        let attached_res_id = imported.res_id;
+        let backing_frame = imported.frame.ok_or(SurfError::BadMemory)?;
+        let bits = lent_frame_bits(&backing_frame, stride_px, height)?;
+        let mapped = mem::Lent::map(backing_frame.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let _notice = watch_gone(backing_frame.cap());
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
         let sp = SurfacePixels {
             _notice,
-            frame: map_rep.frame,
+            frame: backing_frame,
             mapped,
             _gpu_buf: Some((buffer, attached_res_id)),
             width,
@@ -2313,6 +2327,122 @@ impl surface::Server<Handle> for CompositorService {
             }
         }
         Ok(AttachGpuBufferReply {})
+    }
+
+    fn present_gpu<'a>(
+        &'a mut self,
+        damage: Array<'a, SurfRect>,
+        frame_done: Option<Handle>,
+        buffer: u32,
+        drawn_for: u64,
+        _acquire_fence: Option<Handle>,
+        release_note: Option<Handle>,
+    ) -> Result<PresentGpuReply, SurfError> {
+        let sid = self.active_surface_id;
+        let next_release = match release_note {
+            Some(note) => match sys::inspect_slot(slots::SPACE, note.cap().0) {
+                Ok(Some(s)) if s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE) => Some(note),
+                _ => return Err(SurfError::BadMemory),
+            },
+            None => None,
+        };
+        let prev_release = self.surfaces.iter_mut().find(|s| s.id == sid).and_then(|sr| {
+            let prev = sr.active_release_note.take();
+            sr.active_release_note = next_release;
+            prev
+        });
+        self.present(damage, frame_done, buffer, drawn_for)?;
+        if let Some(prev) = prev_release {
+            let _ = sys::signal(prev.cap());
+        }
+        Ok(PresentGpuReply {})
+    }
+
+    fn lock_pointer(&mut self, locked: bool) -> Result<LockPointerReply, SurfError> {
+        self.core.lock_pointer(self.active_surface_id, locked)?;
+        Ok(LockPointerReply {})
+    }
+
+    fn clipboard_offer_mime<'a>(
+        &'a mut self,
+        mime_type: &'a str,
+        payload: Handle,
+        len: u32,
+        clear_others: bool,
+    ) -> Result<ClipboardOfferMimeReply, SurfError> {
+        let sid = self.active_surface_id;
+        let byte_len = len as usize;
+        if byte_len > MAX_CLIPBOARD_TOTAL_BYTES {
+            return Err(SurfError::InvalidSize);
+        }
+        let bits = match sys::inspect_slot(slots::SPACE, payload.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(Rights::READ)
+                    && 1usize.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= byte_len) =>
+            {
+                s.bits
+            }
+            _ => return Err(SurfError::BadMemory),
+        };
+        let lent = mem::Lent::map(payload.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(byte_len).is_err() {
+            return Err(SurfError::BadMemory);
+        }
+        bytes.resize(byte_len, 0);
+        lent.region().read_bytes(0, &mut bytes);
+        self.core.clipboard_offer_mime(sid, String::from(mime_type), bytes, clear_others)?;
+        Ok(ClipboardOfferMimeReply {})
+    }
+
+    fn patch_a11y_tree(
+        &mut self,
+        patch: Handle,
+        len: u32,
+        base_generation: u64,
+        new_generation: u64,
+    ) -> Result<PatchA11yTreeReply, SurfError> {
+        let sid = self.active_surface_id;
+        let byte_len = len as usize;
+        if !(4..=MAX_PUSHED_A11Y_BYTES).contains(&byte_len) {
+            return Err(SurfError::InvalidSize);
+        }
+        let bits = match sys::inspect_slot(slots::SPACE, patch.cap().0) {
+            Ok(Some(s))
+                if s.ty == ObjectType::Frame
+                    && s.rights.has(Rights::READ)
+                    && 1usize.checked_shl(u32::from(s.bits)).is_some_and(|n| n >= byte_len) =>
+            {
+                s.bits
+            }
+            _ => return Err(SurfError::BadMemory),
+        };
+        let lent = mem::Lent::map(patch.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(byte_len).is_err() {
+            return Err(SurfError::BadMemory);
+        }
+        buf.resize(byte_len, 0);
+        lent.region().read_bytes(0, &mut buf);
+        // Delta patch wire format: u32 removal_count, followed by removal_count * u32 node ids,
+        // followed by standard `decode_a11y_frame` payload for upserted nodes (if non-empty).
+        let rem_count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let rem_end = 4usize.checked_add(rem_count.checked_mul(4).ok_or(SurfError::InvalidSize)?).ok_or(SurfError::InvalidSize)?;
+        if rem_end > buf.len() {
+            return Err(SurfError::InvalidSize);
+        }
+        let mut removals = Vec::new();
+        if removals.try_reserve_exact(rem_count).is_err() {
+            return Err(SurfError::BadMemory);
+        }
+        for i in 0..rem_count {
+            let off = 4 + i * 4;
+            removals.push(u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]));
+        }
+        let upserts = if rem_end < buf.len() { decode_a11y_frame(&buf[rem_end..]).ok_or(SurfError::InvalidSize)? } else { Vec::new() };
+        self.core.patch_pushed_a11y(sid, base_generation, new_generation, upserts, &removals)?;
+        Ok(PatchA11yTreeReply {})
     }
 }
 

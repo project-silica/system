@@ -25,8 +25,15 @@ pub const MAX_POINTER_HOPS: usize = 16;
 const MAX_WIRE_NAME: usize = 255;
 
 pub const TYPE_A: u16 = 1;
+pub const TYPE_CNAME: u16 = 5;
+pub const TYPE_SOA: u16 = 6;
+pub const TYPE_PTR: u16 = 12;
+pub const TYPE_TXT: u16 = 16;
 pub const TYPE_AAAA: u16 = 28;
+pub const TYPE_SRV: u16 = 33;
 pub const TYPE_OPT: u16 = 41;
+pub const TYPE_SVCB: u16 = 64;
+pub const TYPE_HTTPS: u16 = 65;
 const CLASS_IN: u16 = 1;
 /// Advertised EDNS0 UDP payload size (RFC 6891 / DNS Flag Day 2020 safe MTU).
 pub const EDNS_UDP_SIZE: u16 = 1232;
@@ -367,6 +374,88 @@ pub fn parse_response_ip(pkt: &[u8], expected_txid: u16, want_v4: bool, want_v6:
     Ok(IpResponse { addrs, count, ttl_s: if count == 0 { 0 } else { min_ttl }, truncated })
 }
 
+/// Parse an untrusted DNS response for `expected_txid` and arbitrary `want_qtype`
+/// (e.g. `HTTPS = 65`, `SVCB = 64`, `TXT = 16`, `SRV = 33`, `CNAME = 5`, `PTR = 12`).
+///
+/// Packs matching answer records into `out` as consecutive entries:
+/// `[rtype: u16 LE, rclass: u16 LE, ttl_s: u32 LE, rdlen: u16 LE, rdata[rdlen]]`.
+/// Returns `(bytes_written, count, min_ttl_s, truncated)`.
+pub fn parse_response_rr(
+    pkt: &[u8],
+    expected_txid: u16,
+    want_qtype: u16,
+    out: &mut [u8],
+) -> Result<(usize, u32, u32, bool), ResponseError> {
+    if pkt.len() < HEADER || be16(pkt, 0) != expected_txid {
+        return Err(ResponseError::Malformed);
+    }
+    let flags = be16(pkt, 2);
+    if flags & FLAG_QR == 0 || flags & OPCODE_MASK != 0 {
+        return Err(ResponseError::Malformed);
+    }
+    let truncated = (flags & FLAG_TC) != 0;
+    match flags & RCODE_MASK {
+        RCODE_NOERROR => {}
+        RCODE_NXDOMAIN => return Err(ResponseError::NotFound),
+        _ => return Err(ResponseError::ServerFailure),
+    }
+    let qdcount = be16(pkt, 4) as usize;
+    let ancount = be16(pkt, 6) as usize;
+    let mut pos = HEADER;
+    for _ in 0..qdcount {
+        pos = skip_name(pkt, pos).ok_or(ResponseError::Malformed)?;
+        pos = pos.checked_add(4).filter(|&end| end <= pkt.len()).ok_or(ResponseError::Malformed)?;
+    }
+    let mut written = 0usize;
+    let mut count = 0u32;
+    let mut min_ttl = u32::MAX;
+    for _ in 0..ancount {
+        let Some(after_name) = skip_name(pkt, pos) else {
+            if truncated {
+                break;
+            }
+            return Err(ResponseError::Malformed);
+        };
+        pos = after_name;
+        let Some(header_end) = pos.checked_add(10).filter(|&end| end <= pkt.len()) else {
+            if truncated {
+                break;
+            }
+            return Err(ResponseError::Malformed);
+        };
+        let rtype = be16(pkt, pos);
+        let rclass = be16(pkt, pos + 2);
+        let raw_ttl = be32(pkt, pos + 4);
+        let rdlen = be16(pkt, pos + 8) as usize;
+        pos = header_end;
+        let Some(rdata_end) = pos.checked_add(rdlen).filter(|&end| end <= pkt.len()) else {
+            if truncated {
+                break;
+            }
+            return Err(ResponseError::Malformed);
+        };
+        if rclass == CLASS_IN && (want_qtype == 255 || rtype == want_qtype) {
+            let need = 10 + rdlen;
+            if written.checked_add(need).is_some_and(|e| e <= out.len()) {
+                let ttl = if raw_ttl & 0x8000_0000 != 0 { 0 } else { raw_ttl };
+                out[written..written + 2].copy_from_slice(&rtype.to_le_bytes());
+                out[written + 2..written + 4].copy_from_slice(&rclass.to_le_bytes());
+                out[written + 4..written + 8].copy_from_slice(&ttl.to_le_bytes());
+                out[written + 8..written + 10].copy_from_slice(&(rdlen as u16).to_le_bytes());
+                out[written + 10..written + need].copy_from_slice(&pkt[pos..rdata_end]);
+                written += need;
+                count += 1;
+                min_ttl = min_ttl.min(ttl);
+            }
+        }
+        pos = rdata_end;
+    }
+    if count == 0 && !truncated {
+        return Err(ResponseError::NotFound);
+    }
+    Ok((written, count, if count == 0 { 0 } else { min_ttl }, truncated))
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -577,5 +666,38 @@ mod tests {
         for cut in 0..pkt.len() {
             assert_eq!(parse_response(&pkt[..cut], 0x9999), Err(ResponseError::Malformed), "cut at {cut}");
         }
+    }
+
+    #[test]
+    fn parse_https_and_txt_rrsets() {
+        let mut pkt = make_header(0x4242, 0x8180, 1, 2);
+        push_question(&mut pkt, "example.com");
+        // RR 1: HTTPS (type 65), class IN, ttl 300, rdata [0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3']
+        let https_rdata: &[u8] = &[0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3'];
+        pkt.extend_from_slice(&[0xC0, 12]);
+        pkt.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&300u32.to_be_bytes());
+        pkt.extend_from_slice(&(https_rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(https_rdata);
+        // RR 2: TXT (type 16), class IN, ttl 120
+        let txt_rdata: &[u8] = &[5, b'h', b'e', b'l', b'l', b'o'];
+        pkt.extend_from_slice(&[0xC0, 12]);
+        pkt.extend_from_slice(&TYPE_TXT.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        pkt.extend_from_slice(&120u32.to_be_bytes());
+        pkt.extend_from_slice(&(txt_rdata.len() as u16).to_be_bytes());
+        pkt.extend_from_slice(txt_rdata);
+
+        let mut out = [0u8; 128];
+        let (n, count, ttl, tc) = parse_response_rr(&pkt, 0x4242, TYPE_HTTPS, &mut out).unwrap();
+        assert_eq!((count, ttl, tc), (1, 300, false));
+        assert_eq!(n, 10 + https_rdata.len());
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), TYPE_HTTPS);
+        assert_eq!(&out[10..n], https_rdata);
+
+        let (n2, count2, ttl2, _) = parse_response_rr(&pkt, 0x4242, TYPE_TXT, &mut out).unwrap();
+        assert_eq!((count2, ttl2), (1, 120));
+        assert_eq!(&out[10..n2], txt_rdata);
     }
 }

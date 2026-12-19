@@ -29,7 +29,7 @@ use silica_idl_rt::{Array, CallError, Caller, CapList, Header, ReplyBuf, Status,
 use silica_protocols::audio::mixer::{
     self, CloseStreamReply, DelegateReply, Error, InputInfo, ListInputsReply, ListInputsRequest, ListOutputsReply, ListOutputsRequest,
     OpenCaptureReply, OpenPlaybackReply, OpenPlaybackV2Reply, OutputInfo, SampleFormat, SelectInputReply, SelectOutputReply,
-    SetInputMuteReply, SetMasterVolumeReply, SetStreamVolumeReply, StatsReply, StreamClockReply,
+    SetInputMuteReply, SetMasterVolumeReply, SetPeriodFramesReply, SetStreamVolumeReply, StatsReply, StreamClockReply, WatchDevicesReply,
 };
 use silica_protocols::device::manager;
 use silica_protocols::scope;
@@ -249,6 +249,8 @@ struct AudioService {
     hw_cap: Option<HwInput>,
     clients: Vec<ClientStream>,
     delegations: Vec<DelegationWatch>,
+    device_watchers: Vec<Handle>,
+    requested_period_frames: u32,
     scratch: MixScratch,
     /// True after a `gone` death notice until the restarted driver reopens.
     pending_recovery: bool,
@@ -267,6 +269,8 @@ impl AudioService {
             hw_cap: None,
             clients: Vec::new(),
             delegations: Vec::new(),
+            device_watchers: Vec::new(),
+            requested_period_frames: DEFAULT_PERIOD_FRAMES,
             scratch: MixScratch::new(),
             pending_recovery: false,
             caller_badge: 0,
@@ -1311,6 +1315,7 @@ impl mixer::Server<Handle> for AudioService {
                 Err(()) => return Err(Error::Hardware),
             }
         }
+        self.device_watchers.retain(|h| sys::signal(h.cap()).is_ok());
         Ok(SelectOutputReply {})
     }
 
@@ -1415,6 +1420,32 @@ impl mixer::Server<Handle> for AudioService {
         self.core.set_input_mute(muted);
         Ok(SetInputMuteReply {})
     }
+
+    fn watch_devices(&mut self, note: Handle) -> Result<WatchDevicesReply, Error> {
+        let info = sys::inspect_slot(slots::SPACE, note.cap().0).ok().flatten();
+        if !info.is_some_and(|s| s.ty == ObjectType::Notification && s.rights.has(Rights::WRITE)) {
+            return Err(Error::BadMemory);
+        }
+        if self.device_watchers.len() >= 32 {
+            self.device_watchers.retain(|h| sys::inspect_slot(slots::SPACE, h.cap().0).ok().flatten().is_some());
+        }
+        if self.device_watchers.len() >= 32 {
+            return Err(Error::TooManyStreams);
+        }
+        self.device_watchers.push(note);
+        Ok(WatchDevicesReply {})
+    }
+
+    fn set_period_frames(&mut self, stream_id: u32, period_frames: u32) -> Result<SetPeriodFramesReply, Error> {
+        if !(128..=2048).contains(&period_frames) {
+            return Err(Error::UnsupportedFormat);
+        }
+        let has_control = (self.caller_scopes & scope::MIXER_CONTROL) != 0;
+        let _ = self.core.stream_clock(stream_id, self.caller_badge, has_control, 0, DEFAULT_SAMPLE_RATE)?;
+        self.requested_period_frames = period_frames;
+        let actual = self.hw.as_ref().map_or(self.requested_period_frames, |h| h.period_frames.min(self.requested_period_frames).max(128));
+        Ok(SetPeriodFramesReply { actual_period_frames: actual })
+    }
 }
 
 impl Events for AudioService {
@@ -1465,6 +1496,7 @@ impl Events for AudioService {
         }
         if bits & SIG_DEVICES_CHANGED != 0 {
             self.refresh_and_attach_devices();
+            self.device_watchers.retain(|h| sys::signal(h.cap()).is_ok());
         }
         if bits & SIG_CLIENT_DATA != 0 {
             self.sync_playback_state();
