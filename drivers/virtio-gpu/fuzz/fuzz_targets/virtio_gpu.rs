@@ -179,7 +179,15 @@ fuzz_target!(|data: &[u8]| {
                 size: rd_u64(data, 24),
             };
             let _ = gpu3d::encode_resource_create_blob(&bspec, &[MemEntry { addr: 0x1000, length: 4096 }], &mut wire);
+            let _ = gpu3d::encode_get_capset_info(bspec.blob_mem);
+            let _ = gpu3d::encode_get_capset(CAPSET_VENUS, bspec.blob_flags);
+            let _ = gpu3d::encode_get_edid(bspec.ctx_id & 15);
             let _ = gpu3d::encode_ctx_create(bspec.ctx_id, CAPSET_VENUS, true, "fuzz-ctx");
+            let _ = gpu3d::encode_ctx_attach_resource(bspec.ctx_id, bspec.resource_id);
+            let _ = gpu3d::encode_ctx_detach_resource(bspec.ctx_id, bspec.resource_id);
+            let _ = gpu3d::encode_ctx_destroy(bspec.ctx_id);
+            let _ = gpu3d::encode_resource_map_blob(bspec.resource_id, bspec.blob_id);
+            let _ = gpu3d::encode_resource_unmap_blob(bspec.resource_id);
             let _ = gpu3d::encode_submit_3d_hdr(bspec.ctx_id, rd_u32(data, 8), Some(bspec.blob_id), data[0]);
             let _ = gpu3d::encode_transfer_3d(
                 data[0] & 1 != 0,
@@ -302,11 +310,32 @@ fuzz_target!(|data: &[u8]| {
                 }
                 6 if !ress.is_empty() => {
                     let rid = ress[(a as usize) % ress.len()];
-                    let _ = st.map_host_blob(del, rid);
+                    let _ = st.resource(rid);
+                    let _ = st.resource_of(u64::from(rid));
+                    if st.map_host_blob(del, rid).is_ok() {
+                        st.set_resource_map_cache(rid, u32::from(c & 3));
+                    }
                     let _ = st.unmap_host_blob(del, rid);
+                    if b & 3 == 1 {
+                        let _ = st.destroy_resource(del, rid);
+                    } else if b & 3 == 2 {
+                        st.rollback_resource(rid);
+                    }
                 }
                 _ => {
-                    let _ = st.revoke_delegation(del);
+                    if !ctxs.is_empty() && !ress.is_empty() && (c & 3 == 1) {
+                        let cid = ctxs[(a as usize) % ctxs.len()];
+                        let rid = ress[(b as usize) % ress.len()];
+                        let _ = st.context_of(u64::from(cid));
+                        st.detach_resource_from_ctx(cid, rid);
+                    } else if !ctxs.is_empty() && (c & 3 == 2) {
+                        let cid = ctxs[(a as usize) % ctxs.len()];
+                        let _ = st.destroy_context(del, cid);
+                    } else {
+                        let _ = st.revoke_delegation(del);
+                    }
+                    let _ = st.mem_used(del);
+                    let _ = st.active_context_count(del);
                 }
             }
             // Invariant: compositor's root context & buffer are NEVER disrupted by untrusted clients.
