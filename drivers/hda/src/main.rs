@@ -559,7 +559,7 @@ impl StreamHw {
         Ok(sts)
     }
 
-    fn read_dma_pos(&mut self, regs: &Mmio, pos_buf_mem: &Mmio, cyclic_bytes: u32) -> u32 {
+    fn read_dma_pos(&mut self, regs: &Mmio, pos_buf_mem: &Mmio, cyclic_bytes: u32) -> Option<u32> {
         dma::read_barrier();
         let dpl_pos = pos_buf_mem.read32(dpl_entry_offset(self.stream_idx));
         resolve_dma_pos(dpl_pos, &mut self.dpl_ever_nonzero, cyclic_bytes, || regs.read32(self.sd_base + SD_LPIB))
@@ -827,12 +827,15 @@ impl HdaDriver {
         if sts & (SD_STS_BCIS | SD_STS_FIFOE) == 0 {
             return;
         }
-        let dma_pos = self.playback.hw.read_dma_pos(&self.regs, &self.pos_buf_mem, self.geom.cyclic_bytes);
+        let Some(dma_pos) = self.playback.hw.read_dma_pos(&self.regs, &self.pos_buf_mem, self.geom.cyclic_bytes) else { return };
         let pcm_mem = self.playback.hw.pcm_mem;
         if let Some(client) = self.playback.client.as_mut() {
             let region = client.lent.region();
             let wp = region.load_acquire32(OFF_WRITE_POS);
             let res = client.state.on_period_irq(dma_pos, wp, |o, d| region.read_bytes(o, d), |o, s| pcm_mem.write_bytes(o, s));
+            if res.periods_filled == 0 {
+                return;
+            }
             dma::write_barrier();
             region.store_release32(OFF_READ_POS, res.read_pos);
             if region.load_acquire32(OFF_WAKE_FLAGS) & 1 != 0 {
@@ -861,12 +864,15 @@ impl HdaDriver {
         if sts & (SD_STS_BCIS | SD_STS_FIFOE) == 0 {
             return;
         }
-        let dma_pos = cap.hw.read_dma_pos(&self.regs, &self.pos_buf_mem, self.geom.cyclic_bytes);
+        let Some(dma_pos) = cap.hw.read_dma_pos(&self.regs, &self.pos_buf_mem, self.geom.cyclic_bytes) else { return };
         let pcm_mem = cap.hw.pcm_mem;
         if let Some(client) = cap.client.as_mut() {
             let region = client.lent.region();
             let rp = region.load_acquire32(OFF_READ_POS);
             let res = client.state.on_period_irq(dma_pos, rp, |o, d| pcm_mem.read_bytes(o, d), |o, s| region.write_bytes(o, s));
+            if res.periods_drained == 0 {
+                return;
+            }
             region.store_release32(OFF_WRITE_POS, res.write_pos);
             if region.load_acquire32(OFF_WAKE_FLAGS) & 1 != 0 {
                 cap.wake = true;
