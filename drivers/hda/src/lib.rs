@@ -27,7 +27,6 @@ pub const PERIOD_BYTES: usize = PERIOD_FRAMES as usize * FRAME_BYTES; // 1920
 pub const PERIOD_BYTES_24: usize = PERIOD_FRAMES as usize * FRAME_BYTES_24; // 3840
 pub const MAX_PERIOD_BYTES: usize = PERIOD_BYTES_24;
 pub const NUM_PERIODS: usize = 4;
-pub const LEAD_PERIODS: usize = 2;
 pub const CYCLIC_BYTES: u32 = (NUM_PERIODS * PERIOD_BYTES) as u32; // 7680
 pub const CYCLIC_BYTES_24: u32 = (NUM_PERIODS * PERIOD_BYTES_24) as u32; // 15360
 pub const STREAM_TAG: u8 = 1; // Output Stream 0 tag (1..=15)
@@ -43,7 +42,7 @@ const _: () = {
     assert!(FRAME_BYTES == 4 && FRAME_BYTES_24 == 8);
     assert!(PERIOD_BYTES == 1920 && PERIOD_BYTES.is_multiple_of(128));
     assert!(PERIOD_BYTES_24 == 3840 && PERIOD_BYTES_24.is_multiple_of(128));
-    assert!(NUM_PERIODS >= 2 && LEAD_PERIODS >= 1 && LEAD_PERIODS < NUM_PERIODS);
+    assert!(NUM_PERIODS >= 2);
     assert!(CYCLIC_BYTES == 7680 && CYCLIC_BYTES as usize <= (1 << 13));
     assert!(CYCLIC_BYTES_24 == 15360 && CYCLIC_BYTES_24 as usize <= (1 << 14));
 };
@@ -298,20 +297,21 @@ pub const fn dpl_entry_offset(sd_idx: u8) -> usize {
 ///
 /// Once `DPLBASE` reports any valid non-zero offset `< cyclic_bytes`, `*dpl_ever_nonzero`
 /// latches to `true` and subsequent `0` readings are trusted directly without falling back
-/// to `SD_LPIB` MMIO.
-pub fn resolve_dma_pos(dpl_pos: u32, dpl_ever_nonzero: &mut bool, cyclic_bytes: u32, read_lpib: impl FnOnce() -> u32) -> u32 {
+/// to `SD_LPIB` MMIO. If neither source is valid, return `None` rather
+/// than reporting a wrap and releasing descriptors still owned by DMA.
+pub fn resolve_dma_pos(dpl_pos: u32, dpl_ever_nonzero: &mut bool, cyclic_bytes: u32, read_lpib: impl FnOnce() -> u32) -> Option<u32> {
     if cyclic_bytes == 0 {
-        return 0;
+        return None;
     }
     if dpl_pos > 0 && dpl_pos < cyclic_bytes {
         *dpl_ever_nonzero = true;
-        return dpl_pos;
+        return Some(dpl_pos);
     }
     if dpl_pos == 0 && *dpl_ever_nonzero {
-        return 0;
+        return Some(0);
     }
     let lpib = read_lpib();
-    if lpib < cyclic_bytes { lpib } else { 0 }
+    (lpib < cyclic_bytes).then_some(lpib)
 }
 
 pub const fn decode_ring_size(size_reg: u8) -> Option<(u8, u16)> {
@@ -1140,12 +1140,14 @@ impl RingCore {
     }
 
     fn step_periods(&mut self, dma_pos: u32) -> usize {
-        self.advanced = true;
-        let clamped = if dma_pos < self.geom.cyclic_bytes { dma_pos as usize } else { 0 };
-        let hw_period = (clamped / self.geom.period_bytes) % NUM_PERIODS;
-        let delta = (hw_period + NUM_PERIODS - self.last_hw_period) % NUM_PERIODS;
-        let count = if delta == 0 { 1 } else { delta };
-        self.last_hw_period = (self.last_hw_period + count) % NUM_PERIODS;
+        // An IRQ alone does not prove that DMA released a period.
+        if dma_pos >= self.geom.cyclic_bytes {
+            return 0;
+        }
+        let hw_period = dma_pos as usize / self.geom.period_bytes;
+        let count = (hw_period + NUM_PERIODS - self.last_hw_period) % NUM_PERIODS;
+        self.last_hw_period = hw_period;
+        self.advanced |= count != 0;
         count
     }
 
@@ -1237,16 +1239,13 @@ impl PlaybackState {
         mut read_ring: impl FnMut(usize, &mut [u8]),
         mut write_dma: impl FnMut(usize, &[u8]),
     ) -> u32 {
-        let pb = self.0.geom.period_bytes;
-        let zero = [0u8; MAX_PERIOD_BYTES];
-        for p in LEAD_PERIODS..NUM_PERIODS {
-            write_dma(p * pb, &zero[..pb]);
-        }
-        for p in 0..LEAD_PERIODS {
+        // DMA may traverse the entire BDL before the next service call.
+        // Every descriptor must be ready before RUN is asserted.
+        for p in 0..NUM_PERIODS {
             let _ = self.fill_one_period(p, write_pos, &mut read_ring, &mut write_dma);
         }
         self.0.last_hw_period = 0;
-        self.0.next_period = LEAD_PERIODS % NUM_PERIODS;
+        self.0.next_period = 0;
         self.0.running = true;
         self.0.advanced = false;
         self.0.cursor
@@ -1532,7 +1531,7 @@ mod tests {
                 mmio_called = true;
                 999
             }),
-            1920
+            Some(1920)
         );
         assert!(dpl_seen && !mmio_called);
         assert_eq!(
@@ -1540,7 +1539,7 @@ mod tests {
                 mmio_called = true;
                 CYCLIC_BYTES - 64 // simulated lagging SD_LPIB must NOT be consulted
             }),
-            0
+            Some(0)
         );
         assert!(dpl_seen && !mmio_called);
 
@@ -1551,15 +1550,15 @@ mod tests {
                 mmio_called = true;
                 3840
             }),
-            3840
+            Some(3840)
         );
         assert!(!qemu_dpl_seen && mmio_called);
 
         // Out-of-range DPLBASE must NOT latch dpl_ever_nonzero and falls back safely.
         let mut bad_dpl_seen = false;
-        assert_eq!(resolve_dma_pos(CYCLIC_BYTES + 4, &mut bad_dpl_seen, CYCLIC_BYTES, || u32::MAX), 0);
+        assert_eq!(resolve_dma_pos(CYCLIC_BYTES + 4, &mut bad_dpl_seen, CYCLIC_BYTES, || u32::MAX), None);
         assert!(!bad_dpl_seen);
-        assert_eq!(resolve_dma_pos(CYCLIC_BYTES, &mut bad_dpl_seen, CYCLIC_BYTES, || 1920), 1920);
+        assert_eq!(resolve_dma_pos(CYCLIC_BYTES, &mut bad_dpl_seen, CYCLIC_BYTES, || 1920), Some(1920));
         assert!(!bad_dpl_seen);
 
         assert_eq!(decode_ring_size(0x42), Some((0b10, 256)));
@@ -1756,6 +1755,54 @@ mod tests {
     }
 
     #[test]
+    fn stalled_or_invalid_positions_release_no_dma_slots() {
+        let geom = StreamGeometry::s16le();
+        let mut playback = PlaybackState::new(4 * PERIOD_FRAMES);
+        let mut capture = CaptureState::new(4 * PERIOD_FRAMES, geom);
+        capture.start();
+        playback.start_prefill(0, |_, _| panic!(), |_, bytes| assert!(bytes.iter().all(|&b| b == 0)));
+        assert_eq!(playback.underruns(), NUM_PERIODS as u64);
+        for position in [0, PERIOD_BYTES as u32 - 1, CYCLIC_BYTES, u32::MAX] {
+            let pb = playback.on_period_irq(position, PERIOD_FRAMES, |_, _| panic!(), |_, _| panic!());
+            let cap = capture.on_period_irq(position, 0, |_, _| panic!(), |_, _| panic!());
+            assert_eq!((pb.periods_filled, cap.periods_drained), (0, 0));
+            assert!(!playback.has_advanced() && !capture.has_advanced());
+        }
+    }
+
+    #[test]
+    fn playback_coalesced_irqs_only_recycle_completed_descriptors() {
+        for geom in [StreamGeometry::s16le(), StreamGeometry::s24le()] {
+            let cap = ring_capacity_frames(1 << 15, CHANNELS, geom.format).unwrap();
+            for advance in 1..NUM_PERIODS {
+                let mut state = PlaybackState::with_geometry(cap, geom);
+                let mut dma = vec![0; geom.cyclic_bytes as usize];
+                let mut ring = vec![0; 1 << 15];
+                for (i, period) in ring[HEADER_BYTES..].chunks_mut(geom.period_bytes).take(2 * NUM_PERIODS).enumerate() {
+                    period.fill(i as u8 + 1);
+                }
+                let mut wp = PERIOD_FRAMES * NUM_PERIODS as u32;
+                state.start_prefill(wp, rd(&ring), wr(&mut dma));
+                for i in 0..NUM_PERIODS {
+                    assert_eq!(dma[i * geom.period_bytes], i as u8 + 1, "unprimed descriptor {i}");
+                }
+                wp += PERIOD_FRAMES * NUM_PERIODS as u32;
+                let mut written = Vec::new();
+                let result = state.on_period_irq((advance * geom.period_bytes) as u32, wp, rd(&ring), |off, data| {
+                    written.push(off / geom.period_bytes);
+                    wr(&mut dma)(off, data);
+                });
+                assert_eq!(written, (0..advance).collect::<Vec<_>>());
+                assert_eq!(result.underruns_added, 0);
+                for i in 0..NUM_PERIODS {
+                    let expected = if i < advance { i + NUM_PERIODS } else { i };
+                    assert!(dma[i * geom.period_bytes..(i + 1) * geom.period_bytes].iter().all(|&v| v == expected as u8 + 1));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ring_refill_wrap_around_fifo_lag_and_underruns() {
         let cap = ring_capacity_frames(MIN_RING_BYTES, CHANNELS, Format::PcmS16le).unwrap();
         let (mut ring, mut dma, mut state) = (vec![0u8; MIN_RING_BYTES], vec![0xAAu8; CYCLIC_BYTES as usize], PlaybackState::new(cap));
@@ -1770,9 +1817,9 @@ mod tests {
         };
 
         let mut wp = 0u32;
-        push(&mut ring, &mut wp, PERIOD_FRAMES * 3);
-        assert_eq!(state.start_prefill(wp, rd(&ring), wr(&mut dma)), PERIOD_FRAMES * LEAD_PERIODS as u32);
-        assert!(dma[LEAD_PERIODS * PERIOD_BYTES..].iter().all(|&b| b == 0));
+        push(&mut ring, &mut wp, PERIOD_FRAMES * NUM_PERIODS as u32);
+        assert_eq!(state.start_prefill(wp, rd(&ring), wr(&mut dma)), wp);
+        assert_eq!(state.underruns(), 0);
 
         for step in 0..20u32 {
             push(&mut ring, &mut wp, PERIOD_FRAMES);
@@ -1783,10 +1830,18 @@ mod tests {
                 (hw * PERIOD_BYTES) as u32
             };
             let res = state.on_period_irq(lpib, wp, rd(&ring), wr(&mut dma));
-            assert_eq!((res.periods_filled, res.frames_copied, res.underruns_added), (1, PERIOD_FRAMES, 0));
+            let completed = if step == 0 {
+                1
+            } else if step % 2 == 1 {
+                0
+            } else {
+                2
+            };
+            assert_eq!((res.periods_filled, res.frames_copied, res.underruns_added), (completed, completed as u32 * PERIOD_FRAMES, 0));
         }
-        assert_eq!(state.frames_transferred(), (20 + LEAD_PERIODS as u64) * PERIOD_FRAMES as u64);
-        assert_eq!(state.on_period_irq(0, wp, rd(&ring), wr(&mut dma)).underruns_added, 0);
+        assert_eq!(state.on_period_irq(0, wp, rd(&ring), wr(&mut dma)).frames_copied, PERIOD_FRAMES);
+        assert_eq!(state.frames_transferred(), (20 + NUM_PERIODS as u64) * PERIOD_FRAMES as u64);
+        assert_eq!(state.underruns(), 0);
 
         let filled_p = state.0.next_period;
         let ur = state.on_period_irq(PERIOD_BYTES as u32, wp, rd(&ring), wr(&mut dma));

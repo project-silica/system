@@ -66,9 +66,10 @@ fuzz_target!(|data: &[u8]| {
     let lpib = take_u32(&mut cur);
     let mut dpl_ever_nonzero = (take_u8(&mut cur) & 1) != 0;
     let resolved = resolve_dma_pos(dpl_pos, &mut dpl_ever_nonzero, geom.cyclic_bytes, || lpib);
-    assert!(resolved < geom.cyclic_bytes);
+    assert_eq!(resolved.is_some(), (dpl_pos < geom.cyclic_bytes && (dpl_pos != 0 || dpl_ever_nonzero)) || lpib < geom.cyclic_bytes);
+    assert!(resolved.is_none_or(|pos| pos < geom.cyclic_bytes));
     let wrapped = resolve_dma_pos(0, &mut dpl_ever_nonzero, geom.cyclic_bytes, || lpib);
-    assert!(wrapped < geom.cyclic_bytes);
+    assert_eq!(wrapped, if dpl_ever_nonzero { Some(0) } else { (lpib < geom.cyclic_bytes).then_some(lpib) });
     let ctl = sd_ctl_dword(take_u8(&mut cur), take_u16(&mut cur));
     assert_eq!(ctl >> 24, 0);
 

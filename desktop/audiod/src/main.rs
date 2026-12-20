@@ -637,7 +637,7 @@ impl AudioService {
         self.refresh_and_attach_devices();
     }
 
-    /// Start hardware playback DMA streaming after priming up to two periods.
+    /// Prime playback and replenish any periods the driver took during start.
     fn start_hw(&mut self) {
         if self.core.is_hw_running() || !self.core.should_run_hw() || self.hw.is_none() {
             return;
@@ -657,7 +657,13 @@ impl AudioService {
             None => return,
         };
         match res {
-            Ok(_) => self.core.set_hw_running(true),
+            Ok(_) => {
+                self.core.set_hw_running(true);
+                // The start reply publishes the driver’s new read position. The
+                // first interrupt may cover several descriptors, so refill now
+                // without counting startup silence toward the idle threshold.
+                self.mix_periods_into_hw(true);
+            }
             Err(CallError::Transport(_)) => self.handle_device_gone(),
             Err(CallError::Error(e)) => println!("audiod: hardware start failed: {e:?}"),
         }
