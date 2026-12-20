@@ -48,6 +48,9 @@ pub trait Platform {
     /// The program's own notification (`slots::EVENTS`): bit 0 says the
     /// compositor restarted, bit 16 that surface events are queued.
     fn events() -> Self::Cap;
+    /// Set these bits on the program's own event notification. A newly
+    /// connected surface uses the same badge that it gave the compositor.
+    fn signal_events(badge: u64) -> bool;
     /// `2^bits` bytes of zeroed read-write shared memory.
     fn shared(bits: u8) -> Option<Self::Shared>;
     /// The shared memory as a checked range.
@@ -128,6 +131,9 @@ pub mod rt {
         fn events() -> Cap {
             slots::EVENTS
         }
+        fn signal_events(badge: u64) -> bool {
+            Self::derive(Self::events(), Grant::Signal, badge).is_some_and(|note| sys::signal(note.cap()).is_ok())
+        }
         fn shared(bits: u8) -> Option<SharedMemory> {
             SharedMemory::new(bits).ok()
         }
@@ -198,6 +204,9 @@ pub mod native {
         }
         fn events() -> u64 {
             slots::EVENTS
+        }
+        fn signal_events(badge: u64) -> bool {
+            Self::derive(Self::events(), Grant::Signal, badge).is_some_and(|note| silica_native::signal_notification(note.slot()))
         }
         fn shared(bits: u8) -> Option<OwnedMem> {
             let mem = OwnedMem::new(bits)?;

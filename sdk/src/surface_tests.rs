@@ -85,6 +85,11 @@ struct World {
     derived_badges: Vec<u64>,
     /// Whether the custom surface-channel factory was invoked.
     custom_factory_used: bool,
+    /// Optional extra event pushed into the ring during `create_window` before
+    /// `Surface::connect()` arms `events.sleep()`.
+    extra_on_create: Option<UiEvent>,
+    local_signals: Vec<u64>,
+    fail_signal: bool,
 }
 
 std::thread_local! {
@@ -182,6 +187,12 @@ impl Platform for Mock {
     fn revoke(_: &MockCap) {}
     fn events() -> u64 {
         10
+    }
+    fn signal_events(badge: u64) -> bool {
+        world(|w| {
+            w.local_signals.push(badge);
+            !w.fail_signal
+        })
     }
     fn shared(bits: u8) -> Option<Mmio> {
         Some(Mmio::test_region(1 << bits))
@@ -418,6 +429,9 @@ impl compositor::Server<MockCap> for World {
         let mut p = ring::Producer::<RECORD_SIZE>::new(region, UI_EVENT_RING_CAP).ok_or(compositor::Error::BadMemory)?;
         let first = UiEvent::Configure { width, height, flags: CONFIGURE_FOCUSED, serial: 7, scale_pct: 100 };
         p.push(&first.encode()).map_err(|_| compositor::Error::BadMemory)?;
+        if let Some(extra) = self.extra_on_create.take() {
+            p.push(&extra.encode()).map_err(|_| compositor::Error::BadMemory)?;
+        }
         Ok(compositor::CreateWindowReply { surface: MockCap::Plain("Endpoint"), surface_id: 1 })
     }
     fn app_grant<'a>(&'a mut self, _: &'a str) -> Result<compositor::AppGrantReply<MockCap>, compositor::Error> {
@@ -907,4 +921,57 @@ fn a_surface_drawn_by_a_software_driver_lends_the_drivers_frames() {
     assert!(s.attach_frame(1, lend(&back), 3200) && s.present_gpu(1, &[], serial, 1 << 40));
     assert_eq!(world(|w| w.shown), world(|w| w.back));
     assert!(world(|w| w.gpu_attached.is_empty() && w.back.is_some() && w.back != w.front));
+}
+
+/// If a second event arrives in the surface's event ring before `Surface::connect()`
+/// calls `events.sleep()`, `events.sleep()` clears `SLEEPING` and returns `false`.
+/// Ignoring that `false` leaves the ring disarmed so subsequent input (such as
+/// clicking Escape on a newly opened Command Prism overlay) never wakes the client.
+#[test]
+fn connect_keeps_event_wakeups_armed_when_extra_event_arrives_before_sleep() {
+    world(|w| {
+        w.extra_on_create = Some(UiEvent::PointerMove { x: 10, y: 10, mods: 0 });
+    });
+    let mut s = Surface::<Mock>::on(1, spec(), 800, 600);
+    assert!(s.connect());
+
+    let wake = world(|w| {
+        let mut p = ring::Producer::<RECORD_SIZE>::new(w.ring.unwrap(), UI_EVENT_RING_CAP).unwrap();
+        let click = UiEvent::PointerButton { button: 1, pressed: true, x: 500, y: 20, mods: 0 };
+        p.push(&click.encode()).unwrap();
+        p.wake_needed()
+    });
+    assert!(wake, "Surface::connect() left the event ring disarmed (wake_needed == false); subsequent clicks would never wake the client");
+}
+
+#[test]
+fn connect_notifies_its_own_badge_and_preserves_queued_input_in_order() {
+    let first = UiEvent::PointerMove { x: 10, y: 10, mods: 0 };
+    let second = UiEvent::PointerButton { button: 1, pressed: true, x: 500, y: 20, mods: 0 };
+    world(|w| w.extra_on_create = Some(first));
+    let mut s = Surface::<Mock>::on(1, spec(), 800, 600);
+    let badge = 1 << 24;
+    s.set_event_signal(badge);
+    assert!(s.connect());
+    assert_eq!(world(|w| w.local_signals.clone()), [badge]);
+    send(second);
+    let mut out = Vec::new();
+    s.poll_events(&mut out);
+    assert_eq!(out, [first, second]);
+    out.clear();
+    s.poll_events(&mut out);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn connect_refuses_a_stranded_close_and_does_not_signal_an_empty_ring() {
+    let mut s = connected();
+    assert!(world(|w| w.local_signals.is_empty()));
+    world(|w| {
+        w.extra_on_create = Some(UiEvent::Close);
+        w.fail_signal = true;
+    });
+    assert!(!s.connect());
+    assert!(!s.is_connected());
+    assert_eq!(world(|w| w.local_signals.clone()), [SIG_SURFACE_EVENTS]);
 }
