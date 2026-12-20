@@ -873,6 +873,14 @@ impl CompositorCore {
         &self.windows
     }
 
+    /// Open application windows for the Dock and switcher, front to back.
+    pub fn application_windows(&self) -> impl Iterator<Item = &WindowState> {
+        // show_surface establishes focus order on first presentation. A
+        // configured surface can still arrive behind a later launch. The
+        // visible flag survives minimization so the shell can restore it.
+        self.windows.iter().rev().filter(|w| w.visible && matches!(w.role, SurfaceRole::Normal | SurfaceRole::Dialog))
+    }
+
     /// Look up a window by ID.
     pub fn window(&self, id: u32) -> Option<&WindowState> {
         self.windows.iter().find(|w| w.id == id)
@@ -4873,6 +4881,36 @@ mod tests {
         assert_eq!(dt.take_union(), Some(Rect::new(0, 100, 370, 10)));
         assert!(!dt.is_dirty());
         assert_eq!(dt.take_union(), None);
+    }
+
+    #[test]
+    fn shell_lists_a_window_on_first_show_and_keeps_it_while_minimized() {
+        let mut c = test_core();
+        let list = |c: &CompositorCore| c.application_windows().map(|w| w.id).collect::<Vec<_>>();
+        let shown = c.create_surface("Editor", "editor", SurfaceRole::Normal, 500, 340).unwrap();
+        attach_configured(&mut c, shown);
+        c.show_surface(shown, &[]);
+        let waiting = c.create_surface("Files", "files", SurfaceRole::Normal, 400, 300).unwrap();
+        assert_eq!(list(&c), [shown], "a configure is not a first frame");
+        attach_configured(&mut c, waiting);
+        assert_eq!(list(&c), [shown], "the client has not presented its buffer");
+        let _ = c.take_windows_changed();
+        c.show_surface(waiting, &[]);
+        assert!(c.take_windows_changed());
+        assert_eq!(list(&c), [waiting, shown]);
+        assert_eq!(c.focused_window_id(), Some(waiting));
+        assert!(c.tile_window(waiting, Tile::Minimized, 0));
+        assert!(c.application_windows().any(|w| w.id == waiting && w.tile == Tile::Minimized));
+        let dialog = c.create_surface("Save", "editor", SurfaceRole::Dialog, 300, 200).unwrap();
+        let panel = c.create_panel(Anchor::Bottom, 64, 500, 64).unwrap();
+        for id in [dialog, panel] {
+            attach_configured(&mut c, id);
+            c.show_surface(id, &[]);
+        }
+        assert_eq!(list(&c).first(), Some(&dialog));
+        assert!(!list(&c).contains(&panel));
+        c.remove_surface(waiting);
+        assert_eq!(list(&c), [dialog, shown]);
     }
 
     #[test]

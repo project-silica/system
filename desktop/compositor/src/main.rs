@@ -1339,10 +1339,7 @@ impl CompositorService {
         self.reap_revoked_surfaces();
         let list: Vec<WindowInfo<'_>> = self
             .core
-            .windows()
-            .iter()
-            .rev()
-            .filter(|w| !w.phase.is_dead() && matches!(w.role, SurfaceRole::Normal | SurfaceRole::Dialog))
+            .application_windows()
             .map(|w| WindowInfo {
                 surface_id: w.id,
                 app_id: w.app_id.as_str(),
