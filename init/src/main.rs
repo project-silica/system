@@ -1120,28 +1120,34 @@ impl Manager {
         }
         let id = SERVICE_IDS + i as u64;
         let deadline = silica_rt::clock().now() + END_WAIT;
-        while let Ok(m) = sys::recv(self.root.parent.exit, Wait::Until(deadline)) {
-            if m.badge & !FAULT_BADGE != id {
-                if let Some((j, how)) = self.ended(&m) {
-                    self.say_end(j, how);
+        let exit = self.root.parent.exit;
+        match silica_proc::wait_for_end(
+            deadline,
+            || silica_rt::clock().now(),
+            |d| sys::recv(exit, Wait::Until(d)),
+            |m| {
+                if m.badge & !FAULT_BADGE != id {
+                    if let Some((j, how)) = self.ended(&m) {
+                        self.say_end(j, how);
+                    }
+                    return silica_proc::EndStep::Continue;
                 }
-                continue;
+                let fault = m.badge & FAULT_BADGE != 0;
+                if fault && self.running[i].child.as_mut().is_some_and(|c| c.answer_peer_fault(&m)) {
+                    return silica_proc::EndStep::Continue;
+                }
+                if !fault && m.info.label() != EXIT_LABEL {
+                    return silica_proc::EndStep::Continue;
+                }
+                if !fault && m.words[0] == 0 { silica_proc::EndStep::InOrder } else { silica_proc::EndStep::Failed }
+            },
+        ) {
+            silica_proc::EndOutcome::InOrder => println!("init: {name} ended in order"),
+            silica_proc::EndOutcome::Failed => println!("init: {name} did not end in order"),
+            silica_proc::EndOutcome::TimedOut => {
+                println!("init: {name} did not end within {} s; it is ended where it stands", END_WAIT / SECOND);
             }
-            let fault = m.badge & FAULT_BADGE != 0;
-            if fault && self.running[i].child.as_mut().is_some_and(|c| c.answer_peer_fault(&m)) {
-                continue;
-            }
-            if !fault && m.info.label() != EXIT_LABEL {
-                continue;
-            }
-            if !fault && m.words[0] == 0 {
-                println!("init: {name} ended in order");
-            } else {
-                println!("init: {name} did not end in order");
-            }
-            return;
         }
-        println!("init: {name} did not end within {} s; it is ended where it stands", END_WAIT / SECOND);
     }
 
     /// Before init says its last words on this boot (a failure, the checks'

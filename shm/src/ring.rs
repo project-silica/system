@@ -185,11 +185,12 @@ impl<const N: usize> Consumer<N> {
         self.ring.word(HEAD).store(self.head, Ordering::Release);
     }
 
-    /// Before waiting for a wake-up: say that this side is going to sleep.
-    /// Returns whether to wait: `false` when a record arrived meanwhile
-    /// (take it instead). After `true`, wait on the notification the
-    /// producer signals; a signal may also come when there is nothing new.
-    pub fn sleep(&mut self) -> bool {
+    /// Subscribe to the next producer wake-up, then sample the backlog.
+    /// When joining an event loop, arrange a local wake-up for any records
+    /// already present. The producer may have published them before it knew
+    /// about the subscription. A concurrent push can cause both wake-ups.
+    /// Use [`Self::sleep`] instead when draining in place.
+    pub fn arm_wakeup(&mut self) -> Result<u32, Broken> {
         self.ring.word(SLEEPING).store(1, Ordering::SeqCst);
         // The flag before the tail is read: a store followed by a load of
         // another word may otherwise be reordered (an acquire load on
@@ -197,7 +198,15 @@ impl<const N: usize> Consumer<N> {
         // neither be seen here nor wake this side. The producer's swap of
         // the flag is a full barrier after its store of the tail.
         core::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiting() != Ok(0) {
+        self.waiting()
+    }
+
+    /// Before waiting for a wake-up: say that this side is going to sleep.
+    /// Returns whether to wait: `false` when a record arrived meanwhile
+    /// (take it instead). After `true`, wait on the notification the
+    /// producer signals; a signal may also come when there is nothing new.
+    pub fn sleep(&mut self) -> bool {
+        if self.arm_wakeup() != Ok(0) {
             self.ring.word(SLEEPING).store(0, Ordering::SeqCst);
             return false;
         }
@@ -500,6 +509,23 @@ mod tests {
         p.push(&[2; 8]).unwrap();
         assert!(p.wake_needed());
         assert!(!p.wake_needed(), "told once");
+    }
+
+    #[test]
+    fn subscribing_with_a_backlog_keeps_the_next_wakeup_and_both_records() {
+        let r = region(size(4, 8));
+        let (mut p, mut c) = (Producer::<8>::new(r, 4).unwrap(), Consumer::<8>::new(r, 4).unwrap());
+        p.push(&[1; 8]).unwrap();
+        assert!(!p.wake_needed());
+        assert_eq!(c.arm_wakeup(), Ok(1));
+        p.push(&[2; 8]).unwrap();
+        assert!(p.wake_needed());
+        assert!(!p.wake_needed());
+        assert_eq!(c.pop(), Ok(Some([1; 8])));
+        assert_eq!(c.pop(), Ok(Some([2; 8])));
+        assert_eq!(c.arm_wakeup(), Ok(0));
+        p.push(&[3; 8]).unwrap();
+        assert!(p.wake_needed());
     }
 
     #[test]

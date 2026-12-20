@@ -693,7 +693,14 @@ impl<P: Platform> Surface<P> {
         self.keymap = keymap;
         self.tile = tile_from_configure_flags(flags);
         let (w, h) = if cw > 0 && chh > 0 { Self::clamp(cw, chh) } else { (w, h) };
-        let _ = events.sleep();
+        // The caller may go straight back to waiting on its notification.
+        // Subscribe before checking for input queued alongside Configure.
+        // Leave that input in order for poll_events, and wake the caller
+        // even if the compositor never sends another event.
+        let Ok(pending) = events.arm_wakeup() else { return false };
+        if pending != 0 && !P::signal_events(self.event_signal) {
+            return false;
+        }
 
         let mut pixels = PixelBuffers::<P>::new();
         self.gpu_attached = (0, 0);
