@@ -555,6 +555,76 @@ fn send_from_b(net: &mut Net, h: &Header) {
     net.put(false, b[..n].to_vec());
 }
 
+/// The first stack records the SYN and sends its answer, which never
+/// reaches A. The replacement must release A before A retransmits.
+#[test]
+fn a_replaced_stack_frees_a_peer_still_waiting_for_its_syn_ack() {
+    let mut net = Net::new((4096, 4096), (4096, 4096));
+    net.drop = Box::new(|_, s| s.header.src_port == 80 && s.has(SYN));
+    assert!(net.step());
+    assert_eq!(net.a.state(), State::SynSent);
+    assert_eq!(net.b().state(), State::SynReceived);
+    let (sent_to, received_to) = (net.b().sent_to(), net.b().received_to());
+    net.b = None;
+    let mut recovery = tcp::ResetRecovery::default();
+    let reset = recovery.poll(net.now, 80, 40000, sent_to, received_to).unwrap();
+    send_from_b(&mut net, &reset);
+    assert!(net.step());
+    assert_eq!(net.a.error(), Some(Error::Refused));
+    assert_eq!(net.sender_timeouts, 0);
+    let probe = recovery.poll(net.now, 80, 40000, sent_to, received_to).unwrap();
+    send_from_b(&mut net, &probe);
+    assert!(net.step());
+    assert!(net.log.iter().any(|l| l.0 && l.1.flags & RST != 0));
+}
+
+#[test]
+fn a_lost_recovery_reset_is_followed_by_the_probe_and_another_round() {
+    let mut net = Net::new((4096, 4096), (4096, 4096));
+    net.run_until(SECOND, |n| n.b.as_ref().is_some_and(|b| b.state() == State::Established));
+    let (sent_to, received_to) = (net.b().sent_to(), net.b().received_to());
+    net.b = None;
+    net.log.clear();
+    let mut recovery = tcp::ResetRecovery::default();
+    // Lose the direct reset and the reset to A's answer, keeping the probe.
+    net.drop = Box::new(|_, s| s.header.src_port == 80 && s.has(RST));
+    let start = net.now;
+    for _ in 0..2 {
+        send_from_b(&mut net, &recovery.poll(start, 80, 40000, sent_to, received_to).unwrap());
+    }
+    net.run_until(SECOND, |_| false);
+    assert!(!net.a.is_closed());
+    assert_eq!(net.log.iter().filter(|l| !l.0 && l.1.flags & RST != 0).count(), 2);
+    assert!(recovery.poll(start + SECOND - 1, 80, 40000, sent_to, received_to).is_none());
+    net.drop = Box::new(|_, _| false);
+    net.now = start + SECOND;
+    for _ in 0..2 {
+        let h = recovery.poll(net.now, 80, 40000, sent_to, received_to).unwrap();
+        send_from_b(&mut net, &h);
+    }
+    net.run_until(SECOND, |_| false);
+    assert_eq!(net.a.error(), Some(Error::Reset));
+    assert!(net.log.iter().any(|l| l.0 && l.1.flags & RST != 0));
+}
+
+#[test]
+fn recovery_progress_survives_a_single_transmit_slot_and_silent_peers() {
+    // All 248 records, one available slot per turn, no listener replies.
+    let mut peers: [_; 248] = core::array::from_fn(|_| tcp::ResetRecovery::default());
+    for turn in 0..2 * peers.len() {
+        let (i, header) = peers
+            .iter_mut()
+            .enumerate()
+            .find_map(|(i, p)| p.poll(turn as u64, 80, 40000 + i as u16, 0, 0).map(|h| (i, h)))
+            .expect("a peer was skipped");
+        assert_eq!(i, turn / 2);
+        assert_eq!(header.flags, if turn % 2 == 0 { RST | ACK } else { ACK });
+        assert_eq!(header.ack, 0);
+        assert_eq!(header.seq, if turn % 2 == 0 { 0 } else { 0u32.wrapping_sub(1 << 30) });
+    }
+    assert!(peers.iter().all(|p| p.deadline() >= SECOND));
+}
+
 /// B's stack is replaced, and the next one resets B's connections from what
 /// the last one wrote down: how far each side had sent. A reset at that
 /// number is dropped without a word whenever it is not what the peer
