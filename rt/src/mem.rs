@@ -108,50 +108,6 @@ pub fn add_source(untyped: Cap, bits: u8) {
     with(|b| b.add_source(&mut Kernel, untyped.0, bits));
 }
 
-/// Optional runtime elastic `MemoryLease` hooks registered by processes that
-/// hold a `silica.system.Pressure:lease` capability (e.g. apps / browser
-/// renderers). Stored as raw function pointers so `silica-rt` stays free of
-/// protocol dependencies.
-type AcquireLeaseFn = fn(u8) -> Option<(Cap, u8)>;
-type ReleaseLeaseFn = fn(Cap, u8);
-
-static LEASE_ACQUIRE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static LEASE_RELEASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static LEASE_BUSY: AtomicBool = AtomicBool::new(false);
-
-/// Register runtime elastic memory lease acquire/release callbacks.
-pub fn set_lease_hooks(acquire: Option<AcquireLeaseFn>, release: Option<ReleaseLeaseFn>) {
-    LEASE_ACQUIRE.store(acquire.map_or(0, |f| f as usize), Ordering::Release);
-    LEASE_RELEASE.store(release.map_or(0, |f| f as usize), Ordering::Release);
-}
-
-/// Add a dynamically leased Untyped of `2^bits` bytes that [`trim_leases`]
-/// will return to the parent broker once all children merge free.
-pub fn add_leased_source(untyped: Cap, bits: u8) {
-    with(|b| b.add_leased_source(&mut Kernel, untyped.0, bits));
-    watch();
-}
-
-/// Trim heap slack and return any completely free dynamically leased Untyped
-/// blocks back to the registered parent broker, returning total bytes released.
-pub fn trim_leases() -> u64 {
-    let mut freed = trim();
-    let rel_ptr = LEASE_RELEASE.load(Ordering::Acquire);
-    if rel_ptr == 0 || LEASE_BUSY.swap(true, Ordering::AcqRel) {
-        return freed;
-    }
-    // SAFETY: `rel_ptr` was stored from a `ReleaseLeaseFn` in `set_lease_hooks`.
-    #[allow(unsafe_code)]
-    let release: ReleaseLeaseFn = unsafe { core::mem::transmute(rel_ptr) };
-    while let Some((slot, bits)) = with(|b| b.take_free_leased()) {
-        release(Cap(slot), bits);
-        freed = freed.saturating_add(1u64 << bits);
-    }
-    LEASE_BUSY.store(false, Ordering::Release);
-    watch();
-    freed
-}
-
 /// An empty Untyped of `2^bits` bytes, or `NoMemory`.
 pub fn alloc(bits: u8) -> Result<Cap, Error> {
     if crate::ipc::slots_low() {
@@ -160,21 +116,6 @@ pub fn alloc(bits: u8) -> Result<Cap, Error> {
     let mut r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
     if matches!(r, Err(Error::NoMemory)) && crate::ipc::try_grow_cspace(true) {
         r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
-    }
-    if matches!(r, Err(Error::NoMemory)) {
-        let acq_ptr = LEASE_ACQUIRE.load(Ordering::Acquire);
-        if acq_ptr != 0 && !LEASE_BUSY.swap(true, Ordering::AcqRel) {
-            // SAFETY: `acq_ptr` was stored from an `AcquireLeaseFn` in `set_lease_hooks`.
-            #[allow(unsafe_code)]
-            let acquire: AcquireLeaseFn = unsafe { core::mem::transmute(acq_ptr) };
-            let ask = bits.max(20);
-            let leased = acquire(ask);
-            LEASE_BUSY.store(false, Ordering::Release);
-            if let Some((ut, got_bits)) = leased {
-                with(|b| b.add_leased_source(&mut Kernel, ut.0, got_bits));
-                r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
-            }
-        }
     }
     watch();
     r
@@ -743,6 +684,45 @@ impl ReadLentMemory {
         #[allow(unsafe_code)]
         unsafe {
             core::slice::from_raw_parts_mut(self.0.addr() as *mut u32, self.0.len() / 4)
+        }
+    }
+}
+
+/// The provider's private revocation root for a single outgoing Untyped.
+/// No access to the root is exported. The child is moved, never minted.
+#[derive(Debug)]
+pub struct UntypedLease(Option<Object>);
+
+impl UntypedLease {
+    /// Prepare a transferable child and a separately owned parent. The kernel
+    /// requires a strictly smaller child, so independent revocation costs one
+    /// extra order. Drop the parent to revoke even a child sent through IPC.
+    pub fn prepare(bits: u8) -> Result<(Self, crate::ipc::Handle), Error> {
+        let parent_bits = bits.checked_add(1).ok_or(Error::BadArg)?;
+        let root = Self(Some(Object::new(ObjectType::Untyped, parent_bits)?));
+        let slot = free_slot().ok_or(Error::NoMemory)?;
+        let parent = root.0.as_ref().ok_or(Error::BadCap)?.cap();
+        sys::retype(parent, ObjectType::Untyped, bits, slots::SPACE, slot, 1).inspect_err(|_| release_slot(slot))?;
+        Ok((root, crate::ipc::Handle::new(Cap(slot))))
+    }
+
+    /// After IPC has disposed of unsent handles, only a delivered child
+    /// or its descendants can keep this root populated.
+    pub fn outstanding(&self) -> Result<bool, Error> {
+        let parent = self.0.as_ref().ok_or(Error::BadCap)?;
+        Ok(sys::inspect_slot(slots::SPACE, parent.cap().0)?.ok_or(Error::BadCap)?.derived)
+    }
+}
+
+impl Drop for UntypedLease {
+    fn drop(&mut self) {
+        if let Some(parent) = self.0.take() {
+            // SAFETY: the private root is never mapped or used as a heap
+            // source. Its only child is an outgoing, revocable capability.
+            #[allow(unsafe_code)]
+            unsafe {
+                parent.destroy()
+            }
         }
     }
 }

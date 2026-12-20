@@ -705,6 +705,7 @@ mod tests {
     fn misaligned_region_is_rejected() {
         let len = size(4, 16);
         let base = region(len + 16);
+        assert!(base.part(usize::MAX, 0).is_none());
         for off in 1..8 {
             let sub = base.part(off, len).unwrap();
             assert!(Producer::<16>::new(sub, 4).is_none(), "offset {off} must be rejected");

@@ -34,6 +34,7 @@ silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
 silica-audio = { workspace = true }
 silica-ui = { workspace = true }
+silica-sdk = { workspace = true }
 
 [lints]
 workspace = true

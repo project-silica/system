@@ -24,7 +24,7 @@ pub struct Root {
     /// Children report their exit on `parent.exit` and print on the
     /// kernel's console. All the machine's memory is in `silica_rt::mem`.
     pub parent: Parent,
-    /// Every I/O port of the machine (x86_64; an empty slot elsewhere).
+    /// Every I/O port of the machine (amd64; an empty slot elsewhere).
     pub ports: Cap,
     /// The frames of the ramdisk (capability, physical base, size in
     /// bits), in the order the kernel listed its memory: lent to nobody.

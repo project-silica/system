@@ -401,6 +401,7 @@ fn main() {
         std::process::exit(2);
     }
     println!("hosted-std: started");
+    arch::check_features(check);
     check("its options are its environment", std::env::var("mode").as_deref() == Ok("std"));
     let argv: Vec<String> = std::env::args().collect();
     check("argv[1] carries real process arguments", argv.get(1).map(String::as_str) == Some("phase1-arg"));

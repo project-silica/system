@@ -3,7 +3,7 @@
 //! `silica.display.Device` v3: the client draws in a frame of its own and
 //! presents rectangles of it, which this driver streams into the
 //! write-combining (WC) framebuffer via `Mmio::copy_from_wc` (64-byte AVX2
-//! non-temporal `vmovntdq` bursts + `sfence` on x86-64-v3).
+//! non-temporal `vmovntdq` bursts + `sfence` on AMD64 v3).
 //!
 //! The device manager starts it for a VGA-compatible display controller
 //! whose memory holds the firmware's framebuffer, and says where in its

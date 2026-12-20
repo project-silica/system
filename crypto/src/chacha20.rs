@@ -50,7 +50,7 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
 
 /// Lanes of the wide kernel: eight blocks of key stream at a time, each
 /// word of the state held eight across so the compiler turns every step
-/// into one vector operation (AVX2 on x86-64-v3, NEON pairs on AArch64).
+/// into one vector operation (AVX2 on AMD64 v3, NEON pairs on AArch64).
 const WIDE: usize = 8;
 
 #[inline(always)]

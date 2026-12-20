@@ -108,6 +108,7 @@
 pub extern crate alloc;
 
 mod arch;
+pub use arch::ARCH;
 pub mod heap;
 pub mod ipc;
 mod lock;

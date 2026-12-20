@@ -35,7 +35,7 @@
 //!   reading something the device writes when the read decides whether to
 //!   tell it (virtio's "notification needed" flag).
 //!
-//! On x86 the first two only keep the compiler from moving accesses; on Arm
+//! On amd64 the first two only keep the compiler from moving accesses; on Arm
 //! they are `dmb oshst` and `dmb oshld`, and the third is `dmb osh` (the
 //! outer shareable domain, where devices are).
 

@@ -216,6 +216,12 @@ impl Child {
     /// was given longest ago goes (touched again, that place is answered
     /// again), and its memory makes the new one.
     pub fn answer_peer_fault(&mut self, m: &sys::Message) -> bool {
+        self.answer_peer_fault_parked(m, None)
+    }
+
+    /// As [`Self::answer_peer_fault`], preserving the reply token returned
+    /// by [`silica_rt::ipc::Listener::recv_listening_parked`].
+    pub fn answer_peer_fault_parked(&mut self, m: &sys::Message, parked: Option<silica_rt::ipc::Parked>) -> bool {
         let at = m.words[1];
         if m.info.label() != sys::FAULT_LABEL + sys::Fault::Page as u64 || !(mem::PEER_BASE..mem::PEER_END).contains(&at) {
             return false;
@@ -231,7 +237,12 @@ impl Child {
             };
         }
         let Ok(page) = Object::new(ObjectType::Frame, 12) else { return false };
-        if sys::fault_map(self.aspace, page.cap(), at as usize & !0xFFF, Rights(Rights::READ.0 | Rights::WRITE.0)).is_ok() {
+        let rights = Rights(Rights::READ.0 | Rights::WRITE.0);
+        let mapped = match parked {
+            Some(token) => token.fault_map(self.aspace, page.cap(), at as usize, rights),
+            None => sys::fault_map(self.aspace, page.cap(), at as usize, rights),
+        };
+        if mapped.is_ok() {
             self.zero_pages.push(page);
             return true;
         }

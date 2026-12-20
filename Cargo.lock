@@ -120,6 +120,7 @@ dependencies = [
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",
+ "silica-sdk",
  "silica-ui",
 ]
 

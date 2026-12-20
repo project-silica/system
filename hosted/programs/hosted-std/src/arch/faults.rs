@@ -53,6 +53,7 @@ extern "C" fn expects_none(_: *const Fault) -> usize {
 }
 
 /// What a thread has in some of its registers, and its stack and frame.
+#[cfg(target_arch = "x86_64")]
 #[derive(Debug, PartialEq, Eq)]
 struct Kept {
     recovered: bool,
@@ -63,8 +64,9 @@ struct Kept {
 }
 
 /// Runs `$fault`, an instruction that faults, with `$address` in `rdi`.
+#[cfg(target_arch = "x86_64")]
 macro_rules! faulting {
-    ($fault:literal, $address:expr) => {{
+    ($fault:literal, $arm:literal, $address:expr) => {{
         let (recovered, r12, r13, flags): (u64, u64, u64, u64);
         let (sp, fp): (usize, usize);
         let of = [1u64, 2, 3, 4].map(|i| i * 0x0101_0101_0101_0101);
@@ -110,6 +112,52 @@ macro_rules! faulting {
     }};
 }
 
+#[cfg(target_arch = "aarch64")]
+macro_rules! faulting {
+    ($amd64:literal, $fault:literal, $address:expr) => {{
+        let (sp, fp, flags, recovered, x12, x13): (usize, usize, u64, u64, u64, u64);
+        let original = [0x1234_5678_90ab_cdefu64, 0xfedc_ba09_8765_4321];
+        let mut vector = [0u64; 2];
+        // SAFETY: both labels and the register snapshot live in this block.
+        // The handler resumes at label 3 without touching the saved registers.
+        unsafe {
+            asm!(
+                "adr x9, 2f",
+                "str x9, [{faults_at}]",
+                "adr x9, 3f",
+                "str x9, [{goes_on_at}]",
+                "mov x12, #0x1212",
+                "mov x13, #0x1313",
+                "ldr q7, [{original}]",
+                "mov {recovered}, #1",
+                "mov {sp}, sp",
+                "mov {fp}, x29",
+                "cmp x12, x12",
+                concat!("2: ", $fault),
+                "mov {recovered}, #0",
+                "3:",
+                "mrs {flags}, nzcv",
+                "str q7, [{vector}]",
+                faults_at = in(reg) FAULTS_AT.as_ptr(),
+                goes_on_at = in(reg) GOES_ON_AT.as_ptr(),
+                original = in(reg) original.as_ptr(),
+                vector = in(reg) vector.as_mut_ptr(),
+                recovered = out(reg) recovered,
+                sp = out(reg) sp,
+                fp = out(reg) fp,
+                flags = out(reg) flags,
+                in("x0") $address,
+                out("x9") _,
+                out("x12") x12,
+                out("x13") x13,
+                out("v7") _,
+            );
+        }
+        let kept = recovered == 1 && x12 == 0x1212 && x13 == 0x1313 && flags >> 28 == 6 && vector == original;
+        (kept, sp, fp)
+    }};
+}
+
 fn told() -> [usize; 5] {
     [0, 1, 2, 3, 4].map(|i| TOLD[i].load(Ordering::Relaxed))
 }
@@ -121,7 +169,7 @@ pub fn expected() -> Result<(), &'static str> {
         return Err("no handler can be set");
     }
     for _ in 0..1000 {
-        let (kept, sp, fp) = faulting!("mov al, [rdi]", NOWHERE);
+        let (kept, sp, fp) = faulting!("mov al, [rdi]", "ldrb w9, [x0]", NOWHERE);
         if !kept {
             return Err("a thread went on with other registers than it had");
         }
@@ -129,8 +177,11 @@ pub fn expected() -> Result<(), &'static str> {
             return Err("the handler was told something else than what happened");
         }
     }
-    let (kept, sp, fp) = faulting!("ud2", NOWHERE);
-    let [ip, at_sp, at_fp, _, kind] = told();
+    let (kept, sp, fp) = faulting!("ud2", "udf #0", NOWHERE);
+    let [ip, at_sp, at_fp, address, kind] = told();
+    if address != 0 {
+        return Err("undefined instruction disclosed a stale fault address");
+    }
     if !kept || [ip, at_sp, at_fp, kind] != [FAULTS_AT.load(Ordering::Relaxed), sp, fp, INSTRUCTION as usize] {
         return Err("a refused instruction was not answered as a page fault is");
     }
@@ -141,7 +192,7 @@ pub fn expected() -> Result<(), &'static str> {
     let other = std::thread::spawn(|| {
         // SAFETY: as above.
         let set = unsafe { silica_fault_handle(Some(expects_one)) } == 0;
-        set && faulting!("mov al, [rdi]", NOWHERE).0
+        set && faulting!("mov al, [rdi]", "ldrb w9, [x0]", NOWHERE).0
     });
     if !other.join().unwrap_or(false) {
         return Err("a thread made by one with a handler cannot have its own");
@@ -167,8 +218,14 @@ pub fn none() -> bool {
 /// What `mode` asks for: a fault that whoever started the program is to see.
 pub fn unexpected(mode: &str) {
     let touch = || {
-        // SAFETY: none is claimed: the program ends here.
-        unsafe { (NOWHERE as *const u8).read_volatile() };
+        // SAFETY: the child deliberately faults on a single load. No Rust
+        // pointer has to be valid for a read from the unmapped page.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            asm!("mov al, [{}]", in(reg) NOWHERE, out("al") _, options(nostack));
+            #[cfg(target_arch = "aarch64")]
+            asm!("ldrb wzr, [{}]", in(reg) NOWHERE, options(nostack));
+        }
     };
     // SAFETY: handlers that keep to their contract.
     unsafe {
@@ -179,7 +236,10 @@ pub fn unexpected(mode: &str) {
             }
             "breakpoint" => {
                 silica_fault_handle(Some(expects_none));
+                #[cfg(target_arch = "x86_64")]
                 asm!("int3");
+                #[cfg(target_arch = "aarch64")]
+                asm!("brk #0x51");
             }
             // Of a thread that has no handler, made by one that has.
             _ => {

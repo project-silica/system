@@ -3,7 +3,7 @@
 //!
 //! Two kinds of program use it:
 //! - Rust programs that use `std`, built for a target whose `os` is
-//!   `hermit` (os/targets: `x86_64-silica-hosted.json`). Rust's std is the
+//!   `hermit` (os/targets: `amd64-silica-hosted.json`). Rust's std is the
 //!   toolchain's own, unmodified: its Hermit platform layer calls the
 //!   `sys_*` functions here (the `hermit-abi` crate's names and types), and
 //!   std's `fs`, `io`, `thread`, `sync`, `time` and `env` work.

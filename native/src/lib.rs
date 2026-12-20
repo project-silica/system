@@ -1,7 +1,7 @@
 //! Safe Rust `std` bridge over Silica's native `mlibc` capability, IPC,
 //! shared-frame, and child-process ABI (`__silica_sys_native_*`).
 //!
-//! Enables `x86_64-unknown-silica` Rust `std` programs (`media-decoder`,
+//! Enables `amd64-projectsilica-silica` Rust `std` programs (`media-decoder`,
 //! `servo`, etc.) to call and serve generated `silica-protocols` IDL interfaces,
 //! allocate/lend/map `Frame` memory, wait on `Notification`s, and spawn
 //! isolated child processes via `silica_proc::spawn` while sharing the single

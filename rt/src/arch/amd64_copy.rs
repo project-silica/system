@@ -1,6 +1,6 @@
 //! `memcpy` and `memmove` for every program, through 32-byte vector
-//! registers (every Silica x86_64 processor has AVX2: the user target is
-//! x86-64-v3).
+//! registers (every Silica amd64 processor has AVX2: the user target is
+//! AMD64 v3).
 //!
 //! The ones `compiler_builtins` gives are `rep movsb` forward, and
 //! backward `std; rep movsb; ...; cld`. Measured on the benchmark host

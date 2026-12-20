@@ -496,7 +496,7 @@ impl Manager {
             grants.push(Grant::lend(sys::Cap(SLOT_INFO), Rights::READ));
             grants.push(Grant::lend(sys::Cap(SLOT_DEVICES), Rights::ALL));
             grants.push(Grant::lend(sys::Cap(SLOT_IRQS), Rights::ALL));
-            // The I/O ports, on a machine that has them (x86_64).
+            // The I/O ports, on a machine that has them (amd64).
             let has_ports = matches!(sys::inspect_slot(sys::Cap(libsys::root::SLOT_CAPSPACE), self.root.ports.0), Ok(Some(_)));
             grants.push(if has_ports { Grant::lend(self.root.ports, Rights::ALL) } else { Grant::none() });
             // What it signals when the watchdog's driver changes: the

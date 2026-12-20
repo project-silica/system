@@ -289,26 +289,22 @@ fn upfront_record_check_prevents_partial_split() {
 }
 
 #[test]
-fn leased_sources_coalesce_and_return_while_boot_source_stays() {
+fn independent_sources_coalesce_without_crossing_ownership_boundaries() {
     let mut k = Kernel::default();
     let mut b = Blocks::new();
     let boot = k.source(0, 16);
     assert!(b.add_source(&mut k, boot, 16));
-    // Exhaust boot source first, then lease a dynamic source and split it.
     let a = b.alloc(&mut k, 16).unwrap();
-    let lease = k.source(1 << 20, 16);
-    assert!(b.add_leased_source(&mut k, lease, 16));
+    let second = k.source(1 << 16, 16);
+    assert!(b.add_source(&mut k, second, 16));
     let c1 = b.alloc(&mut k, 15).unwrap();
     let c2 = b.alloc(&mut k, 15).unwrap();
-    assert_eq!(b.take_free_leased(), None, "busy leased source must not be detached");
     assert!(b.free(&mut k, c1));
-    assert_eq!(b.take_free_leased(), None, "partially free leased source must not be detached");
-    assert!(b.free(&mut k, c2));
-    // Once all children of the leased source are freed and coalesced, it detaches cleanly.
-    assert_eq!(b.take_free_leased(), Some((lease, 16)));
-    assert_eq!(b.take_free_leased(), None);
-    // Boot source is never detached as a lease even when completely free.
     assert!(b.free(&mut k, a));
-    assert_eq!(b.take_free_leased(), None);
-    assert_eq!(b.available(), 1 << 16);
+    assert_eq!(b.available(), (1 << 16) + (1 << 15));
+    assert!(b.free(&mut k, c2));
+    assert_eq!(b.available(), 1 << 17);
+    assert_eq!(b.alloc(&mut k, 17), Err(Error::NoMemory));
+    assert_eq!(b.alloc(&mut k, 16), Ok(second));
+    assert_eq!(b.alloc(&mut k, 16), Ok(boot));
 }

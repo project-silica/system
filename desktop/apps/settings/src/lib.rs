@@ -322,7 +322,7 @@ impl Default for SystemSnapshot {
             mem_held_bytes: 0,
             session_user: String::from("silica"),
             compositor_restarts: 0,
-            os_version: String::from("Silica OS (x86_64)"),
+            os_version: alloc::format!("Silica OS ({})", silica_rt::ARCH),
         }
     }
 }
@@ -3283,7 +3283,7 @@ mod tests {
                 mem_held_bytes: 96 << 20,
                 session_user: String::from("operator"),
                 compositor_restarts: 0,
-                os_version: String::from("Silica OS (x86_64)"),
+                os_version: alloc::format!("Silica OS ({})", silica_rt::ARCH),
             },
         }
     }

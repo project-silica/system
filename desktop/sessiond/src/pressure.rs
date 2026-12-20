@@ -87,12 +87,13 @@ impl<N, U> PressureLedger<N, U> {
         if self.subscribers.len() >= MAX_SUBSCRIBERS {
             return Err(Error::NoRoom);
         }
+        self.subscribers.try_reserve(1).map_err(|_| Error::NoMemory)?;
         self.subscribers.push(note);
         Ok(())
     }
 
     /// Record a newly allocated revocable lease after validating caller bounds.
-    pub fn validate_lease_request(&self, caller: u64, bits: u8) -> Result<(), Error> {
+    pub fn validate_lease_request(&mut self, caller: u64, bits: u8) -> Result<(), Error> {
         if !(MIN_LEASE_BITS..=MAX_LEASE_BITS).contains(&bits) {
             return Err(Error::Invalid);
         }
@@ -103,7 +104,7 @@ impl<N, U> PressureLedger<N, U> {
         if caller_count >= MAX_LEASES_PER_CALLER {
             return Err(Error::NoRoom);
         }
-        Ok(())
+        self.leases.try_reserve(1).map_err(|_| Error::NoMemory)
     }
 
     pub fn insert_lease(&mut self, caller: u64, bits: u8, reclaim_note: N, untyped: U) -> u64 {
@@ -121,17 +122,16 @@ impl<N, U> PressureLedger<N, U> {
     }
 
     /// Remove all leases owned by `caller` (e.g. on app exit).
-    pub fn drop_caller_leases(&mut self, caller: u64) -> Vec<LeaseEntry<N, U>> {
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < self.leases.len() {
-            if self.leases[i].caller == caller {
-                out.push(self.leases.remove(i));
-            } else {
-                i += 1;
-            }
+    pub fn drop_caller_leases(&mut self, caller: u64) {
+        self.leases.retain(|l| l.caller != caller);
+    }
+
+    /// Only an acquire can append a record during one dispatch. IPC drops
+    /// an undeliverable child before returning to the event loop.
+    pub fn finish_reply(&mut self, before: usize, outstanding: impl FnOnce(&U) -> bool) {
+        if self.leases.len() > before && self.leases.last().is_some_and(|l| !outstanding(&l.untyped)) {
+            self.leases.pop();
         }
-        out
     }
 
     /// Update the explicit floor and notify subscribers/reclaim notes if level
@@ -161,6 +161,11 @@ impl<N, U> PressureLedger<N, U> {
     /// capability can be revoked and returned to the pool.
     pub fn pop_oldest_lease(&mut self) -> Option<LeaseEntry<N, U>> {
         if self.leases.is_empty() { None } else { Some(self.leases.remove(0)) }
+    }
+
+    /// Recheck headroom at dispatch boundaries only while clients care.
+    pub fn active(&self) -> bool {
+        !self.leases.is_empty() || !self.subscribers.is_empty()
     }
 
     pub fn lease_count(&self) -> usize {
@@ -231,6 +236,28 @@ mod tests {
         let mut rc = CapList::new();
         let rn = pressure::dispatch_scoped(&mut srv, Caller(pressure::scope::LEASE), &req[..n], caps, &mut rep, &mut rc);
         assert_eq!(Header::decode(&rep[..rn]).unwrap().status, Status::PermissionDenied);
+    }
+
+    #[test]
+    fn failed_reply_and_exit_recover_capacity_without_touching_other_callers() {
+        let mut ledger = PressureLedger::new();
+        ledger.validate_lease_request(1, 16).unwrap();
+        let other = ledger.insert_lease(1, 16, (), 10);
+        for _ in 0..MAX_LEASES_PER_CALLER {
+            let before = ledger.lease_count();
+            ledger.validate_lease_request(2, 16).unwrap();
+            ledger.insert_lease(2, 16, (), 11);
+            ledger.finish_reply(before, |root| *root != 11);
+            assert_eq!(ledger.lease_count(), before);
+            ledger.validate_lease_request(2, 16).unwrap();
+            ledger.insert_lease(2, 16, (), 12);
+            ledger.finish_reply(before, |root| *root == 12);
+        }
+        assert_eq!(ledger.validate_lease_request(2, 16), Err(Error::NoRoom));
+        ledger.drop_caller_leases(2);
+        assert_eq!(ledger.lease_count(), 1);
+        assert_eq!(ledger.release_lease(1, other).unwrap().untyped, 10);
+        assert!(!ledger.active());
     }
 
     #[test]

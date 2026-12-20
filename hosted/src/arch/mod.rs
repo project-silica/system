@@ -11,7 +11,7 @@ pub fn tls_place(base: usize, mem: usize, tls_align: usize, _align: usize) -> (u
     (base + size, base)
 }
 
-/// See the x86_64 one.
+/// See the amd64 one.
 #[cfg(target_arch = "aarch64")]
 pub fn tls_place(base: usize, _mem: usize, tls_align: usize, align: usize) -> (usize, usize) {
     // Variant I: the block's words below the thread pointer, then 16
