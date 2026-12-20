@@ -3,12 +3,15 @@
 //! collected by the image build. One service per line:
 //!
 //! ```text
-//! <name> [program=<binary>] [memory=<bits>] [provides=<protocol>]
+//! <name> [program=<binary>] [memory=<bits>] [prefer_contiguous] [provides=<protocol>]
 //!        [needs=<protocol>,<protocol>...] [machine] [start=boot|check:<check>]
 //!        [restart=always|never] [seed] [keeps] [ends] [sets_time] [secrets] [key] [up] [files=<name>,...]
 //!        [logs=<n>] [controls=<service>,...|*] [owners=<protocol>,...]
 //! ```
 //!
+//! - `prefer_contiguous`: try to back the declared budget with one Untyped
+//!   so a single frame can use half of it. Fragmented memory is still
+//!   accepted. This changes neither the charge nor the grants.
 //! - `provides`: the protocol it serves; the service manager makes its
 //!   endpoint and keeps it across restarts, so a client's capability to it
 //!   outlives the service's instances. It is the service's first grant.
@@ -154,6 +157,7 @@ pub struct Service {
     pub name: &'static str,
     pub program: &'static str,
     pub memory: u8,
+    pub prefer_contiguous: bool,
     pub provides: Option<&'static str>,
     pub needs: Vec<&'static str>,
     /// For each need, the scopes its capability carries (`silica_protocols::scope`).
@@ -212,6 +216,7 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
             name,
             program: name,
             memory: 22,
+            prefer_contiguous: false,
             provides: None,
             needs: Vec::new(),
             scopes: Vec::new(),
@@ -268,6 +273,7 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
                         s.owner_scopes.push(scopes);
                     }
                 }
+                ("prefer_contiguous", "") => s.prefer_contiguous = true,
                 ("machine", "") => s.machine = true,
                 ("seed", "") => s.seed = true,
                 ("keeps", "") => s.keeps = true,
@@ -459,6 +465,16 @@ pub fn order(services: &[Service]) -> Result<Vec<usize>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contiguous_preference_is_explicit_and_does_not_enlarge_the_budget() {
+        let services =
+            parse("net provides=silica.net.Tcp\na needs=silica.net.Tcp:listen=22 memory=24\nb memory=24 prefer_contiguous\n").unwrap();
+        assert!(!services[1].prefer_contiguous);
+        assert!(services[2].prefer_contiguous);
+        assert_eq!(services[1].memory, services[2].memory);
+        assert!(parse("b prefer_contiguous=32\n").is_err());
+    }
 
     /// Services as the image's declarations give them: a console with the
     /// shell's authority, a web server, the network stack, the device

@@ -663,6 +663,7 @@ impl Manager {
             aspace_bits,
             stack_bits: 18,
             isolated: s.secrets,
+            contiguous: s.prefer_contiguous,
             // A program that provides a protocol, or that an update
             // installed, says when it serves, by a signal on bit 1 + i of the
             // notification this program listens on beside its endpoint (bit 0
