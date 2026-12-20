@@ -258,22 +258,35 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     Ok(())
 }
 
-/// What the kernel is to say of `hosted-std` started with `fault=<.0>`: the
-/// kind of fault, and its address (for the breakpoint, which the processor
-/// refuses a program, the exception's number).
-const FAULTS: [(&str, sys::Fault, u64); 3] =
-    [("declined", sys::Fault::Page, 0x1_2340), ("inherited", sys::Fault::Page, 0x1_2340), ("breakpoint", sys::Fault::Exception, 13)];
+/// Expected fault kind and word 1. On Arm the breakpoint's immediate
+/// belongs to the syndrome in word 2, and word 1 must be clear.
+#[cfg(target_arch = "x86_64")]
+const BREAKPOINT: u64 = 13;
+#[cfg(target_arch = "aarch64")]
+const BREAKPOINT: u64 = 0;
+const FAULTS: [(&str, sys::Fault, u64); 3] = [
+    ("declined", sys::Fault::Page, 0x1_2340),
+    ("inherited", sys::Fault::Page, 0x1_2340),
+    ("breakpoint", sys::Fault::Exception, BREAKPOINT),
+];
 
-/// Start `hosted-std` so that it makes the fault `(name, kind, address)`,
-/// which is for this program to hear of, whatever handler it set.
+/// Start a child whose fault must reach its parent despite any handler.
 fn faults(parent: &Parent, (name, kind, address): (&str, sys::Fault, u64), id: u64) -> Result<(), String> {
     let image = image(IMAGES[0].1)?;
     let options = format!("fault={name}");
     let prog = Program { mem_bits: 24, options: options.as_bytes(), aspace_bits: 17, ..Program::new(&image, id) };
     let child = spawn(parent, &prog).map_err(|e| format!("fault={name} did not start: {e:?}"))?;
     let told = sys::recv(parent.exit, Wait::Until(silica_rt::clock().now() + LIMIT_NS));
+    let aarch64_bp = cfg!(target_arch = "aarch64") && name == "breakpoint";
     let result = match told {
-        Ok(m) if m.badge == id | FAULT_BADGE && m.info.label() == sys::FAULT_LABEL + kind as u64 && m.words[1] == address => Ok(()),
+        Ok(m)
+            if m.badge == id | FAULT_BADGE
+                && m.info.label() == sys::FAULT_LABEL + kind as u64
+                && m.words[1] == address
+                && (!aarch64_bp || m.words[2] == 0xf200_0051) =>
+        {
+            Ok(())
+        }
         Ok(m) => Err(format!("fault={name}: told {:#x} {:#x} of {:#x?}", m.badge, m.info.label(), m.words)),
         Err(e) => {
             where_stuck(name, &child);

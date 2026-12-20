@@ -1,8 +1,6 @@
 //! Architecture-specific JIT & raw POSIX VMA / Silica native FFI tests for `hosted-std`.
 
-#[cfg(target_arch = "x86_64")]
 mod children;
-#[cfg(target_arch = "x86_64")]
 mod faults;
 
 use std::os::fd::RawFd;
@@ -241,7 +239,6 @@ pub fn run_vma_jit_and_native_checks(check: fn(&str, bool), rw_file_fd: RawFd) {
 
 /// The program's faults: those it expects, and one that is whoever started
 /// it's to answer although the thread has a handler.
-#[cfg(target_arch = "x86_64")]
 pub fn run_fault_checks(check: fn(&str, bool)) {
     let expected = faults::expected();
     check(expected.err().unwrap_or("a fault a thread expects has it go on elsewhere, with its registers"), expected.is_ok());
@@ -267,26 +264,14 @@ pub fn run_fault_checks(check: fn(&str, bool)) {
 }
 
 /// Programs it starts itself.
-#[cfg(target_arch = "x86_64")]
 pub fn run_child_checks(check: fn(&str, bool)) {
     children::run_checks(check);
 }
 
 /// Take a fault nothing recovers, for whoever started the program to see.
-#[cfg(target_arch = "x86_64")]
 pub fn unexpected_fault(mode: &str) {
     faults::unexpected(mode);
 }
-
-// Both run x86-64 code: elsewhere there is nothing to check.
-#[cfg(not(target_arch = "x86_64"))]
-pub fn run_fault_checks(_: fn(&str, bool)) {}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn run_child_checks(_: fn(&str, bool)) {}
-
-#[cfg(not(target_arch = "x86_64"))]
-pub fn unexpected_fault(_: &str) {}
 
 /// Set (`Some`) or remove (`None`) a variable of the environment, while no
 /// other thread runs.
@@ -299,4 +284,19 @@ pub fn set_var(name: &str, value: Option<&str>) {
             None => std::env::remove_var(name),
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn check_features(check: fn(&str, bool)) {
+    unsafe extern "C" {
+        fn __silica_cpu_features(out: *mut u64);
+    }
+    let mut regs = [0u64; 4];
+    // SAFETY: silica/cpu.h writes exactly four words into the caller's buffer.
+    unsafe { __silica_cpu_features(regs.as_mut_ptr()) };
+    let lse = (regs[0] >> 20) & 15 >= 2;
+    let crc = (regs[0] >> 16) & 15 >= 1;
+    println!("hosted-std: kernel LSE={lse} CRC={crc}");
+    check("Rust LSE matches ProcessInfo", std::arch::is_aarch64_feature_detected!("lse") == lse);
+    check("Rust CRC matches ProcessInfo", std::arch::is_aarch64_feature_detected!("crc") == crc);
 }

@@ -75,8 +75,13 @@ fn start(image: &[u8], ends_on: u64) -> Result<u64, i32> {
 fn faults_at_once() -> Vec<u8> {
     const AT: u64 = 0x40_0000;
     const CODE: u64 = 64 + 56;
+    #[cfg(target_arch = "x86_64")]
+    let (machine, instruction): (u16, &[u8]) = (62, &[0x0f, 0x0b]); // ud2
+    #[cfg(target_arch = "aarch64")]
+    let (machine, instruction): (u16, &[u8]) = (183, &[0; 4]); // udf #0
+    let size = CODE + instruction.len() as u64;
     let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    for half in [2u16, 62] {
+    for half in [2u16, machine] {
         elf.extend(half.to_le_bytes());
     }
     elf.extend(1u32.to_le_bytes());
@@ -91,10 +96,10 @@ fn faults_at_once() -> Vec<u8> {
     for word in [1u32, 5] {
         elf.extend(word.to_le_bytes());
     }
-    for word in [0, AT, AT, CODE + 2, CODE + 2, 4096] {
+    for word in [0, AT, AT, size, size, 4096] {
         elf.extend(word.to_le_bytes());
     }
-    elf.extend([0x0f, 0x0b]);
+    elf.extend_from_slice(instruction);
     elf
 }
 
@@ -116,7 +121,12 @@ pub fn run_checks(check: fn(&str, bool)) {
     // function's own.
     unsafe {
         let heard = __silica_sys_native_raw_recv(ends_on, FOREVER, 0, &mut badge, &mut label, words.as_mut_ptr()) == 0;
+        const INSTRUCTION_FAULT: u64 = 0xFFFF_0000_0000 + 2;
         check("its fault is heard, as its own", heard && badge == ID | FAULT_BADGE);
+        check(
+            "the child's first instruction faults without disclosing an address",
+            label == INSTRUCTION_FAULT && words[0] == 0x40_0000 + 64 + 56 && words[1] == 0,
+        );
         check("it is destroyed", child.is_ok_and(|c| __silica_sys_native_proc_destroy(c) == 0));
         __silica_sys_native_obj_destroy(object);
     }
