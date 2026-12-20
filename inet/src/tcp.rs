@@ -305,6 +305,42 @@ pub fn reset_probe(local_port: u16, remote_port: u16, sent_to: u32, received_to:
     Header { src_port: local_port, dst_port: remote_port, seq: sent_to.wrapping_sub(1 << 30), ack: received_to, flags: ACK, window: 0 }
 }
 
+/// Recover one connection from a replaced stack's record. The two
+/// segments of a round can leave in separate transmit buffers, even on
+/// separate turns. Keep progress per peer so a full transmit queue never
+/// starts an already served peer's round again.
+#[derive(Default)]
+pub struct ResetRecovery {
+    probe_due: bool,
+    next: u64,
+}
+
+impl ResetRecovery {
+    /// Earliest time (ns) to send again, subject to link and buffer availability.
+    pub fn deadline(&self) -> u64 {
+        self.next
+    }
+
+    /// Call only with a transmit slot. A peer in SYN-SENT ignores a lone
+    /// ACK that acknowledges its SYN. It takes a reset with that ACK
+    /// (RFC 9293 3.10.7.3), regardless of whether our SYN-ACK was sent.
+    /// A synchronized peer may reject that reset, so follow it immediately
+    /// with [`reset_probe`]. Only a reset from the peer confirms it ended.
+    pub fn poll(&mut self, now: u64, local_port: u16, remote_port: u16, sent_to: u32, received_to: u32) -> Option<Header> {
+        if now < self.next {
+            return None;
+        }
+        if self.probe_due {
+            self.probe_due = false;
+            self.next = now.saturating_add(1_000_000_000);
+            Some(reset_probe(local_port, remote_port, sent_to, received_to))
+        } else {
+            self.probe_due = true;
+            Some(Header { src_port: local_port, dst_port: remote_port, seq: sent_to, ack: received_to, flags: RST | ACK, window: 0 })
+        }
+    }
+}
+
 /// What answers a segment that reaches no connection (RFC 9293 3.10.7.1):
 /// a reset that the sender will take as meant for it, or nothing to a
 /// reset.

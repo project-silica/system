@@ -867,7 +867,11 @@ impl Stack {
                 d = d.min(p.until);
             }
             if !self.resets.is_empty() && self.lease.is_some() && self.resets_until != 0 {
-                d = d.min(self.resets_next).min(self.resets_until);
+                d = d.min(self.resets_until);
+                // A transmit completion wakes us when a slot opens.
+                if self.free != 0 {
+                    d = d.min(self.resets_next);
+                }
             }
             if self.time.server(self.lease.as_ref()).is_some() && self.time.page.is_some() {
                 d = d.min(self.time.next);
@@ -1028,17 +1032,13 @@ impl Stack {
 
     /// Reset the connections the last stack had (`tcp::kept_connections`),
     /// once the lease is held and each first hop's Ethernet address known.
-    /// What the last stack wrote down (how far each side had sent) is not
-    /// what a peer expects when segments were in flight, and a reset at
-    /// another number is dropped without a word (RFC 5961): sent once at
-    /// that number, a session's peer waited for an answer that would never
-    /// come (the `remote` test, 2026-11-26). So each peer is asked
-    /// (`tcp::reset_probe`) once a second: while it holds the connection it
-    /// answers with the byte it expects, and the reset to that answer
-    /// (`Tcp::segment`, as to any segment no connection takes) ends it;
-    /// once it does not, it answers with a reset, and that connection is
-    /// done ([`Stack::reset_answered`]). A peer that answers nothing is a
-    /// network peer: given up on after `2 * RESOLVE_WAIT`.
+    /// A peer still waiting for its SYN-ACK needs a reset acknowledging
+    /// its SYN. One with data in flight may silently reject the recorded
+    /// sequence number. `ResetRecovery` follows the reset with a probe:
+    /// the peer answers with the byte it expects (and `Tcp::segment` then
+    /// resets it at that number), or confirms closure with a reset of its
+    /// own ([`Stack::reset_answered`]). Stop after `2 * RESOLVE_WAIT` if
+    /// the network peer never answers.
     fn send_resets(&mut self, now: u64) {
         let Some(l) = self.lease else { return };
         if self.resets.is_empty() {
@@ -1068,10 +1068,23 @@ impl Stack {
         }
         // Every peer whose next hop is known is asked; one whose hop is
         // not waits, its hop asked for (once while it is unanswered).
-        let mut asked_all = true;
+        let mut next = now.saturating_add(SECOND);
         let mut i = self.resets.len();
         while i > 0 {
             i -= 1;
+            if self.free == 0 {
+                next = now;
+                break;
+            }
+            let k = &self.resets[i];
+            if k.recovery.deadline() > now {
+                next = next.min(k.recovery.deadline());
+                continue;
+            }
+            if self.tcp.as_ref().is_some_and(|t| t.reused(l.address, k)) {
+                self.resets.swap_remove(i);
+                continue;
+            }
             let Some(h) = hop(self.resets[i].remote) else {
                 self.resets.swap_remove(i);
                 continue;
@@ -1082,21 +1095,18 @@ impl Stack {
                 }
                 continue;
             }
-            if self.free == 0 {
-                asked_all = false;
-                break;
+            let remote = self.resets[i].remote;
+            while self.free != 0 {
+                let k = &mut self.resets[i];
+                let Some(header) = k.recovery.poll(now, k.local_port, k.remote_port, k.sequence, k.acknowledges) else { break };
+                let mut seg = [0u8; 64];
+                if let Some(n) = silica_inet::tcp::build(&mut seg, l.address, remote, &header, &silica_inet::tcp::Options::default(), &[]) {
+                    self.send_ip(remote, ipv4::TCP, &seg[..n]);
+                }
             }
-            let k = &self.resets[i];
-            let header = silica_inet::tcp::reset_probe(k.local_port, k.remote_port, k.sequence, k.acknowledges);
-            let remote = k.remote;
-            let mut seg = [0u8; 64];
-            if let Some(n) = silica_inet::tcp::build(&mut seg, l.address, remote, &header, &silica_inet::tcp::Options::default(), &[]) {
-                self.send_ip(remote, ipv4::TCP, &seg[..n]);
-            }
+            next = next.min(self.resets[i].recovery.deadline());
         }
-        // Those not asked for want of a transmit buffer are asked on the
-        // next turn, the rest in a second.
-        self.resets_next = if asked_all { now + SECOND } else { now };
+        self.resets_next = next;
     }
 
     /// A segment `s` from `remote` that no connection took: if it is the

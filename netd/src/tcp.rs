@@ -51,7 +51,7 @@
 //! What it does not do yet: IPv6, more than one address, and sending from
 //! the program's memory in place (G14).
 
-use silica_inet::tcp::{ACK, Header, Options, RST, SYN, Segment};
+use silica_inet::tcp::{ACK, Header, Options, RST, ResetRecovery, SYN, Segment};
 use silica_inet::tcp_conn::{Buffers, Connection, Endpoints, Error as Failure, State};
 use silica_inet::{IpAddr, Ipv4, Ipv6};
 use silica_protocols::net::tcp::{self as proto, Endpoint, Error, Reason, SockAddr, TcpOptions};
@@ -330,6 +330,8 @@ pub struct Kept {
     pub local_port: u16,
     pub sequence: u32,
     pub acknowledges: u32,
+    /// Local progress only. The kept page's record stays 16 bytes.
+    pub recovery: ResetRecovery,
 }
 
 /// The connections an earlier stack recorded in `records`, taken out (the
@@ -343,7 +345,7 @@ pub fn kept_connections(records: &Mmio) -> Vec<Kept> {
 /// The connections `records` name, the records left as they are: those of
 /// the program before this one, in a page this one may only read (the
 /// service manager hands it over when a stack's program is replaced). Any
-/// bytes decode: each record is at most one reset, to an address a
+/// bytes decode: each record names at most one connection, to an address a
 /// connection can be with (not none, a group's or the broadcast address)
 /// and from and to a port that is one, which is no more than the program
 /// that wrote them could have sent itself.
@@ -357,7 +359,14 @@ pub fn left_connections(records: &Mmio) -> Vec<Kept> {
         if remote == Ipv4::UNSPECIFIED || remote == Ipv4::BROADCAST || remote.is_multicast() || remote_port == 0 || local_port == 0 {
             continue;
         }
-        kept.push(Kept { remote, remote_port, local_port, sequence: records.read32(at + 8), acknowledges: records.read32(at + 12) });
+        kept.push(Kept {
+            remote,
+            remote_port,
+            local_port,
+            sequence: records.read32(at + 8),
+            acknowledges: records.read32(at + 12),
+            recovery: ResetRecovery::default(),
+        });
     }
     kept
 }
@@ -556,6 +565,12 @@ impl Tcp {
         self.index.insert(key(&c.tcp.endpoints()), self.conns.len());
         self.conns.push(c);
         self.deadline_dirty.set(true);
+    }
+
+    /// Once the new stack has reused a tuple, stop sending on behalf of
+    /// the old connection, even if its peer never confirmed the reset.
+    pub fn reused(&self, local: Ipv4, kept: &Kept) -> bool {
+        self.index.contains_key(&key(&Endpoints::v4(local, kept.local_port, kept.remote, kept.remote_port)))
     }
 
     /// A record for a new connection `c`, if one is free (IPv4 non-loopback).
