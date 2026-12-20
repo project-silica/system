@@ -174,6 +174,8 @@ fn queue(mut input: Input) {
             _ => {}
         }
         assert!(q.submitted() < entries, "more submitted than the queue holds");
+        assert!(q.cq_head() < entries, "completion queue head out of bounds");
+        let _ = q.phase();
     }
 }
 
@@ -188,14 +190,27 @@ fn identify(mut input: Input) {
     for lpf in [PRP_LISTS_PER_4K_FRAME, PRP_LISTS_PER_16K_FRAME] {
         let frames = nvme::prp_frames_needed(slots, lpf);
         assert_eq!(nvme::prp_scaled_slots(slots, frames, lpf, min_slots), Some(slots));
+        let _ = nvme::prp_scaled_slots(slots, frames.saturating_sub(1), lpf, min_slots);
+        let _ = nvme::prp_scaled_slots(slots, 0, lpf, min_slots);
         let (f, off) = nvme::prp_slot_location((cap as u16) % slots, lpf).unwrap();
         assert!(f < frames);
         assert_eq!(off / PAGE as usize, (off + PRP_LIST_BYTES - 1) / PAGE as usize);
+        let _ = nvme::prp_slot_location(u16::MAX, 0);
     }
     let _ = nvme::shutdown_status(cap);
     let max_bytes = nvme::max_transfer_bytes((cap >> 16) as u8, MAX_TRANSFER);
     assert!(max_bytes > 0 && max_bytes <= MAX_TRANSFER);
     let _ = nvme::plan_prps(cap as u64, nn, (max_bytes >> 9) as u32, 9, PRP_LIST_BYTES);
+    let _ = nvme::plan_prps((cap as u64) << 12, nn & 0x3ff, (max_bytes >> 12).max(1) as u32, 12, PRP_LIST_BYTES);
+    let _ = nvme::plan_prps(cap as u64, 0, 0, 32, 0);
+    let _ = nvme::plan_prps(u64::MAX - 3, 1, 1, 9, PRP_LIST_BYTES);
+    let _ = nvme::plan_prps((cap as u64) & !3, 64, 64, 12, 8);
+    let _ = nvme::prp_frames_needed(slots, 0);
+    let _ = nvme::inflight_slots(cap as u16, nn as u16);
+    let _ = nvme::min_inflight_slots(cap as u16);
+    let tiny = Area::new(8);
+    let tm = tiny.mmio();
+    let _ = Queue::over(0, (cap & 3) as u16, tm, tm, tm, tm);
     let page = Area::new(4096);
     let m = page.mmio();
     for (i, b) in input.0.iter().take(4096).enumerate() {

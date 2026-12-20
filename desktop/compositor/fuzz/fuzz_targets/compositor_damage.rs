@@ -7,8 +7,7 @@
 #![no_main]
 
 use compositor::{
-    CompositorCore, DamageTracker, MAX_DAMAGE_RECTS, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, OwnedGrant, OwnedTelemetry, hid,
-    theme_to_wire, wire_to_theme,
+    CompositorCore, DamageTracker, MAX_DAMAGE_RECTS, MAX_OUTPUTS, MAX_SURFACES, OutputGeometry, hid, theme_to_wire, wire_to_theme,
 };
 use libfuzzer_sys::fuzz_target;
 use silica_protocols::ui::a11y::{Action as A11yAction, Role};
@@ -184,8 +183,10 @@ fn assert_damage_invariants(dt: &DamageTracker) {
 
 fn assert_locked_invariants(core: &CompositorCore) {
     if core.is_locked() {
-        assert!(!core.is_prism_open(), "Command Prism must stay closed while locked");
-        assert!(!core.is_cap_popover_open(), "Capability Shield popover must stay closed while locked");
+        // The shell owns Prism and the capability popover. The compositor
+        // owns shortcut delivery, popup surfaces and their accessibility.
+        assert!(!core.has_pending_hotkey(), "shell shortcut available while locked");
+        assert!(core.windows().iter().all(|w| w.role != SurfaceRole::Popup), "popup retained while locked");
         if let Some(fid) = core.focused_window_id() {
             let win = core.window(fid).expect("focused window must exist");
             assert_eq!(win.role, SurfaceRole::Login, "non-Login surface focused while locked");
@@ -396,27 +397,26 @@ fuzz_target!(|data: &[u8]| {
                 core.set_theme(kind);
             }
             9 => {
-                // Update telemetry & capability grants.
-                let n_grants = (cur.u8().unwrap_or(0) % 5) as usize;
-                let mut grants = Vec::with_capacity(n_grants);
-                for i in 0..n_grants {
-                    grants.push(OwnedGrant {
-                        grant_id: (i as u64) + 1,
-                        app_name: String::from(app_id_from_byte(i as u8)),
-                        scope_label: String::from("Home Vault (RW)"),
-                        revocable: i & 1 == 0,
-                    });
-                }
-                let tel = OwnedTelemetry {
-                    clock_hm: String::from("12:34"),
-                    date_short: String::from("DEC 10"),
-                    net_label: String::from("2.5G"),
-                    net_up: cur.u8().unwrap_or(0) & 1 != 0,
-                    audio_pct: u32::from(cur.u8().unwrap_or(65)) % 101,
-                    audio_muted: cur.u8().unwrap_or(0) & 1 != 0,
-                    active_grants: n_grants as u32,
+                // Update privacy indicators, accent, transparency preference, and keyboard layout.
+                let flags = cur.u8().unwrap_or(0);
+                core.set_privacy_indicators(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                core.set_reduce_transparency(flags & 8 != 0);
+                core.set_accent(cur.u8().unwrap_or(0) % 8);
+                let layout = match cur.u8().unwrap_or(0) % 4 {
+                    0 => "us",
+                    1 => "gb",
+                    2 => "de",
+                    _ => "fr",
                 };
-                core.set_telemetry(tel, grants);
+                core.set_keyboard_layout(layout);
+                let _ = core.take_hotkey();
+                if let Some(parent) = core.windows().last().map(|w| w.id) {
+                    let popup = core.create_popup_v2(parent, 0, 0, 1, 1, 64, 48, flags & 16 != 0, flags & 32 != 0);
+                    if core.is_locked() {
+                        assert!(popup.is_none(), "popup accepted while locked");
+                    }
+                }
+                assert_locked_invariants(&core);
             }
             10 => {
                 // Keyboard event storm + locked-mode keystroke isolation check.
@@ -521,7 +521,8 @@ fuzz_target!(|data: &[u8]| {
                 };
                 let act = action_from_byte(cur.u8().unwrap_or(0));
                 let _ = core.perform_a11y_action(target_id, act, now_ns);
-                let _ = core.take_shell_action();
+                let _ = core.take_hotkey();
+                let _ = core.take_windows_changed();
                 assert_locked_invariants(&core);
             }
             _ => {

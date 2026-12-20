@@ -64,13 +64,23 @@ fuzz_target!(|data: &[u8]| {
                 w: b.u16(),
                 h: b.u16(),
             },
-            2 => DstOp::CreatePopup {
-                parent_pick: b.next_u8().unwrap_or(0),
-                ax: b.i16(),
-                ay: b.i16(),
-                w: b.u16(),
-                h: b.u16(),
-            },
+            2 => {
+                let parent_pick = b.next_u8().unwrap_or(0);
+                let ax = b.i16();
+                let ay = b.i16();
+                let w = b.u16();
+                let h = b.u16();
+                let flags = b.next_u8().unwrap_or(0);
+                DstOp::CreatePopup {
+                    parent_pick,
+                    ax,
+                    ay,
+                    w,
+                    h,
+                    grab: (flags & 1) == 0,
+                    activate: (flags & 2) == 0,
+                }
+            }
             3 => DstOp::AckConfigure {
                 win_pick: b.next_u8().unwrap_or(0),
                 serial_mode: b.next_u8().unwrap_or(0) % 4,

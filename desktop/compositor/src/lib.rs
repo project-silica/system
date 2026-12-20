@@ -832,7 +832,10 @@ impl CompositorCore {
         }
         self.locked = locked;
         self.held_key = None;
-        self.keyboard.pending_dead = None;
+        // Queued commands and partially entered chords belong to the
+        // previous input context. Preserve only the latched Caps Lock.
+        self.pending_hotkeys.clear();
+        self.keyboard = KeyboardState { caps_lock: self.keyboard.caps_lock, ..KeyboardState::default() };
         self.grab.clear();
         self.drag_offer = None;
         self.dropped_offer = None;
@@ -5411,6 +5414,30 @@ mod tests {
         assert_eq!(c.take_hotkey(), ShellHotkey::ToggleTheme);
         assert_eq!(c.take_hotkey(), ShellHotkey::AppSwitcher);
         assert_eq!(c.take_hotkey(), ShellHotkey::None);
+    }
+
+    #[test]
+    fn lock_transition_discards_queued_shell_commands() {
+        let mut c = test_core();
+        c.handle_key(hid::KEY_LSUPER, true, 1);
+        assert_eq!(c.handle_key(hid::KEY_LSUPER, false, 2), ShellHotkey::CommandPrism);
+        assert!(c.has_pending_hotkey());
+        c.set_locked(true);
+        assert_eq!(c.take_hotkey(), ShellHotkey::None);
+        c.set_locked(false);
+        assert_eq!(c.take_hotkey(), ShellHotkey::None);
+    }
+
+    #[test]
+    fn lock_transition_cannot_complete_a_shortcut_started_on_the_login_screen() {
+        let mut c = test_core();
+        c.set_locked(true);
+        c.handle_key(hid::KEY_LSUPER, true, 1);
+        c.set_locked(false);
+        assert_eq!(c.handle_key(hid::KEY_LSUPER, false, 2), ShellHotkey::None);
+        assert_eq!(c.take_hotkey(), ShellHotkey::None);
+        c.handle_key(hid::KEY_LSUPER, true, 3);
+        assert_eq!(c.handle_key(hid::KEY_LSUPER, false, 4), ShellHotkey::CommandPrism);
     }
 
     #[test]
