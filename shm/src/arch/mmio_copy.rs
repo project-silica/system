@@ -1,7 +1,7 @@
 //! Architecture-specific volatile byte copies for [`crate::mmio::Mmio`].
 //!
-//! Uses 256-bit aligned volatile loads/stores on `x86_64` with AVX2
-//! (`x86-64-v3` baseline), and 128-bit aligned volatile loads/stores
+//! Uses 256-bit aligned volatile loads/stores on `amd64` with AVX2
+//! (`AMD64 v3` baseline), and 128-bit aligned volatile loads/stores
 //! elsewhere, ensuring each byte is read/written exactly once.
 #![allow(unsafe_code)]
 

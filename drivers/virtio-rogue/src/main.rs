@@ -398,8 +398,8 @@ fn run(info: &ProcessInfo) -> Result<(), DeviceError> {
     // it can make the device send any message at all. First one in the old
     // format, naming a processor (0) and the vector this driver's own line
     // arrives at without remapping (0x30 + line, the kernel's numbering on
-    // x86). The kernel leaves the old format blocked; QEMU's IOMMU does not
-    // model that block and delivers it (hw/i386/intel_iommu.c), so this run
+    // amd64). The kernel leaves the old format blocked; QEMU's IOMMU does not
+    // model that block and delivers it (intel_iommu.c), so this run
     // says what happened and real hardware is where it is judged
     // (spec/COMPONENTS.md, M8). Then one naming remapping entry 9, an I/O
     // APIC line on this machine (the ACPI SCI, which the device manager

@@ -1363,7 +1363,7 @@ impl TerminalState {
                 self.scroll_offset = 0;
             }
             "uname" => {
-                self.push_line("Silica OS (x86_64, capability-microkernel)", LineKind::Normal);
+                self.push_line(&alloc::format!("Silica OS ({}, capability-microkernel)", silica_rt::ARCH), LineKind::Normal);
             }
             "uptime" => {
                 let secs = provider.uptime_secs();
@@ -2045,7 +2045,7 @@ mod tests {
         assert!(text.contains("status [--capabilities]"));
 
         assert_eq!(term.execute_line("uname", &mut prov), TerminalAction::Redraw);
-        assert!(all_scrollback_text(&term).contains("Silica OS (x86_64, capability-microkernel)"));
+        assert!(all_scrollback_text(&term).contains(&alloc::format!("Silica OS ({}, capability-microkernel)", silica_rt::ARCH)));
 
         assert_eq!(term.execute_line("uptime", &mut prov), TerminalAction::Redraw);
         assert!(all_scrollback_text(&term).contains("up 1d 01h 01m 01s"));

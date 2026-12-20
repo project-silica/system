@@ -114,7 +114,7 @@ macro_rules! faulting {
 
 #[cfg(target_arch = "aarch64")]
 macro_rules! faulting {
-    ($x86:literal, $fault:literal, $address:expr) => {{
+    ($amd64:literal, $fault:literal, $address:expr) => {{
         let (sp, fp, flags, recovered, x12, x13): (usize, usize, u64, u64, u64, u64);
         let original = [0x1234_5678_90ab_cdefu64, 0xfedc_ba09_8765_4321];
         let mut vector = [0u64; 2];

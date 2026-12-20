@@ -150,7 +150,7 @@ impl Mmio {
     /// Stream `len` bytes from `src[src_off..]` into write-combining device
     /// memory `self[dst..]` (such as a linear GOP framebuffer).
     ///
-    /// On `x86_64` with AVX2 (Silica's mandatory `x86-64-v3` baseline), aligns
+    /// On `amd64` with AVX2 (Silica's mandatory `AMD64 v3` baseline), aligns
     /// the destination to 32 bytes and streams 64 bytes/iteration with
     /// non-temporal stores (`vmovntdq`) followed by `sfence`, saturating
     /// PCIe/iGPU write-combining bandwidth without polluting CPU L1/L2 caches.
