@@ -179,6 +179,7 @@ dependencies = [
 name = "endhog"
 version = "0.0.0"
 dependencies = [
+ "silica-proc",
  "silica-rt",
 ]
 

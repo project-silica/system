@@ -1844,3 +1844,136 @@ mod placement {
         assert_eq!(dump.len(), off + 36 + 2 * sys::THREAD_REGS_WORDS * 8);
     }
 }
+
+/// Outcome of waiting for a service to end cleanly before a deadline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndOutcome {
+    /// Exited cleanly (exit status 0).
+    InOrder,
+    /// Exited with non-zero status or an unanswered fault.
+    Failed,
+    /// Did not exit before the deadline.
+    TimedOut,
+}
+
+/// Action taken on each received message while waiting for a service to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndStep {
+    /// Keep waiting (another service ended, a peer fault was answered, or an
+    /// unrelated message arrived).
+    Continue,
+    /// The target service exited cleanly.
+    InOrder,
+    /// The target service exited with non-zero status or an unanswered fault.
+    Failed,
+}
+
+/// Wait for a service to end until `deadline`, calling `recv(deadline)` for
+/// each message and `handle(msg)` to process it.
+///
+/// The kernel bounds blocking, but delivers an already queued message even
+/// at an expired deadline. Check before *each* receive. Once a message has
+/// been taken it must be handled, including a fault from a different child.
+pub fn wait_for_end<M, E>(
+    deadline: u64,
+    mut now: impl FnMut() -> u64,
+    mut recv: impl FnMut(u64) -> Result<M, E>,
+    mut handle: impl FnMut(M) -> EndStep,
+) -> EndOutcome {
+    while now() < deadline {
+        let Ok(m) = recv(deadline) else { break };
+        match handle(m) {
+            EndStep::Continue => {}
+            EndStep::InOrder => return EndOutcome::InOrder,
+            EndStep::Failed => return EndOutcome::Failed,
+        }
+    }
+    EndOutcome::TimedOut
+}
+
+#[cfg(test)]
+mod end_wait_tests {
+    use super::{EndOutcome, EndStep, wait_for_end};
+    use core::cell::Cell;
+
+    /// The kernel delivers an already-queued message on `recv(..., Wait::Until(deadline))`
+    /// even after `deadline` has passed. A hostile service that keeps faulting on peer
+    /// memory must not hold the shutdown wait past `deadline`.
+    #[test]
+    fn end_wait_stops_at_deadline_even_when_queued_faults_keep_arriving() {
+        const DEADLINE: u64 = 10;
+        const SAFETY_CAP: u64 = 100;
+        let clock = Cell::new(0u64);
+        let mut answered = 0u64;
+
+        let outcome = wait_for_end(
+            DEADLINE,
+            || clock.get(),
+            |_deadline| {
+                // Models `kernel-core`'s `recv`: a queued fault is delivered
+                // immediately without checking `deadline`. Cap iterations so
+                // the regression fails promptly instead of looping forever.
+                if clock.get() >= SAFETY_CAP {
+                    Err(())
+                } else {
+                    clock.set(clock.get() + 1);
+                    Ok(())
+                }
+            },
+            |()| {
+                answered += 1;
+                EndStep::Continue
+            },
+        );
+
+        assert_eq!(outcome, EndOutcome::TimedOut);
+        assert!(answered <= DEADLINE, "shutdown wait answered {answered} queued faults past deadline {DEADLINE} (clock={})", clock.get());
+    }
+
+    #[test]
+    fn end_wait_returns_in_order_when_exit_arrives_before_deadline() {
+        let clock = Cell::new(0u64);
+        let mut step = 0u64;
+        let outcome = wait_for_end(
+            10,
+            || clock.get(),
+            |_| {
+                clock.set(clock.get() + 1);
+                step += 1;
+                Ok::<u64, ()>(step)
+            },
+            |n| if n < 3 { EndStep::Continue } else { EndStep::InOrder },
+        );
+        assert_eq!(outcome, EndOutcome::InOrder);
+    }
+
+    #[test]
+    fn end_wait_never_takes_a_message_at_an_expired_deadline() {
+        for now in [10, 11] {
+            let outcome = wait_for_end(
+                10,
+                || now,
+                |_| -> Result<(), ()> { panic!("took another service's message after the deadline") },
+                |()| EndStep::InOrder,
+            );
+            assert_eq!(outcome, EndOutcome::TimedOut);
+        }
+    }
+
+    #[test]
+    fn end_wait_keeps_the_original_deadline_and_reports_a_failed_exit() {
+        let mut attempts = 0;
+        let outcome = wait_for_end(
+            10,
+            || 1,
+            |deadline| {
+                assert_eq!(deadline, 10);
+                attempts += 1;
+                Ok::<_, ()>(attempts)
+            },
+            |n| if n == 1 { EndStep::Continue } else { EndStep::Failed },
+        );
+        assert_eq!(outcome, EndOutcome::Failed);
+        assert_eq!(attempts, 2);
+    }
+}

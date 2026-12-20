@@ -23,6 +23,7 @@ test = false
 bench = false
 
 [dependencies]
+silica-proc = { workspace = true }
 silica-rt = { workspace = true }
 
 [lints]
