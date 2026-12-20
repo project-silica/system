@@ -399,16 +399,23 @@ fn run() -> Result<(), String> {
     // Optional GPU Vulkan + OpenGL ES 3.0+ E2E app harness (only present when
     // `SILICA_EXTRA_SYSPKGS` ships `silica-gpu` + `gpu-e2e` in a dedicated test image).
     if session.apps().is_ok_and(|r| r.apps.iter().any(|a| a.app_id == "gpu-e2e")) {
+        // Subscribe before launching. Launch returns after sessiond has
+        // recorded the running child, and status is authoritative even if
+        // the launch and exit notifications coalesce. The external VM
+        // watchdog bounds a hung app without racing a busy renderer here.
+        let changed = new_note()?;
+        session.watch_preferences(lend(changed.cap(), Rights::WRITE, 1)?).map_err(|e| format!("watch GPU app: {e:?}"))?;
         session.launch("gpu-e2e").map_err(|e| format!("session.launch(gpu-e2e): {e:?}"))?;
-        let mut saw_running = false;
-        for _ in 0..300 {
-            let running = session.status().is_ok_and(|rep| rep.status.apps.iter().any(|a| a.app_id == "gpu-e2e" && a.running));
-            if running {
-                saw_running = true;
-            } else if saw_running {
+        loop {
+            let report = session.status().map_err(|e| format!("GPU app status: {e:?}"))?;
+            let app = report.status.apps.iter().find(|a| a.app_id == "gpu-e2e").ok_or("GPU app disappeared")?;
+            if app.restarts != 0 {
+                return Err(format!("GPU app crashed (restarts={})", app.restarts));
+            }
+            if !app.running {
                 break;
             }
-            sleep_ns(&timer, 100 * MILLI);
+            sys::recv(changed.cap(), Wait::Forever).map_err(|e| format!("wait for GPU app: {e:?}"))?;
         }
         println!("TEST desktop.gpu_e2e PASS");
         return Ok(());
