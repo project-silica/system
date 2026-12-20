@@ -35,6 +35,8 @@
 
 extern crate alloc;
 
+mod arch;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -258,16 +260,11 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     Ok(())
 }
 
-/// Expected fault kind and word 1. On Arm the breakpoint's immediate
-/// belongs to the syndrome in word 2, and word 1 must be clear.
-#[cfg(target_arch = "x86_64")]
-const BREAKPOINT: u64 = 13;
-#[cfg(target_arch = "aarch64")]
-const BREAKPOINT: u64 = 0;
+/// Expected fault kind and word 1 of the fault message.
 const FAULTS: [(&str, sys::Fault, u64); 3] = [
     ("declined", sys::Fault::Page, 0x1_2340),
     ("inherited", sys::Fault::Page, 0x1_2340),
-    ("breakpoint", sys::Fault::Exception, BREAKPOINT),
+    ("breakpoint", sys::Fault::Exception, arch::BREAKPOINT),
 ];
 
 /// Start a child whose fault must reach its parent despite any handler.
@@ -277,13 +274,12 @@ fn faults(parent: &Parent, (name, kind, address): (&str, sys::Fault, u64), id: u
     let prog = Program { mem_bits: 24, options: options.as_bytes(), aspace_bits: 17, ..Program::new(&image, id) };
     let child = spawn(parent, &prog).map_err(|e| format!("fault={name} did not start: {e:?}"))?;
     let told = sys::recv(parent.exit, Wait::Until(silica_rt::clock().now() + LIMIT_NS));
-    let aarch64_bp = cfg!(target_arch = "aarch64") && name == "breakpoint";
     let result = match told {
         Ok(m)
             if m.badge == id | FAULT_BADGE
                 && m.info.label() == sys::FAULT_LABEL + kind as u64
                 && m.words[1] == address
-                && (!aarch64_bp || m.words[2] == 0xf200_0051) =>
+                && (kind != sys::Fault::Exception || arch::breakpoint_detail(m.words[2])) =>
         {
             Ok(())
         }

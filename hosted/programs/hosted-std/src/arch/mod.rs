@@ -286,6 +286,11 @@ pub fn set_var(name: &str, value: Option<&str>) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub fn check_features(check: fn(&str, bool)) {
+    check("Rust sees the x86-64-v3 baseline", std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("bmi2"));
+}
+
 #[cfg(target_arch = "aarch64")]
 pub fn check_features(check: fn(&str, bool)) {
     unsafe extern "C" {

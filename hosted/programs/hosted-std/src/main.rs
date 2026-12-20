@@ -401,7 +401,6 @@ fn main() {
         std::process::exit(2);
     }
     println!("hosted-std: started");
-    #[cfg(target_arch = "aarch64")]
     arch::check_features(check);
     check("its options are its environment", std::env::var("mode").as_deref() == Ok("std"));
     let argv: Vec<String> = std::env::args().collect();
