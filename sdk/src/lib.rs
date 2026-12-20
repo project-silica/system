@@ -74,6 +74,8 @@ pub mod grants;
 pub mod header;
 #[cfg(feature = "rt")]
 pub mod kit_app;
+#[cfg(feature = "rt")]
+pub mod lease;
 pub mod platform;
 pub mod surface;
 #[cfg(feature = "rt")]

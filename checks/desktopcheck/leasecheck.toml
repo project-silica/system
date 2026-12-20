@@ -1,0 +1,7 @@
+[app]
+id = "leasecheck"
+name = "Lease check"
+version = "0.1.0"
+bin = "bin/leasecheck"
+memory_bits = 23
+caps = ["system:pressure"]

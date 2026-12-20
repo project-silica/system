@@ -995,6 +995,16 @@ impl Parked {
         sys::parked(self.note).unwrap_or(false)
     }
 
+    /// Respond to a parked page fault using the kernel’s FAULT_MAP reply.
+    /// A failed mapping leaves the call pending, so Drop still cancels it.
+    pub fn fault_map(self, aspace: Cap, frame: Cap, at: usize, rights: sys::Rights) -> Result<(), Error> {
+        let address = (at as u64 & !0xfff) | u64::from(rights.0);
+        sys::answer(self.note, MsgInfo::new(0, 4), [sys::FAULT_MAP, aspace.0, frame.0, address])?;
+        free_park(self.index);
+        core::mem::forget(self);
+        Ok(())
+    }
+
     /// Answer with the reply message `reply` (as a generated reply type's
     /// `encode_message` writes it) and its capabilities.
     pub fn answer(self, reply: &[u8], mut caps: CapList<Handle>) {

@@ -15,7 +15,8 @@
 //! | `3` ([`SLOT_DNS`]) | `net:dns` | `silica.net.Dns:lookup` |
 //! | `4` ([`SLOT_TCP`]) | `net:tcp` | `silica.net.Tcp:connect` |
 //! | `5` ([`SLOT_BUNDLE`]) | `bundle:ro` | `silica.fs.Directory` (immutable bundle root, RO) |
-//! | `6 + i` ([`SLOT_FIRST_DIR`]) | `dir:<name>:r\|rw` | `silica.fs.Directory` (in declaration order) |
+//! | `21` ([`SLOT_PRESSURE`]) | `system:pressure` | `silica.system.Pressure` |
+//! | `23 + i` ([`SLOT_FIRST_DIR`]) | `dir:<name>:r\|rw` | `silica.fs.Directory` (in declaration order) |
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,8 +24,8 @@ use silica_idl_rt::{CallError, TransportError};
 use silica_pkg::app::{AppCap, AppManifest, MAX_CAPS};
 pub use silica_pkg::app::{
     SLOT_ACTIVATION, SLOT_AUDIO, SLOT_AUDIO_CAPTURE, SLOT_BUNDLE, SLOT_CAMERA, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS,
-    SLOT_FIRST_DIR, SLOT_FONTS, SLOT_GPU, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM,
-    SLOT_TCP, SLOT_VOLUMES,
+    SLOT_FIRST_DIR, SLOT_FONTS, SLOT_GPU, SLOT_HOME, SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_PRESSURE, SLOT_SESSION, SLOT_SLOTS,
+    SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
 use silica_protocols::audio::mixer;
 use silica_protocols::camera::device as camera_dev;
@@ -61,6 +62,7 @@ pub struct Grants {
     tcp: Option<Cap>,
     bundle: Option<Cap>,
     fonts: Option<Cap>,
+    pressure: Option<Cap>,
     certs: Option<Cap>,
     notify: Option<Cap>,
     picker: Option<Cap>,
@@ -106,6 +108,7 @@ impl Grants {
         .then_some(slot_cap(SLOT_TCP));
         let bundle = manifest.has_cap(&AppCap::BundleRo).then_some(slot_cap(SLOT_BUNDLE));
         let fonts = manifest.has_cap(&AppCap::Fonts).then_some(slot_cap(SLOT_FONTS));
+        let pressure = manifest.has_cap(&AppCap::Pressure).then_some(slot_cap(SLOT_PRESSURE));
         let certs = manifest.has_cap(&AppCap::Certs).then_some(slot_cap(SLOT_CERTS));
         let notify = manifest.has_cap(&AppCap::Notify).then_some(slot_cap(SLOT_NOTIFY));
         let picker = (manifest.has_cap(&AppCap::Picker) || manifest.has_cap(&AppCap::Screencast)).then_some(slot_cap(SLOT_PICKER));
@@ -114,7 +117,24 @@ impl Grants {
         for (i, (name, _write)) in manifest.dir_caps().enumerate() {
             dirs.push((String::from(name), Some(slot_cap(SLOT_FIRST_DIR + i as u64))));
         }
-        Self { compositor, session, audio, audio_capture, camera, gpu, dns, tcp, bundle, fonts, certs, notify, picker, activation, dirs }
+        Self {
+            compositor,
+            session,
+            audio,
+            audio_capture,
+            camera,
+            gpu,
+            dns,
+            tcp,
+            bundle,
+            fonts,
+            pressure,
+            certs,
+            notify,
+            picker,
+            activation,
+            dirs,
+        }
     }
 
     fn discover(max_dirs: usize, dir_names_opt: Option<&str>) -> Self {
@@ -132,6 +152,7 @@ impl Grants {
         let tcp = probe(SLOT_TCP);
         let bundle = probe(SLOT_BUNDLE);
         let fonts = probe(SLOT_FONTS);
+        let pressure = probe(SLOT_PRESSURE);
         let certs = probe(SLOT_CERTS);
         let notify = probe(SLOT_NOTIFY);
         let picker = probe(SLOT_PICKER);
@@ -162,7 +183,24 @@ impl Grants {
             }
         }
 
-        Self { compositor, session, audio, audio_capture, camera, gpu, dns, tcp, bundle, fonts, certs, notify, picker, activation, dirs }
+        Self {
+            compositor,
+            session,
+            audio,
+            audio_capture,
+            camera,
+            gpu,
+            dns,
+            tcp,
+            bundle,
+            fonts,
+            pressure,
+            certs,
+            notify,
+            picker,
+            activation,
+            dirs,
+        }
     }
 
     /// Capability slot for `silica.ui.Compositor:surface` (`ui`), if granted.
@@ -208,6 +246,11 @@ impl Grants {
     /// Capability slot for `bundle:ro` (immutable `pkgstore` bundle root `Directory`), if granted.
     pub const fn bundle(&self) -> Option<Cap> {
         self.bundle
+    }
+
+    /// The memory pressure broker for discardable caches.
+    pub fn pressure_client(&self) -> Option<crate::lease::Broker> {
+        self.pressure.map(|cap| crate::lease::Broker::from(Channel::new(cap)))
     }
 
     /// Capability slot for `fonts:ro` (read-only signed OS `silica-fonts` `Directory`), if granted.
@@ -364,7 +407,7 @@ id = "calc"
 name = "Calculator"
 version = "0.1.0"
 bin = "bin/calc"
-caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "fonts:ro", "certs:ro", "dir:history:rw", "dir:presets:r"]
+caps = ["ui", "system:pressure", "audio:play", "net:tcp", "bundle:ro", "fonts:ro", "certs:ro", "dir:history:rw", "dir:presets:r"]
 "#;
         let manifest = AppManifest::parse(toml).expect("valid manifest");
         let grants = Grants::from_manifest(&manifest);
@@ -376,6 +419,7 @@ caps = ["ui", "audio:play", "net:tcp", "bundle:ro", "fonts:ro", "certs:ro", "dir
         assert_eq!(grants.tcp(), Some(Cap(slots::FIRST_GRANT + SLOT_TCP)));
         assert_eq!(grants.bundle(), Some(Cap(slots::FIRST_GRANT + SLOT_BUNDLE)));
         assert_eq!(grants.fonts(), Some(Cap(slots::FIRST_GRANT + SLOT_FONTS)));
+        assert_eq!(grants.pressure, Some(Cap(slots::FIRST_GRANT + SLOT_PRESSURE)));
         assert_eq!(grants.certs(), Some(Cap(slots::FIRST_GRANT + SLOT_CERTS)));
         assert_eq!(grants.dir_count(), 2);
         assert_eq!(grants.dir(0), Some(Cap(slots::FIRST_GRANT + SLOT_FIRST_DIR)));

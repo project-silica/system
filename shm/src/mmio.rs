@@ -78,7 +78,7 @@ impl Mmio {
     /// The `len` bytes from `offset`, or `None` when they do not lie in
     /// this range: how an offset read from a device is taken.
     pub fn part(&self, offset: usize, len: usize) -> Option<Mmio> {
-        (offset.checked_add(len)? <= self.len).then_some(Mmio { base: self.base + offset, len })
+        (offset.checked_add(len)? <= self.len).then(|| Mmio { base: self.base + offset, len })
     }
 
     fn at(&self, offset: usize, width: usize) -> usize {

@@ -57,6 +57,21 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `checks/{hello,echo-server,echo-client,trial-server,trial-client}`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
 - `checks/{blkcheck,blkload,partcheck,netcheck,netload,netfault,tcphog,endhog,svcload,entropycheck,fscheck,fsbench,tpmcheck,volcheck,pkgcheck,remote-rogue}`, `hostedcheck`, `wasicheck`: storage, filesystem (`fs_*` benchmarks), network, fault-recovery, restart, sandbox, and adversarial workload tests.
 
+## Discardable application memory
+
+Applications declaring `system:pressure` can use `silica_sdk::Grants::pressure_client`
+and `silica_sdk::lease::Cache::acquire` for reproducible data. Keep the source
+of truth in ordinary memory. The cache copies bytes in and out, consumes reclaim
+notifications on access or `retained()`, and reports `Error::Reclaimed` when the
+contents are lost. Drop it to return the loan. Never feed a revocable capability
+to the heap, a thread stack, or page tables. Rebuild older mlibc clients that
+used automatic heap leases before granting them `system:pressure`.
+
+The broker reserves an independent parent one order larger than the loan.
+A 64 KiB loan consumes 128 KiB of provider memory before metadata. Admission
+requires normal remaining headroom. Pressure telemetry describes the session
+provider’s Untyped pool only.
+
 ## Local Checks
 
 ```sh

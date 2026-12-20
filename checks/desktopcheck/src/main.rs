@@ -70,6 +70,18 @@ type A11yClient = a11y::Client<Channel, Handle>;
 type SurfaceClient = surface::Client<Channel, Handle>;
 
 fn main(_info: &'static ProcessInfo) -> i64 {
+    if silica_rt::option("app_id") == Some("leasecheck") {
+        return match check_lease() {
+            Ok(()) => {
+                println!("TEST desktop.lease PASS");
+                0
+            }
+            Err(e) => {
+                println!("ERROR: leasecheck: {e}");
+                1
+            }
+        };
+    }
     match run() {
         Ok(()) => {
             println!("DESKTOPCHECK OK");
@@ -314,6 +326,59 @@ fn push_audio_frames(mem: &Mmio, wp: &mut u32, cap_frames: u32, fb: usize, want_
     }
 }
 
+fn check_lease() -> Result<(), String> {
+    use silica_protocols::system::pressure;
+    let mut broker = silica_sdk::Grants::current().pressure_client().ok_or("missing pressure grant")?;
+    let note = new_note()?;
+    let request = || Handle::mint(note.cap(), Rights::WRITE, 0);
+    if !matches!(broker.acquire_lease(15, request()), Err(CallError::Error(pressure::Error::Invalid))) {
+        return Err(String::from("invalid size was not rejected"));
+    }
+    // More releases than the per-caller limit. Reuse must include slot
+    // reclamation and revocation of objects made from the received Untyped.
+    for _ in 0..16 {
+        let grant = broker.acquire_lease(16, request()).map_err(|e| format!("lease: {e:?}"))?;
+        let cap = grant.untyped.cap();
+        let slot = silica_rt::ipc::free_slot().ok_or("missing child slot")?;
+        sys::retype(cap, ObjectType::Frame, 12, slots::SPACE, slot, 1).map_err(|e| format!("retype: {e:?}"))?;
+        let frame = Handle::new(Cap(slot));
+        let mapping = silica_rt::mem::Lent::map(frame.cap(), 12, Rights(Rights::READ.0 | Rights::WRITE.0))
+            .map_err(|e| format!("lease map: {e:?}"))?;
+        mapping.region().write_bytes(0, b"live");
+        broker.release_lease(grant.lease_id).map_err(|e| format!("release: {e:?}"))?;
+        // Force a real peer fault on an already mapped, revoked frame.
+        let mut bytes = [0xff; 4];
+        mapping.region().read_bytes(0, &mut bytes);
+        if bytes != [0; 4] {
+            return Err(String::from("revoked mapping exposed stale data"));
+        }
+        for index in [cap.0, frame.cap().0] {
+            if !matches!(sys::inspect_slot(slots::SPACE, index), Ok(None)) {
+                return Err(String::from("lease descendant survived release"));
+            }
+        }
+        if !matches!(broker.release_lease(grant.lease_id), Err(CallError::Error(pressure::Error::Invalid))) {
+            return Err(String::from("duplicate release accepted"));
+        }
+    }
+    for _ in 0..16 {
+        let reclaim = new_note()?;
+        let signal = lend(reclaim.cap(), Rights::WRITE, 1)?;
+        let mut cache = silica_sdk::lease::Cache::acquire_with_note(&mut broker, 16, reclaim).map_err(|e| format!("cache: {e:?}"))?;
+        let mut buf = [0; 4];
+        cache.write(65532, b"loan").map_err(|e| format!("write: {e:?}"))?;
+        cache.read(65532, &mut buf).map_err(|e| format!("read: {e:?}"))?;
+        if &buf != b"loan" || !matches!(cache.write(usize::MAX, b"x"), Err(silica_sdk::lease::Error::Bounds)) {
+            return Err(String::from("cache data or bounds"));
+        }
+        sys::signal(signal.cap()).map_err(|e| format!("signal: {e:?}"))?;
+        if !matches!(cache.read(65532, &mut buf), Err(silica_sdk::lease::Error::Reclaimed)) || buf != [0; 4] || cache.retained() {
+            return Err(String::from("cache survived reclaim"));
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let mut session = SessionClient::from(Channel::within(SESSION_CAP, RPC_LIMIT));
     let mut comp = CompositorClient::from(Channel::within(COMPOSITOR_CAP, RPC_LIMIT));
@@ -327,6 +392,9 @@ fn run() -> Result<(), String> {
     // -----------------------------------------------------------------------
     let displays = check_login(&mut session, &mut comp, &mut port, &timer)?;
     println!("TEST desktop.login PASS");
+    if session.apps().is_ok_and(|r| r.apps.iter().any(|a| a.app_id == "leasecheck")) {
+        session.launch("leasecheck").map_err(|e| format!("session.launch(leasecheck): {e:?}"))?;
+    }
 
     // Optional GPU Vulkan + OpenGL ES 3.0+ E2E app harness (only present when
     // `SILICA_EXTRA_SYSPKGS` ships `silica-gpu` + `gpu-e2e` in a dedicated test image).

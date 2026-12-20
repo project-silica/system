@@ -303,7 +303,7 @@ struct SessionService {
     /// Total Untyped memory observed at sessiond startup (for pressure headroom ratio).
     initial_mem_bytes: u64,
     /// Active memory-pressure subscribers and revocable Untyped leases.
-    pressure: PressureLedger<Handle, OwnedObject>,
+    pressure: PressureLedger<Handle, mem::UntypedLease>,
     /// Active power/battery/thermal watchers and CapNotice-bound wake-locks.
     power: PowerLedger<Handle, (Handle, Handle)>,
     /// Per-app notification interaction event ring watchers (`watch_events @7`).
@@ -457,12 +457,13 @@ impl SessionService {
     }
 
     fn poll_pressure(&mut self) {
-        let free = mem::available();
-        let total = self.initial_mem_bytes.max(free);
-        let lvl = self.pressure.poll(free, total, |h| sys::signal(h.cap()).is_ok());
-        if lvl == pressure_proto::Level::Critical {
-            // Reclaim oldest revocable Untyped lease when critically low on memory.
-            let _ = self.pressure.pop_oldest_lease();
+        loop {
+            let free = mem::available();
+            let total = self.initial_mem_bytes.max(free);
+            let lvl = self.pressure.poll(free, total, |h| sys::signal(h.cap()).is_ok());
+            if lvl != pressure_proto::Level::Critical || self.pressure.pop_oldest_lease().is_none() {
+                break;
+            }
             let _ = mem::trim();
         }
     }
@@ -1671,14 +1672,14 @@ impl SessionService {
         self.notify_pref_watchers();
     }
 
-    fn handle_child_report(&mut self, msg: &sys::Message) {
+    fn handle_child_report(&mut self, msg: &sys::Message, parked: Option<Parked>) {
         let child_id = msg.badge & !FAULT_BADGE;
         let Some(pos) = self.running.iter().position(|r| r.child_id == child_id) else {
             return;
         };
 
         let crashed = if msg.badge & FAULT_BADGE != 0 {
-            if self.running[pos].child.answer_peer_fault(msg) {
+            if self.running[pos].child.answer_peer_fault_parked(msg, parked) {
                 return;
             }
             let fault_app_id = self.running[pos].app_id.clone();
@@ -1699,7 +1700,7 @@ impl SessionService {
         let mut app = self.running.swap_remove(pos);
         let app_id = app.app_id.clone();
         self.loader_grants.remove(&app.child_id);
-        let _ = self.pressure.drop_caller_leases(app.child_id);
+        self.pressure.drop_caller_leases(app.child_id);
         self.drop_unused_libraries();
         self.picked_sessions.retain(|s| s.caller_child_id != app.child_id);
         self.cancel_queued_pickers_for(app.child_id, picker_proto::Error::Cancelled);
@@ -2722,7 +2723,6 @@ impl SessionService {
         }
         if bits & SIG_LOW_MEM != 0 {
             self.evict_unused_prepared();
-            self.poll_pressure();
         }
         if bits & SIG_WAKELOCK_GONE != 0
             && self.power.settle(|(holder, _)| sys::inspect_slot(slots::SPACE, holder.cap().0).ok().flatten().is_some())
@@ -3176,8 +3176,14 @@ impl pressure_proto::Server<Handle> for SessionService {
         }
         let caller_id = self.active_badge & CHILD_ID_MASK;
         self.pressure.validate_lease_request(caller_id, bits)?;
-        let obj = OwnedObject::new(ObjectType::Untyped, bits).map_err(|_| pressure_proto::Error::NoMemory)?;
-        let untyped = Handle::mint(obj.cap(), Rights::ALL, 0);
+        let (obj, untyped) = mem::UntypedLease::prepare(bits).map_err(|_| pressure_proto::Error::NoMemory)?;
+        // Account for the actual parent allocation and any CSpace growth.
+        // A new cache must leave enough headroom to avoid immediate reclaim.
+        let free = mem::available();
+        if self.pressure.effective_level(free, self.initial_mem_bytes.max(free)) != pressure_proto::Level::Normal {
+            drop(untyped);
+            return Err(pressure_proto::Error::NoMemory);
+        }
         let lease_id = self.pressure.insert_lease(caller_id, bits, reclaim_note, obj);
         Ok(pressure_proto::AcquireLeaseReply { lease_id, untyped })
     }
@@ -3321,6 +3327,9 @@ fn main(info: &'static ProcessInfo) -> i64 {
 
     let mut listener = Listener::new(ENDPOINT);
     loop {
+        if service.pressure.active() {
+            service.poll_pressure();
+        }
         let wait = service.next_wait();
         match listener.recv_listening_parked(slots::EVENTS, wait) {
             Ok((msg, parked)) => {
@@ -3330,8 +3339,7 @@ fn main(info: &'static ProcessInfo) -> i64 {
                 }
                 let badge = msg.badge;
                 if badge & FAULT_BADGE != 0 || (badge & (CLIENTS | BADGE_NOTIFY | BADGE_PICKER | BADGE_LOADER) == 0) {
-                    drop(parked);
-                    service.handle_child_report(&msg);
+                    service.handle_child_report(&msg, parked);
                 } else {
                     let caller = Caller::new(scope::of(badge));
                     if badge & CLIENTS != 0 {
@@ -3339,9 +3347,11 @@ fn main(info: &'static ProcessInfo) -> i64 {
                             service.answer_session_rpc(badge, caller, req, caps, reply, reply_caps)
                         });
                     } else if badge & BADGE_PRESSURE == BADGE_PRESSURE {
+                        let before = service.pressure.lease_count();
                         listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
                             service.answer_pressure_rpc(badge, caller, req, caps, reply, reply_caps)
                         });
+                        service.pressure.finish_reply(before, |root| root.outstanding().unwrap_or(true));
                     } else if badge & BADGE_POWER == BADGE_POWER {
                         listener.answer_or_park(&msg, parked, |req, caps, reply, reply_caps, _| {
                             service.answer_power_rpc(badge, caller, req, caps, reply, reply_caps)
