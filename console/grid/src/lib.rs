@@ -15,7 +15,7 @@ pub const CELL: (u32, u32) = (8, 16);
 /// take more memory than the console has.
 pub const MAX_SIDE: u32 = 16384;
 /// The most character cells a grid may hold: bounds the console's `Grid`
-/// and `Display` cell buffers (256 KiB each) within its 8 MiB budget even
+/// and `Display` cell buffers (256 KiB each) within its 4 MiB budget even
 /// if a display driver reports a huge mode.
 pub const MAX_CELLS: u32 = 65_536;
 

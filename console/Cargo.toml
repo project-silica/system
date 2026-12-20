@@ -10,7 +10,7 @@ publish.workspace = true
 [package.metadata.silica.service]
 provides = "silica.console.Terminal"
 needs = ["silica.device.Manager:input+display+port"]
-memory = 23
+memory = 22
 start = "boot"
 restart = "always"
 

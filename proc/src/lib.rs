@@ -142,8 +142,8 @@ impl Grant {
 /// ```
 #[derive(Debug)]
 pub struct Child {
-    /// The block the child's objects are made in (its tables, stack and
-    /// image), of `2^objects_bits` bytes: as small as they fit in.
+    /// The block holding the child's tables, stack and image. If the
+    /// budget is contiguous it also backs all the child's own Untypeds.
     objects: Cap,
     objects_bits: u8,
     /// The blocks of the rest of its budget, each given to it as two
@@ -468,6 +468,13 @@ pub struct Program<'a> {
     /// a child whose tables, stack and what it writes of its image fit in
     /// the last quarter: one of a shared image.
     pub more: bool,
+    /// Prefer one contiguous `2^mem_bits` revocation root so the child's
+    /// largest Untyped is `2^(mem_bits - 1)` (half its budget) rather than
+    /// `2^(mem_bits - 2)`. Use when the child must allocate a contiguous
+    /// half-budget object (such as a TCP buffer pool) while keeping large
+    /// contiguous blocks in the parent unfragmented for other services.
+    /// Falls back to [`budget`] when no contiguous `2^mem_bits` block is free.
+    pub contiguous: bool,
 }
 
 impl<'a> Program<'a> {
@@ -497,6 +504,7 @@ impl<'a> Program<'a> {
             prepared: None,
             interp: None,
             more: false,
+            contiguous: false,
         }
     }
 }
@@ -708,7 +716,21 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
         got[i] = s;
     }
     let give_back = |slots: &[u64]| slots.iter().for_each(|s| release_slot(*s));
-    let blocks = objects_bits(prog).and_then(|ob| Ok((ob, budget(mem_bits, ob)?)));
+    // When `prog.contiguous` is set, prefer one revocation root for the whole
+    // budget so the child receives a `2^(mem_bits - 1)` Untyped (e.g. an 8 MiB
+    // TCP pool inside a 16 MiB budget). Other services keep `budget()` so they
+    // consume smaller pieces first and preserve large contiguous blocks in the
+    // parent; fragmented parents still fall back to `budget()` transparently.
+    let blocks = objects_bits(prog).and_then(|ob| {
+        if prog.contiguous {
+            match mem::alloc(mem_bits) {
+                Ok(root) => return Ok((mem_bits, (root, Vec::new()))),
+                Err(Error::NoMemory) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok((ob, budget(mem_bits, ob)?))
+    });
     let (objects_bits, (objects, pieces)) = match blocks {
         Ok(blocks) => blocks,
         Err(e) => {
@@ -877,7 +899,13 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     let mark = core::cell::Cell::new(0u64);
     let carved = |bits: u8| mark.set(carve(mark.get(), bits));
     let storage = |ty: ObjectType, bits: u8| ty.storage_bits(bits.into()).map_err(SpawnError::Kernel);
-    // The quarter more first, the largest: at the block's start.
+    // A contiguous budget gives its first half directly to the child.
+    // Keep the other half for the objects and return any surplus below.
+    if c.pieces.is_empty() {
+        sys::retype(c.objects, ObjectType::Untyped, mem_bits - 1, p.space, own.0, 1)?;
+        carved(mem_bits - 1);
+    }
+    // If requested, carve a further quarter before the smaller objects.
     if prog.more {
         sys::retype(c.objects, ObjectType::Untyped, mem_bits - 2, p.space, tmp.0, 1)?;
         carved(mem_bits - 2);
@@ -903,6 +931,9 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             _ => sys::retype(c.objects, ObjectType::Frame, stack_bits, p.space, own2.0, 1)?,
         }
         carved(bits);
+    }
+    if c.pieces.is_empty() {
+        sys::cap_move(c.space, slots::UNTYPED.0, own)?;
     }
     if prog.more {
         sys::cap_move(c.space, slots::FIRST_GRANT + grants.len() as u64, tmp)?;
@@ -1136,7 +1167,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     if total_used_slots >= 1 << space_bits {
         return Err(SpawnError::TooMany);
     }
-    let own_bits = c.pieces.first().map_or(0, |&(_, bits)| bits - 1);
+    let own_bits = c.pieces.first().map_or(mem_bits - 1, |&(_, bits)| bits - 1);
     let info = ProcessInfo {
         magic: PROCESS_MAGIC,
         ipc_buffer: IPC_VADDR as u64,

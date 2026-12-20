@@ -77,7 +77,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     silica_rt::serving();
     let quit_allowed = silica_rt::option("quit") == Some("allowed");
     let mut conns: Vec<Conn> = Vec::new();
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; HEAD];
     // The body's bytes from any offset, as one slice: the pattern repeats
     // every 251 bytes. Sized for a full 32 KiB stream refill in one write.
     let pattern: Vec<u8> = (0..251 + 32768).map(|i| (i % 251) as u8).collect();
@@ -90,7 +90,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
                     progress = true;
                     conns.push(Conn {
                         s,
-                        input: Vec::new(),
+                        input: Vec::with_capacity(HEAD),
                         head: Vec::new(),
                         head_sent: 0,
                         body: 0,
@@ -153,7 +153,9 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         // Nothing moved: say what each connection waits for, then wait.
         let mut may_sleep = true;
         for c in conns.iter_mut() {
-            if !c.peer_done && !c.s.sleep_read() {
+            // While a response is blocked, only a writable stream can
+            // advance it. Unread pipeline data must not keep us spinning.
+            if !c.peer_done && !sending(c) && !c.s.sleep_read() {
                 may_sleep = false;
             }
             if sending(c) && !c.s.sleep_write() {
@@ -216,10 +218,12 @@ fn step(c: &mut Conn, buf: &mut [u8], pattern: &[u8], served: &mut u64, quit_all
         c.finished = true;
         progress = true;
     }
-    // Read, and answer the next whole request. Not past a head's length
-    // while an answer goes out: a pipelining client waits its turn.
-    if !c.peer_done && (!sending(c) || c.input.len() <= HEAD) {
-        match c.s.read(buf) {
+    // Leave later requests in the peer's bounded stream. Consume a
+    // complete buffered head before reading again, even after a FIN.
+    // After /quit, discard input until the peer closes.
+    if !c.peer_done && (c.finished || !more) {
+        let room = if c.finished { HEAD } else { HEAD - c.input.len() };
+        match c.s.read(&mut buf[..room]) {
             Ok(Read::Bytes(n)) => {
                 if !c.finished {
                     c.input.extend_from_slice(&buf[..n]);
@@ -237,15 +241,17 @@ fn step(c: &mut Conn, buf: &mut [u8], pattern: &[u8], served: &mut u64, quit_all
         return progress;
     }
     if let Some(end) = c.input.windows(4).position(|w| w == b"\r\n\r\n") {
-        let request: Vec<u8> = c.input.drain(..end + 4).collect();
-        answer(c, &request, quit_allowed);
+        let mut input = core::mem::take(&mut c.input);
+        answer(c, &input[..end + 4], quit_allowed);
+        input.drain(..end + 4);
+        c.input = input;
         *served += 1;
         // A line now and then: how far a test's load got (and when to act).
         if (*served).is_multiple_of(1000) {
             println!("httpd: {served} answers");
         }
         progress = true;
-    } else if c.input.len() > HEAD {
+    } else if c.input.len() == HEAD {
         // A head longer than any client sends: answered and closed.
         c.input.clear();
         respond(c, 431, 0, true);

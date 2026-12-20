@@ -10,7 +10,7 @@ publish.workspace = true
 [package.metadata.silica.service]
 controls = ["*", "devmgr"]
 needs = ["silica.console.Terminal", "silica.system.Manager:observe+control+update+power", "silica.device.Manager:list+control", "silica.log.Reader", "silica.block.Partitions:list+open", "silica.net.Tcp:observe", "silica.system.Slots:read+install"]
-memory = 22
+memory = 21
 start = "boot"
 restart = "always"
 
