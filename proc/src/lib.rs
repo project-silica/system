@@ -473,7 +473,7 @@ pub struct Program<'a> {
     /// `2^(mem_bits - 2)`. Use when the child must allocate a contiguous
     /// half-budget object (such as a TCP buffer pool) while keeping large
     /// contiguous blocks in the parent unfragmented for other services.
-    /// Falls back to [`budget`] when no contiguous `2^mem_bits` block is free.
+    /// Falls back to smaller pieces when no contiguous block is free.
     pub contiguous: bool,
 }
 
