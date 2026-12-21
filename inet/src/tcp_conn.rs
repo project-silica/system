@@ -327,6 +327,64 @@ fn before_eq(a: u32, b: u32) -> bool {
     !before(b, a)
 }
 
+/// The part of a released TIME-WAIT connection still needed if a new
+/// handshake on its tuple fails (RFC 9293 §3.6.1). No application state or
+/// data buffers survive. Keep it until the third leg of the new handshake,
+/// restoring it if the half-open connection is reset, evicted or times out.
+pub struct TimeWait {
+    ends: Endpoints,
+    sent: u32,
+    received: u32,
+    until: u64,
+    most: Option<u64>,
+    challenged: u64,
+    timestamps: bool,
+    ts_offset: u32,
+    ts_recent: u32,
+}
+
+/// An eligible SYN, bound to the tuple and sequence checks that admitted it.
+pub struct Reopen<'a> {
+    syn: &'a Segment<'a>,
+    previous: TimeWait,
+}
+
+impl Reopen<'_> {
+    /// Start a fresh passive open. Use new entropy in the forward half
+    /// of the sequence space, measured from the old FIN, including at
+    /// wraparound. The timestamp offset is independently randomized.
+    pub fn accept<S: AsRef<[u8]> + AsMut<[u8]>>(
+        self,
+        random: u32,
+        ts_offset: u32,
+        mtu: u16,
+        buffers: Buffers<S>,
+    ) -> (Connection<S>, TimeWait) {
+        let previous = self.previous;
+        let iss = previous.sent.wrapping_add(random % 0x7fff_ffff);
+        let mut c = Connection::accept(previous.ends, self.syn, iss, ts_offset, mtu, buffers);
+        c.answered_invalid_at = Some(previous.challenged);
+        (c, previous)
+    }
+}
+
+impl TimeWait {
+    /// A rejected half-open connection never buys a new wait interval.
+    pub fn restore<S: AsRef<[u8]> + AsMut<[u8]> + Default>(self, mtu: u16) -> Connection<S> {
+        let buffers = Buffers { send: S::default(), receive: S::default() };
+        let mut c = Connection::new(self.ends, State::TimeWait, self.sent, self.ts_offset, mtu, buffers);
+        c.syn_unacked = false;
+        c.rcv_nxt = self.received;
+        c.rcv_adv = self.received;
+        c.time_wait_until = Some(self.until);
+        c.time_wait_most = self.most;
+        c.answered_invalid_at = Some(self.challenged);
+        c.timestamps = self.timestamps;
+        c.ts_recent = self.ts_recent;
+        c
+    }
+}
+
 /// One connection.
 pub struct Connection<S> {
     ends: Endpoints,
@@ -641,6 +699,43 @@ impl<S: AsRef<[u8]> + AsMut<[u8]>> Connection<S> {
         let mut c = Connection::new(ends, State::SynReceived, iss, ts_offset, mtu, buffers);
         c.take_syn(syn);
         c
+    }
+
+    /// A listening port may answer a fresh SYN on a released tuple in
+    /// TIME-WAIT (RFC 9293 §3.6.1). Even with timestamps, insist on a new
+    /// sequence interval: this stack also accepts segments missing a
+    /// timestamp. If both incarnations use timestamps, reject a backwards
+    /// clock as well (RFC 6191 §2). The exact half-space is ambiguous.
+    pub fn reopen<'a>(&self, now: u64, syn: &'a Segment<'a>) -> Option<Reopen<'a>> {
+        let h = &syn.header;
+        if self.state != State::TimeWait
+            || h.src_port != self.ends.remote_port
+            || h.dst_port != self.ends.local_port
+            || h.flags & (SYN | FIN | RST | ACK) != SYN
+            || !syn.data.is_empty()
+            || !(1..(1 << 31)).contains(&h.seq.wrapping_sub(self.rcv_nxt.wrapping_sub(1)))
+            || self.answered_invalid_at.is_some_and(|at| now.saturating_sub(at) < INVALID_ANSWER_GAP)
+        {
+            return None;
+        }
+        if self.timestamps
+            && let Some((ts, _)) = syn.options.timestamps
+            && ts.wrapping_sub(self.ts_recent) >= 1 << 31
+        {
+            return None;
+        }
+        let previous = TimeWait {
+            ends: self.ends,
+            sent: self.snd_max,
+            received: self.rcv_nxt,
+            until: self.time_wait_until?,
+            most: self.time_wait_most,
+            challenged: now,
+            timestamps: self.timestamps,
+            ts_offset: self.ts_offset,
+            ts_recent: self.ts_recent,
+        };
+        Some(Reopen { syn, previous })
     }
 
     /// What a SYN says about its sender.

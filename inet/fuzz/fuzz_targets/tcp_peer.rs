@@ -9,7 +9,7 @@
 use libfuzzer_sys::fuzz_target;
 use silica_inet::Ipv4;
 use silica_inet::tcp::{self, Header, Options, Segment};
-use silica_inet::tcp_conn::{Buffers, Connection, Endpoints};
+use silica_inet::tcp_conn::{Buffers, Connection, Endpoints, State};
 
 const US: Ipv4 = Ipv4([10, 0, 2, 15]);
 const PEER: Ipv4 = Ipv4([10, 0, 2, 2]);
@@ -93,7 +93,27 @@ fuzz_target!(|data: &[u8]| {
                 if follow {
                     peer_seq = peer_seq.wrapping_add(s.len());
                 }
-                c.on_segment(now, &s);
+                if c.readable() == 0
+                    && let Some(open) = c.reopen(now, &s)
+                {
+                    // A listener may reuse a released tuple. Exercise both
+                    // the new handshake and the wait saved for a rollback.
+                    let buffers = Buffers { send: vec![0; SEND], receive: vec![0; RECEIVE] };
+                    let (next, previous) = open.accept(ack, ack.rotate_left(11), 1500, buffers);
+                    assert_eq!(next.state(), State::SynReceived);
+                    assert!((1..(1 << 31)).contains(&next.sent_to().wrapping_sub(c.sent_to().wrapping_sub(1))));
+                    let restored: Connection<Vec<u8>> = previous.restore(1500);
+                    assert_eq!(restored.deadline(), c.deadline());
+                    assert_eq!(restored.sent_to(), c.sent_to());
+                    assert_eq!(restored.received_to(), c.received_to());
+                    assert_eq!(restored.send_capacity() + restored.receive_capacity(), 0);
+                    c = if op & 0x20 != 0 { restored } else { next };
+                    if offloads {
+                        c.set_offloads(true, 44 * 1448);
+                    }
+                } else {
+                    c.on_segment(now, &s);
+                }
             }
             3 => now += u64::from(input.u16().unwrap_or(0)) * 1_000_000,
             4 => {

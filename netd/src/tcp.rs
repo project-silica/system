@@ -52,7 +52,7 @@
 //! the program's memory in place (G14).
 
 use silica_inet::tcp::{ACK, Header, Options, RST, ResetRecovery, SYN, Segment};
-use silica_inet::tcp_conn::{Buffers, Connection, Endpoints, Error as Failure, State};
+use silica_inet::tcp_conn::{Buffers, Connection, Endpoints, Error as Failure, State, TimeWait};
 use silica_inet::{IpAddr, Ipv4, Ipv6};
 use silica_protocols::net::tcp::{self as proto, Endpoint, Error, Reason, SockAddr, TcpOptions};
 use silica_protocols::scope;
@@ -176,6 +176,9 @@ struct Conn {
     /// it waits to be accepted.
     owner: u64,
     tcp: Connection<Vec<u8>>,
+    /// Until this listener's SYN-ACK is acknowledged, a reset, timeout or
+    /// eviction must leave the previous incarnation's TIME-WAIT intact.
+    previous: Option<TimeWait>,
     streams: Option<Streams>,
     /// The listener it waits on, until accepted, and whether the program it
     /// is for was told that it is made.
@@ -541,10 +544,27 @@ impl Tcp {
         true
     }
 
-    /// Forget connection `i` (closed, or never to be), and its record.
+    /// Forget connection `i` and its record. A failed reopen returns its
+    /// place to the previous TIME-WAIT on exactly the same tuple.
     fn drop_conn(&mut self, i: usize) {
         self.grown = self.grown.saturating_sub(self.conns[i].tcp.send_capacity().saturating_sub(BUFFER));
         self.rx_grown = self.rx_grown.saturating_sub(self.conns[i].tcp.receive_capacity().saturating_sub(BUFFER));
+        let c = &mut self.conns[i];
+        if let Some(previous) = c.previous.take() {
+            c.tcp = previous.restore(self.mtu);
+            if !c.tcp.endpoints().remote.is_loopback() {
+                c.tcp.set_offloads(self.checksum_offload, 0);
+            }
+            c.listener = None;
+            c.released = true;
+            c.due = true;
+            if let (Some(i), Some(r)) = (c.record, self.records.as_ref()) {
+                r.write32(i * RECORD + 8, c.tcp.sent_to());
+                r.write32(i * RECORD + 12, c.tcp.received_to());
+            }
+            self.deadline_dirty.set(true);
+            return;
+        }
         if let (Some(r), Some(records)) = (self.conns[i].record, self.records.as_ref()) {
             records.write32(r * RECORD, 0);
             self.recorded[r] = false;
@@ -610,13 +630,24 @@ impl Tcp {
     pub fn segment(&mut self, now: u64, local: IpAddr, remote: IpAddr, s: &Segment<'_>, out: &mut dyn Out) -> Option<Header> {
         let h = &s.header;
         let ends = Endpoints { local, local_port: h.dst_port, remote, remote_port: h.src_port };
-        if let Some(&i) = self.index.get(&key(&ends)) {
+        let reopen = if let Some(&i) = self.index.get(&key(&ends)) {
             let c = &mut self.conns[i];
-            c.tcp.on_segment(now, s);
-            c.due = true;
-            self.deadline_dirty.set(true);
-            return None;
-        }
+            if c.released && c.tcp.state() == State::TimeWait && s.has(SYN) && !s.has(RST) && !s.has(ACK) {
+                // Ignore an old or ambiguous SYN without challenging it
+                // with the previous incarnation's sequence numbers.
+                Some((i, c.tcp.reopen(now, s)?))
+            } else {
+                c.tcp.on_segment(now, s);
+                if c.previous.is_some() && matches!(c.tcp.state(), State::Established | State::CloseWait) {
+                    c.previous = None;
+                }
+                c.due = true;
+                self.deadline_dirty.set(true);
+                return None;
+            }
+        } else {
+            None
+        };
         if s.has(SYN)
             && !s.has(ACK)
             && !s.has(RST)
@@ -627,11 +658,19 @@ impl Tcp {
                 .or_else(|| self.listeners.iter().find(|l| l.matches(local, h.dst_port)))
         {
             let (lid, owner) = (l.id, l.owner);
-            if self.make_room(owner, Some(lid), out)
-                && let Some(buffers) = buffers()
-            {
+            // An unconfirmed reopen must not evict anyone or extend the old
+            // wait. Keep its tuple in the index until there is both a live
+            // listener and a place paid for by that listener's program.
+            let room = if reopen.is_some() { self.held(owner) < self.most(owner) } else { self.make_room(owner, Some(lid), out) };
+            if room && let Some(buffers) = buffers() {
                 let r = silica_rt::random::u64();
-                let mut tcp = Connection::accept(ends, s, r as u32, (r >> 32) as u32, self.mtu, buffers);
+                let (mut tcp, previous) = if let Some((i, syn)) = reopen {
+                    self.drop_conn(i);
+                    let (tcp, prior) = syn.accept(r as u32, (r >> 32) as u32, self.mtu, buffers);
+                    (tcp, Some(prior))
+                } else {
+                    (Connection::accept(ends, s, r as u32, (r >> 32) as u32, self.mtu, buffers), None)
+                };
                 tcp.set_min_rcv_scale(2);
                 if !ends.remote.is_loopback() {
                     let max_seg = if ends.is_v6() { self.most_payload_v6 } else { self.most_payload };
@@ -644,6 +683,7 @@ impl Tcp {
                     record,
                     owner,
                     tcp,
+                    previous,
                     streams: None,
                     listener: Some(lid),
                     announced: false,
@@ -1251,6 +1291,7 @@ impl Tcp {
             record,
             owner,
             tcp,
+            previous: None,
             streams: Some(streams),
             listener: None,
             announced: false,
