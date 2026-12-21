@@ -1204,6 +1204,114 @@ fn in_time_wait() -> Net {
     net
 }
 
+/// Model a listener's next SYN from a client reusing the same source port.
+/// The previous incarnation closed actively, its application let go, and
+/// its data buffers have been returned.
+fn reuse_syn(c: &Conn, advance: u32, ts: Option<u32>) -> Segment<'static> {
+    let e = c.endpoints();
+    Segment {
+        header: Header {
+            src_port: e.remote_port,
+            dst_port: e.local_port,
+            seq: c.received_to().wrapping_sub(1).wrapping_add(advance),
+            ack: 0,
+            flags: SYN,
+            window: 8192,
+        },
+        options: Options { timestamps: ts.map(|t| (t, 0)), ..Options::default() },
+        data: &[],
+    }
+}
+
+#[test]
+fn time_wait_listener_answers_the_first_new_syn_and_no_old_bytes_cross() {
+    let mut net = in_time_wait();
+    let old = &mut net.a;
+    old.shed().unwrap();
+    let syn = reuse_syn(old, 64_000, None);
+    for nonce in [0, u32::MAX, 0x4321_1234] {
+        let reopen = old.reopen(net.now, &syn).expect("a new SYN for the listening port");
+        let (mut c, _) = reopen.accept(nonce, 0x3210, 1500, buffers(4096, 4096));
+        let mut packet = [0; 1500];
+        let n = c.poll(net.now, &mut packet).expect("answer the first SYN");
+        let reply = tcp::parse(&packet[..n], A, B).unwrap().header;
+        assert_eq!(reply.flags, SYN | ACK);
+        assert_eq!(reply.ack, syn.header.seq.wrapping_add(1));
+        let advance = reply.seq.wrapping_sub(old.sent_to().wrapping_sub(1));
+        assert!((1..(1 << 31)).contains(&advance), "local sequence must also advance, even across zero");
+        let mut last = Segment {
+            header: Header { flags: ACK, seq: old.received_to().wrapping_sub(2), ack: old.sent_to(), ..syn.header },
+            options: Options::default(),
+            data: b"x",
+        };
+        c.on_segment(net.now + MS, &last);
+        assert_eq!(c.state(), State::SynReceived);
+        assert_eq!(c.readable(), 0);
+        last.header.seq = reply.ack;
+        last.header.ack = reply.seq.wrapping_add(1);
+        last.data = b"y";
+        c.on_segment(net.now + 2 * MS, &last);
+        assert_eq!(c.state(), State::Established);
+        let mut bytes = [0u8; 4];
+        assert_eq!(c.recv(&mut bytes), 1);
+        assert_eq!(bytes[0], b'y');
+    }
+}
+
+#[test]
+fn time_wait_listener_rejects_ambiguous_and_stale_syns() {
+    let mut net = in_time_wait();
+    let last_ts = net.log.iter().rev().find(|l| !l.0 && l.1.flags & FIN != 0).unwrap().2.timestamps.unwrap().0;
+    let old = &mut net.a;
+    old.shed().unwrap();
+    let accepts = |step, ts| old.reopen(net.now, &reuse_syn(old, step, ts)).is_some();
+    assert!(!accepts(0, None));
+    assert!(!accepts(1 << 31, None));
+    assert!(!accepts(u32::MAX, None));
+    assert!(!accepts(0, Some(last_ts)));
+    assert!(!accepts(77, Some(last_ts.wrapping_sub(1))));
+    assert!(!accepts(77, Some(last_ts.wrapping_add(1 << 31))));
+    assert!(accepts(77, Some(last_ts)));
+    assert!(accepts(77, Some(last_ts.wrapping_add(1))));
+    for flags in [ACK, RST, SYN | ACK, SYN | RST, SYN | FIN] {
+        let mut syn = reuse_syn(old, 999, None);
+        syn.header.flags = flags;
+        assert!(old.reopen(net.now, &syn).is_none());
+    }
+    assert_eq!(old.state(), State::TimeWait);
+}
+
+#[test]
+fn a_rejected_reopen_keeps_the_original_time_wait_and_challenge_budget() {
+    let mut net = in_time_wait();
+    let old = &mut net.a;
+    old.shed().unwrap();
+    let syn = reuse_syn(old, 4000, None);
+    let reopen = old.reopen(net.now, &syn).unwrap();
+    let (mut candidate, prior) = reopen.accept(321, 123, 1500, buffers(4096, 4096));
+    let mut bytes = [0u8; 1500];
+    let n = candidate.poll(net.now, &mut bytes).unwrap();
+    let reset = tcp::reset_reply(&tcp::parse(&bytes[..n], A, B).unwrap()).unwrap();
+    candidate.on_segment(net.now + MS, &Segment { header: reset, options: Options::default(), data: &[] });
+    assert!(candidate.is_closed());
+    let mut restored: Conn = prior.restore(1500);
+    assert_eq!(restored.state(), State::TimeWait);
+    assert_eq!(restored.deadline(), old.deadline());
+    assert_eq!(restored.received_to(), old.received_to());
+    assert_eq!(restored.sent_to(), old.sent_to());
+    assert_eq!(restored.receive_capacity() + restored.send_capacity(), 0);
+    assert!(restored.reopen(net.now + MS, &syn).is_none());
+    assert!(restored.reopen(net.now + SECOND, &syn).is_some());
+    let fin = Segment {
+        header: Header { flags: FIN | ACK, seq: old.received_to().wrapping_sub(1), ack: old.sent_to(), ..syn.header },
+        options: Options::default(),
+        data: &[],
+    };
+    restored.on_segment(net.now + SECOND, &fin);
+    let n = restored.poll(net.now + SECOND, &mut bytes).unwrap();
+    assert_eq!(tcp::parse(&bytes[..n], A, B).unwrap().header.ack, old.received_to());
+}
+
 /// Only the peer's own FIN sent again restarts TIME-WAIT, no more often
 /// than a challenge is answered and never past four times its length. A
 /// FIN anyone could send knowing the ports (any sequence number) is an

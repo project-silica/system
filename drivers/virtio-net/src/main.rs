@@ -31,9 +31,9 @@
 //! One pair of queues. Receive queue: MSI-X entry 0; transmit queue: 1;
 //! configuration changes (the link): 2, or 0 when the device has fewer. When
 //! RX and TX each have a dedicated non-shared MSI-X entry (`entries >= 3`),
-//! both `rx` and `tx` are watched (`Queue::watch`) so an idling processor sees
-//! completions without waiting for the interrupt while config/link-change
-//! interrupts on vector 2 are never masked.
+//! the receive queue is watched (`Queue::watch`) so an idling processor
+//! sees incoming frames without waiting for the interrupt. Both used rings
+//! report completions independently of the vector that woke the driver.
 //!
 //! A frame the device has not sent in [`TX_TIMEOUT_NS`] ends the driver, as
 //! does a device that breaks the protocol; the device manager starts it
@@ -281,6 +281,12 @@ impl silica_net::service::Device for Nic {
                 link(up);
             }
         }
+    }
+
+    fn completion_signals(&self) -> u64 {
+        let rx = if self.rx.has_completion() { RX } else { 0 };
+        let tx = if self.tx.has_completion() { TX } else { 0 };
+        rx | tx
     }
 
     fn deadline(&self) -> Option<u64> {

@@ -76,6 +76,12 @@ pub trait Device {
     /// changed (`link`, as [`Service::link`] does).
     fn signals(&mut self, bits: u64, done: &mut Completions<'_>, link: &mut dyn FnMut(bool));
 
+    /// Queues with visible completions even if no interrupt for them
+    /// arrived. Return the same bits as their interrupt handlers.
+    fn completion_signals(&self) -> u64 {
+        0
+    }
+
     /// Requests were started since the last call: tell the device, once.
     fn kick(&mut self);
 
@@ -248,6 +254,13 @@ impl<D: Device> Events for Service<D> {
     fn signals(&mut self, bits: u64) {
         if bits & !CLIENT != 0 {
             self.device_event(Some(bits & !CLIENT));
+        }
+        // Interrupts coalesce and a device can miss one. Check the queue
+        // indices also on client wakes, before deciding which stalled
+        // requests can run. One snapshot per turn, never spin on a device.
+        let ready = self.device.completion_signals();
+        if ready != 0 {
+            self.device_event(Some(ready));
         }
         if bits & CLIENT != 0 || self.session.has_stalled() {
             self.pump();

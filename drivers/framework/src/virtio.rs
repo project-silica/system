@@ -581,6 +581,14 @@ impl Queue {
         }
     }
 
+    /// The device's used index moved beyond the last completion taken.
+    /// A hint for drivers checking for work before they block. Only
+    /// [`Queue::pop`] orders the entry read and validates what it names.
+    #[inline]
+    pub fn has_completion(&self) -> bool {
+        self.device_area.read16(2) != self.used
+    }
+
     /// The next request the device has finished: its token and how many
     /// bytes the device wrote into its writable buffers. `Ok(None)` when
     /// there is none yet. An answer that does not name a request the
@@ -589,7 +597,7 @@ impl Queue {
     /// queue must not be used again until the device is reset.
     pub fn pop(&mut self) -> Result<Option<(u64, u32)>, DeviceError> {
         let u = self.device_area;
-        if u.read16(2) == self.used {
+        if !self.has_completion() {
             if !self.event_idx {
                 return Ok(None);
             }
@@ -597,7 +605,7 @@ impl Queue {
             // more: one that came while asking would bring none.
             self.driver_area.write16(16 * self.size as usize + 4 + 2 * self.size as usize, self.used);
             dma::full_barrier();
-            if u.read16(2) == self.used {
+            if !self.has_completion() {
                 return Ok(None);
             }
         }
