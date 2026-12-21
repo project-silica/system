@@ -78,6 +78,7 @@ fuzz_target!(|data: &[u8]| {
     // heads it has taken and not completed, and its used index.
     let (mut taken_at, mut taken, mut used) = (0u16, Vec::<u16>::new(), 0u16);
     let mut hostile = false;
+    let mut consumed = 0u16;
 
     while let Some(op) = input.u8() {
         match op % 10 {
@@ -107,6 +108,7 @@ fuzz_target!(|data: &[u8]| {
             3 => loop {
                 match q.pop() {
                     Ok(Some((t, written))) => {
+                        consumed = consumed.wrapping_add(1);
                         let (_, writable) = outstanding.remove(&t).expect("a completion of a request not outstanding");
                         assert!(written as u64 <= writable, "a length past the request's buffers");
                     }
@@ -183,6 +185,7 @@ fuzz_target!(|data: &[u8]| {
                 hostile = true;
             }
         }
+        assert_eq!(q.has_completion(), u.read16(2) != consumed, "completion readiness lost or invented");
         let held: usize = outstanding.values().map(|&(c, _)| c as usize).sum();
         assert_eq!(q.room() as usize + held, n, "descriptors lost or counted twice");
     }
