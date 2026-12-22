@@ -8,8 +8,6 @@
 //! parent takes `work` away, and every later use of it is an error the
 //! program sees.
 
-#![feature(rename_noreplace)]
-
 mod arch;
 
 use std::cell::Cell;
@@ -20,6 +18,7 @@ use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, ErrorKind, IoSlice, IoSliceMut, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::silica::fs::rename_noreplace;
 use std::os::silica::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, mpsc};
@@ -290,10 +289,10 @@ fn files_locked() {
     fs::write("beside.txt", "beside").unwrap();
     check(
         "a file is not moved over another when that is not wanted",
-        kind(fs::rename_noreplace("beside.txt", "locked.txt")) == Some(ErrorKind::AlreadyExists),
+        kind(rename_noreplace("beside.txt", "locked.txt")) == Some(ErrorKind::AlreadyExists),
     );
     let (a, b) = (fs::metadata("beside.txt").unwrap(), fs::metadata("locked.txt").unwrap());
-    fs::rename_noreplace("beside.txt", "moved.txt").unwrap();
+    rename_noreplace("beside.txt", "moved.txt").unwrap();
     let c = fs::metadata("moved.txt").unwrap();
     check(
         "a file is the same one by any name",
