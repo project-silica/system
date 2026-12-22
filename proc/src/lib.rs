@@ -1687,144 +1687,139 @@ pub enum Placement {
     Fixed(u32),
     /// Wherever its parent chooses.
     Any,
-    /// Co-locate with other services sharing the same group ID on the same
-    /// last-level cache (LLC) domain to keep IPC and shared rings L3-hot.
+    /// On the same last-level cache as the others of its group, so what they
+    /// pass to each other stays in it.
     CoLocate(u16),
 }
 
-/// The processor each of `wanted` runs on, on a machine of `cpus`
-/// processors: the one it names, or processor 0 when the machine has no
-/// such processor (`true` beside it: the caller says so); for
-/// [`Placement::Any`], the processors after the first in turn (processor 0
-/// on a machine of one), so what the declarations let go is spread over
-/// what processor 0, where everything else runs, does not.
-pub fn place(wanted: &[Placement], cpus: usize) -> Vec<(usize, bool)> {
-    place_by_llc(wanted, &silica_rt::alloc::vec![0u16; cpus])
+/// What the kernel says of the machine's processors, each slice by
+/// processor (`RootInfo`); one missing from a slice shares nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Processors<'a> {
+    /// How many there are.
+    pub count: usize,
+    /// Which last-level cache each is on (`RootInfo::cpu_llc`).
+    pub cache: &'a [u16],
+    /// The other hardware thread of its core (`RootInfo::cpu_smt_sibling`).
+    pub sibling: &'a [u16],
+    /// Which memory it is near (`RootInfo::cpu_numa`).
+    pub node: &'a [u8],
+    /// How fast its core is (`RootInfo::cpu_kind`).
+    pub kind: &'a [u8],
 }
 
-/// Like [`place`], spreading `Placement::Any` services across distinct
-/// last-level cache domains (`cpu_llc[0..cpus]`) before reusing a domain,
-/// while keeping processor 0 reserved for fixed placements when `cpus > 1`.
-pub fn place_by_llc(wanted: &[Placement], cpu_llc: &[u16]) -> Vec<(usize, bool)> {
-    let cpus = cpu_llc.len();
-    place_by_topology(wanted, cpu_llc, &silica_rt::alloc::vec![0u8; cpus], &silica_rt::alloc::vec![libsys::root::CPU_KIND_STANDARD; cpus])
+impl Processors<'_> {
+    fn domain(&self, cpu: usize) -> (u16, u8) {
+        (self.cache.get(cpu).copied().unwrap_or(0), self.node.get(cpu).copied().unwrap_or(0))
+    }
+
+    /// How much of a core `cpu` gives a service, best first: a fast core of
+    /// its own, a slow one, what is left of a core another thread uses, and
+    /// what is left of processor 0's, which everything else runs on.
+    fn rank(&self, cpu: usize) -> u8 {
+        match self.sibling.get(cpu).map(|&s| s as usize) {
+            Some(0) => 3,
+            Some(s) if s < cpu => 2,
+            _ => u8::from(self.kind.get(cpu) == Some(&libsys::root::CPU_KIND_EFFICIENCY)),
+        }
+    }
 }
 
-/// Full topology-aware placement using LLC domain (`cpu_llc`), NUMA node
-/// (`cpu_numa`), and core performance class (`cpu_kind`):
-/// - Prefers `CPU_KIND_STANDARD` (P-cores) before `CPU_KIND_EFFICIENCY` (E-cores).
-/// - Spreads `Placement::Any` and distinct `Placement::CoLocate` groups across
-///   distinct `(numa, llc)` domains before reusing a domain.
-/// - Places all members of the same `Placement::CoLocate(group)` onto CPUs in
-///   the same LLC domain so data-plane chains share L3 cache.
-pub fn place_by_topology(wanted: &[Placement], cpu_llc: &[u16], cpu_numa: &[u8], cpu_kind: &[u8]) -> Vec<(usize, bool)> {
-    let cpus = cpu_llc.len();
-    // Group CPUs `1..cpus` by `(llc_id, numa_node)`, sorting P-cores first within each bucket.
-    let mut buckets: Vec<(u16, u8, Vec<usize>)> = Vec::new();
-    if cpus > 1 {
-        for (cpu, &llc) in cpu_llc.iter().enumerate().skip(1) {
-            let numa = cpu_numa.get(cpu).copied().unwrap_or(0);
-            if let Some(b) = buckets.iter_mut().find(|(id, n, _)| *id == llc && *n == numa) {
-                b.2.push(cpu);
-            } else {
-                buckets.push((llc, numa, silica_rt::alloc::vec![cpu]));
+/// The processor each of `wanted` runs on: the one it names, or processor 0
+/// when the machine has no such processor (`true` beside it: the caller says
+/// so). Processor 0 is for what names it, on any machine with another.
+///
+/// The others go to the processor with the fewest services, those that named
+/// theirs counted first, so none is given a second while one has none. Among
+/// equals the better one is taken, and of the same
+/// rank one on another cache or memory than the last. A group
+/// ([`Placement::CoLocate`]) stays on the cache its first member was given.
+pub fn place(wanted: &[Placement], processors: &Processors<'_>) -> Vec<(usize, bool)> {
+    let cpus = processors.count.max(1);
+    let mut order: Vec<usize> = (cpus.min(2) - 1..cpus).collect();
+    // The n-th of its rank and domain comes in round n of its rank.
+    let round = |cpu: usize| {
+        let same = |&o: &usize| processors.rank(o) == processors.rank(cpu) && processors.domain(o) == processors.domain(cpu);
+        (1..cpu).filter(same).count()
+    };
+    order.sort_by_cached_key(|&c| (processors.rank(c), round(c), c));
+
+    let mut services = silica_rt::alloc::vec![0usize; cpus];
+    let named = |w: &Placement| match *w {
+        Placement::Fixed(n) if (n as usize) < cpus => Some((n as usize, false)),
+        Placement::Fixed(_) => Some((0, true)),
+        _ => None,
+    };
+    wanted.iter().filter_map(named).for_each(|(c, _)| services[c] += 1);
+    let mut groups: Vec<(u16, (u16, u8))> = Vec::new();
+    let mut give = |domain: Option<(u16, u8)>| {
+        let here = |&&c: &&usize| domain.is_none_or(|d| processors.domain(c) == d);
+        // The first of the least used: `order` is best first.
+        let cpu = order.iter().filter(here).min_by_key(|&&c| services[c]).copied().unwrap_or(0);
+        services[cpu] += 1;
+        cpu
+    };
+    let mut out = Vec::with_capacity(wanted.len());
+    for w in wanted {
+        out.push(named(w).unwrap_or_else(|| {
+            let Placement::CoLocate(group) = *w else { return (give(None), false) };
+            let known = groups.iter().find(|g| g.0 == group).map(|g| g.1);
+            let cpu = give(known);
+            if known.is_none() {
+                groups.push((group, processors.domain(cpu)));
             }
-        }
-        for (_, _, list) in &mut buckets {
-            list.sort_by_key(|&c| (cpu_kind.get(c).copied().unwrap_or(0), c));
-        }
+            (cpu, false)
+        }));
     }
-    // Build a spread order visiting one CPU per distinct `(llc, numa)` bucket per round,
-    // with P-core buckets ahead of E-core-only buckets.
-    let mut order: Vec<usize> = Vec::new();
-    let max_len = buckets.iter().map(|(_, _, v)| v.len()).max().unwrap_or(0);
-    for round in 0..max_len {
-        for (_, _, v) in &buckets {
-            if let Some(&cpu) = v.get(round) {
-                order.push(cpu);
-            }
-        }
-    }
-    let mut next = 0usize;
-    let mut group_bucket: Vec<(u16, usize, usize)> = Vec::new(); // (group, bucket_idx, cursor)
-    wanted
-        .iter()
-        .map(|w| match *w {
-            Placement::Fixed(n) if (n as usize) < cpus => (n as usize, false),
-            Placement::Fixed(_) => (0, true),
-            Placement::Any if order.is_empty() => (0, false),
-            Placement::Any => {
-                let c = order[next];
-                next = (next + 1) % order.len();
-                (c, false)
-            }
-            Placement::CoLocate(_) if buckets.is_empty() => (0, false),
-            Placement::CoLocate(group) => {
-                if let Some((_, bidx, cur)) = group_bucket.iter_mut().find(|(g, _, _)| *g == group) {
-                    let list = &buckets[*bidx].2;
-                    let c = list[*cur % list.len()];
-                    *cur += 1;
-                    (c, false)
-                } else {
-                    let seed = order[next];
-                    next = (next + 1) % order.len();
-                    let bidx = buckets.iter().position(|(_, _, v)| v.contains(&seed)).unwrap_or(0);
-                    let list = &buckets[bidx].2;
-                    let start = list.iter().position(|&x| x == seed).unwrap_or(0);
-                    group_bucket.push((group, bidx, start + 1));
-                    (seed, false)
-                }
-            }
-        })
-        .collect()
+    out
 }
 
 #[cfg(test)]
 mod placement {
-    use super::{Placement as P, place, place_by_llc, place_by_topology};
-    use libsys::root::{CPU_KIND_EFFICIENCY, CPU_KIND_STANDARD};
+    use super::{Placement as P, Processors, place};
+    use libsys::root::{CPU_KIND_EFFICIENCY as E, CPU_KIND_STANDARD as S, SMT_NONE};
+
+    fn cpus(wanted: &[P], processors: &Processors<'_>) -> crate::Vec<usize> {
+        place(wanted, processors).into_iter().map(|(c, _)| c).collect()
+    }
 
     #[test]
     fn named_processors_are_kept_missing_ones_fall_back_and_any_is_spread_past_the_first() {
+        let of = |count| Processors { count, ..Processors::default() };
         let wanted = [P::Fixed(0), P::Any, P::Fixed(3), P::Any, P::Any, P::Fixed(9)];
-        assert_eq!(place(&wanted, 4), [(0, false), (1, false), (3, false), (2, false), (3, false), (0, true)]);
+        assert_eq!(place(&wanted, &of(4)), [(0, false), (1, false), (3, false), (2, false), (1, false), (0, true)]);
         // `any` wraps past the last processor, never onto the first.
-        assert_eq!(place(&[P::Any, P::Any, P::Any], 3), [(1, false), (2, false), (1, false)]);
+        assert_eq!(cpus(&[P::Any, P::Any, P::Any], &of(3)), [1, 2, 1]);
         // One processor: everything on it, a named other one said to be missing.
-        assert_eq!(place(&[P::Any, P::Fixed(1)], 1), [(0, false), (0, true)]);
+        assert_eq!(place(&[P::Any, P::Fixed(1)], &of(1)), [(0, false), (0, true)]);
     }
 
     #[test]
-    fn any_spreads_across_distinct_llc_domains_first() {
-        // Two 4-core LLC domains: CPUs 0..4 on LLC 0, CPUs 4..8 on LLC 1.
-        let llc = [0, 0, 0, 0, 1, 1, 1, 1];
-        let got: crate::Vec<usize> = place_by_llc(&[P::Any, P::Any, P::Any, P::Any], &llc).into_iter().map(|(c, _)| c).collect();
-        assert_eq!(got, [1, 4, 2, 5]);
+    fn any_spreads_across_distinct_caches_first() {
+        let cache = [0, 0, 0, 0, 1, 1, 1, 1];
+        assert_eq!(cpus(&[P::Any; 4], &Processors { count: 8, cache: &cache, ..Processors::default() }), [1, 4, 2, 5]);
     }
 
     #[test]
-    fn colocate_keeps_chain_in_same_llc_and_prefers_p_cores() {
-        let llc = [0, 0, 0, 0, 1, 1, 1, 1];
-        let numa = [0, 0, 0, 0, 1, 1, 1, 1];
-        // CPUs 1, 5 are E-cores; CPUs 2, 3, 4, 6, 7 are P-cores.
-        let kind = [
-            CPU_KIND_STANDARD,
-            CPU_KIND_EFFICIENCY,
-            CPU_KIND_STANDARD,
-            CPU_KIND_STANDARD,
-            CPU_KIND_STANDARD,
-            CPU_KIND_EFFICIENCY,
-            CPU_KIND_STANDARD,
-            CPU_KIND_STANDARD,
-        ];
-        let wanted = [P::CoLocate(1), P::CoLocate(2), P::CoLocate(1), P::CoLocate(2)];
-        let got: crate::Vec<usize> = place_by_topology(&wanted, &llc, &numa, &kind).into_iter().map(|(c, _)| c).collect();
-        // Group 1 lands on LLC 0 P-cores (2, 3); Group 2 lands on LLC 1 P-cores (4, 6).
-        assert_eq!(llc[got[0]], llc[got[2]]);
-        assert_eq!(llc[got[1]], llc[got[3]]);
-        assert_ne!(llc[got[0]], llc[got[1]]);
-        assert_eq!(kind[got[0]], CPU_KIND_STANDARD);
-        assert_eq!(kind[got[1]], CPU_KIND_STANDARD);
+    fn a_core_is_not_shared_while_another_is_idle() {
+        // Three fast cores of two threads and two slow ones of one.
+        let sibling = [1, 0, 3, 2, 5, 4, SMT_NONE, SMT_NONE];
+        let kind = [S, S, S, S, S, S, E, E];
+        let machine = Processors { count: 8, sibling: &sibling, kind: &kind, ..Processors::default() };
+        // The free fast cores, the slow ones, the second threads, and only
+        // then the thread that takes from processor 0.
+        assert_eq!(cpus(&[P::Any; 9], &machine), [2, 4, 6, 7, 3, 5, 1, 2, 4]);
+        // A group and services of no group take none twice either.
+        let mixed = [P::CoLocate(1), P::CoLocate(2), P::Any, P::CoLocate(1), P::Fixed(3), P::Any, P::CoLocate(2)];
+        assert_eq!(cpus(&mixed, &machine), [2, 4, 6, 7, 3, 5, 1]);
+    }
+
+    #[test]
+    fn a_group_stays_on_one_cache_and_prefers_fast_cores() {
+        let cache = [0, 0, 0, 0, 1, 1, 1, 1];
+        let kind = [S, E, S, S, S, E, S, S];
+        let machine = Processors { count: 8, cache: &cache, node: &[0, 0, 0, 0, 1, 1, 1, 1], kind: &kind, ..Processors::default() };
+        assert_eq!(cpus(&[P::CoLocate(1), P::CoLocate(2), P::CoLocate(1), P::CoLocate(2)], &machine), [2, 4, 3, 6]);
     }
 
     #[test]

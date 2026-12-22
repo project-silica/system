@@ -2495,8 +2495,8 @@ impl core::fmt::Display for Hex<'_> {
 }
 
 /// The processor each of `services` runs on (`cpu=`, manifest.rs;
-/// `silica_proc::place_by_topology`), co-locating tightly coupled data-plane
-/// chains onto shared LLC domains and preferring P-cores.
+/// `silica_proc::place`); a driver and the services its data passes through
+/// share a cache.
 fn place(services: &[Service], info: &RootInfo, cpus: usize) -> Vec<usize> {
     let wanted: Vec<silica_proc::Placement> = services
         .iter()
@@ -2510,7 +2510,14 @@ fn place(services: &[Service], info: &RootInfo, cpus: usize) -> Vec<usize> {
             },
         })
         .collect();
-    let placed = silica_proc::place_by_topology(&wanted, &info.cpu_llc[..cpus], &info.cpu_numa[..cpus], &info.cpu_kind[..cpus]);
+    let processors = silica_proc::Processors {
+        count: cpus,
+        cache: &info.cpu_llc[..cpus],
+        sibling: &info.cpu_smt_sibling[..cpus],
+        node: &info.cpu_numa[..cpus],
+        kind: &info.cpu_kind[..cpus],
+    };
+    let placed = silica_proc::place(&wanted, &processors);
     for (s, (_, missing)) in services.iter().zip(&placed) {
         if *missing {
             println!("init: {} is declared for a processor this machine does not have ({cpus}); it runs on processor 0", s.name);
