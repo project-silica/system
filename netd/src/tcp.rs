@@ -512,7 +512,7 @@ impl Tcp {
     /// the next turn, and the SYN that evicted it was refused: after a
     /// flood of SYNs that never finish, every peer's first SYN was reset,
     /// and one that did not try again never got in.) With no room to send
-    /// the reset, nothing is evicted and the connection is refused.
+    /// the reset, nothing is evicted and there is no place.
     fn make_room(&mut self, owner: u64, listener: Option<u32>, out: &mut dyn Out) -> bool {
         let most = self.most(owner);
         if self.held(owner) < most {
@@ -635,7 +635,7 @@ impl Tcp {
             if c.released && c.tcp.state() == State::TimeWait && s.has(SYN) && !s.has(RST) && !s.has(ACK) {
                 // Ignore an old or ambiguous SYN without challenging it
                 // with the previous incarnation's sequence numbers.
-                Some((i, c.tcp.reopen(now, s)?))
+                Some(c.tcp.reopen(now, s)?)
             } else {
                 c.tcp.on_segment(now, s);
                 if c.previous.is_some() && matches!(c.tcp.state(), State::Established | State::CloseWait) {
@@ -658,14 +658,26 @@ impl Tcp {
                 .or_else(|| self.listeners.iter().find(|l| l.matches(local, h.dst_port)))
         {
             let (lid, owner) = (l.id, l.owner);
-            // An unconfirmed reopen must not evict anyone or extend the old
-            // wait. Keep its tuple in the index until there is both a live
-            // listener and a place paid for by that listener's program.
-            let room = if reopen.is_some() { self.held(owner) < self.most(owner) } else { self.make_room(owner, Some(lid), out) };
+            // A peer that comes back on a tuple still in TIME-WAIT gets its
+            // place as a new one does, neither being confirmed yet. (It got
+            // none while handshakes that never finish held them all: a
+            // flood of SYNs shut out whoever had been there in the last
+            // minute.) Its tuple stays in the index until there is both a
+            // live listener and that place, and its old wait is not
+            // extended.
+            let room = self.make_room(owner, Some(lid), out);
+            if !room && !out.room() {
+                // For want of a packet to send now, not of a place: the
+                // peer asks again. A reset would tell it nobody listens.
+                return None;
+            }
             if room && let Some(buffers) = buffers() {
                 let r = silica_rt::random::u64();
-                let (mut tcp, previous) = if let Some((i, syn)) = reopen {
-                    self.drop_conn(i);
+                let (mut tcp, previous) = if let Some(syn) = reopen {
+                    // (Looked up again: making room moves connections.)
+                    if let Some(&i) = self.index.get(&key(&ends)) {
+                        self.drop_conn(i);
+                    }
                     let (tcp, prior) = syn.accept(r as u32, (r >> 32) as u32, self.mtu, buffers);
                     (tcp, Some(prior))
                 } else {
