@@ -763,6 +763,61 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     finish(true)
 }
 
+/// The runtime's `memchr`, which the C library gives C.
+fn first_zero(bytes: &[u8]) -> Option<usize> {
+    unsafe extern "C" {
+        fn memchr(p: *const u8, byte: i32, n: usize) -> *const u8;
+    }
+    // SAFETY: the slice's own bytes.
+    #[allow(unsafe_code)]
+    let at = unsafe { memchr(bytes.as_ptr(), 0, bytes.len()) };
+    (!at.is_null()).then(|| at.addr() - bytes.as_ptr().addr())
+}
+
+/// What the compiler calls to copy, set and compare memory, and the search
+/// the C library has: at every length up to where each is in its longest
+/// loop, both ways over itself, they do what one byte at a time does.
+fn memory_moves_and_compares_as_bytes_do() -> Outcome {
+    const N: usize = 1024;
+    let byte = |i: usize| (i * 7 + i / 251) as u8;
+    let start: [u8; N] = core::array::from_fn(byte);
+    for n in 0..400 {
+        for (from, to) in [(64, 1), (64, 63), (64, 65), (64, 96), (65, 500), (500, 67)] {
+            let mut m = start;
+            // The length is not one the compiler may know, or it calls nothing.
+            m.copy_within(from..from + core::hint::black_box(n), to);
+            let right = |(i, b): (usize, &u8)| *b == byte(if (to..to + n).contains(&i) { i - to + from } else { i });
+            if !m.iter().enumerate().all(right) {
+                println!("systest: {n} bytes from {from} to {to}");
+                return Err("memory moved wrong");
+            }
+        }
+        let (at, mut m) = (n % 33, start);
+        m[at..at + core::hint::black_box(n)].fill(0xA5);
+        if !m.iter().enumerate().all(|(i, b)| *b == if (at..at + n).contains(&i) { 0xA5 } else { byte(i) }) {
+            return Err("memory set wrong");
+        }
+        if n == 0 {
+            continue;
+        }
+        // One byte differs, first, in the middle or last.
+        for d in [0, n / 2, n - 1] {
+            let mut m = start;
+            m[at + d] ^= 0x80;
+            let (a, b) = (&start[at..at + core::hint::black_box(n)], &m[at..at + n]);
+            if a == b || a.cmp(b) != a[d].cmp(&b[d]) || a[..d] != b[..d] {
+                return Err("memory compared wrong");
+            }
+            m = [1; N];
+            m[at + d] = 0;
+            if first_zero(&m[at..at + n]) != Some(d) || first_zero(&m[at..at + d]).is_some() {
+                return Err("a byte was not found where it is");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The features the kernel found reached this program, and what is done with
 /// them is right on this architecture: digests the standards give, over
 /// more than every vector loop takes at once. A processor may lack any one of
@@ -774,6 +829,7 @@ fn the_processors_instructions_are_in_use_and_right() -> Outcome {
     if has == silica_accel::Features::NONE {
         return Err("no processor feature reached the program");
     }
+    memory_moves_and_compares_as_bytes_do()?;
     let mut a = [b'a'; 1000];
     if silica_accel::crc32::crc32(&a) != 0x9A38_DA03 {
         return Err("a wrong CRC-32");

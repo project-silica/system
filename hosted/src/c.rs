@@ -214,19 +214,3 @@ pub unsafe extern "C" fn silica_option(key: *const c_char) -> *const c_char {
 pub extern "C" fn silica_exit(status: c_int) -> ! {
     crate::sys_exit(status)
 }
-
-/// `strlen`, which C code expects and which `CStr::from_ptr` (Rust's
-/// `std` too) calls. Counted byte by byte with reads the compiler may not
-/// turn back into a call to `strlen`: written with `CStr` it was itself,
-/// and every program spun in it at its first option.
-#[cfg(not(test))]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strlen(s: *const c_char) -> usize {
-    let mut n = 0;
-    // SAFETY: the caller's NUL-terminated string: every byte up to the
-    // NUL is readable.
-    while unsafe { s.add(n).read_volatile() } != 0 {
-        n += 1;
-    }
-    n
-}
