@@ -49,35 +49,11 @@ Font parsing starts with a [`Face`].
 #[macro_use]
 extern crate std;
 
-#[cfg(not(feature = "std"))]
-trait CoreFloat {
-    fn sin(self) -> f32;
-    fn cos(self) -> f32;
-    fn tan(self) -> f32;
-    fn abs(self) -> f32;
-}
+#[cfg(not(any(feature = "std", feature = "no-std-float")))]
+compile_error!("You have to activate either the `std` or the `no-std-float` feature.");
 
 #[cfg(not(feature = "std"))]
-impl CoreFloat for f32 {
-    fn sin(self) -> f32 {
-        let tau = core::f32::consts::TAU;
-        let pi = core::f32::consts::PI;
-        let mut x = self - ((self / tau) as i32 as f32) * tau;
-        if x > pi { x -= tau; } else if x < -pi { x += tau; }
-        let x2 = x * x;
-        x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 / 5040.0)))
-    }
-    fn cos(self) -> f32 {
-        (self + core::f32::consts::FRAC_PI_2).sin()
-    }
-    fn tan(self) -> f32 {
-        let c = self.cos();
-        if c == 0.0 { 0.0 } else { self.sin() / c }
-    }
-    fn abs(self) -> f32 {
-        f32::from_bits(self.to_bits() & 0x7FFF_FFFF)
-    }
-}
+use core_maths::CoreFloat;
 
 #[cfg(feature = "apple-layout")]
 mod aat;

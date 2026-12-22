@@ -107,7 +107,7 @@ impl IsEven for usize {
 #[cfg(feature = "std")]
 #[inline]
 pub fn f32_abs(n: f32) -> f32 {
-    f32::from_bits(n.to_bits() & 0x7FFF_FFFF)
+    n.abs()
 }
 
 #[cfg(not(feature = "std"))]

@@ -146,8 +146,6 @@ silica-golden = { path = "desktop/golden" }
 silica-png = { path = "png" }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["opentype-layout", "apple-layout", "variable-fonts", "glyph-names", "no-std-float"] }
 rustybuzz = { version = "0.20.1", default-features = false }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
 silica-manifest = { path = "init/manifest" }
 silica-block = { path = "storage/block" }
 silica-fs = { path = "storage/fs" }
