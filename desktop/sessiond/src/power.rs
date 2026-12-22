@@ -1,8 +1,11 @@
-//! Pure `#![no_std]` power, battery, thermal, and `CapNotice`-bound wake-lock
-//! ledger for `silica.power.Manager` (BR-3).
+//! Pure `#![no_std]` ledger of `CapNotice`-bound wake-locks and their
+//! watchers for `silica.power.Manager` (BR-3).
 
 use alloc::vec::Vec;
 use silica_protocols::power::manager::{Error, PowerSource, PowerStatus, WakeKind};
+
+/// `PowerStatus::battery_pct` where the charge is not known.
+const UNKNOWN_CHARGE: u8 = 255;
 
 /// Maximum concurrent power status watchers.
 pub const MAX_WATCHERS: usize = 32;
@@ -18,10 +21,6 @@ pub struct WakeLock<H> {
 /// Pure power-management and wake-lock ledger.
 pub struct PowerLedger<N, H> {
     next_id: u64,
-    source: PowerSource,
-    battery_pct: u8,
-    charging: bool,
-    thermal_mc: i32,
     watchers: Vec<N>,
     locks: Vec<WakeLock<H>>,
 }
@@ -34,15 +33,7 @@ impl<N, H> Default for PowerLedger<N, H> {
 
 impl<N, H> PowerLedger<N, H> {
     pub const fn new() -> Self {
-        Self {
-            next_id: 1,
-            source: PowerSource::Ac,
-            battery_pct: 100,
-            charging: false,
-            thermal_mc: 0,
-            watchers: Vec::new(),
-            locks: Vec::new(),
-        }
+        Self { next_id: 1, watchers: Vec::new(), locks: Vec::new() }
     }
 
     /// Reap wake-locks whose `holder` capability has been deleted or revoked.
@@ -52,15 +43,18 @@ impl<N, H> PowerLedger<N, H> {
         self.locks.len() != before
     }
 
+    /// What is known of the machine's power: the wake-locks. The supply, the
+    /// charge and the temperature are behind ACPI methods nothing here can
+    /// run yet, so they are reported as not known, never guessed.
     pub fn status(&mut self, alive: impl FnMut(&H) -> bool) -> PowerStatus {
         let _ = self.settle(alive);
         let active_wakelocks = self.locks.len() as u32;
         let display_wakelocks = self.locks.iter().filter(|l| l.kind == WakeKind::Display).count() as u32;
         PowerStatus {
-            source: self.source,
-            battery_pct: self.battery_pct,
-            charging: self.charging,
-            thermal_mc: self.thermal_mc,
+            source: PowerSource::Unspecified,
+            battery_pct: UNKNOWN_CHARGE,
+            charging: false,
+            thermal_mc: 0,
             active_wakelocks,
             display_wakelocks,
         }
@@ -100,27 +94,6 @@ impl<N, H> PowerLedger<N, H> {
 
     pub fn notify_watchers(&mut self, mut signal: impl FnMut(&N) -> bool) {
         self.watchers.retain(|w| signal(w));
-    }
-
-    /// Update live platform power/battery/thermal telemetry (from dynamic ACPI
-    /// FADT/EC/thermal probes) and wake all subscribed `silica.power.Manager`
-    /// watchers when state changes.
-    pub fn update_telemetry(
-        &mut self,
-        source: PowerSource,
-        battery_pct: u8,
-        charging: bool,
-        thermal_mc: i32,
-        mut signal_watcher: impl FnMut(&N) -> bool,
-    ) {
-        let pct = battery_pct.min(100);
-        if self.source != source || self.battery_pct != pct || self.charging != charging || self.thermal_mc != thermal_mc {
-            self.source = source;
-            self.battery_pct = pct;
-            self.charging = charging;
-            self.thermal_mc = thermal_mc;
-            self.watchers.retain(|w| signal_watcher(w));
-        }
     }
 }
 

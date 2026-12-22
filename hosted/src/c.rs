@@ -1,72 +1,90 @@
-//! The C interface (include/silica.h): the hosted ABI under names and
-//! types a C program is written against. Every function that can fail
-//! returns the error negated (`SILICA_E*`, Linux's numbers).
+//! The C interface (include/silica.h), all the library exports. Every
+//! function that can fail returns the error negated (`SILICA_E*`, Linux's
+//! numbers).
 
 use crate::errno::*;
 use crate::{files, threads};
+use core::alloc::Layout;
 use core::ffi::{CStr, c_char, c_int};
 use files::Obj;
+
+/// A C string argument.
+unsafe fn string<'a>(p: *const c_char) -> Result<&'a [u8], i32> {
+    if p.is_null() {
+        return Err(EFAULT);
+    }
+    // SAFETY: the caller passes a NUL-terminated string.
+    Ok(unsafe { CStr::from_ptr(p) }.to_bytes())
+}
+
+/// 0, or the error negated.
+fn done(r: Result<(), i32>) -> c_int {
+    r.map_or_else(|e| -e, |()| 0)
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_open(path: *const c_char, flags: c_int) -> c_int {
     // SAFETY: the caller's string.
-    unsafe { crate::sys_open(path, flags, 0) }
+    unsafe { string(path) }.and_then(|p| files::open(p, flags)).unwrap_or_else(|e| -e)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_read(fd: c_int, buf: *mut u8, len: usize) -> isize {
-    // SAFETY: the caller's buffer.
-    unsafe { crate::sys_read(fd, buf, len) }
+    if buf.is_null() && len != 0 {
+        return -EFAULT as isize;
+    }
+    // SAFETY: the caller's buffer of `len` bytes.
+    let out = if len == 0 { &mut [][..] } else { unsafe { core::slice::from_raw_parts_mut(buf, len) } };
+    files::read(fd, out).map_or_else(|e| -e as isize, |n| n as isize)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_write(fd: c_int, buf: *const u8, len: usize) -> isize {
-    // SAFETY: the caller's buffer.
-    unsafe { crate::sys_write(fd, buf, len) }
+    if buf.is_null() && len != 0 {
+        return -EFAULT as isize;
+    }
+    // SAFETY: the caller's buffer of `len` bytes.
+    let bytes = if len == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(buf, len) } };
+    files::write(fd, bytes).map_or_else(|e| -e as isize, |n| n as isize)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn silica_seek(fd: c_int, offset: i64, whence: c_int) -> i64 {
-    crate::sys_lseek(fd, offset as isize, whence) as i64
+    files::seek(fd, offset, whence).unwrap_or_else(|e| -i64::from(e))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn silica_close(fd: c_int) -> c_int {
-    crate::sys_close(fd)
+    done(files::close(fd))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn silica_sync(fd: c_int) -> c_int {
-    crate::sys_fsync(fd)
+    done(files::sync(fd))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn silica_truncate(fd: c_int, size: u64) -> c_int {
-    files::truncate(fd, size).map_or_else(|e| -e, |()| 0)
+    done(files::truncate(fd, size))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_mkdir(path: *const c_char) -> c_int {
     // SAFETY: the caller's string.
-    unsafe { crate::sys_mkdir(path, 0o755) }
+    done(unsafe { string(path) }.and_then(|p| files::change(p, files::Change::MakeDir)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_remove(path: *const c_char) -> c_int {
     // SAFETY: the caller's string.
-    unsafe { crate::sys_unlink(path) }
+    done(unsafe { string(path) }.and_then(|p| files::change(p, files::Change::Remove)))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_rename(old_path: *const c_char, new_path: *const c_char) -> c_int {
-    if old_path.is_null() || new_path.is_null() {
-        return -EFAULT;
-    }
-    // SAFETY: the caller passes NUL-terminated C strings.
-    let old = unsafe { CStr::from_ptr(old_path) }.to_bytes();
-    // SAFETY: the caller passes NUL-terminated C strings.
-    let new = unsafe { CStr::from_ptr(new_path) }.to_bytes();
-    files::rename(old, new).map_or_else(|e| -e, |()| 0)
+    // SAFETY: the caller's strings.
+    let (old, new) = unsafe { (string(old_path), string(new_path)) };
+    done(old.and_then(|old| files::rename(old, new?)))
 }
 
 #[unsafe(no_mangle)]
@@ -94,12 +112,11 @@ pub struct Stat {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_stat(path: *const c_char, out: *mut Stat) -> c_int {
-    if path.is_null() || out.is_null() {
+    if out.is_null() {
         return -EFAULT;
     }
     // SAFETY: the caller's string.
-    let p = unsafe { CStr::from_ptr(path) }.to_bytes();
-    match files::stat_path(p) {
+    match unsafe { string(path) }.and_then(files::stat_path) {
         Ok(i) => {
             // SAFETY: the caller's result.
             unsafe { out.write(Stat { id: i.id, size: i.size, modified_ns: i.modified_ns, directory: c_int::from(i.dir) }) };
@@ -179,19 +196,30 @@ pub extern "C" fn silica_sleep_ns(ns: u64) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_random(buf: *mut u8, len: usize) {
-    // SAFETY: the caller's buffer.
-    unsafe { crate::sys_read_entropy(buf, len, 0) };
+    if len != 0 {
+        // SAFETY: the caller's buffer of `len` bytes.
+        silica_rt::random::fill(unsafe { core::slice::from_raw_parts_mut(buf, len) });
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn silica_alloc(size: usize, align: usize) -> *mut u8 {
-    crate::sys_malloc(size, align)
+    match Layout::from_size_align(size.max(1), align.max(1)) {
+        // SAFETY: a layout of non-zero size.
+        Ok(l) => unsafe { alloc::alloc::alloc(l) },
+        Err(_) => core::ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn silica_free(ptr: *mut u8, size: usize, align: usize) {
-    // SAFETY: the caller's allocation.
-    unsafe { crate::sys_free(ptr, size, align) }
+    if ptr.is_null() {
+        return;
+    }
+    if let Ok(l) = Layout::from_size_align(size.max(1), align.max(1)) {
+        // SAFETY: `ptr` was allocated with this layout (the caller's word).
+        unsafe { alloc::alloc::dealloc(ptr, l) }
+    }
 }
 
 /// The value of option `key` (NUL-terminated), or null.
@@ -212,5 +240,5 @@ pub unsafe extern "C" fn silica_option(key: *const c_char) -> *const c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn silica_exit(status: c_int) -> ! {
-    crate::sys_exit(status)
+    silica_rt::exit(i64::from(status))
 }

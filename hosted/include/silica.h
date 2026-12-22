@@ -1,7 +1,7 @@
 /*
- * silica.h: the hosted ABI for C programs (libsilica.a).
+ * silica.h: the hosted ABI for C programs (silica.o).
  *
- * A program links libsilica.a and defines
+ * A program links silica.o and defines
  *     int main(int argc, char **argv, char **envp);
  * argv holds its name; envp its options ("key=value"). What main returns is
  * its exit status.

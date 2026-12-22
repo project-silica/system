@@ -18,7 +18,6 @@ pub mod brand;
 pub mod chrome;
 pub mod draw;
 pub mod font;
-pub mod font_index;
 pub mod gamma;
 pub mod grapheme;
 pub mod icons;

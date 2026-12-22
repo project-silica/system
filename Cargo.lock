@@ -696,7 +696,6 @@ name = "silica-hosted"
 version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
- "silica-net",
  "silica-protocols",
  "silica-rt",
 ]
