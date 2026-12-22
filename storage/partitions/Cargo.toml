@@ -26,6 +26,7 @@ test = false
 bench = false
 
 [dependencies]
+silica-accel = { workspace = true }
 silica-rt = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }

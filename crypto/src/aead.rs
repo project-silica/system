@@ -3,6 +3,7 @@
 
 use crate::chacha20;
 use crate::poly1305::Poly1305;
+use silica_accel::chacha20::{BLOCKS, LEN, add};
 
 /// The length of the authentication tag.
 pub const TAG: usize = 16;
@@ -12,11 +13,10 @@ pub const TAG: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Forged;
 
-fn mac(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let mut block = chacha20::block(key, 0, nonce);
+/// The tag, under the one-time key in block 0 of the key stream (`front`).
+fn mac(front: &[u8; LEN], ad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
     let mut otk = [0u8; 32];
-    otk.copy_from_slice(&block[..32]);
-    crate::wipe(&mut block);
+    otk.copy_from_slice(&front[..32]);
     let mut p = Poly1305::new(&otk);
     crate::wipe(&mut otk);
     p.update(ad);
@@ -30,22 +30,35 @@ fn mac(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], ciphertext: &[u8]) -> [u8; 1
     p.finish()
 }
 
+/// Add the key stream from block 1 on to `text`: what `front` has of it,
+/// then the rest.
+fn apply(key: &[u8; 32], nonce: &[u8; 12], front: &[u8; LEN], text: &mut [u8]) {
+    let (start, rest) = text.split_at_mut(text.len().min(LEN - 64));
+    add(start, &front[64..]);
+    chacha20::apply(key, BLOCKS as u32, nonce, rest);
+}
+
 /// Encrypt `text` in place and return its tag: [`seal`] for a caller that
 /// keeps the tag elsewhere (a filesystem keeps a block's tag in the block
 /// that points to it, so a block of plaintext is a block of ciphertext).
 pub fn seal_detached(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], text: &mut [u8]) -> [u8; TAG] {
-    chacha20::apply(key, 1, nonce, text);
-    mac(key, nonce, ad, text)
+    let mut front = chacha20::front(key, nonce);
+    apply(key, nonce, &front, text);
+    let tag = mac(&front, ad, text);
+    crate::wipe(&mut front);
+    tag
 }
 
 /// Check `tag` over `text` and decrypt it in place. On [`Forged`] `text` is
 /// left as it came.
 pub fn open_detached(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], text: &mut [u8], tag: &[u8; TAG]) -> Result<(), Forged> {
-    if !crate::equal(&mac(key, nonce, ad, text), tag) {
-        return Err(Forged);
+    let mut front = chacha20::front(key, nonce);
+    let genuine = crate::equal(&mac(&front, ad, text), tag);
+    if genuine {
+        apply(key, nonce, &front, text);
     }
-    chacha20::apply(key, 1, nonce, text);
-    Ok(())
+    crate::wipe(&mut front);
+    if genuine { Ok(()) } else { Err(Forged) }
 }
 
 /// Encrypt `buf[..buf.len() - TAG]` in place and write its tag into the
@@ -53,8 +66,7 @@ pub fn open_detached(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], text: &mut [u8
 pub fn seal(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], buf: &mut [u8]) {
     let n = buf.len().checked_sub(TAG).expect("a sealed message has room for its tag");
     let (text, tag) = buf.split_at_mut(n);
-    chacha20::apply(key, 1, nonce, text);
-    tag.copy_from_slice(&mac(key, nonce, ad, text));
+    tag.copy_from_slice(&seal_detached(key, nonce, ad, text));
 }
 
 /// Check the tag in the last [`TAG`] bytes of `buf` and decrypt the rest
@@ -62,11 +74,8 @@ pub fn seal(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], buf: &mut [u8]) {
 /// decrypted).
 pub fn open(key: &[u8; 32], nonce: &[u8; 12], ad: &[u8], buf: &mut [u8]) -> Result<usize, Forged> {
     let n = buf.len().checked_sub(TAG).ok_or(Forged)?;
-    let (text, tag) = buf.split_at_mut(n);
-    if !crate::equal(&mac(key, nonce, ad, text), tag) {
-        return Err(Forged);
-    }
-    chacha20::apply(key, 1, nonce, text);
+    let (text, tag) = buf.split_last_chunk_mut::<TAG>().ok_or(Forged)?;
+    open_detached(key, nonce, ad, text, tag)?;
     Ok(n)
 }
 

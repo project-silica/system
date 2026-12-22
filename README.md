@@ -1,6 +1,6 @@
 # system
 
-Silica's userspace runtime, core services, modular drivers, storage/networking stacks, and in-OS test workloads. Depends only on `idl` and `kernel/{libsys,silica-formats}`.
+Silica's userspace runtime, core services, modular drivers, storage/networking stacks, and in-OS test workloads. Depends only on `idl` and `kernel/{libsys,silica-formats,silica-accel}`.
 
 ## Workspace Crates
 

@@ -6,7 +6,7 @@
 //! - [`x25519`]: Diffie-Hellman on Curve25519 (RFC 7748).
 //! - [`aead`]: ChaCha20-Poly1305 (RFC 8439), from [`chacha20`] and
 //!   [`poly1305`].
-//! - [`blake2s`]: BLAKE2s-256 (RFC 7693, the kernel's own), with HMAC and
+//! - [`blake2s`]: BLAKE2s-256 (RFC 7693), with HMAC and
 //!   Noise's HKDF.
 //! - [`siphash`]: SipHash-2-4, a keyed function of short inputs: where
 //!   names an adversary chooses are placed.

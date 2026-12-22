@@ -125,6 +125,7 @@ silica-formats = { path = "../kernel/formats" }
 silica-idl-rt = { path = "../idl/rt" }
 silica-idlc = { path = "../idl/idlc" }
 silica-rt = { path = "rt" }
+silica-accel = { path = "../kernel/accel" }
 silica-shm = { path = "shm" }
 silica-native = { path = "native" }
 silica-proc = { path = "proc" }
@@ -161,6 +162,8 @@ panic = "abort"
 # write: unoptimized, they took 40 s of the fast tier (two minutes on the
 # four processors of a check's runner). Checks stay on (overflow, debug
 # assertions): only the speed changes.
+[profile.dev.package.silica-accel]
+opt-level = 3
 [profile.dev.package.silica-crypto]
 opt-level = 3
 [profile.dev.package.silica-fs]
@@ -184,6 +187,9 @@ debug = "line-tables-only"
 overflow-checks = true
 [profile.release.package.silica-crypto]
 opt-level = "s"
+# Loops that are nothing but the processor's instructions.
+[profile.release.package.silica-accel]
+opt-level = 3
 [profile.release.package.silica-shm]
 opt-level = 3
 [profile.release.package.virtio-blk]

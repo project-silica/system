@@ -18,7 +18,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use silica_formats::blake2s::Blake2s;
+use silica_crypto::blake2s::Blake2s;
 use silica_pkg::DIGEST as PKG_DIGEST;
 use silica_pkg::app::{AppManifest, MAX_MEMORY_BITS, MIN_MEMORY_BITS};
 use silica_protocols::session::manager::{Error, State};

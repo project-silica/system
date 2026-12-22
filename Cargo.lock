@@ -187,7 +187,7 @@ dependencies = [
 name = "entropy"
 version = "0.0.0"
 dependencies = [
- "silica-formats",
+ "silica-crypto",
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",
@@ -449,6 +449,7 @@ dependencies = [
 name = "partitions"
 version = "0.0.0"
 dependencies = [
+ "silica-accel",
  "silica-block",
  "silica-idl-rt",
  "silica-protocols",
@@ -471,6 +472,7 @@ dependencies = [
 name = "pkgstore"
 version = "0.0.0"
 dependencies = [
+ "silica-crypto",
  "silica-formats",
  "silica-idl-rt",
  "silica-pkg",
@@ -565,6 +567,7 @@ dependencies = [
 name = "sessiond"
 version = "0.0.0"
 dependencies = [
+ "silica-crypto",
  "silica-formats",
  "silica-idl-rt",
  "silica-pkg",
@@ -620,6 +623,13 @@ name = "silica-abi"
 version = "0.0.0"
 
 [[package]]
+name = "silica-accel"
+version = "0.0.0"
+dependencies = [
+ "silica-formats",
+]
+
+[[package]]
 name = "silica-audio"
 version = "0.0.0"
 dependencies = [
@@ -641,7 +651,7 @@ dependencies = [
 name = "silica-crypto"
 version = "0.0.0"
 dependencies = [
- "silica-formats",
+ "silica-accel",
 ]
 
 [[package]]
@@ -750,6 +760,7 @@ dependencies = [
 name = "silica-pkg"
 version = "0.0.0"
 dependencies = [
+ "silica-crypto",
  "silica-formats",
  "silica-fs",
  "silica-protocols",
@@ -758,12 +769,17 @@ dependencies = [
 [[package]]
 name = "silica-png"
 version = "0.0.0"
+dependencies = [
+ "silica-accel",
+]
 
 [[package]]
 name = "silica-proc"
 version = "0.0.0"
 dependencies = [
  "libsys",
+ "silica-accel",
+ "silica-crypto",
  "silica-formats",
  "silica-rt",
 ]
@@ -798,6 +814,7 @@ name = "silica-rt"
 version = "0.0.0"
 dependencies = [
  "libsys",
+ "silica-accel",
  "silica-idl-rt",
  "silica-shm",
 ]
@@ -857,6 +874,7 @@ name = "slots"
 version = "0.0.0"
 dependencies = [
  "silica-block",
+ "silica-crypto",
  "silica-formats",
  "silica-idl-rt",
  "silica-protocols",
@@ -895,6 +913,8 @@ name = "systest"
 version = "0.0.0"
 dependencies = [
  "libsys",
+ "silica-accel",
+ "silica-crypto",
  "silica-formats",
  "silica-proc",
  "silica-rt",

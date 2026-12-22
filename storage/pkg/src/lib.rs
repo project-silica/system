@@ -33,7 +33,7 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use silica_formats::blake2s::Blake2s;
+use silica_crypto::blake2s::Blake2s;
 
 const MAGIC: &[u8; 12] = b"SILICA PKG\0\0";
 const VERSION: u32 = 1;

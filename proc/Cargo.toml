@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 libsys = { workspace = true }
+silica-crypto = { workspace = true }
 silica-formats = { workspace = true }
+silica-accel = { workspace = true }
 silica-rt = { workspace = true }
 
 [lints]

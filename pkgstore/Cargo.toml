@@ -27,6 +27,7 @@ bench = false
 [dependencies]
 silica-rt = { workspace = true }
 silica-pkg = { workspace = true }
+silica-crypto = { workspace = true }
 silica-formats = { workspace = true }
 silica-protocols = { workspace = true }
 silica-idl-rt = { workspace = true }

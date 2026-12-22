@@ -1239,7 +1239,7 @@ impl Manager {
             Some(p) => p.as_slice(),
             None => ramdisk::find(self.root.archive, self.services[i].program).unwrap_or(&[]),
         };
-        let h = silica_formats::blake2s::Blake2s::new().update(image).finish();
+        let h = silica_crypto::blake2s::Blake2s::new().update(image).finish();
         self.running[i].hash = Some(h);
         h
     }
@@ -2432,7 +2432,7 @@ const SECRET_ENTRY: &str = "machine.secret";
 /// and its name, the same at every boot and different for every service, in
 /// a frame of its own (a page, zeros after them).
 fn service_key(secret: &[u8; 32], name: &str) -> silica_rt::mem::Memory {
-    let mut key = silica_formats::blake2s::Blake2s::keyed(secret).update(b"silica service key").update(name.as_bytes()).finish();
+    let mut key = silica_crypto::blake2s::Blake2s::keyed(secret).update(b"silica service key").update(name.as_bytes()).finish();
     let m = silica_rt::mem::Memory::new(12).unwrap_or_else(|_| fail!("no memory for {name}'s key"));
     m.shared().write_bytes(0, &key);
     silica_crypto::wipe(&mut key);

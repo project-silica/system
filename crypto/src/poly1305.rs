@@ -2,17 +2,13 @@
 //! key must never authenticate two messages; [`crate::aead`] derives a
 //! fresh one for each.
 //!
-//! Three 44-bit limbs and 128-bit products, the shape of
-//! poly1305-donna-64 (every machine Silica runs on multiplies 64 by 64 in
-//! one instruction): no branch or index depends on the key or the message.
+//! The state is limbs of 44, 44 and 42 bits (`silica_accel::poly1305`).
 
-const M44: u64 = 0xfff_ffff_ffff;
-const M42: u64 = 0x3ff_ffff_ffff;
+use silica_accel::poly1305::{M42, M44};
 
 /// A Poly1305 computation in progress.
 pub struct Poly1305 {
     r: [u64; 3],
-    s: [u64; 2],
     h: [u64; 3],
     pad: [u64; 2],
     buf: [u8; 16],
@@ -28,44 +24,13 @@ impl Poly1305 {
         // r, clamped as the RFC says.
         let (t0, t1) = (le(key, 0), le(key, 8));
         let r = [t0 & 0xffc_0fff_ffff, ((t0 >> 44) | (t1 << 20)) & 0xfff_ffc0_ffff, (t1 >> 24) & 0x00f_ffff_fc0f];
-        let s = [r[1] * 20, r[2] * 20];
-        Poly1305 { r, s, h: [0; 3], pad: [le(key, 16), le(key, 24)], buf: [0; 16], len: 0 }
+        Poly1305 { r, h: [0; 3], pad: [le(key, 16), le(key, 24)], buf: [0; 16], len: 0 }
     }
 
     /// Whole 16-byte blocks; `hibit` is 2^128 for each (in the top limb),
     /// 0 for the padded last one (whose 1 byte is already in it).
     fn blocks(&mut self, m: &[[u8; 16]], hibit: u64) {
-        let [r0, r1, r2] = self.r.map(u128::from);
-        let [s1, s2] = self.s.map(u128::from);
-        let [mut h0, mut h1, mut h2] = self.h;
-        for m in m {
-            // No sum here can overflow (limbs are below 2^45 going in, the
-            // multipliers below 2^47: each product is below 2^92, three
-            // of them below 2^94), so none is checked: this loop is what
-            // every sealed block's time is spent in.
-            let (t0, t1) = (le(m, 0), le(m, 8));
-            h0 = h0.wrapping_add(t0 & M44);
-            h1 = h1.wrapping_add(((t0 >> 44) | (t1 << 20)) & M44);
-            h2 = h2.wrapping_add(((t1 >> 24) & M42) | hibit);
-            let (a0, a1, a2) = (u128::from(h0), u128::from(h1), u128::from(h2));
-            let m = |x: u128, y: u128| x.wrapping_mul(y);
-            let d0 = m(a0, r0).wrapping_add(m(a1, s2)).wrapping_add(m(a2, s1));
-            let mut d1 = m(a0, r1).wrapping_add(m(a1, r0)).wrapping_add(m(a2, s2));
-            let mut d2 = m(a0, r2).wrapping_add(m(a1, r1)).wrapping_add(m(a2, r0));
-            let mut c = (d0 >> 44) as u64;
-            h0 = d0 as u64 & M44;
-            d1 = d1.wrapping_add(u128::from(c));
-            c = (d1 >> 44) as u64;
-            h1 = d1 as u64 & M44;
-            d2 = d2.wrapping_add(u128::from(c));
-            c = (d2 >> 42) as u64;
-            h2 = d2 as u64 & M42;
-            h0 = h0.wrapping_add(c.wrapping_mul(5));
-            c = h0 >> 44;
-            h0 &= M44;
-            h1 = h1.wrapping_add(c);
-        }
-        self.h = [h0, h1, h2];
+        silica_accel::poly1305::blocks(&mut self.h, &self.r, hibit, m);
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -164,11 +129,10 @@ fn wipe_wide(w: &mut [u64]) {
 }
 
 impl Poly1305 {
-    /// Its key (`r`, `s`, `pad`) and what it computed are secret: zeroed,
+    /// Its key (`r`, `pad`) and what it computed are secret: zeroed,
     /// as dropping it does.
     fn forget(&mut self) {
         wipe_wide(&mut self.r);
-        wipe_wide(&mut self.s);
         wipe_wide(&mut self.h);
         wipe_wide(&mut self.pad);
         crate::wipe(&mut self.buf);
@@ -192,9 +156,9 @@ mod tests {
     fn its_key_and_state_are_zeroed_when_done_with() {
         let mut p = Poly1305::new(&[0x5a; 32]);
         p.update(b"a message whose tag is secret until sent");
-        assert!(p.r.iter().chain(&p.s).chain(&p.pad).any(|w| *w != 0) && p.h.iter().any(|w| *w != 0));
+        assert!(p.r.iter().chain(&p.pad).any(|w| *w != 0) && p.h.iter().any(|w| *w != 0));
         p.forget();
-        assert!(p.r.iter().chain(&p.s).chain(&p.h).chain(&p.pad).all(|w| *w == 0) && p.buf.iter().all(|b| *b == 0));
+        assert!(p.r.iter().chain(&p.h).chain(&p.pad).all(|w| *w == 0) && p.buf.iter().all(|b| *b == 0));
     }
 
     #[test]
@@ -332,9 +296,9 @@ mod against_the_definition {
             x ^= x << 17;
             x
         };
-        for round in 0..400 {
+        for round in 0..1600 {
             let mut key = [0u8; 32];
-            let mut msg = [0u8; 150];
+            let mut msg = [0u8; 700];
             // Random bytes, and the extremes that make limbs carry: all
             // ones, all zeros, in key and message.
             for b in key.iter_mut().chain(msg.iter_mut()) {

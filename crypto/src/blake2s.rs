@@ -1,8 +1,9 @@
-//! BLAKE2s-256 (RFC 7693; the kernel's own, `silica_formats::blake2s`,
-//! which the loader conditions boot entropy with), and the HMAC and HKDF
-//! that Noise builds on it.
+//! BLAKE2s-256 (RFC 7693), and the HMAC and HKDF that Noise builds on it.
+//!
+//! The hash is `silica_formats::blake2s`, the one the loader and the readers
+//! of signed images use, with the processor's compression function.
 
-pub use silica_formats::blake2s::Blake2s;
+pub use silica_accel::blake2s::Blake2s;
 
 /// The hash's length, and Noise's `HASHLEN`.
 pub const LEN: usize = 32;

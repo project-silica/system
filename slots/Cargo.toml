@@ -33,6 +33,7 @@ silica-rt = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }
 silica-block = { workspace = true }
+silica-crypto = { workspace = true }
 silica-formats = { workspace = true }
 
 [features]
