@@ -112,6 +112,13 @@ name = "silica-abi"
 version = "0.0.0"
 
 [[package]]
+name = "silica-accel"
+version = "0.0.0"
+dependencies = [
+ "silica-formats",
+]
+
+[[package]]
 name = "silica-audio"
 version = "0.0.0"
 dependencies = [
@@ -124,6 +131,10 @@ version = "0.0.0"
 dependencies = [
  "silica-rt",
 ]
+
+[[package]]
+name = "silica-formats"
+version = "0.0.0"
 
 [[package]]
 name = "silica-idl-rt"
@@ -146,6 +157,7 @@ name = "silica-rt"
 version = "0.0.0"
 dependencies = [
  "libsys",
+ "silica-accel",
  "silica-idl-rt",
  "silica-shm",
 ]

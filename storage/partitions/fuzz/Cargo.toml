@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 partitions = { path = ".." }
+silica-formats = { path = "../../../../kernel/formats" }
 
 [[bin]]
 name = "gpt"
