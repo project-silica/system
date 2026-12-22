@@ -510,6 +510,69 @@ fn exfat_read_written_and_checked_by_its_own_tools() {
     fs::remove_dir_all(d).unwrap();
 }
 
+/// What is asked of a volume, given two of its objects.
+type Ask<'a> = &'a dyn Fn(&mut dyn Volume, u64, u64) -> Result<(), Error>;
+
+/// Two entries for one directory: a medium can say that an entry's
+/// clusters are the root's, or those of the directory it lies in. Such an
+/// entry is refused, whatever is asked of it, and nothing else is harmed.
+#[test]
+fn exfat_entry_that_names_a_directory_which_has_one() {
+    let d = dir("exfat-one-entry");
+    let img = d.join("base");
+    fs::write(&img, vec![0u8; 4 << 20]).unwrap();
+    tool("mkfs.exfat", &["-q", "-c", "512", img.to_str().unwrap()]);
+    let (_, mut v) = open(&img, false);
+    let sub = v.create(ROOT, "sub", Kind::Directory, 0).unwrap();
+    for name in ["evil", "other"] {
+        v.create(sub, name, Kind::Directory, 0).unwrap();
+    }
+    v.sync().unwrap();
+    drop(v);
+    let base = fs::read(&img).unwrap();
+    // Where the entry set of a directory is, and its first cluster.
+    let set_of = |name: &str| {
+        let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let at = (0..base.len() - 96)
+            .step_by(32)
+            .find(|at| base[*at] == 0x85 && base[at + 64] == 0xC1 && base[at + 66..].starts_with(&units))
+            .unwrap();
+        (at, u32::from_le_bytes(base[at + 52..at + 56].try_into().unwrap()))
+    };
+    let root = u32::from_le_bytes(base[96..100].try_into().unwrap());
+    let at = set_of("evil").0;
+    for (whose, first) in [("the root's", root), ("its own directory's", set_of("sub").1)] {
+        for len in [0u64, 512, 1024] {
+            let mut bytes = base.clone();
+            let set = &mut bytes[at..at + 96];
+            set[40..48].copy_from_slice(&len.to_le_bytes());
+            set[52..56].copy_from_slice(&first.to_le_bytes());
+            set[56..64].copy_from_slice(&len.to_le_bytes());
+            let sum = set.iter().enumerate().filter(|(i, _)| !(2..4).contains(i));
+            let sum = sum.fold(0u16, |s, (_, b)| s.rotate_right(1).wrapping_add(u16::from(*b)));
+            set[2..4].copy_from_slice(&sum.to_le_bytes());
+            let ask = |what: &str, ask: Ask| {
+                let (_, mut v) = mount(Mem { bytes: bytes.clone(), path: d.join("evil") }, false).unwrap_or_else(|e| panic!("{e:?}"));
+                let sub = v.lookup(ROOT, "sub").unwrap().0;
+                v.list(sub, 0, 10).unwrap();
+                let evil = v.lookup(sub, "evil").unwrap().0;
+                assert_eq!(ask(&mut *v, sub, evil), Err(Error::Corrupt), "{what}: {len} bytes, {whose}");
+                // The root and the directory are what they were.
+                assert_eq!(v.lookup(ROOT, "sub").unwrap().0, sub);
+                assert_eq!(v.stat(ROOT).unwrap().size, 1);
+                assert_eq!(v.stat(sub).unwrap().size, 2);
+                v.rename(sub, "other", ROOT, "moved", 0).unwrap();
+                assert_eq!(v.stat(ROOT).unwrap().size, 2);
+            };
+            ask("opened", &|v, _, evil| v.list(evil, 0, 10).map(|_| ()));
+            ask("removed", &|v, sub, _| v.unlink(sub, "evil", 0));
+            ask("moved", &|v, sub, _| v.rename(sub, "evil", ROOT, "gone", 0));
+            ask("replaced", &|v, sub, _| v.rename(sub, "other", sub, "evil", 0));
+        }
+    }
+    fs::remove_dir_all(d).unwrap();
+}
+
 #[test]
 fn what_is_not_a_volume_is_not_mounted() {
     for len in [0usize, 100, 512, 4096, 1 << 20] {
