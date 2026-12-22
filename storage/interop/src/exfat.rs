@@ -588,6 +588,16 @@ impl<M: Media> Exfat<M> {
         Ok(found)
     }
 
+    /// A directory has one entry: `f`, at `loc`, is refused when the
+    /// cluster it starts at is the root's or was reached as a directory by
+    /// another. Else one entry could remove or move what the other holds.
+    fn only_entry(&self, loc: Loc, f: &Found) -> Result<(), Error> {
+        match self.dirs.get(&f.chain.first) {
+            Some(d) if d.parent != Some(loc) => Err(Error::Corrupt),
+            _ => Ok(()),
+        }
+    }
+
     /// The directory `id` names.
     fn dir_of(&mut self, id: u64) -> Result<DirInfo, Error> {
         if id == ROOT {
@@ -601,6 +611,7 @@ impl<M: Media> Exfat<M> {
         if !(2..self.end).contains(&f.chain.first) || f.chain.len == 0 || f.chain.len > u64::from(DIR_ENTRIES) * 32 {
             return Err(Error::Corrupt);
         }
+        self.only_entry(loc, &f)?;
         let info = DirInfo { chain: f.chain, parent: Some(loc) };
         self.dirs.insert(f.chain.first, info);
         Ok(info)
@@ -758,6 +769,7 @@ impl<M: Media> Exfat<M> {
             if f.chain.len > u64::from(DIR_ENTRIES) * 32 {
                 return Err(Error::Corrupt);
             }
+            self.only_entry((dir.chain.first, f.index), f)?;
             if !self.empty(f.chain)? {
                 return Err(Error::NotEmpty);
             }
@@ -958,8 +970,11 @@ impl<M: Media> Volume for Exfat<M> {
         if f.attributes & ATTR_READ_ONLY != 0 {
             return Err(Error::ReadOnly);
         }
-        if f.dir() && self.within(to.chain.first, f.chain.first) {
-            return Err(Error::InvalidName);
+        if f.dir() {
+            self.only_entry((from.chain.first, f.index), &f)?;
+            if self.within(to.chain.first, f.chain.first) {
+                return Err(Error::InvalidName);
+            }
         }
         let same = from.chain.first == to.chain.first;
         if let Some(there) = self.find(to.chain, new)?
