@@ -258,18 +258,30 @@ impl Tests {
 
     /// Round trips while the root task keeps moving both programs between
     /// processors: a move is invisible to the thread moved, even in the
-    /// middle of a call, so the client loses and repeats nothing.
+    /// middle of a call, so the client loses and repeats nothing. How often
+    /// the root task runs beside the pair is the scheduler's to say, so
+    /// pairs follow one another until they were moved `MOVES` times.
     fn moved_mid_call(&mut self) -> Outcome {
-        let ep = self.endpoint()?;
+        const MOVES: u64 = 50;
         let cpus = self.root.parent.cpus;
-        let server = self.start(SERVER, [0, 0], 1, &[Grant::lend(ep, Rights::READ)])?.0.thread();
-        let (client, id) = self.start(CLIENT, [200_000, 0], 2, &[Grant::badged(ep, SEND, 1)])?;
-        let client = client.thread();
+        let start_pair = |t: &mut Self| -> Result<_, &'static str> {
+            let ep = t.endpoint()?;
+            let server = t.start(SERVER, [0, 0], 1, &[Grant::lend(ep, Rights::READ)])?.0.thread();
+            let (client, id) = t.start(CLIENT, [200_000, 0], 2, &[Grant::badged(ep, SEND, 1)])?;
+            Ok((server, client.thread(), id))
+        };
+        let (mut server, mut client, mut id) = start_pair(self)?;
         let (start, mut moves) = (silica_rt::clock().now(), 0u64);
         let (limit, mut said) = (self.patience(120 * SECOND), start);
         loop {
             match sys::recv(self.root.parent.exit, Wait::Until(silica_rt::clock().now() + 50_000)) {
-                Ok(m) if m.badge == id && m.words[0] == 0 => break,
+                Ok(m) if m.badge == id && m.words[0] == 0 => {
+                    if moves >= MOVES {
+                        break;
+                    }
+                    self.clean()?;
+                    (server, client, id) = start_pair(self)?;
+                }
                 Ok(m) => {
                     println!("systest:   exit report from {} (client {id}, server {}): status {}", m.badge, id - 1, m.words[0] as i64);
                     return Err("the client lost or repeated a round trip, or the server exited (a line above says which)");
@@ -293,7 +305,7 @@ impl Tests {
             }
         }
         println!("systest: the pair was moved {moves} times during its round trips");
-        if moves < 10 { Err("the pair finished before it was moved often enough to test anything") } else { Ok(()) }
+        Ok(())
     }
 
     /// A million round trips while a third program takes the client's
