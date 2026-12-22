@@ -19,7 +19,6 @@
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
-#![feature(core_float_math)]
 
 extern crate alloc;
 

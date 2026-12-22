@@ -161,7 +161,7 @@ impl<M: Media> Iso<M> {
             }
         };
         if let Names::RockRidge(skip) = self.names {
-            let from = 33 + raw.len() + usize::from(raw.len() % 2 == 0) + skip;
+            let from = 33 + raw.len() + usize::from(raw.len().is_multiple_of(2)) + skip;
             let mut area: Vec<u8> = b.get(from..).unwrap_or(&[]).to_vec();
             let mut theirs: Option<Vec<u8>> = None;
             let mut hops = 0;

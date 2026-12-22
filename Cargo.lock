@@ -868,6 +868,9 @@ dependencies = [
 [[package]]
 name = "silica-wasm"
 version = "0.0.0"
+dependencies = [
+ "silica-accel",
+]
 
 [[package]]
 name = "slots"

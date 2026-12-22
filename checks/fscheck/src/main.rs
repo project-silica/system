@@ -787,7 +787,7 @@ fn load(root: &mut Dir, dir: &mut Dir, system: &mut system::Client<Channel, Hand
         f.sync().map_err(|e| format!("sync of record {k}: {e:?}"))?;
         println!("fscheck: committed {k}");
         k += 1;
-        if k % 40 == 0 && k <= 400 {
+        if k.is_multiple_of(40) && k <= 400 {
             // The service is ended with a record written and not
             // committed: that one may be lost, none before it.
             record(k, &mut rec);
@@ -913,7 +913,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
-    if s.len() % 2 != 0 || !s.is_ascii() {
+    if !s.len().is_multiple_of(2) || !s.is_ascii() {
         return Err(format!("not a key in hexadecimal: {s}"));
     }
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| format!("not a key in hexadecimal: {s}"))).collect()
