@@ -1457,8 +1457,20 @@ impl CompositorCore {
         }
     }
 
+    /// The compositor a session manager is to take over: at the machine's
+    /// start (`fresh`), or in place of one that ended. Locked until the
+    /// session manager says somebody is logged in: until it has spoken, no
+    /// program's window is shown or takes the keyboard. (It began unlocked,
+    /// so programs could until the first lock came, and again whenever the
+    /// compositor ended behind a lock screen.)
+    pub fn for_session(fresh: bool) -> Self {
+        let mut core = if fresh { Self::starting() } else { Self::new() };
+        core.set_locked(true);
+        core
+    }
+
     /// Show the prism from the first scanout. Waiting for Login costs no timer wakes.
-    pub fn starting() -> Self {
+    fn starting() -> Self {
         Self { startup: true, ..Self::new() }
     }
 
@@ -5476,6 +5488,22 @@ mod tests {
         assert_eq!(c.take_hotkey(), ShellHotkey::None);
         c.handle_key(hid::KEY_LSUPER, true, 3);
         assert_eq!(c.handle_key(hid::KEY_LSUPER, false, 4), ShellHotkey::CommandPrism);
+    }
+
+    #[test]
+    fn a_compositor_is_locked_until_the_session_manager_has_spoken() {
+        for fresh in [true, false] {
+            let mut c = CompositorCore::for_session(fresh);
+            c.set_outputs(test_core().outputs().to_vec());
+            let win = c.create_surface("Early", "app", SurfaceRole::Normal, 400, 300).unwrap();
+            attach_configured(&mut c, win);
+            c.show_surface(win, &[]);
+            assert!(c.is_locked());
+            assert!(!c.focus_window(win), "a window took the keyboard before anybody logged in");
+            assert_eq!(c.focused_window_id(), None);
+            c.set_locked(false);
+            assert!(c.focus_window(win));
+        }
     }
 
     #[test]

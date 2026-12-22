@@ -427,7 +427,7 @@ impl CompositorService {
         let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
         let apps = keep.as_ref().map_or_else(|| AppIdentities::empty(0), kept_apps);
         // On recovery the session already has application identities.
-        let core = if apps.name(0).is_none() { CompositorCore::starting() } else { CompositorCore::new() };
+        let core = CompositorCore::for_session(apps.name(0).is_none());
         Self {
             devices,
             core,
