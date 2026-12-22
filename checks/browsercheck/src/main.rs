@@ -9,7 +9,7 @@
 //! 3. `browser.lazy_clipboard_hud`  — focus-gated lazy multi-MIME clipboard (direct Frame->Frame) + privacy HUD.
 //! 4. `browser.fs_locks_map_ro`     — RO `LOCK_SH`, SQLite byte-range `lock_range`, zero-copy `map_ro`, `allocate`, `sync_range`.
 //! 5. `browser.net_gso_pmtu_dot`    — UDP v2 GSO 4x512B coalesced loopback, `path_mtu`, TCP `TcpOptionsV2`, RFC 7858 TLS 1.3 DoT.
-//! 6. `browser.font_index_and_acpi` — pre-indexed `fonts.index` lookup + sessiond active state check.
+//! 6. `browser.session_active`      — nobody's window takes the keyboard before login; the session is `Active` after.
 //!
 //! Prints `TEST browser.<case> PASS` per sub-suite and `BROWSERCHECK OK` on exit 0.
 #![no_std]
@@ -127,9 +127,24 @@ fn test_grow_and_minidump() -> Result<(), String> {
     Ok(())
 }
 
+/// Set the machine up and log in, as its first user would.
+fn log_in(session: &mut session_mgr::Client<Channel, Handle>, note: &OwnedObject) -> Result<(), String> {
+    let deadline = silica_rt::clock().now() + 10 * SECOND;
+    while !matches!(session.status(), Ok(r) if r.status.state == session_mgr::State::Locked) {
+        if silica_rt::clock().now() >= deadline {
+            return Err(String::from("the session manager did not come up"));
+        }
+        sleep_ms(note, 20);
+    }
+    session.set_credentials("silica", "", "browsercheck").map_err(|e| format!("first-boot set-up: {e:?}"))?;
+    session.login("silica", "browsercheck").map_err(|e| format!("login: {e:?}"))?;
+    Ok(())
+}
+
 fn test_lazy_clipboard_and_privacy_hud() -> Result<(), String> {
     let mut comp = compositor::Client::<Channel, Handle>::from(Channel::within(COMPOSITOR_CAP, RPC_LIMIT));
     let note = new_note()?;
+    let mut session = session_mgr::Client::<Channel, Handle>::from(Channel::within(SESSION_CAP, RPC_LIMIT));
     // Wait briefly until compositor has at least one display ready.
     for _ in 0..50 {
         if let Ok(d) = comp.displays_v2()
@@ -178,6 +193,13 @@ fn test_lazy_clipboard_and_privacy_hud() -> Result<(), String> {
 
     let mut s1 = surface::Client::<Channel, Handle>::from(Channel::owned_within(w1_rep.surface, RPC_LIMIT));
     let mut s2 = surface::Client::<Channel, Handle>::from(Channel::owned_within(w2_rep.surface, RPC_LIMIT));
+
+    // Nobody has logged in: no program's window may take the keyboard,
+    // whether the session manager has locked the screen yet or not.
+    if comp.control_window(w1_rep.surface_id, WindowAction::Focus).is_ok() {
+        return Err(String::from("a window took the keyboard before anybody logged in"));
+    }
+    log_in(&mut session, &note)?;
 
     // Focus w1 explicitly so w1 owns focus and w2 is unfocused.
     comp.control_window(w1_rep.surface_id, WindowAction::Focus).map_err(|e| format!("focus w1: {e:?}"))?;
@@ -487,19 +509,14 @@ fn test_net_gso_pmtu_tcp_v2_dot() -> Result<(), String> {
 }
 
 fn test_session_and_power() -> Result<(), String> {
-    let mut sess = session_mgr::Client::<Channel, Handle>::from(Channel::within(SESSION_CAP, RPC_LIMIT));
-    let note = new_note()?;
-    for _ in 0..50 {
-        if sess.status().is_ok() {
-            break;
-        }
-        sleep_ms(&note, 20);
+    let mut session = session_mgr::Client::<Channel, Handle>::from(Channel::within(SESSION_CAP, RPC_LIMIT));
+    let state = session.status().map_err(|e| format!("session status: {e:?}"))?.status.state;
+    if state != session_mgr::State::Active {
+        return Err(format!("expected an Active session after login, got {state:?}"));
     }
-    let st = sess.status().map_err(|e| format!("session status: {e:?}"))?;
     // Verify free slot allocator works cleanly after CapSpace growth.
     if let Some(s) = free_slot() {
         release_slot(s);
     }
-    let _ = st;
     Ok(())
 }
