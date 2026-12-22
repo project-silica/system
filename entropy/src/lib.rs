@@ -11,7 +11,7 @@
 #![no_std]
 #![deny(unsafe_code)]
 
-use silica_formats::blake2s::Blake2s;
+use silica_crypto::blake2s::Blake2s;
 
 /// Domain separation of the three uses of the key, and of a read's digest.
 const MIX: &[u8] = b"silica.entropy mix";

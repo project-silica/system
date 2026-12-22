@@ -58,17 +58,8 @@ pub struct Entry {
     pub name: String,
 }
 
-/// CRC-32 (IEEE, reflected), as the GPT uses.
-pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut c = !0u32;
-    for &b in bytes {
-        c ^= b as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 };
-        }
-    }
-    !c
-}
+/// The CRC-32 the GPT carries.
+pub use silica_accel::crc32::crc32;
 
 fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])

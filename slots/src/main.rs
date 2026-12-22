@@ -37,7 +37,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use silica_block::client::Disk;
 use silica_block::{Op, Request};
-use silica_formats::blake2s::Blake2s;
+use silica_crypto::blake2s::Blake2s;
 use silica_formats::slots::{self, Booted, Layout, Plan, State};
 use silica_formats::{bootsig, gpt};
 use silica_idl_rt::{Array, Caller, CapList};

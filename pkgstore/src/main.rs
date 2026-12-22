@@ -41,7 +41,7 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use silica_formats::blake2s::Blake2s;
+use silica_crypto::blake2s::Blake2s;
 use silica_formats::pkgsig;
 use silica_idl_rt::{Array, CallError, Caller, CapList, Header, Status, encode_error_reply, status_reply};
 use silica_pkg::pack::{PackReader, Span, parse_pack};

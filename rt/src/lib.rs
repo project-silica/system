@@ -305,19 +305,6 @@ pub const OPTIONS_MAX: usize = 4096 - OPTIONS_OFFSET - 2;
 /// The start-up page's address (0: none, as in the root task).
 static INFO_PAGE: AtomicU64 = AtomicU64::new(0);
 
-/// Sanitized CPU ISA feature block from [`ProcessInfo::cpu_features`] (0 syscalls).
-pub fn cpu_features() -> [u64; 4] {
-    let at = INFO_PAGE.load(Ordering::Relaxed) as usize;
-    if at == 0 {
-        return [0; 4];
-    }
-    // SAFETY: `INFO_PAGE` points to the live read-only `ProcessInfo` mapped at startup.
-    #[allow(unsafe_code)]
-    unsafe {
-        (*core::ptr::with_exposed_provenance::<ProcessInfo>(at)).cpu_features
-    }
-}
-
 /// The program's options, as its parent gave them (see [`OPTIONS_OFFSET`]).
 pub fn options() -> &'static str {
     let at = INFO_PAGE.load(Ordering::Relaxed) as usize;
@@ -498,6 +485,12 @@ pub fn init_process(info: &'static ProcessInfo) {
     }
     SAYS_SERVING.store(info.says_serving != 0, Ordering::Relaxed);
     INFO_PAGE.store(core::ptr::from_ref(info).expose_provenance() as u64, Ordering::Relaxed);
+    // SAFETY: the kernel names what every processor has and it saves; each
+    // parent passes the block on as it came.
+    #[allow(unsafe_code)]
+    unsafe {
+        silica_accel::init(&info.cpu_features);
+    }
     init(slots::DEBUG, info.clock);
     // The seed the parent put after the record (`random::SEED_OFFSET`), in
     // the start-up page, which is the program's own and mapped read-write:

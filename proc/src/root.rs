@@ -50,6 +50,11 @@ pub fn start(info: &'static RootInfo, secret: [u64; 4]) -> Result<Root, &'static
     if info.magic != ROOT_MAGIC {
         return Err("the kernel's start-up record has the wrong magic");
     }
+    // SAFETY: the kernel names what every processor has and it saves.
+    #[allow(unsafe_code)]
+    unsafe {
+        silica_accel::init(&info.cpu_features);
+    }
     if info.entropy_sources == 0 {
         // Every program's generator descends from this one.
         silica_rt::println!("ERROR: the boot loader found no source of randomness it trusts: random numbers are predictable");

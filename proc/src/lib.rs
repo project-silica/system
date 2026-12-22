@@ -356,7 +356,7 @@ pub fn format_minidump(app_id: &str, ip: u64, addr: u64, code: u64, sp: u64, thr
 /// nothing about `boot` or about another's (the service manager's `seed`
 /// declaration; the entropy service is seeded so).
 pub fn seed(boot: &[u8; 32], name: &str, start: u64) -> [u8; 32] {
-    silica_formats::blake2s::Blake2s::keyed(boot).update(b"silica child seed").update(name.as_bytes()).update(&start.to_le_bytes()).finish()
+    silica_crypto::blake2s::Blake2s::keyed(boot).update(b"silica child seed").update(name.as_bytes()).update(&start.to_le_bytes()).finish()
 }
 
 /// Why a program could not be started.

@@ -37,7 +37,7 @@ use sessiond::{
     derive_tpm_auth, hash_tpm_verify_token, is_valid_username, keeps_crashing, launch_memory_plan, parse_launch_spec, settings_tab_arg,
     valid_mime_type, wipe_bytes,
 };
-use silica_formats::blake2s::Blake2s;
+use silica_crypto::blake2s::Blake2s;
 use silica_formats::elf::Elf;
 use silica_idl_rt::{Array, Caller, CapList, Header, MAX_MESSAGE, Status, encode_error_reply, refusal, status_reply};
 use silica_pkg::DIGEST as PKG_DIGEST;

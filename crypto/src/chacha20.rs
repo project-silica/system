@@ -1,109 +1,38 @@
 //! ChaCha20 (RFC 8439 section 2.4): a 256-bit key, a 96-bit nonce and a
 //! 32-bit block counter make a key stream that is added to the data.
 
-fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(12);
-    s[a] = s[a].wrapping_add(s[b]);
-    s[d] = (s[d] ^ s[a]).rotate_left(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_left(7);
-}
+use silica_accel::chacha20 as accel;
 
-fn word(b: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+/// What block `counter` starts from (section 2.3).
+fn state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
+    let mut init = [0u32; 16];
+    init[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
+    for (w, b) in init[4..12].iter_mut().zip(key.as_chunks().0) {
+        *w = u32::from_le_bytes(*b);
+    }
+    init[12] = counter;
+    for (w, b) in init[13..].iter_mut().zip(nonce.as_chunks().0) {
+        *w = u32::from_le_bytes(*b);
+    }
+    init
 }
 
 /// The 64-byte block of key stream number `counter`.
 pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
-    let mut init = [0u32; 16];
-    init[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
-    for i in 0..8 {
-        init[4 + i] = word(key, i);
-    }
-    init[12] = counter;
-    for i in 0..3 {
-        init[13 + i] = word(nonce, i);
-    }
-    let mut s = init;
-    for _ in 0..10 {
-        quarter(&mut s, 0, 4, 8, 12);
-        quarter(&mut s, 1, 5, 9, 13);
-        quarter(&mut s, 2, 6, 10, 14);
-        quarter(&mut s, 3, 7, 11, 15);
-        quarter(&mut s, 0, 5, 10, 15);
-        quarter(&mut s, 1, 6, 11, 12);
-        quarter(&mut s, 2, 7, 8, 13);
-        quarter(&mut s, 3, 4, 9, 14);
-    }
-    let mut out = [0u8; 64];
-    for i in 0..16 {
-        out[4 * i..4 * i + 4].copy_from_slice(&s[i].wrapping_add(init[i]).to_le_bytes());
-    }
-    // Both hold the key, and the state the key stream is from.
+    let mut init = state(key, counter, nonce);
+    let out = accel::block(&init);
     crate::wipe_words(&mut init);
-    crate::wipe_words(&mut s);
     out
 }
 
-/// Lanes of the wide kernel: eight blocks of key stream at a time, each
-/// word of the state held eight across so the compiler turns every step
-/// into one vector operation (AVX2 on AMD64 v3, NEON pairs on AArch64).
-const WIDE: usize = 8;
-
-#[inline(always)]
-fn quarter_wide(s: &mut [[u32; WIDE]; 16], a: usize, b: usize, c: usize, d: usize) {
-    for l in 0..WIDE {
-        s[a][l] = s[a][l].wrapping_add(s[b][l]);
-        s[d][l] = (s[d][l] ^ s[a][l]).rotate_left(16);
-        s[c][l] = s[c][l].wrapping_add(s[d][l]);
-        s[b][l] = (s[b][l] ^ s[c][l]).rotate_left(12);
-        s[a][l] = s[a][l].wrapping_add(s[b][l]);
-        s[d][l] = (s[d][l] ^ s[a][l]).rotate_left(8);
-        s[c][l] = s[c][l].wrapping_add(s[d][l]);
-        s[b][l] = (s[b][l] ^ s[c][l]).rotate_left(7);
-    }
-}
-
-/// Add the key stream of blocks `counter .. counter + 8` on to `data`.
-fn apply_wide(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8; 64 * WIDE]) {
-    let mut init = [[0u32; WIDE]; 16];
-    for (i, c) in [0x6170_7865u32, 0x3320_646e, 0x7962_2d32, 0x6b20_6574].into_iter().enumerate() {
-        init[i] = [c; WIDE];
-    }
-    for i in 0..8 {
-        init[4 + i] = [word(key, i); WIDE];
-    }
-    for (l, c) in init[12].iter_mut().enumerate() {
-        *c = counter.wrapping_add(l as u32);
-    }
-    for i in 0..3 {
-        init[13 + i] = [word(nonce, i); WIDE];
-    }
-    let mut s = init;
-    for _ in 0..10 {
-        quarter_wide(&mut s, 0, 4, 8, 12);
-        quarter_wide(&mut s, 1, 5, 9, 13);
-        quarter_wide(&mut s, 2, 6, 10, 14);
-        quarter_wide(&mut s, 3, 7, 11, 15);
-        quarter_wide(&mut s, 0, 5, 10, 15);
-        quarter_wide(&mut s, 1, 6, 11, 12);
-        quarter_wide(&mut s, 2, 7, 8, 13);
-        quarter_wide(&mut s, 3, 4, 9, 14);
-    }
-    for l in 0..WIDE {
-        for i in 0..16 {
-            let at = 64 * l + 4 * i;
-            let k = s[i][l].wrapping_add(init[i][l]);
-            let d = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) ^ k;
-            data[at..at + 4].copy_from_slice(&d.to_le_bytes());
-        }
-    }
-    for w in init.iter_mut().chain(s.iter_mut()) {
-        crate::wipe_words(w);
-    }
+/// The key stream's first eight blocks: [`crate::aead`] makes its one-time key
+/// of block 0 and encrypts from block 1, so a short message takes one step.
+pub(crate) fn front(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; accel::LEN] {
+    let mut init = state(key, 0, nonce);
+    let mut out = [0; accel::LEN];
+    accel::xor(&init, &mut out);
+    crate::wipe_words(&mut init);
+    out
 }
 
 /// Add the key stream from block `counter` on to `data` in place: the same
@@ -112,20 +41,24 @@ fn apply_wide(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8; 64
 pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
     let blocks = data.len().div_ceil(64) as u64;
     assert!(blocks == 0 || u64::from(counter) + blocks - 1 <= u64::from(u32::MAX), "ChaCha20's block counter would wrap");
-    let (wide, data) = data.as_chunks_mut::<{ 64 * WIDE }>();
-    let mut counter = counter;
+    let mut init = state(key, counter, nonce);
+    let (wide, rest) = data.as_chunks_mut::<{ accel::LEN }>();
     for chunk in wide {
-        apply_wide(key, counter, nonce, chunk);
-        counter = counter.wrapping_add(WIDE as u32);
+        accel::xor(&init, chunk);
+        init[12] = init[12].wrapping_add(accel::BLOCKS as u32);
     }
-    for (n, chunk) in data.chunks_mut(64).enumerate() {
-        let mut ks = block(key, counter + n as u32, nonce);
-        for (d, k) in chunk.iter_mut().zip(ks.iter()) {
-            *d ^= k;
-        }
+    if rest.len() > 64 {
+        let mut ks = [0; accel::LEN];
+        accel::xor(&init, &mut ks);
+        accel::add(rest, &ks);
         // The keystream is as secret as the key.
         crate::wipe(&mut ks);
+    } else if !rest.is_empty() {
+        let mut ks = accel::block(&init);
+        accel::add(rest, &ks);
+        crate::wipe(&mut ks);
     }
+    crate::wipe_words(&mut init);
 }
 
 #[cfg(test)]

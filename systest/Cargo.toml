@@ -13,6 +13,8 @@ test = false
 bench = false
 
 [dependencies]
+silica-accel = { workspace = true }
+silica-crypto = { workspace = true }
 silica-rt = { workspace = true }
 silica-proc = { workspace = true }
 silica-formats = { workspace = true }

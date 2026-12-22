@@ -707,7 +707,8 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     };
     let mut failed = false;
     type Test = fn(&mut Tests) -> Outcome;
-    let tests: [(&str, Test); 17] = [
+    let tests: [(&str, Test); 18] = [
+        ("the_processors_instructions_are_in_use_and_right", |_| the_processors_instructions_are_in_use_and_right()),
         ("lent_memory_taken_back_any_number_of_times", Tests::lent_memory_taken_back_any_number_of_times),
         ("memory_freed_at_one_size_serves_another", Tests::heap_churn),
         ("blocks_given_back_serve_any_size", Tests::blocks_given_back_serve_any_size),
@@ -748,6 +749,46 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     }
     println!("SYSTEST OK");
     finish(true)
+}
+
+/// The features the kernel found reached this program, and what is done with
+/// them is right on this architecture: digests the standards give, over
+/// more than every vector loop takes at once. A processor may lack any one of
+/// the instructions; one that runs Silica and lacks all of them is a block
+/// that was lost on the way.
+fn the_processors_instructions_are_in_use_and_right() -> Outcome {
+    let has = silica_accel::features();
+    println!("systest: in use: {has:?}");
+    if has == silica_accel::Features::NONE {
+        return Err("no processor feature reached the program");
+    }
+    let mut a = [b'a'; 1000];
+    if silica_accel::crc32::crc32(&a) != 0x9A38_DA03 {
+        return Err("a wrong CRC-32");
+    }
+    let mut h = silica_crypto::sha256::Sha256::new();
+    for _ in 0..1000 {
+        h.update(&a);
+    }
+    // FIPS 180-4's example of a million times the letter a.
+    if h.finish()[..8] != [0xcd, 0xc7, 0x6e, 0x5c, 0x99, 0x14, 0xfb, 0x92] {
+        return Err("a wrong SHA-256");
+    }
+    // Sealed, opened, and refused when one bit is another.
+    let (key, nonce) = ([7; 32], [9; 12]);
+    let mut tag = silica_crypto::aead::seal_detached(&key, &nonce, b"systest", &mut a);
+    if tag != [0xb5, 0x7e, 0x28, 0x90, 0xe4, 0x93, 0xb3, 0x5d, 0xd3, 0xdf, 0x56, 0x7e, 0x5b, 0x7e, 0x8b, 0x36] {
+        return Err("a wrong ChaCha20-Poly1305 tag");
+    }
+    silica_crypto::aead::open_detached(&key, &nonce, b"systest", &mut a, &tag).map_err(|_| "a sealed message did not open")?;
+    if a != [b'a'; 1000] {
+        return Err("a sealed message opened as another");
+    }
+    tag[0] ^= 1;
+    match silica_crypto::aead::open_detached(&key, &nonce, b"systest", &mut a, &tag) {
+        Ok(()) => Err("a changed tag was accepted"),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Text written with `write!` into a fixed buffer (the test has no heap).

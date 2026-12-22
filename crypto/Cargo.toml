@@ -7,7 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-silica-formats = { workspace = true }
+silica-accel = { workspace = true }
 
 [lints]
 workspace = true
