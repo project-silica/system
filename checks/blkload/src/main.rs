@@ -177,7 +177,7 @@ fn run() -> Result<(), &'static str> {
             "a request did not complete"
         })?;
         if let Some(r) = disk.take_recovery() {
-            recoveries.push(r.total);
+            recoveries.push(r);
         }
         if c.tag == 0 && c.status == Err(silica_block::Status::Lost) {
             // A driver ended with writes not yet durable: write them again.
@@ -206,7 +206,7 @@ fn run() -> Result<(), &'static str> {
                     return Err("a request failed");
                 }
                 if let Some(r) = disk.take_recovery() {
-                    recoveries.push(r.total);
+                    recoveries.push(r);
                 }
                 done += 1;
                 free.extend(slot_of.remove(&c.tag));
@@ -216,24 +216,32 @@ fn run() -> Result<(), &'static str> {
             flushing = true;
         }
     }
-    let worst = recoveries.iter().copied().max().unwrap_or(0);
     println!(
         "blkload: {BLOCKS} blocks written {ROUNDS} times and flushed in {} ms, the driver killed {kills} times; recoveries (us): {:?}",
         (clock.now() - start) / 1_000_000,
-        recoveries.iter().map(|r| r / 1000).collect::<Vec<_>>()
+        recoveries.iter().map(|r| r.total / 1000).collect::<Vec<_>>()
     );
     // Every kill must have happened, under load, and been recovered from:
     // one kill was once enough to pass.
-    if kills < KILLS || recoveries.len() < kills as usize {
+    let slowest = recoveries.iter().max_by_key(|r| r.total);
+    let (true, Some(slowest)) = (kills >= KILLS && recoveries.len() >= kills as usize, slowest) else {
         return Err("the driver was not killed while writes were in flight");
-    }
-    if worst > RECOVERY_NS {
+    };
+    // Where the slowest went: the device manager and the driver's start-up
+    // (Silica's), then the device's first answer to the writes sent again.
+    println!(
+        "blkload: the slowest recovery: {} us until the next driver took the connection ({} tries), {} us from there to the first completion",
+        slowest.reconnecting / 1000,
+        slowest.tries,
+        (slowest.total - slowest.reconnecting) / 1000
+    );
+    if slowest.total > RECOVERY_NS {
         return Err("a recovery took longer than 250 ms");
     }
     // What is on the disk now: every block's last round, word by word.
     verify(&mut disk, m)?;
     println!("blkload: {rewrites} writes sent again after lost flushes; every block reads back its last round");
-    println!("BENCH blk_recovery_max {} us", worst / 1000);
+    println!("BENCH blk_recovery_max {} us", slowest.total / 1000);
     println!("BLKLOAD OK");
     Ok(())
 }
