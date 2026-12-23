@@ -37,10 +37,9 @@
 //! - `cpu=<n>`: it runs on processor `n` (a machine without one runs it on
 //!   processor 0, and says so); `cpu=any`: the service manager chooses, spreading
 //!   such services over the processors after the first; `cpu=all`: its threads
-//!   and the programs it starts run at once on every processor after the first,
-//!   for one share of each they use (on every processor of a machine with one or
-//!   two). Without the word it runs
-//!   on processor 0, where every service ran before declarations said where.
+//!   and the programs it starts run at once on every processor, for one share of
+//!   each. Without the word it runs on processor 0, where every service ran
+//!   before declarations said where.
 //! - `deadline=<time>/<period>`, in microseconds: it may use its processor for
 //!   `time` of every `period`, before every service that has only a share: one
 //!   whose work is late when a sound card or a display has gone on without it.

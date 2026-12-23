@@ -1976,10 +1976,6 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     // Where each service runs (its declaration's `cpu=`).
     let cpus = (root.parent.cpus as usize).min(info.cpu_llc.len());
     let placed = place(&services, info, cpus);
-    // Multi-CPU fair mask for `sessiond` and its isolated per-app contexts:
-    // keep CPU 0 for housekeeping when `cpus >= 3`, and span all CPUs on 1-2 CPU
-    // machines so multi-threaded apps use every available core via work-stealing.
-    let app_cpu_mask: u64 = if cpus >= 3 { ((1u64 << cpus.min(63)) - 1) & !1u64 } else { (1u64 << cpus.min(63)) - 1 };
     // Time for each service: what its declaration promises it (`deadline=`),
     // or a share; `sessiond` gets a multi-CPU fair context with `GRANT` to mint
     // isolated per-app contexts.
@@ -1987,10 +1983,12 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         .iter()
         .zip(&placed)
         .map(|(s, &cpu)| {
-            let g = Object::new(ObjectType::SchedContext, 0).unwrap_or_else(|_| fail!("no memory for {}'s scheduling context", s.name));
+            let bits = if s.cpu == Cpu::All { libsys::sched_bits(cpus) } else { 0 };
+            let g = Object::new(ObjectType::SchedContext, bits).unwrap_or_else(|_| fail!("no memory for {}'s scheduling context", s.name));
             let sched_auth = sys::Cap(libsys::root::SLOT_SCHED);
             let configured = if s.cpu == Cpu::All {
-                sys::sched_fair_mask(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, app_cpu_mask, sched_auth)
+                // 0: every processor.
+                sys::sched_fair_mask(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, 0, sched_auth)
             } else if let Some((time, period)) = s.deadline {
                 let promised = cpus >= 3
                     && sys::sched_deadline(g.cap(), time, period, cpu, sched_auth)
