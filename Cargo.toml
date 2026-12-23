@@ -208,10 +208,6 @@ opt-level = 2
 opt-level = "s"
 [profile.release.package.silica-inet]
 opt-level = 2
-[profile.release.package.silica-proc]
-opt-level = 2
-[profile.release.package.init]
-opt-level = "s"
 [profile.release.package.netd]
 opt-level = "s"
 [profile.release.package.silica-fs]
@@ -219,7 +215,7 @@ opt-level = 3
 [profile.release.package.silica-fs-serve]
 opt-level = 3
 [profile.release.package.fsd]
-opt-level = "s"
+opt-level = "z"
 [profile.release.package.fsbench]
 opt-level = 3
 [profile.release.package.httpd]
