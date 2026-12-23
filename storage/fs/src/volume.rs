@@ -4,6 +4,7 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::crypt::{self, Dev, Keeper, Local, Ptr};
@@ -24,6 +25,8 @@ const EXTENT: u8 = 2;
 /// Maximum blocks in one contiguous extent run (`18 + 60 * 16 = 978 <= MAX_VAL`).
 const MAX_EXTENT_RUN: usize = 60;
 const EXTENT_RUN_HDR: usize = 18;
+/// Most blocks of a file brought in at once (`Fs::fetch`).
+pub const FETCH_MOST: u64 = 64;
 
 /// Validate an encoded `EXTENT` value and return `(start_addr, txg, block_count)`.
 fn decode_extent(val: &[u8]) -> Option<(u64, u64, usize)> {
@@ -121,6 +124,17 @@ impl Default for Config {
     fn default() -> Config {
         Config { nodes: 2048, pages: 4096, dirty_pages: 1024, dirty_nodes: 4096 }
     }
+}
+
+/// What a page brought into memory starts as.
+#[derive(Clone, Copy)]
+enum Fill {
+    /// Zeros: all of it is overwritten, or it lies past the end.
+    Zeros,
+    /// What is on the device.
+    Block,
+    /// The same, for a reader of so many blocks from this one on.
+    Reading(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -1406,37 +1420,72 @@ impl<D: Disk> Fs<D> {
         Ok(())
     }
 
-    /// Block `block` of file `obj`, in memory. With `fill` it starts as
-    /// what is on disk; without, as zeros (the caller overwrites all of
-    /// it, or it lies past the end).
-    fn page(&mut self, obj: u64, block: u64, fill: bool) -> Result<&mut Page, Error> {
+    /// Block `block` of file `obj`, in memory.
+    fn page(&mut self, obj: u64, block: u64, fill: Fill) -> Result<&mut Page, Error> {
         if !self.pages.contains_key(&(obj, block)) {
-            let ptr = if fill {
-                let found = self.tree.seek_le(&mut self.dev, &Key::new(obj, EXTENT, block), |k, v| {
-                    if k.obj != obj || k.kind != EXTENT {
-                        return Ok(None);
-                    }
-                    let Some((_, _, count)) = decode_extent(v) else { return Err(Error::Corrupt) };
-                    if block < k.off + count as u64 { Ok(Some(extent_ptr(v, (block - k.off) as usize))) } else { Ok(None) }
-                })?;
-                match found {
-                    Some(Err(e)) => return Err(e),
-                    Some(Ok(ptr)) => ptr,
-                    None => None,
+            self.fetch(obj, block, fill)?;
+        }
+        self.pages.get_mut(&(obj, block)).ok_or(Error::Corrupt)
+    }
+
+    /// Bring in the page for `block` of `obj`, which is not there, and those
+    /// after it that a reader will want.
+    ///
+    /// Who reads on from what is already here goes on reading: then twice as
+    /// many blocks come as are here just before this one. So a file read from
+    /// one end to the other, in pieces of any size, soon takes
+    /// [`FETCH_MOST`] at a time, one read here and there takes no more than
+    /// it asked for, and nothing has to be remembered of either.
+    fn fetch(&mut self, obj: u64, block: u64, fill: Fill) -> Result<(), Error> {
+        let want = match fill {
+            Fill::Zeros => 0,
+            Fill::Block => 1,
+            Fill::Reading(blocks) => {
+                let most = FETCH_MOST.min(self.cfg.pages as u64 / 4).max(1);
+                let before = self.pages.range((obj, block.saturating_sub(most / 2))..(obj, block)).rev();
+                let before = before.zip(1..).take_while(|(((_, at), _), i)| at + i == block).count() as u64;
+                blocks.max(2 * before).min(most)
+            }
+        };
+        let mut ptrs: Vec<Ptr> = Vec::new();
+        while (ptrs.len() as u64) < want {
+            let at = block + ptrs.len() as u64;
+            let room = want as usize - ptrs.len();
+            let run = self.tree.seek_le(&mut self.dev, &Key::new(obj, EXTENT, at), |k, v| {
+                if k.obj != obj || k.kind != EXTENT {
+                    return Ok(Vec::new());
                 }
-            } else {
-                None
+                let Some((_, _, count)) = decode_extent(v) else { return Err(Error::Corrupt) };
+                let first = usize::try_from(at - k.off).unwrap_or(count);
+                Ok((first..count).take(room).map(|i| extent_ptr(v, i)).collect())
+            });
+            let run = match run.and_then(|found| found.unwrap_or(Ok(Vec::new()))) {
+                // What comes after the block asked for is no reason to fail.
+                Err(e) if ptrs.is_empty() => return Err(e),
+                run => run.unwrap_or_default(),
             };
-            let data = match ptr {
-                Some(ptr) => self.dev.read(&ptr)?,
-                None => crate::zeroed(),
-            };
+            let new = run.iter().zip(at..).take_while(|(_, at)| !self.pages.contains_key(&(obj, *at))).count();
+            ptrs.extend(&run[..new]);
+            if new == 0 || new < run.len() {
+                break;
+            }
+        }
+        let texts = match &ptrs[..] {
+            [] => vec![crate::zeroed()],
+            [ptr] => vec![self.dev.read(ptr)?],
+            // A block that cannot be read fails who asks for it.
+            [ptr, ..] => match self.dev.read_many(&ptrs) {
+                Ok(texts) => texts,
+                Err(_) => vec![self.dev.read(ptr)?],
+            },
+        };
+        for (data, block) in texts.into_iter().zip(block..) {
             self.stamp += 1;
             self.pages.insert((obj, block), Page { data, dirty: false, stamp: self.stamp });
             self.clean.push_back(((obj, block), self.stamp));
-            self.evict();
         }
-        self.pages.get_mut(&(obj, block)).ok_or(Error::Corrupt)
+        self.evict();
+        Ok(())
     }
 
     /// Read `len` bytes from `offset` of file `id`, or as many as the file
@@ -1453,7 +1502,8 @@ impl<D: Disk> Fs<D> {
             let at = offset + done as u64;
             let within = (at % BLOCK as u64) as usize;
             let n = (BLOCK - within).min(len - done);
-            let page = self.page(id, at / BLOCK as u64, true)?;
+            let rest = (offset + len as u64 - 1) / BLOCK as u64 - at / BLOCK as u64 + 1;
+            let page = self.page(id, at / BLOCK as u64, Fill::Reading(rest))?;
             to(done, &page.data[within..within + n]);
             done += n;
         }
@@ -1473,7 +1523,7 @@ impl<D: Disk> Fs<D> {
             return Ok(&[]);
         }
         let n = (len as u64).min(size - offset) as usize;
-        let page = self.page(id, offset / BLOCK as u64, true)?;
+        let page = self.page(id, offset / BLOCK as u64, Fill::Reading(1))?;
         Ok(&page.data[within..within + n])
     }
 
@@ -1503,7 +1553,7 @@ impl<D: Disk> Fs<D> {
                 // What is there matters when part of the block stays and
                 // the block is within the file.
                 let fill = n < BLOCK && block * (BLOCK as u64) < inode.size;
-                let page = fs.page(id, block, fill)?;
+                let page = fs.page(id, block, if fill { Fill::Block } else { Fill::Zeros })?;
                 page.data[within..within + n].copy_from_slice(&data[done..done + n]);
                 page.dirty = true;
                 fs.dirty.insert((id, block));
@@ -1542,7 +1592,7 @@ impl<D: Disk> Fs<D> {
                     // The rest of the last block must read as zeros if the
                     // file grows again.
                     let block = size / BLOCK as u64;
-                    let page = fs.page(id, block, true)?;
+                    let page = fs.page(id, block, Fill::Block)?;
                     page.data[within..].fill(0);
                     page.dirty = true;
                     fs.dirty.insert((id, block));

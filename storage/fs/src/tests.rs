@@ -3,6 +3,7 @@
 
 extern crate std;
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -11,7 +12,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use std::format;
 
-use crate::{Access, BLOCK, Config, Disk, Error, Fs, Kind, ROOT};
+use crate::{Access, BLOCK, Config, Disk, Error, FETCH_MOST, Fs, Kind, ROOT};
 
 #[derive(Clone)]
 enum Event {
@@ -27,7 +28,9 @@ struct Shared {
     /// Everything done to it since `base`.
     events: Vec<Event>,
     base: Vec<Rc<[u8; BLOCK]>>,
+    /// Blocks read, and trips to the device for them.
     reads: u64,
+    trips: u64,
     /// Seals made (`crypt::nonces`) when each event happened.
     sealed: Vec<usize>,
     /// Fail every write from this many events on.
@@ -90,7 +93,18 @@ impl Disk for Ram {
     fn read(&mut self, block: u64, out: &mut [u8; BLOCK]) -> Result<(), Error> {
         let mut s = self.0.borrow_mut();
         s.reads += 1;
+        s.trips += 1;
         *out = **s.now.get(block as usize).ok_or(Error::Io)?;
+        Ok(())
+    }
+
+    fn read_many(&mut self, blocks: &[u64], out: &mut [Box<[u8; BLOCK]>]) -> Result<(), Error> {
+        assert!(blocks.len() == out.len() && blocks.len() as u64 <= FETCH_MOST);
+        for (block, out) in blocks.iter().zip(out) {
+            self.read(*block, out)?;
+            self.0.borrow_mut().trips -= 1;
+        }
+        self.0.borrow_mut().trips += 1;
         Ok(())
     }
 
@@ -1191,4 +1205,86 @@ fn trim_clean_sheds_clean_pages_and_preserves_dirty_data() {
     assert_eq!(dirty_back, dirty_data);
     fs.sync().unwrap();
     fs.audit(true).unwrap();
+}
+
+/// Files of 1000 blocks: read from one end to the other, in one call or in
+/// small ones, they take few trips to the device; read here and there, no
+/// block nobody asked for. One bad block fails who reads it and nobody else.
+#[test]
+fn a_file_is_read_in_runs() {
+    const BLOCKS: usize = 1000;
+    let cfg = Config { nodes: 256, pages: 512, dirty_pages: 128, dirty_nodes: 256 };
+    let (ram, mut fs) = format(8192);
+    let data: Vec<u8> = (0..BLOCKS * BLOCK).map(|i| (i / 7 + i / BLOCK) as u8).collect();
+    let f = fs.create(ROOT, "f", Kind::File, 1).unwrap();
+    fs.write(f, 0, &data, 1).unwrap();
+    // Every tenth again, so that the file lies in many pieces.
+    let g = fs.create(ROOT, "g", Kind::File, 1).unwrap();
+    fs.write(g, 0, &data, 1).unwrap();
+    fs.sync().unwrap();
+    for i in (0..BLOCKS).step_by(10) {
+        fs.write(g, (i * BLOCK) as u64, &data[i * BLOCK..][..BLOCK], 2).unwrap();
+    }
+    fs.sync().unwrap();
+    drop(fs);
+    let read = |id: u64, order: &mut dyn Iterator<Item = (usize, usize)>| {
+        let mut fs = Fs::mount(ram.clone(), Access::Clear, cfg).unwrap();
+        // The tree's own nodes are read by then.
+        let mut last = [0];
+        fs.read(id, (BLOCKS * BLOCK - 1) as u64, &mut last).unwrap();
+        let before = {
+            let s = ram.0.borrow();
+            (s.reads, s.trips)
+        };
+        for (at, len) in order {
+            let mut out = vec![0; len];
+            assert_eq!(fs.read(id, at as u64, &mut out).unwrap(), len);
+            assert!(out == data[at..at + len], "{len} bytes at {at}");
+        }
+        let s = ram.0.borrow();
+        (s.reads - before.0, s.trips - before.1)
+    };
+    for id in [f, g] {
+        let whole = read(id, &mut core::iter::once((0, data.len())));
+        assert!(whole.0 <= BLOCKS as u64 + 40 && whole.1 <= 40, "whole: {whole:?}");
+        for size in [100, 4096, 10_000] {
+            let small = read(id, &mut (0..data.len()).step_by(size).map(|at| (at, size.min(data.len() - at))));
+            assert!(small.0 <= BLOCKS as u64 + 40 && small.1 <= 48, "{size} at a time: {small:?}");
+        }
+        // Backwards, two apart: nothing asked for beyond each.
+        let apart = read(id, &mut (0..BLOCKS / 3).rev().map(|i| (3 * i * BLOCK, BLOCK)));
+        assert!(apart.0 <= BLOCKS as u64 / 3 + 40, "here and there: {apart:?}");
+    }
+
+    // One block of `f` damaged on the device: found by what it holds.
+    let mut fs = Fs::mount(ram.clone(), Access::Clear, cfg).unwrap();
+    let count = |ram: &Ram| ram.0.borrow().reads;
+    let from = count(&ram);
+    let mut one = [0; BLOCK];
+    fs.read(f, 500 * BLOCK as u64, &mut one).unwrap();
+    assert!(count(&ram) > from);
+    let lies = (0..8192).find(|b| {
+        let good = ram.0.borrow().now[*b].clone();
+        let mut bad = *good;
+        bad[17] ^= 1;
+        ram.0.borrow_mut().now[*b] = Rc::new(bad);
+        let mut fs = Fs::mount(ram.clone(), Access::Clear, cfg);
+        let alone = fs.as_mut().is_ok_and(|fs| {
+            fs.read(f, 499 * BLOCK as u64, &mut one).is_ok()
+                && fs.read(f, 0, &mut one).is_ok()
+                && fs.read(f, 500 * BLOCK as u64, &mut one) == Err(Error::Corrupt)
+        });
+        if !alone {
+            ram.0.borrow_mut().now[*b] = good;
+        }
+        alone
+    });
+    assert!(lies.is_some(), "no block is block 500's alone");
+    let mut fs = Fs::mount(ram.clone(), Access::Clear, cfg).unwrap();
+    let mut out = vec![0; data.len()];
+    assert_eq!(fs.read(f, 0, &mut out), Err(Error::Corrupt));
+    for i in (0..BLOCKS).filter(|i| *i != 500) {
+        assert_eq!(fs.read(f, (i * BLOCK) as u64, &mut one), Ok(BLOCK), "block {i}");
+        assert!(one == data[i * BLOCK..][..BLOCK]);
+    }
 }

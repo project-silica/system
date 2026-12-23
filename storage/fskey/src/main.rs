@@ -27,7 +27,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use silica_fs::{Access, BLOCK, Error as FsError, Keeper, Local, Ptr, SLOTS, Slot};
 use silica_idl_rt::{Caller, CapList};
-use silica_protocols::fs::seal::{self, AttachReply, CreateReply, Error, OpenReply, SealReply, SlotReply, UnlockReply};
+use silica_protocols::fs::seal::{self, AttachReply, CreateReply, Error, OpenBlocksReply, OpenReply, SealReply, SlotReply, UnlockReply};
 use silica_rt::ipc::Handle;
 use silica_rt::mem::Lent;
 use silica_rt::sys::{self, Cap, Rights};
@@ -205,6 +205,24 @@ impl seal::Server<Handle> for Service {
             Err(FsError::Corrupt) => Err(Error::Corrupt),
             Err(_) => Err(Error::Locked),
         }
+    }
+
+    fn open_blocks<'a>(&'a mut self, blocks: &'a [u8]) -> Result<OpenBlocksReply, Error> {
+        let volume = self.volume.as_mut().ok_or(Error::Locked)?;
+        let (frame, _, size) = self.frame.as_ref().ok_or(Error::Invalid)?;
+        let (blocks, []) = blocks.as_chunks::<{ Ptr::LEN }>() else { return Err(Error::Invalid) };
+        if blocks.len() > size / BLOCK {
+            return Err(Error::Invalid);
+        }
+        for (i, ptr) in blocks.iter().enumerate() {
+            frame.region().read_bytes(i * BLOCK, &mut self.block[..]);
+            match volume.open(&Ptr::decode(ptr), &[], &mut self.block[..]) {
+                Ok(()) => frame.region().write_bytes(i * BLOCK, &self.block[..]),
+                Err(FsError::Corrupt) => return Err(Error::Corrupt),
+                Err(_) => return Err(Error::Locked),
+            }
+        }
+        Ok(OpenBlocksReply {})
     }
 }
 

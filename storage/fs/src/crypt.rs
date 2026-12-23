@@ -12,6 +12,9 @@
 
 use silica_crypto::{aead, blake2s, siphash};
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::sb::{SLOTS, Slot};
 use crate::{Access, BLOCK, Error};
 
@@ -157,6 +160,11 @@ pub trait Keeper {
     /// Open in place what `ptr` points at, with `ad` bound to it; anything
     /// else is [`Error::Corrupt`] and `text` is left as it came.
     fn open(&mut self, ptr: &Ptr, ad: &[u8], text: &mut [u8]) -> Result<(), Error>;
+    /// Open in place what each of `ptrs` points at, nothing else bound to
+    /// any: all of them, or an error, and then `texts` are of no use.
+    fn open_many(&mut self, ptrs: &[Ptr], texts: &mut [Box<[u8; BLOCK]>]) -> Result<(), Error> {
+        ptrs.iter().zip(texts).try_for_each(|(ptr, text)| self.open(ptr, &[], &mut text[..]))
+    }
     /// The key entries are placed by ([`Keys::names`]).
     fn names(&mut self) -> Result<[u8; 32], Error>;
     /// A slot whoever `access` names opens the volume `uuid` with
@@ -268,7 +276,7 @@ pub fn unwrap(kek: &[u8; 32], nonce: &[u8; 12], uuid: &[u8; 16], wrapped: &[u8; 
 /// its entries are placed by.
 pub struct Dev<D> {
     pub disk: D,
-    pub keeper: alloc::boxed::Box<dyn Keeper>,
+    pub keeper: Box<dyn Keeper>,
     pub names: [u8; 32],
     /// The volume's format version (how its names are placed).
     pub version: u32,
@@ -277,7 +285,7 @@ pub struct Dev<D> {
 
 impl<D: crate::Disk> Dev<D> {
     /// Read and open the block `ptr` points at.
-    pub fn read(&mut self, ptr: &Ptr) -> Result<alloc::boxed::Box<[u8; BLOCK]>, Error> {
+    pub fn read(&mut self, ptr: &Ptr) -> Result<Box<[u8; BLOCK]>, Error> {
         if ptr.addr == 0 || ptr.addr >= self.total {
             return Err(Error::Corrupt);
         }
@@ -285,6 +293,19 @@ impl<D: crate::Disk> Dev<D> {
         self.disk.read(ptr.addr, &mut buf)?;
         self.keeper.open(ptr, &[], &mut buf[..])?;
         Ok(buf)
+    }
+
+    /// Read and open the blocks `ptrs` point at: all of them, or an error
+    /// that may be any one's.
+    pub fn read_many(&mut self, ptrs: &[Ptr]) -> Result<Vec<Box<[u8; BLOCK]>>, Error> {
+        if ptrs.iter().any(|ptr| ptr.addr == 0 || ptr.addr >= self.total) {
+            return Err(Error::Corrupt);
+        }
+        let blocks: Vec<u64> = ptrs.iter().map(|ptr| ptr.addr).collect();
+        let mut texts: Vec<_> = ptrs.iter().map(|_| crate::zeroed()).collect();
+        self.disk.read_many(&blocks, &mut texts)?;
+        self.keeper.open_many(ptrs, &mut texts)?;
+        Ok(texts)
     }
 
     /// Seal `buf` in place and write it at `addr`.
