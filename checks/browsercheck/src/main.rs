@@ -5,7 +5,7 @@
 //! `compositor`, `fsd`, `netd`, and `sessiond`:
 //!
 //! 1. `browser.cpu_features_pi`     — sanitized `ProcessInfo::cpu_features`, `ThreadControl(3/4)` PI boost/clear.
-//! 2. `browser.grow_and_minidump`   — `Syscall::Grow` CapSpace expansion + `Syscall::ThreadRegs` `SLMD` v1 minidump.
+//! 2. `browser.grow_and_minidump`   — `Syscall::Grow` CapSpace and page-table expansion + `Syscall::ThreadRegs` `SLMD` v1 minidump.
 //! 3. `browser.lazy_clipboard_hud`  — focus-gated lazy multi-MIME clipboard (direct Frame->Frame) + privacy HUD.
 //! 4. `browser.fs_locks_map_ro`     — RO `LOCK_SH`, SQLite byte-range `lock_range`, zero-copy `map_ro`, `allocate`, `sync_range`.
 //! 5. `browser.net_gso_pmtu_dot`    — UDP v2 GSO 4x512B coalesced loopback, `path_mtu`, TCP `TcpOptionsV2`, RFC 7858 TLS 1.3 DoT.
@@ -30,7 +30,7 @@ use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
-use silica_rt::mem::{Lent, OwnedObject, SharedMemory};
+use silica_rt::mem::{Lent, Memory, OwnedObject, SharedMemory, reserve};
 use silica_rt::ring::{Read, STREAM_HEADER, StreamConsumer, StreamProducer};
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{ProcessInfo, println, slots};
@@ -111,6 +111,16 @@ fn test_grow_and_minidump() -> Result<(), String> {
         notes.push(new_note()?);
     }
     drop(notes);
+
+    // A page in each of 150 parts of the address space, each part with a page
+    // table of its own: more than the program starts with, so the address
+    // space grows. Nothing else here does it first.
+    let mut pages = Vec::with_capacity(150);
+    for i in 0..150 {
+        reserve((1 << sys::LARGE_BITS) - 4096, 4096).ok_or_else(|| String::from("no address space left"))?;
+        pages.push(Memory::new(12).map_err(|e| format!("page {i} with a table of its own: {e:?}"))?);
+    }
+    drop(pages);
 
     // A currently-running thread must refuse `ThreadRegs` with `InUse`.
     if silica_proc::capture_thread_regs(slots::THREAD) != Err(sys::Error::InUse) {

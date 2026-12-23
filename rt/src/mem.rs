@@ -319,10 +319,16 @@ pub fn grow_aspace() -> Result<(), Error> {
 /// Map `frame` at `at` in `slots::ASPACE`, automatically growing the
 /// address space's page-table pool via [`grow_aspace`] on `Error::NoMemory`.
 pub fn map_growing(frame: Cap, at: usize, rights: sys::Rights) -> Result<(), Error> {
-    match sys::map(slots::ASPACE, frame, at, rights) {
+    growing(|| sys::map(slots::ASPACE, frame, at, rights))
+}
+
+/// `change` to this program's address space, made again with more page
+/// tables when it has too few.
+fn growing(change: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
+    match change() {
         Err(Error::NoMemory) => {
             grow_aspace()?;
-            sys::map(slots::ASPACE, frame, at, rights)
+            change()
         }
         r => r,
     }
@@ -337,14 +343,7 @@ pub fn map_growing(frame: Cap, at: usize, rights: sys::Rights) -> Result<(), Err
 #[allow(unsafe_code)]
 pub unsafe fn protect_growing(at: usize, len: usize, rights: sys::Rights) -> Result<(), Error> {
     // SAFETY: caller's contract matches `sys::protect`.
-    match unsafe { sys::protect(slots::ASPACE, at, len, rights) } {
-        Err(Error::NoMemory) => {
-            grow_aspace()?;
-            // SAFETY: as above.
-            unsafe { sys::protect(slots::ASPACE, at, len, rights) }
-        }
-        r => r,
-    }
+    growing(|| unsafe { sys::protect(slots::ASPACE, at, len, rights) })
 }
 
 /// Where this program's own mappings go: 64 GiB to 512 GiB (448 GiB, below
@@ -471,25 +470,20 @@ impl Drop for Lent {
 /// and say where. The mapping lasts until the capability is deleted or
 /// unmapped.
 pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
-    let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
-    let at = reserve(size, size.min(1 << sys::LARGE_BITS)).ok_or(Error::NoMemory)?;
-    if let Err(e) = sys::map(slots::ASPACE, frame, at, rights) {
-        // SAFETY: mapping failed so nothing is mapped at `at`.
-        #[allow(unsafe_code)]
-        unsafe {
-            unreserve(at, size)
-        };
-        return Err(e);
-    }
-    Ok(at)
+    map_somewhere(bits, |at| sys::map(slots::ASPACE, frame, at, rights))
 }
 
 /// Map a device `frame`, of `2^bits` bytes, write-combining (`MAP_WRITE_COMBINE`)
 /// with `rights`, for linear framebuffers.
 pub fn map_wc(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
+    map_somewhere(bits, |at| sys::map_wc(slots::ASPACE, frame, at, rights))
+}
+
+/// The `2^bits` bytes of address space `map` maps a frame at.
+fn map_somewhere(bits: u8, map: impl Fn(usize) -> Result<(), Error>) -> Result<usize, Error> {
     let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
     let at = reserve(size, size.min(1 << sys::LARGE_BITS)).ok_or(Error::NoMemory)?;
-    if let Err(e) = sys::map_wc(slots::ASPACE, frame, at, rights) {
+    if let Err(e) = growing(|| map(at)) {
         // SAFETY: mapping failed so nothing is mapped at `at`.
         #[allow(unsafe_code)]
         unsafe {
