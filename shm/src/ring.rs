@@ -352,6 +352,13 @@ impl StreamProducer {
         self.s.word(STREAM_SLEEPING).swap(0, Ordering::SeqCst) != 0
     }
 
+    /// Whether the consumer waits for bytes, for a producer that gets them
+    /// only when they are wanted. The next [`StreamProducer::wake_needed`]
+    /// still tells it.
+    pub fn awaited(&self) -> bool {
+        self.s.word(STREAM_SLEEPING).load(Ordering::SeqCst) != 0
+    }
+
     /// Before waiting for room: say so. Returns whether to wait: `false`
     /// when room appeared meanwhile (write instead).
     pub fn sleep_for_room(&mut self) -> bool {
