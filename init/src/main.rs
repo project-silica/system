@@ -600,9 +600,10 @@ impl Manager {
                 mem_bits = mem_bits.max(bits.min(36));
             }
         } else if s.provides == Some("silica.fs.Directory") {
-            // Elastic fsd page/tree cache sizing (M5-09): scale proportionally to
-            // host RAM (up to 1/16th of available memory, clamped to [s.memory, 28]
-            // i.e. 16 MiB..256 MiB) when enough RAM remains for boot/desktop peers.
+            // What the machine keeps of its files in memory: an eighth of what
+            // is free, 16 MiB to 4 GiB, when the services still to start leave
+            // room for it. Half of it is what programs map (compilers and
+            // their libraries), which each would otherwise have a copy of.
             let avail = silica_rt::mem::available();
             let remaining_need: u64 = self
                 .services
@@ -617,10 +618,10 @@ impl Manager {
                 .map(|(_, other)| 1u64.checked_shl(u32::from(other.memory)).unwrap_or(0))
                 .fold(0u64, u64::saturating_add);
             if avail > remaining_need.saturating_add(64u64 << 20) {
-                let share = avail / 16;
+                let share = avail / 8;
                 if share > 0 {
                     let bits = (63 - share.leading_zeros()) as u8;
-                    mem_bits = mem_bits.max(bits.min(28));
+                    mem_bits = mem_bits.max(bits.min(32));
                 }
             }
         }

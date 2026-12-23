@@ -33,7 +33,7 @@ use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::file::{self as file, Error as FileError};
 use silica_protocols::system::manager as system;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
-use silica_rt::mem::{Memory, Object};
+use silica_rt::mem::{Lent, Memory, Object};
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{ProcessInfo, println, slots};
 
@@ -189,6 +189,47 @@ impl Mover {
                 return Ok(false);
             }
             done += n;
+        }
+        Ok(true)
+    }
+}
+
+/// A piece of a file in a frame of the service's.
+struct Piece {
+    from: u64,
+    bits: u8,
+    /// Which frame it is.
+    object: u64,
+    frame: Handle,
+}
+
+impl Piece {
+    fn at(f: &mut File, offset: u64) -> Result<Piece, String> {
+        let r = f.map_ro(offset, u64::MAX).map_err(|e| format!("map_ro at {offset}: {e:?}"))?;
+        let Ok(Some(s)) = sys::inspect_slot(slots::SPACE, r.frame.cap().0) else { return Err(String::from("map_ro gave nothing")) };
+        if s.rights.0 & Rights::WRITE.0 != 0 {
+            return Err(String::from("a file's frame is lent to be written"));
+        }
+        Ok(Piece { from: offset - u64::from(r.frame_offset), bits: s.bits, object: s.object, frame: r.frame })
+    }
+
+    fn there(&self) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, self.frame.cap().0), Ok(Some(_)))
+    }
+
+    /// Whether it holds the pattern `seed`, up to the file's end at `size`,
+    /// and zeros after that.
+    fn holds(&self, seed: u64, size: u64) -> Result<bool, String> {
+        let lent = Lent::map(self.frame.cap(), self.bits, Rights::READ).map_err(|e| format!("mapping a file's frame: {e:?}"))?;
+        let mut page = [0u8; 4096];
+        for at in (0..1u64 << self.bits).step_by(4096) {
+            lent.region().read_bytes(at as usize, &mut page);
+            for (i, w) in page.as_chunks::<8>().0.iter().enumerate() {
+                let n = self.from + at + 8 * i as u64;
+                if u64::from_le_bytes(*w) != if n < size { word(seed, n / 8) } else { 0 } {
+                    return Ok(false);
+                }
+            }
         }
         Ok(true)
     }
@@ -559,6 +600,85 @@ impl Drop for Holder {
     }
 }
 
+/// Files lent in frames of the service's: the same for all who map one, taken
+/// back when what they hold is no longer what the file says.
+fn mapped(t: &mut Dir, mover: &Mover, system: &mut system::Client<Channel, Handle>) -> Result<(), String> {
+    let mut f = as_file(t.create_file("mapped").map_err(|e| format!("create_file: {e:?}"))?.file);
+    let size = (3 * FRAME / 2 + 5000) as u64;
+    mover.write(&mut f, 11, 0, size as usize).map_err(|e| format!("write_frame: {e:?}"))?;
+    let mut reader = as_file(t.open_file("mapped", READ).map_err(|e| format!("open_file: {e:?}"))?.file);
+    let whole = |f: &mut File, size: u64| -> Result<Vec<Piece>, String> {
+        let (mut all, mut at) = (Vec::new(), 0);
+        while at < size {
+            let piece = Piece::at(f, at)?;
+            if piece.from != at {
+                return Err(format!("the piece at {at} begins at {}", piece.from));
+            }
+            at += 1 << piece.bits;
+            all.push(piece);
+        }
+        // So that a program can map all of a file and nothing else.
+        if at != size.next_multiple_of(4096) {
+            return Err(format!("a file of {size} bytes is lent in frames of {at}"));
+        }
+        Ok(all)
+    };
+    let mine = whole(&mut f, size)?;
+    for piece in &mine {
+        let other = Piece::at(&mut reader, piece.from + 4000)?;
+        if other.object != piece.object || other.from != piece.from {
+            return Err(String::from("two who map a file have a copy each"));
+        }
+        if !piece.holds(11, size)? {
+            return Err(format!("the frame for what is at {} holds something else", piece.from));
+        }
+    }
+    match f.map_ro(size, 1).err() {
+        Some(CallError::Error(FileError::Invalid)) => {}
+        e => return Err(format!("mapping what is past the end: {e:?}")),
+    }
+
+    // Changed: that piece goes, with every copy of it, and the rest stays.
+    let changed = &mine[1];
+    let at = changed.from + 4096;
+    mover.write(&mut f, 12, at, 64).map_err(|e| format!("write_frame: {e:?}"))?;
+    if changed.there() {
+        return Err(String::from("a frame that holds what a file said before stays"));
+    }
+    if !mine.iter().all(|p| p.from == changed.from || p.there()) {
+        return Err(String::from("a write took back frames it did not change"));
+    }
+    mover.write(&mut f, 11, at, 64).map_err(|e| format!("write_frame: {e:?}"))?;
+    if !Piece::at(&mut reader, at)?.holds(11, size)? {
+        return Err(String::from("mapped again after two writes, a file says something else"));
+    }
+    f.truncate(4096).map_err(|e| format!("truncate: {e:?}"))?;
+    if mine.iter().any(Piece::there) {
+        return Err(String::from("what was cut off a file can still be read"));
+    }
+    f.truncate(size).map_err(|e| format!("truncate: {e:?}"))?;
+    mover.write(&mut f, 13, 0, size as usize).map_err(|e| format!("write_frame: {e:?}"))?;
+
+    // The service's own memory: it goes with it, and can be had again.
+    let mine = whole(&mut f, size)?;
+    f.sync().map_err(|e| format!("sync: {e:?}"))?;
+    restart(system, &mut f)?;
+    if mine.iter().any(Piece::there) {
+        return Err(String::from("the service ended and its memory stayed"));
+    }
+    let mine = whole(&mut f, size)?;
+
+    // Removed: who has it mapped cannot ask again, and keeps it.
+    t.unlink("mapped").map_err(|e| format!("unlink: {e:?}"))?;
+    for piece in &mine {
+        if !piece.there() || !piece.holds(13, size)? {
+            return Err(String::from("a file was taken from under who had it mapped, by its removal"));
+        }
+    }
+    pass("mapped");
+    Ok(())
+}
+
 /// Locks: between those who may write, in the order they ask, each for as
 /// long as its holder is there and no longer.
 fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
@@ -818,6 +938,7 @@ fn first_boot(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     files(root, mover)?;
     attacks(root, mover)?;
     let mut system = system::Client::<Channel, Handle>::from(Channel::new(grant(2)));
+    mapped(&mut as_dir(root.open_dir("t", ALL).map_err(|e| format!("open_dir: {e:?}"))?.dir), mover, &mut system)?;
     // What the second boot is to find. The directory is made last and
     // committed with them, so a boot that finds it finds them.
     let mut keep = as_dir(root.create_dir("fscheck.new").map_err(|e| format!("create_dir: {e:?}"))?.dir);
