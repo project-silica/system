@@ -13,7 +13,7 @@
 #![deny(unsafe_code)]
 
 use libsys::{self as sys, Cap, Error, ObjectType, Rights};
-use silica_formats::elf::{EM_NATIVE, Elf, ElfError, PF_W, PF_X};
+use silica_formats::elf::{EM_NATIVE, Elf, ElfError, PF_W, PF_X, Segment};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{free_slot, release_slot};
 use silica_rt::mem::{self, Object};
@@ -519,39 +519,40 @@ pub const MAX_SEGMENTS: usize = 16;
 /// `spawn` loads by; fuzzed (`system/proc/fuzz`, target `image`).
 struct CheckedImage<'a> {
     elf: Elf<'a>,
-    pages: [(u64, u64); MAX_SEGMENTS],
-    count: usize,
+    /// The segments, each with its pages, as they were when checked: the image
+    /// may be a file somebody writes to meanwhile, and is not asked again.
+    segments: Vec<(Segment<'a>, (u64, u64))>,
+    /// The first of all the pages and the end of the last.
+    span: (u64, u64),
 }
 
-/// Stack-allocated segment page ranges returned by [`check_image_elf`].
 fn check_image_elf<'a>(image: &'a [u8]) -> Result<CheckedImage<'a>, SpawnError> {
     let elf = Elf::parse(image, EM_NATIVE).map_err(SpawnError::Image)?;
-    let mut pages = [(0u64, 0u64); MAX_SEGMENTS];
-    let mut count = 0usize;
+    let mut segments: Vec<(Segment, (u64, u64))> = Vec::new();
+    let mut span = (u64::MAX, 0);
     for seg in elf.segments() {
         if seg.flags & PF_W != 0 && seg.flags & PF_X != 0 {
             return Err(SpawnError::Segment);
         }
         let start = seg.vaddr & !0xFFF;
         let end = seg.vaddr.checked_add(seg.memsz).and_then(|e| e.checked_add(0xFFF)).ok_or(SpawnError::Segment)? & !0xFFF;
-        if end > INFO_VADDR as u64 || count == MAX_SEGMENTS {
+        if end > INFO_VADDR as u64 || segments.len() == MAX_SEGMENTS {
             return Err(SpawnError::Segment);
         }
-        if pages[..count].iter().any(|&(s, e)| start < e && s < end) {
+        if segments.iter().any(|&(_, (s, e))| start < e && s < end) {
             return Err(SpawnError::Segment);
         }
-        pages[count] = (start, end);
-        count += 1;
+        span = (start.min(span.0), end.max(span.1));
+        segments.push((seg, (start, end)));
     }
-    if count == 0 {
+    if span.0 >= span.1 {
         return Err(SpawnError::Segment);
     }
-    Ok(CheckedImage { elf, pages, count })
+    Ok(CheckedImage { elf, segments, span })
 }
 
 pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
-    let checked = check_image_elf(image)?;
-    Ok(checked.pages[..checked.count].to_vec())
+    Ok(check_image_elf(image)?.segments.into_iter().map(|(_, pages)| pages).collect())
 }
 
 /// The frames that cover the pages of `[start, end)`, as `(address, bits)`:
@@ -594,9 +595,9 @@ fn aspace_bits(prog: &Program) -> Result<u8, SpawnError> {
     // more if it lies across two, and the one above them.
     let image = |tables: u64, (low, high): (u64, u64)| tables + (high.saturating_sub(low) >> 30) + 3;
     let whole = |bytes: &[u8]| -> Result<u64, SpawnError> {
-        let CheckedImage { elf, pages, count } = check_image_elf(bytes)?;
-        let frames = pages[..count].iter().flat_map(|&(start, end)| frames(start, end, false));
-        Ok(image(page_tables(frames), elf.span().ok_or(SpawnError::Segment)?))
+        let CheckedImage { segments, span, .. } = check_image_elf(bytes)?;
+        let frames = segments.iter().flat_map(|&(_, (start, end))| frames(start, end, false));
+        Ok(image(page_tables(frames), span))
     };
     // The header, the root, and three for the start-up record, IPC buffer
     // and stack, which are next to each other.
@@ -649,8 +650,7 @@ impl Prepared {
     /// by this `Prepared`. Writable initializers are copied out so the caller
     /// may drop `image` immediately after `Prepared::new` returns.
     pub fn new(p: &Parent, image: &[u8]) -> Result<Prepared, SpawnError> {
-        let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
-        let span = elf.span().ok_or(SpawnError::Segment)?;
+        let CheckedImage { elf, segments, span } = check_image_elf(image)?;
         let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
         let scratch_large = p.scratch & ((1usize << sys::LARGE_BITS) - 1) == 0;
@@ -666,7 +666,7 @@ impl Prepared {
             writable: Vec::new(),
             tables: 0,
         };
-        for (seg, &(start, end)) in elf.segments().zip(&pages[..page_count]) {
+        for (seg, (start, end)) in segments {
             let writable = seg.flags & PF_W != 0;
             let rights = Rights(
                 Rights::READ.0 | if writable { Rights::WRITE.0 } else { 0 } | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
@@ -851,12 +851,12 @@ fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
         Some(prep) => prep.writable.iter().map(|w| 1u64 << w.bits).sum(),
         None => {
             let checked = check_image_elf(prog.image)?;
-            checked.pages[..checked.count].iter().map(|(start, end)| end - start).sum()
+            checked.segments.iter().map(|(_, (start, end))| end - start).sum()
         }
     };
     if let Some(interp) = prog.interp {
         let checked = check_image_elf(interp)?;
-        image += checked.pages[..checked.count].iter().map(|(start, end)| end - start).sum::<u64>();
+        image += checked.segments.iter().map(|(_, (start, end))| end - start).sum::<u64>();
     }
     let need = size(ObjectType::AddressSpace, prog.aspace_bits)?
         + size(ObjectType::CapSpace, prog.space_bits)?
@@ -1106,18 +1106,16 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         let ent = prep.entry.checked_add(bias).ok_or(SpawnError::Segment)?;
         (ent, phdr, prep.phent, prep.phnum, prep.has_interp)
     } else {
-        let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
-        let span = elf.span().ok_or(SpawnError::Segment)?;
+        let CheckedImage { elf, segments, span } = check_image_elf(image)?;
         let bias = if elf.pie { pick_aslr_bias(span.0, span.1, PIE_REGION_LO, PIE_REGION_HI)? } else { 0 };
         let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
         // Cover each segment's [start, end) with frames: the largest power
         // of two that fits what is left, up to 1 MiB each; made largest
         // first (see `mark`), each where it is mapped whatever the order.
-        let segments: Vec<_> = elf.segments().zip(&pages[..page_count]).collect();
         let mut frames: Vec<_> = segments
             .iter()
             .enumerate()
-            .flat_map(|(i, &(_, &(start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
+            .flat_map(|(i, &(_, (start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
             .collect();
         frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
         for (bits, at, i) in frames {
@@ -1155,17 +1153,15 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         let Some(interp_bytes) = prog.interp else {
             return Err(SpawnError::Image(ElfError::BadSegment));
         };
-        let CheckedImage { elf: interp_elf, pages: interp_pages, count: interp_count } = check_image_elf(interp_bytes)?;
+        let CheckedImage { elf: interp_elf, segments, span: interp_span } = check_image_elf(interp_bytes)?;
         if !interp_elf.pie || interp_elf.interp().map_err(SpawnError::Image)?.is_some() {
             return Err(SpawnError::Image(ElfError::BadSegment));
         }
-        let interp_span = interp_elf.span().ok_or(SpawnError::Segment)?;
         let ibias = pick_aslr_bias(interp_span.0, interp_span.1, INTERP_REGION_LO, INTERP_REGION_HI)?;
-        let segments: Vec<_> = interp_elf.segments().zip(&interp_pages[..interp_count]).collect();
         let mut frames: Vec<_> = segments
             .iter()
             .enumerate()
-            .flat_map(|(i, &(_, &(start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
+            .flat_map(|(i, &(_, (start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
             .collect();
         frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
         for (bits, at, i) in frames {
