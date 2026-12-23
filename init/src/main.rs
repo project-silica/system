@@ -1984,8 +1984,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             })
         })
         .collect();
-    // Where each service runs (its declaration's `cpu=`, or co-located by
-    // data-plane chain and spread across LLC/NUMA/P-core topology).
+    // Where each service runs (its declaration's `cpu=`).
     let cpus = (root.parent.cpus as usize).min(info.cpu_llc.len());
     let placed = place(&services, info, cpus);
     // Multi-CPU fair mask for `sessiond` and its isolated per-app contexts:
@@ -2502,12 +2501,7 @@ fn place(services: &[Service], info: &RootInfo, cpus: usize) -> Vec<usize> {
         .iter()
         .map(|s| match s.cpu {
             Cpu::Fixed(n) => silica_proc::Placement::Fixed(n),
-            Cpu::Any => match s.name {
-                "virtio-net" | "e1000e" | "i225" | "netd" => silica_proc::Placement::CoLocate(1),
-                "nvme" | "virtio-blk" | "ahci" | "partitions" | "fsd" => silica_proc::Placement::CoLocate(2),
-                "virtio-gpu" | "compositor" => silica_proc::Placement::CoLocate(3),
-                _ => silica_proc::Placement::Any,
-            },
+            Cpu::Any => silica_proc::Placement::Any,
         })
         .collect();
     let processors = silica_proc::Processors {

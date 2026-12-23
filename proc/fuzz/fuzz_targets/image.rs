@@ -19,9 +19,8 @@ fuzz_target!(|image: &[u8]| {
         let wanted: Vec<_> = rest
             .iter()
             .take(16)
-            .map(|&b| match b & 3 {
+            .map(|&b| match b & 1 {
                 0 => silica_proc::Placement::Any,
-                1 => silica_proc::Placement::CoLocate(u16::from(b >> 2 & 3)),
                 _ => silica_proc::Placement::Fixed(u32::from(b >> 2)),
             })
             .collect();
@@ -34,13 +33,11 @@ fuzz_target!(|image: &[u8]| {
         for &(cpu, _) in &placed {
             assert!(cpu < cpus, "placed CPU out of range");
         }
-        // Without groups nothing is given a second service while a processor
-        // past the first has none.
-        if !wanted.iter().any(|w| matches!(w, silica_proc::Placement::CoLocate(_))) {
-            let on = |c: usize| placed.iter().filter(|p| p.0 == c).count();
-            let chosen = |c: usize| wanted.iter().zip(&placed).any(|(w, p)| *w == silica_proc::Placement::Any && p.0 == c);
-            assert!((1..cpus).all(|c| on(c) > 0) || (1..cpus).all(|c| !chosen(c) || on(c) == 1), "a processor was left idle");
-        }
+        // Nothing is given a second service while a processor past the first
+        // has none.
+        let on = |c: usize| placed.iter().filter(|p| p.0 == c).count();
+        let chosen = |c: usize| wanted.iter().zip(&placed).any(|(w, p)| *w == silica_proc::Placement::Any && p.0 == c);
+        assert!((1..cpus).all(|c| on(c) > 0) || (1..cpus).all(|c| !chosen(c) || on(c) == 1), "a processor was left idle");
     }
 
     let Ok(pages) = silica_proc::check_image(image) else { return };

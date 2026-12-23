@@ -1687,9 +1687,6 @@ pub enum Placement {
     Fixed(u32),
     /// Wherever its parent chooses.
     Any,
-    /// On the same last-level cache as the others of its group, so what they
-    /// pass to each other stays in it.
-    CoLocate(u16),
 }
 
 /// What the kernel says of the machine's processors, each slice by
@@ -1732,8 +1729,7 @@ impl Processors<'_> {
 /// The others go to the processor with the fewest services, those that named
 /// theirs counted first, so none is given a second while one has none. Among
 /// equals the better one is taken, and of the same
-/// rank one on another cache or memory than the last. A group
-/// ([`Placement::CoLocate`]) stays on the cache its first member was given.
+/// rank one on another cache or memory than the last.
 pub fn place(wanted: &[Placement], processors: &Processors<'_>) -> Vec<(usize, bool)> {
     let cpus = processors.count.max(1);
     let mut order: Vec<usize> = (cpus.min(2) - 1..cpus).collect();
@@ -1748,30 +1744,16 @@ pub fn place(wanted: &[Placement], processors: &Processors<'_>) -> Vec<(usize, b
     let named = |w: &Placement| match *w {
         Placement::Fixed(n) if (n as usize) < cpus => Some((n as usize, false)),
         Placement::Fixed(_) => Some((0, true)),
-        _ => None,
+        Placement::Any => None,
     };
     wanted.iter().filter_map(named).for_each(|(c, _)| services[c] += 1);
-    let mut groups: Vec<(u16, (u16, u8))> = Vec::new();
-    let mut give = |domain: Option<(u16, u8)>| {
-        let here = |&&c: &&usize| domain.is_none_or(|d| processors.domain(c) == d);
+    let mut give = || {
         // The first of the least used: `order` is best first.
-        let cpu = order.iter().filter(here).min_by_key(|&&c| services[c]).copied().unwrap_or(0);
+        let cpu = order.iter().min_by_key(|&&c| services[c]).copied().unwrap_or(0);
         services[cpu] += 1;
         cpu
     };
-    let mut out = Vec::with_capacity(wanted.len());
-    for w in wanted {
-        out.push(named(w).unwrap_or_else(|| {
-            let Placement::CoLocate(group) = *w else { return (give(None), false) };
-            let known = groups.iter().find(|g| g.0 == group).map(|g| g.1);
-            let cpu = give(known);
-            if known.is_none() {
-                groups.push((group, processors.domain(cpu)));
-            }
-            (cpu, false)
-        }));
-    }
-    out
+    wanted.iter().map(|w| named(w).unwrap_or_else(|| (give(), false))).collect()
 }
 
 #[cfg(test)]
@@ -1809,17 +1791,9 @@ mod placement {
         // The free fast cores, the slow ones, the second threads, and only
         // then the thread that takes from processor 0.
         assert_eq!(cpus(&[P::Any; 9], &machine), [2, 4, 6, 7, 3, 5, 1, 2, 4]);
-        // A group and services of no group take none twice either.
-        let mixed = [P::CoLocate(1), P::CoLocate(2), P::Any, P::CoLocate(1), P::Fixed(3), P::Any, P::CoLocate(2)];
+        // Nor the one another service named.
+        let mixed = [P::Any, P::Any, P::Any, P::Any, P::Fixed(3), P::Any, P::Any];
         assert_eq!(cpus(&mixed, &machine), [2, 4, 6, 7, 3, 5, 1]);
-    }
-
-    #[test]
-    fn a_group_stays_on_one_cache_and_prefers_fast_cores() {
-        let cache = [0, 0, 0, 0, 1, 1, 1, 1];
-        let kind = [S, E, S, S, S, E, S, S];
-        let machine = Processors { count: 8, cache: &cache, node: &[0, 0, 0, 0, 1, 1, 1, 1], kind: &kind, ..Processors::default() };
-        assert_eq!(cpus(&[P::CoLocate(1), P::CoLocate(2), P::CoLocate(1), P::CoLocate(2)], &machine), [2, 4, 3, 6]);
     }
 
     #[test]
