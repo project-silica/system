@@ -91,20 +91,38 @@ fn memory_freed_at_one_size_serves_another() {
     assert_eq!(small.len(), 64, "a 4 MiB source holds 64 blocks of 64 KiB");
     assert_eq!(b.available(), 0);
     for s in &small {
-        assert!(b.free(&mut k, *s));
+        assert!(b.free(*s));
     }
     assert_eq!(b.available(), 4 << 20);
-    assert_eq!(b.records(), 1, "every block merged back into the source");
     let whole = b.alloc(&mut k, 22).expect("the source whole again");
     assert_eq!(whole, src);
-    assert!(b.free(&mut k, whole));
+    assert_eq!(b.records(), 1, "every block merged back into the source");
+    assert!(b.free(whole));
     let mid: Vec<u64> = (0..4).map(|_| b.alloc(&mut k, 20).expect("1 MiB")).collect();
     assert_eq!(b.alloc(&mut k, 12), Err(Error::NoMemory));
     for s in mid {
-        assert!(b.free(&mut k, s));
+        assert!(b.free(s));
     }
+    b.merge(&mut k);
     assert_eq!(b.records(), 1);
-    assert!(!b.free(&mut k, 999), "a slot never handed out is not taken");
+    assert!(!b.free(999), "a slot never handed out is not taken");
+}
+
+/// What a program takes and gives back over and over costs no kernel call but
+/// its own: the block is there as it was.
+#[test]
+fn a_block_given_back_serves_the_next_request_of_its_size_as_it_is() {
+    let mut k = Kernel::default();
+    let mut b = Blocks::new();
+    let src = k.source(0, 24);
+    assert!(b.add_source(&mut k, src, 24));
+    let first = b.alloc(&mut k, 14).unwrap();
+    let (carves, blocks) = (k.carves, k.slots.len());
+    for _ in 0..100 {
+        assert!(b.free(first));
+        assert_eq!(b.alloc(&mut k, 14), Ok(first));
+    }
+    assert_eq!((k.carves, k.slots.len()), (carves, blocks), "it was merged and split again");
 }
 
 /// Random requests and returns at every size: blocks never overlap, every
@@ -137,7 +155,7 @@ fn random_use_keeps_the_tree_whole() {
             }
         } else {
             let (s, _) = held.swap_remove((rand() % held.len() as u64) as usize);
-            assert!(b.free(&mut k, s));
+            assert!(b.free(s));
         }
         let used: u64 = held.iter().map(|(_, bits)| 1u64 << bits).sum();
         assert_eq!(b.available() + used, total, "every byte free or handed out");
@@ -146,8 +164,9 @@ fn random_use_keeps_the_tree_whole() {
         assert!(spans.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "two blocks overlap");
     }
     for (s, _) in held.drain(..) {
-        assert!(b.free(&mut k, s));
+        assert!(b.free(s));
     }
+    b.merge(&mut k);
     assert_eq!(b.records(), 3, "the tree is its sources again");
     assert_eq!(b.available(), total);
 }
@@ -214,7 +233,7 @@ fn blocks_are_limited_by_memory_alone() {
     // Given back in another order than they were taken.
     let half = held.split_off(held.len() / 2);
     for s in half.into_iter().chain(held.into_iter().rev()) {
-        assert!(b.free(&mut k, s));
+        assert!(b.free(s));
     }
     assert_eq!(b.available() as usize + table, 1 << bits);
 }
@@ -245,8 +264,9 @@ fn a_table_refused_leaves_the_tree_whole() {
     let held: Vec<u64> = core::iter::from_fn(|| b.alloc(&mut k, 12).ok()).collect();
     assert!(held.len() > FIRST / 3, "{} blocks", held.len());
     for s in held {
-        assert!(b.free(&mut k, s));
+        assert!(b.free(s));
     }
+    b.merge(&mut k);
     assert_eq!((b.records(), b.available()), (1, 1 << 24));
 }
 
@@ -299,10 +319,10 @@ fn independent_sources_coalesce_without_crossing_ownership_boundaries() {
     assert!(b.add_source(&mut k, second, 16));
     let c1 = b.alloc(&mut k, 15).unwrap();
     let c2 = b.alloc(&mut k, 15).unwrap();
-    assert!(b.free(&mut k, c1));
-    assert!(b.free(&mut k, a));
+    assert!(b.free(c1));
+    assert!(b.free(a));
     assert_eq!(b.available(), (1 << 16) + (1 << 15));
-    assert!(b.free(&mut k, c2));
+    assert!(b.free(c2));
     assert_eq!(b.available(), 1 << 17);
     assert_eq!(b.alloc(&mut k, 17), Err(Error::NoMemory));
     assert_eq!(b.alloc(&mut k, 16), Ok(second));

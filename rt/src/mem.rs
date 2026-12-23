@@ -293,7 +293,7 @@ pub unsafe fn free(block: Cap, bits: u8) {
     if unsafe { sys::cap_revoke(block) }.is_err() {
         return; // not a block: nothing to keep
     }
-    if !with(|b| b.free(&mut Kernel, block.0)) {
+    if !with(|b| b.free(block.0)) {
         // Not one the tree handed out: let it go.
         // SAFETY: the block is empty and is the caller's to give up.
         let _ = unsafe { sys::cap_delete(block) };
