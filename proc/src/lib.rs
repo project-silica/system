@@ -56,8 +56,6 @@ pub const ZERO_PAGES: usize = 64;
 pub struct Parent {
     /// The parent's CapSpace.
     pub space: Cap,
-    /// The parent's address space.
-    pub aspace: Cap,
     /// A page-aligned address in the parent's address space with 2 MiB of
     /// nothing mapped after it (2 MiB-aligned to enable large-page `Prepared`
     /// loading): where the child's memory is filled in.
@@ -166,7 +164,6 @@ impl Parent {
     pub fn of(info: &ProcessInfo, exit: Cap, scratch: usize) -> Parent {
         Parent {
             space: slots::SPACE,
-            aspace: slots::ASPACE,
             scratch,
             exit,
             fault: Cap::NONE,
@@ -401,9 +398,9 @@ pub struct Program<'a> {
     /// Slots in its CapSpace, in bits (at least 8; room is needed for the
     /// grants, one slot per megabyte of image, and what it makes itself).
     pub space_bits: u8,
-    /// Size in bits of its address-space object: a header page, the root
-    /// table and one page table per further page (16: about 20 MiB of
-    /// mappings; a program that maps more, or far apart, needs more).
+    /// Size in bits of its address-space object, at least: a header page,
+    /// the root table and one page table per further page. It is larger if
+    /// the image needs it, so this is for what the program maps itself.
     pub aspace_bits: u8,
     /// Its log: a ring frame of `silica_rt::log::BITS` and what wakes the
     /// log service (derived into `slots::LOG` and `slots::LOG_WAKE`); without
@@ -557,6 +554,62 @@ pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
     Ok(checked.pages[..checked.count].to_vec())
 }
 
+/// The frames that cover the pages of `[start, end)`, as `(address, bits)`:
+/// each the largest that fits, up to 1 MiB. With `large`, and room for one,
+/// the first few lead up to a 2 MiB boundary and large pages follow: a
+/// linker starts a program's code wherever its data ends, and a compiler's
+/// 75 MB of it then took 38 page tables and as many times the TLB.
+fn frames(start: u64, end: u64, large: bool) -> impl Iterator<Item = (u64, u8)> {
+    const LARGE: u64 = 1 << sys::LARGE_BITS;
+    let boundary = start.next_multiple_of(LARGE);
+    let first = if large && end.saturating_sub(boundary) >= LARGE { boundary } else { end };
+    let mut at = start;
+    core::iter::from_fn(move || {
+        let (upto, most) = if at < first { (first, CHUNK_BITS) } else { (end, sys::LARGE_BITS) };
+        let bits = upto.checked_sub(at)?.checked_ilog2()?.min(most.into()) as u8;
+        let frame = (at, bits);
+        at += 1 << bits;
+        Some(frame)
+    })
+}
+
+/// The page tables that hold `frames`, which are in the order of their
+/// addresses but for the segments, or a few more.
+fn page_tables(frames: impl Iterator<Item = (u64, u8)>) -> u64 {
+    let mut last = u64::MAX;
+    let mut tables = 0;
+    for (at, bits) in frames.filter(|&(_, bits)| bits < sys::LARGE_BITS) {
+        let (from, to) = (at >> sys::LARGE_BITS, (at + (1 << bits) - 1) >> sys::LARGE_BITS);
+        tables += to - from + u64::from(from != last);
+        last = to;
+    }
+    tables
+}
+
+/// Size in bits of the address-space object `prog` starts with: what it asks
+/// for, or what its image needs if that is more. Its own mappings can add
+/// page tables later; before it runs nobody can.
+fn aspace_bits(prog: &Program) -> Result<u8, SpawnError> {
+    // Above the page tables of an image: the tables of its gigabytes, one
+    // more if it lies across two, and the one above them.
+    let image = |tables: u64, (low, high): (u64, u64)| tables + (high.saturating_sub(low) >> 30) + 3;
+    let whole = |bytes: &[u8]| -> Result<u64, SpawnError> {
+        let CheckedImage { elf, pages, count } = check_image_elf(bytes)?;
+        let frames = pages[..count].iter().flat_map(|&(start, end)| frames(start, end, false));
+        Ok(image(page_tables(frames), elf.span().ok_or(SpawnError::Segment)?))
+    };
+    // The header, the root, and three for the start-up record, IPC buffer
+    // and stack, which are next to each other.
+    let mut pages = 5 + match prog.prepared {
+        Some(prep) => image(prep.tables, prep.span),
+        None => whole(prog.image)?,
+    };
+    if let Some(interp) = prog.interp {
+        pages += whole(interp)?;
+    }
+    Ok(prog.aspace_bits.max((pages << 12).next_power_of_two().trailing_zeros() as u8))
+}
+
 /// Pre-validated ELF image with immutable read-only segments (`.text`,
 /// `.rodata`) loaded once into owned frames (2 MiB `LARGE_BITS` chunks where
 /// alignment allows) shared read-only across spawns, and owned writable `.data`
@@ -572,11 +625,14 @@ pub struct Prepared {
     has_interp: bool,
     shared: Vec<SharedFrame>,
     writable: Vec<WritableChunk>,
+    /// The page tables both take ([`page_tables`]).
+    tables: u64,
 }
 
 struct SharedFrame {
     frame: Object,
     vaddr: usize,
+    bits: u8,
     rights: Rights,
 }
 
@@ -608,17 +664,17 @@ impl Prepared {
             has_interp,
             shared: Vec::new(),
             writable: Vec::new(),
+            tables: 0,
         };
         for (seg, &(start, end)) in elf.segments().zip(&pages[..page_count]) {
             let writable = seg.flags & PF_W != 0;
             let rights = Rights(
                 Rights::READ.0 | if writable { Rights::WRITE.0 } else { 0 } | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
             );
-            let mut at = start;
-            while at < end {
-                let large_mask = (1u64 << sys::LARGE_BITS) - 1;
-                let max_bits = if !writable && scratch_large && (at & large_mask) == 0 { sys::LARGE_BITS } else { CHUNK_BITS };
-                let bits = (63 - (end - at).leading_zeros() as u8).min(max_bits);
+            // The next last.
+            let mut todo: Vec<(u64, u8)> = frames(start, end, !writable && scratch_large).collect();
+            todo.reverse();
+            while let Some((at, bits)) = todo.pop() {
                 let size = 1u64 << bits;
                 let from = at.max(seg.vaddr);
                 let off = (from - seg.vaddr) as usize;
@@ -631,9 +687,16 @@ impl Prepared {
                 if writable {
                     prep.writable.push(WritableChunk { vaddr: at as usize, bits, rights, data: data.to_vec(), offset });
                 } else {
-                    let frame = Object::new(ObjectType::Frame, bits)?;
+                    let frame = match Object::new(ObjectType::Frame, bits) {
+                        // The memory is there, but not in one piece.
+                        Err(Error::NoMemory) if bits > PIECE_MIN_BITS => {
+                            todo.extend([(at + size / 2, bits - 1), (at, bits - 1)]);
+                            continue;
+                        }
+                        frame => frame?,
+                    };
                     if !data.is_empty() {
-                        if let Err(e) = sys::map(p.aspace, frame.cap(), p.scratch, rw) {
+                        if let Err(e) = mem::map_growing(frame.cap(), p.scratch, rw) {
                             // SAFETY: `frame` was not mapped.
                             #[allow(unsafe_code)]
                             unsafe {
@@ -654,11 +717,12 @@ impl Prepared {
                             return Err(e.into());
                         }
                     }
-                    prep.shared.push(SharedFrame { frame, vaddr: at as usize, rights });
+                    prep.shared.push(SharedFrame { frame, vaddr: at as usize, bits, rights });
                 }
-                at += size;
             }
         }
+        let shared = prep.shared.iter().map(|f| (f.vaddr as u64, f.bits));
+        prep.tables = page_tables(shared.chain(prep.writable.iter().map(|w| (w.vaddr as u64, w.bits))));
         prep.writable.sort_by_key(|w| core::cmp::Reverse(w.bits));
         Ok(prep)
     }
@@ -706,6 +770,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     {
         return Err(SpawnError::Kernel(Error::BadArg));
     }
+    let prog = &Program { aspace_bits: aspace_bits(prog)?, ..*prog };
     // Three slots for the child's objects and three to work with.
     let mut got = [0u64; 6];
     for i in 0..got.len() {
@@ -948,7 +1013,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             sys::retype(c.objects, ObjectType::Frame, bits, p.space, tmp.0, 1)?;
             carved(bits);
             if let Some(fill) = fill {
-                sys::map(p.aspace, tmp, p.scratch, rw)?;
+                mem::map_growing(tmp, p.scratch, rw)?;
                 fill(p.scratch);
                 // SAFETY: nothing but `fill`, which has returned, used the mapping.
                 #[allow(unsafe_code)]
@@ -1040,15 +1105,11 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         // of two that fits what is left, up to 1 MiB each; made largest
         // first (see `mark`), each where it is mapped whatever the order.
         let segments: Vec<_> = elf.segments().zip(&pages[..page_count]).collect();
-        let mut frames = Vec::new();
-        for (i, &(_, &(start, end))) in segments.iter().enumerate() {
-            let mut at = start;
-            while at < end {
-                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
-                frames.push((bits, at, i));
-                at += 1u64 << bits;
-            }
-        }
+        let mut frames: Vec<_> = segments
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(_, &(start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
+            .collect();
         frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
         for (bits, at, i) in frames {
             let seg = &segments[i].0;
@@ -1092,15 +1153,11 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         let interp_span = interp_elf.span().ok_or(SpawnError::Segment)?;
         let ibias = pick_aslr_bias(interp_span.0, interp_span.1, INTERP_REGION_LO, INTERP_REGION_HI)?;
         let segments: Vec<_> = interp_elf.segments().zip(&interp_pages[..interp_count]).collect();
-        let mut frames = Vec::new();
-        for (i, &(_, &(start, end))) in segments.iter().enumerate() {
-            let mut at = start;
-            while at < end {
-                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
-                frames.push((bits, at, i));
-                at += 1u64 << bits;
-            }
-        }
+        let mut frames: Vec<_> = segments
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(_, &(start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
+            .collect();
         frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
         for (bits, at, i) in frames {
             let seg = &segments[i].0;
@@ -1519,6 +1576,43 @@ mod tests {
         assert_eq!(check_image(b"not a program\n"), Err(SpawnError::Image(ElfError::NotElf)));
     }
 
+    /// Frames cover a range whole and in order, small ones only as far as
+    /// the first large page and after the last, and their tables fit in the
+    /// address space a program starts with.
+    #[test]
+    fn a_large_program_gets_large_pages_and_the_tables_for_the_rest() {
+        const LARGE: u64 = 1 << 21;
+        for (start, end) in [
+            (0, 0x1000),
+            (0x1d1_4000, 0x67b_8000),
+            (0x40_0000, 0x40_0000 + LARGE),
+            (0x40_1000, 0x7f_f000),
+            (LARGE - 0x1000, 9 * LARGE + 0x1000),
+        ] {
+            for large in [false, true] {
+                let all: Vec<_> = frames(start, end, large).collect();
+                let mut at = start;
+                for &(a, bits) in &all {
+                    assert_eq!(a, at);
+                    assert!(bits <= CHUNK_BITS || (large && bits == 21 && a % LARGE == 0), "{bits} at {a:#x}");
+                    at += 1 << bits;
+                }
+                assert_eq!(at, end);
+                let whole = (end / LARGE).saturating_sub(start.div_ceil(LARGE));
+                assert_eq!(all.iter().filter(|f| f.1 == 21).count() as u64, if large { whole } else { 0 });
+                // A table for each 2 MiB that is not one large page.
+                let parts = (end - 1) / LARGE - start / LARGE + 1;
+                assert_eq!(page_tables(all.into_iter()), if large { parts - whole } else { parts }, "{start:#x}..{end:#x} {large}");
+            }
+        }
+        let rx = PF_R | PF_X;
+        let bits = |size: u64, asked: u8| aspace_bits(&Program { aspace_bits: asked, ..Program::new(&image(&[(0x41_4000, size, rx)]), 1) });
+        assert_eq!(bits(8 << 20, 16), Ok(16), "a small program has what it asked for");
+        assert_eq!(bits(40 << 20, 16), Ok(17));
+        assert_eq!(bits(40 << 20, 20), Ok(20));
+        assert_eq!(bits(3 << 30, 16), Ok(23));
+    }
+
     /// What objects leave of their block is covered whole by aligned
     /// Untypeds, each placed where the kernel would carve it.
     #[test]
@@ -1556,7 +1650,6 @@ mod tests {
     fn spawn_rejects_out_of_range_mem_bits() {
         let parent = Parent {
             space: Cap::NONE,
-            aspace: Cap::NONE,
             scratch: 0,
             exit: Cap::NONE,
             fault: Cap::NONE,
