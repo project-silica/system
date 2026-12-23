@@ -81,7 +81,7 @@ fn gcb(ch: char) -> Gcb {
         0x1160..=0x11A7 | 0xD7B0..=0xD7C6 => Gcb::HangulV,
         0x11A8..=0x11FF | 0xD7CB..=0xD7FB => Gcb::HangulT,
         0xAC00..=0xD7A3 => {
-            if (cp - 0xAC00) % 28 == 0 {
+            if (cp - 0xAC00).is_multiple_of(28) {
                 Gcb::HangulLv
             } else {
                 Gcb::HangulLvt

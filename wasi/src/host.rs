@@ -92,6 +92,12 @@ const OPEN_DIRECTORY: u32 = 2;
 const OPEN_EXCLUSIVE: u32 = 4;
 const OPEN_TRUNCATE: u32 = 8;
 
+/// Why the program is refused, for its log, and the trap that ends it.
+fn refuse(said: &mut String, why: &str) -> Trap {
+    *said = String::from(why);
+    Trap::Host(1)
+}
+
 fn dir_code(e: CallError<DirError>) -> u8 {
     match e {
         CallError::Error(e) => match e {
@@ -993,7 +999,7 @@ impl Host {
         let i = (h as u32 as usize).wrapping_sub(1);
         match self.res.get_mut(i) {
             Some(Some(r)) => Ok(r),
-            _ => Err(self.refuse("a handle that names nothing")),
+            _ => Err(refuse(&mut self.why, "a handle that names nothing")),
         }
     }
 
@@ -1006,8 +1012,7 @@ impl Host {
     }
 
     fn refuse(&mut self, why: &str) -> Trap {
-        self.why = String::from(why);
-        Trap::Host(1)
+        refuse(&mut self.why, why)
     }
 
     /// `n` bytes of the program's active linear memory, aligned to `align`

@@ -1,13 +1,7 @@
-//! The hosted ABI: C functions a program written for another runtime
-//! links against, over Silica's own protocols and the kernel's objects.
+//! The hosted ABI: C functions a program links against, over Silica's own protocols and the kernel's objects.
 //!
-//! Two kinds of program use it:
-//! - Rust programs that use `std`, built for a target whose `os` is
-//!   `hermit` (os/targets: `amd64-silica-hosted.json`). Rust's std is the
-//!   toolchain's own, unmodified: its Hermit platform layer calls the
-//!   `sys_*` functions here (the `hermit-abi` crate's names and types), and
-//!   std's `fs`, `io`, `thread`, `sync`, `time` and `env` work.
-//! - C programs (include/silica.h), through the same functions.
+//! C programs that want no C library use it (include/silica.h). Rust's `std`
+//! and C with a library stand on mlibc instead.
 //!
 //! A program gets what its parent gives it and nothing else: memory from
 //! its own Untyped, the directories it was granted (`files`), its log for
@@ -17,11 +11,9 @@
 //! the program sees as an error (`EACCES`), not a crash.
 //!
 //! The library starts the program: `silica_rt` takes the start-up record,
-//! the first thread gets its thread-local data (`threads`), and then
-//! Rust's `runtime_entry` (std) or C's `main` runs with `argv` holding the
-//! program's name and `envp` its options.
+//! the first thread gets its thread-local data (`threads`), and then `main`
+//! runs with `argv` holding the program's name and `envp` its options.
 #![no_std]
-#![cfg_attr(not(test), feature(linkage))]
 #![allow(unsafe_code)]
 #![allow(clippy::missing_safety_doc)]
 
@@ -51,18 +43,9 @@ use silica_rt::ProcessInfo;
 silica_rt::main!(start);
 
 #[cfg(not(test))]
-type Entry = unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char) -> !;
-#[cfg(not(test))]
-type Main = unsafe extern "C" fn(c_int, *const *const c_char, *const *const c_char) -> c_int;
-
-#[cfg(not(test))]
 unsafe extern "C" {
-    /// Rust std's start (its Hermit layer), when the program is one.
-    #[linkage = "extern_weak"]
-    static runtime_entry: Option<Entry>;
-    /// A C program's start, when there is no `runtime_entry`.
-    #[linkage = "extern_weak"]
-    static main: Option<Main>;
+    /// The program's start.
+    fn main(argc: c_int, argv: *const *const c_char, envp: *const *const c_char) -> c_int;
 }
 
 #[cfg(not(test))]
@@ -81,17 +64,8 @@ fn start(_info: &'static ProcessInfo) -> i64 {
     let mut env: Vec<*const c_char> = strings[1..].iter().map(|s| s.as_ptr().cast()).collect();
     env.push(core::ptr::null());
     let envp = env.leak();
-    // SAFETY: weak symbols, null when the program does not define them;
-    // each takes the arguments C's `main` does, which live for good.
-    unsafe {
-        if let Some(entry) = runtime_entry {
-            entry(1, argv.as_ptr(), envp.as_ptr());
-        }
-        match main {
-            Some(m) => i64::from(m(1, argv.as_ptr(), envp.as_ptr())),
-            None => -1,
-        }
-    }
+    // SAFETY: C's `main`, whose arguments live for good.
+    i64::from(unsafe { main(1, argv.as_ptr(), envp.as_ptr()) })
 }
 
 #[cfg(not(test))]

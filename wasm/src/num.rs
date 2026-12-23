@@ -2,8 +2,7 @@
 
 use crate::Trap;
 use alloc::vec::Vec;
-use core::f32::math as m32;
-use core::f64::math as m64;
+use silica_accel::float::{double, single};
 
 #[inline(always)]
 fn f32_of(x: u64) -> f32 {
@@ -77,7 +76,7 @@ fn trunc_in(x: f64, lo: f64, hi: f64) -> Result<f64, Trap> {
     if x.is_nan() {
         return Err(Trap::InvalidConversion);
     }
-    let t = m64::trunc(x);
+    let t = double::trunc(x);
     if t < lo || t >= hi {
         return Err(Trap::IntegerOverflow);
     }
@@ -198,11 +197,11 @@ pub fn run(op: u8, s: &mut Vec<u64>) -> Result<(), Trap> {
         0x8a => x.rotate_right((y % 64) as u32),
         0x8b => of_f32(f32::from_bits(a32 & 0x7fff_ffff)),
         0x8c => of_f32(f32::from_bits(a32 ^ 0x8000_0000)),
-        0x8d => of_f32(m32::ceil(f32_of(x))),
-        0x8e => of_f32(m32::floor(f32_of(x))),
-        0x8f => of_f32(m32::trunc(f32_of(x))),
-        0x90 => of_f32(m32::round_ties_even(f32_of(x))),
-        0x91 => of_f32(m32::sqrt(f32_of(x))),
+        0x8d => of_f32(single::ceil(f32_of(x))),
+        0x8e => of_f32(single::floor(f32_of(x))),
+        0x8f => of_f32(single::trunc(f32_of(x))),
+        0x90 => of_f32(single::round_ties_even(f32_of(x))),
+        0x91 => of_f32(single::sqrt(f32_of(x))),
         0x92 => of_f32(f32_of(x) + f32_of(y)),
         0x93 => of_f32(f32_of(x) - f32_of(y)),
         0x94 => of_f32(f32_of(x) * f32_of(y)),
@@ -212,11 +211,11 @@ pub fn run(op: u8, s: &mut Vec<u64>) -> Result<(), Trap> {
         0x98 => ((a32 & 0x7fff_ffff) | (b32 & 0x8000_0000)) as u64,
         0x99 => x & 0x7fff_ffff_ffff_ffff,
         0x9a => x ^ 0x8000_0000_0000_0000,
-        0x9b => of_f64(m64::ceil(f64_of(x))),
-        0x9c => of_f64(m64::floor(f64_of(x))),
-        0x9d => of_f64(m64::trunc(f64_of(x))),
-        0x9e => of_f64(m64::round_ties_even(f64_of(x))),
-        0x9f => of_f64(m64::sqrt(f64_of(x))),
+        0x9b => of_f64(double::ceil(f64_of(x))),
+        0x9c => of_f64(double::floor(f64_of(x))),
+        0x9d => of_f64(double::trunc(f64_of(x))),
+        0x9e => of_f64(double::round_ties_even(f64_of(x))),
+        0x9f => of_f64(double::sqrt(f64_of(x))),
         0xa0 => of_f64(f64_of(x) + f64_of(y)),
         0xa1 => of_f64(f64_of(x) - f64_of(y)),
         0xa2 => of_f64(f64_of(x) * f64_of(y)),
