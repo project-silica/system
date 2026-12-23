@@ -584,7 +584,11 @@ impl<D: Disk> Fs<D> {
         // writes with numbers at most one beyond its last durable
         // superblock, which is this one or the one after.
         fs.txg = sb.txg + 3;
-        fs.replaying = Some(chain_blocks.iter().map(|addr| (*addr, 1)).collect());
+        let mut net = BTreeMap::new();
+        for addr in &chain_blocks {
+            *net.entry(*addr).or_default() = 1;
+        }
+        fs.replaying = Some(net);
         let replay: Result<(), Error> = (|| {
             for op in chain.into_iter().flatten().chain(log.iter().cloned()) {
                 fs.apply(op)?;
@@ -1447,6 +1451,18 @@ impl<D: Disk> Fs<D> {
                 blocks.max(2 * before).min(most)
             }
         };
+        for (data, block) in self.blocks(obj, block, want)?.into_iter().zip(block..) {
+            self.stamp += 1;
+            self.pages.insert((obj, block), Page { data, dirty: false, stamp: self.stamp });
+            self.clean.push_back(((obj, block), self.stamp));
+        }
+        self.evict();
+        Ok(())
+    }
+
+    /// Block `block` of `obj`, which is not in memory, and those after it up
+    /// to `want` that are not either and are not holes, from the device.
+    fn blocks(&mut self, obj: u64, block: u64, want: u64) -> Result<Vec<Box<[u8; BLOCK]>>, Error> {
         let mut ptrs: Vec<Ptr> = Vec::new();
         while (ptrs.len() as u64) < want {
             let at = block + ptrs.len() as u64;
@@ -1470,7 +1486,7 @@ impl<D: Disk> Fs<D> {
                 break;
             }
         }
-        let texts = match &ptrs[..] {
+        Ok(match &ptrs[..] {
             [] => vec![crate::zeroed()],
             [ptr] => vec![self.dev.read(ptr)?],
             // A block that cannot be read fails who asks for it.
@@ -1478,14 +1494,34 @@ impl<D: Disk> Fs<D> {
                 Ok(texts) => texts,
                 Err(_) => vec![self.dev.read(ptr)?],
             },
+        })
+    }
+
+    /// As [`Fs::read_with`], but what comes from the device is handed over
+    /// and not kept: for who keeps it itself.
+    pub fn read_through(&mut self, id: u64, offset: u64, len: usize, mut to: impl FnMut(usize, &[u8])) -> Result<usize, Error> {
+        let size = self.file(id)?.size;
+        let end = offset.saturating_add(len as u64).min(size);
+        let mut at = offset;
+        // The part of block `block` that is asked for, given all of it.
+        let mut give = |block: u64, data: &[u8; BLOCK]| {
+            let first = block * BLOCK as u64;
+            let (from, upto) = (offset.max(first), end.min(first + BLOCK as u64));
+            to((from - offset) as usize, &data[(from - first) as usize..(upto - first) as usize]);
+            upto
         };
-        for (data, block) in texts.into_iter().zip(block..) {
-            self.stamp += 1;
-            self.pages.insert((obj, block), Page { data, dirty: false, stamp: self.stamp });
-            self.clean.push_back(((obj, block), self.stamp));
+        while at < end {
+            let block = at / BLOCK as u64;
+            if let Some(page) = self.pages.get(&(id, block)) {
+                at = give(block, &page.data);
+                continue;
+            }
+            let rest = end.div_ceil(BLOCK as u64) - block;
+            for (data, block) in self.blocks(id, block, rest.min(FETCH_MOST))?.iter().zip(block..) {
+                at = give(block, data);
+            }
         }
-        self.evict();
-        Ok(())
+        Ok(at.saturating_sub(offset) as usize)
     }
 
     /// Read `len` bytes from `offset` of file `id`, or as many as the file
@@ -1733,6 +1769,9 @@ impl<D: Disk> crate::Volume for Fs<D> {
     }
     fn read_with(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error> {
         Fs::read_with(self, id, offset, len, to)
+    }
+    fn read_through(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error> {
+        Fs::read_through(self, id, offset, len, to)
     }
     fn reads_in_place(&self) -> bool {
         true

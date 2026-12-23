@@ -1211,6 +1211,40 @@ fn trim_clean_sheds_clean_pages_and_preserves_dirty_data() {
 /// small ones, they take few trips to the device; read here and there, no
 /// block nobody asked for. One bad block fails who reads it and nobody else.
 #[test]
+fn what_is_read_through_is_as_read_and_not_kept() {
+    let cfg = Config { nodes: 256, pages: 64, dirty_pages: 32, dirty_nodes: 256 };
+    let (ram, mut fs) = format(8192);
+    let f = fs.create(ROOT, "f", Kind::File, 1).unwrap();
+    let data: Vec<u8> = (0..500 * BLOCK + 77).map(|i| (i / 5 + i / BLOCK) as u8).collect();
+    // A hole of ten blocks at 200, and one block at 300 changed in memory.
+    let mut want = data.clone();
+    want[200 * BLOCK..210 * BLOCK].fill(0);
+    fs.write(f, 0, &data[..200 * BLOCK], 1).unwrap();
+    fs.write(f, 210 * BLOCK as u64, &data[210 * BLOCK..], 1).unwrap();
+    fs.sync().unwrap();
+    let mut fs = Fs::mount(ram.clone(), Access::Clear, cfg).unwrap();
+    want[300 * BLOCK + 9..][..100].fill(7);
+    fs.write(f, (300 * BLOCK + 9) as u64, &[7; 100], 2).unwrap();
+    let kept = fs.cached_counts();
+    for (at, len) in
+        [(0, want.len()), (0, 1), (4095, 2), (199 * BLOCK + 5, 20 * BLOCK), (300 * BLOCK, BLOCK), (500 * BLOCK, 5000), (want.len(), 9)]
+    {
+        let mut out = vec![0xEE; len];
+        let mut next = 0;
+        let n = fs
+            .read_through(f, at as u64, len, |to, piece| {
+                assert_eq!(to, next, "in order");
+                out[to..to + piece.len()].copy_from_slice(piece);
+                next += piece.len();
+            })
+            .unwrap();
+        assert_eq!(n, len.min(want.len() - at));
+        assert!(out[..n] == want[at..at + n], "{len} at {at}");
+    }
+    assert_eq!((fs.cached_counts().0, fs.cached_counts().1), (kept.0, kept.1));
+}
+
+#[test]
 fn a_file_is_read_in_runs() {
     const BLOCKS: usize = 1000;
     let cfg = Config { nodes: 256, pages: 512, dirty_pages: 128, dirty_nodes: 256 };

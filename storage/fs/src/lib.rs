@@ -193,6 +193,11 @@ pub trait Volume {
     /// Up to `len` bytes of file `id` from `offset`, handed to `to` in
     /// pieces with where each lies in what was asked for; how many.
     fn read_with(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error>;
+    /// As [`Volume::read_with`], for who keeps what it reads: the volume
+    /// does not.
+    fn read_through(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error> {
+        self.read_with(id, offset, len, to)
+    }
     /// Whether [`Volume::read_in_place`] answers.
     fn reads_in_place(&self) -> bool {
         false
