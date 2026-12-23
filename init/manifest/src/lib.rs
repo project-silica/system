@@ -36,7 +36,10 @@
 //!   waits for it to end with status 0.
 //! - `cpu=<n>`: it runs on processor `n` (a machine without one runs it on
 //!   processor 0, and says so); `cpu=any`: the service manager chooses, spreading
-//!   such services over the processors after the first. Without the word it runs
+//!   such services over the processors after the first; `cpu=all`: its threads
+//!   and the programs it starts run at once on every processor after the first,
+//!   for one share of each they use (on every processor of a machine with one or
+//!   two). Without the word it runs
 //!   on processor 0, where every service ran before declarations said where.
 //! - `restart=always`: started again when it fails (`silica_proc::Restarts`:
 //!   at once the first time, then backing off to a try a minute; never given
@@ -149,6 +152,7 @@ pub enum Start {
 pub enum Cpu {
     Fixed(u32),
     Any,
+    All,
 }
 
 /// One declared service.
@@ -298,7 +302,8 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
                 ("restart", "always") => s.restart = true,
                 ("restart", "never") => s.restart = false,
                 ("cpu", "any") => s.cpu = Cpu::Any,
-                ("cpu", n) => s.cpu = Cpu::Fixed(n.parse().map_err(|_| "a service's cpu is not a processor number or `any`")?),
+                ("cpu", "all") => s.cpu = Cpu::All,
+                ("cpu", n) => s.cpu = Cpu::Fixed(n.parse().map_err(|_| "a service's cpu is not a processor number, `any` or `all`")?),
                 _ => return Err("a service line has a word the service manager does not know"),
             }
         }

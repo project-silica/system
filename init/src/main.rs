@@ -2001,7 +2001,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         .map(|(s, &cpu)| {
             let g = Object::new(ObjectType::SchedContext, 0).unwrap_or_else(|_| fail!("no memory for {}'s scheduling context", s.name));
             let sched_auth = sys::Cap(libsys::root::SLOT_SCHED);
-            let configured = if s.provides == Some("silica.session.Manager") {
+            let configured = if s.cpu == Cpu::All {
                 sys::sched_fair_mask(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, app_cpu_mask, sched_auth)
             } else if cpus >= 3 && s.name == "audiod" {
                 sys::sched_deadline(g.cap(), 1_000_000, 5_000_000, cpu, sched_auth)
@@ -2501,7 +2501,7 @@ fn place(services: &[Service], info: &RootInfo, cpus: usize) -> Vec<usize> {
         .iter()
         .map(|s| match s.cpu {
             Cpu::Fixed(n) => silica_proc::Placement::Fixed(n),
-            Cpu::Any => silica_proc::Placement::Any,
+            Cpu::Any | Cpu::All => silica_proc::Placement::Any,
         })
         .collect();
     let processors = silica_proc::Processors {
