@@ -1,4 +1,4 @@
-//! Services killed under their clients' load (`spec/MILESTONES.md` M3:
+//! Services killed under their clients' load (`spec/SPEC.md` section 7, M3:
 //! every restartable component is killed under load and recovers inside its
 //! deadline with nothing leaked).
 //!

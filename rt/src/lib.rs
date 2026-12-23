@@ -298,7 +298,7 @@ pub struct ProcessInfo {
 /// (`key=value` words, space-separated), at most [`OPTIONS_MAX`] bytes. A
 /// test image's service manager gives each service the boot command line's
 /// `<service>.<key>=<value>` words, as `<key>=<value>`; a machine's gives
-/// none (the line is unsigned: spec/ARCHITECTURE.md, invariant 10).
+/// none (the line is unsigned: spec/SPEC.md section 1, invariant 10).
 pub const OPTIONS_OFFSET: usize = 2560;
 pub const OPTIONS_MAX: usize = 4096 - OPTIONS_OFFSET - 2;
 

@@ -28,7 +28,7 @@
 //! clock judges it; a system that never comes up is the watchdog's to reset.
 //!
 //! The boot command line is not a service's to read on a machine's image
-//! (spec/ARCHITECTURE.md, invariant 10): nothing signs it, and whoever last
+//! (spec/SPEC.md section 1, invariant 10): nothing signs it, and whoever last
 //! wrote the boot volume wrote it. So only a test image's init gives a
 //! service the line's `<service>.<word>` words as its options and obeys
 //! `off=` (a comma list of boot services kept from starting, as if

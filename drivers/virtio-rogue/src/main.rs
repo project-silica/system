@@ -1,5 +1,5 @@
 //! A hostile driver for a virtio block or network device: the test of what
-//! a driver cannot do (`spec/TESTING.md`: every promise is tested by trying
+//! a driver cannot do (`spec/SPEC.md` section 1: every promise is tested by trying
 //! to break it). The device manager starts it in place of the real driver
 //! (`driver=1af4:1042=virtio-rogue` or `driver=1af4:1041=virtio-rogue` on
 //! the kernel command line), so it holds exactly what a driver holds, and it
@@ -402,7 +402,7 @@ fn run(info: &ProcessInfo) -> Result<(), DeviceError> {
     // remapping (0x30 + line, the kernel's numbering there). The kernel leaves
     // such a message blocked; QEMU's model of Intel's IOMMU does not model
     // that block and delivers it (intel_iommu.c), so there this run says what
-    // happened and real hardware is where it is judged (spec/COMPONENTS.md,
+    // happened and real hardware is where it is judged (spec/SPEC.md section 7,
     // M8). On Arm that address is memory like any other, and nothing there is
     // the device's.
     //

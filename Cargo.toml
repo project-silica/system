@@ -118,7 +118,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("silica"
 undocumented_unsafe_blocks = "deny"
 
 # The kernel's interface crates and the IDL runtime and compiler come from
-# the checkouts beside this one: the workshop layout is the build layout (spec/REPOSITORIES.md).
+# the checkouts beside this one: the workshop layout is the build layout (spec/SPEC.md section 4).
 [workspace.dependencies]
 libsys = { path = "../kernel/libsys" }
 silica-formats = { path = "../kernel/formats" }

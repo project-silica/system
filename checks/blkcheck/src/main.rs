@@ -305,8 +305,8 @@ fn check(mut disk: Disk, driver: &str, prefix: &str, memory: &Memory) -> Result<
     // system is up (SETTLED after boot), as Linux's do (its benchmark is
     // all there is once it runs): measured during the boot, the reads share
     // processor 0 with the services and drivers still starting there, and a
-    // tenth of a run's reads waited behind them (spec/ARCHITECTURE.md
-    // section 7).
+    // tenth of a run's reads waited behind them (spec/SPEC.md
+    // section 5.2).
     settle();
     let blocks4k = (4096 / bs) as u32;
     let span = ((4u64 << 20) / bs as u64).min(info.blocks).saturating_sub(blocks4k as u64).max(1);

@@ -25,7 +25,7 @@
 //! program using TCP ended, the device manager's word that an interface
 //! gained or lost its driver ([`DEVICES_CHANGED`]), then the programs' bits.
 //!
-//! What it does not do yet (spec/MILESTONES.md, M4): UDP for programs,
+//! What it does not do yet (spec/SPEC.md section 7, M4): UDP for programs,
 //! IPv6, more than one interface, reassembly; a program's call made before
 //! the machine has an interface is answered once it has one.
 
