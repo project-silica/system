@@ -176,9 +176,8 @@ pub fn read_file(f: &mut File, pos: &mut u64, bulk: &mut Option<Memory>, out: &m
             if bulk.is_none() {
                 *bulk = Memory::new(BULK_BITS).ok();
             }
-            if let Some(mem) = bulk.as_ref()
-                && let Some(frame) = lend_cap(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0))
-            {
+            if let Some(mem) = bulk.as_ref() {
+                let frame = Handle::mint(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0);
                 let n = rem.min(mem.len());
                 let got = (f.read_frame(*pos, frame, 0, n as u32).map_err(file_error)?.read as usize).min(n);
                 if got == 0 {
@@ -226,9 +225,8 @@ pub fn write_file(f: &mut File, pos: &mut u64, append: bool, bulk: &mut Option<M
             if bulk.is_none() {
                 *bulk = Memory::new(BULK_BITS).ok();
             }
-            if let Some(mem) = bulk.as_ref()
-                && let Some(frame) = lend_cap(mem.frame(), Rights::READ)
-            {
+            if let Some(mem) = bulk.as_ref() {
+                let frame = Handle::mint(mem.frame(), Rights::READ, 0);
                 let n = rem.min(mem.len());
                 mem.shared().write_bytes(0, &bytes[done..done + n]);
                 let w = (f.write_frame(*pos, frame, 0, n as u32).map_err(file_error)?.written as usize).min(n);
