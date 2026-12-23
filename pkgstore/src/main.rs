@@ -43,6 +43,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use silica_crypto::blake2s::Blake2s;
 use silica_formats::pkgsig;
+use silica_fs_serve::windows::{self, Windows};
 use silica_idl_rt::{Array, CallError, Caller, CapList, Header, Status, encode_error_reply, status_reply};
 use silica_pkg::pack::{PackReader, Span, parse_pack};
 use silica_pkg::{DIGEST, Dir as Node, Manifest, Node as Held};
@@ -192,14 +193,6 @@ struct Import {
     file: Option<(u32, FileClient, u64, Blake2s)>,
 }
 
-struct PkgRoMap {
-    sys_idx: usize,
-    file_idx: usize,
-    offset: u64,
-    mapped_len: u32,
-    mem: SharedMemory,
-}
-
 struct Store {
     root: DirClient,
     /// `pkg/bundles` and `pkg/blobs`, once the volume is there.
@@ -212,7 +205,8 @@ struct Store {
     keys: Vec<[u8; pkgsig::KEYS]>,
     memory: Memory,
     alive_note: Object,
-    ro_maps: Vec<PkgRoMap>,
+    /// Files of the system bundles, for who maps them.
+    windows: Windows<SharedMemory>,
     views: Vec<View>,
     used: u64,
     import: Option<Import>,
@@ -973,39 +967,27 @@ impl file::Server<Handle> for Store {
         let (sys_idx, file_idx) = self.at_file.ok_or(FileError::Gone)?;
         let span = *self.system_bundles.get(sys_idx).and_then(|b| b.files.get(file_idx)).ok_or(FileError::Gone)?;
         let src = self.syspkgs_frame.as_ref().ok_or(FileError::Io)?;
-        let avail = (span.len as u64).saturating_sub(offset);
-        let mapped_len = (len.min(avail) as usize).min(1 << 20);
-        if let Some(m) = self
-            .ro_maps
-            .iter()
-            .find(|m| m.sys_idx == sys_idx && m.file_idx == file_idx && m.offset == offset && m.mapped_len as usize >= mapped_len)
-        {
-            return Ok(file::MapRoReply {
-                frame: Handle::mint(m.mem.frame(), Rights::READ, 0),
-                frame_offset: 0,
-                mapped_len: mapped_len as u32,
-            });
+        let size = span.len as u64;
+        if offset >= size {
+            return Err(FileError::Invalid);
         }
-        let bits = mapped_len.max(4096).next_power_of_two().trailing_zeros() as u8;
-        let mem = SharedMemory::new(bits).map_err(|_| FileError::NoRoom)?;
-        if mapped_len > 0 {
-            let off = offset as usize;
-            let dst = mem.shared();
+        let file = (sys_idx as u64) << 32 | file_idx as u64;
+        let piece = self.windows.get(file, offset, size, |mem, from, len| {
             let mut chunk = [0u8; 4096];
-            let mut done = 0usize;
-            while done < mapped_len {
-                let step = chunk.len().min(mapped_len - done);
-                src.region().read_bytes(span.offset + off + done, &mut chunk[..step]);
-                dst.write_bytes(done, &chunk[..step]);
-                done += step;
+            for at in (0..len).step_by(chunk.len()) {
+                let some = &mut chunk[..(len - at).min(4096)];
+                src.region().read_bytes(span.offset + from as usize + at, some);
+                mem.shared().write_bytes(at, some);
             }
-        }
-        if self.ro_maps.len() >= 8 {
-            self.ro_maps.remove(0);
-        }
-        let frame = Handle::mint(mem.frame(), Rights::READ, 0);
-        self.ro_maps.push(PkgRoMap { sys_idx, file_idx, offset, mapped_len: mapped_len as u32, mem });
-        Ok(file::MapRoReply { frame, frame_offset: 0, mapped_len: mapped_len as u32 })
+            Ok(())
+        })?;
+        let (mem, from, bytes) = piece.ok_or(FileError::NoRoom)?;
+        let end = size.min(from + bytes).min(offset.saturating_add(len));
+        Ok(file::MapRoReply {
+            frame: windows::lend(mem).ok_or(FileError::NoRoom)?,
+            frame_offset: (offset - from) as u32,
+            mapped_len: (end - offset) as u32,
+        })
     }
 
     fn sync_range(&mut self, _offset: u64, _len: u64) -> Result<file::SyncRangeReply, FileError> {
@@ -1133,7 +1115,7 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         keys: user_keys,
         memory,
         alive_note,
-        ro_maps: Vec::new(),
+        windows: Windows::new(silica_rt::mem::available() / 2),
         views: Vec::new(),
         used: 0,
         import: None,

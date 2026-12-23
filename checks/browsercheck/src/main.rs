@@ -1,7 +1,7 @@
 //! Live in-OS QEMU verification suite for Silica's pre-browser foundations
 //! (`start = "check:browser"`, invoked via `./tools/test.sh --guest browser_foundations`).
 //!
-//! Exercises 6 end-to-end sub-suites in one boot against the live kernel,
+//! Exercises 7 end-to-end sub-suites in one boot against the live kernel,
 //! `compositor`, `fsd`, `netd`, and `sessiond`:
 //!
 //! 1. `browser.cpu_features_pi`     — sanitized `ProcessInfo::cpu_features`, `ThreadControl(3/4)` PI boost/clear.
@@ -10,6 +10,7 @@
 //! 4. `browser.fs_locks_map_ro`     — RO `LOCK_SH`, SQLite byte-range `lock_range`, zero-copy `map_ro`, `allocate`, `sync_range`.
 //! 5. `browser.net_gso_pmtu_dot`    — UDP v2 GSO 4x512B coalesced loopback, `path_mtu`, TCP `TcpOptionsV2`, RFC 7858 TLS 1.3 DoT.
 //! 6. `browser.session_active`      — nobody's window takes the keyboard before login; the session is `Active` after.
+//! 7. `browser.signed_files_mapped` — a signed system bundle's files, lent to be mapped by the package store.
 //!
 //! Prints `TEST browser.<case> PASS` per sub-suite and `BROWSERCHECK OK` on exit 0.
 #![no_std]
@@ -21,6 +22,7 @@ use silica_protocols::fs::directory as fs_dir;
 use silica_protocols::fs::file as fs_file;
 use silica_protocols::net::tcp as net_tcp;
 use silica_protocols::net::udp as net_udp;
+use silica_protocols::pkg::store as pkg_store;
 use silica_protocols::session::manager as session_mgr;
 use silica_protocols::ui::compositor::{self, SurfaceRole, WindowAction};
 use silica_protocols::ui::events::EVENT_RING_VERSION;
@@ -48,6 +50,7 @@ const COMPOSITOR_CAP: Cap = Cap(slots::FIRST_GRANT);
 const FS_ROOT_CAP: Cap = Cap(slots::FIRST_GRANT + 1);
 const NET_TCP_CAP: Cap = Cap(slots::FIRST_GRANT + 2);
 const SESSION_CAP: Cap = Cap(slots::FIRST_GRANT + 3);
+const STORE_CAP: Cap = Cap(slots::FIRST_GRANT + 4);
 
 fn main(info: &'static ProcessInfo) -> i64 {
     match run(info) {
@@ -89,6 +92,9 @@ fn run(info: &'static ProcessInfo) -> Result<(), String> {
 
     test_session_and_power()?;
     println!("TEST browser.session_active PASS");
+
+    test_signed_files_mapped()?;
+    println!("TEST browser.signed_files_mapped PASS");
 
     Ok(())
 }
@@ -353,6 +359,87 @@ fn test_fs_locks_and_map_ro() -> Result<(), String> {
     lent.region().read_bytes(mrep.frame_offset as usize, &mut got[..data.len()]);
     if &got[..data.len()] != data {
         return Err(String::from("map_ro zero-copy contents mismatch"));
+    }
+    Ok(())
+}
+
+type Dir = fs_dir::Client<Channel, Handle>;
+type File = fs_file::Client<Channel, Handle>;
+
+/// The piece of a file with byte `offset`: its frame, mapped for as long as
+/// that is held, the frame's number and size, and where in the file it begins.
+fn lent_piece(f: &mut File, offset: u64) -> Result<((Handle, Lent), u64, u64, u64), String> {
+    let r = f.map_ro(offset, u64::MAX).map_err(|e| format!("map_ro at {offset}: {e:?}"))?;
+    let info = sys::inspect_slot(slots::SPACE, r.frame.cap().0).ok().flatten().ok_or("map_ro lent nothing")?;
+    if info.rights.0 & Rights::WRITE.0 != 0 {
+        return Err(String::from("a signed file's frame is lent to be written"));
+    }
+    let lent = Lent::map(r.frame.cap(), info.bits, Rights::READ).map_err(|e| format!("mapping a signed file: {e:?}"))?;
+    Ok(((r.frame, lent), info.object, 1 << info.bits, offset - u64::from(r.frame_offset)))
+}
+
+/// Every file of `d` and the directories in it is, mapped, what it is read
+/// as; returns the bytes mapped.
+fn mapped_as_read(d: &mut Dir) -> Result<u64, String> {
+    let (mut held, mut cursor, mut total) = (Vec::new(), 0, 0);
+    loop {
+        let page = d.entries(cursor).map_err(|e| format!("entries: {e:?}"))?;
+        held.extend(page.entries.iter().map(|e| (String::from(e.name), e.kind == fs_dir::EntryKind::Directory, e.size)));
+        cursor = page.next;
+        if cursor == 0 {
+            break;
+        }
+    }
+    for (name, directory, size) in held {
+        if directory {
+            let sub = d.open_dir(&name, 1).map_err(|e| format!("open_dir {name}: {e:?}"))?.dir;
+            total += mapped_as_read(&mut Dir::from(Channel::owned_within(sub, RPC_LIMIT)))?;
+            continue;
+        }
+        let file = d.open_file(&name, 1).map_err(|e| format!("open_file {name}: {e:?}"))?.file;
+        let mut f = File::from(Channel::owned_within(file, RPC_LIMIT));
+        match f.map_ro(size, 1).err() {
+            Some(CallError::Error(fs_file::Error::Invalid)) => {}
+            e => return Err(format!("mapping {name} past its end: {e:?}")),
+        }
+        let mut at = 0;
+        while at < size {
+            let ((_frame, piece), object, bytes, from) = lent_piece(&mut f, at)?;
+            let end = (at + bytes).min(size);
+            if from != at || lent_piece(&mut f, end - 1)?.1 != object {
+                return Err(format!("{name}: the piece at {at} is not one frame that begins there"));
+            }
+            // Its first bytes, its last and some between.
+            for some in [at, at + bytes / 2, end.saturating_sub(64).max(at)] {
+                if some >= end {
+                    continue;
+                }
+                let read = f.read(some, 64).map_err(|e| format!("reading {name}: {e:?}"))?.data;
+                let mut mapped = [0u8; 64];
+                piece.region().read_bytes((some - at) as usize, &mut mapped);
+                if read.is_empty() || !mapped.starts_with(read) || mapped[read.len()..].iter().any(|b| *b != 0) {
+                    return Err(format!("{name}: what is mapped at {some} is not what is read there"));
+                }
+            }
+            at += bytes;
+        }
+        total += size;
+    }
+    Ok(total)
+}
+
+/// The package store lends the files of signed bundles as the filesystem
+/// service lends a volume's: many times what it keeps at once.
+fn test_signed_files_mapped() -> Result<(), String> {
+    let mut store = pkg_store::Client::<Channel, Handle>::from(Channel::within(STORE_CAP, RPC_LIMIT));
+    let ids: Vec<Vec<u8>> = store.list(0).map_err(|e| format!("list: {e:?}"))?.bundles.iter().map(|b| b.id.to_vec()).collect();
+    let mut total = 0;
+    for id in ids {
+        let root = store.open(&id).map_err(|e| format!("open: {e:?}"))?.root;
+        total += mapped_as_read(&mut Dir::from(Channel::owned_within(root, RPC_LIMIT)))?;
+    }
+    if total < 4 << 20 {
+        return Err(format!("the image's signed bundles hold only {total} bytes"));
     }
     Ok(())
 }
