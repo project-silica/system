@@ -19,6 +19,8 @@ use silica_idl_rt::{CapList, Capability, MAX_CAPS, MAX_MESSAGE, ReplyBuf, Transp
 /// supports multi-process browser workloads with thousands of FDs and buffers.
 const MANAGED: usize = 32768;
 static FREE: [AtomicU64; MANAGED / 64] = [const { AtomicU64::new(0) }; MANAGED / 64];
+/// Where [`take_free_slot`] looks first.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Current upper bound of valid CapSpace indices (grows on demand via `Syscall::Grow`).
 static CAPSPACE_LIMIT: AtomicU64 = AtomicU64::new(0);
 static GROWING: AtomicBool = AtomicBool::new(false);
@@ -85,13 +87,30 @@ pub(crate) fn init(buffer: u64, first_free: u64, slots: u64) {
     crate::thread::accept_all(&self::buffer());
 }
 
+/// The free slot that has been so the longest, roughly: they are taken in
+/// turn, from the one after the last taken. The kernel fills a slot emptied
+/// a moment ago only after stopping every processor (another may be reading
+/// it), and does that once for all the slots emptied before.
 pub(crate) fn take_free_slot() -> Option<u64> {
-    for (i, word) in FREE.iter().enumerate() {
+    let from = NEXT.load(Ordering::Relaxed);
+    let (first, below) = (from / 64, (1u64 << (from % 64)) - 1);
+    // The first word twice: from `from` on, and at last the rest of it.
+    for i in 0..=FREE.len() {
+        let at = (first + i) % FREE.len();
+        let word = &FREE[at];
         let mut w = word.load(Ordering::Relaxed);
-        while w != 0 {
-            let bit = w.trailing_zeros() as u64;
+        loop {
+            let left = if i == 0 { w & !below } else { w };
+            if left == 0 {
+                break;
+            }
+            let bit = left.trailing_zeros() as usize;
             match word.compare_exchange_weak(w, w & !(1 << bit), Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => return Some(i as u64 * 64 + bit),
+                Ok(_) => {
+                    let slot = at * 64 + bit;
+                    NEXT.store((slot + 1) % MANAGED, Ordering::Relaxed);
+                    return Some(slot as u64);
+                }
                 Err(now) => w = now,
             }
         }
@@ -1183,6 +1202,30 @@ mod tests {
     /// Held by a test that takes or gives back slots: the program has one
     /// set of them, and tests run beside each other.
     static SLOTS: Mutex<()> = Mutex::new(());
+
+    /// A slot given back is the last to be taken again, and every free slot
+    /// is found wherever the turn stands.
+    #[test]
+    fn free_slots_are_taken_in_turn() {
+        let _slots = SLOTS.lock().unwrap();
+        let kept: std::vec::Vec<u64> = core::iter::from_fn(take_free_slot).collect();
+        let last = MANAGED as u64 - 1;
+        let mine = [3, 5, 64, 200, last];
+        for start in [0, 4, 64, 201, last] {
+            NEXT.store(start as usize, Ordering::Relaxed);
+            mine.into_iter().for_each(release_slot);
+            let mut taken = std::vec::Vec::new();
+            for _ in 0..mine.len() {
+                let slot = take_free_slot().unwrap();
+                release_slot(slot);
+                taken.push(slot);
+            }
+            let first = mine.iter().position(|&s| s >= start).unwrap();
+            assert_eq!(taken, [&mine[first..], &mine[..first]].concat());
+            assert_eq!(core::iter::from_fn(take_free_slot).count(), mine.len());
+        }
+        kept.into_iter().for_each(release_slot);
+    }
 
     #[test]
     fn inconsistent_receive_extent_leaves_destination_untouched() {
