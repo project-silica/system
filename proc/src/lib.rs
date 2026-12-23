@@ -833,7 +833,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
 }
 
 /// Most blocks the rest of a child's budget may come in ([`budget`]).
-const MAX_PIECES: usize = 8;
+const MAX_PIECES: usize = 16;
 /// The smallest block the rest of a budget is made of: a parent whose free
 /// memory is in smaller pieces than this does not have it.
 const PIECE_MIN_BITS: u8 = 16;
@@ -867,8 +867,17 @@ fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
         + (1 << sys::IPC_BUFFER_BITS)
         + image
         + if prog.more { 1 << prog.mem_bits.saturating_sub(2) } else { 0 };
-    let bits = (2 * need).next_power_of_two().trailing_zeros() as u8;
-    Ok(bits.clamp(12, prog.mem_bits.saturating_sub(1).max(12)))
+    Ok(objects_block((2 * need).next_power_of_two().trailing_zeros() as u8, prog.mem_bits))
+}
+
+/// The block for objects that need `2^need` bytes, in a budget of
+/// `2^mem_bits`. The rest is a block of each size from this one's up, so in a
+/// budget far above what the objects need theirs is larger, and half of
+/// [`MAX_PIECES`] is always left for sizes that come in halves. Nothing is
+/// lost by it: the child has what the objects leave ([`leftover`]).
+fn objects_block(need: u8, mem_bits: u8) -> u8 {
+    let least = mem_bits.saturating_sub(MAX_PIECES as u8 / 2);
+    need.max(least).clamp(12, mem_bits.saturating_sub(1).max(12))
 }
 
 /// A child's budget of `2^bits` bytes: a block of `2^objects` for its
@@ -1527,6 +1536,20 @@ mod tests {
     use silica_formats::elf::ElfError;
     use silica_rt::alloc;
     const PF_R: u32 = 4;
+
+    /// A small program can be given as much memory as there is: with a block
+    /// of each size and no more than eight, one of 1 MiB could not be given
+    /// 8 GiB, however much was free.
+    #[test]
+    fn any_budget_leaves_pieces_for_fragments() {
+        for mem_bits in 20..=47u8 {
+            for need in 12..mem_bits {
+                let objects = objects_block(need, mem_bits);
+                assert!(objects >= need && usize::from(mem_bits - objects) <= MAX_PIECES / 2, "{need} of {mem_bits}: {objects}");
+            }
+        }
+        assert_eq!(objects_block(20, 24), 20);
+    }
 
     /// An ELF image for this machine with one loadable segment per
     /// `(vaddr, memsz, flags)`, each with 16 bytes in the file.
