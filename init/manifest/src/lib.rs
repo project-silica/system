@@ -41,6 +41,11 @@
 //!   for one share of each they use (on every processor of a machine with one or
 //!   two). Without the word it runs
 //!   on processor 0, where every service ran before declarations said where.
+//! - `deadline=<time>/<period>`, in microseconds: it may use its processor for
+//!   `time` of every `period`, before every service that has only a share: one
+//!   whose work is late when a sound card or a display has gone on without it.
+//!   A processor promises at most what the kernel admits, and a machine of one
+//!   or two promises nothing: there it has twice a service's usual share.
 //! - `restart=always`: started again when it fails (`silica_proc::Restarts`:
 //!   at once the first time, then backing off to a try a minute; never given
 //!   up on for good).
@@ -184,6 +189,8 @@ pub struct Service {
     pub restart: bool,
     /// Where it runs.
     pub cpu: Cpu,
+    /// The time it is promised of every period, in nanoseconds (`deadline=`).
+    pub deadline: Option<(u64, u64)>,
     /// The services its `silica.system.Manager` `control` and `update`
     /// reach (`controls=`): names, and `*` for every service that is
     /// neither the machine's (`machine`) nor holding secrets (`secrets`).
@@ -208,6 +215,13 @@ fn need_of(need: &'static str) -> Result<(&'static str, u64), &'static str> {
         (Some(_), spec) => silica_protocols::scope::parse(protocol, spec).map_err(|_| "a need names a scope its protocol does not have")?,
     };
     Ok((protocol, scopes))
+}
+
+/// A deadline (`<time>/<period>`, in microseconds), in nanoseconds.
+fn deadline_of(text: &str) -> Option<(u64, u64)> {
+    let (time, period) = text.split_once('/')?;
+    let ns = |t: &str| t.parse::<u64>().ok()?.checked_mul(1000);
+    Some((ns(time)?, ns(period)?)).filter(|(time, period)| *time > 0 && time < period)
 }
 
 /// The services the list declares, or what is wrong with a line.
@@ -237,6 +251,7 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
             start: Start::Boot,
             restart: false,
             cpu: Cpu::Fixed(0),
+            deadline: None,
             controls: None,
             owners: Vec::new(),
             owner_scopes: Vec::new(),
@@ -304,11 +319,17 @@ pub fn parse(text: &'static str) -> Result<Vec<Service>, &'static str> {
                 ("cpu", "any") => s.cpu = Cpu::Any,
                 ("cpu", "all") => s.cpu = Cpu::All,
                 ("cpu", n) => s.cpu = Cpu::Fixed(n.parse().map_err(|_| "a service's cpu is not a processor number, `any` or `all`")?),
+                ("deadline", d) => {
+                    s.deadline = Some(deadline_of(d).ok_or("a service's deadline is not `<microseconds>/<microseconds>`, the second more")?)
+                }
                 _ => return Err("a service line has a word the service manager does not know"),
             }
         }
         if out.iter().any(|o: &Service| o.name == s.name) {
             return Err("two services have one name");
+        }
+        if s.deadline.is_some() && s.cpu == Cpu::All {
+            return Err("a service has a deadline, which is one processor's, and runs on all of them");
         }
         // Opening a device charged to another program (`delegate`) is the
         // block server's alone, for its clients: any other holder could
@@ -470,6 +491,20 @@ pub fn order(services: &[Service]) -> Result<Vec<usize>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_and_when_a_service_runs_is_declared() {
+        let of = |line: &'static str| parse(line).map(|s| (s[0].cpu, s[0].deadline));
+        assert_eq!(of("a"), Ok((Cpu::Fixed(0), None)));
+        assert_eq!(of("a cpu=3"), Ok((Cpu::Fixed(3), None)));
+        assert_eq!(of("a cpu=any deadline=1000/5000"), Ok((Cpu::Any, Some((1_000_000, 5_000_000)))));
+        assert_eq!(of("a cpu=all"), Ok((Cpu::All, None)));
+        for wrong in ["", "5", "/", "0/5", "5/5", "6/5", "-1/5", "1/5/9", "1/18446744073709551615"] {
+            assert!(parse(alloc::format!("a deadline={wrong}").leak()).is_err(), "{wrong}");
+        }
+        assert!(of("a cpu=all deadline=1/5").is_err());
+        assert!(of("a cpu=some").is_err());
+    }
 
     #[test]
     fn contiguous_preference_is_explicit_and_does_not_enlarge_the_budget() {

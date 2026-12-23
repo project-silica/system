@@ -255,11 +255,6 @@ struct Manager {
     /// it: its threads take that one share however many it makes, and
     /// the programs it starts run on it too.
     sched: Vec<Object>,
-    /// Data-plane per-CPU scheduling contexts (`1..cpus`, isolating CPU 0 for
-    /// housekeeping) distributed to multi-threaded session/app launchers.
-    data_plane_sched: Vec<(usize, Object)>,
-    /// Primary CPU assigned to each service by `place()`.
-    placed: Vec<usize>,
     /// The page the program before a service's new one kept (`fresh_keep`),
     /// and whether an instance was started with it: the new program's
     /// first instance is given it read-only, as its last grant, and it goes
@@ -641,12 +636,6 @@ impl Manager {
         } else {
             18
         };
-        let sched_extra: Vec<sys::Cap> = if s.provides == Some("silica.session.Manager") || s.name == "hostedcheck" {
-            let my_cpu = self.placed.get(i).copied().unwrap_or(0);
-            self.data_plane_sched.iter().filter(|&&(cpu, _)| cpu != my_cpu).map(|(_, obj)| obj.cap()).collect()
-        } else {
-            Vec::new()
-        };
         let sched_grant = s.provides == Some("silica.session.Manager");
         let program = Program {
             grants: &grants,
@@ -655,7 +644,6 @@ impl Manager {
             events: Some(events),
             keep: self.kept[i].as_ref().map(|p| p.cap()),
             sched: Some(self.sched[i].cap()),
-            sched_extra: &sched_extra,
             sched_grant,
             time: Some((self.time.frame(), self.services[i].sets_time)),
             options: &self.options[i],
@@ -1992,10 +1980,9 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     // keep CPU 0 for housekeeping when `cpus >= 3`, and span all CPUs on 1-2 CPU
     // machines so multi-threaded apps use every available core via work-stealing.
     let app_cpu_mask: u64 = if cpus >= 3 { ((1u64 << cpus.min(63)) - 1) & !1u64 } else { (1u64 << cpus.min(63)) - 1 };
-    // Time for each service: latency-critical audio/compositor services get
-    // CBS deadline reservations on >= 3-CPU machines (falling back cleanly to
-    // fair weight on overload or 1-2 CPU machines); `sessiond` gets a
-    // multi-CPU fair context with `GRANT` to mint isolated per-app contexts.
+    // Time for each service: what its declaration promises it (`deadline=`),
+    // or a share; `sessiond` gets a multi-CPU fair context with `GRANT` to mint
+    // isolated per-app contexts.
     let sched = services
         .iter()
         .zip(&placed)
@@ -2004,12 +1991,12 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             let sched_auth = sys::Cap(libsys::root::SLOT_SCHED);
             let configured = if s.cpu == Cpu::All {
                 sys::sched_fair_mask(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, app_cpu_mask, sched_auth)
-            } else if cpus >= 3 && s.name == "audiod" {
-                sys::sched_deadline(g.cap(), 1_000_000, 5_000_000, cpu, sched_auth)
-                    .or_else(|_| sys::sched_fair(g.cap(), 2 * libsys::SCHED_DEFAULT_WEIGHT, cpu, sched_auth))
-            } else if cpus >= 3 && s.name == "compositor" {
-                sys::sched_deadline(g.cap(), 8_000_000, 16_000_000, cpu, sched_auth)
-                    .or_else(|_| sys::sched_fair(g.cap(), 2 * libsys::SCHED_DEFAULT_WEIGHT, cpu, sched_auth))
+            } else if let Some((time, period)) = s.deadline {
+                let promised = cpus >= 3
+                    && sys::sched_deadline(g.cap(), time, period, cpu, sched_auth)
+                        .inspect_err(|e| println!("ERROR: init: processor {cpu} cannot promise {} its deadline: {e:?}", s.name))
+                        .is_ok();
+                if promised { Ok(()) } else { sys::sched_fair(g.cap(), 2 * libsys::SCHED_DEFAULT_WEIGHT, cpu, sched_auth) }
             } else {
                 sys::sched_fair(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, cpu, sched_auth)
             };
@@ -2019,22 +2006,6 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             g
         })
         .collect();
-    // Per-CPU data-plane scheduling context pool (CPUs 1..cpus, keeping CPU 0
-    // isolated for housekeeping services) for sessiond, desktop apps, and hosted tests.
-    let mut data_plane_sched = Vec::new();
-    for cpu in 1..cpus.min((silica_rt::SCHED_EXTRA_MAX as usize) + 1) {
-        if let Ok(g) = Object::new(ObjectType::SchedContext, 0) {
-            if sys::sched_fair(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, cpu, sys::Cap(libsys::root::SLOT_SCHED)).is_ok() {
-                data_plane_sched.push((cpu, g));
-            } else {
-                // SAFETY: never bound to any thread.
-                #[allow(unsafe_code)]
-                unsafe {
-                    g.destroy()
-                };
-            }
-        }
-    }
     // The log, when a service provides it: a ring for every other service,
     // made before anything starts, and a place for every log the services'
     // declarations let them give their programs (`logs=`); the log starts
@@ -2125,8 +2096,6 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         left: kept.iter().map(|_| None).collect(),
         kept,
         sched,
-        data_plane_sched,
-        placed,
         time,
         options,
         order: order.clone(),

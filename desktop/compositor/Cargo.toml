@@ -11,6 +11,7 @@ provides = "silica.ui.Compositor"
 needs = ["silica.device.Manager:display+input+list+gpu"]
 memory = 25
 start = "desktop"
+deadline = "8000/16000"
 restart = "always"
 # The application identities `app_grant` named (`AppIdentities`): kept so
 # capabilities minted before a restart name the same applications after.
