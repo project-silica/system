@@ -97,6 +97,16 @@ pub(crate) fn sqrt_f32(x: f32) -> f32 {
     y
 }
 
+/// `n / d` to the nearest integer, given `1.0 / d`, for an odd `d` up to 255
+/// and a quotient up to 4095. No vector unit divides integers; every one does
+/// this, where adding 2^23 leaves the rounded quotient in the low bits. It is
+/// exact: an odd `d` has no quotient halfway between two integers, and these
+/// roundings move none across the middle (`nearest_is_exact`).
+#[inline(always)]
+pub(crate) fn nearest(n: u32, reciprocal: f32) -> u16 {
+    (n as i32 as f32 * reciprocal + 8_388_608.0).to_bits() as u16
+}
+
 #[inline]
 pub(crate) fn floor_f32(x: f32) -> f32 {
     let i = x as i32;
@@ -139,4 +149,16 @@ pub(crate) fn sin_f32(x: f32) -> f32 {
 #[inline]
 pub(crate) fn cos_f32(x: f32) -> f32 {
     sin_f32(x + core::f32::consts::FRAC_PI_2)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nearest_is_exact() {
+        for d in (3u32..=49).step_by(2).chain([255]) {
+            for n in 0..=4095 * d {
+                assert_eq!(super::nearest(n, 1.0 / d as f32) as u32, (n + d / 2) / d, "{n} / {d}");
+            }
+        }
+    }
 }

@@ -6,20 +6,16 @@
 use alloc::vec::Vec;
 
 use crate::draw::{draw_elevation_shadow_outside, draw_shadow_outside, sd_rounded_box, stroke_rounded_rect};
-use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear, dither_bgra};
-use crate::math::{ceil_f32, sqrt_f32};
+use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear, dither_bgra, dither_span};
+use crate::math::{ceil_f32, nearest, sqrt_f32};
 use crate::tokens::{Color, MaterialKind, MaterialSpec, Theme, material_spec};
 
 /// Default logical blur radius of glass panels.
 pub const GLASS_BLUR_RADIUS: u32 = 10;
 
-/// Packed 12-bit linear-light RGB pixel (`0..=4095` per channel).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LinRgb {
-    r: u16,
-    g: u16,
-    b: u16,
-}
+/// 12-bit linear-light red, green and blue (`0..=4095`), and a lane nothing
+/// reads: whole pixels of four lanes are what every architecture's vectors hold.
+type LinRgb = [u16; 4];
 
 /// Resize a scratch buffer to `len` without exponential doubling and releasing the old
 /// allocation before growing, returning `false` cleanly if memory is exhausted.
@@ -103,10 +99,12 @@ impl BlurScratch {
         for ly in 0..(r.h as usize) {
             let row = (ry0 + ly) * stride + rx0;
             let sy = off_y + ly;
-            for lx in 0..(r.w as usize) {
-                let lin = sample_half_bilinear_lin(&self.half, hw, hh, off_x + lx, sy);
-                canvas.pixels[row + lx] = lin_to_bgra(lin);
-            }
+            let span = &mut canvas.pixels[row..][..r.w as usize];
+            for_each_run(span, (&self.half, hw, hh), (off_x, sy), |run, out, _| {
+                for (out, &lin) in out.iter_mut().zip(run.iter()) {
+                    *out = lin_to_bgra(lin);
+                }
+            });
         }
     }
 
@@ -173,89 +171,103 @@ impl BlurScratch {
 /// Convert a 12-bit linear RGB pixel back into an opaque sRGB BGRA8888 pixel.
 #[inline(always)]
 fn lin_to_bgra(c: LinRgb) -> u32 {
-    let r = LIN_TO_SRGB[(c.r as usize).min(4095)] as u32;
-    let g = LIN_TO_SRGB[(c.g as usize).min(4095)] as u32;
-    let b = LIN_TO_SRGB[(c.b as usize).min(4095)] as u32;
+    let [r, g, b, _] = c.map(|v| LIN_TO_SRGB[v as usize & 0xFFF] as u32);
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
-/// Apply a linear-light saturation adjustment (`sat = 1.0` neutral, `> 1.0` boost).
+/// Apply a linear-light saturation adjustment (`sat_q8 = 256` neutral, more boosts).
 #[inline(always)]
-fn saturate_lin(c: LinRgb, sat_q8: i32) -> LinRgb {
+fn saturate_lin(run: &mut [LinRgb], sat_q8: i32) {
     if sat_q8 == 256 {
-        return c;
+        return;
     }
-    // Rec.709 linear luminance weights (scaled to 1024: 218, 732, 74).
-    let luma = ((218 * c.r as i32 + 732 * c.g as i32 + 74 * c.b as i32) + 512) >> 10;
-    let adj = |v: u16| -> u16 { (luma + (((v as i32 - luma) * sat_q8 + 128) >> 8)).clamp(0, 4095) as u16 };
-    LinRgb { r: adj(c.r), g: adj(c.g), b: adj(c.b) }
+    // Sixteen times is more than any material asks for, and what no product
+    // below overflows with.
+    let sat_q8 = sat_q8.clamp(0, 16 * 256);
+    for run in run.chunks_mut(RUN) {
+        // Rec.709 linear luminance weights (scaled to 1024: 218, 732, 74).
+        let mut lumas = [0u16; RUN];
+        for (luma, c) in lumas.iter_mut().zip(run.iter()) {
+            *luma = ((218 * c[0] as u32 + 732 * c[1] as u32 + 74 * c[2] as u32 + 512) >> 10) as u16;
+        }
+        for (c, luma) in run.iter_mut().zip(lumas) {
+            let luma = luma as i32;
+            *c = c.map(|v| (luma + (((v as i32 - luma) * sat_q8 + 128) >> 8)).clamp(0, 4095) as u16);
+        }
+    }
 }
 
-/// Separable horizontal + vertical O(w*h) running-sum box blur in 12-bit linear light.
+/// Lay a tint over blurred samples in linear light: `tint` is its colour times
+/// its alpha, and `inv_a` the share of 255 the samples keep.
+#[inline(always)]
+fn tint_lin(run: &mut [LinRgb], tint: [u32; 4], inv_a: u8) {
+    for c in run {
+        for (v, tint) in c.iter_mut().zip(tint) {
+            *v = nearest(tint.wrapping_add(*v as u32 * inv_a as u32), 1.0 / 255.0);
+        }
+    }
+}
+
+/// Pixels the vertical pass sums side by side: whole vectors of them, and few
+/// enough that a window of rows stays in the nearest cache.
+const STRIP: usize = 64;
+
+/// Move a running sum on by one: `sum` loses `leaves` and gains `enters`. It
+/// holds at most 49 values of 4095, so `wrapping` only tells the compiler that
+/// there is no overflow to check for, which would keep it from using vectors.
+#[inline(always)]
+fn slide(sum: &mut u32, leaves: u16, enters: u16) {
+    *sum = sum.wrapping_add(enters as u32).wrapping_sub(leaves as u32);
+}
+
+/// Separable horizontal + vertical O(w*h) running-sum box blur in 12-bit linear
+/// light. Both passes go through memory in the order it lies in.
 fn box_blur_separable_lin(src: &mut [LinRgb], tmp: &mut [LinRgb], w: usize, h: usize, radius: usize) {
     if w == 0 || h == 0 || radius == 0 {
         return;
     }
     let rad = radius.min(24);
-    let win = (2 * rad + 1) as u32;
-    let half_win = win / 2;
+    let reciprocal = 1.0 / (2 * rad + 1) as f32;
 
     // Horizontal pass: src -> tmp
-    for y in 0..h {
-        let row = y * w;
-        let first = src[row];
-        let mut sr: u32 = (first.r as u32) * (rad as u32 + 1);
-        let mut sg: u32 = (first.g as u32) * (rad as u32 + 1);
-        let mut sb: u32 = (first.b as u32) * (rad as u32 + 1);
+    for (row, out) in src.chunks_exact(w).zip(tmp.chunks_exact_mut(w)).take(h) {
+        let mut sum = row[0].map(|v| v as u32 * (rad as u32 + 1));
         for k in 1..=rad {
-            let p = src[row + k.min(w - 1)];
-            sr += p.r as u32;
-            sg += p.g as u32;
-            sb += p.b as u32;
+            for (sum, &v) in sum.iter_mut().zip(&row[k.min(w - 1)]) {
+                *sum += v as u32;
+            }
         }
-        for x in 0..w {
-            tmp[row + x] = LinRgb {
-                r: ((sr + half_win) / win).min(4095) as u16,
-                g: ((sg + half_win) / win).min(4095) as u16,
-                b: ((sb + half_win) / win).min(4095) as u16,
-            };
-
-            let out_idx = x.saturating_sub(rad);
-            let in_idx = (x + rad + 1).min(w - 1);
-            let p_out = src[row + out_idx];
-            let p_in = src[row + in_idx];
-            sr = sr + p_in.r as u32 - p_out.r as u32;
-            sg = sg + p_in.g as u32 - p_out.g as u32;
-            sb = sb + p_in.b as u32 - p_out.b as u32;
+        for (x, out) in out.iter_mut().enumerate() {
+            *out = sum.map(|sum| nearest(sum, reciprocal));
+            let leaves = row[x.saturating_sub(rad)];
+            let enters = row[(x + rad + 1).min(w - 1)];
+            for c in 0..4 {
+                slide(&mut sum[c], leaves[c], enters[c]);
+            }
         }
     }
 
     // Vertical pass: tmp -> src
-    for x in 0..w {
-        let first = tmp[x];
-        let mut sr: u32 = (first.r as u32) * (rad as u32 + 1);
-        let mut sg: u32 = (first.g as u32) * (rad as u32 + 1);
-        let mut sb: u32 = (first.b as u32) * (rad as u32 + 1);
+    for x in (0..w).step_by(STRIP) {
+        let n = STRIP.min(w - x);
+        let row = |y: usize| tmp[y * w + x..][..n].as_flattened();
+        let mut sums = [0u32; STRIP * 4];
+        let sums = &mut sums[..n * 4];
+        for (sum, &v) in sums.iter_mut().zip(row(0)) {
+            *sum = v as u32 * (rad as u32 + 1);
+        }
         for k in 1..=rad {
-            let p = tmp[k.min(h - 1) * w + x];
-            sr += p.r as u32;
-            sg += p.g as u32;
-            sb += p.b as u32;
+            for (sum, &v) in sums.iter_mut().zip(row(k.min(h - 1))) {
+                *sum += v as u32;
+            }
         }
         for y in 0..h {
-            src[y * w + x] = LinRgb {
-                r: ((sr + half_win) / win).min(4095) as u16,
-                g: ((sg + half_win) / win).min(4095) as u16,
-                b: ((sb + half_win) / win).min(4095) as u16,
-            };
-
-            let out_y = y.saturating_sub(rad);
-            let in_y = (y + rad + 1).min(h - 1);
-            let p_out = tmp[out_y * w + x];
-            let p_in = tmp[in_y * w + x];
-            sr = sr + p_in.r as u32 - p_out.r as u32;
-            sg = sg + p_in.g as u32 - p_out.g as u32;
-            sb = sb + p_in.b as u32 - p_out.b as u32;
+            let out = src[y * w + x..][..n].as_flattened_mut();
+            let (leaves, enters) = (row(y.saturating_sub(rad)), row((y + rad + 1).min(h - 1)));
+            for (((out, sum), &leaves), &enters) in out.iter_mut().zip(sums.iter_mut()).zip(leaves).zip(enters) {
+                *out = nearest(*sum, reciprocal);
+                slide(sum, leaves, enters);
+            }
         }
     }
 }
@@ -299,38 +311,16 @@ fn blur_to_half_tile_into(
     let ry0 = sy0 as usize;
 
     // 2x2 linear-light box downsample (converts sRGB -> 12-bit linear BEFORE averaging).
-    for hy in 0..hh {
-        let py0 = ry0 + hy * 2;
-        let py1 = ry0 + (hy * 2 + 1).min(rh - 1);
-        let r0 = py0 * stride;
-        let r1_row = py1 * stride;
-        for hx in 0..hw {
-            let px0 = rx0 + hx * 2;
-            let px1 = rx0 + (hx * 2 + 1).min(rw - 1);
-            let p00 = canvas.pixels[r0 + px0];
-            let p10 = canvas.pixels[r0 + px1];
-            let p01 = canvas.pixels[r1_row + px0];
-            let p11 = canvas.pixels[r1_row + px1];
-
-            let b = (SRGB_TO_LIN[(p00 & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[(p10 & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[(p01 & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[(p11 & 0xFF) as usize] as u32
-                + 2)
-                >> 2;
-            let g = (SRGB_TO_LIN[((p00 >> 8) & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[((p10 >> 8) & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[((p01 >> 8) & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[((p11 >> 8) & 0xFF) as usize] as u32
-                + 2)
-                >> 2;
-            let r = (SRGB_TO_LIN[((p00 >> 16) & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[((p10 >> 16) & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[((p01 >> 16) & 0xFF) as usize] as u32
-                + SRGB_TO_LIN[((p11 >> 16) & 0xFF) as usize] as u32
-                + 2)
-                >> 2;
-            half_out[hy * hw + hx] = LinRgb { r: r as u16, g: g as u16, b: b as u16 };
+    let row = |y: usize| &canvas.pixels[(ry0 + y.min(rh - 1)) * stride + rx0..][..rw];
+    let lin = |p: u32| [(p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF].map(|v| SRGB_TO_LIN[v as usize] as u32);
+    for (hy, out) in half_out.chunks_exact_mut(hw).enumerate() {
+        let pairs = row(hy * 2).chunks(2).zip(row(hy * 2 + 1).chunks(2));
+        for (out, (above, below)) in out.iter_mut().zip(pairs) {
+            // The last column of an odd width stands for its missing neighbour.
+            let four = [above[0], above[above.len() - 1], below[0], below[below.len() - 1]].map(lin);
+            for c in 0..3 {
+                out[c] = ((four[0][c] + four[1][c] + four[2][c] + four[3][c] + 2) >> 2) as u16;
+            }
         }
     }
 
@@ -353,20 +343,62 @@ fn sample_half_bilinear_lin(half: &[LinRgb], hw: usize, hh: usize, lx: usize, ly
     let ifx = 4 - fx;
     let ify = 4 - fy;
 
-    let p00 = half[hy0 * hw + hx0];
-    let p10 = half[hy0 * hw + hx1];
-    let p01 = half[hy1 * hw + hx0];
-    let p11 = half[hy1 * hw + hx1];
+    let four = [half[hy0 * hw + hx0], half[hy0 * hw + hx1], half[hy1 * hw + hx0], half[hy1 * hw + hx1]];
 
-    let w00 = ifx * ify;
-    let w10 = fx * ify;
-    let w01 = ifx * fy;
-    let w11 = fx * fy;
+    let weights = [ifx * ify, fx * ify, ifx * fy, fx * fy];
+    core::array::from_fn(|c| (((0..4).map(|i| four[i][c] as u32 * weights[i]).sum::<u32>() + 8) >> 4) as u16)
+}
 
-    let r = ((p00.r as u32) * w00 + (p10.r as u32) * w10 + (p01.r as u32) * w01 + (p11.r as u32) * w11 + 8) >> 4;
-    let g = ((p00.g as u32) * w00 + (p10.g as u32) * w10 + (p01.g as u32) * w01 + (p11.g as u32) * w11 + 8) >> 4;
-    let b = ((p00.b as u32) * w00 + (p10.b as u32) * w10 + (p01.b as u32) * w01 + (p11.b as u32) * w11 + 8) >> 4;
-    LinRgb { r: r.min(4095) as u16, g: g.min(4095) as u16, b: b.min(4095) as u16 }
+/// Pixels sampled at once: a span is made of runs of these.
+const RUN: usize = 64;
+
+/// What [`sample_half_bilinear_lin`] gives for the `RUN` pixels from the even
+/// column `lx` on in row `ly`.
+fn sample_half_run(half: &[LinRgb], hw: usize, hh: usize, lx: usize, ly: usize, out: &mut [LinRgb; RUN]) {
+    let first = (lx >> 1).min(hw - 1);
+    let above = (ly >> 1).min(hh - 1);
+    let below = (above + 1).min(hh - 1);
+    let (near, far) = if ly & 1 == 0 { (3, 1) } else { (1, 3) };
+    let n = (hw - first).min(RUN / 2 + 1);
+    let above = &half[above * hw + first..][..n];
+    let below = &half[below * hw + first..][..n];
+    // Both rows as one, 4 times as bright; past the last texel, that one again.
+    let mut row = [[0u16; 4]; RUN / 2 + 1];
+    for ((out, a), b) in row.iter_mut().zip(above).zip(below) {
+        for c in 0..4 {
+            out[c] = (a[c] as u32 * near + b[c] as u32 * far) as u16;
+        }
+    }
+    let last = row[n - 1];
+    row[n..].fill(last);
+    for (i, out) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let (left, right) = (row[i], row[i + 1]);
+        for c in 0..4 {
+            out[0][c] = ((left[c] as u32 * 3 + right[c] as u32 + 8) >> 4) as u16;
+            out[1][c] = ((left[c] as u32 + right[c] as u32 * 3 + 8) >> 4) as u16;
+        }
+    }
+}
+
+/// Fill `span`, whose first pixel is column `lx` of row `ly` of the tile, with
+/// what `pixels` makes of the samples there: it gets a run of them, with the
+/// pixels to write and the place in the span of the first.
+#[inline(always)]
+fn for_each_run(
+    span: &mut [u32],
+    (half, hw, hh): (&[LinRgb], usize, usize),
+    (lx, ly): (usize, usize),
+    mut pixels: impl FnMut(&mut [LinRgb], &mut [u32], usize),
+) {
+    let mut run = [[0u16; 4]; RUN];
+    let mut done = 0;
+    while done < span.len() {
+        let odd = (lx + done) & 1;
+        let n = (RUN - odd).min(span.len() - done);
+        sample_half_run(half, hw, hh, lx + done - odd, ly, &mut run);
+        pixels(&mut run[odd..][..n], &mut span[done..][..n], done);
+        done += n;
+    }
 }
 
 /// Apply a 2x-downsampled 3-pass linear-light blur in-place on logical `rect`.
@@ -415,10 +447,13 @@ fn composite_glass_from_half(
     };
 
     let eff_a = glass_tint.a as u32;
-    let inv_a = 255 - eff_a;
-    let tint_r = SRGB_TO_LIN[glass_tint.r as usize] as u32 * eff_a + 127;
-    let tint_g = SRGB_TO_LIN[glass_tint.g as usize] as u32 * eff_a + 127;
-    let tint_b = SRGB_TO_LIN[glass_tint.b as usize] as u32 * eff_a + 127;
+    let inv_a = 255 - glass_tint.a;
+    let tint = [glass_tint.r, glass_tint.g, glass_tint.b, 0].map(|v| SRGB_TO_LIN[v as usize] as u32 * eff_a);
+    // Blurred samples as the glass shows them, in linear light.
+    let through_glass = |run: &mut [LinRgb]| {
+        saturate_lin(run, sat_q8);
+        tint_lin(run, tint, inv_a);
+    };
 
     let max_lx = (sample_rect.w as i32).saturating_sub(1);
     let max_ly = (sample_rect.h as i32).saturating_sub(1);
@@ -437,22 +472,32 @@ fn composite_glass_from_half(
         let in_mid_y = is_square || (y >= inner_y0 && y < inner_y1);
         let in_vert_inner = is_square || (y > rect.y + refract_px && y < rect.bottom() - 1 - refract_px);
 
-        for x in clipped.x..clipped.right() {
-            let lx = x - sample_rect.x;
-            let fast_inside = is_square
-                || (in_mid_y && x > rect.x + refract_px && x < rect.right() - 1 - refract_px)
-                || (in_vert_inner && x >= inner_x0 && x < inner_x1);
+        // Between these columns the panel covers whole pixels and bends nothing.
+        // (`margin` is more than `refract_px`: of the two ranges a middle row
+        // could have, this one holds the other.)
+        let (plain_x0, plain_x1) = if is_square {
+            (clipped.x, clipped.right())
+        } else if in_mid_y {
+            (rect.x + refract_px + 1, rect.right() - 1 - refract_px)
+        } else if in_vert_inner {
+            (inner_x0, inner_x1)
+        } else {
+            (clipped.right(), clipped.right())
+        };
+        let plain_x0 = plain_x0.clamp(clipped.x, clipped.right());
+        let plain_x1 = plain_x1.clamp(plain_x0, clipped.right());
 
-            if fast_inside {
-                let sampled = saturate_lin(sample_half_bilinear_lin(half, hw, hh, lx as usize, ly as usize), sat_q8);
-                let lr = ((tint_r + sampled.r as u32 * inv_a) / 255).min(4095) as usize;
-                let lg = ((tint_g + sampled.g as u32 * inv_a) / 255).min(4095) as usize;
-                let lb = ((tint_b + sampled.b as u32 * inv_a) / 255).min(4095) as usize;
-                let px = 0xFF00_0000 | ((LIN_TO_SRGB[lr] as u32) << 16) | ((LIN_TO_SRGB[lg] as u32) << 8) | (LIN_TO_SRGB[lb] as u32);
-                canvas.pixels[row + x as usize] = dither_bgra(px, x, y);
-                continue;
+        let span = &mut canvas.pixels[row + plain_x0 as usize..row + plain_x1 as usize];
+        for_each_run(span, (half, hw, hh), ((plain_x0 - sample_rect.x) as usize, ly as usize), |run, out, at| {
+            through_glass(run);
+            for (out, &lin) in out.iter_mut().zip(run.iter()) {
+                *out = lin_to_bgra(lin);
             }
+            dither_span(out, plain_x0 + at as i32, y);
+        });
 
+        for x in (clipped.x..plain_x0).chain(plain_x1..clipped.right()) {
+            let lx = x - sample_rect.x;
             let px_f = (x as f32) + 0.5;
             let d = sd_rounded_box(px_f, py, cx, cy, hx, hy, rf);
             let cov = ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -472,15 +517,9 @@ fn composite_glass_from_half(
                 (lx.clamp(0, max_lx) as usize, ly.clamp(0, max_ly) as usize)
             };
 
-            let sampled = saturate_lin(sample_half_bilinear_lin(half, hw, hh, slx, sly), sat_q8);
-            let lr = ((tint_r + sampled.r as u32 * inv_a) / 255).min(4095) as usize;
-            let lg = ((tint_g + sampled.g as u32 * inv_a) / 255).min(4095) as usize;
-            let lb = ((tint_b + sampled.b as u32 * inv_a) / 255).min(4095) as usize;
-            let glass = dither_bgra(
-                0xFF00_0000 | ((LIN_TO_SRGB[lr] as u32) << 16) | ((LIN_TO_SRGB[lg] as u32) << 8) | (LIN_TO_SRGB[lb] as u32),
-                x,
-                y,
-            );
+            let mut sample = [sample_half_bilinear_lin(half, hw, hh, slx, sly)];
+            through_glass(&mut sample);
+            let glass = dither_bgra(lin_to_bgra(sample[0]), x, y);
             let dst = &mut canvas.pixels[row + x as usize];
             if cov == 255 {
                 *dst = glass;
@@ -607,5 +646,61 @@ impl BackdropCache {
             return;
         }
         composite_glass_from_half(canvas, phys_rect, clipped, self.sample_rect, phys_corner, theme, None, self.hw, self.hh, &self.half);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Values that reach both ends and have no pattern a pass could hide behind.
+    fn noise(n: usize) -> Vec<LinRgb> {
+        let mut state = 0x9E37_79B9u32;
+        let mut next = || {
+            state = state.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+            [0, 4095, (state >> 20) as u16, (state >> 20) as u16][(state >> 17) as usize & 3]
+        };
+        (0..n).map(|_| [next(), next(), next(), 0]).collect()
+    }
+
+    /// Both passes are the mean of the window around each pixel, whose edge
+    /// pixels stand for the ones outside, at every width a vector may leave over.
+    #[test]
+    fn box_blur_is_the_mean_of_its_window() {
+        let mean = |from: &[LinRgb], radius: usize, at: &dyn Fn(isize) -> usize| -> LinRgb {
+            let window = -(radius as isize)..=radius as isize;
+            let n = 2 * radius as u32 + 1;
+            core::array::from_fn(|c| ((window.clone().map(|k| from[at(k)][c] as u32).sum::<u32>() + n / 2) / n) as u16)
+        };
+        for (w, h) in [(1, 1), (1, 40), (40, 1), (2, 3), (63, 9), (64, 9), (65, 60), (131, 17)] {
+            for radius in [1, 2, 7, 24] {
+                let src = noise(w * h);
+                let near = |v: usize, k: isize, n: usize| (v as isize + k).clamp(0, n as isize - 1) as usize;
+                let across: Vec<_> = (0..w * h).map(|i| mean(&src, radius, &|k| i / w * w + near(i % w, k, w))).collect();
+                let want: Vec<_> = (0..w * h).map(|i| mean(&across, radius, &|k| near(i / w, k, h) * w + i % w)).collect();
+                let (mut got, mut tmp) = (src.clone(), src.clone());
+                box_blur_separable_lin(&mut got, &mut tmp, w, h, radius);
+                assert!(got == want, "{w}x{h} radius {radius}");
+            }
+        }
+    }
+
+    /// A span of samples is what sampling its pixels one by one gives, from odd
+    /// and even columns, and past the last texel.
+    #[test]
+    fn a_span_samples_as_its_pixels_do() {
+        for (hw, hh) in [(1, 1), (3, 2), (33, 3), (100, 5)] {
+            let half = noise(hw * hh);
+            for (lx, ly) in (0..4).flat_map(|lx| (0..hh * 2).map(move |ly| (lx, ly))) {
+                let mut span = alloc::vec![0u32; (hw * 2).saturating_sub(lx)];
+                for_each_run(&mut span, (&half, hw, hh), (lx, ly), |run, out, at| {
+                    for (i, sample) in run.iter().enumerate() {
+                        assert_eq!(*sample, sample_half_bilinear_lin(&half, hw, hh, lx + at + i, ly), "{hw}x{hh} ({lx}+{at}+{i}, {ly})");
+                    }
+                    out.fill(1);
+                });
+                assert!(span.iter().all(|&px| px == 1), "every pixel of a span is written");
+            }
+        }
     }
 }
