@@ -40,6 +40,69 @@ fn cov_from_sdf(d: f32) -> u8 {
     (c * 255.0 + 0.5) as u8
 }
 
+/// Pixels of a row whose coverage is worked out once for many rows.
+const COLUMNS: usize = 64;
+
+/// Blend `color` over `area` by the coverage `cov(x, y)` of an outline whose
+/// corners and edges lie outside `inner`, and which covers nothing inside it.
+///
+/// Above and below `inner` such a coverage is the same in all of its columns,
+/// and beside it in all of its rows: only the corners need every pixel's own.
+fn blend_outline(canvas: &mut Canvas<'_>, area: Rect, inner: Rect, color: Color, cov: impl Fn(i32, i32) -> u8) {
+    let stride = canvas.stride as usize;
+    let place = |x: i32, y: i32| (y as usize) * stride + x as usize;
+    let blend = |px: &mut u32, cov: u8| {
+        if cov != 0 {
+            *px = blend_pixel_linear(*px, color, cov);
+        }
+    };
+    let x0 = inner.x.clamp(area.x, area.right());
+    let x1 = inner.right().clamp(x0, area.right());
+    let y0 = inner.y.clamp(area.y, area.bottom());
+    let y1 = inner.bottom().clamp(y0, area.bottom());
+
+    let mut lut: Option<(u8, BlendLut)> = None;
+    for y in (area.y..y0).chain(y1..area.bottom()) {
+        for x in (area.x..x0).chain(x1..area.right()) {
+            blend(&mut canvas.pixels[place(x, y)], cov(x, y));
+        }
+        if x0 == x1 {
+            continue;
+        }
+        // Rows next to each other often have the same alpha, too.
+        let color = color.with_alpha(((color.a as u32 * cov(x0, y) as u32 + 127) / 255) as u8);
+        let span = &mut canvas.pixels[place(x0, y)..][..(x1 - x0) as usize];
+        if color.a == 255 {
+            span.fill(color.to_bgra_u32());
+        } else if color.a != 0 {
+            if lut.as_ref().is_none_or(|(a, _)| *a != color.a) {
+                lut = Some((color.a, BlendLut::new(color)));
+            }
+            if let Some((_, lut)) = &lut {
+                lut.blend_span(span, color);
+            }
+        }
+    }
+
+    if y0 == y1 {
+        return;
+    }
+    for (from, to) in [(area.x, x0), (x1, area.right())] {
+        for x in (from..to).step_by(COLUMNS) {
+            let n = COLUMNS.min((to - x) as usize);
+            let covs: [u8; COLUMNS] = core::array::from_fn(|i| if i < n { cov(x + i as i32, y0) } else { 0 });
+            if covs == [0; COLUMNS] {
+                continue;
+            }
+            for y in y0..y1 {
+                for (px, &cov) in canvas.pixels[place(x, y)..][..n].iter_mut().zip(&covs) {
+                    blend(px, cov);
+                }
+            }
+        }
+    }
+}
+
 /// Fill an antialiased rounded rectangle using analytical SDF coverage and linear-light sRGB blending.
 pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color: Color) {
     if color.a == 0 || rect.is_empty() {
@@ -150,33 +213,10 @@ pub(crate) fn stroke_rounded_rect_phys(canvas: &mut Canvas<'_>, rect: Rect, radi
     let cy = (rect.y as f32) + hy;
     let half_w = width_px * 0.5;
     let margin = ceil_f32(r + width_px + 2.0) as i32;
-    let skip_x0 = rect.x + margin;
-    let skip_x1 = rect.right() - margin;
-    let skip_y0 = rect.y + margin;
-    let skip_y1 = rect.bottom() - margin;
-    let stride = canvas.stride as usize;
-
-    for y in clipped.y..clipped.bottom() {
-        let py = (y as f32) + 0.5;
-        let skip_row = y >= skip_y0 && y < skip_y1 && skip_x0 < skip_x1;
-        let row = (y as usize) * stride;
-        let mut x = clipped.x;
-        while x < clipped.right() {
-            if skip_row && x >= skip_x0 && x < skip_x1 {
-                x = skip_x1.min(clipped.right());
-                continue;
-            }
-            let px = (x as f32) + 0.5;
-            let d_outer = sd_rounded_box(px, py, cx, cy, hx, hy, r);
-            let d_ring = (d_outer + half_w).abs() - half_w;
-            let cov = cov_from_sdf(d_ring);
-            if cov != 0 {
-                let p = &mut canvas.pixels[row + x as usize];
-                *p = blend_pixel_linear(*p, color, cov);
-            }
-            x += 1;
-        }
-    }
+    blend_outline(canvas, clipped, rect.inset(margin), color, |x, y| {
+        let d_outer = sd_rounded_box(x as f32 + 0.5, y as f32 + 0.5, cx, cy, hx, hy, r);
+        cov_from_sdf((d_outer + half_w).abs() - half_w)
+    });
 }
 
 /// Fill an antialiased rounded rectangle with an inset `border_w`-pixel border in a single
@@ -414,70 +454,6 @@ pub fn draw_line_aa(canvas: &mut Canvas<'_>, x0: f32, y0: f32, x1: f32, y1: f32,
     }
 }
 
-/// Draw a soft architectural elevation shadow under logical `rect` with corner `radius`,
-/// blur `spread`, and vertical offset `dy`.
-pub fn draw_shadow(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color: Color, spread: i32, dy: i32) {
-    if color.a == 0 || rect.is_empty() || spread <= 0 {
-        return;
-    }
-    let rect = canvas.to_phys_rect(rect);
-    let radius = canvas.to_phys_f32(radius);
-    let spread = canvas.to_phys_i32(spread).max(1);
-    let dy = canvas.to_phys_i32(dy);
-    let sp = spread as f32;
-    let outer = Rect::new(
-        rect.x - spread,
-        rect.y + dy - spread,
-        rect.w.saturating_add((spread * 2) as u32),
-        rect.h.saturating_add((spread * 2) as u32),
-    )
-    .intersect(canvas.clip)
-    .intersect(canvas.bounds());
-    if outer.is_empty() {
-        return;
-    }
-
-    let hx = (rect.w as f32) * 0.5;
-    let hy = (rect.h as f32) * 0.5;
-    let r = radius.clamp(0.0, hx.min(hy));
-    let cx = (rect.x as f32) + hx;
-    let cy = (rect.y as f32) + hy + (dy as f32);
-
-    // Skip strictly inside the opaque inner core of the casting rect to save fill work.
-    let core_margin = ceil_f32(r + 1.0) as i32;
-    let core_x0 = rect.x + core_margin;
-    let core_x1 = rect.right() - core_margin;
-    let core_y0 = rect.y + core_margin;
-    let core_y1 = rect.bottom() - core_margin;
-    let stride = canvas.stride as usize;
-
-    for y in outer.y..outer.bottom() {
-        let py = (y as f32) + 0.5;
-        let in_core_y = y >= core_y0 && y < core_y1 && core_x0 < core_x1;
-        let row = (y as usize) * stride;
-        let mut x = outer.x;
-        while x < outer.right() {
-            if in_core_y && x >= core_x0 && x < core_x1 {
-                x = core_x1.min(outer.right());
-                continue;
-            }
-            let px = (x as f32) + 0.5;
-            let d = sd_rounded_box(px, py, cx, cy, hx, hy, r);
-            if d < sp {
-                // Smooth cubic falloff outside the box edge; full opacity under the rim.
-                let t = (d / sp).clamp(0.0, 1.0);
-                let falloff = (1.0 - t) * (1.0 - t) * (1.0 - 0.35 * t);
-                let cov = (falloff * 255.0 + 0.5) as u8;
-                if cov != 0 {
-                    let p = &mut canvas.pixels[row + x as usize];
-                    *p = blend_pixel_linear(*p, color, cov);
-                }
-            }
-            x += 1;
-        }
-    }
-}
-
 /// Draw a soft architectural elevation shadow strictly OUTSIDE logical rounded `rect`
 /// (masking out pixels inside `rect` with complementary edge AA), so translucent glass panels
 /// never receive interior shadow darkening.
@@ -509,43 +485,25 @@ pub(crate) fn draw_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius: f
     let cy_rect = (rect.y as f32) + hy;
     let cy_shad = cy_rect + (dy as f32);
 
-    // Strictly inside the non-corner interior of `rect`, panel coverage is 1.0 -> shadow is 0.0.
-    let core_margin = ceil_f32(r + 1.0) as i32;
-    let core_x0 = rect.x + core_margin;
-    let core_x1 = rect.right() - core_margin;
-    let core_y0 = rect.y + core_margin;
-    let core_y1 = rect.bottom() - core_margin;
-    let stride = canvas.stride as usize;
-
-    for y in outer.y..outer.bottom() {
-        let py = (y as f32) + 0.5;
-        let in_core_y = y >= core_y0 && y < core_y1 && core_x0 < core_x1;
-        let row = (y as usize) * stride;
-        let mut x = outer.x;
-        while x < outer.right() {
-            if in_core_y && x >= core_x0 && x < core_x1 {
-                x = core_x1.min(outer.right());
-                continue;
-            }
-            let px = (x as f32) + 0.5;
-            // Exclude pixels strictly inside the casting panel rounded rect.
-            let d_panel = sd_rounded_box(px, py, cx, cy_rect, hx, hy, r);
-            let outside_mask = (d_panel + 0.5).clamp(0.0, 1.0);
-            if outside_mask > 0.0 {
-                let d = sd_rounded_box(px, py, cx, cy_shad, hx, hy, r);
-                if d < sp {
-                    let t = (d / sp).clamp(0.0, 1.0);
-                    let falloff = (1.0 - t) * (1.0 - t) * (1.0 - 0.35 * t) * outside_mask;
-                    let cov = (falloff * 255.0 + 0.5) as u8;
-                    if cov != 0 {
-                        let p = &mut canvas.pixels[row + x as usize];
-                        *p = blend_pixel_linear(*p, color, cov);
-                    }
-                }
-            }
-            x += 1;
+    // Inside the panel and its shadow both, away from their corners, nothing shows.
+    let core = rect.inset(ceil_f32(r + 1.0) as i32);
+    let core = Rect::new(core.x, core.y + dy.max(0), core.w, core.h.saturating_sub(dy.unsigned_abs()));
+    blend_outline(canvas, outer, core, color, |x, y| {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        // Exclude pixels strictly inside the casting panel rounded rect.
+        let outside_mask = (sd_rounded_box(px, py, cx, cy_rect, hx, hy, r) + 0.5).clamp(0.0, 1.0);
+        if outside_mask <= 0.0 {
+            return 0;
         }
-    }
+        let d = sd_rounded_box(px, py, cx, cy_shad, hx, hy, r);
+        if d >= sp {
+            return 0;
+        }
+        // Smooth cubic falloff outside the box edge.
+        let t = (d / sp).clamp(0.0, 1.0);
+        let falloff = (1.0 - t) * (1.0 - t) * (1.0 - 0.35 * t) * outside_mask;
+        (falloff * 255.0 + 0.5) as u8
+    });
 }
 
 /// Draw a layered ambient + directional key elevation shadow strictly outside logical `rect`
@@ -996,6 +954,45 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
                         let p = &mut canvas.pixels[row + x as usize];
                         *p = blend_pixel_linear(*p, color, cov);
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec::Vec;
+
+    /// Shadows and borders work coverage out once for whole rows and columns.
+    /// Drawn through a clip of one pixel there is nothing to share, so that
+    /// draws what each pixel's own coverage gives.
+    #[test]
+    fn an_outline_is_drawn_as_its_pixels_are() {
+        const W: u32 = 120;
+        const H: u32 = 104;
+        let base: Vec<u32> =
+            (0..W * H).map(|i| [0xFF00_0000, 0xC000_0000, 0][i as usize / 7 % 3] | i.wrapping_mul(0x0001_0307) & 0xFF_FFFF).collect();
+        let shadow = Color::rgba(0, 4, 10, 120);
+        type Draw<'a> = &'a dyn Fn(&mut Canvas<'_>, Rect, f32);
+        let outlines: [Draw<'_>; 5] = [
+            &|c, rect, r| draw_shadow_outside(c, rect, r, shadow, 18, 6),
+            &|c, rect, r| draw_shadow_outside(c, rect, r, shadow, 5, -9),
+            &|c, rect, r| draw_shadow_outside(c, rect, r, Color::rgb(9, 8, 7), 1, 60),
+            &|c, rect, r| stroke_rounded_rect_phys(c, rect, r, 1.0, shadow),
+            &|c, rect, r| stroke_rounded_rect_phys(c, rect, r, 4.5, Color::rgb(200, 100, 50)),
+        ];
+        for rect in [Rect::new(20, 18, 81, 64), Rect::new(-9, 30, 90, 90), Rect::new(50, 10, 3, 80), Rect::new(10, 50, 100, 2)] {
+            for radius in [0.0, 0.3, 7.5, 16.0] {
+                for (which, draw) in outlines.iter().enumerate() {
+                    let (mut whole, mut single) = (base.clone(), base.clone());
+                    draw(&mut Canvas::new(&mut whole, W, H, W), rect, radius);
+                    let mut canvas = Canvas::new(&mut single, W, H, W);
+                    for (x, y) in (0..H as i32).flat_map(|y| (0..W as i32).map(move |x| (x, y))) {
+                        draw(&mut canvas.with_clip_phys(Rect::new(x, y, 1, 1)), rect, radius);
+                    }
+                    assert!(whole == single, "outline {which} of {rect:?}, radius {radius}");
                 }
             }
         }

@@ -48,12 +48,14 @@ mod tests {
         draw_audio_popover, draw_cap_popover_scrollable, draw_clock_popover, draw_command_prism_hits, draw_dock, draw_login_card_v3,
         draw_network_popover, draw_window_header_v2, layout_dock, render_wallpaper,
     };
-    use crate::draw::{Icon, draw_icon, draw_pill, draw_shadow, fill_rounded_rect, fill_rounded_rect_bordered, stroke_rounded_rect};
+    use crate::draw::{
+        Icon, draw_icon, draw_pill, draw_shadow_outside, fill_rounded_rect, fill_rounded_rect_bordered, stroke_rounded_rect,
+    };
     use crate::font::{
         FontFamily, GlyphAtlas, MAX_CACHED_GLYPHS, Weight, bundled_face, char_index_at_x, draw_text, draw_text_truncated, measure_text,
         x_for_char_index,
     };
-    use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear, dither_bgra};
+    use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear, dither_bgra, dither_span};
     use crate::png::fnv1a_bgra;
     use crate::tokens::{Color, DARK_PRISM, DAYLIGHT_QUARTZ, Theme, ThemeKind, theme};
     use crate::widgets::{ButtonState, ScrollbarState, SliderState};
@@ -123,13 +125,12 @@ mod tests {
         for i in 1..4096 {
             assert!(LIN_TO_SRGB[i] >= LIN_TO_SRGB[i - 1]);
         }
-        // Pure gamma 2.2 mapped to 12-bit linear (0..=4095) quantizes the dark toe (0..=7)
-        // to 0..=2 and round-trips every sRGB value >= 8 within +-1 LSB.
+        // No two neighbours share a linear value, so each comes back as it was:
+        // a row of pixels blends by this without looking for alpha 0 and 255.
         for s in 0u8..=255 {
             let lin = SRGB_TO_LIN[s as usize] as usize;
             let back = LIN_TO_SRGB[lin];
-            let tol = if s < 8 { 5 } else { 1 };
-            assert!((back as i32 - s as i32).abs() <= tol, "sRGB {s} -> lin {lin} -> {back}");
+            assert_eq!(back, s, "sRGB {s} -> lin {lin} -> {back}");
         }
         // 50% linear blend of black and white is brighter in sRGB (~186) than naive sRGB average (127)
         let mid = Color::from_bgra_u32(blend_pixel_linear(Color::rgb(0, 0, 0).to_bgra_u32(), Color::rgb(255, 255, 255), 128));
@@ -648,7 +649,7 @@ mod tests {
             }
         }
 
-        // 3. `stroke_rounded_rect` and `draw_shadow` interior-skip under partial clip inside interior
+        // 3. `stroke_rounded_rect` and `draw_shadow_outside` interior-skip under partial clip inside interior
         let bg = Color::rgb(0xAA, 0xBB, 0xCC).to_bgra_u32();
         let mut skip_buf = vec![bg; 160 * 160];
         let box_r = Rect::new(10, 10, 140, 140);
@@ -657,7 +658,7 @@ mod tests {
             let mut c = Canvas::new(&mut skip_buf, 160, 160, 160);
             let mut cc = c.with_clip(inner_clip);
             stroke_rounded_rect(&mut cc, box_r, 8.0, 2.0, Color::rgb(255, 0, 0));
-            draw_shadow(&mut cc, box_r, 8.0, Color::rgba(0, 0, 0, 180), 16, 4);
+            draw_shadow_outside(&mut cc, box_r, 8.0, Color::rgba(0, 0, 0, 180), 16, 4);
         }
         for &px in &skip_buf {
             assert_eq!(px, bg, "interior-skip failed under partial clip inside rect");
@@ -895,6 +896,17 @@ mod tests {
         let mut got = base.clone();
         Canvas::new(&mut got, 64, 5, 64).blit_bgra(&src, 64, 5, 64, 0, 0);
         assert_eq!(got, want, "blit_bgra differs from the per-pixel blend");
+
+        // `dither_span`: every value of a colour, from every column and row of the matrix.
+        for (x, y) in (0..4).flat_map(|x| (0..4).map(move |y| (x, y))) {
+            for alpha in [0u32, 0xFF00_0000] {
+                let row: Vec<u32> = (0u32..256).map(|v| alpha | v << 16 | (255 - v) << 8 | (v ^ 0x55)).flat_map(|px| [px; 7]).collect();
+                let want: Vec<u32> = row.iter().enumerate().map(|(i, &px)| dither_bgra(px, x + i as i32, y)).collect();
+                let mut got = row;
+                dither_span(&mut got, x, y);
+                assert_eq!(got, want, "dither_span differs from dither_bgra from ({x}, {y})");
+            }
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use silica_protocols::ui::compositor::SurfaceRole;
 use silica_protocols::ui::surface::Tile;
 use silica_ui::draw::{draw_elevation_shadow_outside, sd_rounded_box, stroke_rounded_rect};
-use silica_ui::gamma::{Canvas, Rect, blend_pixel_linear};
+use silica_ui::gamma::{Canvas, Rect, blend_pixel_linear, blend_row};
 use silica_ui::tokens::{Color, Elevation, Radii, Theme};
 
 use crate::material::MaterialService;
@@ -152,43 +152,19 @@ pub fn composite_window<F>(
         }
         let dst_row = &mut canvas.pixels[d_off..d_off + copy_w];
         let in_corner_y = win_radius > 0 && ((sy as i32) < rad_i || (sy as i32) >= (vis_h as i32) - rad_i);
-        if !in_corner_y {
-            for (d, &s) in dst_row.iter_mut().zip(row_scratch[..copy_w].iter()) {
-                let a = (s >> 24) as u8;
-                if a == 255 {
-                    *d = s;
-                } else if a != 0 {
-                    *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
-                }
-            }
+        // Columns whose pixels the rounded corners leave alone.
+        let (mid0, mid1) = if in_corner_y {
+            let mid0 = (rad_i - sx0 as i32).clamp(0, copy_w as i32) as usize;
+            (mid0, (vis_w as i32 - rad_i - sx0 as i32).clamp(mid0 as i32, copy_w as i32) as usize)
         } else {
-            let py = (sy as f32) + 0.5;
-            for (col, (d, &s)) in dst_row.iter_mut().zip(row_scratch[..copy_w].iter()).enumerate() {
-                let a = (s >> 24) as u8;
-                if a == 0 {
-                    continue;
-                }
-                let sx = sx0 + (col as u32);
-                let in_corner_x = (sx as i32) < rad_i || (sx as i32) >= (vis_w as i32) - rad_i;
-                if !in_corner_x {
-                    if a == 255 {
-                        *d = s;
-                    } else {
-                        *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), 255);
-                    }
-                    continue;
-                }
-                let dist = sd_rounded_box((sx as f32) + 0.5, py, hx, hy, hx, hy, rf);
-                let cov = ((0.5 - dist).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                if cov == 0 {
-                    continue;
-                }
-                if cov == 255 && a == 255 {
-                    *d = s;
-                } else {
-                    *d = blend_pixel_linear(*d, Color::from_bgra_u32(s), cov);
-                }
-            }
+            (0, copy_w)
+        };
+        blend_row(&mut dst_row[mid0..mid1], &row_scratch[mid0..mid1]);
+        let py = (sy as f32) + 0.5;
+        for col in (0..mid0).chain(mid1..copy_w) {
+            let dist = sd_rounded_box((sx0 + col as u32) as f32 + 0.5, py, hx, hy, hx, hy, rf);
+            let cov = ((0.5 - dist).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            dst_row[col] = blend_pixel_linear(dst_row[col], Color::from_bgra_u32(row_scratch[col]), cov);
         }
     }
 

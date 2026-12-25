@@ -1,7 +1,7 @@
 //! True IEC 61966-2-1 sRGB piecewise linear-light lookup tables, ordered Bayer dithering,
 //! rectangle geometry, scale helpers, and clipped BGRA8888 software [`Canvas`].
 
-use crate::math::{pow_f64, round_f32};
+use crate::math::{nearest, pow_f64, round_f32};
 use crate::tokens::Color;
 
 /// Precomputed sRGB (`0..=255`) to linear light (`0..=4095`, IEC 61966-2-1 piecewise transfer)
@@ -69,6 +69,31 @@ pub fn dither_bgra(px: u32, x: i32, y: i32) -> u32 {
     (px & 0xFF00_0000) | (r << 16) | (g << 8) | b
 }
 
+/// [`dither_bgra`] for a span of a row, whose first pixel is at `(x, y)`.
+pub fn dither_span(span: &mut [u32], x: i32, y: i32) {
+    // Which of four pixels in a row gain 1 in each colour, and which lose 1.
+    let offset = |i: usize| (BAYER4[(y as usize) & 3][((x as usize) + i) & 3] + 4) >> 3;
+    let gains: [u32; 4] = core::array::from_fn(|i| if offset(i) > 0 { 0x01_01_01 } else { 0 });
+    let losses: [u32; 4] = core::array::from_fn(|i| if offset(i) < 0 { 0x01_01_01 } else { 0 });
+    // The three colours of a pixel at once. A byte's top bit tells, once the
+    // other seven are added to, whether the byte was 255, or was not 0.
+    let step = |px: &mut u32, gain: u32, loss: u32| {
+        let (low, high) = (*px & 0x7F_7F_7F, *px & 0x80_80_80);
+        let full = (low + 0x01_01_01) & high;
+        let some = ((low + 0x7F_7F_7F) | high) & 0x80_80_80;
+        *px = px.wrapping_add(gain & !(full >> 7)).wrapping_sub(loss & (some >> 7));
+    };
+    let (fours, rest) = span.as_chunks_mut::<4>();
+    for four in fours {
+        for i in 0..4 {
+            step(&mut four[i], gains[i], losses[i]);
+        }
+    }
+    for (i, px) in rest.iter_mut().enumerate() {
+        step(px, gains[i], losses[i]);
+    }
+}
+
 /// Linear-light sRGB Porter-Duff source-over blend of `fg` scaled by `coverage`
 /// (`0..=255`) onto `dst_bgra` (`0xAARRGGBB`).
 ///
@@ -118,6 +143,50 @@ pub fn blend_pixel_linear(dst_bgra: u32, fg: Color, coverage: u8) -> u32 {
     let og = LIN_TO_SRGB[lg.min(4095) as usize] as u32;
     let or = LIN_TO_SRGB[lr.min(4095) as usize] as u32;
     (out_a << 24) | (or << 16) | (og << 8) | ob
+}
+
+/// Lay a row of pixels over another of the same length, each by its own alpha:
+/// opaque ones are copied, transparent ones leave what is there, and the rest
+/// blend as [`blend_pixel_linear`] does.
+pub fn blend_row(dst: &mut [u32], src: &[u32]) {
+    let (dst, dst_rest) = dst.as_chunks_mut::<8>();
+    let (src, src_rest) = src.as_chunks::<8>();
+    for (dst, src) in dst.iter_mut().zip(src) {
+        let all = src.iter().fold(u32::MAX, |all, px| all & px);
+        let any = src.iter().fold(0, |any, px| any | px);
+        if all >= 0xFF00_0000 {
+            *dst = *src;
+        } else if any >= 0x0100_0000 {
+            blend_eight(dst, src);
+        }
+    }
+    for (dst, &src) in dst_rest.iter_mut().zip(src_rest) {
+        *dst = blend_pixel_linear(*dst, Color::from_bgra_u32(src), 255);
+    }
+}
+
+/// [`blend_pixel_linear`] for eight pixels, the arithmetic of which is done at
+/// once where, as on a screen, what is underneath is opaque.
+fn blend_eight(dst: &mut [u32; 8], src: &[u32; 8]) {
+    if dst.iter().fold(u32::MAX, |all, px| all & px) < 0xFF00_0000 {
+        for (dst, &src) in dst.iter_mut().zip(src) {
+            *dst = blend_pixel_linear(*dst, Color::from_bgra_u32(src), 255);
+        }
+        return;
+    }
+    let linear = |px: u32| px.to_le_bytes().map(|v| SRGB_TO_LIN[v as usize]);
+    let mut sums = [[0u32; 4]; 8];
+    for ((sum, &dst), &src) in sums.iter_mut().zip(dst.iter()).zip(src) {
+        let (over, under, alpha) = (linear(src), linear(dst), src >> 24);
+        for c in 0..4 {
+            sum[c] = over[c] as u32 * alpha + under[c] as u32 * (255 - alpha);
+        }
+    }
+    let blended = sums.map(|sum| sum.map(|v| nearest(v, 1.0 / 255.0)));
+    for (dst, [b, g, r, _]) in dst.iter_mut().zip(blended) {
+        let [b, g, r] = [b, g, r].map(|v| LIN_TO_SRGB[v as usize & 0xFFF] as u32);
+        *dst = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    }
 }
 
 /// Precomputed 3×256-byte linear-light blend lookup table for a single constant
@@ -571,34 +640,7 @@ impl<'a> Canvas<'a> {
             }
             let s_row = &src[s_off..s_off + copy_w];
             let d_row = &mut self.pixels[d_off..d_off + copy_w];
-            let (s_chunks, s_rem) = s_row.as_chunks::<8>();
-            let (d_chunks, d_rem) = d_row.as_chunks_mut::<8>();
-            for (d, s) in d_chunks.iter_mut().zip(s_chunks.iter()) {
-                let all_opaque = (s[0] & s[1] & s[2] & s[3] & s[4] & s[5] & s[6] & s[7]) >= 0xFF00_0000;
-                if all_opaque {
-                    *d = *s;
-                } else {
-                    let all_clear = (s[0] | s[1] | s[2] | s[3] | s[4] | s[5] | s[6] | s[7]) < 0x0100_0000;
-                    if !all_clear {
-                        for (dp, &sp) in d.iter_mut().zip(s.iter()) {
-                            let a = (sp >> 24) as u8;
-                            if a == 255 {
-                                *dp = sp;
-                            } else if a != 0 {
-                                *dp = blend_pixel_linear(*dp, Color::from_bgra_u32(sp), 255);
-                            }
-                        }
-                    }
-                }
-            }
-            for (dp, &sp) in d_rem.iter_mut().zip(s_rem.iter()) {
-                let a = (sp >> 24) as u8;
-                if a == 255 {
-                    *dp = sp;
-                } else if a != 0 {
-                    *dp = blend_pixel_linear(*dp, Color::from_bgra_u32(sp), 255);
-                }
-            }
+            blend_row(d_row, s_row);
         }
     }
 }
