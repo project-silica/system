@@ -123,6 +123,7 @@ undocumented_unsafe_blocks = "deny"
 libsys = { path = "../kernel/libsys" }
 silica-formats = { path = "../kernel/formats" }
 silica-idl-rt = { path = "../idl/rt" }
+silica-interfaces = { path = "../idl/protocols" }
 silica-idlc = { path = "../idl/idlc" }
 silica-rt = { path = "rt" }
 silica-accel = { path = "../kernel/accel" }

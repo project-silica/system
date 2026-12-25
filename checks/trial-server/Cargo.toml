@@ -17,6 +17,7 @@ silica-idl-rt = { workspace = true }
 
 [build-dependencies]
 silica-idlc = { workspace = true }
+silica-interfaces = { workspace = true }
 
 [lints]
 workspace = true
