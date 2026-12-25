@@ -93,7 +93,6 @@ const CONNECTIONS: usize = 256;
 /// four connections a second for a minute. Past this many the one nearest
 /// its end goes first (as Linux's `tcp_max_tw_buckets`).
 const TIME_WAITING: usize = 1024;
-const CLIENTS: usize = 32;
 /// Each connection's own buffers: bytes sent and not acknowledged, and
 /// bytes received and not yet in the program's stream.
 const BUFFER: usize = 32 << 10;
@@ -234,6 +233,12 @@ pub fn ip_to_sock(ip: IpAddr, port: u16) -> SockAddr {
 #[inline]
 pub const fn owner_id(badge: u64) -> u64 {
     badge & OWNER_ID_MASK
+}
+
+/// Whether `badge` is a delegated client's. A service's has the consumer bit
+/// (bit 32) set, whatever owner it was minted for.
+pub const fn is_delegated(badge: u64) -> bool {
+    owner_id(badge) >> 32 == DELEGATED_ID_BIT >> 32
 }
 
 /// A capability of a program's that the kernel watches for the stack: it
@@ -1080,9 +1085,6 @@ impl Tcp {
         let owner = owner_id(badge);
         if self.client(owner).is_some() {
             self.forget(owner);
-        }
-        if self.clients.len() >= CLIENTS {
-            return Err(Error::BadMemory);
         }
         let Ok(Some(info)) = sys::inspect_slot(slots::SPACE, memory.cap().0) else { return Err(Error::BadMemory) };
         if info.ty != ObjectType::Frame || !MEMORY_BITS.contains(&info.bits) {

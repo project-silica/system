@@ -84,7 +84,7 @@ use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=12 `needs` in order.
+/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=11 `needs` in order.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -97,7 +97,6 @@ const PKG_STORE: Cap = Cap(slots::FIRST_GRANT + 8);
 const FS_ROOT: Cap = Cap(slots::FIRST_GRANT + 9);
 const ENTROPY: Cap = Cap(slots::FIRST_GRANT + 10);
 const MIXER_PLAY: Cap = Cap(slots::FIRST_GRANT + 11);
-const NET_TCP_CONNECT: Cap = Cap(slots::FIRST_GRANT + 12);
 
 /// Directory and file scope bitmasks for `silica.fs.Directory` and `silica.fs.File`.
 const DIR_RO_RIGHTS: u32 = 1 << 0;
@@ -105,7 +104,7 @@ const DIR_RW_RIGHTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
 const FILE_RO_RIGHTS: u32 = 1 << 0;
 const FILE_READ_CHUNK: usize = 3584;
 
-/// Notification bits on `slots::EVENTS` (needs 0..=12 from `init`, plus local wakeups).
+/// Notification bits on `slots::EVENTS` (needs 0..=11 from `init`, plus local wakeups).
 const SIG_COMPOSITOR_RESTART: u64 = 1 << 0;
 const SIG_DEVMGR_RESTART: u64 = 1 << 3;
 const SIG_PKGSTORE_RESTART: u64 = 1 << 7;
@@ -1350,13 +1349,8 @@ impl SessionService {
                     }
                 }
                 AppCap::NetDns => {
-                    if let Ok(rep) = self.net.open_dns()
-                        && let Some(g) = derive_handle(rep.resolver.cap(), rights, 0)
-                    {
-                        child_grants[SLOT_DNS as usize] = Grant::lend(g.cap(), rights);
-                        scope_labels.push(cap.scope_label());
-                        template_gates.push(vec![g, rep.resolver]);
-                    }
+                    net_scopes |= scope::TCP_DNS;
+                    net_labels.push(cap.scope_label());
                 }
                 AppCap::NetTcp => {
                     net_scopes |= scope::TCP_CONNECT;
@@ -1521,22 +1515,28 @@ impl SessionService {
             let watch_gate =
                 self.net_revoke_root.as_ref().and_then(|root| derive_handle(root.cap(), Rights::READ, 0)).ok_or(Error::SpawnFailed)?;
             let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
-            if let Ok(rep) = self.net.delegate(net_scopes, watch_child)
-                && let Some(g) = derive_handle(rep.net.cap(), rights, 0)
-            {
-                child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
-                let label = net_labels.join(" + ");
-                scope_labels.push(label);
-                template_gates.push(vec![g, rep.net, watch_gate]);
-            } else {
-                // Fallback for pre-delegate netd instances when only single-scope connect/observe is requested.
-                let src = if net_scopes & (scope::TCP_OBSERVE | scope::TCP_CONTROL) != 0 { NET_TCP } else { NET_TCP_CONNECT };
-                if let Some(g) = derive_handle(src, rights, 0) {
-                    child_grants[SLOT_TCP as usize] = Grant::lend(g.cap(), rights);
-                    let label = net_labels.join(" + ");
-                    scope_labels.push(label);
-                    template_gates.push(vec![g]);
+            // The application is a client of the network's own, and so is its
+            // resolver, which that client opens.
+            if let Ok(rep) = self.net.delegate(net_scopes, watch_child) {
+                let mut gates = vec![watch_gate];
+                let mut give = |slot: u64, cap: Handle| {
+                    if let Some(g) = derive_handle(cap.cap(), rights, 0) {
+                        child_grants[slot as usize] = Grant::lend(g.cap(), rights);
+                        gates.extend([g, cap]);
+                    }
+                };
+                if net_scopes & scope::TCP_DNS != 0
+                    && let Ok(dns) = tcp::Client::<Channel, Handle>::from(Channel::within(rep.net.cap(), SERVICE_CALL_LIMIT)).open_dns()
+                {
+                    give(SLOT_DNS, dns.resolver);
                 }
+                if net_scopes != scope::TCP_DNS {
+                    give(SLOT_TCP, rep.net);
+                } else {
+                    gates.push(rep.net);
+                }
+                scope_labels.push(net_labels.join(" + "));
+                template_gates.push(gates);
             }
         }
 

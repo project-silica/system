@@ -66,6 +66,10 @@ pub struct File<'a> {
     pub digest: &'a [u8; DIGEST],
 }
 
+/// The longest path of a file, and with it the deepest a directory can be.
+const PATH: usize = 1024;
+pub const DEPTH: usize = PATH / 2;
+
 /// A manifest that was checked, over its bytes (borrowed, or kept:
 /// `Manifest<Vec<u8>>`).
 #[derive(Clone, Debug)]
@@ -144,7 +148,7 @@ impl<B: AsRef<[u8]>> Manifest<B> {
         let mut before: Option<&str> = None;
         for _ in 0..count {
             files.push(at as u32);
-            let path = text(&mut at, 1024)?;
+            let path = text(&mut at, PATH)?;
             if !path.split('/').all(|name| silica_fs::valid_name(name).is_ok()) {
                 return Err(Invalid::Name);
             }
@@ -193,10 +197,10 @@ impl<B: AsRef<[u8]>> Manifest<B> {
     /// File `i`.
     pub fn file(&self, i: usize) -> Option<File<'_>> {
         let (at, bytes) = (*self.files.get(i)? as usize, self.bytes.as_ref());
-        let len = usize::from(u16::from_le_bytes(bytes[at..at + 2].try_into().expect("checked")));
-        let end = at + 2 + len;
+        let path = self.path(at);
+        let end = at + 2 + path.len();
         Some(File {
-            path: core::str::from_utf8(&bytes[at + 2..end]).expect("checked"),
+            path,
             size: u64::from_le_bytes(bytes[end..end + 8].try_into().expect("checked")),
             digest: bytes[end + 8..end + 8 + DIGEST].try_into().expect("checked"),
         })
@@ -239,10 +243,7 @@ impl<B: AsRef<[u8]>> Manifest<B> {
             Some(end) => {
                 // A directory: its files follow one another.
                 let under = &f.path[..p.len() + end + 1];
-                let mut after = i + 1;
-                while self.file(after as usize).is_some_and(|f| f.path.starts_with(under)) {
-                    after += 1;
-                }
+                let after = self.first_not(i, |path| path.starts_with(under));
                 Some((&rest[..end], Node::Dir(Dir { first: i, depth: dir.depth + 1 }), after))
             }
         }
@@ -250,14 +251,26 @@ impl<B: AsRef<[u8]>> Manifest<B> {
 
     /// What `dir` holds under `name`.
     pub fn lookup(&self, dir: Dir, name: &str) -> Option<Node<'_>> {
-        let mut cursor = 0;
-        while let Some((n, node, after)) = self.next(dir, cursor) {
-            if n == name {
-                return Some(node);
-            }
-            cursor = after;
-        }
-        None
+        let p = self.prefix_of(dir)?;
+        // Whatever sorts before `<dir>/<name>` comes first; then that file, or
+        // the files under that directory.
+        let before = |path: &str| less_bytes(path.bytes(), p.bytes().chain(name.bytes()));
+        let (n, node, _) = self.next(dir, self.first_not(dir.first, before))?;
+        (n == name).then_some(node)
+    }
+
+    /// The first file from `from` on whose path is not `so`, which the ones
+    /// before it are and none after it is.
+    fn first_not(&self, from: u32, so: impl Fn(&str) -> bool) -> u32 {
+        let rest = self.files.get(from as usize..).unwrap_or(&[]);
+        from + rest.partition_point(|at| so(self.path(*at as usize))) as u32
+    }
+
+    /// The path in the record at `at`.
+    fn path(&self, at: usize) -> &str {
+        let bytes = self.bytes.as_ref();
+        let len = usize::from(u16::from_le_bytes(bytes[at..at + 2].try_into().expect("checked")));
+        core::str::from_utf8(&bytes[at + 2..at + 2 + len]).expect("checked")
     }
 }
 
@@ -278,8 +291,12 @@ pub fn length(bytes: &[u8]) -> Option<usize> {
 /// The order of paths: by bytes, with `/` before every other byte, so that
 /// a directory's files follow one another.
 fn less(a: &str, b: &str) -> bool {
+    less_bytes(a.bytes(), b.bytes())
+}
+
+fn less_bytes(a: impl Iterator<Item = u8>, b: impl Iterator<Item = u8>) -> bool {
     let key = |c: u8| if c == b'/' { 0 } else { c };
-    a.bytes().map(key).lt(b.bytes().map(key))
+    a.map(key).lt(b.map(key))
 }
 
 /// The manifest of a bundle named `name` holding `files` (path, length and

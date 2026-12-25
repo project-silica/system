@@ -71,15 +71,27 @@ type FileClient = file::Client<Channel, Handle>;
 /// The memory file data moves through: 1 MiB, this service's own.
 const BITS: u8 = 20;
 const MOVE: usize = 1 << BITS;
-/// The manifests kept for the bundles opened last, in bytes and in number.
-const KEPT_BYTES: usize = 1 << 20;
+/// The manifests kept of the bundles used last, in bytes and in number: read
+/// again when a directory of another is called.
+const KEPT_BYTES: usize = 2 << 20;
 const KEPT: usize = 64;
 const READ: u32 = scope::FS_READ as u32;
 const ALL: u32 = 0x0f;
 
-/// A directory view's badge: bit 63, then which kept manifest (8 bits), which time
-/// that place was filled (16), the directory's first file (16) and depth (16).
+/// A bundle directory's badge: bit 63, then the start of the bundle's identity
+/// ([`tag`], 39 bits), the directory's first file (14) and its depth (10). It
+/// names the bundle, not where its manifest is kept, so it is good for as long
+/// as the bundle is there, this service's own restarts included.
 const OWN: u64 = 1 << 63;
+const TAG_SHIFT: u32 = 24;
+const FIRST_SHIFT: u32 = 10;
+const _: () = assert!(silica_pkg::FILES <= 1 << (TAG_SHIFT - FIRST_SHIFT) && silica_pkg::DEPTH < 1 << FIRST_SHIFT);
+
+/// What a badge has of the bundle `id`.
+fn tag(id: &[u8; DIGEST]) -> u64 {
+    u64::from_le_bytes(*id.first_chunk().expect("a digest is longer")) & ((1 << (63 - TAG_SHIFT)) - 1)
+}
+
 /// A read-only file capability inside a verified boot-archive system bundle:
 /// bit 62, then system bundle index (16 bits) and file index (32 bits).
 const OWN_FILE: u64 = 1 << 62;
@@ -173,14 +185,19 @@ struct Bundle {
     name: String,
     files: u32,
     bytes: u64,
+    /// The manifest's length.
+    manifest: usize,
+}
+
+impl Bundle {
+    fn of(id: [u8; DIGEST], m: &Manifest<Vec<u8>>) -> Bundle {
+        Bundle { id, name: String::from(m.name()), files: m.len() as u32, bytes: m.bytes(), manifest: m.as_bytes().len() }
+    }
 }
 
 /// A manifest kept for its bundle's directories.
 struct View {
     id: [u8; DIGEST],
-    /// Which filling of this place it is: a badge from an earlier one
-    /// names nothing.
-    filled: u16,
     used: u64,
     manifest: Option<Manifest<Vec<u8>>>,
 }
@@ -315,7 +332,7 @@ impl Store {
             for name in self.names(true)? {
                 let Some(id) = unhex(&name) else { continue };
                 match self.manifest(&id) {
-                    Ok(m) => all.push(Bundle { id, name: String::from(m.name()), files: m.len() as u32, bytes: m.bytes() }),
+                    Ok(m) => all.push(Bundle::of(id, &m)),
                     Err(e) => println!("pkgstore: bundle {name} is left out: its manifest cannot be read ({e:?})"),
                 }
             }
@@ -341,46 +358,58 @@ impl Store {
             self.views[i].used = self.used;
             return Ok(i);
         }
-        let m = self.manifest(id)?;
+        let needs = match self.system_index(id) {
+            Some(i) => self.system_bundles[i].manifest.as_bytes().len(),
+            None => self.bundles()?.iter().find(|b| b.id == *id).ok_or(Error::NotFound)?.manifest,
+        };
+        // Room is made first: this one and those kept are never both held
+        // beyond the bound.
         let size = |v: &View| v.manifest.as_ref().map_or(0, |m| m.as_bytes().len());
         loop {
             let kept: usize = self.views.iter().map(size).sum();
             let full = self.views.len() >= KEPT && self.views.iter().all(|v| v.manifest.is_some());
-            if kept + m.as_bytes().len() <= KEPT_BYTES && !full {
+            if kept + needs <= KEPT_BYTES && !full {
                 break;
             }
             let Some(oldest) = self.views.iter_mut().filter(|v| v.manifest.is_some()).min_by_key(|v| v.used) else { break };
             oldest.manifest = None;
         }
+        let m = self.manifest(id)?;
         let i = match self.views.iter().position(|v| v.manifest.is_none()) {
             Some(i) => i,
             None => {
-                self.views.push(View { id: *id, filled: 0, used: 0, manifest: None });
+                self.views.push(View { id: *id, used: 0, manifest: None });
                 self.views.len() - 1
             }
         };
         let v = &mut self.views[i];
-        (v.id, v.filled, v.used, v.manifest) = (*id, v.filled.wrapping_add(1), self.used, Some(m));
+        (v.id, v.used, v.manifest) = (*id, self.used, Some(m));
         Ok(i)
     }
 
     /// A capability to directory `node` of the manifest kept in place `i`.
-    fn mint(&self, i: usize, node: Node) -> Option<Handle> {
-        let badge = OWN | (i as u64) << 48 | u64::from(self.views[i].filled) << 32 | u64::from(node.first) << 16 | u64::from(node.depth);
-        (node.first <= 0xFFFF).then(|| Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge))
+    fn mint(&self, i: usize, node: Node) -> Handle {
+        let badge = OWN | tag(&self.views[i].id) << TAG_SHIFT | u64::from(node.first) << FIRST_SHIFT | u64::from(node.depth);
+        Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge)
     }
 
-    /// The directory `badge` names, if its manifest is still kept.
+    /// The directory `badge` names, and the place its manifest is kept in, if
+    /// the bundle is there. Two bundles on the volume whose identities start
+    /// the same (one would have to be made so) are neither of them named.
     fn named(&mut self, badge: u64) -> Option<(usize, Node)> {
-        let i = (badge >> 48 & 0xFF) as usize;
-        let node = Node { first: (badge >> 16 & 0xFFFF) as u32, depth: badge as u16 };
-        let v = self.views.get_mut(i)?;
-        if v.filled != (badge >> 32) as u16 || !v.manifest.as_ref()?.has(node) {
-            return None;
-        }
-        self.used += 1;
-        v.used = self.used;
-        Some((i, node))
+        let field = |from: u32, to: u32| badge >> from & ((1 << (to - from)) - 1);
+        let node = Node { first: field(FIRST_SHIFT, TAG_SHIFT) as u32, depth: field(0, FIRST_SHIFT) as u16 };
+        let of = field(TAG_SHIFT, 63);
+        let id = match self.system_bundles.iter().find(|b| tag(&b.id) == of) {
+            Some(b) => b.id,
+            None => {
+                let mut ids = self.bundles().ok()?.iter().map(|b| b.id).filter(|id| tag(id) == of);
+                let (Some(id), None) = (ids.next(), ids.next()) else { return None };
+                id
+            }
+        };
+        let i = self.view(&id).ok()?;
+        self.views[i].manifest.as_ref()?.has(node).then_some((i, node))
     }
 
     fn blob_exists(&mut self, digest: &[u8; DIGEST]) -> Result<bool, Error> {
@@ -534,7 +563,7 @@ impl store::Server<Handle> for Store {
     fn open(&mut self, id: &[u8]) -> Result<store::OpenReply<Handle>, Error> {
         let id = self.known(id)?;
         let i = self.view(&id)?;
-        Ok(store::OpenReply { root: self.mint(i, Node::ROOT).ok_or(Error::Io)? })
+        Ok(store::OpenReply { root: self.mint(i, Node::ROOT) })
     }
 
     fn verify(&mut self, id: &[u8]) -> Result<store::VerifyReply, Error> {
@@ -702,8 +731,7 @@ impl store::Server<Handle> for Store {
         self.buf.clear();
         self.buf.extend_from_slice(import.manifest.as_bytes());
         self.write_new(true, &hex(&id))?;
-        let m = &import.manifest;
-        let bundle = Bundle { id, name: String::from(m.name()), files: m.len() as u32, bytes: m.bytes() };
+        let bundle = Bundle::of(id, &import.manifest);
         println!("pkgstore: bundle {} ({}): {} files, {} bytes", hex(&id), bundle.name, bundle.files, bundle.bytes);
         let all = self.bundles()?;
         if !all.iter().any(|b| b.id == id) {
@@ -724,7 +752,7 @@ impl store::Server<Handle> for Store {
         bundles.unlink(&hex(&id)).map_err(vol)?;
         bundles.sync().map_err(vol)?;
         self.bundles()?.retain(|b| b.id != id);
-        // Its directories name nothing from now on.
+        // Its directories name nothing from now on, and nothing is kept of it.
         for v in self.views.iter_mut().filter(|v| v.id == id) {
             v.manifest = None;
         }
@@ -811,7 +839,7 @@ impl dir::Server<Handle> for Store {
     fn open_dir(&mut self, name: &str, _rights: u32) -> Result<dir::OpenDirReply<Handle>, DirError> {
         let (i, node) = self.at.ok_or(DirError::NotFound)?;
         match self.views[i].manifest.as_ref().and_then(|m| m.lookup(node, name)) {
-            Some(Held::Dir(d)) => Ok(dir::OpenDirReply { dir: self.mint(i, d).ok_or(DirError::NoRoom)? }),
+            Some(Held::Dir(d)) => Ok(dir::OpenDirReply { dir: self.mint(i, d) }),
             Some(Held::File(..)) => Err(DirError::NotADirectory),
             None => Err(DirError::NotFound),
         }
@@ -827,7 +855,7 @@ impl dir::Server<Handle> for Store {
 
     fn restrict(&mut self, _rights: u32) -> Result<dir::RestrictReply<Handle>, DirError> {
         let (i, node) = self.at.ok_or(DirError::NotFound)?;
-        Ok(dir::RestrictReply { dir: self.mint(i, node).ok_or(DirError::NoRoom)? })
+        Ok(dir::RestrictReply { dir: self.mint(i, node) })
     }
 
     // A bundle never changes: its directories are called with the `read`

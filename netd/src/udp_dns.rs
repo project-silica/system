@@ -260,7 +260,6 @@ struct DnsTcp {
 
 pub struct UdpDns {
     note: Cap,
-    endpoint: Cap,
     sockets: Vec<UdpSocket>,
     next_sock_id: u32,
     queries: Vec<Option<DnsQuery>>,
@@ -277,10 +276,9 @@ pub struct UdpDns {
 
 impl UdpDns {
     /// Zero-allocation placeholder for temporary `core::mem::replace` swaps.
-    pub fn new_empty(endpoint: Cap, note: Cap) -> UdpDns {
+    pub fn new_empty(note: Cap) -> UdpDns {
         UdpDns {
             note,
-            endpoint,
             sockets: Vec::new(),
             next_sock_id: 1,
             queries: Vec::new(),
@@ -294,8 +292,8 @@ impl UdpDns {
         }
     }
 
-    pub fn new(endpoint: Cap, note: Cap) -> UdpDns {
-        Self::new_empty(endpoint, note)
+    pub fn new(note: Cap) -> UdpDns {
+        Self::new_empty(note)
     }
 
     fn ensure_queries(&mut self) {
@@ -391,6 +389,7 @@ impl UdpDns {
         bind: tcp_proto::SockAddr,
         ring: Handle,
         ready: Handle,
+        give: impl FnOnce(Rights, u64) -> Result<Handle, tcp_proto::Error>,
     ) -> Result<tcp_proto::OpenUdpV2Reply<Handle>, tcp_proto::Error> {
         if !scope::has(caller_badge, scope::TCP_UDP) {
             return Err(tcp_proto::Error::NotGranted);
@@ -448,6 +447,8 @@ impl UdpDns {
             peer_scope |= scope::TCP_LOOPBACK_LISTEN;
         }
 
+        let badge = BADGE_CHILD_BIT | (peer_scope << scope::SHIFT) | u64::from(id);
+        let socket = give(Rights::WRITE, badge)?;
         self.sockets.push(UdpSocket {
             id,
             owner,
@@ -470,18 +471,20 @@ impl UdpDns {
             tx_body: [0; MAX_DGRAM],
         });
 
-        let badge = BADGE_CHILD_BIT | (peer_scope << scope::SHIFT) | u64::from(id);
-        let socket = Handle::mint(self.endpoint, Rights::WRITE, badge);
         Ok(tcp_proto::OpenUdpV2Reply { socket, local: ip_to_sock(bind_ip, local_port), requests })
     }
 
-    pub fn open_dns(&self, caller_badge: u64) -> Result<tcp_proto::OpenDnsReply<Handle>, tcp_proto::Error> {
+    pub fn open_dns(
+        &self,
+        caller_badge: u64,
+        give: impl FnOnce(Rights, u64) -> Result<Handle, tcp_proto::Error>,
+    ) -> Result<tcp_proto::OpenDnsReply<Handle>, tcp_proto::Error> {
         if !scope::has(caller_badge, scope::TCP_DNS) {
             return Err(tcp_proto::Error::NotGranted);
         }
         let caller_id = owner_id(caller_badge);
         let badge = BADGE_CHILD_BIT | BADGE_DNS_BIT | (scope::DNS_LOOKUP << scope::SHIFT) | caller_id;
-        let resolver = Handle::mint(self.endpoint, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
+        let resolver = give(Rights(Rights::WRITE.0 | Rights::GRANT.0), badge)?;
         Ok(tcp_proto::OpenDnsReply { resolver })
     }
 

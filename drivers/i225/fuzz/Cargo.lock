@@ -136,11 +136,16 @@ name = "silica-idlc"
 version = "0.0.0"
 
 [[package]]
+name = "silica-interfaces"
+version = "0.0.0"
+
+[[package]]
 name = "silica-net"
 version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
  "silica-idlc",
+ "silica-interfaces",
  "silica-protocols",
  "silica-queue",
  "silica-rt",
@@ -152,6 +157,7 @@ version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
  "silica-idlc",
+ "silica-interfaces",
 ]
 
 [[package]]

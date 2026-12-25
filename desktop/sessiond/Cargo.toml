@@ -21,7 +21,6 @@ needs = [
     "silica.fs.Directory:read+write+create+delete",
     "silica.entropy.Source",
     "silica.audio.Mixer:play",
-    "silica.net.Tcp:connect",
 ]
 controls = ["*"]
 memory = 27

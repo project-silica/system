@@ -346,6 +346,28 @@ fn run() -> Result<(), String> {
     whole(&mut second, &p2)?;
     pass("shared_files");
 
+    // A bundle stays open for whoever was given it, whatever other bundles
+    // are opened after it: these three have manifests of a megabyte.
+    let mut others = Vec::new();
+    for n in 0..3 {
+        let (m, s) = (provisioned(7 + 2 * n)?, provisioned(8 + 2 * n)?);
+        let len = silica_pkg::length(&m).ok_or("a large bundle's manifest says no length")?;
+        let id = begin(&mut all, &memory, &m[..len], &s[..pkgsig::LEN]).map_err(|e| format!("begin of a large bundle: {e:?}"))?;
+        let need = all.need(0).map_err(|e| format!("need: {e:?}"))?;
+        if need.missing {
+            put(&mut all, &memory, need.index, &[], 1 << 16).map_err(|e| format!("put of an empty file: {e:?}"))?;
+        }
+        all.commit().map_err(|e| format!("commit of a large bundle: {e:?}"))?;
+        others.push((Dir::from(Channel::owned(all.open(&id).map_err(|e| format!("open of a large bundle: {e:?}"))?.root)), id));
+        whole(&mut second, &p2)?;
+        names(&mut share)?;
+    }
+    for (other, id) in &mut others {
+        names(other)?;
+        all.remove(id).map_err(|e| format!("remove of a large bundle: {e:?}"))?;
+    }
+    pass("stays_open");
+
     // Removal: the bundle's directories name nothing; collecting frees
     // what only it named, and nothing another bundle names.
     let mut held =

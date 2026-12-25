@@ -71,9 +71,12 @@ type SurfaceClient = surface::Client<Channel, Handle>;
 
 fn main(_info: &'static ProcessInfo) -> i64 {
     if silica_rt::option("app_id") == Some("leasecheck") {
-        return match check_lease() {
+        return match check_lease().and_then(|()| {
+            println!("TEST desktop.lease PASS");
+            check_app_network()
+        }) {
             Ok(()) => {
-                println!("TEST desktop.lease PASS");
+                println!("TEST desktop.app_network PASS");
                 0
             }
             Err(e) => {
@@ -324,6 +327,24 @@ fn push_audio_frames(mem: &Mmio, wp: &mut u32, cap_frames: u32, fb: usize, want_
     } else {
         0
     }
+}
+
+/// The network and the resolver an application is given are one client of the
+/// network's own, never the session's, which every other application would be
+/// too: each could then poll and cancel the others' lookups, and use up what
+/// one client may ask for.
+fn check_app_network() -> Result<(), String> {
+    const DELEGATED: u64 = 1 << 39;
+    let client = |cap: Option<Cap>| {
+        let info = cap.and_then(|c| sys::inspect_slot(slots::SPACE, c.0).ok().flatten()).ok_or("a network grant is missing")?;
+        Ok::<_, &'static str>(info.badge & ((1 << silica_protocols::scope::SHIFT) - 1))
+    };
+    let grants = silica_sdk::Grants::current();
+    let (network, resolver) = (client(grants.tcp())?, client(grants.dns())?);
+    if network & DELEGATED == 0 || resolver != network {
+        return Err(format!("the application's network is client {network:#x} and its resolver client {resolver:#x}"));
+    }
+    Ok(())
 }
 
 fn check_lease() -> Result<(), String> {
