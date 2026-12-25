@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use ::compositor::buffers::SurfaceBuffers;
+use ::compositor::fences::Waiting;
 use ::compositor::{
     AppIdentities, CompositorCore, EVENT_RING_CAPACITY, GrantError, MAX_CLIENT_REGIONS, MAX_CLIPBOARD_OFFER_BYTES,
     MAX_CLIPBOARD_TOTAL_BYTES, MAX_OUTPUTS, MAX_SURFACES, MaterialRegionSpec, OutputGeometry, render_hw_cursor_shape_rgba_scaled,
@@ -259,6 +260,21 @@ struct PendingGpuPresent {
     release_note: Option<Handle>,
 }
 
+impl PendingGpuPresent {
+    fn give_back(self) {
+        for note in [self.frame_done, self.release_note].into_iter().flatten() {
+            let _ = sys::signal(note.cap());
+        }
+    }
+}
+
+fn fence_done(gpu: &mut Option<GpuConn>, fence: &Handle) -> bool {
+    let Some(gpu) = gpu.as_mut() else { return true };
+    let Some(asked) = lend(fence.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), 0) else { return true };
+    let Some(note) = lend(slots::EVENTS, Rights::WRITE, SIG_GPU_FENCE) else { return false };
+    gpu.ctx.import_fence(asked, note).map_or(true, |r| r.already_signaled)
+}
+
 struct SurfaceRuntime {
     id: u32,
     pixels: SurfaceBuffers<SurfacePixels>,
@@ -266,7 +282,6 @@ struct SurfaceRuntime {
     pending_events: Vec<UiEvent>,
     pending_frame_done: Option<Handle>,
     active_release_note: Option<Handle>,
-    pending_gpu_present: Option<PendingGpuPresent>,
 }
 
 impl SurfaceRuntime {
@@ -320,6 +335,7 @@ struct CompositorService {
     core: CompositorCore,
     display: Option<DisplayConn>,
     gpu: Option<GpuConn>,
+    waiting: Waiting<Handle, PendingGpuPresent>,
     inputs: Vec<InputConn>,
     surfaces: Vec<SurfaceRuntime>,
     active_surface_id: u32,
@@ -354,6 +370,7 @@ impl CompositorService {
             core,
             display: None,
             gpu: None,
+            waiting: Waiting::new(),
             inputs: Vec::new(),
             surfaces: Vec::new(),
             active_surface_id: 0,
@@ -426,12 +443,43 @@ impl CompositorService {
         self.gpu = Some(GpuConn { _device_id: dev_id, _dev_client: dev_client, ctx, _supports_venus: supports_venus });
     }
 
+    fn present_waited(&mut self) {
+        let Self { waiting, gpu, .. } = self;
+        let done = waiting.done(|fence| fence_done(gpu, fence));
+        if done.is_empty() {
+            return;
+        }
+        for (sid, frame) in done {
+            let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else { continue };
+            if sr.pixels.commit(frame.buffer).is_err() {
+                frame.give_back();
+                continue;
+            }
+            if frame.frame_done.is_some() {
+                sr.pending_frame_done = frame.frame_done;
+            }
+            let shown_before = core::mem::replace(&mut sr.active_release_note, frame.release_note);
+            let _ = self.core.present_surface(sid, &frame.damage, frame.drawn_for);
+            if let Some(note) = shown_before {
+                let _ = sys::signal(note.cap());
+            }
+        }
+        self.flush_outputs();
+    }
+
+    fn drop_waiting(&mut self, sid: u32, unwanted: impl Fn(&PendingGpuPresent) -> bool) {
+        if let Some(frame) = self.waiting.drop_if(sid, unwanted) {
+            frame.give_back();
+        }
+    }
+
     fn reap_revoked_surfaces(&mut self) {
         let before = self.surfaces.len();
         let mut i = 0;
         while i < self.surfaces.len() {
             if self.surfaces[i].has_ended() {
                 let removed = self.surfaces.remove(i);
+                self.drop_waiting(removed.id, |_| true);
                 if self.lazy_clipboard.as_ref().is_some_and(|l| l.source_sid == removed.id) {
                     self.clear_lazy_clipboard();
                 }
@@ -1311,7 +1359,6 @@ impl comp_proto::Server<Handle> for CompositorService {
             pending_events: Vec::new(),
             pending_frame_done: None,
             active_release_note: None,
-            pending_gpu_present: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1347,7 +1394,6 @@ impl comp_proto::Server<Handle> for CompositorService {
             pending_events: Vec::new(),
             pending_frame_done: None,
             active_release_note: None,
-            pending_gpu_present: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1392,7 +1438,6 @@ impl comp_proto::Server<Handle> for CompositorService {
             pending_events: Vec::new(),
             pending_frame_done: None,
             active_release_note: None,
-            pending_gpu_present: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1722,7 +1767,6 @@ impl comp_proto::Server<Handle> for CompositorService {
             pending_events: Vec::new(),
             pending_frame_done: None,
             active_release_note: None,
-            pending_gpu_present: None,
         });
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
@@ -1806,6 +1850,7 @@ impl surface::Server<Handle> for CompositorService {
         }
         self.core.check_attach(sid, width, height)?;
         let bits = lent_frame_bits(&pixels, stride, height)?;
+        self.drop_waiting(sid, |_| true);
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
@@ -1819,6 +1864,7 @@ impl surface::Server<Handle> for CompositorService {
 
     fn attach_back(&mut self, pixels: Handle) -> Result<AttachBackReply, SurfError> {
         let sid = self.active_surface_id;
+        self.drop_waiting(sid, |frame| frame.buffer == 1);
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
@@ -1846,6 +1892,7 @@ impl surface::Server<Handle> for CompositorService {
         drawn_for: u64,
     ) -> Result<PresentReply, SurfError> {
         let sid = self.active_surface_id;
+        self.drop_waiting(sid, |_| true);
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
@@ -1962,6 +2009,7 @@ impl surface::Server<Handle> for CompositorService {
         if close {
             if let Some(pos) = self.surfaces.iter().position(|s| s.id == sid) {
                 self.surfaces.remove(pos);
+                self.drop_waiting(sid, |_| true);
             }
             if !self.core.remove_surface(sid) {
                 return Err(SurfError::Closed);
@@ -2259,6 +2307,7 @@ impl surface::Server<Handle> for CompositorService {
         let bits = lent_frame_bits(&backing_frame, stride_px, height)?;
         let mapped = mem::Lent::map(backing_frame.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
         let _notice = watch_gone(backing_frame.cap());
+        self.drop_waiting(sid, |frame| slot == 0 || frame.buffer == slot);
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
@@ -2306,18 +2355,18 @@ impl surface::Server<Handle> for CompositorService {
         if let Some(fence) = acquire_fence {
             let gpu = self.gpu.as_mut().ok_or(SurfError::BadMemory)?;
             let note = lend(slots::EVENTS, Rights::WRITE, SIG_GPU_FENCE).ok_or(SurfError::BadMemory)?;
-            let rep = gpu.ctx.import_fence(fence, note).map_err(|_| SurfError::BadMemory)?;
+            let asked = lend(fence.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), 0).ok_or(SurfError::BadMemory)?;
+            let rep = gpu.ctx.import_fence(asked, note).map_err(|_| SurfError::BadMemory)?;
             if !rep.already_signaled {
-                let mut rects = Vec::with_capacity(damage.len());
-                for r in damage.iter() {
-                    rects.push(Rect::new(r.x, r.y, r.width, r.height));
+                let sr = self.surfaces.iter().find(|s| s.id == sid).ok_or(SurfError::Closed)?;
+                sr.pixels.check_commit(buffer)?;
+                let rects = damage.iter().take(32).filter(|r| r.width > 0 && r.height > 0);
+                let damage = rects.map(|r| Rect::new(r.x, r.y, r.width, r.height)).collect();
+                let frame = PendingGpuPresent { damage, frame_done, buffer, drawn_for, release_note: next_release };
+                if let Some(older) = self.waiting.wait(sid, fence, frame) {
+                    older.give_back();
                 }
-                if let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) {
-                    sr.pending_gpu_present =
-                        Some(PendingGpuPresent { damage: rects, frame_done, buffer, drawn_for, release_note: next_release });
-                    return Ok(PresentGpuReply {});
-                }
-                return Err(SurfError::Closed);
+                return Ok(PresentGpuReply {});
             }
         }
         let prev_release = self.surfaces.iter_mut().find(|s| s.id == sid).and_then(|sr| {
@@ -2874,6 +2923,7 @@ impl Events for CompositorService {
         if bits & SIG_GPU_GONE != 0 {
             self.gpu = None;
             println!("compositor: GPU driver exited; continuing on CPU compositing");
+            self.present_waited();
         }
         if bits & SIG_GPU_CHANGED != 0 {
             self.attach_gpu();
@@ -2895,28 +2945,7 @@ impl Events for CompositorService {
             self.flush_outputs();
         }
         if bits & SIG_GPU_FENCE != 0 {
-            let mut ready: Vec<(u32, PendingGpuPresent)> = Vec::new();
-            for sr in &mut self.surfaces {
-                if let Some(p) = sr.pending_gpu_present.take() {
-                    ready.push((sr.id, p));
-                }
-            }
-            for (sid, p) in ready {
-                let prev_release = self.surfaces.iter_mut().find(|s| s.id == sid).and_then(|sr| {
-                    let _ = sr.pixels.commit(p.buffer);
-                    if let Some(done) = p.frame_done {
-                        sr.pending_frame_done = Some(done);
-                    }
-                    let prev = sr.active_release_note.take();
-                    sr.active_release_note = p.release_note;
-                    prev
-                });
-                let _ = self.core.present_surface(sid, &p.damage, p.drawn_for);
-                if let Some(prev) = prev_release {
-                    let _ = sys::signal(prev.cap());
-                }
-            }
-            self.flush_outputs();
+            self.present_waited();
         }
         if bits & SIG_VSYNC_DONE != 0 {
             self.vsync_waiting = false;
