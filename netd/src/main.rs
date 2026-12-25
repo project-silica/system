@@ -164,7 +164,7 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
         probe: None,
         dropped: Dropped::default(),
         tcp: Some(tcp::Tcp::new(note.cap(), 1500, None, false, 0, 0)),
-        udp_dns: udp_dns::UdpDns::new(ENDPOINT, note.cap()),
+        udp_dns: udp_dns::UdpDns::new(note.cap()),
         delegations: Delegations::new(ENDPOINT, note.cap()),
         resets: Vec::new(),
         resets_until: 0,
@@ -310,14 +310,23 @@ fn lease_from_config(cfg: &proto::NetConfig) -> Option<Lease> {
     })
 }
 
-/// Tracks isolated `silica.net.Tcp::delegate` capabilities and tears down all
-/// of a delegated client's TCP/UDP/DNS state in O(1) when its watch capability
-/// is revoked or destroyed (`GONE`).
+/// A client `silica.net.Tcp::delegate` made: an identity of its own, for as
+/// long as whoever asked for it holds the object behind `watch`.
 struct DelegatedClient {
     owner: u64,
+    /// The stack's endpoint. Every capability the client is given derives
+    /// from this one, so they all go with it, wherever they were passed to.
+    door: Handle,
+    /// The client that asked for it, and the first delegated client above it
+    /// (itself, when a program of the system's asked).
+    by: u64,
+    root: u64,
     watch: tcp::Watched,
 }
 
+/// The delegated clients, each after the one that made it. One ends when its
+/// watched object does, and with it every client it made: what an
+/// application passed on is no more its programs' than it is its own.
 struct Delegations {
     endpoint: Cap,
     note: Cap,
@@ -325,9 +334,36 @@ struct Delegations {
     clients: Vec<DelegatedClient>,
 }
 
+/// How many clients there may be, how many of them the delegated ones may
+/// have made, and how many may come from one application. No application, nor
+/// a few together, can leave the system without a client to give the next.
+const DELEGATED: usize = 256;
+const DELEGATED_AGAIN: usize = 192;
+const DELEGATED_BY_ONE: usize = 48;
+
 impl Delegations {
     fn new(endpoint: Cap, note: Cap) -> Self {
         Self { endpoint, note, next_id: 1, clients: Vec::new() }
+    }
+
+    fn client(&self, badge: u64) -> Option<&DelegatedClient> {
+        let owner = tcp::owner_id(badge);
+        self.clients.iter().find(|c| c.owner == owner)
+    }
+
+    /// `badge` as the stack is to see it: with no scope at all when it is
+    /// that of a delegated client that has ended, whose last calls were
+    /// waiting here as its capabilities went.
+    fn admitted(&self, badge: u64) -> u64 {
+        if !tcp::is_delegated(badge) || self.client(badge).is_some() { badge } else { badge & !(scope::of(u64::MAX) << scope::SHIFT) }
+    }
+
+    /// A capability to the stack for the client behind `caller`, with `badge`.
+    fn give(&self, caller: u64, rights: Rights, badge: u64) -> Result<Handle, proto::Error> {
+        match self.client(caller) {
+            Some(client) => lend(client.door.cap(), rights, badge).map_err(|_| proto::Error::NoRoom),
+            None => Ok(Handle::mint(self.endpoint, rights, badge)),
+        }
     }
 
     fn delegate(&mut self, caller_badge: u64, requested_scopes: u64, watch: Handle) -> Result<proto::DelegateReply<Handle>, proto::Error> {
@@ -342,38 +378,47 @@ impl Delegations {
         {
             return Err(proto::Error::NotGranted);
         }
-        if self.clients.len() >= 128 {
+        let by = tcp::owner_id(caller_badge);
+        let above = self.client(by).map(|c| c.root);
+        if let Some(root) = above {
+            let again = self.clients.iter().filter(|c| c.root != c.owner).count();
+            let of_one = self.clients.iter().filter(|c| c.root == root && c.owner != root).count();
+            if again >= DELEGATED_AGAIN || of_one >= DELEGATED_BY_ONE {
+                return Err(proto::Error::NoRoom);
+            }
+        }
+        if self.clients.len() >= DELEGATED {
             return Err(proto::Error::NoRoom);
         }
+        let owner = loop {
+            let owner = tcp::DELEGATED_ID_BIT | u64::from(self.next_id);
+            self.next_id = self.next_id.wrapping_add(1);
+            if self.client(owner).is_none() {
+                break owner;
+            }
+        };
         let watch = tcp::Watched::new(watch, self.note)?;
-        let seq = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let owner = tcp::DELEGATED_ID_BIT | u64::from(seq);
-        let badge = owner | (requested_scopes << scope::SHIFT);
-        let net = Handle::mint(self.endpoint, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
-        self.clients.push(DelegatedClient { owner, watch });
+        let rights = Rights(Rights::WRITE.0 | Rights::GRANT.0);
+        let door = lend(self.endpoint, rights, 0).map_err(|_| proto::Error::NoRoom)?;
+        let net = lend(door.cap(), rights, owner | (requested_scopes << scope::SHIFT)).map_err(|_| proto::Error::NoRoom)?;
+        self.clients.push(DelegatedClient { owner, door, by, root: above.unwrap_or(owner), watch });
         Ok(proto::DelegateReply { net })
     }
 
-    fn reap_revoked(&mut self, tcp: Option<&mut tcp::Tcp>, udp_dns: &mut udp_dns::UdpDns) {
+    fn reap_revoked(&mut self, mut tcp: Option<&mut tcp::Tcp>, udp_dns: &mut udp_dns::UdpDns) {
         let mut dead = Vec::new();
         self.clients.retain(|c| {
-            if c.watch.is_alive() {
-                true
-            } else {
+            let lives = c.watch.is_alive() && !dead.contains(&c.by);
+            if !lives {
                 dead.push(c.owner);
-                false
             }
+            lives
         });
-        if !dead.is_empty() {
-            if let Some(t) = tcp {
-                for &o in &dead {
-                    t.forget(o);
-                }
+        for owner in dead {
+            if let Some(t) = tcp.as_mut() {
+                t.forget(owner);
             }
-            for &o in &dead {
-                udp_dns.forget_owner(o);
-            }
+            udp_dns.forget_owner(owner);
         }
     }
 }
@@ -528,7 +573,7 @@ struct Stack {
     tcp: Option<tcp::Tcp>,
     /// Capability-scoped UDP sockets and async DNS resolver.
     udp_dns: udp_dns::UdpDns,
-    /// Delegated isolated client capabilities watched for O(1) revocation.
+    /// The clients made by `silica.net.Tcp::delegate`.
     delegations: Delegations,
     /// The badge of the call being answered.
     caller: u64,
@@ -806,7 +851,7 @@ impl Stack {
         if self.nic.is_some() && self.udp_dns.has_dns_tcp_work() {
             let local_v4 = self.lease.map(|l| l.address);
             let local_v6 = self.ipv6.global.or(Some(self.ipv6.link_local));
-            let mut ud = core::mem::replace(&mut self.udp_dns, udp_dns::UdpDns::new_empty(ENDPOINT, self.note));
+            let mut ud = core::mem::replace(&mut self.udp_dns, udp_dns::UdpDns::new_empty(self.note));
             ud.pump_dns_tcp(now, local_v4, local_v6, self);
             self.udp_dns = ud;
         }
@@ -2019,10 +2064,13 @@ impl Events for Stack {
         reply: &mut dyn silica_idl_rt::ReplyBuf,
         reply_caps: &mut CapList<Handle>,
     ) -> usize {
+        let is_socket = badge & udp_dns::BADGE_CHILD_BIT != 0 && badge & udp_dns::BADGE_DNS_BIT == 0;
+        // A socket's own number is in its badge, and it ends with its owner.
+        let badge = if is_socket { badge } else { self.delegations.admitted(badge) };
         self.caller = badge;
         let n = if badge & udp_dns::BADGE_CHILD_BIT == 0 {
             proto::dispatch(self, request, caps, reply, reply_caps)
-        } else if badge & udp_dns::BADGE_DNS_BIT != 0 {
+        } else if !is_socket {
             let caller = silica_idl_rt::Caller::new(silica_protocols::scope::of(badge));
             dns_proto::dispatch_scoped(self, caller, request, caps, reply, reply_caps)
         } else {
@@ -2076,6 +2124,9 @@ impl Events for Stack {
 impl proto::Server<Handle> for Stack {
     fn add_memory(&mut self, memory: Handle) -> Result<proto::AddMemoryReply, proto::Error> {
         let badge = self.caller;
+        if scope::of(badge) == 0 {
+            return Err(proto::Error::NotGranted);
+        }
         self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.add_memory(badge, memory)
     }
 
@@ -2141,7 +2192,8 @@ impl proto::Server<Handle> for Stack {
     }
 
     fn open_dns(&mut self) -> Result<proto::OpenDnsReply<Handle>, proto::Error> {
-        self.udp_dns.open_dns(self.caller)
+        let caller = self.caller;
+        self.udp_dns.open_dns(caller, |rights, badge| self.delegations.give(caller, rights, badge))
     }
 
     fn get_config(&mut self) -> Result<proto::GetConfigReply, proto::Error> {
@@ -2244,7 +2296,8 @@ impl proto::Server<Handle> for Stack {
     }
 
     fn open_udp_v2(&mut self, bind: proto::SockAddr, ring: Handle, ready: Handle) -> Result<proto::OpenUdpV2Reply<Handle>, proto::Error> {
-        self.udp_dns.open_udp_v2(self.caller, bind, ring, ready)
+        let caller = self.caller;
+        self.udp_dns.open_udp_v2(caller, bind, ring, ready, |rights, badge| self.delegations.give(caller, rights, badge))
     }
 
     fn inspect_v2(&mut self) -> Result<proto::InspectV2Reply, proto::Error> {

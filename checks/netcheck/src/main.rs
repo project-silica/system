@@ -31,7 +31,7 @@ use silica_protocols::scope;
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{Channel, Handle};
-use silica_rt::mem::{Memory, Object};
+use silica_rt::mem::{Memory, Object, OwnedObject};
 use silica_rt::mmio::Mmio;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{ProcessInfo, println, slots};
@@ -495,6 +495,45 @@ fn check_udp_dns() -> Result<(), &'static str> {
         drop(sub);
     }
     println!("TEST udp_dns.live_revoke PASS");
+
+    // Attack: a delegated client, as an application is, delegates to another, as
+    // it does to a program it starts. When the first is taken away, so is the
+    // second, and neither may do anything more.
+    {
+        let watch = || {
+            let object = OwnedObject::new(ObjectType::Notification, 0).map_err(|e| why(e, "watch alloc failed"))?;
+            let slot = silica_rt::ipc::free_slot().ok_or("no free slot")?;
+            sys::cap_derive(slots::SPACE, slot, object.cap(), Rights::READ, 0).map_err(|_| "derive watch failed")?;
+            Ok::<_, &'static str>((object, Handle::new(Cap(slot))))
+        };
+        let delegated = |from: Cap, watch: Handle| {
+            let mut stack = tcp_proto::Client::<Channel, Handle>::from(Channel::new(from));
+            stack.delegate(scope::TCP_LOOPBACK_LISTEN, watch).map(|r| r.net).map_err(|e| why(e, "delegate failed"))
+        };
+        let (first_watch, seen) = watch()?;
+        let first = delegated(GRANT_LOOPBACK, seen)?;
+        let (_second_watch, seen) = watch()?;
+        let second = delegated(first.cap(), seen)?;
+        let listens = |cap: Cap| {
+            let mut tcp = Tcp::new(cap, 20).ok()?;
+            let bound = tcp.listen_v2(loopback_v4(0)).ok()?.1;
+            Some((tcp, bound))
+        };
+        let (_tcp, bound) = listens(second.cap()).ok_or("a delegate's delegate cannot listen")?;
+        drop(first_watch);
+        let until = clock.now() + 2 * SECOND;
+        let mut other = Tcp::new(GRANT_LOOPBACK, 20).map_err(|e| why(e, "Tcp::new failed"))?;
+        while other.listen_v2(bound.clone()).is_err() {
+            if clock.now() >= until {
+                return Err("what a client delegated outlived it");
+            }
+            let _ = sys::recv(note.cap(), Wait::Until(clock.now() + 10_000_000));
+        }
+        if listens(first.cap()).is_some() || listens(second.cap()).is_some() {
+            return Err("a client whose delegation is over still listens");
+        }
+    }
+    println!("TEST udp_dns.delegates_go PASS");
 
     // 10. IPv6 stack check: link-local `fe80::` configured automatically on NIC attach.
     {
