@@ -8,4 +8,4 @@ categories = ["System", "Developer"]
 single_instance = false
 default_size = [760, 480]
 memory_bits = 24
-caps = ["ui", "system:observe", "session:launch", "home:rw"]
+caps = ["ui", "system:pressure", "system:observe", "session:launch", "home:rw"]

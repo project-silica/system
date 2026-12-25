@@ -9,4 +9,4 @@ handles = ["inode/directory"]
 single_instance = true
 default_size = [860, 560]
 memory_bits = 24
-caps = ["ui", "home:rw", "volumes", "session:launch"]
+caps = ["ui", "system:pressure", "home:rw", "volumes", "session:launch"]
