@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aead;
+pub mod aes_gcm;
 pub mod blake2s;
 pub mod chacha20;
 pub mod ecdsa;

@@ -10,7 +10,8 @@ pub mod record;
 pub mod signature;
 pub mod x509;
 
-pub use handshake::{CIPHER_CHACHA20_POLY1305_SHA256, ClientConfig, ClientConn, GROUP_X25519, ServerConfig, ServerConn, TLS_VERSION_1_3};
+pub use handshake::{ClientConfig, ClientConn, GROUP_X25519, ServerConfig, ServerConn, TLS_VERSION_1_3};
+pub use record::Suite;
 pub use signature::SIG_ED25519;
 pub use x509::{CertParams, Certificate, Loaded, TrustAnchors, build_ed25519_cert, ed25519_public_key};
 

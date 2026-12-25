@@ -1444,6 +1444,12 @@ mod placement {
     }
 
     #[test]
+    fn any_spreads_across_memory_nodes_first() {
+        let node = [0, 0, 0, 0, 1, 1, 1, 1];
+        assert_eq!(cpus(&[P::Any; 4], &Processors { count: 8, node: &node, ..Processors::default() }), [1, 4, 2, 5]);
+    }
+
+    #[test]
     fn a_core_is_not_shared_while_another_is_idle() {
         let sibling = [1, 0, 3, 2, 5, 4, SMT_NONE, SMT_NONE];
         let kind = [S, S, S, S, S, S, E, E];
