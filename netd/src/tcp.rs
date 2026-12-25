@@ -1,3 +1,4 @@
+use silica_inet::share::{Payer, may_take};
 use silica_inet::tcp::{ACK, Header, Options, RST, ResetRecovery, SYN, Segment};
 use silica_inet::tcp_conn::{Buffers, Connection, Endpoints, Error as Failure, State, TimeWait};
 use silica_inet::{IpAddr, Ipv4, Ipv6};
@@ -32,6 +33,7 @@ const EPHEMERAL: core::ops::Range<u16> = 49152..65535;
 
 struct Client {
     badge: u64,
+    payer: Payer,
     memory: mem::Lent,
     frame: Handle,
     most: usize,
@@ -71,6 +73,7 @@ struct Conn {
     id: u32,
     record: Option<usize>,
     owner: u64,
+    payer: Payer,
     tcp: Connection<Vec<u8>>,
     previous: Option<TimeWait>,
     streams: Option<Streams>,
@@ -84,6 +87,7 @@ struct Conn {
 struct Listener {
     id: u32,
     owner: u64,
+    payer: Payer,
     bind: IpAddr,
     port: u16,
     ready: Watched,
@@ -312,17 +316,15 @@ impl Tcp {
         self.recorded = vec![false; slots];
     }
 
-    fn held(&self, owner: u64) -> usize {
-        self.conns.iter().filter(|c| c.owner == owner && c.tcp.state() != State::TimeWait && !(c.released && c.tcp.is_closed())).count()
-    }
-
-    fn most(&self, owner: u64) -> usize {
-        self.client(owner).map_or(0, |c| c.most)
+    fn held(&self) -> impl Iterator<Item = &Conn> {
+        self.conns.iter().filter(|c| c.tcp.state() != State::TimeWait && !(c.released && c.tcp.is_closed()))
     }
 
     fn make_room(&mut self, owner: u64, listener: Option<u32>, out: &mut dyn Out) -> bool {
-        let most = self.most(owner);
-        if self.held(owner) < most {
+        let Some(client) = self.client(owner) else { return false };
+        if self.held().filter(|c| c.owner == owner).count() < client.most
+            && may_take(CONNECTIONS, self.held().map(|c| c.payer), client.payer)
+        {
             return true;
         }
         let reclaimable = |c: &Conn| {
@@ -448,7 +450,7 @@ impl Tcp {
                 .find(|l| l.bind.is_v6() == local.is_v6() && l.matches(local, h.dst_port))
                 .or_else(|| self.listeners.iter().find(|l| l.matches(local, h.dst_port)))
         {
-            let (lid, owner) = (l.id, l.owner);
+            let (lid, owner, payer) = (l.id, l.owner, l.payer);
             let room = self.make_room(owner, Some(lid), out);
             if !room && !out.room() {
                 return None;
@@ -475,6 +477,7 @@ impl Tcp {
                     id,
                     record,
                     owner,
+                    payer,
                     tcp,
                     previous,
                     streams: None,
@@ -799,7 +802,7 @@ impl Tcp {
         streams_in(&client.memory.region(), offset, bits).ok_or(Error::BadMemory)
     }
 
-    pub fn add_memory(&mut self, badge: u64, memory: Handle) -> Result<proto::AddMemoryReply, Error> {
+    pub fn add_memory(&mut self, badge: u64, payer: Payer, memory: Handle) -> Result<proto::AddMemoryReply, Error> {
         let owner = owner_id(badge);
         if self.client(owner).is_some() {
             self.forget(owner);
@@ -809,15 +812,8 @@ impl Tcp {
             return Err(Error::BadMemory);
         }
         let region = mem::Lent::map(memory.cap(), info.bits, Rights(Rights::READ.0 | Rights::WRITE.0)).map_err(|_| Error::BadMemory)?;
-        let kept: usize = self.clients.iter().map(|c| c.most).sum();
-        let most = ((1usize << info.bits) / (2 * BUFFER)).min(CONNECTIONS.saturating_sub(kept));
-        if most == 0 {
-            silica_rt::println!(
-                "netd: a program lent memory for connections, and the stack's own memory holds no more than the {kept} kept for others"
-            );
-            return Err(Error::NoRoom);
-        }
-        self.clients.push(Client { badge: owner, memory: region, frame: memory, most });
+        let most = (1usize << info.bits) / (2 * BUFFER);
+        self.clients.push(Client { badge: owner, payer, memory: region, frame: memory, most });
         Ok(proto::AddMemoryReply {})
     }
 
@@ -856,13 +852,13 @@ impl Tcp {
         self.deadline_dirty.set(true);
     }
 
-    pub fn listen(&mut self, badge: u64, ready: Handle) -> Result<proto::ListenGrantedReply, Error> {
+    pub fn listen(&mut self, badge: u64, payer: Payer, ready: Handle) -> Result<proto::ListenGrantedReply, Error> {
         let port = scope::tcp_listen(badge).ok_or(Error::NotGranted)?;
-        let rep = self.listen_v2(badge, ip_to_sock(IpAddr::V4(Ipv4::UNSPECIFIED), port), ready)?;
+        let rep = self.listen_v2(badge, payer, ip_to_sock(IpAddr::V4(Ipv4::UNSPECIFIED), port), ready)?;
         Ok(proto::ListenGrantedReply { listener: rep.listener, port: rep.local.port })
     }
 
-    pub fn listen_v2(&mut self, badge: u64, bind: SockAddr, ready: Handle) -> Result<proto::ListenV2Reply, Error> {
+    pub fn listen_v2(&mut self, badge: u64, payer: Payer, bind: SockAddr, ready: Handle) -> Result<proto::ListenV2Reply, Error> {
         let owner = owner_id(badge);
         let bind_ip = sock_to_ip(&bind);
         let is_lb = bind_ip.is_loopback();
@@ -896,12 +892,12 @@ impl Tcp {
         if self.listeners.iter().any(|l| l.port == port && (l.bind == bind_ip || l.bind.is_unspecified() || bind_ip.is_unspecified())) {
             return Err(Error::InUse);
         }
-        if self.listeners.len() >= LISTENERS {
+        if !may_take(LISTENERS, self.listeners.iter().map(|l| l.payer), payer) {
             return Err(Error::NoRoom);
         }
         let id = self.number();
         let ready = Watched::new(ready, self.note)?;
-        self.listeners.push(Listener { id, owner, bind: bind_ip, port, ready });
+        self.listeners.push(Listener { id, owner, payer, bind: bind_ip, port, ready });
         Ok(proto::ListenV2Reply { listener: id, local: ip_to_sock(bind_ip, port) })
     }
 
@@ -994,6 +990,7 @@ impl Tcp {
             return Err(Error::NoRoom);
         }
         let (rx, tx) = self.block(owner, offset, bits)?;
+        let payer = self.client(owner).ok_or(Error::BadMemory)?.payer;
         let span = (EPHEMERAL.end - EPHEMERAL.start) as u32;
         let start = silica_rt::random::u64() as u32 % span;
         let port = (0..span)
@@ -1018,6 +1015,7 @@ impl Tcp {
             id,
             record,
             owner,
+            payer,
             tcp,
             previous: None,
             streams: Some(streams),

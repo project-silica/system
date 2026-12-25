@@ -5,6 +5,7 @@ use silica_idl_rt::CapList;
 use silica_inet::config::Settings;
 use silica_inet::dhcp_client::{self, Client, Event, Lease, To};
 use silica_inet::neighbours::{NEIGHBOURS, Neighbours};
+use silica_inet::share::{Payer, may_take};
 use silica_inet::{IpAddr, Ipv4, Ipv6, Mac, Malformed, arp, dhcp, dhcpv6, ether, icmp, icmpv6, ipv4, ipv6, ndp, ntp, udp};
 use silica_net::client::Interface;
 use silica_net::{Completion, LINK, Op, Request};
@@ -239,7 +240,7 @@ struct DelegatedClient {
     owner: u64,
     door: Handle,
     by: u64,
-    root: u64,
+    payer: Payer,
     watch: tcp::Watched,
 }
 
@@ -251,8 +252,6 @@ struct Delegations {
 }
 
 const DELEGATED: usize = 256;
-const DELEGATED_AGAIN: usize = 192;
-const DELEGATED_BY_ONE: usize = 48;
 
 impl Delegations {
     fn new(endpoint: Cap, note: Cap) -> Self {
@@ -262,6 +261,10 @@ impl Delegations {
     fn client(&self, badge: u64) -> Option<&DelegatedClient> {
         let owner = tcp::owner_id(badge);
         self.clients.iter().find(|c| c.owner == owner)
+    }
+
+    fn payer(&self, badge: u64) -> Payer {
+        self.client(badge).map_or(Payer::service(tcp::owner_id(badge)), |c| c.payer)
     }
 
     fn admitted(&self, badge: u64) -> u64 {
@@ -286,15 +289,8 @@ impl Delegations {
             return Err(proto::Error::NotGranted);
         }
         let by = tcp::owner_id(caller_badge);
-        let above = self.client(by).map(|c| c.root);
-        if let Some(root) = above {
-            let again = self.clients.iter().filter(|c| c.root != c.owner).count();
-            let of_one = self.clients.iter().filter(|c| c.root == root && c.owner != root).count();
-            if again >= DELEGATED_AGAIN || of_one >= DELEGATED_BY_ONE {
-                return Err(proto::Error::NoRoom);
-            }
-        }
-        if self.clients.len() >= DELEGATED {
+        let payer = self.payer(by);
+        if !may_take(DELEGATED, self.clients.iter().map(|c| c.payer), payer) {
             return Err(proto::Error::NoRoom);
         }
         let owner = loop {
@@ -308,7 +304,7 @@ impl Delegations {
         let rights = Rights(Rights::WRITE.0 | Rights::GRANT.0);
         let door = lend(self.endpoint, rights, 0).map_err(|_| proto::Error::NoRoom)?;
         let net = lend(door.cap(), rights, owner | (requested_scopes << scope::SHIFT)).map_err(|_| proto::Error::NoRoom)?;
-        self.clients.push(DelegatedClient { owner, door, by, root: above.unwrap_or(owner), watch });
+        self.clients.push(DelegatedClient { owner, door, by, payer: payer.lends_to(owner), watch });
         Ok(proto::DelegateReply { net })
     }
 
@@ -841,10 +837,7 @@ impl Stack {
             }
         }
         let ipv6_dns = &self.ipv6.dns[..self.ipv6.dns_count];
-        let mut resend_mask = self.udp_dns.on_time(now, self.lease.as_ref(), ipv6_dns);
-        while resend_mask != 0 {
-            let slot = resend_mask.trailing_zeros() as usize;
-            resend_mask &= resend_mask - 1;
+        for slot in self.udp_dns.on_time(now, self.lease.as_ref(), ipv6_dns) {
             self.send_dns_slot(slot);
         }
     }
@@ -1906,7 +1899,8 @@ impl proto::Server<Handle> for Stack {
         if scope::of(badge) == 0 {
             return Err(proto::Error::NotGranted);
         }
-        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.add_memory(badge, memory)
+        let payer = self.delegations.payer(self.caller);
+        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.add_memory(badge, payer, memory)
     }
 
     fn listen(&mut self, _port: u16, _backlog: u32, _ready: Handle) -> Result<proto::ListenReply, proto::Error> {
@@ -1919,7 +1913,8 @@ impl proto::Server<Handle> for Stack {
 
     fn listen_granted(&mut self, ready: Handle) -> Result<proto::ListenGrantedReply, proto::Error> {
         let badge = self.caller;
-        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.listen(badge, ready)
+        let payer = self.delegations.payer(self.caller);
+        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.listen(badge, payer, ready)
     }
 
     fn accept(&mut self, listener: u32, offset: u64, bits: u8, wake: Handle) -> Result<proto::AcceptReply<Handle>, proto::Error> {
@@ -2030,7 +2025,8 @@ impl proto::Server<Handle> for Stack {
     }
 
     fn listen_v2(&mut self, bind: proto::SockAddr, ready: Handle) -> Result<proto::ListenV2Reply, proto::Error> {
-        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.listen_v2(self.caller, bind, ready)
+        let payer = self.delegations.payer(self.caller);
+        self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.listen_v2(self.caller, payer, bind, ready)
     }
 
     fn accept_v2(&mut self, listener: u32, offset: u64, bits: u8, wake: Handle) -> Result<proto::AcceptV2Reply<Handle>, proto::Error> {
@@ -2074,7 +2070,8 @@ impl proto::Server<Handle> for Stack {
 
     fn open_udp_v2(&mut self, bind: proto::SockAddr, ring: Handle, ready: Handle) -> Result<proto::OpenUdpV2Reply<Handle>, proto::Error> {
         let caller = self.caller;
-        self.udp_dns.open_udp_v2(caller, bind, ring, ready, |rights, badge| self.delegations.give(caller, rights, badge))
+        let payer = self.delegations.payer(caller);
+        self.udp_dns.open_udp_v2(caller, payer, bind, ring, ready, |rights, badge| self.delegations.give(caller, rights, badge))
     }
 
     fn inspect_v2(&mut self) -> Result<proto::InspectV2Reply, proto::Error> {
@@ -2187,7 +2184,17 @@ impl dns_proto::Server<Handle> for Stack {
         let now = silica_rt::clock().now();
         let ipv6_dns = self.ipv6.dns;
         let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
-        let (query_id, slot) = self.udp_dns.dns_query(self.caller, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, ready)?;
+        let payer = self.delegations.payer(self.caller);
+        let (query_id, slot) = self.udp_dns.dns_query_v2(
+            self.caller,
+            payer,
+            self.lease.as_ref(),
+            &ipv6_dns[..ipv6_dns_count],
+            now,
+            name,
+            dns_proto::QueryKind::A,
+            ready,
+        )?;
         if let Some(slot) = slot {
             self.send_dns_slot(slot);
         }
@@ -2211,8 +2218,9 @@ impl dns_proto::Server<Handle> for Stack {
         let now = silica_rt::clock().now();
         let ipv6_dns = self.ipv6.dns;
         let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
+        let payer = self.delegations.payer(self.caller);
         let (query_id, slot) =
-            self.udp_dns.dns_query_v2(self.caller, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, kind, ready)?;
+            self.udp_dns.dns_query_v2(self.caller, payer, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, kind, ready)?;
         if let Some(slot) = slot {
             self.send_dns_slot(slot);
         }
@@ -2227,8 +2235,9 @@ impl dns_proto::Server<Handle> for Stack {
         let now = silica_rt::clock().now();
         let ipv6_dns = self.ipv6.dns;
         let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
+        let payer = self.delegations.payer(self.caller);
         let (query_id, slot) =
-            self.udp_dns.dns_query_rr(self.caller, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, qtype, ready)?;
+            self.udp_dns.dns_query_rr(self.caller, payer, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, qtype, ready)?;
         if let Some(slot) = slot {
             self.send_dns_slot(slot);
         }

@@ -16,6 +16,7 @@ pub mod ipv6;
 pub mod ndp;
 pub mod neighbours;
 pub mod ntp;
+pub mod share;
 pub mod tcp;
 pub mod tcp_conn;
 pub mod udp;
