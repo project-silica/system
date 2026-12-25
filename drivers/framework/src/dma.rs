@@ -5,7 +5,12 @@ pub fn write_barrier() {
     unsafe {
         core::arch::asm!("dmb oshst", options(nostack, preserves_flags))
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "riscv64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        core::arch::asm!("fence ow, ow", options(nostack, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
@@ -16,7 +21,12 @@ pub fn read_barrier() {
     unsafe {
         core::arch::asm!("dmb oshld", options(nostack, preserves_flags))
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "riscv64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        core::arch::asm!("fence ir, ir", options(nostack, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
@@ -27,7 +37,12 @@ pub fn full_barrier() {
     unsafe {
         core::arch::asm!("dmb osh", options(nostack, preserves_flags))
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "riscv64")]
+    #[allow(unsafe_code)]
+    unsafe {
+        core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags))
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
 }
 
