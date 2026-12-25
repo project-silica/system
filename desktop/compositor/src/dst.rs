@@ -157,9 +157,8 @@ pub fn assert_invariants(core: &CompositorCore) {
     assert!(focused.len() <= 1, "multiple focused windows: {:?}", focused.iter().map(|w| w.id).collect::<Vec<_>>());
     if let Some(fw) = focused.first() {
         assert_ne!(fw.tile, Tile::Minimized, "minimized window {} must not hold focus", fw.id);
-        if core.is_locked() {
-            assert_eq!(fw.role, SurfaceRole::Login, "non-login window {} holds focus while locked", fw.id);
-        }
+        let login = fw.role == SurfaceRole::Login;
+        assert_eq!(login, core.is_locked(), "window {} (login: {login}) holds focus, locked: {}", fw.id, core.is_locked());
     }
 
     // 3. No grab names a removed/missing window; popup grab entries are live Popups.

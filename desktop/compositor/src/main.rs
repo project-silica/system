@@ -516,6 +516,7 @@ impl CompositorService {
     /// into to lend a larger size (maximize, resize), and its window stays,
     /// drawn from whatever buffer is still shown, until it attaches again.
     fn reap_revoked_surfaces(&mut self) {
+        let before = self.surfaces.len();
         let mut i = 0;
         while i < self.surfaces.len() {
             if self.surfaces[i].has_ended() {
@@ -538,6 +539,10 @@ impl CompositorService {
                 }
             }
             i += 1;
+        }
+        if self.surfaces.len() != before {
+            // The keyboard went to another window, which draws that.
+            self.flush_surface_events();
         }
         // Reap any user-consented screencast whose grant watch was revoked in `sessiond` (O(1) teardown).
         self.screencasts.retain(ScreencastStream::is_alive);
