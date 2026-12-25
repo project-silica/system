@@ -275,6 +275,22 @@ fn run(info: &ProcessInfo) -> Result<(), DeviceError> {
     }
     pass("rogue_write_read_only");
     let mut disk = bring_up(&device, &dma)?;
+    let lent = dma.memory(12, true)?;
+    let shared = dma.share(lent.frame(), 12, true)?;
+    let address = shared.address;
+    if disk.aim(T_IN, address)? != Outcome::Status(0) {
+        return Err(fail("rogue_write_withdrawn", format_args!("the device could not write memory it was lent")));
+    }
+    dma.unshare(shared);
+    lent.shared().write64(0, 0x5EA1_ED00_5EA1_ED00);
+    let outcome = disk.aim(T_IN, address)?;
+    println!("virtio-rogue: told the device to write at {address:#x}, which it was lent before: {outcome:?}");
+    pause(50_000_000);
+    if lent.shared().read64(0) != 0x5EA1_ED00_5EA1_ED00 {
+        return Err(fail("rogue_write_withdrawn", format_args!("the device wrote memory that was withdrawn ({outcome:?})")));
+    }
+    pass("rogue_write_withdrawn");
+    let mut disk = bring_up(&device, &dma)?;
     let own = disk.own();
     if disk.aim(T_IN, own)? != Outcome::Status(0) || !disk.honest() {
         return Err(fail("rogue_recovers", format_args!("the device does not work after a reset")));
@@ -331,8 +347,12 @@ fn run(info: &ProcessInfo) -> Result<(), DeviceError> {
     pause(50_000_000);
     if emulated() {
         let mut disk = bring_up(&device, &dma)?;
+        let _ = dma.refused();
         if intels {
             forge(0xFEE0_0000 | 9 << 5 | 1 << 4, 0)
+        } else if cfg!(target_arch = "riscv64") {
+            let last = sys::IRQ_LINES as u32 - 1;
+            forge(address + (u64::from(last - data) << 12), last)
         } else {
             forge(address, 9)
         }
