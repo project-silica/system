@@ -113,7 +113,7 @@ struct Watchdog {
 
 struct Manager {
     root: Root,
-    drivers: Option<silica_rt::mem::Memory>,
+    drivers: Vec<Object>,
     info: &'static RootInfo,
     services: Vec<Service>,
     endpoints: Vec<Option<Object>>,
@@ -291,12 +291,12 @@ impl Manager {
             grants.push(if has_ports { Grant::lend(self.root.ports, Rights::ALL) } else { Grant::none() });
             grants.push(self.dog.note.as_ref().map_or(Grant::none(), |n| Grant::badged(n.cap(), Rights::WRITE, 1)));
             grants.push(Grant::lend(sys::Cap(libsys::root::SLOT_SCHED), Rights::WRITE));
-            grants.push(self.drivers.as_ref().map_or(Grant::none(), |d| Grant::lend(d.frame(), Rights::READ)));
+            grants.extend(self.drivers.iter().map(|d| Grant::lend(d.cap(), Rights::READ)));
             let untyped = &info.untyped[..info.untyped_count as usize];
             let device = untyped.iter().enumerate().filter(|(_, d)| d.kind == KIND_DEVICE || d.kind == KIND_FIRMWARE);
             let before = grants.len();
             grants.extend(device.map(|(n, _)| Grant::give(sys::Cap(SLOT_FIRST_UNTYPED + n as u64))));
-            args[0] = self.drivers.is_some() as u64;
+            args[0] = self.drivers.len() as u64;
             args[1] = (grants.len() - before) as u64;
         }
         if s.seed {
@@ -1439,6 +1439,10 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         }
         _ => false,
     };
+    #[cfg(feature = "harness")]
+    let idle = |s: &Service| matches!(s.start, Start::Check(name) if !checks.contains(&name.as_bytes()));
+    #[cfg(not(feature = "harness"))]
+    let idle = |_: &Service| false;
     let running = services
         .iter()
         .map(|s| Running {
@@ -1452,7 +1456,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             hash: None,
             last_crash: None,
             actual_memory: 0,
-            files: s.files.iter().map(|f| file_frame(root.archive, s.name, f)).collect(),
+            files: s.files.iter().map(|f| if idle(s) { None } else { file_frame(root.archive, s.name, f) }).collect(),
             key: if !s.key {
                 None
             } else if has_secret {
@@ -1759,16 +1763,10 @@ fn spawn_bench(root: &Root) {
     for n in 0..SPAWNS + WARMUP {
         let id = 100;
         let start = clock.now();
-        let child = match spawn(
+        let child = match silica_proc::spawn_prepared(
             parent,
-            &Program {
-                args: [0, 1, 0, 0, 0, 0, 0, 0],
-                space_bits: 8,
-                aspace_bits: 15,
-                stack_bits: 14,
-                prepared: Some(&prepared),
-                ..Program::new(image, id)
-            },
+            &prepared,
+            &Program { args: [0, 1, 0, 0, 0, 0, 0, 0], space_bits: 8, aspace_bits: 15, stack_bits: 14, ..Program::new(image, id) },
         ) {
             Ok(c) => c,
             Err(e) => fail!("cannot start hello: {e:?}"),
@@ -1872,8 +1870,8 @@ fn service_key(secret: &[u8; 32], name: &str) -> silica_rt::mem::Memory {
     m
 }
 
-fn drivers_archive(archive: &'static [u8]) -> Option<silica_rt::mem::Memory> {
-    let list = ramdisk::find(archive, "drivers")?;
+fn drivers_archive(archive: &'static [u8]) -> Vec<Object> {
+    let Some(list) = ramdisk::find(archive, "drivers") else { return Vec::new() };
     let mut entries: Vec<(&str, &[u8])> = Vec::new();
     entries.push(("drivers", list));
     let text = core::str::from_utf8(list).unwrap_or("");
@@ -1886,13 +1884,10 @@ fn drivers_archive(archive: &'static [u8]) -> Option<silica_rt::mem::Memory> {
             entries.push((program, image));
         }
     }
-    match root::archive_of(&entries) {
-        Ok(m) => Some(m),
-        Err(why) => {
-            println!("ERROR: init: the device manager's drivers cannot be copied for it: {why}");
-            None
-        }
-    }
+    root::archive_of(&entries).unwrap_or_else(|why| {
+        println!("ERROR: init: the device manager's drivers cannot be copied for it: {why}");
+        Vec::new()
+    })
 }
 
 fn file_frame(archive: &'static [u8], service: &str, name: &str) -> Option<silica_rt::mem::Memory> {

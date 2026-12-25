@@ -5,7 +5,7 @@ use libsys::root::RootInfo;
 use libsys::{self as sys, Cap, Error, MsgInfo, ObjectType, Rights, Wait};
 use silica_formats::ramdisk;
 use silica_proc::root::{self, Root, finish};
-use silica_proc::{Child, FAULT_BADGE, Grant, Prepared, Program, report, spawn};
+use silica_proc::{Child, FAULT_BADGE, Grant, Prepared, Program, report, spawn, spawn_prepared};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{free_slot, release_slot};
 use silica_rt::mem::{self, Object};
@@ -428,18 +428,25 @@ impl Tests {
     }
 
     fn a_program_gets_what_its_objects_leave(&mut self) -> Outcome {
-        const BITS: u8 = 23;
+        self.uses_all_but_two_mib_of(8 << 20)
+    }
+
+    fn a_program_gets_memory_that_is_no_power_of_two(&mut self) -> Outcome {
+        self.uses_all_but_two_mib_of(14 << 20)
+    }
+
+    fn uses_all_but_two_mib_of(&mut self, bytes: u64) -> Outcome {
         let sched = self.time_on(0)?;
         self.next_id += 1;
         let id = self.next_id;
         let place = self.children.iter_mut().find(|c| c.is_none()).ok_or("a test starts too many programs")?;
         let prog = Program {
-            args: [BLOCKS, 16, 17, 6 << 20, 0, 0, 0, 0],
+            args: [BLOCKS, 16, 17, bytes - (2 << 20), 0, 0, 0, 0],
             sched: Some(sched),
-            mem_bits: BITS,
             stack_bits: 20,
             ..Program::new(self.stress, id)
         };
+        let prog = prog.memory(bytes).ok_or("no memory for the program")?;
         let child = spawn(&self.root.parent, &prog).map_err(|_| "the program did not start")?;
         *place = Some(child);
         match self.next_exit(60 * SECOND)? {
@@ -463,8 +470,8 @@ impl Tests {
         self.next_id += 1;
         let id = self.next_id;
         let args = [BLOCKS, 16, 16, 1 << 16, 0, 0, 0, 0];
-        let prog = Program { args, sched: Some(sched), prepared: Some(&shared), ..Program::new(&[], id) };
-        let child = spawn(&self.root.parent, &prog).map_err(|e| {
+        let prog = Program { args, sched: Some(sched), ..Program::new(&[], id) };
+        let child = spawn_prepared(&self.root.parent, &shared, &prog).map_err(|e| {
             println!("systest:   spawn failed: {e:?} ({} bytes free)", mem::available());
             "a large program was not started"
         })?;
@@ -612,7 +619,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     };
     let mut failed = false;
     type Test = fn(&mut Tests) -> Outcome;
-    let tests: [(&str, Test); 19] = [
+    let tests: [(&str, Test); 20] = [
         ("the_processors_instructions_are_in_use_and_right", |_| the_processors_instructions_are_in_use_and_right()),
         ("lent_memory_taken_back_any_number_of_times", Tests::lent_memory_taken_back_any_number_of_times),
         ("memory_freed_at_one_size_serves_another", Tests::heap_churn),
@@ -623,6 +630,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         ("failed_spawn_returns_grants", Tests::failed_spawn_returns_grants),
         ("a_program_starts_from_memory_in_pieces", Tests::a_program_starts_from_memory_in_pieces),
         ("a_program_gets_what_its_objects_leave", Tests::a_program_gets_what_its_objects_leave),
+        ("a_program_gets_memory_that_is_no_power_of_two", Tests::a_program_gets_memory_that_is_no_power_of_two),
         ("a_large_program_starts", Tests::a_large_program_starts),
         ("a_million_round_trips_on_one_processor", |t| t.round_trips(1, 1_000_000, |_| (1, 1))),
         ("a_million_round_trips_across_processors", |t| t.round_trips(1, 1_000_000, |_| (1, 2))),

@@ -252,6 +252,7 @@ impl From<Error> for SpawnError {
 pub struct Program<'a> {
     pub image: &'a [u8],
     pub mem_bits: u8,
+    pub mem_more: u64,
     pub id: u64,
     pub grants: &'a [Grant],
     pub args: [u64; 8],
@@ -269,8 +270,6 @@ pub struct Program<'a> {
     pub isolated: bool,
     pub says_serving: Option<(Cap, u64)>,
     pub stack_bits: u8,
-    pub prepared: Option<&'a Prepared>,
-    pub interp: Option<&'a [u8]>,
     pub more: bool,
     pub contiguous: bool,
 }
@@ -280,6 +279,7 @@ impl<'a> Program<'a> {
         Program {
             image,
             mem_bits: 22,
+            mem_more: 0,
             id,
             grants: &[],
             args: [0; 8],
@@ -297,11 +297,15 @@ impl<'a> Program<'a> {
             isolated: false,
             says_serving: None,
             stack_bits: STACK_BITS,
-            prepared: None,
-            interp: None,
             more: false,
             contiguous: false,
         }
+    }
+
+    pub fn memory(self, bytes: u64) -> Option<Self> {
+        let bits = bytes.checked_ilog2()?;
+        let least = 1 << bits.saturating_sub(3).max(PIECE_MIN_BITS.into());
+        Some(Program { mem_bits: bits as u8, mem_more: (bytes - (1 << bits)) / least * least, ..self })
     }
 }
 
@@ -367,18 +371,18 @@ fn page_tables(frames: impl Iterator<Item = (u64, u8)>) -> u64 {
     tables
 }
 
-fn aspace_bits(prog: &Program) -> Result<u8, SpawnError> {
+fn aspace_bits(from: &impl Image, prog: &Program) -> Result<u8, SpawnError> {
     let image = |tables: u64, (low, high): (u64, u64)| tables + (high.saturating_sub(low) >> 30) + 3;
     let whole = |bytes: &[u8]| -> Result<u64, SpawnError> {
         let CheckedImage { segments, span, .. } = check_image_elf(bytes)?;
         let frames = segments.iter().flat_map(|&(_, (start, end))| frames(start, end, false));
         Ok(image(page_tables(frames), span))
     };
-    let mut pages = 5 + match prog.prepared {
+    let mut pages = 5 + match from.prepared() {
         Some(prep) => image(prep.tables, prep.span),
         None => whole(prog.image)?,
     };
-    if let Some(interp) = prog.interp {
+    if let Some(interp) = from.interp() {
         pages += whole(interp)?;
     }
     Ok(prog.aspace_bits.max((pages << 12).next_power_of_two().trailing_zeros() as u8))
@@ -512,17 +516,61 @@ impl core::fmt::Debug for Prepared {
     }
 }
 
+trait Image {
+    fn prepared(&self) -> Option<&Prepared> {
+        None
+    }
+    fn interp(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
+struct Bytes;
+struct Ready<'a>(&'a Prepared);
+struct Linked<'a>(Option<&'a Prepared>, Option<&'a [u8]>);
+
+impl Image for Bytes {}
+
+impl Image for Ready<'_> {
+    fn prepared(&self) -> Option<&Prepared> {
+        Some(self.0)
+    }
+}
+
+impl Image for Linked<'_> {
+    fn prepared(&self) -> Option<&Prepared> {
+        self.0
+    }
+    fn interp(&self) -> Option<&[u8]> {
+        self.1
+    }
+}
+
 pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
-    let Program { image, mem_bits, .. } = *prog;
+    start(p, &Bytes, prog)
+}
+
+pub fn spawn_prepared(p: &Parent, image: &Prepared, prog: &Program) -> Result<Child, SpawnError> {
+    start(p, &Ready(image), prog)
+}
+
+pub fn spawn_linked(p: &Parent, image: Option<&Prepared>, interp: Option<&[u8]>, prog: &Program) -> Result<Child, SpawnError> {
+    start(p, &Linked(image, interp), prog)
+}
+
+fn start(p: &Parent, from: &impl Image, prog: &Program) -> Result<Child, SpawnError> {
+    let mem_bits = prog.mem_bits;
     if !(8..=20).contains(&prog.space_bits)
         || !(12..=23).contains(&prog.stack_bits)
         || !(13..=56).contains(&mem_bits)
         || (prog.more && mem_bits < 14)
+        || prog.mem_more.checked_shr(mem_bits.into()) != Some(0)
+        || !prog.mem_more.is_multiple_of(1 << PIECE_MIN_BITS)
         || prog.options.len() > silica_rt::OPTIONS_MAX
     {
         return Err(SpawnError::Kernel(Error::BadArg));
     }
-    let prog = &Program { aspace_bits: aspace_bits(prog)?, ..*prog };
+    let prog = &Program { aspace_bits: aspace_bits(from, prog)?, ..*prog };
     let mut got = [0u64; 6];
     for i in 0..got.len() {
         let Some(s) = free_slot() else {
@@ -532,15 +580,15 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
         got[i] = s;
     }
     let give_back = |slots: &[u64]| slots.iter().for_each(|s| release_slot(*s));
-    let blocks = objects_bits(p, prog).and_then(|ob| {
-        if prog.contiguous {
+    let blocks = objects_bits(p, from, prog).and_then(|ob| {
+        if prog.contiguous && prog.mem_more == 0 {
             match mem::alloc(mem_bits) {
                 Ok(root) => return Ok((mem_bits, (root, Vec::new()))),
                 Err(Error::NoMemory) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok((ob, budget(mem_bits, ob)?))
+        Ok((ob, budget(mem_bits, prog.mem_more, ob)?))
     });
     let (objects_bits, (objects, pieces)) = match blocks {
         Ok(blocks) => blocks,
@@ -559,7 +607,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
         aspace: Cap(got[2]),
         zero_pages: Vec::new(),
     };
-    let result = match build(p, &child, [Cap(got[3]), Cap(got[4]), Cap(got[5])], image, prog) {
+    let result = match build(p, &child, [Cap(got[3]), Cap(got[4]), Cap(got[5])], from, prog) {
         Ok(()) => Ok(child),
         Err(e) => {
             #[allow(unsafe_code)]
@@ -577,16 +625,16 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
 const MAX_PIECES: usize = 16;
 const PIECE_MIN_BITS: u8 = 16;
 
-fn objects_bits(p: &Parent, prog: &Program) -> Result<u8, SpawnError> {
+fn objects_bits(p: &Parent, from: &impl Image, prog: &Program) -> Result<u8, SpawnError> {
     let size = |ty: ObjectType, bits: u8| ty.storage_bits(bits.into()).map(|b| 1u64 << b).map_err(SpawnError::Kernel);
-    let mut image: u64 = match prog.prepared {
+    let mut image: u64 = match from.prepared() {
         Some(prep) => prep.writable.iter().map(|w| 1u64 << w.bits).sum(),
         None => {
             let checked = check_image_elf(prog.image)?;
             checked.segments.iter().map(|(_, (start, end))| end - start).sum()
         }
     };
-    if let Some(interp) = prog.interp {
+    if let Some(interp) = from.interp() {
         let checked = check_image_elf(interp)?;
         image += checked.segments.iter().map(|(_, (start, end))| end - start).sum::<u64>();
     }
@@ -607,7 +655,11 @@ fn objects_block(need: u8, mem_bits: u8) -> u8 {
     need.max(least).clamp(12, mem_bits.saturating_sub(1).max(12))
 }
 
-fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
+fn sizes(bits: u8, more: u64, objects: u8) -> impl Iterator<Item = u8> {
+    (0..bits).rev().flat_map(move |k| [k >= objects, more & 1 << k != 0].into_iter().filter(|given| *given).map(move |_| k))
+}
+
+fn budget(bits: u8, more: u64, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     fn gather(k: u8, pieces: &mut Vec<(Cap, u8)>) -> bool {
         if pieces.len() == MAX_PIECES {
             return false;
@@ -623,7 +675,7 @@ fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     }
     let block = mem::alloc(objects)?;
     let mut pieces = Vec::with_capacity(MAX_PIECES);
-    if (objects..bits).rev().all(|k| gather(k, &mut pieces)) {
+    if sizes(bits, more, objects).all(|k| gather(k, &mut pieces)) {
         return Ok((block, pieces));
     }
     #[allow(unsafe_code)]
@@ -660,8 +712,16 @@ unsafe fn give_back_budget(objects: Cap, objects_bits: u8, pieces: &[(Cap, u8)])
     }
 }
 
-fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: &Program) -> Result<(), SpawnError> {
-    let Program { mem_bits, id, grants, args, space_bits, aspace_bits, isolated, stack_bits, prepared, .. } = *prog;
+fn largest_first<'a>(segments: &'a [(Segment<'a>, (u64, u64))]) -> impl Iterator<Item = (u8, u64, &'a Segment<'a>)> {
+    (12..=CHUNK_BITS).rev().flat_map(move |size| {
+        let of =
+            move |(seg, (start, end)): &'a (Segment<'a>, (u64, u64))| frames(*start, *end, false).map(move |(at, bits)| (bits, at, seg));
+        segments.iter().flat_map(of).filter(move |&(bits, _, _)| bits == size)
+    })
+}
+
+fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], from: &impl Image, prog: &Program) -> Result<(), SpawnError> {
+    let Program { mem_bits, id, grants, args, space_bits, aspace_bits, isolated, stack_bits, .. } = *prog;
     let granted = grants.len() as u64 + prog.more as u64;
     let first_image_slot = (slots::FIRST_GRANT + granted).max(FIRST_IMAGE_SLOT);
     if grants.len() > MAX_GRANTS || first_image_slot >= 1 << space_bits {
@@ -729,6 +789,35 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             Ok(())
         };
 
+    let load = |segments: &[(Segment, (u64, u64))], bias: u64| -> Result<(), SpawnError> {
+        for (bits, at, seg) in largest_first(segments) {
+            let rights = Rights(
+                Rights::READ.0
+                    | if seg.flags & PF_W != 0 { Rights::WRITE.0 } else { 0 }
+                    | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
+            );
+            let vaddr = at.checked_add(bias).ok_or(SpawnError::Segment)? as usize;
+            let size = 1u64 << bits;
+            let from = at.max(seg.vaddr);
+            let off = (from - seg.vaddr) as usize;
+            if off < seg.data.len() {
+                let n = (seg.data.len() - off).min((at + size - from) as usize);
+                place(
+                    bits,
+                    vaddr,
+                    rights,
+                    None,
+                    Some(&mut |mapped| {
+                        copy(&seg.data[off..off + n], mapped + (from - at) as usize);
+                    }),
+                )?;
+            } else {
+                place(bits, vaddr, rights, None, None)?;
+            }
+        }
+        Ok(())
+    };
+
     fn pick_aslr_bias(span_lo: u64, span_hi: u64, region_lo: u64, region_hi: u64) -> Result<u64, SpawnError> {
         let span = span_hi.checked_sub(span_lo).ok_or(SpawnError::Segment)?;
         let avail = region_hi.checked_sub(region_lo).and_then(|a| a.checked_sub(span)).ok_or(SpawnError::Segment)?;
@@ -746,7 +835,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     const INTERP_REGION_LO: u64 = 0x0000_7E00_0000_0000;
     const INTERP_REGION_HI: u64 = 0x0000_7EE0_0000_0000;
 
-    let (main_entry, main_phdr, main_phent, main_phnum, has_interp) = if let Some(prep) = prepared {
+    let (main_entry, main_phdr, main_phent, main_phnum, has_interp) = if let Some(prep) = from.prepared() {
         let bias = if prep.pie { pick_aslr_bias(prep.span.0, prep.span.1, PIE_REGION_LO, PIE_REGION_HI)? } else { 0 };
         for sf in &prep.shared {
             let to = next_slot.replace(next_slot.get() + 1);
@@ -790,48 +879,17 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         let ent = prep.entry.checked_add(bias).ok_or(SpawnError::Segment)?;
         (ent, phdr, prep.phent, prep.phnum, prep.has_interp)
     } else {
-        let CheckedImage { elf, segments, span } = check_image_elf(image)?;
+        let CheckedImage { elf, segments, span } = check_image_elf(prog.image)?;
         let bias = if elf.pie { pick_aslr_bias(span.0, span.1, PIE_REGION_LO, PIE_REGION_HI)? } else { 0 };
         let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
-        let mut frames: Vec<_> = segments
-            .iter()
-            .enumerate()
-            .flat_map(|(i, &(_, (start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
-            .collect();
-        frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
-        for (bits, at, i) in frames {
-            let seg = &segments[i].0;
-            let rights = Rights(
-                Rights::READ.0
-                    | if seg.flags & PF_W != 0 { Rights::WRITE.0 } else { 0 }
-                    | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
-            );
-            let vaddr = at.checked_add(bias).ok_or(SpawnError::Segment)? as usize;
-            let size = 1u64 << bits;
-            let from = at.max(seg.vaddr);
-            let off = (from - seg.vaddr) as usize;
-            if off < seg.data.len() {
-                let n = (seg.data.len() - off).min((at + size - from) as usize);
-                place(
-                    bits,
-                    vaddr,
-                    rights,
-                    None,
-                    Some(&mut |mapped| {
-                        copy(&seg.data[off..off + n], mapped + (from - at) as usize);
-                    }),
-                )?;
-            } else {
-                place(bits, vaddr, rights, None, None)?;
-            }
-        }
+        load(&segments, bias)?;
         let phdr = elf.phdr_vaddr().map_or(0, |v| v.wrapping_add(bias));
         let ent = elf.entry.checked_add(bias).ok_or(SpawnError::Segment)?;
         (ent, phdr, elf.phent() as u64, elf.phnum() as u64, has_interp)
     };
 
     let (entry, interp_base) = if has_interp {
-        let Some(interp_bytes) = prog.interp else {
+        let Some(interp_bytes) = from.interp() else {
             return Err(SpawnError::Image(ElfError::BadSegment));
         };
         let CheckedImage { elf: interp_elf, segments, span: interp_span } = check_image_elf(interp_bytes)?;
@@ -839,38 +897,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             return Err(SpawnError::Image(ElfError::BadSegment));
         }
         let ibias = pick_aslr_bias(interp_span.0, interp_span.1, INTERP_REGION_LO, INTERP_REGION_HI)?;
-        let mut frames: Vec<_> = segments
-            .iter()
-            .enumerate()
-            .flat_map(|(i, &(_, (start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
-            .collect();
-        frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
-        for (bits, at, i) in frames {
-            let seg = &segments[i].0;
-            let rights = Rights(
-                Rights::READ.0
-                    | if seg.flags & PF_W != 0 { Rights::WRITE.0 } else { 0 }
-                    | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
-            );
-            let vaddr = at.checked_add(ibias).ok_or(SpawnError::Segment)? as usize;
-            let size = 1u64 << bits;
-            let from = at.max(seg.vaddr);
-            let off = (from - seg.vaddr) as usize;
-            if off < seg.data.len() {
-                let n = (seg.data.len() - off).min((at + size - from) as usize);
-                place(
-                    bits,
-                    vaddr,
-                    rights,
-                    None,
-                    Some(&mut |mapped| {
-                        copy(&seg.data[off..off + n], mapped + (from - at) as usize);
-                    }),
-                )?;
-            } else {
-                place(bits, vaddr, rights, None, None)?;
-            }
-        }
+        load(&segments, ibias)?;
         let ientry = interp_elf.entry.checked_add(ibias).ok_or(SpawnError::Segment)? as usize;
         (ientry, ibias)
     } else {
@@ -1228,7 +1255,9 @@ mod tests {
             }
         }
         let rx = PF_R | PF_X;
-        let bits = |size: u64, asked: u8| aspace_bits(&Program { aspace_bits: asked, ..Program::new(&image(&[(0x41_4000, size, rx)]), 1) });
+        let bits = |size: u64, asked: u8| {
+            aspace_bits(&Bytes, &Program { aspace_bits: asked, ..Program::new(&image(&[(0x41_4000, size, rx)]), 1) })
+        };
         assert_eq!(bits(8 << 20, 16), Ok(16), "a small program has what it asked for");
         assert_eq!(bits(40 << 20, 16), Ok(17));
         assert_eq!(bits(40 << 20, 20), Ok(20));
@@ -1258,6 +1287,30 @@ mod tests {
     }
 
     #[test]
+    fn frames_are_placed_from_the_largest_to_the_smallest_and_as_the_image_lists_them() {
+        let seg = |vaddr| Segment { vaddr, memsz: 0, flags: 0, data: &[] };
+        let segments = [(0x41_4000, 0x40_9000), (0xc0_0000, 0x3000), (0x100_0000, 0x20_1000)].map(|(at, len)| (seg(at), (at, at + len)));
+        let all = segments.iter().flat_map(|(s, (start, end))| frames(*start, *end, false).map(|(at, bits)| (bits, at, s.vaddr)));
+        let mut sorted: Vec<_> = all.collect();
+        sorted.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
+        assert!(sorted.len() > 8);
+        assert_eq!(largest_first(&segments).map(|(bits, at, s)| (bits, at, s.vaddr)).collect::<Vec<_>>(), sorted);
+    }
+
+    #[test]
+    fn a_program_is_given_the_memory_asked_for_to_an_eighth() {
+        for (bytes, given) in [(3 << 30, 3 << 30), ((3 << 30) - 1, 11 << 28), (1 << 22, 1 << 22), ((1 << 17) - 1, 1 << 16)] {
+            let prog = Program::new(&[], 1).memory(bytes).unwrap();
+            assert_eq!((1 << prog.mem_bits) + prog.mem_more, given);
+            let objects = objects_block(12, prog.mem_bits);
+            let pieces: Vec<u8> = sizes(prog.mem_bits, prog.mem_more, objects).collect();
+            assert!(pieces.is_sorted_by(|a, b| a >= b) && pieces.len() < MAX_PIECES, "{pieces:?}");
+            assert_eq!(pieces.iter().map(|k| 1u64 << k).sum::<u64>() + (1 << objects), given);
+        }
+        assert!(Program::new(&[], 1).memory(0).is_none());
+    }
+
+    #[test]
     fn carve_places_an_object_at_the_mark_rounded_to_its_size() {
         assert_eq!(carve(0, 12), 4096);
         assert_eq!(carve(4096, 13), 16384);
@@ -1282,6 +1335,10 @@ mod tests {
             let mut prog = Program::new(&[], 1);
             prog.mem_bits = bits;
             assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "mem_bits={bits}");
+        }
+        for more in [1 << 12, 1 << 22, 1 << 63] {
+            let prog = Program { mem_more: more, ..Program::new(&[], 1) };
+            assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "mem_more={more}");
         }
         let mut prog = Program::new(&[], 1);
         prog.mem_bits = 13;

@@ -996,6 +996,19 @@ caps = ["ui", "downloads:rw", "system:pressure", "power:observe", "power:wakeloc
     }
 
     #[test]
+    fn every_app_of_the_desktop_can_be_lent_memory() {
+        for (name, toml) in [
+            ("files", include_str!("../../../desktop/apps/files/silica-app.toml")),
+            ("settings", include_str!("../../../desktop/apps/settings/silica-app.toml")),
+            ("terminal", include_str!("../../../desktop/apps/terminal/silica-app.toml")),
+            ("text", include_str!("../../../desktop/apps/text/silica-app.toml")),
+        ] {
+            let app = AppManifest::parse_with_policy(toml, true).expect(name);
+            assert!(app.has_cap(&AppCap::Pressure), "{name} stops at {} MiB", (1u64 << app.memory_bits) >> 20);
+        }
+    }
+
+    #[test]
     fn minimal_manifest_uses_safe_defaults() {
         let minimal = "id = \"hello\"\nname = \"Hello\"\nversion = \"1.0\"\nbin = \"hello\"\n";
         let m = AppManifest::parse(minimal).expect("minimal manifest");

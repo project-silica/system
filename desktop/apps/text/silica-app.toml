@@ -9,4 +9,4 @@ handles = ["text/*"]
 single_instance = true
 default_size = [720, 500]
 memory_bits = 24
-caps = ["ui", "picker"]
+caps = ["ui", "system:pressure", "picker"]

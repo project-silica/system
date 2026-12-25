@@ -1510,19 +1510,12 @@ fn map_archive(frames: u64) -> Result<&'static [u8], &'static str> {
         println!("devmgr: lent no drivers' archive: no driver is started");
         return Ok(&[]);
     }
-    if frames != 1 {
-        return Err("not lent the drivers' archive");
-    }
-    let frame = granted(GRANT_FIRST_RAMDISK);
-    let bits = match sys::inspect_slot(slots::SPACE, frame.0) {
-        Ok(Some(s)) if s.ty == ObjectType::Frame => s.bits,
-        _ => return Err("not lent the drivers' archive"),
-    };
-    let at = mem::map(frame, bits, Rights::READ).map_err(|_| "cannot map the drivers' archive")?;
+    let frames = (0..frames).map(|i| granted(GRANT_FIRST_RAMDISK + i));
+    let (at, len) = mem::map_in_a_row(frames, Rights::READ).map_err(|_| "cannot map the drivers' archive")?;
     #[allow(unsafe_code)]
-    let whole = unsafe { core::slice::from_raw_parts(at as *const u8, 1usize << bits) };
+    let whole = unsafe { core::slice::from_raw_parts(at as *const u8, len) };
     let len = whole.get(16..24).map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]))) as usize;
-    let archive = whole.get(..len).ok_or("the drivers' archive is longer than its frame")?;
+    let archive = whole.get(..len).ok_or("the drivers' archive is longer than its frames")?;
     ramdisk::check(archive, ramdisk::crc32c_update).map_err(|e| {
         println!("devmgr: the drivers' archive is refused: {e}");
         "the drivers' archive is not one"

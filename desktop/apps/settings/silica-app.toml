@@ -8,4 +8,4 @@ categories = ["System"]
 single_instance = true
 default_size = [880, 580]
 memory_bits = 24
-caps = ["ui", "device:list", "audio:control", "net:control", "system:observe", "slots:read", "session:control"]
+caps = ["ui", "system:pressure", "device:list", "audio:control", "net:control", "system:observe", "slots:read", "session:control"]

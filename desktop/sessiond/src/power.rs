@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 use silica_protocols::power::manager::{Error, PowerSource, PowerStatus, WakeKind};
 
 const UNKNOWN_CHARGE: u8 = 255;
+const UNKNOWN_TEMPERATURE: i32 = i32::MIN;
 
 pub const MAX_WATCHERS: usize = 32;
 pub const MAX_WAKELOCKS: usize = 64;
@@ -43,7 +44,7 @@ impl<N, H> PowerLedger<N, H> {
             source: PowerSource::Unspecified,
             battery_pct: UNKNOWN_CHARGE,
             charging: false,
-            thermal_mc: 0,
+            thermal_mc: UNKNOWN_TEMPERATURE,
             active_wakelocks,
             display_wakelocks,
         }
@@ -149,6 +150,15 @@ mod tests {
         let mut rc = CapList::new();
         let rn = power_proto::dispatch_scoped(&mut srv, Caller(power_proto::scope::OBSERVE), &req[..n], caps, &mut rep, &mut rc);
         assert_eq!(Header::decode(&rep[..rn]).unwrap().status, Status::PermissionDenied);
+    }
+
+    #[test]
+    fn what_no_device_reports_is_not_given_as_a_reading() {
+        let mut ledger: PowerLedger<(), MockHolder> = PowerLedger::new();
+        let status = ledger.status(MockHolder::alive);
+        assert_eq!(status.source, PowerSource::Unspecified);
+        assert!(status.battery_pct > 100, "a charge of {}% was made up", status.battery_pct);
+        assert!(status.thermal_mc < -273_150, "a temperature of {} m°C was made up", status.thermal_mc);
     }
 
     #[test]
