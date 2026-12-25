@@ -28,7 +28,7 @@
 //! clock judges it; a system that never comes up is the watchdog's to reset.
 //!
 //! The boot command line is not a service's to read on a machine's image
-//! (spec/ARCHITECTURE.md, invariant 10): nothing signs it, and whoever last
+//! (spec/SPEC.md section 1, invariant 10): nothing signs it, and whoever last
 //! wrote the boot volume wrote it. So only a test image's init gives a
 //! service the line's `<service>.<word>` words as its options and obeys
 //! `off=` (a comma list of boot services kept from starting, as if
@@ -600,9 +600,10 @@ impl Manager {
                 mem_bits = mem_bits.max(bits.min(36));
             }
         } else if s.provides == Some("silica.fs.Directory") {
-            // Elastic fsd page/tree cache sizing (M5-09): scale proportionally to
-            // host RAM (up to 1/16th of available memory, clamped to [s.memory, 28]
-            // i.e. 16 MiB..256 MiB) when enough RAM remains for boot/desktop peers.
+            // What the machine keeps of its files in memory: an eighth of what
+            // is free, 16 MiB to 4 GiB, when the services still to start leave
+            // room for it. Half of it is what programs map (compilers and
+            // their libraries), which each would otherwise have a copy of.
             let avail = silica_rt::mem::available();
             let remaining_need: u64 = self
                 .services
@@ -617,10 +618,10 @@ impl Manager {
                 .map(|(_, other)| 1u64.checked_shl(u32::from(other.memory)).unwrap_or(0))
                 .fold(0u64, u64::saturating_add);
             if avail > remaining_need.saturating_add(64u64 << 20) {
-                let share = avail / 16;
+                let share = avail / 8;
                 if share > 0 {
                     let bits = (63 - share.leading_zeros()) as u8;
-                    mem_bits = mem_bits.max(bits.min(28));
+                    mem_bits = mem_bits.max(bits.min(32));
                 }
             }
         }
@@ -1984,8 +1985,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             })
         })
         .collect();
-    // Where each service runs (its declaration's `cpu=`, or co-located by
-    // data-plane chain and spread across LLC/NUMA/P-core topology).
+    // Where each service runs (its declaration's `cpu=`).
     let cpus = (root.parent.cpus as usize).min(info.cpu_llc.len());
     let placed = place(&services, info, cpus);
     // Multi-CPU fair mask for `sessiond` and its isolated per-app contexts:
@@ -2002,7 +2002,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         .map(|(s, &cpu)| {
             let g = Object::new(ObjectType::SchedContext, 0).unwrap_or_else(|_| fail!("no memory for {}'s scheduling context", s.name));
             let sched_auth = sys::Cap(libsys::root::SLOT_SCHED);
-            let configured = if s.provides == Some("silica.session.Manager") {
+            let configured = if s.cpu == Cpu::All {
                 sys::sched_fair_mask(g.cap(), libsys::SCHED_DEFAULT_WEIGHT, app_cpu_mask, sched_auth)
             } else if cpus >= 3 && s.name == "audiod" {
                 sys::sched_deadline(g.cap(), 1_000_000, 5_000_000, cpu, sched_auth)
@@ -2495,22 +2495,24 @@ impl core::fmt::Display for Hex<'_> {
 }
 
 /// The processor each of `services` runs on (`cpu=`, manifest.rs;
-/// `silica_proc::place_by_topology`), co-locating tightly coupled data-plane
-/// chains onto shared LLC domains and preferring P-cores.
+/// `silica_proc::place`); a driver and the services its data passes through
+/// share a cache.
 fn place(services: &[Service], info: &RootInfo, cpus: usize) -> Vec<usize> {
     let wanted: Vec<silica_proc::Placement> = services
         .iter()
         .map(|s| match s.cpu {
             Cpu::Fixed(n) => silica_proc::Placement::Fixed(n),
-            Cpu::Any => match s.name {
-                "virtio-net" | "e1000e" | "i225" | "netd" => silica_proc::Placement::CoLocate(1),
-                "nvme" | "virtio-blk" | "ahci" | "partitions" | "fsd" => silica_proc::Placement::CoLocate(2),
-                "virtio-gpu" | "compositor" => silica_proc::Placement::CoLocate(3),
-                _ => silica_proc::Placement::Any,
-            },
+            Cpu::Any | Cpu::All => silica_proc::Placement::Any,
         })
         .collect();
-    let placed = silica_proc::place_by_topology(&wanted, &info.cpu_llc[..cpus], &info.cpu_numa[..cpus], &info.cpu_kind[..cpus]);
+    let processors = silica_proc::Processors {
+        count: cpus,
+        cache: &info.cpu_llc[..cpus],
+        sibling: &info.cpu_smt_sibling[..cpus],
+        node: &info.cpu_numa[..cpus],
+        kind: &info.cpu_kind[..cpus],
+    };
+    let placed = silica_proc::place(&wanted, &processors);
     for (s, (_, missing)) in services.iter().zip(&placed) {
         if *missing {
             println!("init: {} is declared for a processor this machine does not have ({cpus}); it runs on processor 0", s.name);

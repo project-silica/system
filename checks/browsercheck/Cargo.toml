@@ -12,6 +12,7 @@ needs = [
     "silica.fs.Directory:read+write+create+delete",
     "silica.net.Tcp:connect+udp+loopback-listen",
     "silica.session.Manager:observe+control",
+    "silica.pkg.Store:read",
 ]
 memory = 25
 start = "check:browser"

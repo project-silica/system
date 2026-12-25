@@ -1,5 +1,5 @@
 //! The network path under load while its driver is restarted (the M3 exit
-//! test's recovery item for networking, `spec/MILESTONES.md`).
+//! test's recovery item for networking, `spec/SPEC.md` section 7).
 //!
 //! On QEMU's user-mode network, it pings the gateway with [`DEPTH`] echo
 //! requests in flight for [`RUN_NS`], answering each reply with the next

@@ -268,7 +268,7 @@ mod ffi {
             label_out: *mut u64,
             words_out: *mut u64,
         ) -> i32;
-        pub fn __silica_sys_native_proc_prepare(image_ptr: *const u8, image_len: usize) -> u64;
+        pub fn __silica_sys_native_proc_load(image_ptr: *const u8, image_len: usize, prepared_out: *mut u64) -> i32;
         pub fn __silica_sys_native_proc_prepare_free(prep_handle: u64) -> i32;
         pub fn __silica_sys_native_proc_spawn_ex(spec_ptr: *const NativeSpawnEx, child_out: *mut u64) -> i32;
         pub fn __silica_sys_native_proc_destroy(child_handle: u64) -> i32;
@@ -1236,9 +1236,10 @@ impl PreparedImage {
     pub fn new(image: &[u8]) -> Option<Self> {
         #[cfg(target_os = "silica")]
         {
-            // SAFETY: `image` slice is live for the call.
-            let id = unsafe { ffi::__silica_sys_native_proc_prepare(image.as_ptr(), image.len()) };
-            (id != 0).then_some(Self { id })
+            let mut id = 0;
+            // SAFETY: `image` and the place for the handle are live for the call.
+            let loaded = unsafe { ffi::__silica_sys_native_proc_load(image.as_ptr(), image.len(), &mut id) };
+            (loaded == 0).then_some(Self { id })
         }
         #[cfg(not(target_os = "silica"))]
         {

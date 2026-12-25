@@ -52,6 +52,10 @@ pub const O_TRUNC: i32 = 0o1000;
 pub const O_APPEND: i32 = 0o2000;
 pub const O_DIRECTORY: i32 = 0o200000;
 
+const SEEK_SET: i32 = 0;
+const SEEK_CUR: i32 = 1;
+const SEEK_END: i32 = 2;
+
 pub enum Obj {
     /// Standard input: nothing to read.
     Empty,
@@ -74,8 +78,6 @@ pub enum Obj {
         next: usize,
         pending: VecDeque<Entry>,
     },
-    /// A TCP socket (`net`).
-    Socket(crate::net::Socket),
     /// Read end of an in-process byte pipe (`pipe`).
     PipeRead(ReadEnd),
     /// Write end of an in-process byte pipe (`pipe`).
@@ -132,18 +134,6 @@ pub fn add(obj: Obj) -> i32 {
     fds.len() as i32 - 1
 }
 
-/// Another number for descriptor `fd`.
-pub fn dup(fd: i32) -> Result<i32, i32> {
-    let f = get(fd)?;
-    let mut fds = FDS.lock();
-    if let Some(i) = fds.iter().position(Option::is_none) {
-        fds[i] = Some(f);
-        return Ok(i as i32);
-    }
-    fds.push(Some(f));
-    Ok(fds.len() as i32 - 1)
-}
-
 pub fn close(fd: i32) -> Result<(), i32> {
     let taken = {
         let mut fds = FDS.lock();
@@ -186,9 +176,8 @@ pub fn read_file(f: &mut File, pos: &mut u64, bulk: &mut Option<Memory>, out: &m
             if bulk.is_none() {
                 *bulk = Memory::new(BULK_BITS).ok();
             }
-            if let Some(mem) = bulk.as_ref()
-                && let Some(frame) = lend_cap(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0))
-            {
+            if let Some(mem) = bulk.as_ref() {
+                let frame = Handle::mint(mem.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0);
                 let n = rem.min(mem.len());
                 let got = (f.read_frame(*pos, frame, 0, n as u32).map_err(file_error)?.read as usize).min(n);
                 if got == 0 {
@@ -236,9 +225,8 @@ pub fn write_file(f: &mut File, pos: &mut u64, append: bool, bulk: &mut Option<M
             if bulk.is_none() {
                 *bulk = Memory::new(BULK_BITS).ok();
             }
-            if let Some(mem) = bulk.as_ref()
-                && let Some(frame) = lend_cap(mem.frame(), Rights::READ)
-            {
+            if let Some(mem) = bulk.as_ref() {
+                let frame = Handle::mint(mem.frame(), Rights::READ, 0);
                 let n = rem.min(mem.len());
                 mem.shared().write_bytes(0, &bytes[done..done + n]);
                 let w = (f.write_frame(*pos, frame, 0, n as u32).map_err(file_error)?.written as usize).min(n);
@@ -261,6 +249,75 @@ pub fn write_file(f: &mut File, pos: &mut u64, append: bool, bulk: &mut Option<M
     Ok(done)
 }
 
+fn write_log(bytes: &[u8]) {
+    if !silica_rt::log::write(bytes) {
+        let text = String::from_utf8_lossy(bytes);
+        let _ = core::fmt::Write::write_str(&mut silica_rt::Debug, &text);
+    }
+}
+
+/// Read from descriptor `fd`.
+pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
+    let f = get(fd)?;
+    let mut o = f.lock();
+    match &mut *o {
+        Obj::PipeRead(p) => {
+            // A pipe waits for its other end, so not under the lock.
+            let p = p.pipe();
+            drop(o);
+            p.read(out)
+        }
+        Obj::PipeWrite(_) => Err(EBADF),
+        Obj::Empty | Obj::Log => Ok(0),
+        Obj::File { f, pos, bulk, .. } => read_file(f, pos, bulk, out),
+        Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
+    }
+}
+
+/// Write to descriptor `fd`.
+pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
+    let f = get(fd)?;
+    let mut o = f.lock();
+    match &mut *o {
+        Obj::PipeWrite(p) => {
+            let p = p.pipe();
+            drop(o);
+            p.write(bytes)
+        }
+        Obj::PipeRead(_) | Obj::Empty => Err(EBADF),
+        Obj::Log => {
+            write_log(bytes);
+            Ok(bytes.len())
+        }
+        Obj::File { f, pos, append, bulk } => write_file(f, pos, *append, bulk, bytes),
+        Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
+    }
+}
+
+/// Move file `fd`'s position: where it is now.
+pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<i64, i32> {
+    let f = get(fd)?;
+    let mut o = f.lock();
+    let Obj::File { f, pos, .. } = &mut *o else { return Err(ESPIPE) };
+    let from = match whence {
+        SEEK_SET => 0,
+        SEEK_CUR => *pos as i64,
+        SEEK_END => stat_file(f)?.size as i64,
+        _ => return Err(EINVAL),
+    };
+    let at = from.checked_add(offset).filter(|a| *a >= 0).ok_or(EINVAL)?;
+    *pos = at as u64;
+    Ok(at)
+}
+
+/// Make what was written to file `fd` durable.
+pub fn sync(fd: i32) -> Result<(), i32> {
+    match &mut *get(fd)?.lock() {
+        Obj::File { f, .. } => f.sync().map(drop).map_err(file_error),
+        _ => Ok(()),
+    }
+}
+
 /// Resize an open file descriptor via `silica.fs.File::truncate`.
 pub fn truncate(fd: i32, size: u64) -> Result<(), i32> {
     let f = get(fd)?;
@@ -268,7 +325,7 @@ pub fn truncate(fd: i32, size: u64) -> Result<(), i32> {
     match &mut *o {
         Obj::File { f, .. } => f.truncate(size).map(drop).map_err(file_error),
         Obj::Dir { .. } | Obj::Names { .. } => Err(EISDIR),
-        Obj::Empty | Obj::Log | Obj::Socket(_) | Obj::PipeRead(_) | Obj::PipeWrite(_) => Err(EINVAL),
+        Obj::Empty | Obj::Log | Obj::PipeRead(_) | Obj::PipeWrite(_) => Err(EINVAL),
     }
 }
 
@@ -479,7 +536,7 @@ pub fn open(path: &[u8], flags: i32) -> Result<i32, i32> {
         return Ok(add(Base::Opened(h).into_obj()));
     }
     // Writing asks for reading too, which the directory gives where it
-    // can: `fstat` and appending need the size, as on every system.
+    // can: seeking from the end and appending need the size.
     let rights = if acc == O_RDONLY { READ } else { READ | WRITE };
     let opened = if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         d.create_file(&name).map(|r| r.file)
@@ -537,7 +594,7 @@ pub fn stat_file(f: &mut File) -> Result<Info, i32> {
     Ok(Info { id: s.id, dir: false, size: s.size, modified_ns: s.modified_ns })
 }
 
-/// `mkdir`, `unlink` and `rmdir`: what to do with the last name.
+/// What to do with a path's last name.
 pub enum Change {
     MakeDir,
     Remove,
@@ -553,7 +610,7 @@ pub fn change(path: &[u8], what: Change) -> Result<(), i32> {
     }
 }
 
-/// One directory entry, for `getdents64`.
+/// One directory entry.
 pub struct Entry {
     pub name: String,
     pub id: u64,

@@ -1,4 +1,4 @@
-//! TCP for programs (`silica.net.Tcp`, spec/ARCHITECTURE.md section 9).
+//! TCP for programs (`silica.net.Tcp`, spec/SPEC.md section 5.3).
 //!
 //! Each connection is a `silica_inet::tcp_conn::Connection` with buffers of
 //! the stack's own, and, once a program has it, two byte streams in a block

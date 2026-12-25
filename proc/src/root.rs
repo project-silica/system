@@ -98,7 +98,6 @@ pub fn start(info: &'static RootInfo, secret: [u64; 4]) -> Result<Root, &'static
     sys::retype(page, ObjectType::Endpoint, 0, space, exit, 1).map_err(|_| "cannot create the exit endpoint")?;
     let parent = Parent {
         space,
-        aspace,
         scratch: SCRATCH_VADDR,
         exit: Cap(exit),
         fault: Cap::NONE,

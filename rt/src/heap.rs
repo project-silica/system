@@ -23,7 +23,15 @@
 //!   than it asked for (one frame rounded up to a power of two held up to
 //!   twice as much). Where the program's memory has no block of such a size
 //!   left, smaller ones take its place. So are those that no chunk can be
-//!   made for.
+//!   made for. One that is grown (`Core::grow`) gets address space for
+//!   several times its size, and frames for what is added next to those it
+//!   has: a vector that doubles is copied once, not every time.
+//!
+//! A frame costs a new one's zeroing and every processor's forgetting of the
+//! old, so the last large requests freed stay mapped for the next, up to an
+//! eighth of what the heap holds (`Core::keep`). They are not in anybody's
+//! way: all of them go back before any request of the program's, to the heap
+//! or for a kernel object, is refused for want of memory (`Core::trim`).
 //!
 //! So memory freed at one size serves any other: what the heap holds is
 //! its peak of small and medium memory taken together, not the sum of each
@@ -46,10 +54,16 @@
 //! an error and its infallible ones into a panic that names the request.
 #![allow(unsafe_code)]
 
+mod cache;
+
+pub use cache::Cache;
+
 use crate::lock::Lock;
+use cache::{CACHED, Stock};
 use core::alloc::{GlobalAlloc, Layout};
 use core::mem::MaybeUninit;
 use core::ptr::null_mut;
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 const UNIT_BITS: u32 = 16;
 const UNIT: usize = 1 << UNIT_BITS;
@@ -71,7 +85,17 @@ const MAX_BITS: u8 = 30;
 const WINDOW_BITS: u8 = 36;
 /// Bytes of a unit's record, and records a record page holds.
 const RECORD: usize = 64;
+/// Its last byte is no part of the [`Record`]: 1 and the class of a unit in
+/// pieces, 0 of any other. It stays while one of them is in use, so whoever
+/// has one can read it without the heap's lock ([`class_of`]).
+const TAG_AT: usize = RECORD - 1;
 const PER_PAGE: usize = UNIT / RECORD;
+/// Units of freed large requests kept for the next, whatever the heap holds.
+const KEEP: u32 = (2 << 20) >> UNIT_BITS;
+/// How many of them at most: they are looked through one by one.
+const KEEP_COUNT: u32 = 16;
+/// Address space for a large request that is grown, in bits above its size.
+const ROOM: u8 = 3;
 /// Record pages a window can need (one bit each).
 const PAGE_WORDS: usize = (1 << (WINDOW_BITS as u32 - UNIT_BITS)) / PER_PAGE / 64;
 
@@ -93,6 +117,8 @@ enum Kind {
     /// first unit of each frame holding its `frame`, in a range of the window
     /// of `2^order` bytes.
     Large,
+    /// A `Large` request that was freed, its frames kept for the next.
+    Kept,
     /// The start of a range of the window, free to map frames in again
     /// (`order` holds its size in bits).
     Range,
@@ -130,6 +156,9 @@ pub(crate) trait Source {
     fn window(&mut self, bits: u8) -> Option<usize>;
     /// Bytes it can still give, in blocks of any size.
     fn available(&self) -> u64;
+    /// The heap now keeps `bytes` of what it freed, which are as good as
+    /// available to the rest of the program.
+    fn kept(&mut self, bytes: u64);
     /// A new frame of `2^bits` bytes, zeroed, mapped readable and writable
     /// at `at`.
     fn map(&mut self, at: usize, bits: u8) -> Option<Self::Frame>;
@@ -163,6 +192,12 @@ pub(crate) struct Core<S: Source> {
     spare: u32,
     /// Chunks made (each larger as more are).
     chunks: u32,
+    /// Large requests that were freed and are kept, the last one first, and
+    /// how many units they are.
+    kept: u32,
+    kept_units: u32,
+    /// Units in chunks and large requests, those kept included.
+    held: u32,
 }
 
 impl<S: Source> Core<S> {
@@ -179,6 +214,9 @@ impl<S: Source> Core<S> {
             ranges: [0; 64],
             chunks: 0,
             spare: 0,
+            kept: 0,
+            kept_units: 0,
+            held: 0,
         }
     }
 
@@ -187,7 +225,7 @@ impl<S: Source> Core<S> {
         if self.base != 0 {
             return true;
         }
-        const { assert!(core::mem::size_of::<Record<S::Frame>>() <= RECORD) };
+        const { assert!(core::mem::size_of::<Record<S::Frame>>() <= TAG_AT) };
         let Some(base) = self.src.window(self.bits) else { return false };
         let units = 1usize << (self.bits as u32 - UNIT_BITS);
         if units / PER_PAGE > PAGE_WORDS * 64 {
@@ -212,16 +250,23 @@ impl<S: Source> Core<S> {
     fn record(&mut self, i: u32) -> Option<&mut Record<S::Frame>> {
         let page = i as usize / PER_PAGE;
         if self.pages[page / 64] & 1 << (page % 64) == 0 {
-            // A page of records, never given back: forgotten, mapped.
-            let frame = self.src.map(self.base + page * UNIT, UNIT_BITS as u8)?;
-            core::mem::forget(frame);
-            self.pages[page / 64] |= 1 << (page % 64);
+            self.map_records(page)?;
         }
         // SAFETY: the page holding record `i` is mapped (above, or when its
         // bit was set), readable and writable, belongs to this heap alone,
         // was zeroed when mapped (a zero record is `Kind::None`, all links
         // 0), and records are only reached through `&mut self`.
         Some(unsafe { &mut *((self.base + i as usize * RECORD) as *mut Record<S::Frame>) })
+    }
+
+    /// A page of records, never given back: forgotten, mapped.
+    #[cold]
+    #[inline(never)]
+    fn map_records(&mut self, page: usize) -> Option<()> {
+        let frame = self.src.map(self.base + page * UNIT, UNIT_BITS as u8)?;
+        core::mem::forget(frame);
+        self.pages[page / 64] |= 1 << (page % 64);
+        Some(())
     }
 
     /// The record of a unit already in use (its page is mapped).
@@ -232,10 +277,16 @@ impl<S: Source> Core<S> {
         unsafe { &mut *((self.base + i as usize * RECORD) as *mut Record<S::Frame>) }
     }
 
+    /// Say what class unit `i`, in use, is in pieces of; `None`: it no longer is.
+    fn tag(&mut self, i: u32, class: Option<usize>) {
+        tag_of(self.base, i).store(class.map_or(0, |c| c as u8 + 1), Ordering::Relaxed);
+    }
+
     fn head(&mut self, list: List) -> &mut u32 {
         match list {
             List::Free(o) => &mut self.free[o],
             List::Partial(c) => &mut self.partial[c],
+            List::Kept => &mut self.kept,
         }
     }
 
@@ -368,7 +419,8 @@ impl<S: Source> Core<S> {
     fn chunk(&mut self, order: usize) -> bool {
         let grown = CHUNK_MIN_BITS + (self.chunks / 4).min((CHUNK_MAX_BITS - CHUNK_MIN_BITS) as u32) as u8;
         let least = CHUNK_MIN_BITS + order as u8;
-        (least..=grown.max(least)).rev().any(|bits| self.chunk_of(bits))
+        let sizes = least..=grown.max(least);
+        sizes.clone().rev().any(|bits| self.chunk_of(bits)) || (self.drop_kept() && sizes.rev().any(|bits| self.chunk_of(bits)))
     }
 
     /// A new chunk of `2^bits` bytes, its whole a free block.
@@ -395,6 +447,7 @@ impl<S: Source> Core<S> {
         }
         self.rec(first).frame = MaybeUninit::new(frame);
         self.chunks += 1;
+        self.held += units;
         self.give_block(first, (bits - CHUNK_MIN_BITS) as usize);
         true
     }
@@ -516,11 +569,17 @@ impl<S: Source> Core<S> {
         true
     }
 
-    /// Give back the spare chunk kept for the next request (none is kept
-    /// after this until a chunk is wholly free again): what a program short
-    /// of memory does (`mem::trim`). Returns the bytes given back.
-    #[cfg_attr(not(target_os = "silica"), allow(dead_code))]
+    /// Give back what is kept for the next request, the spare chunk and the
+    /// large requests freed last (none is kept after this until another is
+    /// free): what a program short of memory does (`mem::trim`). Returns the
+    /// bytes given back.
     pub(crate) fn trim(&mut self) -> u64 {
+        let large = (self.kept_units as u64) << UNIT_BITS;
+        self.drop_kept();
+        large + self.drop_spare()
+    }
+
+    fn drop_spare(&mut self) -> u64 {
         let i = self.spare;
         if i == 0 {
             return 0;
@@ -541,6 +600,7 @@ impl<S: Source> Core<S> {
         // Chunks held, not made: a program that needs less is given smaller ones.
         self.chunks = self.chunks.saturating_sub(1);
         let units = 1u32 << order;
+        self.held -= units;
         // SAFETY: a chunk's first unit holds its frame from when it was made
         // (`chunk`) until now, and nothing else reads it after this.
         let frame = unsafe { self.rec(i).frame.assume_init_read() };
@@ -555,29 +615,35 @@ impl<S: Source> Core<S> {
         self.give_range(at, order as u8 + CHUNK_MIN_BITS);
     }
 
-    fn piece(&mut self, class: usize) -> *mut u8 {
-        let size = class_size(class);
-        let mut i = self.partial[class];
-        if i == 0 {
-            let Some(u) = self.block(0) else { return null_mut() };
-            let base = self.at(u);
-            // The unit's pieces, threaded in address order.
-            let mut head = 0;
-            for at in (0..UNIT / size).rev().map(|k| k * size) {
-                let p = (base + at) as *mut usize;
-                // SAFETY: a piece of a unit this heap owns and hands out
-                // nothing of, mapped, aligned to 16 bytes at least.
-                unsafe { p.write(head) };
-                head = p as usize;
-            }
-            let r = self.rec(u);
-            r.kind = Kind::Pieces;
-            r.class = class as u8;
-            r.free = (UNIT / size) as u16;
-            r.head = head;
-            self.push(List::Partial(class), u);
-            i = u;
+    /// A unit with a free piece of `class`, from a block if none has one.
+    fn piece_unit(&mut self, class: usize) -> Option<u32> {
+        if self.partial[class] != 0 {
+            return Some(self.partial[class]);
         }
+        let size = class_size(class);
+        let u = self.block(0)?;
+        let base = self.at(u);
+        // The unit's pieces, threaded in address order.
+        let mut head = 0;
+        for at in (0..UNIT / size).rev().map(|k| k * size) {
+            let p = (base + at) as *mut usize;
+            // SAFETY: a piece of a unit this heap owns and hands out
+            // nothing of, mapped, aligned to 16 bytes at least.
+            unsafe { p.write(head) };
+            head = p as usize;
+        }
+        let r = self.rec(u);
+        r.kind = Kind::Pieces;
+        r.class = class as u8;
+        r.free = (UNIT / size) as u16;
+        r.head = head;
+        self.tag(u, Some(class));
+        self.push(List::Partial(class), u);
+        Some(u)
+    }
+
+    /// Take a free piece of unit `i`, which has one, and is of `class`.
+    fn piece_of(&mut self, i: u32, class: usize) -> usize {
         let r = self.rec(i);
         let p = r.head;
         // SAFETY: a free piece of this unit holds the address of the next.
@@ -586,7 +652,20 @@ impl<S: Source> Core<S> {
         if r.free == 0 {
             self.unlink(List::Partial(class), i);
         }
-        p as *mut u8
+        p
+    }
+
+    fn piece(&mut self, class: usize) -> *mut u8 {
+        self.piece_unit(class).map_or(null_mut(), |i| self.piece_of(i, class) as *mut u8)
+    }
+
+    /// Up to `count` pieces of `class` for `to`: fewer, or none, where the
+    /// memory has no more.
+    fn pieces(&mut self, class: usize, count: u16, to: &mut Stock) {
+        for _ in 0..count {
+            let Some(i) = self.piece_unit(class) else { return };
+            to.push(self.piece_of(i, class));
+        }
     }
 
     /// # Safety
@@ -620,14 +699,27 @@ impl<S: Source> Core<S> {
             if !only || self.frees_chunk(i) {
                 self.unlink(List::Partial(class), i);
                 self.rec(i).kind = Kind::Block;
+                self.tag(i, None);
                 self.unblock(i, 0);
             }
         }
     }
 
     /// `units` units in frames of their own, in a range of `2^bits` bytes:
-    /// the largest that fit, or smaller ones where the memory has none.
-    fn large(&mut self, units: u32, bits: u8) -> *mut u8 {
+    /// those of a request freed lately that had `most` at most, or new ones,
+    /// all zero.
+    fn large(&mut self, units: u32, bits: u8, most: u32) -> (*mut u8, bool) {
+        if let Some(i) = self.kept_for(units, bits, most) {
+            return (self.at(i) as *mut u8, false);
+        }
+        let mut p = self.new_large(units, bits);
+        if p.is_null() && self.drop_kept() {
+            p = self.new_large(units, bits);
+        }
+        (p, true)
+    }
+
+    fn new_large(&mut self, units: u32, bits: u8) -> *mut u8 {
         if (units as u64) << UNIT_BITS > self.src.available() {
             return null_mut();
         }
@@ -636,27 +728,9 @@ impl<S: Source> Core<S> {
         if self.record(i).is_none() {
             return null_mut(); // its range is address space only
         }
-        let (mut done, mut most) = (0, MAX_BITS);
-        while done < units {
-            let fit = (units - done).ilog2().min(done.trailing_zeros()) as u8 + UNIT_BITS as u8;
-            most = most.min(fit.max(UNIT_BITS as u8));
-            let frame = match self.record(i + done) {
-                Some(_) => self.src.map(at + ((done as usize) << UNIT_BITS), most),
-                None => None,
-            };
-            if let Some(frame) = frame {
-                let r = self.rec(i + done);
-                r.frame = MaybeUninit::new(frame);
-                r.chunk_bits = most;
-                done += 1 << (most as u32 - UNIT_BITS);
-            } else if most as u32 > UNIT_BITS {
-                most -= 1;
-            } else {
-                // SAFETY: the frames mapped just now, handed to nobody.
-                unsafe { self.unmap_frames(i, done) };
-                self.give_range(at, bits);
-                return null_mut();
-            }
+        if !self.map_frames(i, 0, units) {
+            self.give_range(at, bits);
+            return null_mut();
         }
         let r = self.rec(i);
         r.kind = Kind::Large;
@@ -665,14 +739,139 @@ impl<S: Source> Core<S> {
         at as *mut u8
     }
 
-    /// Give back the frames of the `units` units from unit `i` on.
+    /// Map frames for the units from `from` to `to` of the large request, or
+    /// of the range for one, at unit `i`: the largest that fit, or smaller
+    /// ones where the memory has none. Whether it has them all: none, if not.
+    fn map_frames(&mut self, i: u32, from: u32, to: u32) -> bool {
+        let (mut done, mut most) = (from, MAX_BITS);
+        while done < to {
+            let fit = (to - done).ilog2().min(done.trailing_zeros()) as u8 + UNIT_BITS as u8;
+            let bits = fit.min(most);
+            let at = self.at(i + done);
+            let frame = match self.record(i + done) {
+                Some(_) => self.src.map(at, bits),
+                None => None,
+            };
+            if let Some(frame) = frame {
+                let r = self.rec(i + done);
+                r.frame = MaybeUninit::new(frame);
+                r.chunk_bits = bits;
+                done += 1 << (bits as u32 - UNIT_BITS);
+            } else if bits as u32 > UNIT_BITS {
+                most = bits - 1;
+            } else {
+                // SAFETY: the frames mapped just now, handed to nobody.
+                unsafe { self.unmap_frames(i, from, done) };
+                return false;
+            }
+        }
+        self.held += to - from;
+        true
+    }
+
+    /// Make the large request at `p` one of `units` units where it is: `false`
+    /// if its address space or the memory has no room for them.
+    fn grow(&mut self, p: usize, units: u32) -> bool {
+        let i = self.index(p);
+        let r = self.rec(i);
+        if r.kind != Kind::Large || units > 1 << (r.order as u32 - UNIT_BITS) {
+            return false;
+        }
+        let has = r.units;
+        if units > has {
+            let more = ((units - has) as u64) << UNIT_BITS;
+            if more > self.src.available() && !(self.drop_kept() && more <= self.src.available()) {
+                return false;
+            }
+            if !self.map_frames(i, has, units) {
+                return false;
+            }
+            self.rec(i).units = units;
+        }
+        true
+    }
+
+    /// A request of `units` units to `most` that was freed and kept, whose range
+    /// is one of `2^bits` bytes at least.
+    fn kept_for(&mut self, units: u32, bits: u8, most: u32) -> Option<u32> {
+        let mut i = self.kept;
+        while i != 0 {
+            let r = self.rec(i);
+            if (units..=most).contains(&r.units) && r.order >= bits {
+                r.kind = Kind::Large;
+                self.kept_units -= self.rec(i).units;
+                self.unlink(List::Kept, i);
+                self.tell_kept();
+                return Some(i);
+            }
+            i = r.next;
+        }
+        None
+    }
+
+    /// Keep the large request at unit `i`, freed, and give back what was kept
+    /// longest beyond what may be: an eighth of what the heap holds, or
+    /// [`KEEP`].
+    fn keep(&mut self, i: u32) {
+        let r = self.rec(i);
+        r.kind = Kind::Kept;
+        self.kept_units += r.units;
+        self.push(List::Kept, i);
+        let most = KEEP.max(self.held / 8);
+        let (mut at, mut units, mut count) = (self.kept, 0, 0);
+        while at != 0 {
+            let r = self.rec(at);
+            let next = r.next;
+            units += r.units;
+            count += 1;
+            if units > most || count > KEEP_COUNT {
+                units -= self.drop_large(at);
+                count -= 1;
+            }
+            at = next;
+        }
+        self.tell_kept();
+    }
+
+    fn tell_kept(&mut self) {
+        self.src.kept((self.kept_units as u64) << UNIT_BITS);
+    }
+
+    /// Give back a request that is kept: its units.
+    fn drop_large(&mut self, i: u32) -> u32 {
+        self.unlink(List::Kept, i);
+        let r = self.rec(i);
+        r.kind = Kind::None;
+        let (units, bits) = (r.units, r.order);
+        self.kept_units -= units;
+        self.held -= units;
+        // SAFETY: a `Kept` record says which frames `large` mapped, and it no
+        // longer does; nothing has used their memory since it was freed.
+        unsafe { self.unmap_frames(i, 0, units) };
+        self.give_range(self.at(i), bits);
+        units
+    }
+
+    /// Give back every request that is kept: whether there were any.
+    fn drop_kept(&mut self) -> bool {
+        let any = self.kept != 0;
+        while self.kept != 0 {
+            self.drop_large(self.kept);
+        }
+        if any {
+            self.tell_kept();
+        }
+        any
+    }
+
+    /// Give back the frames of the units from `from` to `to` after unit `i`.
     ///
     /// # Safety
-    /// `large` mapped them, each held by the record of its first unit, and
+    /// `map_frames` mapped them, each held by the record of its first unit, and
     /// nothing uses their memory.
-    unsafe fn unmap_frames(&mut self, i: u32, units: u32) {
-        let mut done = 0;
-        while done < units {
+    unsafe fn unmap_frames(&mut self, i: u32, from: u32, to: u32) {
+        let mut done = from;
+        while done < to {
             let r = self.rec(i + done);
             let bits = core::mem::take(&mut r.chunk_bits);
             // SAFETY: the caller's promise: the record holds the frame,
@@ -685,33 +884,34 @@ impl<S: Source> Core<S> {
         }
     }
 
-    /// # Safety
-    /// `p` is a large request this heap handed out and nothing uses any
-    /// more.
-    unsafe fn unlarge(&mut self, p: *mut u8) {
-        let i = self.index(p as usize);
-        let r = self.rec(i);
-        debug_assert!(r.kind == Kind::Large);
-        r.kind = Kind::None;
-        let (units, bits) = (r.units, r.order);
-        // SAFETY: a `Large` record says which frames `large` mapped, and it
-        // no longer does; the caller's promise for their memory.
-        unsafe { self.unmap_frames(i, units) };
-        self.give_range(p as usize, bits);
+    pub(crate) fn alloc(&mut self, layout: Layout) -> *mut u8 {
+        self.request(layout, 0).0
     }
 
-    pub(crate) fn alloc(&mut self, layout: Layout) -> *mut u8 {
+    /// Memory for `layout`, and whether it is known to be all zero; a large
+    /// request with `2^room` times its address space, where there is so much.
+    fn request(&mut self, layout: Layout, room: u8) -> (*mut u8, bool) {
         if !self.ready() {
-            return null_mut();
+            return (null_mut(), false);
         }
         match size(layout) {
-            Size::Class(c) => self.piece(c),
+            Size::Class(c) => (self.piece(c), false),
             Size::Units(n) => match self.blocks(n) {
-                Some(i) => self.at(i) as *mut u8,
-                None => self.large(n, (n.next_power_of_two().trailing_zeros() + UNIT_BITS) as u8),
+                Some(i) => (self.at(i) as *mut u8, false),
+                None => self.large(n, (n.next_power_of_two().trailing_zeros() + UNIT_BITS) as u8, n),
             },
-            Size::Large { units, bits } => self.large(units, bits),
-            Size::TooLarge => null_mut(),
+            // What is grown again soon has a use for more than it asks for.
+            // The window is never left with less than half of itself for the
+            // requests that are not grown.
+            Size::Large { units, bits } if room > 0 && self.next + (1 << (bits + room)) < self.end - (1 << (self.bits - 1)) => {
+                match self.large(units, bits + room, units << room) {
+                    (p, _) if p.is_null() => self.large(units, bits, units),
+                    given => given,
+                }
+            }
+            // One little larger does as well.
+            Size::Large { units, bits } => self.large(units, bits, units + units / 4),
+            Size::TooLarge => (null_mut(), false),
         }
     }
 
@@ -736,7 +936,7 @@ impl<S: Source> Core<S> {
         match r.kind {
             Kind::Pieces => class_size(r.class as usize),
             Kind::Block | Kind::Large => (r.units as usize) << UNIT_BITS,
-            Kind::None | Kind::Free | Kind::Range => 0,
+            Kind::None | Kind::Free | Kind::Kept | Kind::Range => 0,
         }
     }
 
@@ -768,9 +968,8 @@ impl<S: Source> Core<S> {
             // SAFETY: caller's promise (`p` came from `piece(class)`).
             Kind::Pieces => unsafe { self.unpiece(p, class as usize) },
             Kind::Block => self.unblocks(i),
-            // SAFETY: caller's promise (`p` came from `large`).
-            Kind::Large => unsafe { self.unlarge(p) },
-            Kind::None | Kind::Free | Kind::Range => {}
+            Kind::Large => self.keep(i),
+            Kind::None | Kind::Free | Kind::Kept | Kind::Range => {}
         }
     }
 
@@ -786,12 +985,32 @@ impl<S: Source> Core<S> {
     }
 }
 
+/// Unit `i`'s tag ([`TAG_AT`]), in the window at `base`. Its page is mapped:
+/// the unit is, or was, in use.
+fn tag_of<'a>(base: usize, i: u32) -> &'a AtomicU8 {
+    // SAFETY: the page is mapped for as long as the program runs, was zeroed,
+    // and this byte of it is only ever used as this atomic.
+    unsafe { &*((base + i as usize * RECORD + TAG_AT) as *const AtomicU8) }
+}
+
+/// The class of the piece at `p`, in use, of the heap whose window of
+/// `2^bits` bytes is at `base` (0: it has none); `None` for what is no piece.
+fn class_of(base: usize, bits: u8, p: usize) -> Option<usize> {
+    let data = ((1usize << (bits as u32 - UNIT_BITS)) * RECORD).next_multiple_of(1 << CHUNK_MAX_BITS);
+    let at = p.wrapping_sub(base);
+    if base == 0 || at < data || at >= 1 << bits {
+        return None;
+    }
+    (tag_of(base, (at >> UNIT_BITS) as u32).load(Ordering::Relaxed) as usize).checked_sub(1)
+}
+
 /// A list the records are linked in: free blocks of an order, units with
-/// free pieces of a class.
+/// free pieces of a class, large requests freed lately.
 #[derive(Clone, Copy)]
 enum List {
     Free(usize),
     Partial(usize),
+    Kept,
 }
 
 enum Size {
@@ -843,6 +1062,18 @@ fn size(layout: Layout) -> Size {
     }
 }
 
+/// The thread mapping a frame for the heap, by its thread pointer: it holds the
+/// heap's lock (0: none does).
+static MAPPING: AtomicUsize = AtomicUsize::new(0);
+
+/// The program is short of memory: give back what the heap keeps for its next
+/// requests. Whether that was anything, so that what was refused is asked for
+/// again. A heap short of memory itself does it on its own ([`Core::large`]).
+#[cfg(target_os = "silica")]
+fn give_way() -> bool {
+    MAPPING.load(Ordering::Relaxed) != crate::sys::block::thread_pointer() && crate::HEAP.trim() > 0
+}
+
 /// The program's memory, as the heap's source.
 pub(crate) struct System;
 
@@ -850,15 +1081,29 @@ impl Source for System {
     type Frame = crate::mem::Object;
 
     fn window(&mut self, bits: u8) -> Option<usize> {
+        #[cfg(target_os = "silica")]
+        crate::mem::SPARE.with(|spare| *spare = Some(give_way));
         crate::mem::reserve(1 << bits, 1 << CHUNK_MAX_BITS)
     }
 
     fn available(&self) -> u64 {
-        crate::mem::available()
+        crate::mem::unused()
+    }
+
+    fn kept(&mut self, bytes: u64) {
+        crate::mem::kept(bytes);
     }
 
     fn map(&mut self, at: usize, bits: u8) -> Option<crate::mem::Object> {
         use crate::sys;
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                MAPPING.store(0, Ordering::Relaxed);
+            }
+        }
+        MAPPING.store(sys::block::thread_pointer(), Ordering::Relaxed);
+        let _done = Done;
         let frame = crate::mem::Object::new(sys::ObjectType::Frame, bits).ok()?;
         if crate::mem::map_growing(frame.cap(), at, sys::Rights(sys::Rights::READ.0 | sys::Rights::WRITE.0)).is_err() {
             // SAFETY: never mapped; nothing uses it.
@@ -875,48 +1120,182 @@ impl Source for System {
 }
 
 /// The heap. `silica_rt` installs one as the program's global allocator.
-pub struct Heap(Lock<Core<System>>);
-
-// SAFETY: the addresses a `Core` keeps are of memory that is its own,
-// whichever thread reaches it.
-unsafe impl Send for Core<System> {}
+#[allow(private_interfaces, private_bounds)] // the other source is the tests'
+pub struct Heap<S: Source = System> {
+    core: Lock<Core<S>>,
+    /// The window's start, once there is one: what [`class_of`] goes by.
+    base: AtomicUsize,
+    bits: u8,
+}
 
 impl Heap {
     /// An empty heap.
     pub const fn new() -> Heap {
-        Heap(Lock::new(Core::new(System, WINDOW_BITS)))
+        Heap::over(System, WINDOW_BITS)
+    }
+
+    /// Its lock, to make what waiters sleep on (`lock::prepare`).
+    #[cfg(target_os = "silica")]
+    pub(crate) fn lock(&self) -> &Lock<Core<System>> {
+        &self.core
+    }
+}
+
+#[cfg_attr(not(target_os = "silica"), allow(dead_code))]
+#[allow(private_bounds)]
+impl<S: Source> Heap<S> {
+    const fn over(source: S, bits: u8) -> Heap<S> {
+        Heap { core: Lock::new(Core::new(source, bits)), base: AtomicUsize::new(0), bits }
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut Core<S>) -> R) -> R {
+        self.core.with(f)
     }
 
     /// Give back the spare chunk ([`Core::trim`]); the bytes given back.
-    #[cfg_attr(not(target_os = "silica"), allow(dead_code))]
     pub(crate) fn trim(&self) -> u64 {
         self.with(|c| c.trim())
     }
 
+    fn class_of(&self, p: *const u8) -> Option<usize> {
+        class_of(self.base.load(Ordering::Relaxed), self.bits, p as usize)
+    }
+
     /// Usable size in bytes of a pointer allocated from this heap, or `0`.
-    #[cfg_attr(not(target_os = "silica"), allow(dead_code))]
     pub(crate) fn usable_size(&self, p: *const u8) -> usize {
-        self.with(|c| c.usable_size(p))
+        match self.class_of(p) {
+            Some(class) => class_size(class),
+            None => self.with(|c| c.usable_size(p)),
+        }
+    }
+
+    /// As [`GlobalAlloc::alloc`], for the thread `cache` is of.
+    #[inline]
+    pub(crate) fn alloc_from(&self, cache: &mut Cache, layout: Layout) -> *mut u8 {
+        if let Size::Class(class @ 0..CACHED) = size(layout) {
+            return match cache.take(class) {
+                Some(p) => p as *mut u8,
+                None => self.refill(cache, class),
+            };
+        }
+        let p = self.with(|c| c.alloc(layout));
+        if p.is_null() { self.short(cache, layout) } else { p }
+    }
+
+    /// As [`GlobalAlloc::alloc_zeroed`], for the thread `cache` is of.
+    pub(crate) fn alloc_zeroed_from(&self, cache: &mut Cache, layout: Layout) -> *mut u8 {
+        let (p, zero) = match size(layout) {
+            Size::Large { .. } => self.with(|c| c.request(layout, 0)),
+            _ => (self.alloc_from(cache, layout), false),
+        };
+        if !p.is_null() && !zero {
+            // SAFETY: just handed out, for `layout.size()` bytes.
+            unsafe { p.write_bytes(0, layout.size()) };
+        }
+        p
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill(&self, cache: &mut Cache, class: usize) -> *mut u8 {
+        let (p, base) = self.with(|c| (if c.ready() { cache.refill(c, class) } else { None }, c.base));
+        self.base.store(base, Ordering::Relaxed);
+        match p {
+            Some(p) => p as *mut u8,
+            None => Layout::from_size_align(class_size(class), 1).map_or(null_mut(), |layout| self.short(cache, layout)),
+        }
+    }
+
+    /// There was no memory for `layout`: there may be, once what `cache`
+    /// keeps is the heap's again.
+    #[cold]
+    #[inline(never)]
+    fn short(&self, cache: &mut Cache, layout: Layout) -> *mut u8 {
+        self.with(|c| {
+            cache.flush(c);
+            c.trim();
+            c.alloc(layout)
+        })
+    }
+
+    /// Free a pointer allocated from this heap without needing its [`Layout`],
+    /// for the thread `cache` is of.
+    ///
+    /// # Safety
+    /// `p` is null or came from this heap and nothing uses it any more.
+    #[inline]
+    pub(crate) unsafe fn free_to(&self, cache: &mut Cache, p: *mut u8) {
+        match self.class_of(p) {
+            Some(class @ 0..CACHED) => {
+                // SAFETY: the caller's promise; the class is the piece's.
+                if unsafe { cache.keep(p as usize, class) } {
+                    self.spill(cache, class);
+                }
+            }
+            // SAFETY: the caller's promise, passed on.
+            _ => unsafe { self.dealloc_unsized(p) },
+        }
+    }
+
+    /// Whether `p`, of this heap, is made large enough for `layout` where it is.
+    fn grow(&self, p: *mut u8, layout: Layout) -> bool {
+        matches!(size(layout), Size::Large { units, .. } if self.with(|c| c.grow(p as usize, units)))
+    }
+
+    /// Memory for what was in less of it and is likely to need more again.
+    fn alloc_growing(&self, layout: Layout) -> *mut u8 {
+        self.with(|c| c.request(layout, ROOM)).0
+    }
+
+    /// What is at `p`, in at least `layout`'s size, there or elsewhere, as C's
+    /// `realloc`: null, and `p` is as it was, when there is no memory.
+    ///
+    /// # Safety
+    /// `p` came from this heap. If the answer is another address, nothing uses
+    /// `p` any more.
+    pub(crate) unsafe fn realloc_from(&self, cache: &mut Cache, p: *mut u8, layout: Layout) -> *mut u8 {
+        let has = self.usable_size(p);
+        if has == 0 {
+            return null_mut();
+        }
+        // A little smaller is not worth a copy.
+        if layout.size() <= has && (has <= 64 || layout.size() > has / 2) {
+            return p;
+        }
+        let grows = layout.size() > has && matches!(size(layout), Size::Large { .. });
+        if grows && self.grow(p, layout) {
+            return p;
+        }
+        let new = if grows { self.alloc_growing(layout) } else { self.alloc_from(cache, layout) };
+        if !new.is_null() {
+            // SAFETY: two requests, each of that many bytes at least; the
+            // caller's promise for `p`.
+            unsafe {
+                new.copy_from_nonoverlapping(p, has.min(layout.size()));
+                self.free_to(cache, p);
+            }
+        }
+        new
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill(&self, cache: &mut Cache, class: usize) {
+        self.with(|c| cache.spill(c, class));
+    }
+
+    /// Give back all that `cache` keeps: its thread ends.
+    pub(crate) fn flush(&self, cache: &mut Cache) {
+        self.with(|c| cache.flush(c));
     }
 
     /// Free a pointer allocated from this heap without needing its [`Layout`].
     ///
     /// # Safety
     /// `p` is null or came from this heap and nothing uses it any more.
-    #[cfg_attr(not(target_os = "silica"), allow(dead_code))]
     pub(crate) unsafe fn dealloc_unsized(&self, p: *mut u8) {
         // SAFETY: caller's promise, passed on.
         self.with(|c| unsafe { c.dealloc_unsized(p) })
-    }
-
-    /// Its lock, to make what waiters sleep on (`lock::prepare`).
-    #[cfg(target_os = "silica")]
-    pub(crate) fn lock(&self) -> &Lock<Core<System>> {
-        &self.0
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut Core<System>) -> R) -> R {
-        self.0.with(f)
     }
 }
 
@@ -928,8 +1307,10 @@ impl Default for Heap {
 
 // SAFETY: every block handed out is exclusively the caller's until it is
 // freed, is at least as large as asked and aligned to its (power-of-two)
-// size, which is at least the alignment asked (`size`).
-unsafe impl GlobalAlloc for Heap {
+// size, which is at least the alignment asked (`size`). One grown where it is
+// has the address, and so the alignment, it had.
+#[allow(private_bounds)]
+unsafe impl<S: Source> GlobalAlloc for Heap<S> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         self.with(|c| c.alloc(layout))
     }
@@ -940,11 +1321,9 @@ unsafe impl GlobalAlloc for Heap {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's layout, passed on.
-        let p = unsafe { self.alloc(layout) };
-        if !p.is_null() {
-            // SAFETY: `p` is valid for `layout.size()` bytes. (A fresh
-            // frame is zero already, reused memory is not.)
+        let (p, zero) = self.with(|c| c.request(layout, 0));
+        if !p.is_null() && !zero {
+            // SAFETY: `p` is valid for `layout.size()` bytes.
             unsafe { p.write_bytes(0, layout.size()) };
         }
         p

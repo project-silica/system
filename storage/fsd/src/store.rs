@@ -5,21 +5,30 @@
 //! one another as one request, and the engine carries on. `flush` waits
 //! for all of them and then for the device's own flush. So a commit costs
 //! the time of its slowest write and one flush, not the sum of its writes.
+//! Reads are waited for, all the blocks of one call together.
 
 use silica_block::client::Disk;
 use silica_block::{Op, Request, Status};
-use silica_fs::{BLOCK, Disk as Device, Error};
+use silica_fs::{BLOCK, Disk as Device, Error, FETCH_MOST};
+use silica_rt::alloc::boxed::Box;
 use silica_rt::alloc::vec::Vec;
 use silica_rt::mem::Memory;
 
 /// The buffers' memory: 2 MiB, one frame the driver maps once.
 const BITS: u8 = 21;
-/// Buffers: one is kept for reads.
 const BUFFERS: usize = (1 << BITS) / BLOCK;
+/// Blocks read at once, and the memory they are read into: a frame of its
+/// own, so that no write waits for its room.
+const READS: usize = FETCH_MOST as usize;
+const READ_BITS: u8 = (READS * BLOCK).trailing_zeros() as u8;
+/// The numbers the driver knows the two by.
+const WRITTEN: u32 = 0;
+const READ: u32 = 1;
 
 pub struct Store {
     disk: Disk,
     memory: Memory,
+    reads: Memory,
     /// Device blocks in one of the volume's.
     ratio: u32,
     blocks: u64,
@@ -50,10 +59,13 @@ impl Store {
             return Err("the disk's driver takes less than 4096 bytes a request");
         }
         let memory = Memory::new(BITS).map_err(|_| "no memory for the volume's buffers")?;
-        disk.add_memory(0, &memory, true).map_err(|_| "the disk's driver takes no memory")?;
+        let reads = Memory::new(READ_BITS).map_err(|_| "no memory for what is read from the volume")?;
+        disk.add_memory(READ, &reads, true).map_err(|_| "the disk's driver takes no memory")?;
+        disk.add_memory(WRITTEN, &memory, true).map_err(|_| "the disk's driver takes no memory")?;
         Ok(Store {
             disk,
             memory,
+            reads,
             ratio,
             blocks: info.blocks / u64::from(ratio),
             most: info.max_blocks / ratio,
@@ -86,7 +98,7 @@ impl Store {
         self.tag += 1;
         let request = Request {
             op,
-            memory: 0,
+            memory: if op == Op::Read { READ } else { WRITTEN },
             block: block * u64::from(self.ratio),
             offset: (buffer * BLOCK) as u32,
             blocks: count * self.ratio,
@@ -116,6 +128,23 @@ impl Store {
         if failed { Err(Error::Io) } else { Ok(()) }
     }
 
+    /// Read `blocks`, at most [`READS`], into the memory for them: those that
+    /// follow one another on the device as one request, and all under way
+    /// at once.
+    fn fetch(&mut self, blocks: &[u64]) -> Result<(), Error> {
+        // A read is not ordered against writes still under way: wait for
+        // them, so it sees every write before it.
+        self.drain()?;
+        let mut at = 0;
+        while at < blocks.len() {
+            let rest = blocks[at..].iter().zip(blocks[at]..);
+            let count = rest.take(self.most as usize).take_while(|(b, next)| *b == next).count();
+            self.submit(Op::Read, blocks[at], at, count as u32)?;
+            at += count;
+        }
+        self.drain()
+    }
+
     /// Submit the request being built.
     fn close(&mut self) -> Result<(), Error> {
         if let Some((first, count)) = self.open.take() {
@@ -136,17 +165,23 @@ impl Device for Store {
     }
 
     fn read(&mut self, block: u64, out: &mut [u8; BLOCK]) -> Result<(), Error> {
-        // A read is not ordered against writes still under way: wait for
-        // them, so it sees every write before it.
-        self.drain()?;
-        self.submit(Op::Read, block, BUFFERS - 1, 1)?;
-        self.reap()?.map_err(|_| Error::Io)?;
-        self.memory.shared().read_bytes((BUFFERS - 1) * BLOCK, out);
+        self.fetch(&[block])?;
+        self.reads.shared().read_bytes(0, out);
+        Ok(())
+    }
+
+    fn read_many(&mut self, blocks: &[u64], out: &mut [Box<[u8; BLOCK]>]) -> Result<(), Error> {
+        for (blocks, out) in blocks.chunks(READS).zip(out.chunks_mut(READS)) {
+            self.fetch(blocks)?;
+            for (i, out) in out.iter_mut().enumerate() {
+                self.reads.shared().read_bytes(i * BLOCK, &mut out[..]);
+            }
+        }
         Ok(())
     }
 
     fn write(&mut self, block: u64, data: &[u8; BLOCK]) -> Result<(), Error> {
-        if self.written.len() == BUFFERS - 1 {
+        if self.written.len() == BUFFERS {
             // No buffer left: a flush gives them all back, and is never
             // wrong to do early.
             self.flush()?;

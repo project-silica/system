@@ -234,7 +234,7 @@ impl Slots {
             }
             let mut b = vec![0u8; io.block as usize];
             self.bytes(0, &mut b);
-            if !matches!(gpt::header_at(&b, io.blocks, 1), Ok(Some(h)) if h.disk == booted.disk) {
+            if !matches!(gpt::header_at(&b, io.blocks, 1, gpt::crc32_update), Ok(Some(h)) if h.disk == booted.disk) {
                 continue;
             }
             if found.is_some() {
@@ -247,7 +247,7 @@ impl Slots {
         io.read(1, 1)?;
         let mut b = vec![0u8; io.block as usize];
         self.bytes(0, &mut b);
-        let h = gpt::header_at(&b, io.blocks, 1).ok().flatten().ok_or(Error::Io)?;
+        let h = gpt::header_at(&b, io.blocks, 1, gpt::crc32_update).ok().flatten().ok_or(Error::Io)?;
         let len = h.entries_len() as u64;
         if len > MOVE {
             return Err(Error::Io);
@@ -256,7 +256,7 @@ impl Slots {
         let mut table = vec![0u8; len as usize];
         self.bytes(0, &mut table);
         let (mut esp, mut state, mut slot, mut n) = (None, None, [(0, 0); 2], 0);
-        for e in gpt::entries(&h, &table).map_err(|_| Error::Io)? {
+        for e in gpt::entries(&h, &table, gpt::crc32_update).map_err(|_| Error::Io)? {
             let Some(blocks) = e.blocks(&h) else { continue };
             let range = (e.first, e.first + blocks - 1);
             if *e.kind == gpt::ESP && esp.is_none() {

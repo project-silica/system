@@ -14,19 +14,16 @@
 //! (`MTU`; else 1500), the link's state (`STATUS`; else the link is taken to
 //! be up), event-index ring notifications (`VIRTIO_F_RING_EVENT_IDX`,
 //! optional, to suppress redundant doorbells and completion interrupts under
-//! load), and the transmit offloads the class protocol carries: the
-//! checksum (`CSUM`) and TCP over IPv4 segmentation (`HOST_TSO4`), each
-//! offered to the client in `Info::offloads` only when negotiated.
+//! load), the transmit offloads the class protocol carries, which are the
+//! checksum (`CSUM`) and TCP segmentation over IPv4 and IPv6 (`HOST_TSO4`,
+//! `HOST_TSO6`), and the received checksum (`GUEST_CSUM`). Each is offered to
+//! the client in `Info::offloads` only when negotiated.
 //!
-//! `VIRTIO_NET_F_GUEST_CSUM` (`1 << 1`) is intentionally NOT negotiated yet:
-//! negotiating it allows QEMU/vhost-net to deliver RX frames with
-//! `VIRTIO_NET_HDR_F_NEEDS_CSUM` (containing only a partial pseudo-header sum
-//! rather than a full L4 checksum), whereas `silica.net.Device` v3 completions
-//! carry only the frame length and `netd` validates full IPv4/TCP/UDP
-//! checksums on every received frame. Because this driver is zero-copy and
-//! never maps client frame payloads into its own address space, leaving
-//! `GUEST_CSUM` unnegotiated ensures the host delivers complete valid
-//! checksums until `silica.net.Device` adds RX checksum completion flags.
+//! With `GUEST_CSUM` the header in front of a received frame says when its
+//! TCP or UDP checksum need not be computed: the device verified it
+//! (`DATA_VALID`), or the frame comes from this same machine and its sum was
+//! never completed (`NEEDS_CSUM`). Either is passed on as
+//! `RX_FLAG_L4_CSUM_VALID`; the client sums every other frame itself.
 //!
 //! One pair of queues. Receive queue: MSI-X entry 0; transmit queue: 1;
 //! configuration changes (the link): 2, or 0 when the device has fewer. When

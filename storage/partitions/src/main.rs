@@ -116,7 +116,7 @@ fn table(devices: &mut manager::Client<Channel, Handle>, id: u32) -> Result<(Vec
         let Some(header) = gpt::header_at(&read(disk, at, bs)?, disk_blocks, at)? else { return Ok(None) };
         let entries = read(disk, header.entries_at, header.entries_len())?;
         let parts = gpt::entries(&header, &entries, |i, why| println!("partitions: disk {id:#x}: entry {i} left out: {why}"))?;
-        Ok(Some((gpt::guid(&header.disk_guid), parts)))
+        Ok(Some((gpt::guid(&header.disk), parts)))
     };
     // The primary copy, else the backup at the disk's last block (a torn
     // write or a damaged first block leaves the backup whole: the table is

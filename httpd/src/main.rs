@@ -1,5 +1,5 @@
 //! A small HTTP/1.1 server over `silica.net.Tcp`, the first program on the
-//! network stack's TCP (spec/MILESTONES.md, M4's exit test).
+//! network stack's TCP (spec/SPEC.md section 7, M4's exit test).
 //!
 //! `GET /<n>` answers `n` bytes (at most 16 MiB) whose byte `i` is
 //! `i % 251`, so a client checks a body without being sent its hash;

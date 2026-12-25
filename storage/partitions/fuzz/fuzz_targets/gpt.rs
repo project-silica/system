@@ -6,7 +6,9 @@
 //! - nothing panics;
 //! - every partition taken has at least one block, lies inside the
 //!   header's usable blocks and the disk, and overlaps no other;
-//! - a header or entries whose checksum is wrong are refused.
+//! - a header or entries whose checksum is wrong are refused;
+//! - the same partitions written as the installer writes a table
+//!   (`silica_formats::gpt`) read back as they were, from both copies.
 //!
 //! The checksums are what a fuzzer cannot guess, so the harness writes
 //! them right unless the input's first byte says not to. Input: a byte of
@@ -15,7 +17,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use partitions::{Header, crc32, entries, header};
+use partitions::{Header, entries, header_at};
+use silica_formats::gpt::{self, Part, crc32, crc32_update};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 9 + 512 {
@@ -49,7 +52,8 @@ fuzz_target!(|data: &[u8]| {
         let sum = crc32(&block[..size]);
         block[16..20].copy_from_slice(&sum.to_le_bytes());
     }
-    let Ok(Some(h)) = header(&block, disk_blocks) else { return };
+    let at = u64::from_le_bytes(block[24..32].try_into().unwrap());
+    let Ok(Some(h)) = header_at(&block, disk_blocks, at) else { return };
     let Header { count, entry_bytes, first_usable, last_usable, .. } = h;
     assert!(count <= 1024 && (128..=1024).contains(&entry_bytes) && entry_bytes.is_power_of_two());
     assert!(first_usable <= last_usable && last_usable < disk_blocks);
@@ -63,5 +67,29 @@ fuzz_target!(|data: &[u8]| {
             assert!(p.first + p.blocks <= q.first || q.first + q.blocks <= p.first, "two partitions overlap");
         }
         assert!(p.name.chars().count() <= 36);
+    }
+
+    // Those that lie where a table as the installer writes it lets them.
+    let Some((first, last)) = gpt::usable(512, disk_blocks) else { return };
+    let raw = gpt::entries(&h, &table, crc32_update).expect("read before");
+    let (kept, written): (Vec<_>, Vec<_>) = raw
+        .filter(|e| e.first >= first && e.last <= last)
+        .filter_map(|e| Some((e, parts.iter().find(|p| p.index == e.index)?)))
+        // The writer's names end in a zero unit; a reader need not see one.
+        .filter(|(_, p)| p.name.encode_utf16().count() <= 35)
+        .take(gpt::ENTRIES)
+        .map(|(e, p)| (p, Part { kind: *e.kind, id: *e.id, first: e.first, last: e.last, name: &p.name }))
+        .unzip();
+    let mut out = [0; gpt::TABLE];
+    gpt::write_entries(&written, &mut out);
+    for (backup, at) in [(false, 1), (true, disk_blocks - 1)] {
+        gpt::write_header(&mut block, disk_blocks, &h.disk, &out, backup);
+        let again = header_at(&block, disk_blocks, at).expect("a header").expect("a table");
+        assert_eq!((again.first_usable, again.last_usable, again.disk), (first, last, h.disk));
+        let read = entries(&again, &out, |i, why| panic!("entry {i} left out: {why}")).expect("its entries");
+        assert_eq!(read.len(), kept.len());
+        for (a, b) in read.iter().zip(&kept) {
+            assert_eq!((a.first, a.blocks, &a.kind, &a.name), (b.first, b.blocks, &b.kind, &b.name));
+        }
     }
 });

@@ -246,7 +246,7 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let config_irq = if config_vector != 0 { Some(Interrupt::bind_to(&device, config_vector, signals.sender(CONFIG)?)?) } else { None };
     transport.config_interrupt(config_vector)?;
     // A processor idling for a completion sees the device write it, without
-    // waiting for the interrupt to arrive (spec/ARCHITECTURE.md section 7).
+    // waiting for the interrupt to arrive (spec/SPEC.md section 5.3).
     // Only when the queue has its own vector: on a single-vector device,
     // vector 0 also carries configuration/reset notifications that a watched
     // interrupt would swallow when the used ring did not move.

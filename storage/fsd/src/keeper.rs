@@ -5,9 +5,10 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use silica_fs::{Error, Keeper, Ptr, SLOTS, Slot};
+use silica_fs::{BLOCK, Error, FETCH_MOST, Keeper, Ptr, SLOTS, Slot};
 use silica_idl_rt::CallError;
 use silica_protocols::fs::seal::{self, Error as SealError};
+use silica_rt::alloc::boxed::Box;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::Memory;
 use silica_rt::sys::{self, Cap, Rights};
@@ -15,6 +16,9 @@ use silica_rt::{println, slots};
 
 /// The key holder's endpoint.
 pub const SEAL: Cap = Cap(slots::FIRST_GRANT + 3);
+
+/// Room for the most blocks a file is read in at once.
+const PAGES_BITS: u8 = (FETCH_MOST as usize * BLOCK).trailing_zeros() as u8;
 
 /// The key holder said the machine has no key to seal a volume to.
 pub static NO_KEY: AtomicBool = AtomicBool::new(false);
@@ -35,7 +39,8 @@ fn lost(why: CallError<SealError>) -> ! {
 
 pub struct Remote {
     client: Client,
-    /// The page blocks are sealed and opened in, lent to the key holder.
+    /// Where blocks are sealed and opened, lent to the key holder: room for
+    /// as many as are opened at once.
     page: Memory,
     names: [u8; 32],
     /// A recovery key to open the volume with, instead of the machine's.
@@ -44,12 +49,12 @@ pub struct Remote {
 
 impl Remote {
     pub fn new(recovery: Option<&[u8; 32]>) -> Result<Remote, &'static str> {
-        let page = Memory::new(12).map_err(|_| "no memory for the page the volume's key holder works in")?;
+        let page = Memory::new(PAGES_BITS).map_err(|_| "no memory for the pages the volume's key holder works in")?;
         let mut client = client();
         let slot = free_slot().ok_or("no free slot")?;
         if sys::cap_derive(slots::SPACE, slot, page.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0).is_err() {
             release_slot(slot);
-            return Err("the page for the volume's key holder cannot be lent");
+            return Err("the pages for the volume's key holder cannot be lent");
         }
         client.attach(Handle::new(Cap(slot))).map_err(|_| "the volume's key holder does not answer")?;
         Ok(Remote { client, page, names: [0; 32], recovery: recovery.copied() })
@@ -135,6 +140,26 @@ impl Keeper for Remote {
             Err(e) => lost(e),
         }
         self.page.shared().read_bytes(ad.len(), text);
+        Ok(())
+    }
+
+    fn open_many(&mut self, ptrs: &[Ptr], texts: &mut [Box<[u8; BLOCK]>]) -> Result<(), Error> {
+        let page = self.page.shared();
+        for (ptrs, texts) in ptrs.chunks(FETCH_MOST as usize).zip(texts.chunks_mut(FETCH_MOST as usize)) {
+            let mut blocks = [0u8; FETCH_MOST as usize * Ptr::LEN];
+            for (i, (ptr, text)) in ptrs.iter().zip(texts.iter()).enumerate() {
+                ptr.encode(&mut blocks[i * Ptr::LEN..][..Ptr::LEN]);
+                page.write_bytes(i * BLOCK, &text[..]);
+            }
+            match self.client.open_blocks(&blocks[..ptrs.len() * Ptr::LEN]) {
+                Ok(_) => {}
+                Err(CallError::Error(SealError::Corrupt)) => return Err(Error::Corrupt),
+                Err(e) => lost(e),
+            }
+            for (i, text) in texts.iter_mut().enumerate() {
+                page.read_bytes(i * BLOCK, &mut text[..]);
+            }
+        }
         Ok(())
     }
 

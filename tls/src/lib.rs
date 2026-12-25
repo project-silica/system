@@ -4,7 +4,7 @@
 //! (`0x001d`), and Ed25519 X.509 v3 certificates (`0x0807`) over explicit
 //! capability-scoped [`TrustAnchors`]. Zero ambient randomness, zero ambient
 //! clocks, zero ambient root CAs, and zero panics on untrusted bytes.
-#![cfg_attr(not(any(test, feature = "webpki")), no_std)]
+#![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
@@ -13,8 +13,6 @@ pub mod dot;
 pub mod handshake;
 pub mod hkdf;
 pub mod record;
-#[cfg(feature = "webpki")]
-pub mod webpki;
 pub mod x509;
 
 pub use handshake::{

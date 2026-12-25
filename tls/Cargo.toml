@@ -9,15 +9,9 @@ publish.workspace = true
 [lib]
 bench = false
 
-[features]
-default = []
-webpki = ["dep:rustls", "dep:rustls-pki-types"]
-
 [dependencies]
 silica-crypto = { workspace = true }
 silica-formats = { workspace = true, features = ["sign"] }
-rustls = { workspace = true, optional = true }
-rustls-pki-types = { workspace = true, optional = true }
 
 [lints]
 workspace = true

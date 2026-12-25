@@ -1,5 +1,5 @@
 //! The block path under load while its driver is killed (the M3 exit
-//! test's recovery item, `spec/MILESTONES.md`).
+//! test's recovery item, `spec/SPEC.md` section 7).
 //!
 //! It finds the scratch disk (a block device whose block 1 is not a GPT
 //! header: the test machine's second disk), and writes every one of its

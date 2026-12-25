@@ -9,7 +9,7 @@ use libsys::root::RootInfo;
 use libsys::{self as sys, Cap, Error, MsgInfo, ObjectType, Rights, Wait};
 use silica_formats::ramdisk;
 use silica_proc::root::{self, Root, finish};
-use silica_proc::{Child, FAULT_BADGE, Grant, Program, report, spawn};
+use silica_proc::{Child, FAULT_BADGE, Grant, Prepared, Program, report, spawn};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{free_slot, release_slot};
 use silica_rt::mem::{self, Object};
@@ -258,18 +258,30 @@ impl Tests {
 
     /// Round trips while the root task keeps moving both programs between
     /// processors: a move is invisible to the thread moved, even in the
-    /// middle of a call, so the client loses and repeats nothing.
+    /// middle of a call, so the client loses and repeats nothing. How often
+    /// the root task runs beside the pair is the scheduler's to say, so
+    /// pairs follow one another until they were moved `MOVES` times.
     fn moved_mid_call(&mut self) -> Outcome {
-        let ep = self.endpoint()?;
+        const MOVES: u64 = 50;
         let cpus = self.root.parent.cpus;
-        let server = self.start(SERVER, [0, 0], 1, &[Grant::lend(ep, Rights::READ)])?.0.thread();
-        let (client, id) = self.start(CLIENT, [200_000, 0], 2, &[Grant::badged(ep, SEND, 1)])?;
-        let client = client.thread();
+        let start_pair = |t: &mut Self| -> Result<_, &'static str> {
+            let ep = t.endpoint()?;
+            let server = t.start(SERVER, [0, 0], 1, &[Grant::lend(ep, Rights::READ)])?.0.thread();
+            let (client, id) = t.start(CLIENT, [200_000, 0], 2, &[Grant::badged(ep, SEND, 1)])?;
+            Ok((server, client.thread(), id))
+        };
+        let (mut server, mut client, mut id) = start_pair(self)?;
         let (start, mut moves) = (silica_rt::clock().now(), 0u64);
         let (limit, mut said) = (self.patience(120 * SECOND), start);
         loop {
             match sys::recv(self.root.parent.exit, Wait::Until(silica_rt::clock().now() + 50_000)) {
-                Ok(m) if m.badge == id && m.words[0] == 0 => break,
+                Ok(m) if m.badge == id && m.words[0] == 0 => {
+                    if moves >= MOVES {
+                        break;
+                    }
+                    self.clean()?;
+                    (server, client, id) = start_pair(self)?;
+                }
                 Ok(m) => {
                     println!("systest:   exit report from {} (client {id}, server {}): status {}", m.badge, id - 1, m.words[0] as i64);
                     return Err("the client lost or repeated a round trip, or the server exited (a line above says which)");
@@ -293,7 +305,7 @@ impl Tests {
             }
         }
         println!("systest: the pair was moved {moves} times during its round trips");
-        if moves < 10 { Err("the pair finished before it was moved often enough to test anything") } else { Ok(()) }
+        Ok(())
     }
 
     /// A million round trips while a third program takes the client's
@@ -549,6 +561,34 @@ impl Tests {
         }
     }
 
+    /// A program with 40 MiB of code that starts where its data ended starts
+    /// with the page tables a small one asks for: they follow its image.
+    /// Before, nothing added any until the program ran, and Clang (75 MB of
+    /// code) could not be started with gigabytes free.
+    fn a_large_program_starts(&mut self) -> Outcome {
+        // `stress`, one of its headers that loads nothing made a segment.
+        let mut image = self.stress.to_vec();
+        let at = |f: &[u8], at: usize, n: usize| f[at..at + n].iter().rev().fold(0usize, |v, b| v << 8 | *b as usize);
+        let (first, size, count) = (at(&image, 32, 8), at(&image, 54, 2), at(&image, 56, 2));
+        let header = (0..count).map(|i| first + i * size).find(|h| at(&image, *h, 4) != 1).ok_or("stress has no header to spare")?;
+        for (word, value) in [1 | 5 << 32, 0, 0x1041_4000, 0x1041_4000, 0, 40 << 20, 0x1000].into_iter().enumerate() {
+            image[header + 8 * word..][..8].copy_from_slice(&u64::to_le_bytes(value));
+        }
+        let shared = Prepared::new(&self.root.parent, &image).map_err(|_| "a large image was not loaded")?;
+        let sched = self.time_on(0)?;
+        self.next_id += 1;
+        let id = self.next_id;
+        let args = [BLOCKS, 16, 16, 1 << 16, 0, 0, 0, 0];
+        let prog = Program { args, sched: Some(sched), prepared: Some(&shared), ..Program::new(&[], id) };
+        let child = spawn(&self.root.parent, &prog).map_err(|e| {
+            println!("systest:   spawn failed: {e:?} ({} bytes free)", mem::available());
+            "a large program was not started"
+        })?;
+        let ended = self.next_exit(60 * SECOND);
+        child.destroy().map_err(|_| "cannot end the large program")?;
+        if ended? == (id, 0) { Ok(()) } else { Err("the large program did not run") }
+    }
+
     fn failed_spawn_returns_grants(&mut self) -> Outcome {
         let endpoint = self.endpoint()?;
         let memory = self.object(ObjectType::Untyped, 12)?;
@@ -707,7 +747,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     };
     let mut failed = false;
     type Test = fn(&mut Tests) -> Outcome;
-    let tests: [(&str, Test); 18] = [
+    let tests: [(&str, Test); 19] = [
         ("the_processors_instructions_are_in_use_and_right", |_| the_processors_instructions_are_in_use_and_right()),
         ("lent_memory_taken_back_any_number_of_times", Tests::lent_memory_taken_back_any_number_of_times),
         ("memory_freed_at_one_size_serves_another", Tests::heap_churn),
@@ -718,6 +758,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         ("failed_spawn_returns_grants", Tests::failed_spawn_returns_grants),
         ("a_program_starts_from_memory_in_pieces", Tests::a_program_starts_from_memory_in_pieces),
         ("a_program_gets_what_its_objects_leave", Tests::a_program_gets_what_its_objects_leave),
+        ("a_large_program_starts", Tests::a_large_program_starts),
         ("a_million_round_trips_on_one_processor", |t| t.round_trips(1, 1_000_000, |_| (1, 1))),
         ("a_million_round_trips_across_processors", |t| t.round_trips(1, 1_000_000, |_| (1, 2))),
         ("four_pairs_on_eight_processors", |t| t.round_trips(4, 250_000, |i| (2 * i, 2 * i + 1))),
@@ -751,6 +792,61 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     finish(true)
 }
 
+/// The runtime's `memchr`, which the C library gives C.
+fn first_zero(bytes: &[u8]) -> Option<usize> {
+    unsafe extern "C" {
+        fn memchr(p: *const u8, byte: i32, n: usize) -> *const u8;
+    }
+    // SAFETY: the slice's own bytes.
+    #[allow(unsafe_code)]
+    let at = unsafe { memchr(bytes.as_ptr(), 0, bytes.len()) };
+    (!at.is_null()).then(|| at.addr() - bytes.as_ptr().addr())
+}
+
+/// What the compiler calls to copy, set and compare memory, and the search
+/// the C library has: at every length up to where each is in its longest
+/// loop, both ways over itself, they do what one byte at a time does.
+fn memory_moves_and_compares_as_bytes_do() -> Outcome {
+    const N: usize = 1024;
+    let byte = |i: usize| (i * 7 + i / 251) as u8;
+    let start: [u8; N] = core::array::from_fn(byte);
+    for n in 0..400 {
+        for (from, to) in [(64, 1), (64, 63), (64, 65), (64, 96), (65, 500), (500, 67)] {
+            let mut m = start;
+            // The length is not one the compiler may know, or it calls nothing.
+            m.copy_within(from..from + core::hint::black_box(n), to);
+            let right = |(i, b): (usize, &u8)| *b == byte(if (to..to + n).contains(&i) { i - to + from } else { i });
+            if !m.iter().enumerate().all(right) {
+                println!("systest: {n} bytes from {from} to {to}");
+                return Err("memory moved wrong");
+            }
+        }
+        let (at, mut m) = (n % 33, start);
+        m[at..at + core::hint::black_box(n)].fill(0xA5);
+        if !m.iter().enumerate().all(|(i, b)| *b == if (at..at + n).contains(&i) { 0xA5 } else { byte(i) }) {
+            return Err("memory set wrong");
+        }
+        if n == 0 {
+            continue;
+        }
+        // One byte differs, first, in the middle or last.
+        for d in [0, n / 2, n - 1] {
+            let mut m = start;
+            m[at + d] ^= 0x80;
+            let (a, b) = (&start[at..at + core::hint::black_box(n)], &m[at..at + n]);
+            if a == b || a.cmp(b) != a[d].cmp(&b[d]) || a[..d] != b[..d] {
+                return Err("memory compared wrong");
+            }
+            m = [1; N];
+            m[at + d] = 0;
+            if first_zero(&m[at..at + n]) != Some(d) || first_zero(&m[at..at + d]).is_some() {
+                return Err("a byte was not found where it is");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The features the kernel found reached this program, and what is done with
 /// them is right on this architecture: digests the standards give, over
 /// more than every vector loop takes at once. A processor may lack any one of
@@ -762,6 +858,7 @@ fn the_processors_instructions_are_in_use_and_right() -> Outcome {
     if has == silica_accel::Features::NONE {
         return Err("no processor feature reached the program");
     }
+    memory_moves_and_compares_as_bytes_do()?;
     let mut a = [b'a'; 1000];
     if silica_accel::crc32::crc32(&a) != 0x9A38_DA03 {
         return Err("a wrong CRC-32");

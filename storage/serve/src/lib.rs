@@ -20,6 +20,7 @@
 extern crate alloc;
 
 mod locks;
+pub mod windows;
 
 use alloc::vec::Vec;
 use locks::{Locks, Refused};
@@ -32,15 +33,14 @@ use silica_rt::ipc::{Handle, free_slot};
 use silica_rt::mem::{Lent, SharedMemory};
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
+use windows::Windows;
 
-/// Most bytes of a file one `read_frame`, `write_frame`, or `map_ro` moves:
+/// Most bytes of a file one `read_frame` or `write_frame` moves:
 /// a call that asks for more is answered with this much, and asks again, so no
 /// caller holds the server for longer than this takes.
 const CALL_MAX: usize = 1 << 20;
 /// Directories watched for changes, for all clients together.
 const WATCHERS: usize = 64;
-/// Cached read-only mapped file windows (revoked on mutation or eviction).
-const RO_MAPS: usize = 8;
 
 /// Whom a capability's badge says the caller is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,14 +193,6 @@ impl locks::Holder for Holder {
     }
 }
 
-struct RoMap {
-    file: u64,
-    generation: u64,
-    offset: u64,
-    mapped_len: u32,
-    mem: SharedMemory,
-}
-
 /// The server of one volume.
 pub struct Server<H: Host> {
     /// What it serves.
@@ -214,8 +206,8 @@ pub struct Server<H: Host> {
     watchers: Vec<(u64, Handle)>,
     /// Files locked, and who waits for them.
     locks: Locks<Holder>,
-    /// Cached read-only `map_ro` windows (dropped on mutation or pressure).
-    ro_maps: Vec<RoMap>,
+    /// What `map_ro` lends.
+    windows: Windows<SharedMemory>,
     /// Signalled with `unlocked` when a lock's holder goes.
     listen: Cap,
     unlocked: u64,
@@ -227,8 +219,8 @@ pub struct Server<H: Host> {
 impl<H: Host> Server<H> {
     /// A server of `host` whose clients call `endpoint`, and which is to
     /// have its [`Server::unlocked`] called when `listen` is signalled with
-    /// the bits `unlocked`.
-    pub fn new(host: H, endpoint: Cap, listen: Cap, unlocked: u64) -> Server<H> {
+    /// the bits `unlocked`. It keeps up to `windows` bytes of files to lend.
+    pub fn new(host: H, endpoint: Cap, listen: Cap, unlocked: u64, windows: u64) -> Server<H> {
         let object = sys::inspect_slot(slots::SPACE, endpoint.0).ok().flatten().map_or(0, |s| s.object);
         Server {
             host,
@@ -237,7 +229,7 @@ impl<H: Host> Server<H> {
             who: Who::of(0),
             watchers: Vec::new(),
             locks: Locks::new(),
-            ro_maps: Vec::new(),
+            windows: Windows::new(windows),
             listen,
             unlocked,
             buf: Vec::new(),
@@ -245,13 +237,37 @@ impl<H: Host> Server<H> {
         }
     }
 
-    /// Drop all cached `map_ro` windows (e.g. under memory pressure).
-    pub fn evict_ro_maps(&mut self) {
-        self.ro_maps.clear();
+    /// Memory is short: take back most of what files are lent in.
+    pub fn shrink(&mut self) {
+        self.windows.shrink();
     }
 
-    fn invalidate_ro(&mut self, file: u64) {
-        self.ro_maps.retain(|m| m.file != file);
+    /// Bytes `from` to `to` of file `id` are about to change; what lies
+    /// between its end and `from`, if anything, becomes zeros. Said before
+    /// it is done, so that what fails halfway leaves nothing old behind.
+    fn changing(&mut self, id: u64, from: u64, to: u64) {
+        if self.windows.has(id) {
+            let size = self.host.volume().ok().and_then(|v| v.stat(id).ok()).map_or(0, |s| s.size);
+            self.windows.changed(id, from.min(size), to);
+        }
+    }
+
+    /// The file `name` in directory `dir`, if any of it is lent.
+    fn lent_file(&mut self, dir: u64, name: &str) -> Option<u64> {
+        if self.windows.is_empty() {
+            return None;
+        }
+        let (id, _) = self.host.volume().ok()?.lookup(dir, name).ok()?;
+        self.windows.has(id).then_some(id)
+    }
+
+    /// `file` was removed, or replaced by another, unless it is still there.
+    fn removed(&mut self, file: Option<u64>) {
+        if let Some(id) = file
+            && self.host.volume().is_ok_and(|v| v.stat(id).is_err())
+        {
+            self.windows.removed(id);
+        }
     }
 
     /// The holder of some lock is gone: give it to who waits.
@@ -317,7 +333,9 @@ impl<H: Host> Server<H> {
                 Err(e) => return Err(e),
             }
         }
+        let replaced = self.lent_file(target.id, new_name);
         self.host.volume()?.rename(from, name, target.id, new_name, now()).map_err(dir_error)?;
+        self.removed(replaced);
         self.changed(from);
         self.changed(target.id);
         Ok(())
@@ -428,7 +446,9 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
     #[inline]
     fn unlink(&mut self, name: &str) -> Result<dir::UnlinkReply, DirError> {
         let id = self.who.id;
+        let file = self.lent_file(id, name);
         self.host.volume()?.unlink(id, name, now()).map_err(dir_error)?;
+        self.removed(file);
         self.changed(id);
         Ok(dir::UnlinkReply {})
     }
@@ -436,7 +456,9 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
     #[inline]
     fn rename(&mut self, old_name: &str, new_name: &str) -> Result<dir::RenameReply, DirError> {
         let id = self.who.id;
+        let replaced = self.lent_file(id, new_name);
         self.host.volume()?.rename(id, old_name, id, new_name, now()).map_err(dir_error)?;
+        self.removed(replaced);
         self.changed(id);
         Ok(dir::RenameReply {})
     }
@@ -551,8 +573,8 @@ impl<H: Host> file::Server<Handle> for Server<H> {
 
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<file::WriteReply, FileError> {
         let id = self.who.id;
+        self.changing(id, offset, offset.saturating_add(data.len() as u64));
         self.file()?.write(id, offset, data, now()).map_err(file_error)?;
-        self.invalidate_ro(id);
         Ok(file::WriteReply { written: data.len() as u32 })
     }
 
@@ -572,6 +594,7 @@ impl<H: Host> file::Server<Handle> for Server<H> {
     fn write_frame(&mut self, offset: u64, frame: Handle, frame_offset: u32, len: u32) -> Result<file::WriteFrameReply, FileError> {
         let id = self.who.id;
         let (lent, len) = Self::lent(&frame, frame_offset, len, Rights::READ)?;
+        self.changing(id, offset, offset.saturating_add(len as u64));
         let fs = self.host.volume().map_err(no_file)?;
         // The caller can change its frame while it is read: what is
         // written is what was copied out, piece by piece.
@@ -584,15 +607,14 @@ impl<H: Host> file::Server<Handle> for Server<H> {
             fs.write(id, offset + done as u64, &self.buf[..n], stamp).map_err(file_error)?;
             done += n;
         }
-        self.invalidate_ro(id);
         Ok(file::WriteFrameReply { written: done as u32 })
     }
 
     #[inline(never)]
     fn truncate(&mut self, size: u64) -> Result<file::TruncateReply, FileError> {
         let id = self.who.id;
+        self.changing(id, size, u64::MAX);
         self.file()?.truncate(id, size, now()).map_err(file_error)?;
-        self.invalidate_ro(id);
         Ok(file::TruncateReply {})
     }
 
@@ -626,32 +648,22 @@ impl<H: Host> file::Server<Handle> for Server<H> {
     #[inline(never)]
     fn map_ro(&mut self, offset: u64, len: u64) -> Result<file::MapRoReply<Handle>, FileError> {
         let id = self.who.id;
-        let stat = self.file()?.stat(id).map_err(file_error)?;
-        let avail = stat.size.saturating_sub(offset);
-        let mapped_len = (len.min(avail) as usize).min(CALL_MAX);
-        if let Some(m) = self
-            .ro_maps
-            .iter()
-            .find(|m| m.file == id && m.generation == stat.generation && m.offset == offset && m.mapped_len as usize >= mapped_len)
-        {
-            return Ok(file::MapRoReply {
-                frame: Handle::mint(m.mem.frame(), Rights::READ, 0),
-                frame_offset: 0,
-                mapped_len: mapped_len as u32,
-            });
+        let volume = self.host.volume().map_err(no_file)?;
+        let size = volume.stat(id).map_err(file_error)?.size;
+        if offset >= size {
+            return Err(FileError::Invalid);
         }
-        let bits = mapped_len.max(4096).next_power_of_two().trailing_zeros() as u8;
-        let mem = SharedMemory::new(bits).map_err(|_| FileError::NoRoom)?;
-        if mapped_len > 0 {
+        let piece = self.windows.get(id, offset, size, |mem, from, len| {
             let shared = mem.shared();
-            let _ = self.file()?.read_with(id, offset, mapped_len, &mut |at, piece| shared.write_bytes(at, piece)).map_err(file_error)?;
-        }
-        if self.ro_maps.len() >= RO_MAPS {
-            self.ro_maps.remove(0);
-        }
-        let frame = Handle::mint(mem.frame(), Rights::READ, 0);
-        self.ro_maps.push(RoMap { file: id, generation: stat.generation, offset, mapped_len: mapped_len as u32, mem });
-        Ok(file::MapRoReply { frame, frame_offset: 0, mapped_len: mapped_len as u32 })
+            volume.read_through(id, from, len, &mut |at, piece| shared.write_bytes(at, piece)).map(|_| ())
+        });
+        let (mem, from, bytes) = piece.map_err(file_error)?.ok_or(FileError::NoRoom)?;
+        let end = size.min(from + bytes).min(offset.saturating_add(len));
+        Ok(file::MapRoReply {
+            frame: windows::lend(mem).ok_or(FileError::NoRoom)?,
+            frame_offset: (offset - from) as u32,
+            mapped_len: (end - offset) as u32,
+        })
     }
 
     #[inline(never)]
@@ -666,8 +678,8 @@ impl<H: Host> file::Server<Handle> for Server<H> {
         let end = offset.checked_add(len).ok_or(FileError::Invalid)?;
         let stat = self.file()?.stat(id).map_err(file_error)?;
         if end > stat.size {
+            self.changing(id, end, u64::MAX);
             self.file()?.truncate(id, end, now()).map_err(file_error)?;
-            self.invalidate_ro(id);
         }
         Ok(file::AllocateReply {})
     }

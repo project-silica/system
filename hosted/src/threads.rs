@@ -1,7 +1,7 @@
 //! Threads, their thread-local data, futexes and sleeping.
 //!
 //! Each thread has a record (its thread block's runtime word): its number,
-//! its last error, the notification it waits on, and what it was started
+//! the notification it waits on, and what it was started
 //! with. A futex wait is a wait on the thread's own notification, with the
 //! futex's address in a list the wakers search; the kernel keeps nothing
 //! for it. A thread that ends says so through a futex in its record, which
@@ -12,7 +12,7 @@ use crate::sync::Lock;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::alloc::Layout;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use silica_rt::mem::Object;
 use silica_rt::sys::{self, Cap, ObjectType, Wait, block};
 use silica_rt::thread::Thread;
@@ -20,7 +20,6 @@ use silica_rt::thread::Thread;
 /// A thread's record.
 pub struct Record {
     pub tid: u32,
-    pub errno: AtomicI32,
     note: Object,
     woken: AtomicBool,
     /// Not 0 once the thread has ended (its futex).
@@ -44,11 +43,6 @@ pub fn me() -> &'static Record {
     // SAFETY: every thread's block holds its record from its start
     // (`start_main`, `spawn`) until it is joined, after it has ended.
     unsafe { &*(silica_rt::thread::runtime_word() as *const Record) }
-}
-
-/// Set the calling thread's error number.
-pub fn set_errno(e: i32) {
-    me().errno.store(e, Ordering::Relaxed);
 }
 
 struct Ptr(*const Record);
@@ -118,17 +112,7 @@ fn area_layout(t: &Tls, stack: usize) -> Option<Layout> {
 
 fn record(tid: u32, entry: Option<extern "C" fn(usize)>, arg: usize) -> Option<Box<Record>> {
     let note = Object::new(ObjectType::Notification, 0).ok()?;
-    Some(Box::new(Record {
-        tid,
-        errno: AtomicI32::new(0),
-        note,
-        woken: AtomicBool::new(false),
-        done: AtomicU32::new(0),
-        entry,
-        arg,
-        thread: None,
-        area: None,
-    }))
+    Some(Box::new(Record { tid, note, woken: AtomicBool::new(false), done: AtomicU32::new(0), entry, arg, thread: None, area: None }))
 }
 
 /// Give the first thread its record and thread-local data.

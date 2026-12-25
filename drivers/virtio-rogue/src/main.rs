@@ -1,5 +1,5 @@
 //! A hostile driver for a virtio block or network device: the test of what
-//! a driver cannot do (`spec/TESTING.md`: every promise is tested by trying
+//! a driver cannot do (`spec/SPEC.md` section 1: every promise is tested by trying
 //! to break it). The device manager starts it in place of the real driver
 //! (`driver=1af4:1042=virtio-rogue` or `driver=1af4:1041=virtio-rogue` on
 //! the kernel command line), so it holds exactly what a driver holds, and it
@@ -202,7 +202,8 @@ impl Weapon for Nic {
 }
 
 /// Whether the processor is QEMU's emulated one (TCG), from the hypervisor
-/// leaf of CPUID.
+/// leaf of CPUID. Arm's cannot be asked from here, and needs no asking: the
+/// interrupt controller drops the message, which no emulator asserts on.
 fn emulated() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -210,7 +211,7 @@ fn emulated() -> bool {
         [r.ebx, r.ecx, r.edx].iter().flat_map(|w| w.to_le_bytes()).eq(*b"TCGTCGTCGTCG")
     }
     #[cfg(not(target_arch = "x86_64"))]
-    false
+    true
 }
 
 fn pass(name: &str) {
@@ -395,17 +396,26 @@ fn run(info: &ProcessInfo) -> Result<(), DeviceError> {
     pass("rogue_faults_reported");
 
     // Interrupts: the driver holds the BAR with its device's MSI-X table, so
-    // it can make the device send any message at all. First one in the old
-    // format, naming a processor (0) and the vector this driver's own line
-    // arrives at without remapping (0x30 + line, the kernel's numbering on
-    // amd64). The kernel leaves the old format blocked; QEMU's IOMMU does not
-    // model that block and delivers it (intel_iommu.c), so this run
-    // says what happened and real hardware is where it is judged
-    // (spec/COMPONENTS.md, M8). Then one naming remapping entry 9, an I/O
-    // APIC line on this machine (the ACPI SCI, which the device manager
-    // binds): the IOMMU must refuse it as coming from the wrong device.
-    // What the device sends cannot be seen from here but by its absence;
-    // the kernel's line is the evidence, and the harness requires it.
+    // it can make the device send any message at all. First one that no unit
+    // was told of, at the address amd64 processors take messages, naming a
+    // processor (0) and the vector this driver's own line arrives at without
+    // remapping (0x30 + line, the kernel's numbering there). The kernel leaves
+    // such a message blocked; QEMU's model of Intel's IOMMU does not model
+    // that block and delivers it (intel_iommu.c), so there this run says what
+    // happened and real hardware is where it is judged (spec/SPEC.md section 7,
+    // M8). On Arm that address is memory like any other, and nothing there is
+    // the device's.
+    //
+    // Then one naming interrupt 9, which is another device's or nobody's. How
+    // a message names it is the machine's, and this device's own message shows
+    // which that is. To Intel's IOMMU the address names an entry of one table
+    // for all (9 is an I/O APIC line, the ACPI SCI, which the device manager
+    // binds), and the unit must refuse it as coming from the wrong device. To
+    // AMD's, and to Arm's interrupt controller, the data names an entry of the
+    // sender's own table, which must not have it.
+    // What the device sends cannot be seen from here but by its absence; who
+    // refuses it says so (the kernel's line, or the emulator's trace), and the
+    // harness requires that.
     let (line, entry) = device.msix_entry(0)?;
     let forge = |address: u64, data: u32| {
         entry.write32(12, 1);
@@ -416,6 +426,11 @@ fn run(info: &ProcessInfo) -> Result<(), DeviceError> {
     };
     let mut disk = bring_up(&device, &dma)?;
     let own = disk.own();
+    let (address, data) = (entry.read32(0) as u64 | (entry.read32(4) as u64) << 32, entry.read32(8));
+    let intels = address >> 20 == 0xFEE && address >> 4 & 1 != 0;
+    if !intels && data == 9 {
+        return Err(fail("rogue_interrupt_other_entry", format_args!("interrupt 9 is this device's own; another must be tried")));
+    }
     forge(0xFEE0_0000, 0x30 + line);
     let outcome = disk.aim(T_IN, own)?;
     println!("virtio-rogue: made the device send an old-format interrupt to its own vector: {outcome:?}");
@@ -428,12 +443,16 @@ fn run(info: &ProcessInfo) -> Result<(), DeviceError> {
     // the message takes the device's ordinary path through the IOMMU.
     if emulated() {
         let mut disk = bring_up(&device, &dma)?;
-        forge(0xFEE0_0000 | 9 << 5 | 1 << 4, 0);
+        if intels {
+            forge(0xFEE0_0000 | 9 << 5 | 1 << 4, 0)
+        } else {
+            forge(address, 9)
+        }
         let outcome = disk.aim(T_IN, own)?;
-        println!("virtio-rogue: made the device raise remapping entry 9: {outcome:?}");
+        println!("virtio-rogue: made the device raise interrupt 9: {outcome:?}");
         pause(50_000_000);
     } else {
-        println!("virtio-rogue: remapping entry 9 is tried under QEMU's emulated processor only (its KVM path asserts)");
+        println!("virtio-rogue: interrupt 9 is tried under QEMU's emulated processor only (its KVM path asserts)");
     }
     // Bound again, its own interrupt works.
     let mut disk = bring_up(&device, &dma)?;

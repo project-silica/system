@@ -19,13 +19,25 @@ fuzz_target!(|image: &[u8]| {
         let wanted: Vec<_> = rest
             .iter()
             .take(16)
-            .map(|&b| if b & 1 == 0 { silica_proc::Placement::Any } else { silica_proc::Placement::Fixed(u32::from(b >> 1)) })
+            .map(|&b| match b & 1 {
+                0 => silica_proc::Placement::Any,
+                _ => silica_proc::Placement::Fixed(u32::from(b >> 2)),
+            })
             .collect();
-        let placed = silica_proc::place(&wanted, cpus);
+        // What a kernel says of its processors, and what none should.
+        let words: Vec<u16> = boot[1..].iter().map(|&b| u16::from(b % 18).wrapping_sub(1)).collect();
+        let processors =
+            silica_proc::Processors { count: cpus, cache: &words, sibling: &words[8..], node: &boot[4..12], kind: &boot[20..] };
+        let placed = silica_proc::place(&wanted, &processors);
         assert_eq!(placed.len(), wanted.len());
         for &(cpu, _) in &placed {
             assert!(cpu < cpus, "placed CPU out of range");
         }
+        // Nothing is given a second service while a processor past the first
+        // has none.
+        let on = |c: usize| placed.iter().filter(|p| p.0 == c).count();
+        let chosen = |c: usize| wanted.iter().zip(&placed).any(|(w, p)| *w == silica_proc::Placement::Any && p.0 == c);
+        assert!((1..cpus).all(|c| on(c) > 0) || (1..cpus).all(|c| !chosen(c) || on(c) == 1), "a processor was left idle");
     }
 
     let Ok(pages) = silica_proc::check_image(image) else { return };

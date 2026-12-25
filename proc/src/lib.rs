@@ -13,7 +13,7 @@
 #![deny(unsafe_code)]
 
 use libsys::{self as sys, Cap, Error, ObjectType, Rights};
-use silica_formats::elf::{EM_NATIVE, Elf, ElfError, PF_W, PF_X};
+use silica_formats::elf::{EM_NATIVE, Elf, ElfError, PF_W, PF_X, Segment};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{free_slot, release_slot};
 use silica_rt::mem::{self, Object};
@@ -56,8 +56,6 @@ pub const ZERO_PAGES: usize = 64;
 pub struct Parent {
     /// The parent's CapSpace.
     pub space: Cap,
-    /// The parent's address space.
-    pub aspace: Cap,
     /// A page-aligned address in the parent's address space with 2 MiB of
     /// nothing mapped after it (2 MiB-aligned to enable large-page `Prepared`
     /// loading): where the child's memory is filled in.
@@ -166,7 +164,6 @@ impl Parent {
     pub fn of(info: &ProcessInfo, exit: Cap, scratch: usize) -> Parent {
         Parent {
             space: slots::SPACE,
-            aspace: slots::ASPACE,
             scratch,
             exit,
             fault: Cap::NONE,
@@ -401,9 +398,9 @@ pub struct Program<'a> {
     /// Slots in its CapSpace, in bits (at least 8; room is needed for the
     /// grants, one slot per megabyte of image, and what it makes itself).
     pub space_bits: u8,
-    /// Size in bits of its address-space object: a header page, the root
-    /// table and one page table per further page (16: about 20 MiB of
-    /// mappings; a program that maps more, or far apart, needs more).
+    /// Size in bits of its address-space object, at least: a header page,
+    /// the root table and one page table per further page. It is larger if
+    /// the image needs it, so this is for what the program maps itself.
     pub aspace_bits: u8,
     /// Its log: a ring frame of `silica_rt::log::BITS` and what wakes the
     /// log service (derived into `slots::LOG` and `slots::LOG_WAKE`); without
@@ -522,39 +519,96 @@ pub const MAX_SEGMENTS: usize = 16;
 /// `spawn` loads by; fuzzed (`system/proc/fuzz`, target `image`).
 struct CheckedImage<'a> {
     elf: Elf<'a>,
-    pages: [(u64, u64); MAX_SEGMENTS],
-    count: usize,
+    /// The segments, each with its pages, as they were when checked: the image
+    /// may be a file somebody writes to meanwhile, and is not asked again.
+    segments: Vec<(Segment<'a>, (u64, u64))>,
+    /// The first of all the pages and the end of the last.
+    span: (u64, u64),
 }
 
-/// Stack-allocated segment page ranges returned by [`check_image_elf`].
 fn check_image_elf<'a>(image: &'a [u8]) -> Result<CheckedImage<'a>, SpawnError> {
     let elf = Elf::parse(image, EM_NATIVE).map_err(SpawnError::Image)?;
-    let mut pages = [(0u64, 0u64); MAX_SEGMENTS];
-    let mut count = 0usize;
+    let mut segments: Vec<(Segment, (u64, u64))> = Vec::new();
+    let mut span = (u64::MAX, 0);
     for seg in elf.segments() {
         if seg.flags & PF_W != 0 && seg.flags & PF_X != 0 {
             return Err(SpawnError::Segment);
         }
         let start = seg.vaddr & !0xFFF;
         let end = seg.vaddr.checked_add(seg.memsz).and_then(|e| e.checked_add(0xFFF)).ok_or(SpawnError::Segment)? & !0xFFF;
-        if end > INFO_VADDR as u64 || count == MAX_SEGMENTS {
+        if end > INFO_VADDR as u64 || segments.len() == MAX_SEGMENTS {
             return Err(SpawnError::Segment);
         }
-        if pages[..count].iter().any(|&(s, e)| start < e && s < end) {
+        if segments.iter().any(|&(_, (s, e))| start < e && s < end) {
             return Err(SpawnError::Segment);
         }
-        pages[count] = (start, end);
-        count += 1;
+        span = (start.min(span.0), end.max(span.1));
+        segments.push((seg, (start, end)));
     }
-    if count == 0 {
+    if span.0 >= span.1 {
         return Err(SpawnError::Segment);
     }
-    Ok(CheckedImage { elf, pages, count })
+    Ok(CheckedImage { elf, segments, span })
 }
 
 pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
-    let checked = check_image_elf(image)?;
-    Ok(checked.pages[..checked.count].to_vec())
+    Ok(check_image_elf(image)?.segments.into_iter().map(|(_, pages)| pages).collect())
+}
+
+/// The frames that cover the pages of `[start, end)`, as `(address, bits)`:
+/// each the largest that fits, up to 1 MiB. With `large`, and room for one,
+/// the first few lead up to a 2 MiB boundary and large pages follow: a
+/// linker starts a program's code wherever its data ends, and a compiler's
+/// 75 MB of it then took 38 page tables and as many times the TLB.
+fn frames(start: u64, end: u64, large: bool) -> impl Iterator<Item = (u64, u8)> {
+    const LARGE: u64 = 1 << sys::LARGE_BITS;
+    let boundary = start.next_multiple_of(LARGE);
+    let first = if large && end.saturating_sub(boundary) >= LARGE { boundary } else { end };
+    let mut at = start;
+    core::iter::from_fn(move || {
+        let (upto, most) = if at < first { (first, CHUNK_BITS) } else { (end, sys::LARGE_BITS) };
+        let bits = upto.checked_sub(at)?.checked_ilog2()?.min(most.into()) as u8;
+        let frame = (at, bits);
+        at += 1 << bits;
+        Some(frame)
+    })
+}
+
+/// The page tables that hold `frames`, which are in the order of their
+/// addresses but for the segments, or a few more.
+fn page_tables(frames: impl Iterator<Item = (u64, u8)>) -> u64 {
+    let mut last = u64::MAX;
+    let mut tables = 0;
+    for (at, bits) in frames.filter(|&(_, bits)| bits < sys::LARGE_BITS) {
+        let (from, to) = (at >> sys::LARGE_BITS, (at + (1 << bits) - 1) >> sys::LARGE_BITS);
+        tables += to - from + u64::from(from != last);
+        last = to;
+    }
+    tables
+}
+
+/// Size in bits of the address-space object `prog` starts with: what it asks
+/// for, or what its image needs if that is more. Its own mappings can add
+/// page tables later; before it runs nobody can.
+fn aspace_bits(prog: &Program) -> Result<u8, SpawnError> {
+    // Above the page tables of an image: the tables of its gigabytes, one
+    // more if it lies across two, and the one above them.
+    let image = |tables: u64, (low, high): (u64, u64)| tables + (high.saturating_sub(low) >> 30) + 3;
+    let whole = |bytes: &[u8]| -> Result<u64, SpawnError> {
+        let CheckedImage { segments, span, .. } = check_image_elf(bytes)?;
+        let frames = segments.iter().flat_map(|&(_, (start, end))| frames(start, end, false));
+        Ok(image(page_tables(frames), span))
+    };
+    // The header, the root, and three for the start-up record, IPC buffer
+    // and stack, which are next to each other.
+    let mut pages = 5 + match prog.prepared {
+        Some(prep) => image(prep.tables, prep.span),
+        None => whole(prog.image)?,
+    };
+    if let Some(interp) = prog.interp {
+        pages += whole(interp)?;
+    }
+    Ok(prog.aspace_bits.max((pages << 12).next_power_of_two().trailing_zeros() as u8))
 }
 
 /// Pre-validated ELF image with immutable read-only segments (`.text`,
@@ -572,11 +626,14 @@ pub struct Prepared {
     has_interp: bool,
     shared: Vec<SharedFrame>,
     writable: Vec<WritableChunk>,
+    /// The page tables both take ([`page_tables`]).
+    tables: u64,
 }
 
 struct SharedFrame {
     frame: Object,
     vaddr: usize,
+    bits: u8,
     rights: Rights,
 }
 
@@ -593,8 +650,7 @@ impl Prepared {
     /// by this `Prepared`. Writable initializers are copied out so the caller
     /// may drop `image` immediately after `Prepared::new` returns.
     pub fn new(p: &Parent, image: &[u8]) -> Result<Prepared, SpawnError> {
-        let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
-        let span = elf.span().ok_or(SpawnError::Segment)?;
+        let CheckedImage { elf, segments, span } = check_image_elf(image)?;
         let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
         let scratch_large = p.scratch & ((1usize << sys::LARGE_BITS) - 1) == 0;
@@ -608,17 +664,17 @@ impl Prepared {
             has_interp,
             shared: Vec::new(),
             writable: Vec::new(),
+            tables: 0,
         };
-        for (seg, &(start, end)) in elf.segments().zip(&pages[..page_count]) {
+        for (seg, (start, end)) in segments {
             let writable = seg.flags & PF_W != 0;
             let rights = Rights(
                 Rights::READ.0 | if writable { Rights::WRITE.0 } else { 0 } | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
             );
-            let mut at = start;
-            while at < end {
-                let large_mask = (1u64 << sys::LARGE_BITS) - 1;
-                let max_bits = if !writable && scratch_large && (at & large_mask) == 0 { sys::LARGE_BITS } else { CHUNK_BITS };
-                let bits = (63 - (end - at).leading_zeros() as u8).min(max_bits);
+            // The next last.
+            let mut todo: Vec<(u64, u8)> = frames(start, end, !writable && scratch_large).collect();
+            todo.reverse();
+            while let Some((at, bits)) = todo.pop() {
                 let size = 1u64 << bits;
                 let from = at.max(seg.vaddr);
                 let off = (from - seg.vaddr) as usize;
@@ -631,9 +687,16 @@ impl Prepared {
                 if writable {
                     prep.writable.push(WritableChunk { vaddr: at as usize, bits, rights, data: data.to_vec(), offset });
                 } else {
-                    let frame = Object::new(ObjectType::Frame, bits)?;
+                    let frame = match Object::new(ObjectType::Frame, bits) {
+                        // The memory is there, but not in one piece.
+                        Err(Error::NoMemory) if bits > PIECE_MIN_BITS => {
+                            todo.extend([(at + size / 2, bits - 1), (at, bits - 1)]);
+                            continue;
+                        }
+                        frame => frame?,
+                    };
                     if !data.is_empty() {
-                        if let Err(e) = sys::map(p.aspace, frame.cap(), p.scratch, rw) {
+                        if let Err(e) = mem::map_growing(frame.cap(), p.scratch, rw) {
                             // SAFETY: `frame` was not mapped.
                             #[allow(unsafe_code)]
                             unsafe {
@@ -654,11 +717,12 @@ impl Prepared {
                             return Err(e.into());
                         }
                     }
-                    prep.shared.push(SharedFrame { frame, vaddr: at as usize, rights });
+                    prep.shared.push(SharedFrame { frame, vaddr: at as usize, bits, rights });
                 }
-                at += size;
             }
         }
+        let shared = prep.shared.iter().map(|f| (f.vaddr as u64, f.bits));
+        prep.tables = page_tables(shared.chain(prep.writable.iter().map(|w| (w.vaddr as u64, w.bits))));
         prep.writable.sort_by_key(|w| core::cmp::Reverse(w.bits));
         Ok(prep)
     }
@@ -706,6 +770,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     {
         return Err(SpawnError::Kernel(Error::BadArg));
     }
+    let prog = &Program { aspace_bits: aspace_bits(prog)?, ..*prog };
     // Three slots for the child's objects and three to work with.
     let mut got = [0u64; 6];
     for i in 0..got.len() {
@@ -768,7 +833,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
 }
 
 /// Most blocks the rest of a child's budget may come in ([`budget`]).
-const MAX_PIECES: usize = 8;
+const MAX_PIECES: usize = 16;
 /// The smallest block the rest of a budget is made of: a parent whose free
 /// memory is in smaller pieces than this does not have it.
 const PIECE_MIN_BITS: u8 = 16;
@@ -786,12 +851,12 @@ fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
         Some(prep) => prep.writable.iter().map(|w| 1u64 << w.bits).sum(),
         None => {
             let checked = check_image_elf(prog.image)?;
-            checked.pages[..checked.count].iter().map(|(start, end)| end - start).sum()
+            checked.segments.iter().map(|(_, (start, end))| end - start).sum()
         }
     };
     if let Some(interp) = prog.interp {
         let checked = check_image_elf(interp)?;
-        image += checked.pages[..checked.count].iter().map(|(start, end)| end - start).sum::<u64>();
+        image += checked.segments.iter().map(|(_, (start, end))| end - start).sum::<u64>();
     }
     let need = size(ObjectType::AddressSpace, prog.aspace_bits)?
         + size(ObjectType::CapSpace, prog.space_bits)?
@@ -802,8 +867,17 @@ fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
         + (1 << sys::IPC_BUFFER_BITS)
         + image
         + if prog.more { 1 << prog.mem_bits.saturating_sub(2) } else { 0 };
-    let bits = (2 * need).next_power_of_two().trailing_zeros() as u8;
-    Ok(bits.clamp(12, prog.mem_bits.saturating_sub(1).max(12)))
+    Ok(objects_block((2 * need).next_power_of_two().trailing_zeros() as u8, prog.mem_bits))
+}
+
+/// The block for objects that need `2^need` bytes, in a budget of
+/// `2^mem_bits`. The rest is a block of each size from this one's up, so in a
+/// budget far above what the objects need theirs is larger, and half of
+/// [`MAX_PIECES`] is always left for sizes that come in halves. Nothing is
+/// lost by it: the child has what the objects leave ([`leftover`]).
+fn objects_block(need: u8, mem_bits: u8) -> u8 {
+    let least = mem_bits.saturating_sub(MAX_PIECES as u8 / 2);
+    need.max(least).clamp(12, mem_bits.saturating_sub(1).max(12))
 }
 
 /// A child's budget of `2^bits` bytes: a block of `2^objects` for its
@@ -948,7 +1022,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             sys::retype(c.objects, ObjectType::Frame, bits, p.space, tmp.0, 1)?;
             carved(bits);
             if let Some(fill) = fill {
-                sys::map(p.aspace, tmp, p.scratch, rw)?;
+                mem::map_growing(tmp, p.scratch, rw)?;
                 fill(p.scratch);
                 // SAFETY: nothing but `fill`, which has returned, used the mapping.
                 #[allow(unsafe_code)]
@@ -1032,23 +1106,17 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         let ent = prep.entry.checked_add(bias).ok_or(SpawnError::Segment)?;
         (ent, phdr, prep.phent, prep.phnum, prep.has_interp)
     } else {
-        let CheckedImage { elf, pages, count: page_count } = check_image_elf(image)?;
-        let span = elf.span().ok_or(SpawnError::Segment)?;
+        let CheckedImage { elf, segments, span } = check_image_elf(image)?;
         let bias = if elf.pie { pick_aslr_bias(span.0, span.1, PIE_REGION_LO, PIE_REGION_HI)? } else { 0 };
         let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
         // Cover each segment's [start, end) with frames: the largest power
         // of two that fits what is left, up to 1 MiB each; made largest
         // first (see `mark`), each where it is mapped whatever the order.
-        let segments: Vec<_> = elf.segments().zip(&pages[..page_count]).collect();
-        let mut frames = Vec::new();
-        for (i, &(_, &(start, end))) in segments.iter().enumerate() {
-            let mut at = start;
-            while at < end {
-                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
-                frames.push((bits, at, i));
-                at += 1u64 << bits;
-            }
-        }
+        let mut frames: Vec<_> = segments
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(_, (start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
+            .collect();
         frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
         for (bits, at, i) in frames {
             let seg = &segments[i].0;
@@ -1085,22 +1153,16 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         let Some(interp_bytes) = prog.interp else {
             return Err(SpawnError::Image(ElfError::BadSegment));
         };
-        let CheckedImage { elf: interp_elf, pages: interp_pages, count: interp_count } = check_image_elf(interp_bytes)?;
+        let CheckedImage { elf: interp_elf, segments, span: interp_span } = check_image_elf(interp_bytes)?;
         if !interp_elf.pie || interp_elf.interp().map_err(SpawnError::Image)?.is_some() {
             return Err(SpawnError::Image(ElfError::BadSegment));
         }
-        let interp_span = interp_elf.span().ok_or(SpawnError::Segment)?;
         let ibias = pick_aslr_bias(interp_span.0, interp_span.1, INTERP_REGION_LO, INTERP_REGION_HI)?;
-        let segments: Vec<_> = interp_elf.segments().zip(&interp_pages[..interp_count]).collect();
-        let mut frames = Vec::new();
-        for (i, &(_, &(start, end))) in segments.iter().enumerate() {
-            let mut at = start;
-            while at < end {
-                let bits = (63 - (end - at).leading_zeros() as u8).min(CHUNK_BITS);
-                frames.push((bits, at, i));
-                at += 1u64 << bits;
-            }
-        }
+        let mut frames: Vec<_> = segments
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &(_, (start, end)))| frames(start, end, false).map(move |(at, bits)| (bits, at, i)))
+            .collect();
         frames.sort_by_key(|&(bits, _, _)| core::cmp::Reverse(bits));
         for (bits, at, i) in frames {
             let seg = &segments[i].0;
@@ -1471,6 +1533,20 @@ mod tests {
     use silica_rt::alloc;
     const PF_R: u32 = 4;
 
+    /// A small program can be given as much memory as there is: with a block
+    /// of each size and no more than eight, one of 1 MiB could not be given
+    /// 8 GiB, however much was free.
+    #[test]
+    fn any_budget_leaves_pieces_for_fragments() {
+        for mem_bits in 20..=47u8 {
+            for need in 12..mem_bits {
+                let objects = objects_block(need, mem_bits);
+                assert!(objects >= need && usize::from(mem_bits - objects) <= MAX_PIECES / 2, "{need} of {mem_bits}: {objects}");
+            }
+        }
+        assert_eq!(objects_block(20, 24), 20);
+    }
+
     /// An ELF image for this machine with one loadable segment per
     /// `(vaddr, memsz, flags)`, each with 16 bytes in the file.
     fn image(segments: &[(u64, u64, u32)]) -> Vec<u8> {
@@ -1519,6 +1595,43 @@ mod tests {
         assert_eq!(check_image(b"not a program\n"), Err(SpawnError::Image(ElfError::NotElf)));
     }
 
+    /// Frames cover a range whole and in order, small ones only as far as
+    /// the first large page and after the last, and their tables fit in the
+    /// address space a program starts with.
+    #[test]
+    fn a_large_program_gets_large_pages_and_the_tables_for_the_rest() {
+        const LARGE: u64 = 1 << 21;
+        for (start, end) in [
+            (0, 0x1000),
+            (0x1d1_4000, 0x67b_8000),
+            (0x40_0000, 0x40_0000 + LARGE),
+            (0x40_1000, 0x7f_f000),
+            (LARGE - 0x1000, 9 * LARGE + 0x1000),
+        ] {
+            for large in [false, true] {
+                let all: Vec<_> = frames(start, end, large).collect();
+                let mut at = start;
+                for &(a, bits) in &all {
+                    assert_eq!(a, at);
+                    assert!(bits <= CHUNK_BITS || (large && bits == 21 && a % LARGE == 0), "{bits} at {a:#x}");
+                    at += 1 << bits;
+                }
+                assert_eq!(at, end);
+                let whole = (end / LARGE).saturating_sub(start.div_ceil(LARGE));
+                assert_eq!(all.iter().filter(|f| f.1 == 21).count() as u64, if large { whole } else { 0 });
+                // A table for each 2 MiB that is not one large page.
+                let parts = (end - 1) / LARGE - start / LARGE + 1;
+                assert_eq!(page_tables(all.into_iter()), if large { parts - whole } else { parts }, "{start:#x}..{end:#x} {large}");
+            }
+        }
+        let rx = PF_R | PF_X;
+        let bits = |size: u64, asked: u8| aspace_bits(&Program { aspace_bits: asked, ..Program::new(&image(&[(0x41_4000, size, rx)]), 1) });
+        assert_eq!(bits(8 << 20, 16), Ok(16), "a small program has what it asked for");
+        assert_eq!(bits(40 << 20, 16), Ok(17));
+        assert_eq!(bits(40 << 20, 20), Ok(20));
+        assert_eq!(bits(3 << 30, 16), Ok(23));
+    }
+
     /// What objects leave of their block is covered whole by aligned
     /// Untypeds, each placed where the kernel would carve it.
     #[test]
@@ -1556,7 +1669,6 @@ mod tests {
     fn spawn_rejects_out_of_range_mem_bits() {
         let parent = Parent {
             space: Cap::NONE,
-            aspace: Cap::NONE,
             scratch: 0,
             exit: Cap::NONE,
             fault: Cap::NONE,
@@ -1687,144 +1799,113 @@ pub enum Placement {
     Fixed(u32),
     /// Wherever its parent chooses.
     Any,
-    /// Co-locate with other services sharing the same group ID on the same
-    /// last-level cache (LLC) domain to keep IPC and shared rings L3-hot.
-    CoLocate(u16),
 }
 
-/// The processor each of `wanted` runs on, on a machine of `cpus`
-/// processors: the one it names, or processor 0 when the machine has no
-/// such processor (`true` beside it: the caller says so); for
-/// [`Placement::Any`], the processors after the first in turn (processor 0
-/// on a machine of one), so what the declarations let go is spread over
-/// what processor 0, where everything else runs, does not.
-pub fn place(wanted: &[Placement], cpus: usize) -> Vec<(usize, bool)> {
-    place_by_llc(wanted, &silica_rt::alloc::vec![0u16; cpus])
+/// What the kernel says of the machine's processors, each slice by
+/// processor (`RootInfo`); one missing from a slice shares nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Processors<'a> {
+    /// How many there are.
+    pub count: usize,
+    /// Which last-level cache each is on (`RootInfo::cpu_llc`).
+    pub cache: &'a [u16],
+    /// The other hardware thread of its core (`RootInfo::cpu_smt_sibling`).
+    pub sibling: &'a [u16],
+    /// Which memory it is near (`RootInfo::cpu_numa`).
+    pub node: &'a [u8],
+    /// How fast its core is (`RootInfo::cpu_kind`).
+    pub kind: &'a [u8],
 }
 
-/// Like [`place`], spreading `Placement::Any` services across distinct
-/// last-level cache domains (`cpu_llc[0..cpus]`) before reusing a domain,
-/// while keeping processor 0 reserved for fixed placements when `cpus > 1`.
-pub fn place_by_llc(wanted: &[Placement], cpu_llc: &[u16]) -> Vec<(usize, bool)> {
-    let cpus = cpu_llc.len();
-    place_by_topology(wanted, cpu_llc, &silica_rt::alloc::vec![0u8; cpus], &silica_rt::alloc::vec![libsys::root::CPU_KIND_STANDARD; cpus])
-}
+impl Processors<'_> {
+    fn domain(&self, cpu: usize) -> (u16, u8) {
+        (self.cache.get(cpu).copied().unwrap_or(0), self.node.get(cpu).copied().unwrap_or(0))
+    }
 
-/// Full topology-aware placement using LLC domain (`cpu_llc`), NUMA node
-/// (`cpu_numa`), and core performance class (`cpu_kind`):
-/// - Prefers `CPU_KIND_STANDARD` (P-cores) before `CPU_KIND_EFFICIENCY` (E-cores).
-/// - Spreads `Placement::Any` and distinct `Placement::CoLocate` groups across
-///   distinct `(numa, llc)` domains before reusing a domain.
-/// - Places all members of the same `Placement::CoLocate(group)` onto CPUs in
-///   the same LLC domain so data-plane chains share L3 cache.
-pub fn place_by_topology(wanted: &[Placement], cpu_llc: &[u16], cpu_numa: &[u8], cpu_kind: &[u8]) -> Vec<(usize, bool)> {
-    let cpus = cpu_llc.len();
-    // Group CPUs `1..cpus` by `(llc_id, numa_node)`, sorting P-cores first within each bucket.
-    let mut buckets: Vec<(u16, u8, Vec<usize>)> = Vec::new();
-    if cpus > 1 {
-        for (cpu, &llc) in cpu_llc.iter().enumerate().skip(1) {
-            let numa = cpu_numa.get(cpu).copied().unwrap_or(0);
-            if let Some(b) = buckets.iter_mut().find(|(id, n, _)| *id == llc && *n == numa) {
-                b.2.push(cpu);
-            } else {
-                buckets.push((llc, numa, silica_rt::alloc::vec![cpu]));
-            }
-        }
-        for (_, _, list) in &mut buckets {
-            list.sort_by_key(|&c| (cpu_kind.get(c).copied().unwrap_or(0), c));
+    /// How much of a core `cpu` gives a service, best first: a fast core of
+    /// its own, a slow one, what is left of a core another thread uses, and
+    /// what is left of processor 0's, which everything else runs on.
+    fn rank(&self, cpu: usize) -> u8 {
+        match self.sibling.get(cpu).map(|&s| s as usize) {
+            Some(0) => 3,
+            Some(s) if s < cpu => 2,
+            _ => u8::from(self.kind.get(cpu) == Some(&libsys::root::CPU_KIND_EFFICIENCY)),
         }
     }
-    // Build a spread order visiting one CPU per distinct `(llc, numa)` bucket per round,
-    // with P-core buckets ahead of E-core-only buckets.
-    let mut order: Vec<usize> = Vec::new();
-    let max_len = buckets.iter().map(|(_, _, v)| v.len()).max().unwrap_or(0);
-    for round in 0..max_len {
-        for (_, _, v) in &buckets {
-            if let Some(&cpu) = v.get(round) {
-                order.push(cpu);
-            }
-        }
-    }
-    let mut next = 0usize;
-    let mut group_bucket: Vec<(u16, usize, usize)> = Vec::new(); // (group, bucket_idx, cursor)
-    wanted
-        .iter()
-        .map(|w| match *w {
-            Placement::Fixed(n) if (n as usize) < cpus => (n as usize, false),
-            Placement::Fixed(_) => (0, true),
-            Placement::Any if order.is_empty() => (0, false),
-            Placement::Any => {
-                let c = order[next];
-                next = (next + 1) % order.len();
-                (c, false)
-            }
-            Placement::CoLocate(_) if buckets.is_empty() => (0, false),
-            Placement::CoLocate(group) => {
-                if let Some((_, bidx, cur)) = group_bucket.iter_mut().find(|(g, _, _)| *g == group) {
-                    let list = &buckets[*bidx].2;
-                    let c = list[*cur % list.len()];
-                    *cur += 1;
-                    (c, false)
-                } else {
-                    let seed = order[next];
-                    next = (next + 1) % order.len();
-                    let bidx = buckets.iter().position(|(_, _, v)| v.contains(&seed)).unwrap_or(0);
-                    let list = &buckets[bidx].2;
-                    let start = list.iter().position(|&x| x == seed).unwrap_or(0);
-                    group_bucket.push((group, bidx, start + 1));
-                    (seed, false)
-                }
-            }
-        })
-        .collect()
+}
+
+/// The processor each of `wanted` runs on: the one it names, or processor 0
+/// when the machine has no such processor (`true` beside it: the caller says
+/// so). Processor 0 is for what names it, on any machine with another.
+///
+/// The others go to the processor with the fewest services, those that named
+/// theirs counted first, so none is given a second while one has none. Among
+/// equals the better one is taken, and of the same
+/// rank one on another cache or memory than the last.
+pub fn place(wanted: &[Placement], processors: &Processors<'_>) -> Vec<(usize, bool)> {
+    let cpus = processors.count.max(1);
+    let mut order: Vec<usize> = (cpus.min(2) - 1..cpus).collect();
+    // The n-th of its rank and domain comes in round n of its rank.
+    let round = |cpu: usize| {
+        let same = |&o: &usize| processors.rank(o) == processors.rank(cpu) && processors.domain(o) == processors.domain(cpu);
+        (1..cpu).filter(same).count()
+    };
+    order.sort_by_cached_key(|&c| (processors.rank(c), round(c), c));
+
+    let mut services = silica_rt::alloc::vec![0usize; cpus];
+    let named = |w: &Placement| match *w {
+        Placement::Fixed(n) if (n as usize) < cpus => Some((n as usize, false)),
+        Placement::Fixed(_) => Some((0, true)),
+        Placement::Any => None,
+    };
+    wanted.iter().filter_map(named).for_each(|(c, _)| services[c] += 1);
+    let mut give = || {
+        // The first of the least used: `order` is best first.
+        let cpu = order.iter().min_by_key(|&&c| services[c]).copied().unwrap_or(0);
+        services[cpu] += 1;
+        cpu
+    };
+    wanted.iter().map(|w| named(w).unwrap_or_else(|| (give(), false))).collect()
 }
 
 #[cfg(test)]
 mod placement {
-    use super::{Placement as P, place, place_by_llc, place_by_topology};
-    use libsys::root::{CPU_KIND_EFFICIENCY, CPU_KIND_STANDARD};
+    use super::{Placement as P, Processors, place};
+    use libsys::root::{CPU_KIND_EFFICIENCY as E, CPU_KIND_STANDARD as S, SMT_NONE};
+
+    fn cpus(wanted: &[P], processors: &Processors<'_>) -> crate::Vec<usize> {
+        place(wanted, processors).into_iter().map(|(c, _)| c).collect()
+    }
 
     #[test]
     fn named_processors_are_kept_missing_ones_fall_back_and_any_is_spread_past_the_first() {
+        let of = |count| Processors { count, ..Processors::default() };
         let wanted = [P::Fixed(0), P::Any, P::Fixed(3), P::Any, P::Any, P::Fixed(9)];
-        assert_eq!(place(&wanted, 4), [(0, false), (1, false), (3, false), (2, false), (3, false), (0, true)]);
+        assert_eq!(place(&wanted, &of(4)), [(0, false), (1, false), (3, false), (2, false), (1, false), (0, true)]);
         // `any` wraps past the last processor, never onto the first.
-        assert_eq!(place(&[P::Any, P::Any, P::Any], 3), [(1, false), (2, false), (1, false)]);
+        assert_eq!(cpus(&[P::Any, P::Any, P::Any], &of(3)), [1, 2, 1]);
         // One processor: everything on it, a named other one said to be missing.
-        assert_eq!(place(&[P::Any, P::Fixed(1)], 1), [(0, false), (0, true)]);
+        assert_eq!(place(&[P::Any, P::Fixed(1)], &of(1)), [(0, false), (0, true)]);
     }
 
     #[test]
-    fn any_spreads_across_distinct_llc_domains_first() {
-        // Two 4-core LLC domains: CPUs 0..4 on LLC 0, CPUs 4..8 on LLC 1.
-        let llc = [0, 0, 0, 0, 1, 1, 1, 1];
-        let got: crate::Vec<usize> = place_by_llc(&[P::Any, P::Any, P::Any, P::Any], &llc).into_iter().map(|(c, _)| c).collect();
-        assert_eq!(got, [1, 4, 2, 5]);
+    fn any_spreads_across_distinct_caches_first() {
+        let cache = [0, 0, 0, 0, 1, 1, 1, 1];
+        assert_eq!(cpus(&[P::Any; 4], &Processors { count: 8, cache: &cache, ..Processors::default() }), [1, 4, 2, 5]);
     }
 
     #[test]
-    fn colocate_keeps_chain_in_same_llc_and_prefers_p_cores() {
-        let llc = [0, 0, 0, 0, 1, 1, 1, 1];
-        let numa = [0, 0, 0, 0, 1, 1, 1, 1];
-        // CPUs 1, 5 are E-cores; CPUs 2, 3, 4, 6, 7 are P-cores.
-        let kind = [
-            CPU_KIND_STANDARD,
-            CPU_KIND_EFFICIENCY,
-            CPU_KIND_STANDARD,
-            CPU_KIND_STANDARD,
-            CPU_KIND_STANDARD,
-            CPU_KIND_EFFICIENCY,
-            CPU_KIND_STANDARD,
-            CPU_KIND_STANDARD,
-        ];
-        let wanted = [P::CoLocate(1), P::CoLocate(2), P::CoLocate(1), P::CoLocate(2)];
-        let got: crate::Vec<usize> = place_by_topology(&wanted, &llc, &numa, &kind).into_iter().map(|(c, _)| c).collect();
-        // Group 1 lands on LLC 0 P-cores (2, 3); Group 2 lands on LLC 1 P-cores (4, 6).
-        assert_eq!(llc[got[0]], llc[got[2]]);
-        assert_eq!(llc[got[1]], llc[got[3]]);
-        assert_ne!(llc[got[0]], llc[got[1]]);
-        assert_eq!(kind[got[0]], CPU_KIND_STANDARD);
-        assert_eq!(kind[got[1]], CPU_KIND_STANDARD);
+    fn a_core_is_not_shared_while_another_is_idle() {
+        // Three fast cores of two threads and two slow ones of one.
+        let sibling = [1, 0, 3, 2, 5, 4, SMT_NONE, SMT_NONE];
+        let kind = [S, S, S, S, S, S, E, E];
+        let machine = Processors { count: 8, sibling: &sibling, kind: &kind, ..Processors::default() };
+        // The free fast cores, the slow ones, the second threads, and only
+        // then the thread that takes from processor 0.
+        assert_eq!(cpus(&[P::Any; 9], &machine), [2, 4, 6, 7, 3, 5, 1, 2, 4]);
+        // Nor the one another service named.
+        let mixed = [P::Any, P::Any, P::Any, P::Any, P::Fixed(3), P::Any, P::Any];
+        assert_eq!(cpus(&mixed, &machine), [2, 4, 6, 7, 3, 5, 1]);
     }
 
     #[test]

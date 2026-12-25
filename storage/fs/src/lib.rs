@@ -56,7 +56,7 @@ use alloc::vec::Vec;
 
 pub use crypt::{Keeper, Keys, Local, Ptr, name_hash, unwrap, wrap};
 pub use sb::{SLOTS, Slot};
-pub use volume::{Config, Fs};
+pub use volume::{Config, FETCH_MOST, Fs};
 
 /// Bytes in a block of the volume.
 pub const BLOCK: usize = 4096;
@@ -108,6 +108,11 @@ pub enum Error {
 pub trait Disk {
     fn blocks(&self) -> u64;
     fn read(&mut self, block: u64, out: &mut [u8; BLOCK]) -> Result<(), Error>;
+    /// Read each of `blocks` into its place in `out`: all of them, or an
+    /// error. A device takes many at once in little more time than one.
+    fn read_many(&mut self, blocks: &[u64], out: &mut [Box<[u8; BLOCK]>]) -> Result<(), Error> {
+        blocks.iter().zip(out).try_for_each(|(block, out)| self.read(*block, out))
+    }
     fn write(&mut self, block: u64, data: &[u8; BLOCK]) -> Result<(), Error>;
     fn flush(&mut self) -> Result<(), Error>;
 }
@@ -188,6 +193,11 @@ pub trait Volume {
     /// Up to `len` bytes of file `id` from `offset`, handed to `to` in
     /// pieces with where each lies in what was asked for; how many.
     fn read_with(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error>;
+    /// As [`Volume::read_with`], for who keeps what it reads: the volume
+    /// does not.
+    fn read_through(&mut self, id: u64, offset: u64, len: usize, to: &mut dyn FnMut(usize, &[u8])) -> Result<usize, Error> {
+        self.read_with(id, offset, len, to)
+    }
     /// Whether [`Volume::read_in_place`] answers.
     fn reads_in_place(&self) -> bool {
         false

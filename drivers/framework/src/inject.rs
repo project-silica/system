@@ -1,6 +1,6 @@
 //! Faults a device can commit, committed on purpose, to show that a
 //! driver survives them and that nothing outside it notices more than a
-//! delay (`spec/MILESTONES.md` M3; the `faults` guest test).
+//! delay (`spec/SPEC.md` section 7, M3; the `faults` guest test).
 //!
 //! The owner arms one with `inject=<driver>:<fault>@<n>` on the kernel
 //! command line, and the device manager passes it to the first run of that

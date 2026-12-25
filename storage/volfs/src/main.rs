@@ -156,7 +156,7 @@ fn main(info: &'static ProcessInfo) -> i64 {
         return 1;
     };
     let mut service = Service {
-        server: Server::new(Foreign { volume }, ENDPOINT, signals.cap(), UNLOCKED),
+        server: Server::new(Foreign { volume }, ENDPOINT, signals.cap(), UNLOCKED, silica_rt::mem::available() / 4),
         #[cfg(feature = "harness")]
         asked,
     };

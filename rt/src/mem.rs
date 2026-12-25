@@ -95,9 +95,24 @@ impl blocks::Ops for Kernel {
 }
 
 /// Bytes [`alloc()`] can still give out: the free blocks, which a block
-/// given back with [`free`] joins at once.
+/// given back with [`free`] joins at once, and what the heap keeps for its next
+/// large requests, which goes back before anything is refused.
 pub fn available() -> u64 {
+    unused() + KEPT.load(Ordering::Relaxed)
+}
+
+/// Bytes in free blocks.
+pub(crate) fn unused() -> u64 {
     with(|b| b.available())
+}
+
+/// Bytes the heap keeps for its next large requests.
+static KEPT: AtomicU64 = AtomicU64::new(0);
+
+/// The heap now keeps `bytes`.
+pub(crate) fn kept(bytes: u64) {
+    KEPT.store(bytes, Ordering::Relaxed);
+    watch();
 }
 
 /// Add `untyped`, of `2^bits` bytes, to what [`alloc()`] makes blocks from.
@@ -109,16 +124,30 @@ pub fn add_source(untyped: Cap, bits: u8) {
 }
 
 /// An empty Untyped of `2^bits` bytes, or `NoMemory`.
+#[inline(never)]
 pub fn alloc(bits: u8) -> Result<Cap, Error> {
     if crate::ipc::slots_low() {
         crate::ipc::try_grow_cspace(true);
     }
-    let mut r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
+    let mut r = take(bits);
     if matches!(r, Err(Error::NoMemory)) && crate::ipc::try_grow_cspace(true) {
-        r = with(|b| b.alloc(&mut Kernel, bits)).map(Cap);
+        r = take(bits);
+    }
+    if matches!(r, Err(Error::NoMemory)) && SPARE.with(|spare| *spare).is_some_and(|give_way| give_way()) {
+        r = take(bits);
     }
     watch();
     r
+}
+
+/// Gives back what the program's heap keeps for its next requests, and says
+/// whether that was anything. Set by the heap when it is first used: most
+/// drivers have none, and naming it here put its code in every program.
+pub(crate) static SPARE: Lock<Option<fn() -> bool>> = Lock::new(None);
+
+#[inline(never)]
+fn take(bits: u8) -> Result<Cap, Error> {
+    with(|b| b.alloc(&mut Kernel, bits)).map(Cap)
 }
 
 /// The low-memory watch ([`watch_low`]): the mark, the capability to signal
@@ -162,9 +191,10 @@ fn watch() {
 }
 
 /// Give back what the program's heap keeps for its next request (a wholly
-/// free chunk, kept so that taking and giving back in turn costs nothing):
-/// what a program short of memory does once it has let its own caches go.
-/// The bytes given back.
+/// free chunk and the large requests freed last, kept so that taking and
+/// giving back in turn costs nothing). [`alloc()`] does it before it refuses
+/// anything; a program that is to be small, or one with little to do for now,
+/// does it at once. The bytes given back.
 pub fn trim() -> u64 {
     // The program's heap is the global allocator only on Silica itself.
     #[cfg(target_os = "silica")]
@@ -175,36 +205,75 @@ pub fn trim() -> u64 {
     n
 }
 
-/// Usable byte capacity of a pointer previously returned by the program's
-/// global heap allocator, or `0` if `p` is null or outside the heap.
-pub fn heap_usable_size(p: *const u8) -> usize {
-    #[cfg(target_os = "silica")]
-    {
-        crate::HEAP.usable_size(p)
+/// What a C library's `malloc` and `free` are made of: the program's heap,
+/// each call for the thread whose [`Cache`](crate::heap::Cache) it names. A
+/// program built for anything but Silica has no such heap: nothing is served.
+#[cfg_attr(not(target_os = "silica"), allow(unused_variables))]
+pub mod heap {
+    use crate::heap::Cache;
+    use core::alloc::Layout;
+
+    /// As [`core::alloc::GlobalAlloc::alloc`]: null when there is no memory.
+    #[inline]
+    pub fn alloc(cache: &mut Cache, layout: Layout) -> *mut u8 {
+        #[cfg(target_os = "silica")]
+        return crate::HEAP.alloc_from(cache, layout);
+        #[cfg(not(target_os = "silica"))]
+        core::ptr::null_mut()
     }
-    #[cfg(not(target_os = "silica"))]
-    {
-        let _ = p;
+
+    /// As [`core::alloc::GlobalAlloc::alloc_zeroed`]: memory that is new is
+    /// not written again to make it zero.
+    pub fn alloc_zeroed(cache: &mut Cache, layout: Layout) -> *mut u8 {
+        #[cfg(target_os = "silica")]
+        return crate::HEAP.alloc_zeroed_from(cache, layout);
+        #[cfg(not(target_os = "silica"))]
+        core::ptr::null_mut()
+    }
+
+    /// What is at `p`, in `layout`'s size at least, there or elsewhere: null,
+    /// and `p` is as it was, when there is no memory or `p` is not the heap's.
+    ///
+    /// # Safety
+    /// `p` came from the program's heap. If the answer is another address,
+    /// nothing uses `p` any more.
+    #[allow(unsafe_code)]
+    pub unsafe fn realloc(cache: &mut Cache, p: *mut u8, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's promise, passed on.
+        #[cfg(target_os = "silica")]
+        return unsafe { crate::HEAP.realloc_from(cache, p, layout) };
+        #[cfg(not(target_os = "silica"))]
+        core::ptr::null_mut()
+    }
+
+    /// Free what the heap gave out, to any thread and by any means.
+    ///
+    /// # Safety
+    /// `p` is null or came from the program's heap and nothing uses it any
+    /// more.
+    #[allow(unsafe_code)]
+    #[inline]
+    pub unsafe fn free(cache: &mut Cache, p: *mut u8) {
+        // SAFETY: the caller's promise, passed on.
+        #[cfg(target_os = "silica")]
+        unsafe {
+            crate::HEAP.free_to(cache, p)
+        }
+    }
+
+    /// The bytes there are at `p`, or `0` if it is null or not the heap's.
+    #[inline]
+    pub fn usable_size(p: *const u8) -> usize {
+        #[cfg(target_os = "silica")]
+        return crate::HEAP.usable_size(p);
+        #[cfg(not(target_os = "silica"))]
         0
     }
-}
 
-/// Free a pointer previously returned by the program's global heap allocator
-/// without passing its original [`core::alloc::Layout`] (for C `free`/`realloc`).
-///
-/// # Safety
-/// `p` is null or came from the program's global heap allocator and nothing
-/// uses it any more.
-#[allow(unsafe_code)]
-pub unsafe fn heap_free(p: *mut u8) {
-    #[cfg(target_os = "silica")]
-    // SAFETY: caller's promise, passed on to `HEAP`.
-    unsafe {
-        crate::HEAP.dealloc_unsized(p);
-    }
-    #[cfg(not(target_os = "silica"))]
-    {
-        let _ = p;
+    /// Give back all that `cache` keeps: its thread is ending.
+    pub fn flush(cache: &mut Cache) {
+        #[cfg(target_os = "silica")]
+        crate::HEAP.flush(cache);
     }
 }
 
@@ -319,10 +388,16 @@ pub fn grow_aspace() -> Result<(), Error> {
 /// Map `frame` at `at` in `slots::ASPACE`, automatically growing the
 /// address space's page-table pool via [`grow_aspace`] on `Error::NoMemory`.
 pub fn map_growing(frame: Cap, at: usize, rights: sys::Rights) -> Result<(), Error> {
-    match sys::map(slots::ASPACE, frame, at, rights) {
+    growing(|| sys::map(slots::ASPACE, frame, at, rights))
+}
+
+/// `change` to this program's address space, made again with more page
+/// tables when it has too few.
+fn growing(change: impl Fn() -> Result<(), Error>) -> Result<(), Error> {
+    match change() {
         Err(Error::NoMemory) => {
             grow_aspace()?;
-            sys::map(slots::ASPACE, frame, at, rights)
+            change()
         }
         r => r,
     }
@@ -337,14 +412,7 @@ pub fn map_growing(frame: Cap, at: usize, rights: sys::Rights) -> Result<(), Err
 #[allow(unsafe_code)]
 pub unsafe fn protect_growing(at: usize, len: usize, rights: sys::Rights) -> Result<(), Error> {
     // SAFETY: caller's contract matches `sys::protect`.
-    match unsafe { sys::protect(slots::ASPACE, at, len, rights) } {
-        Err(Error::NoMemory) => {
-            grow_aspace()?;
-            // SAFETY: as above.
-            unsafe { sys::protect(slots::ASPACE, at, len, rights) }
-        }
-        r => r,
-    }
+    growing(|| unsafe { sys::protect(slots::ASPACE, at, len, rights) })
 }
 
 /// Where this program's own mappings go: 64 GiB to 512 GiB (448 GiB, below
@@ -471,25 +539,20 @@ impl Drop for Lent {
 /// and say where. The mapping lasts until the capability is deleted or
 /// unmapped.
 pub fn map(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
-    let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
-    let at = reserve(size, size.min(1 << sys::LARGE_BITS)).ok_or(Error::NoMemory)?;
-    if let Err(e) = sys::map(slots::ASPACE, frame, at, rights) {
-        // SAFETY: mapping failed so nothing is mapped at `at`.
-        #[allow(unsafe_code)]
-        unsafe {
-            unreserve(at, size)
-        };
-        return Err(e);
-    }
-    Ok(at)
+    map_somewhere(bits, |at| sys::map(slots::ASPACE, frame, at, rights))
 }
 
 /// Map a device `frame`, of `2^bits` bytes, write-combining (`MAP_WRITE_COMBINE`)
 /// with `rights`, for linear framebuffers.
 pub fn map_wc(frame: Cap, bits: u8, rights: sys::Rights) -> Result<usize, Error> {
+    map_somewhere(bits, |at| sys::map_wc(slots::ASPACE, frame, at, rights))
+}
+
+/// The `2^bits` bytes of address space `map` maps a frame at.
+fn map_somewhere(bits: u8, map: impl Fn(usize) -> Result<(), Error>) -> Result<usize, Error> {
     let size = 1usize.checked_shl(bits as u32).ok_or(Error::BadArg)?;
     let at = reserve(size, size.min(1 << sys::LARGE_BITS)).ok_or(Error::NoMemory)?;
-    if let Err(e) = sys::map_wc(slots::ASPACE, frame, at, rights) {
+    if let Err(e) = growing(|| map(at)) {
         // SAFETY: mapping failed so nothing is mapped at `at`.
         #[allow(unsafe_code)]
         unsafe {

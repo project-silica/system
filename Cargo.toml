@@ -118,7 +118,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("silica"
 undocumented_unsafe_blocks = "deny"
 
 # The kernel's interface crates and the IDL runtime and compiler come from
-# the checkouts beside this one: the workshop layout is the build layout (spec/REPOSITORIES.md).
+# the checkouts beside this one: the workshop layout is the build layout (spec/SPEC.md section 4).
 [workspace.dependencies]
 libsys = { path = "../kernel/libsys" }
 silica-formats = { path = "../kernel/formats" }
@@ -146,8 +146,6 @@ silica-golden = { path = "desktop/golden" }
 silica-png = { path = "png" }
 ttf-parser = { version = "0.25.1", default-features = false, features = ["opentype-layout", "apple-layout", "variable-fonts", "glyph-names", "no-std-float"] }
 rustybuzz = { version = "0.20.1", default-features = false }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
 silica-manifest = { path = "init/manifest" }
 silica-block = { path = "storage/block" }
 silica-fs = { path = "storage/fs" }
@@ -210,10 +208,6 @@ opt-level = 2
 opt-level = "s"
 [profile.release.package.silica-inet]
 opt-level = 2
-[profile.release.package.silica-proc]
-opt-level = 2
-[profile.release.package.init]
-opt-level = "s"
 [profile.release.package.netd]
 opt-level = "s"
 [profile.release.package.silica-fs]
@@ -221,7 +215,7 @@ opt-level = 3
 [profile.release.package.silica-fs-serve]
 opt-level = 3
 [profile.release.package.fsd]
-opt-level = "s"
+opt-level = "z"
 [profile.release.package.fsbench]
 opt-level = 3
 [profile.release.package.httpd]

@@ -215,11 +215,11 @@ fn volume(recovery: Option<&[u8; 32]>, booted: Option<Booted>) -> Result<Fs<Stor
     let mut store = Store::new(disk)?;
     // The engine's share of the memory the service was started with
     // (`memory` in its declaration, the one number to change): nine
-    // sixteenths of what is left beside the device's buffers, which with
+    // sixteenths of half of what is left beside the device's buffers, which with
     // what the engine keeps around each block is some seven tenths. The
     // engine holds no more whatever its clients do (its
     // `tests/memory.rs`); the rest is the service's own.
-    let sixteenth = (silica_rt::mem::available() / silica_fs::BLOCK as u64 / 16) as usize;
+    let sixteenth = (silica_rt::mem::available() / 2 / silica_fs::BLOCK as u64 / 16) as usize;
     if sixteenth < 32 {
         return Err("the service has too little memory for a volume");
     }
@@ -296,12 +296,12 @@ impl Events for Service {
             self.0.unlocked();
         }
         // Live elastic memory-pressure trimming (M5-09): shed clean cached
-        // pages, tree nodes, and RO map cache without losing dirty data.
+        // pages, tree nodes, and lent files without losing dirty data.
         if signals & LOW_MEM != 0 {
             if let Some(fs) = self.0.host.fs.as_mut() {
                 fs.trim_clean(1);
             }
-            self.0.evict_ro_maps();
+            self.0.shrink();
             let _ = silica_rt::mem::trim();
         }
         // The data partition may be there now.
@@ -345,13 +345,16 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     }
     let booted = boot_slot();
-    let mut service = Service(Server::new(Machine { fs: None, booted }, ENDPOINT, changed.cap(), UNLOCKED));
+    // Half of the memory is for files lent to those who map them (`volume`
+    // says what the other half is for).
+    let windows = silica_rt::mem::available() / 2;
+    let mut service = Service(Server::new(Machine { fs: None, booted }, ENDPOINT, changed.cap(), UNLOCKED, windows));
     service.mount(true);
-    // Arm low-memory watch at 1/8 of remaining available memory so `fsd` trims
+    // Arm low-memory watch at 1/16 of remaining available memory so `fsd` trims
     // clean page/tree caches proactively under pressure instead of failing.
     if let Some(slot) = free_slot() {
         if sys::cap_derive(slots::SPACE, slot, changed.cap(), Rights::WRITE, LOW_MEM).is_ok() {
-            let mark = (silica_rt::mem::available() / 8).max(512 * 1024);
+            let mark = (silica_rt::mem::available() / 16).max(512 * 1024);
             silica_rt::mem::watch_low(mark, Cap(slot));
         } else {
             release_slot(slot);

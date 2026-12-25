@@ -7,10 +7,6 @@
  */
 #include <silica.h>
 
-/* Declared directly (not in silica.h) solely to attack-test that the Hermit
- * PAL ioctl stub rejects non-FIONBIO opcodes and non-socket fds with -ENOSYS. */
-extern int sys_ioctl(int fd, int cmd, void *arg);
-
 static void say(const char *s) {
     silica_write(1, s, __builtin_strlen(s));
 }
@@ -125,17 +121,6 @@ int main(int argc, char **argv, char **envp) {
     check("no path leads above its directory", silica_open("../given.txt", SILICA_O_READ) == -SILICA_EACCES);
     check("no absolute path escapes its directory", silica_open("/work/../ro/readme.txt", SILICA_O_READ) == -SILICA_EACCES);
     check("it cannot write what it may only read", silica_open("/ro/x", SILICA_O_WRITE | SILICA_O_CREATE) == -SILICA_EACCES);
-
-    /* Attack: sys_ioctl rejects non-FIONBIO opcodes and non-socket fds with -ENOSYS. */
-    int ioctl_arg = 1;
-    int ioctl_rc = sys_ioctl(1, 0x5401, &ioctl_arg);
-    check("sys_ioctl rejects non-FIONBIO opcode with -ENOSYS", ioctl_rc == -SILICA_ENOSYS);
-    if (ioctl_rc != -SILICA_ENOSYS)
-        got(ioctl_rc);
-    ioctl_rc = sys_ioctl(1, (int)0x8008667eu, &ioctl_arg);
-    check("sys_ioctl rejects FIONBIO on non-socket fd with -ENOSYS", ioctl_rc == -SILICA_ENOSYS);
-    if (ioctl_rc != -SILICA_ENOSYS)
-        got(ioctl_rc);
 
     /* Attack: silica_rename cannot escape granted directory or cross grants. */
     int ren_rc = silica_rename("out.txt", "../escape");

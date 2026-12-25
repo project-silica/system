@@ -1481,7 +1481,7 @@ impl Manager {
         // A machine's image starts no driver it cannot confine: one that is
         // not is trusted with all of memory, and a promise of confinement
         // that is not kept is refused by name, not logged and broken
-        // (spec/ARCHITECTURE.md, invariant 7; the 2026-11-26 review, N5). A
+        // (spec/SPEC.md section 1, invariant 7; the 2026-11-26 review, N5). A
         // test image runs it unconfined and says so: the same image on a
         // machine without an IOMMU (`unconfined`).
         #[cfg(not(feature = "harness"))]
@@ -2328,9 +2328,11 @@ fn mask_msix_table(frame: Cap, bits: u8, offset: usize, vectors: usize) -> Resul
 /// (the review of 2026-11-27: a device with no driver, or one refused,
 /// kept the firmware's bus mastering). A bridge is left alone: its bus
 /// mastering carries the requests of every device below it, each of which
-/// is silenced itself.
+/// is silenced itself. So is an IOMMU's function (class 08h, 06h): AMD's
+/// reports what it refused by the message interrupt the kernel set in it.
 fn silence_found(config: &Config) {
-    if config.registers().read8(0x0E) & 0x7F == 0 {
+    let iommu = matches!(config.class(), (0x08, 0x06, _));
+    if config.registers().read8(0x0E) & 0x7F == 0 && !iommu {
         silence(config);
     }
 }
