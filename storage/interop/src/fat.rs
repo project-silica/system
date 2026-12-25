@@ -984,6 +984,17 @@ impl<M: Media> Volume for Fat<M> {
         self.resize_write(id, Some(size), size, &[], now)
     }
 
+    fn set_modified(&mut self, id: u64, modified_ns: u64) -> Result<(), Error> {
+        self.changing()?;
+        let (loc, mut raw) = self.entry(id)?;
+        if raw[11] & ATTR_READ_ONLY != 0 {
+            return Err(Error::ReadOnly);
+        }
+        let at = self.entry_at(loc.0, loc.1)?.ok_or(Error::NotFound)?;
+        Fat::<M>::stamp(&mut raw, modified_ns);
+        self.put(at, &raw)
+    }
+
     fn sync(&mut self) -> Result<(), Error> {
         if self.read_only {
             return Ok(());

@@ -344,6 +344,12 @@ fn what_is_written_is_read_and_survives_mounting() {
     assert_eq!(fs.read(docs, 0, &mut back), Err(Error::NotAFile));
     let stat = fs.stat(file).unwrap();
     assert_eq!((stat.kind, stat.size, stat.modified_ns), (Kind::File, 10_100, 7));
+    for id in [file, docs, ROOT] {
+        fs.set_modified(id, 1_234_567_890_123_456_789).unwrap();
+        assert_eq!(fs.stat(id).unwrap().modified_ns, 1_234_567_890_123_456_789);
+    }
+    assert_eq!(fs.stat(file).unwrap().size, 10_100);
+    assert_eq!(fs.set_modified(u64::MAX, 1), Err(Error::NotFound));
     let mut old = mount(&Ram::of(ram.image())).unwrap();
     assert_eq!(old.lookup(ROOT, "docs"), Err(Error::NotFound));
     fs.sync().unwrap();
