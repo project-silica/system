@@ -38,6 +38,7 @@ members = [
     "crypto",
     "tls",
     "sdk",
+    "lease",
     "sdk/examples",
     "remote/proto",
     "devmgr",
@@ -125,6 +126,7 @@ silica-idlc = { path = "../idl/idlc" }
 silica-rt = { path = "rt" }
 silica-accel = { path = "../kernel/accel" }
 silica-shm = { path = "shm" }
+silica-lease = { path = "lease" }
 silica-native = { path = "native" }
 silica-proc = { path = "proc" }
 silica-driver = { path = "drivers/framework" }

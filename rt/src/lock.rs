@@ -71,7 +71,7 @@ impl<T> Lock<T> {
         }
     }
 
-    fn prepare(&self) -> Result<(), Error> {
+    pub(crate) fn prepare(&self) -> Result<(), Error> {
         if self.note.load(Ordering::Relaxed) == 0 {
             let note = crate::mem::Object::new(ObjectType::Notification, 0)?;
             self.note.store(note.cap().0, Ordering::Relaxed);

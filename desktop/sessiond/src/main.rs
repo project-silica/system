@@ -395,7 +395,7 @@ impl SessionService {
             let free = mem::available();
             let total = self.initial_mem_bytes.max(free);
             let lvl = self.pressure.poll(free, total, |h| sys::signal(h.cap()).is_ok());
-            if lvl != pressure_proto::Level::Critical || self.pressure.pop_oldest_lease().is_none() {
+            if lvl != pressure_proto::Level::Critical || self.pressure.reclaim_oldest().is_none() {
                 break;
             }
             let _ = mem::trim();
@@ -3092,8 +3092,21 @@ impl pressure_proto::Server<Handle> for SessionService {
             drop(untyped);
             return Err(pressure_proto::Error::NoMemory);
         }
-        let lease_id = self.pressure.insert_lease(caller_id, bits, reclaim_note, obj);
+        let lease_id = self.pressure.insert_lease(caller_id, bits, Some(reclaim_note), obj);
         Ok(pressure_proto::AcquireLeaseReply { lease_id, untyped })
+    }
+
+    fn grow(&mut self, bits: u8) -> Result<pressure_proto::GrowReply<Handle>, pressure_proto::Error> {
+        let caller_id = self.active_badge & CHILD_ID_MASK;
+        self.pressure.validate_lease_request(caller_id, bits)?;
+        let (obj, [low, high]) = mem::UntypedLease::halves(bits).map_err(|_| pressure_proto::Error::NoMemory)?;
+        let free = mem::available();
+        if self.pressure.effective_level(free, self.initial_mem_bytes.max(free)) != pressure_proto::Level::Normal {
+            drop((low, high));
+            return Err(pressure_proto::Error::NoMemory);
+        }
+        let lease_id = self.pressure.insert_lease(caller_id, bits, None, obj);
+        Ok(pressure_proto::GrowReply { lease_id, low, high })
     }
 
     fn release_lease(&mut self, lease_id: u64) -> Result<pressure_proto::ReleaseLeaseReply, pressure_proto::Error> {

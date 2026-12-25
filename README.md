@@ -58,19 +58,31 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `checks/{hello,echo-server,echo-client,trial-server,trial-client}`, `stress`, `systest`: IPC, spawn, isolation, and clean-room IDL checks.
 - `checks/{blkcheck,blkload,partcheck,netcheck,netload,netfault,tcphog,endhog,svcload,entropycheck,fscheck,fsbench,tpmcheck,volcheck,pkgcheck,remote-rogue}`, `hostedcheck`, `wasicheck`: storage, filesystem (`fs_*` benchmarks), network, fault-recovery, restart, sandbox, and adversarial workload tests.
 
-## Discardable application memory
+## Memory an application borrows
 
-Applications declaring `system:pressure` can use `silica_sdk::Grants::pressure_client`
-and `silica_sdk::lease::Cache::acquire` for reproducible data. Keep the source
-of truth in ordinary memory. The cache copies bytes in and out, consumes reclaim
-notifications on access or `retained()`, and reports `Error::Reclaimed` when the
-contents are lost. Drop it to return the loan. Never feed a revocable capability
-to the heap, a thread stack, or page tables. Rebuild older mlibc clients that
-used automatic heap leases before granting them `system:pressure`.
+An application that declares `system:pressure` can borrow from its session in two
+ways.
 
-The broker reserves an independent parent one order larger than the loan.
-A 64 KiB loan consumes 128 KiB of provider memory before metadata. Admission
-requires normal remaining headroom. Pressure telemetry describes the session
+Its heap grows by itself. When the memory it was given runs out, `silica-rt` asks
+the session for more (`Pressure.grow`), and gives a loan back as soon as nothing
+in it is used. Growth is granted only while memory is plentiful, and is never
+taken back while the program lives: pressure stops further growth and nothing
+else. Loans hold the heap's pages alone. Threads, capability tables and page
+tables stay in the program's own memory, of which the heap leaves them 512 KiB.
+`Kit` and `Window` applications have this without asking; another program calls
+`silica_sdk::Grants::grow_heap`.
+
+Data it can make again goes in a cache, which pressure may take away:
+`silica_sdk::Grants::pressure_client` and `silica_sdk::lease::Cache::acquire`. Keep
+the source of truth in ordinary memory. The cache copies bytes in and out, consumes
+reclaim notifications on access or `retained()`, and reports `Error::Reclaimed` when
+the contents are lost. Drop it to return the loan. Never feed a loan
+from `acquire_lease` to the heap, a thread stack, or page tables.
+
+The broker reserves an independent parent one order larger than a cache's loan:
+64 KiB consume 128 KiB of provider memory before metadata. Growth comes as the two
+halves of its parent and wastes nothing. Either is admitted only if enough stays
+free afterwards. Pressure telemetry describes the session
 provider’s Untyped pool only.
 
 ## Local Checks

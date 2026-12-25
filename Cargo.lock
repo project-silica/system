@@ -652,6 +652,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-lease"
+version = "0.0.0"
+dependencies = [
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
 name = "silica-manifest"
 version = "0.0.0"
 dependencies = [
@@ -748,6 +757,7 @@ name = "silica-sdk"
 version = "0.0.0"
 dependencies = [
  "silica-idl-rt",
+ "silica-lease",
  "silica-native",
  "silica-pkg",
  "silica-protocols",

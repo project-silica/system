@@ -33,6 +33,7 @@ pub(crate) struct Table {
 }
 
 pub(crate) trait Ops {
+    const TABLES: bool = true;
     fn carve(&mut self, parent: u64, bits: u8) -> Result<u64, Error>;
     fn delete(&mut self, slot: u64);
     fn table(&mut self, block: u64, bits: u8) -> Option<Table>;
@@ -222,7 +223,10 @@ impl Blocks {
         self.take(ops, bits)
     }
 
-    fn grow(&mut self, ops: &mut impl Ops) {
+    fn grow<O: Ops>(&mut self, ops: &mut O) {
+        if !O::TABLES {
+            return;
+        }
         let len = self.len() * 2;
         let bits = (len * size_of::<Record>()).trailing_zeros() as u8;
         let Ok(block) = self.take(ops, bits) else { return };
@@ -287,7 +291,7 @@ impl Blocks {
         })
     }
 
-    fn merge(&mut self, ops: &mut impl Ops) -> bool {
+    pub(crate) fn merge(&mut self, ops: &mut impl Ops) -> bool {
         let mut any = false;
         for size in 0..self.lists.len() {
             let mut i = self.lists[size];
@@ -328,11 +332,35 @@ impl Blocks {
         false
     }
 
+    fn whole_source(&mut self, slot: u64) -> Option<u32> {
+        let slot = u32::try_from(slot).ok()?;
+        let mut i = self.get(slot & (self.len() - 1) as u32).bucket;
+        while i != NONE {
+            let r = self.get(i);
+            if r.slot == slot {
+                return (r.state == FREE && r.up == NONE).then_some(i);
+            }
+            i = r.chain;
+        }
+        None
+    }
+
+    pub(crate) fn remove_sources(&mut self, slots: [u64; 2]) -> bool {
+        let [Some(a), Some(b)] = slots.map(|s| self.whole_source(s)) else { return false };
+        for i in [a, b] {
+            self.unlist(i, USED);
+            self.forget(i);
+        }
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn records(&self) -> usize {
         self.len() - self.room()
     }
 }
 
+#[cfg(test)]
+pub(crate) mod fake;
 #[cfg(test)]
 mod tests;

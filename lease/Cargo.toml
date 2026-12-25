@@ -1,0 +1,15 @@
+[package]
+name = "silica-lease"
+description = "Memory a program borrows from its session: a cache that pressure may take away, and growth of the heap that it may not."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+silica-rt = { workspace = true }
+
+[lints]
+workspace = true

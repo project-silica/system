@@ -11,7 +11,7 @@ pub struct LeaseEntry<N, U> {
     pub id: u64,
     pub caller: u64,
     pub bits: u8,
-    pub reclaim_note: N,
+    pub reclaim_note: Option<N>,
     pub untyped: U,
 }
 
@@ -89,7 +89,7 @@ impl<N, U> PressureLedger<N, U> {
         self.leases.try_reserve(1).map_err(|_| Error::NoMemory)
     }
 
-    pub fn insert_lease(&mut self, caller: u64, bits: u8, reclaim_note: N, untyped: U) -> u64 {
+    pub fn insert_lease(&mut self, caller: u64, bits: u8, reclaim_note: Option<N>, untyped: U) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.leases.push(LeaseEntry { id, caller, bits, reclaim_note, untyped });
@@ -122,16 +122,17 @@ impl<N, U> PressureLedger<N, U> {
             self.last_level = cur;
             self.subscribers.retain(|n| signal(n));
             if matches!(cur, Level::Moderate | Level::Critical) {
-                for l in &self.leases {
-                    let _ = signal(&l.reclaim_note);
+                for note in self.leases.iter().filter_map(|l| l.reclaim_note.as_ref()) {
+                    let _ = signal(note);
                 }
             }
         }
         cur
     }
 
-    pub fn pop_oldest_lease(&mut self) -> Option<LeaseEntry<N, U>> {
-        if self.leases.is_empty() { None } else { Some(self.leases.remove(0)) }
+    pub fn reclaim_oldest(&mut self) -> Option<LeaseEntry<N, U>> {
+        let oldest = self.leases.iter().position(|l| l.reclaim_note.is_some())?;
+        Some(self.leases.remove(oldest))
     }
 
     pub fn active(&self) -> bool {
@@ -184,6 +185,9 @@ mod tests {
         fn set_level(&mut self, _: Level) -> Result<pressure::SetLevelReply, Error> {
             Ok(pressure::SetLevelReply {})
         }
+        fn grow(&mut self, _: u8) -> Result<pressure::GrowReply<FakeCap>, Error> {
+            Ok(pressure::GrowReply { lease_id: 1, low: FakeCap("Untyped"), high: FakeCap("Untyped") })
+        }
     }
 
     #[test]
@@ -208,17 +212,17 @@ mod tests {
 
     #[test]
     fn failed_reply_and_exit_recover_capacity_without_touching_other_callers() {
-        let mut ledger = PressureLedger::new();
+        let mut ledger = PressureLedger::<(), i32>::new();
         ledger.validate_lease_request(1, 16).unwrap();
-        let other = ledger.insert_lease(1, 16, (), 10);
+        let other = ledger.insert_lease(1, 16, Some(()), 10);
         for _ in 0..MAX_LEASES_PER_CALLER {
             let before = ledger.lease_count();
             ledger.validate_lease_request(2, 16).unwrap();
-            ledger.insert_lease(2, 16, (), 11);
+            ledger.insert_lease(2, 16, Some(()), 11);
             ledger.finish_reply(before, |root| *root != 11);
             assert_eq!(ledger.lease_count(), before);
             ledger.validate_lease_request(2, 16).unwrap();
-            ledger.insert_lease(2, 16, (), 12);
+            ledger.insert_lease(2, 16, Some(()), 12);
             ledger.finish_reply(before, |root| *root == 12);
         }
         assert_eq!(ledger.validate_lease_request(2, 16), Err(Error::NoRoom));
@@ -229,13 +233,34 @@ mod tests {
     }
 
     #[test]
+    fn memory_a_program_grew_by_is_never_taken_back_while_it_lives() {
+        let mut ledger = PressureLedger::<MockNote, u64>::new();
+        let note = MockNote::default();
+        let grown = ledger.insert_lease(1, 22, None, 10);
+        ledger.insert_lease(1, 16, Some(note.clone()), 11);
+        ledger.insert_lease(2, 22, None, 12);
+        let hear = |n: &MockNote| {
+            n.0.set(n.0.get() + 1);
+            true
+        };
+        assert_eq!(ledger.poll(1, 512 << 20, hear), Level::Critical);
+        assert_eq!(note.hits(), 1);
+        assert_eq!(ledger.reclaim_oldest().map(|l| l.untyped), Some(11), "a cache gives way");
+        assert!(ledger.reclaim_oldest().is_none(), "and nothing else does");
+        assert_eq!(ledger.release_lease(2, grown).err(), Some(Error::Invalid), "nor can another program return it");
+        assert_eq!(ledger.release_lease(1, grown).unwrap().untyped, 10);
+        ledger.drop_caller_leases(2);
+        assert_eq!(ledger.lease_count(), 0);
+    }
+
+    #[test]
     fn pressure_escalation_notifies_and_isolates_callers() {
         let mut ledger: PressureLedger<MockNote, u64> = PressureLedger::new();
         let sub = MockNote::default();
         let lease_note = MockNote::default();
         ledger.subscribe(sub.clone(), |_| true).unwrap();
         ledger.validate_lease_request(100, 20).unwrap();
-        let id = ledger.insert_lease(100, 20, lease_note.clone(), 0x1000);
+        let id = ledger.insert_lease(100, 20, Some(lease_note.clone()), 0x1000);
 
         assert_eq!(ledger.release_lease(200, id).err(), Some(Error::Invalid));
 
@@ -247,7 +272,7 @@ mod tests {
         assert_eq!(sub.hits(), 1);
         assert_eq!(lease_note.hits(), 1);
 
-        let reclaimed = ledger.pop_oldest_lease().unwrap();
+        let reclaimed = ledger.reclaim_oldest().unwrap();
         assert_eq!(reclaimed.id, id);
         assert_eq!(ledger.lease_count(), 0);
     }
