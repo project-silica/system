@@ -22,6 +22,7 @@ use silica_ui::tokens::{AccentColor, Color, Elevation, MaterialKind, Radii, Them
 
 pub mod buffers;
 pub mod dst;
+pub mod fences;
 pub mod input;
 pub mod layout;
 pub mod material;
