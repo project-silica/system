@@ -11,3 +11,10 @@ pub const BREAKPOINT: u64 = 0;
 pub fn breakpoint_detail(esr: u64) -> bool {
     esr == 0xf200_0051
 }
+
+#[cfg(target_arch = "riscv64")]
+pub const BREAKPOINT: u64 = 0;
+#[cfg(target_arch = "riscv64")]
+pub fn breakpoint_detail(cause: u64) -> bool {
+    cause == 3
+}
