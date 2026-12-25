@@ -14,7 +14,7 @@ publish.workspace = true
 needs = ["silica.pkg.Store:read+import+remove", "silica.pkg.Store:read"]
 memory = 23
 start = "check:pkg"
-files = ["pkg.m1", "pkg.s1", "pkg.m2", "pkg.s2", "pkg.sx"]
+files = ["pkg.m1", "pkg.s1", "pkg.m2", "pkg.s2", "pkg.sx", "pkg.m3", "pkg.s3", "pkg.m4", "pkg.s4", "pkg.m5", "pkg.s5"]
 
 [[bin]]
 name = "pkgcheck"

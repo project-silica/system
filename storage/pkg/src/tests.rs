@@ -49,6 +49,9 @@ fn a_bundle_is_its_tree() {
     assert_eq!(m.lookup(icons, "b.png"), None);
     assert_eq!(m.lookup(Dir::ROOT, "bin/editor"), None);
     assert_eq!(m.lookup(Dir::ROOT, ".."), None);
+    for absent in ["", "b", "bin\0editor", "bin-", "share/", "zzz"] {
+        assert_eq!(m.lookup(Dir::ROOT, absent), None, "{absent:?}");
+    }
     // Only the directories the bundle has are directories: a made-up one
     // names nothing.
     assert!(m.has(Dir::ROOT) && m.has(bin) && m.has(share) && m.has(icons));
