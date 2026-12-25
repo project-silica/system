@@ -320,12 +320,16 @@ fn check_udp_dns() -> Result<(), &'static str> {
             return Err("invalid DNS hostname was not refused InvalidName");
         }
     }
-    let mut ids = [0u32; 64];
-    for slot in &mut ids {
-        *slot = resolver.query("quota.invalid").map_err(|e| why(e, "dns query within quota failed"))?;
-    }
-    if resolver.query("over-quota.invalid") != Err(net_dns::Failure::Refused(net_dns::Error::NoRoom)) {
-        return Err("65th concurrent DNS query was not refused NoRoom");
+    let mut ids = Vec::new();
+    let refused = loop {
+        match resolver.query("quota.invalid") {
+            Ok(id) => ids.push(id),
+            Err(e) => break e,
+        }
+    };
+    if refused != net_dns::Failure::Refused(net_dns::Error::NoRoom) || !(64..256).contains(&ids.len()) {
+        println!("netcheck: udp_dns: {} queries, then {refused:?}", ids.len());
+        return Err("a program was not refused NoRoom while others could still ask");
     }
     for id in ids {
         resolver.cancel(id).map_err(|e| why(e, "dns cancel failed"))?;
@@ -486,6 +490,65 @@ fn check_udp_dns() -> Result<(), &'static str> {
         }
     }
     println!("TEST udp_dns.ipv6_stack PASS");
+    check_shares()?;
+    Ok(())
+}
+
+const LISTEN: u64 = scope::TCP_LOOPBACK_LISTEN;
+
+struct Delegate {
+    _watch: OwnedObject,
+    net: Handle,
+}
+
+fn delegate(from: Cap, scopes: u64) -> Result<Delegate, &'static str> {
+    let watch = OwnedObject::new(ObjectType::Notification, 0).map_err(|e| why(e, "watch alloc failed"))?;
+    let slot = silica_rt::ipc::free_slot().ok_or("no free slot")?;
+    sys::cap_derive(slots::SPACE, slot, watch.cap(), Rights::READ, 0).map_err(|_| "derive watch failed")?;
+    let mut stack = tcp_proto::Client::<Channel, Handle>::from(Channel::new(from));
+    let net = stack.delegate(scopes, Handle::new(Cap(slot))).map_err(|e| why(e, "delegate failed"))?.net;
+    Ok(Delegate { _watch: watch, net })
+}
+
+fn taken(most: usize, mut take: impl FnMut() -> bool) -> Result<usize, &'static str> {
+    (0..=most).find(|_| !take()).ok_or("a program was never refused")
+}
+
+fn check_shares() -> Result<(), &'static str> {
+    {
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let program = delegate(GRANT_LOOPBACK, scope::TCP_DNS)?;
+            let mut resolver = DnsResolver::open(program.net.cap()).map_err(|e| why(e, "open_dns failed"))?;
+            let queries = taken(256, || resolver.query("many.invalid").is_ok())?;
+            println!("netcheck: udp_dns: one program holds {queries} queries");
+            if queries == 0 {
+                return Err("other programs' queries left none for one more");
+            }
+            held.push((program, resolver));
+        }
+    }
+    println!("TEST udp_dns.dns_shared PASS");
+
+    {
+        let (greedy, other) = (delegate(GRANT_LOOPBACK, LISTEN)?, delegate(GRANT_LOOPBACK, LISTEN)?);
+        let mut lent = Vec::new();
+        for _ in 0..4 {
+            let helper = delegate(greedy.net.cap(), LISTEN)?;
+            match Tcp::new(helper.net.cap(), 22) {
+                Ok(tcp) => lent.push((helper, tcp)),
+                Err(net_tcp::Failure::Refused(tcp_proto::Error::NoRoom)) => break,
+                Err(e) => return Err(why(e, "lending 4 MiB failed")),
+            }
+        }
+        let most = &mut lent.first_mut().ok_or("no memory lent")?.1;
+        let listeners = taken(64, || most.listen_v2(loopback_v4(0)).is_ok())?;
+        println!("netcheck: udp_dns: one program holds {listeners} listeners");
+        let mut tcp = Tcp::new(other.net.cap(), 20).map_err(|e| why(e, "one program's memory left no connection for another"))?;
+        let (_, bound) = tcp.listen_v2(loopback_v4(0)).map_err(|e| why(e, "one program's listeners left none for another"))?;
+        tcp.connect_v2(bound).map_err(|e| why(e, "one program left no connection for another"))?;
+    }
+    println!("TEST udp_dns.tcp_shared PASS");
     Ok(())
 }
 
