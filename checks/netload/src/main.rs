@@ -161,7 +161,6 @@ fn run() -> Result<(), &'static str> {
     let settled = start + RUN_NS + RECOVERY_NS;
     while clock.now() < settled || clean < CLEAN {
         let now = clock.now();
-        let killing = now < settled;
         if KILL && now < start + RUN_NS && now >= next_kill {
             devices.restart(id).map_err(|_| "the device manager would not restart the driver")?;
             restarts += 1;
@@ -173,9 +172,9 @@ fn run() -> Result<(), &'static str> {
                 Some((_, t)) => now > *t + RETRY_NS,
             };
             if due {
-                if f.is_some() {
+                if let Some((_, sent)) = *f {
                     resent += 1;
-                    if !killing {
+                    if sent >= settled {
                         return Err("a ping went unanswered after the restarts stopped");
                     }
                 }
