@@ -853,17 +853,8 @@ impl CompositorCore {
             for pid in popup_ids {
                 self.remove_surface(pid);
             }
-            let login_id = self.windows.iter().rev().find(|w| w.visible && w.role == SurfaceRole::Login).map(|w| w.id);
-            self.apply_focus(login_id);
-        } else {
-            let top_id = self
-                .windows
-                .iter()
-                .rev()
-                .find(|w| w.visible && w.tile != Tile::Minimized && !matches!(w.role, SurfaceRole::Login | SurfaceRole::Panel))
-                .map(|w| w.id);
-            self.apply_focus(top_id);
         }
+        self.apply_focus(self.next_focus());
         self.mark_all_outputs_dirty();
     }
 
@@ -2135,6 +2126,7 @@ impl CompositorCore {
             return false;
         };
         let mut removed = self.windows.remove(pos);
+        let was_focused = removed.focused;
         let _ = removed.transition(WindowPhase::Dead);
         if self.pointer_locked_surface == Some(id) {
             self.pointer_locked_surface = None;
@@ -2208,14 +2200,8 @@ impl CompositorCore {
             self.remove_surface(cid);
         }
 
-        if removed.focused {
-            let next_focus = self
-                .windows
-                .iter()
-                .rev()
-                .find(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login) && w.role != SurfaceRole::Panel)
-                .map(|w| w.id);
-            self.apply_focus(next_focus);
+        if was_focused {
+            self.apply_focus(self.next_focus());
         }
         self.windows_changed = true;
         true
@@ -2345,13 +2331,7 @@ impl CompositorCore {
             if role == SurfaceRole::Popup && popup_grab && !self.locked {
                 self.grab.push_popup(id);
             }
-            let should_focus = if self.locked {
-                role == SurfaceRole::Login
-            } else if role == SurfaceRole::Popup {
-                !is_minimized && popup_activate
-            } else {
-                !is_minimized && role != SurfaceRole::Panel
-            };
+            let should_focus = self.may_focus(role) && (self.locked || !is_minimized) && (role != SurfaceRole::Popup || popup_activate);
             if should_focus {
                 let win = self.windows.remove(idx);
                 self.insert_window_in_layer(win);
@@ -2535,7 +2515,7 @@ impl CompositorCore {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return false;
         };
-        if self.locked && self.windows[pos].role != SurfaceRole::Login {
+        if self.locked != (self.windows[pos].role == SurfaceRole::Login) {
             return false;
         }
         let was_minimized = self.windows[pos].tile == Tile::Minimized;
@@ -2557,6 +2537,17 @@ impl CompositorCore {
         self.windows_changed = true;
         self.mark_desktop_damage(dmg);
         true
+    }
+
+    /// Whether a window of this role may have the keyboard: the login screen
+    /// while the session is locked and nothing else then, and never it after.
+    fn may_focus(&self, role: SurfaceRole) -> bool {
+        if self.locked { role == SurfaceRole::Login } else { !matches!(role, SurfaceRole::Login | SurfaceRole::Panel) }
+    }
+
+    /// The uppermost window on the screen that may have the keyboard.
+    fn next_focus(&self) -> Option<u32> {
+        self.windows.iter().rev().find(|w| w.visible && w.tile != Tile::Minimized && self.may_focus(w.role)).map(|w| w.id)
     }
 
     /// Apply focus flag changes and send each window whose focus changed a
@@ -2636,13 +2627,7 @@ impl CompositorCore {
             self.a11y_dirty = true;
             self.mark_desktop_damage(old_dmg);
             if was_focused {
-                let next_focus = self
-                    .windows
-                    .iter()
-                    .rev()
-                    .find(|w| w.phase.is_mapped() && (!self.locked || w.role == SurfaceRole::Login) && w.role != SurfaceRole::Panel)
-                    .map(|w| w.id);
-                self.apply_focus(next_focus);
+                self.apply_focus(self.next_focus());
             }
             self.windows_changed = true;
             return true;
@@ -5504,6 +5489,31 @@ mod tests {
             c.set_locked(false);
             assert!(c.focus_window(win));
         }
+    }
+
+    #[test]
+    fn a_login_screen_has_the_keyboard_only_while_locked() {
+        let mut c = test_core();
+        c.set_locked(true);
+        // Its first frame comes after the session was unlocked another way.
+        let login = c.create_surface("Login", "login", SurfaceRole::Login, 1280, 800).unwrap();
+        attach_configured(&mut c, login);
+        c.set_locked(false);
+        let below = c.create_surface("Below", "app", SurfaceRole::Normal, 400, 300).unwrap();
+        attach_configured(&mut c, below);
+        c.show_surface(below, &[]);
+        let app = c.create_surface("App", "app", SurfaceRole::Normal, 400, 300).unwrap();
+        attach_configured(&mut c, app);
+        c.show_surface(app, &[]);
+        assert_eq!(c.focused_window_id(), Some(app));
+        c.show_surface(login, &[]);
+        assert_eq!(c.focused_window_id(), Some(app), "a late login screen took the keyboard from an application");
+        assert!(!c.focus_window(login));
+        // Nor is it next in line when the window before it goes.
+        c.remove_surface(app);
+        assert_eq!(c.focused_window_id(), Some(below));
+        c.tile_window(below, Tile::Minimized, 0);
+        assert_eq!(c.focused_window_id(), None);
     }
 
     #[test]

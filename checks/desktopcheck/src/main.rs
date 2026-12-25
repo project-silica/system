@@ -1017,19 +1017,40 @@ fn check_buffer_let_go(comp: &mut CompositorClient, app: &mut CompositorClient, 
 /// nothing else on the desktop to make it look. Before, it looked only when
 /// it next drew a frame or was called, so a crashed app's window stayed on
 /// a still desktop beside the one its restart opened (Servo, 2026-12-11).
+/// The window below it then has the keyboard, and is told so at once: it had
+/// to be clicked to be typed in (the Workbench, 2026-12-25).
 fn check_window_goes_with_client(comp: &mut CompositorClient, app: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
     const TITLE: &str = "Gone check";
+    let mut below = show_window(open_window(app, "Below it")?, BLUE)?;
     let window = show_window(open_window(app, TITLE)?, RED)?;
+    let mut has_keyboard = |mut known: bool| {
+        while let Ok(Some(raw)) = below.window.events.pop() {
+            if let Some(surface_events::UiEvent::Configure { flags, .. }) = surface_events::UiEvent::decode(&raw) {
+                known = flags & surface_events::CONFIGURE_FOCUSED != 0;
+            }
+        }
+        known
+    };
     let shown = |comp: &mut CompositorClient| -> Result<bool, String> {
         Ok(collect_a11y_tree(comp)?.0.iter().any(|n| n.role == Role::Window && n.name == TITLE))
     };
     if !shown(comp)? {
         return Err(format!("the window '{TITLE}' is not in the a11y tree"));
     }
+    if has_keyboard(true) {
+        return Err(String::from("the window below the newest one still has the keyboard"));
+    }
     // The client ends: what it lent goes with it.
     drop(window);
     let t0 = silica_rt::clock().now();
     let deadline = t0.saturating_add(2 * SECOND);
+    // Nothing is asked of the compositor here that would make it look.
+    while !has_keyboard(false) {
+        if silica_rt::clock().now() >= deadline {
+            return Err(String::from("the window below one that went was not given the keyboard in 2 s"));
+        }
+        sleep_ns(timer, 20 * MILLI);
+    }
     loop {
         if !shown(comp)? {
             println!("desktopcheck: a window went with its client in {} ms", (silica_rt::clock().now() - t0) / MILLI);
