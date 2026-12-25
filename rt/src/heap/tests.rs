@@ -15,6 +15,7 @@ struct Fake {
     largest: u8,
     claims: usize,
     kept: u64,
+    lends: usize,
 }
 
 impl Fake {
@@ -22,7 +23,7 @@ impl Fake {
         let layout = std::alloc::Layout::from_size_align(1 << BITS, 1 << CHUNK_MAX_BITS).unwrap();
         let arena = unsafe { std::alloc::alloc(layout) } as usize;
         assert_ne!(arena, 0);
-        Fake { arena, live: BTreeMap::new(), limit, made: 0, unmapped: 0, largest: BITS, claims: 0, kept: 0 }
+        Fake { arena, live: BTreeMap::new(), limit, made: 0, unmapped: 0, largest: BITS, claims: 0, kept: 0, lends: 0 }
     }
 
     fn held(&self) -> usize {
@@ -46,7 +47,17 @@ impl Source for Fake {
         self.kept = bytes;
     }
 
+    fn borrowed(&self, (at, _): &(usize, u8)) -> bool {
+        self.live.range(..at).map(|(_, b)| 1usize << b).sum::<usize>() >= self.limit - self.lends
+    }
+
     fn map(&mut self, at: usize, bits: u8) -> Option<(usize, u8)> {
+        let records = (RECORD << (BITS as u32 - UNIT_BITS)).next_multiple_of(1 << CHUNK_MAX_BITS);
+        assert!(at >= self.arena + records, "the heap's records in memory it may have to return");
+        self.map_own(at, bits)
+    }
+
+    fn map_own(&mut self, at: usize, bits: u8) -> Option<(usize, u8)> {
         let size = 1usize << bits;
         assert!(at >= self.arena && at + size <= self.arena + (1 << BITS), "a frame outside the window");
         assert_eq!(at % size, 0, "a frame not aligned to its size");
@@ -675,4 +686,20 @@ fn what_is_kept_gives_way() {
     unsafe { h.dealloc(p, l) };
     let small = core::iter::repeat_with(|| h.alloc(layout(8 << 10))).take_while(|p| !p.is_null()).count();
     assert!(small >= (5 << 20) / (8 << 10), "{small}");
+}
+
+#[test]
+fn borrowed_memory_goes_back_as_soon_as_it_is_free() {
+    let mut h = heap(8 << 20);
+    h.src.lends = 8 << 20;
+    let sizes = [100, 60 << 10, 200 << 10, 3 << 20, 1 << 20];
+    unsafe {
+        let all: Vec<_> = sizes.iter().map(|s| (h.alloc(layout(*s)), layout(*s))).collect();
+        assert!(all.iter().all(|(p, _)| !p.is_null()));
+        for (p, l) in all {
+            h.dealloc(p, l);
+        }
+    }
+    assert_eq!((h.spare, h.kept_units, h.held, held(&h)), (0, 0, 0, 0), "an idle program owes nothing");
+    assert_eq!(h.trim(), 0);
 }

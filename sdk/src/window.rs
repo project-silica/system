@@ -307,6 +307,7 @@ impl AppWindow {
     }
 
     fn open_inner(config: WindowConfig, grants: Grants, initial_dark: bool) -> Result<Self, WindowError> {
+        grants.grow_heap();
         let compositor = grants.compositor_client().ok_or(WindowError::NoCompositorGrant)?;
         let spec = SurfaceSpec {
             title: config.title.clone(),

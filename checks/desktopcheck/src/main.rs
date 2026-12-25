@@ -49,6 +49,18 @@ type SurfaceClient = surface::Client<Channel, Handle>;
 
 fn main(_info: &'static ProcessInfo) -> i64 {
     if silica_rt::option("app_id") == Some("leasecheck") {
+        if silica_rt::option("arg") == Some("hold") {
+            return match hold_all_it_can_borrow() {
+                Ok(held) => {
+                    println!("leasecheck: ending with {held} bytes borrowed");
+                    0
+                }
+                Err(e) => {
+                    println!("ERROR: leasecheck: {e}");
+                    1
+                }
+            };
+        }
         return match check_lease().and_then(|()| {
             println!("TEST desktop.lease PASS");
             check_app_network()
@@ -314,6 +326,74 @@ fn check_app_network() -> Result<(), String> {
     Ok(())
 }
 
+const BLOCK: usize = 4 << 20;
+
+fn filled(bytes: usize, seed: u64) -> Option<Vec<u64>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(bytes / 8).ok()?;
+    v.extend((0..(bytes / 8) as u64).map(|i| i ^ seed));
+    Some(v)
+}
+
+fn hold_all_it_can_borrow() -> Result<usize, String> {
+    let grants = silica_sdk::Grants::current();
+    let mut broker = grants.pressure_client().ok_or("missing pressure grant")?;
+    if filled(4 * BLOCK, 0).is_some() {
+        return Err(String::from("16 MiB fitted in the 8 MiB the program was given"));
+    }
+    grants.grow_heap();
+    let before = broker.level().map_err(|e| format!("level: {e:?}"))?.free_bytes;
+    for round in 0..3 {
+        let some = filled(8 * BLOCK, round).ok_or("32 MiB were refused")?;
+        if some.iter().enumerate().any(|(i, v)| *v != i as u64 ^ round) {
+            return Err(String::from("borrowed memory changed"));
+        }
+        drop(some);
+        let after = broker.level().map_err(|e| format!("level: {e:?}"))?.free_bytes;
+        if after != before {
+            return Err(format!("{} bytes were not given back", before.abs_diff(after)));
+        }
+    }
+    let mut held = Vec::with_capacity(64);
+    while held.len() < held.capacity()
+        && let Some(block) = filled(BLOCK, held.len() as u64)
+    {
+        held.push(block);
+    }
+    if held.iter().zip(0..).any(|(b, seed)| b.iter().enumerate().any(|(i, v)| *v != i as u64 ^ seed)) {
+        return Err(String::from("borrowed memory changed"));
+    }
+    let bytes = held.len() * BLOCK;
+    core::mem::forget(held);
+    if bytes < 150 << 20 {
+        return Err(format!("only {} MiB could be borrowed", bytes >> 20));
+    }
+    Ok(bytes)
+}
+
+fn leasecheck_ended(session: &mut SessionClient) -> Result<(), String> {
+    let changed = new_note()?;
+    session.watch_preferences(lend(changed.cap(), Rights::WRITE, 1)?).map_err(|e| format!("watch leasecheck: {e:?}"))?;
+    loop {
+        let report = session.status().map_err(|e| format!("leasecheck status: {e:?}"))?;
+        match report.status.apps.iter().find(|a| a.app_id == "leasecheck") {
+            Some(app) if app.restarts != 0 => return Err(String::from("leasecheck failed")),
+            Some(app) if app.running => {}
+            _ => return Ok(()),
+        }
+        sys::recv(changed.cap(), Wait::Forever).map_err(|e| format!("wait for leasecheck: {e:?}"))?;
+    }
+}
+
+fn check_growth(session: &mut SessionClient) -> Result<(), String> {
+    leasecheck_ended(session)?;
+    for _ in 0..4 {
+        session.launch_with_args("leasecheck", silica_idl_rt::Array::new(&["hold"])).map_err(|e| format!("launch leasecheck: {e:?}"))?;
+        leasecheck_ended(session)?;
+    }
+    Ok(())
+}
+
 fn check_lease() -> Result<(), String> {
     use silica_protocols::system::pressure;
     let mut broker = silica_sdk::Grants::current().pressure_client().ok_or("missing pressure grant")?;
@@ -376,6 +456,8 @@ fn run() -> Result<(), String> {
     println!("TEST desktop.login PASS");
     if session.apps().is_ok_and(|r| r.apps.iter().any(|a| a.app_id == "leasecheck")) {
         session.launch("leasecheck").map_err(|e| format!("session.launch(leasecheck): {e:?}"))?;
+        check_growth(&mut session)?;
+        println!("TEST desktop.growth PASS");
     }
 
     if session.apps().is_ok_and(|r| r.apps.iter().any(|a| a.app_id == "gpu-e2e")) {

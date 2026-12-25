@@ -11,12 +11,13 @@ bench = false
 
 [features]
 default = ["rt"]
-rt = ["dep:silica-rt"]
+rt = ["dep:silica-rt", "dep:silica-lease"]
 native = ["dep:silica-native", "silica-ui/std"]
 
 [dependencies]
 silica-rt = { workspace = true, optional = true }
 silica-native = { workspace = true, optional = true }
+silica-lease = { workspace = true, optional = true }
 silica-shm = { workspace = true }
 silica-idl-rt = { workspace = true }
 silica-protocols = { workspace = true }

@@ -62,6 +62,10 @@ pub(crate) trait Source {
     fn available(&self) -> u64;
     fn kept(&mut self, bytes: u64);
     fn map(&mut self, at: usize, bits: u8) -> Option<Self::Frame>;
+    fn map_own(&mut self, at: usize, bits: u8) -> Option<Self::Frame>;
+    fn borrowed(&self, _frame: &Self::Frame) -> bool {
+        false
+    }
     unsafe fn unmap(&mut self, frame: Self::Frame);
 }
 
@@ -138,7 +142,7 @@ impl<S: Source> Core<S> {
     #[cold]
     #[inline(never)]
     fn map_records(&mut self, page: usize) -> Option<()> {
-        let frame = self.src.map(self.base + page * UNIT, UNIT_BITS as u8)?;
+        let frame = self.src.map_own(self.base + page * UNIT, UNIT_BITS as u8)?;
         core::mem::forget(frame);
         self.pages[page / 64] |= 1 << (page % 64);
         Some(())
@@ -381,7 +385,7 @@ impl<S: Source> Core<S> {
             i = i.min(b);
             order += 1;
         }
-        if order == chunk_order && self.spare != 0 {
+        if order == chunk_order && (self.spare != 0 || self.borrowed(i, 1)) {
             return self.give_chunk(i, order);
         }
         if order == chunk_order {
@@ -602,11 +606,29 @@ impl<S: Source> Core<S> {
         None
     }
 
+    fn borrowed(&mut self, i: u32, units: u32) -> bool {
+        let mut done = 0;
+        while done < units {
+            let r = self.rec(i + done);
+            let (bits, frame) = (r.chunk_bits, core::ptr::from_ref(&r.frame));
+            if self.src.borrowed(unsafe { (*frame).assume_init_ref() }) {
+                return true;
+            }
+            done += 1 << (bits as u32 - UNIT_BITS);
+        }
+        false
+    }
+
     fn keep(&mut self, i: u32) {
         let r = self.rec(i);
+        let units = r.units;
         r.kind = Kind::Kept;
-        self.kept_units += r.units;
+        self.kept_units += units;
         self.push(List::Kept, i);
+        if self.borrowed(i, units) {
+            self.drop_large(i);
+            return;
+        }
         let most = KEEP.max(self.held / 8);
         let (mut at, mut units, mut count) = (self.kept, 0, 0);
         while at != 0 {
@@ -812,6 +834,24 @@ fn give_way() -> bool {
 
 pub(crate) struct System;
 
+fn place(at: usize, frame: impl FnOnce() -> Result<crate::mem::Object, crate::sys::Error>) -> Option<crate::mem::Object> {
+    use crate::sys;
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            MAPPING.store(0, Ordering::Relaxed);
+        }
+    }
+    MAPPING.store(sys::block::thread_pointer(), Ordering::Relaxed);
+    let _done = Done;
+    let frame = frame().ok()?;
+    if crate::mem::map_growing(frame.cap(), at, sys::Rights(sys::Rights::READ.0 | sys::Rights::WRITE.0)).is_err() {
+        unsafe { frame.destroy() };
+        return None;
+    }
+    Some(frame)
+}
+
 impl Source for System {
     type Frame = crate::mem::Object;
 
@@ -822,7 +862,7 @@ impl Source for System {
     }
 
     fn available(&self) -> u64 {
-        crate::mem::unused()
+        crate::mem::unused_or_lent()
     }
 
     fn kept(&mut self, bytes: u64) {
@@ -830,21 +870,15 @@ impl Source for System {
     }
 
     fn map(&mut self, at: usize, bits: u8) -> Option<crate::mem::Object> {
-        use crate::sys;
-        struct Done;
-        impl Drop for Done {
-            fn drop(&mut self) {
-                MAPPING.store(0, Ordering::Relaxed);
-            }
-        }
-        MAPPING.store(sys::block::thread_pointer(), Ordering::Relaxed);
-        let _done = Done;
-        let frame = crate::mem::Object::new(sys::ObjectType::Frame, bits).ok()?;
-        if crate::mem::map_growing(frame.cap(), at, sys::Rights(sys::Rights::READ.0 | sys::Rights::WRITE.0)).is_err() {
-            unsafe { frame.destroy() };
-            return None;
-        }
-        Some(frame)
+        place(at, || crate::mem::Object::frame(bits))
+    }
+
+    fn map_own(&mut self, at: usize, bits: u8) -> Option<crate::mem::Object> {
+        place(at, || crate::mem::Object::new(crate::sys::ObjectType::Frame, bits))
+    }
+
+    fn borrowed(&self, frame: &crate::mem::Object) -> bool {
+        frame.borrowed()
     }
 
     unsafe fn unmap(&mut self, frame: crate::mem::Object) {

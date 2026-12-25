@@ -6,7 +6,10 @@ use crate::sys::{self, Cap, Error, ObjectType};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod blocks;
+mod borrowed;
 mod va;
+
+pub use borrowed::{Borrowed, Lender};
 
 pub(crate) static TREE: Lock<blocks::Blocks> = Lock::new(blocks::Blocks::new());
 
@@ -72,6 +75,24 @@ impl blocks::Ops for Kernel {
 
 pub fn available() -> u64 {
     unused() + KEPT.load(Ordering::Relaxed)
+}
+
+static ELASTIC: Lock<Option<&'static dyn borrowed::Elastic>> = Lock::new(None);
+
+fn elastic() -> Option<&'static dyn borrowed::Elastic> {
+    ELASTIC.with(|e| *e)
+}
+
+fn lent() -> u64 {
+    elastic().map_or(0, |e| e.room())
+}
+
+pub fn obtainable() -> u64 {
+    available() + lent()
+}
+
+pub(crate) fn unused_or_lent() -> u64 {
+    unused() + lent()
 }
 
 pub(crate) fn unused() -> u64 {
@@ -215,6 +236,7 @@ pub struct Object {
     cap: Cap,
     block: Cap,
     bits: u8,
+    borrowed: bool,
 }
 
 impl Object {
@@ -222,13 +244,13 @@ impl Object {
         let block_bits = ty.storage_bits(bits.into())?;
         let block = alloc(block_bits)?;
         if ty == ObjectType::Untyped {
-            return Ok(Object { cap: block, block, bits: block_bits });
+            return Ok(Object { cap: block, block, bits: block_bits, borrowed: false });
         }
         let made = free_slot()
             .ok_or(Error::NoMemory)
             .and_then(|slot| sys::retype(block, ty, bits, slots::SPACE, slot, 1).map(|()| slot).inspect_err(|_| release_slot(slot)));
         match made {
-            Ok(slot) => Ok(Object { cap: Cap(slot), block, bits: block_bits }),
+            Ok(slot) => Ok(Object { cap: Cap(slot), block, bits: block_bits, borrowed: false }),
             Err(e) => {
                 #[allow(unsafe_code)]
                 unsafe {
@@ -239,13 +261,35 @@ impl Object {
         }
     }
 
+    pub fn frame(bits: u8) -> Result<Object, Error> {
+        const OWN: u64 = 512 << 10;
+        let Some(lender) = elastic() else { return Object::new(ObjectType::Frame, bits) };
+        if unused() >= (1 << bits) + OWN
+            && let Ok(own) = Object::new(ObjectType::Frame, bits)
+        {
+            return Ok(own);
+        }
+        lender.frame(bits).or_else(|_| Object::new(ObjectType::Frame, bits))
+    }
+
     pub fn cap(&self) -> Cap {
         self.cap
     }
 
+    pub(crate) fn borrowed(&self) -> bool {
+        self.borrowed
+    }
+
     #[allow(unsafe_code)]
     pub unsafe fn destroy(self) {
-        unsafe { free(self.block, self.bits) };
+        if self.borrowed {
+            let _ = unsafe { sys::cap_revoke(self.block) };
+            if let Some(e) = elastic() {
+                e.give_back(self.block);
+            }
+        } else {
+            unsafe { free(self.block, self.bits) };
+        }
         if self.cap != self.block {
             release_slot(self.cap.0);
         }
@@ -512,12 +556,26 @@ pub struct UntypedLease(Option<Object>);
 
 impl UntypedLease {
     pub fn prepare(bits: u8) -> Result<(Self, crate::ipc::Handle), Error> {
+        let (root, [child]) = Self::with_children(bits)?;
+        Ok((root, child))
+    }
+
+    pub fn halves(bits: u8) -> Result<(Self, [crate::ipc::Handle; 2]), Error> {
+        Self::with_children(bits.checked_sub(1).ok_or(Error::BadArg)?)
+    }
+
+    fn with_children<const N: usize>(bits: u8) -> Result<(Self, [crate::ipc::Handle; N]), Error> {
+        const { assert!(N == 1 || N == 2) };
         let parent_bits = bits.checked_add(1).ok_or(Error::BadArg)?;
         let root = Self(Some(Object::new(ObjectType::Untyped, parent_bits)?));
-        let slot = free_slot().ok_or(Error::NoMemory)?;
         let parent = root.0.as_ref().ok_or(Error::BadCap)?.cap();
-        sys::retype(parent, ObjectType::Untyped, bits, slots::SPACE, slot, 1).inspect_err(|_| release_slot(slot))?;
-        Ok((root, crate::ipc::Handle::new(Cap(slot))))
+        let mut children = [const { None }; N];
+        for child in &mut children {
+            let slot = free_slot().ok_or(Error::NoMemory)?;
+            sys::retype(parent, ObjectType::Untyped, bits, slots::SPACE, slot, 1).inspect_err(|_| release_slot(slot))?;
+            *child = Some(crate::ipc::Handle::new(Cap(slot)));
+        }
+        Ok((root, children.map(|c| c.unwrap_or_else(|| unreachable!("every child was made")))))
     }
 
     pub fn outstanding(&self) -> Result<bool, Error> {

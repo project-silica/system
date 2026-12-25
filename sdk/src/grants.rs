@@ -201,6 +201,14 @@ impl Grants {
         self.bundle
     }
 
+    pub fn grow_heap(&self) {
+        if let Some(cap) = self.pressure
+            && let Err(e) = crate::lease::grow_heap_from(cap)
+        {
+            silica_rt::println!("the heap keeps to the program's own memory: {e:?}");
+        }
+    }
+
     pub fn pressure_client(&self) -> Option<crate::lease::Broker> {
         self.pressure.map(|cap| crate::lease::Broker::from(Channel::new(cap)))
     }

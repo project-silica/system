@@ -1,3 +1,9 @@
+#![no_std]
+#![deny(unsafe_code)]
+
+mod growth;
+
+pub use growth::grow_heap_from;
 use silica_idl_rt::CallError;
 use silica_protocols::system::pressure;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
