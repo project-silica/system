@@ -1,5 +1,3 @@
-//! Building test programs: clang for wasm32, rust-lld to link.
-
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -17,7 +15,6 @@ pub fn run(cmd: &mut Command) {
     assert!(out.status.success(), "{cmd:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// Build `programs/<name>.c` for wasm32 (exports only, no entry): its bytes.
 pub fn wasm_of(name: &str, flags: &[&str]) -> Vec<u8> {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("wasm-programs");
     std::fs::create_dir_all(&dir).unwrap();

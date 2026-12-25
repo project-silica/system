@@ -1,26 +1,14 @@
-//! RFC 7858 DNS-over-TLS (DoT) framing and TLS 1.3 session wrappers.
-//!
-//! Runs strictly over a capability-scoped TLS 1.3 connection (`ClientConn` /
-//! `ServerConn`) with explicit [`TrustAnchors`], ALPN `"dot"`, and RFC 7858
-//! 2-byte big-endian length-prefixed DNS message framing (TCP port 853).
-//! Zero ambient root CAs, zero ambient clocks, and zero `unsafe`.
-
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{ClientConfig, ClientConn, Error, ServerConfig, ServerConn, TrustAnchors};
 
-/// Standard RFC 7858 DNS-over-TLS TCP port.
 pub const DOT_PORT: u16 = 853;
-/// RFC 7858 / IANA ALPN protocol identifier for DNS-over-TLS.
 pub const DOT_ALPN: &[u8] = b"dot";
-/// Maximum RFC 1035 / RFC 7858 DNS message length over TCP/TLS.
 pub const MAX_DNS_MSG: usize = 65_535;
-/// Hard cap on buffered unread plaintext inside [`DotFramer`] to bound untrusted input.
 const MAX_FRAMER_BUF: usize = 2 * (MAX_DNS_MSG + 2);
 
-/// Encode one raw DNS wire message with its RFC 7858 2-byte big-endian length prefix.
 pub fn encode_frame(dns_msg: &[u8]) -> Result<Vec<u8>, Error> {
     if dns_msg.is_empty() || dns_msg.len() > MAX_DNS_MSG {
         return Err(Error::InvalidInput);
@@ -32,8 +20,6 @@ pub fn encode_frame(dns_msg: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// Incremental RFC 7858 stream deframer (handles arbitrary TCP/TLS record splits
-/// and pipelined queries/responses without panicking on untrusted input).
 #[derive(Default)]
 pub struct DotFramer {
     buf: Vec<u8>,
@@ -44,7 +30,6 @@ impl DotFramer {
         Self { buf: Vec::new() }
     }
 
-    /// Append decrypted TLS application bytes into the framer.
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if self.buf.len().saturating_add(bytes.len()) > MAX_FRAMER_BUF {
             return Err(Error::RecordOverflow);
@@ -54,7 +39,6 @@ impl DotFramer {
         Ok(())
     }
 
-    /// Pop the next complete DNS wire message, if one has arrived.
     pub fn pop_message(&mut self) -> Result<Option<Vec<u8>>, Error> {
         if self.buf.len() < 2 {
             return Ok(None);
@@ -74,15 +58,12 @@ impl DotFramer {
     }
 }
 
-/// RFC 7858 DNS-over-TLS client wrapping a verified TLS 1.3 [`ClientConn`].
 pub struct DotClient {
     conn: ClientConn,
     framer: DotFramer,
 }
 
 impl DotClient {
-    /// Start a DNS-over-TLS 1.3 handshake against `server_name` (SNI + X.509
-    /// hostname check) with ALPN `"dot"` and explicit capability-scoped `trust_anchors`.
     pub fn new(
         server_name: String,
         trust_anchors: TrustAnchors,
@@ -95,17 +76,14 @@ impl DotClient {
         Ok(Self { conn, framer: DotFramer::new() })
     }
 
-    /// Drain outgoing encrypted TLS records to write to the TCP port 853 socket.
     pub fn take_outgoing(&mut self) -> Vec<u8> {
         self.conn.take_outgoing()
     }
 
-    /// True once TLS 1.3 mutual transcript verification completed.
     pub fn is_ready(&self) -> bool {
         self.conn.is_handshake_complete()
     }
 
-    /// Feed incoming encrypted bytes from the TCP port 853 socket.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.conn.feed(bytes)?;
         let plain = self.conn.read_app_data();
@@ -115,24 +93,20 @@ impl DotClient {
         Ok(())
     }
 
-    /// Enqueue one DNS wire query over the established TLS 1.3 session.
     pub fn send_query(&mut self, dns_query: &[u8]) -> Result<(), Error> {
         let framed = encode_frame(dns_query)?;
         self.conn.write_app_data(&framed)
     }
 
-    /// Pop the next complete DNS wire response received over TLS.
     pub fn next_response(&mut self) -> Result<Option<Vec<u8>>, Error> {
         self.framer.pop_message()
     }
 
-    /// Gracefully close the TLS session (`close_notify`).
     pub fn close(&mut self) -> Result<(), Error> {
         self.conn.send_close_notify()
     }
 }
 
-/// RFC 7858 DNS-over-TLS server session wrapper for local DoT endpoints & tests.
 pub struct DotServer {
     conn: ServerConn,
     framer: DotFramer,
@@ -217,7 +191,6 @@ mod tests {
         let mut client = DotClient::new(String::from("dns.silica.test"), anchors, 1_750_000_000, [0x33; 32], [0x44; 32]).unwrap();
         let mut server = DotServer::new(vec![leaf_der, ca_der], leaf_seed, [0x55; 32], [0x66; 32]).unwrap();
 
-        // Complete TLS 1.3 handshake with ALPN "dot".
         let ch = client.take_outgoing();
         server.feed(&ch).unwrap();
         let sh = server.take_outgoing();
@@ -227,11 +200,9 @@ mod tests {
         assert!(client.is_ready());
         assert_eq!(client.conn.negotiated_alpn(), Some(DOT_ALPN));
 
-        // Send a synthetic DNS query and receive a response over encrypted TLS 1.3.
         let dns_q = [0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         client.send_query(&dns_q).unwrap();
         let enc_q = client.take_outgoing();
-        // Deliver byte-by-byte to prove split-record deframing.
         for b in &enc_q {
             server.feed(&[*b]).unwrap();
         }

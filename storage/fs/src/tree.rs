@@ -1,12 +1,3 @@
-//! The copy-on-write B+tree every item of the volume lives in.
-//!
-//! A node that changes is never written where it was: it moves into memory
-//! ([`Child::Mem`]), its old block is noted as free once the next
-//! checkpoint is durable, and so do its ancestors up to the root. A
-//! checkpoint ([`Tree::flush`]) writes the nodes in memory to new blocks,
-//! children first, each parent holding its children's tags: the root's
-//! pointer in the superblock then answers for every byte of the tree.
-
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,35 +6,26 @@ use crate::crypt::{Dev, Ptr};
 use crate::node::{Child, Inner, Key, Leaf, Node};
 use crate::{Disk, Error};
 
-/// More levels than any tree this code grows has (a level multiplies what
-/// the tree holds by 45 at least); a tree read from disk that is deeper is
-/// refused rather than followed.
 const MAX_DEPTH: usize = 12;
 
 pub struct Tree {
     root: Child,
-    /// Nodes changed since the last checkpoint.
     mem: Vec<Option<Node>>,
     vacant: Vec<u32>,
     dirty: usize,
-    /// Nodes as they are on disk, by address, with the pointer each was
-    /// verified against.
     cache: BTreeMap<u64, (Ptr, Node)>,
     order: VecDeque<u64>,
     cache_max: usize,
-    /// Levels, as of the last descent that reached a leaf.
     depth: usize,
 }
 
 impl Tree {
-    /// An empty tree: one leaf, in memory.
     pub fn new(cache_max: usize) -> Tree {
         let mut t = Tree::at(Ptr::NULL, cache_max);
         t.root = Child::Mem(t.adopt(Node::Leaf(Leaf::new())));
         t
     }
 
-    /// The tree whose root `root` points at.
     pub fn at(root: Ptr, cache_max: usize) -> Tree {
         Tree {
             root: Child::Disk(root),
@@ -57,7 +39,6 @@ impl Tree {
         }
     }
 
-    /// Nodes in memory: the blocks the next checkpoint needs.
     pub fn dirty(&self) -> usize {
         self.dirty
     }
@@ -66,7 +47,6 @@ impl Tree {
         self.depth
     }
 
-    /// Evict cached clean tree nodes down to `target` entries (e.g. under memory pressure).
     pub fn trim_clean(&mut self, target: usize) {
         while self.order.len() > target {
             if let Some(old) = self.order.pop_front() {
@@ -75,7 +55,6 @@ impl Tree {
         }
     }
 
-    /// Number of cached clean tree nodes.
     pub fn cached_nodes(&self) -> usize {
         self.cache.len()
     }
@@ -130,8 +109,6 @@ impl Tree {
         }
     }
 
-    /// Bring the node at `at` into memory to be changed; its block, if it
-    /// had one, is free once the next checkpoint is durable.
     fn own<D: Disk>(&mut self, dev: &mut Dev<D>, freed: &mut Vec<u64>, at: Child) -> Result<u32, Error> {
         match at {
             Child::Mem(id) => Ok(id),
@@ -144,7 +121,6 @@ impl Tree {
         }
     }
 
-    /// Call `f` with the value of `key`, if it has one.
     pub fn get<D: Disk, R>(&mut self, dev: &mut Dev<D>, key: &Key, f: impl FnOnce(&[u8]) -> R) -> Result<Option<R>, Error> {
         self.get_from(dev, self.root, key, f)
     }
@@ -163,17 +139,14 @@ impl Tree {
         Err(Error::Corrupt)
     }
 
-    /// The first item at or after `key`.
     pub fn seek<D: Disk>(&mut self, dev: &mut Dev<D>, key: &Key) -> Result<Option<(Key, Vec<u8>)>, Error> {
         self.seek_in(dev, self.root, key, 1, &|leaf, i| (leaf.key(i), leaf.val(i).to_vec()))
     }
 
-    /// The key of the first item at or after `key`.
     pub fn seek_key<D: Disk>(&mut self, dev: &mut Dev<D>, key: &Key) -> Result<Option<Key>, Error> {
         self.seek_in(dev, self.root, key, 1, &|leaf, i| leaf.key(i))
     }
 
-    /// The last item at or before `key`, transformed by `take`.
     pub fn seek_le<D: Disk, T>(&mut self, dev: &mut Dev<D>, key: &Key, take: impl Fn(&Key, &[u8]) -> T) -> Result<Option<T>, Error> {
         self.seek_le_in(dev, self.root, key, 1, &take)
     }
@@ -229,8 +202,6 @@ impl Tree {
             }
             Node::Inner(inner) => (inner.child_for(key), inner.kids.len()),
         };
-        // The child that would hold `key` may hold nothing that high; the
-        // next one's first item is then the answer.
         for i in first..kids {
             let kid = match self.node(dev, at)? {
                 Node::Inner(inner) => inner.kids[i],
@@ -243,7 +214,6 @@ impl Tree {
         Ok(None)
     }
 
-    /// Give `key` the value `val`.
     pub fn put<D: Disk>(&mut self, dev: &mut Dev<D>, freed: &mut Vec<u64>, key: &Key, val: &[u8]) -> Result<(), Error> {
         let id = self.own(dev, freed, self.root)?;
         self.root = Child::Mem(id);
@@ -254,7 +224,6 @@ impl Tree {
         Ok(())
     }
 
-    /// Returns the node split off to the right, and its lowest key.
     fn put_in<D: Disk>(
         &mut self,
         dev: &mut Dev<D>,
@@ -323,7 +292,6 @@ impl Tree {
         }
     }
 
-    /// Remove `key`. `false`: it had no value (and nothing changed).
     pub fn del<D: Disk>(&mut self, dev: &mut Dev<D>, freed: &mut Vec<u64>, key: &Key) -> Result<bool, Error> {
         if matches!(self.root, Child::Disk(_)) && self.get(dev, key, |_| ())?.is_none() {
             return Ok(false);
@@ -334,7 +302,6 @@ impl Tree {
         if !removed {
             return Ok(false);
         }
-        // A root with one child is a level nothing needs.
         while let Child::Mem(id) = self.root {
             match self.mem[id as usize].as_ref() {
                 Some(Node::Inner(inner)) if inner.kids.is_empty() => {
@@ -369,7 +336,6 @@ impl Tree {
         r
     }
 
-    /// How full a node in memory is, of 256.
     fn fill(&self, id: u32) -> usize {
         match self.mem[id as usize].as_ref() {
             Some(Node::Leaf(leaf)) => leaf.used() * 256 / Leaf::ROOM,
@@ -406,9 +372,6 @@ impl Tree {
         if !self.del_in(dev, freed, kid, key, depth + 1)? {
             return Ok(false);
         }
-        // A child left a quarter full joins a neighbour when the two fit
-        // in one node, so what is deleted gives its blocks back; a child
-        // left empty with no neighbour to join goes on its own.
         if self.fill(kid) >= 64 {
             return Ok(true);
         }
@@ -451,7 +414,6 @@ impl Tree {
         Ok(true)
     }
 
-    /// Whether the nodes at `a` and `b` fit in one.
     fn fit<D: Disk>(&mut self, dev: &mut Dev<D>, a: Child, b: Child) -> Result<bool, Error> {
         let size = |n: &Node| match n {
             Node::Leaf(leaf) => (true, leaf.used(), Leaf::ROOM),
@@ -465,8 +427,6 @@ impl Tree {
         Ok(a_used + b_used <= room)
     }
 
-    /// Write every node in memory to a block `alloc` gives, children
-    /// before parents, and return the root's pointer.
     pub fn flush<D: Disk>(
         &mut self,
         dev: &mut Dev<D>,
@@ -490,8 +450,6 @@ impl Tree {
             Child::Mem(id) => id,
         };
         let mut node = self.take(id);
-        // A node that could not be written stays in memory, where its
-        // parent says it is: the tree can still be read.
         let written = self.write_node(dev, txg, alloc, &mut node);
         let (addr, ptr) = match written {
             Ok(at) => at,
@@ -536,14 +494,12 @@ impl Tree {
     }
 }
 
-/// What [`Tree::walk`] passes: a node's block, or an item.
 pub enum Visit<'a> {
     Block(u64),
     Item(Key, &'a [u8]),
 }
 
 impl Tree {
-    /// Visit every node on disk and every item, in key order.
     pub fn walk<D: Disk>(&mut self, dev: &mut Dev<D>, f: &mut dyn FnMut(Visit) -> Result<(), Error>) -> Result<(), Error> {
         self.walk_at(dev, f, self.root, 1)
     }

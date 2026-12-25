@@ -1,14 +1,3 @@
-//! Starting programs.
-//!
-//! [`spawn`] turns an ELF image and a memory budget into a running program:
-//! one thread in its own address space with its own CapSpace, laid out as
-//! `silica_rt` documents, holding the capabilities its parent listed and
-//! nothing else. Everything the child is made of comes from one Untyped
-//! the parent sets aside for it, so the parent ends the child, and gets all
-//! of its memory back, by revoking that one capability ([`Child::destroy`]).
-//!
-//! There is no `fork` and nothing is inherited: a child's world is what its
-//! parent wrote down in the call.
 #![no_std]
 #![deny(unsafe_code)]
 
@@ -21,146 +10,79 @@ use silica_rt::{PROCESS_MAGIC, ProcessInfo, slots};
 
 pub mod root;
 
-/// Where a child finds its start-up record.
 pub const INFO_VADDR: usize = 0x7F00_0000_0000;
-/// Where a child's first IPC buffer is mapped.
 pub const IPC_VADDR: usize = 0x7F00_0001_0000;
-/// The lowest address of a child's first stack (<= 1 MiB shares the 2 MiB PT
-/// of `INFO_VADDR`/`IPC_VADDR`; >= 2 MiB uses 2 MiB-aligned `LARGE_STACK_VADDR`).
 pub const STACK_VADDR: usize = 0x7F00_0010_0000;
 const LARGE_STACK_VADDR: usize = 0x7F00_0020_0000;
 const STACK_BITS: u8 = 18;
-/// Slots in a child's CapSpace, in bits, unless the program says otherwise.
 const SPACE_BITS: u8 = 10;
-/// Size of a child's address-space object in bits unless the program says
-/// otherwise (room for 14 page tables: about 20 MiB of mappings).
 const ASPACE_BITS: u8 = 16;
-/// Largest frame the image is loaded in, in bits. Below the large-page
-/// size, so a frame can be mapped at any page-aligned address.
 const CHUNK_BITS: u8 = 20;
-/// Added to a child's `id` in the badge of its fault reports ([`Parent::fault`]).
 pub const FAULT_BADGE: u64 = 1 << 62;
-/// Most capabilities one spawn can grant.
 pub const MAX_GRANTS: usize = 2048;
-/// The lowest slot of a child's CapSpace used for its image, stack and record.
 const FIRST_IMAGE_SLOT: u64 = 64;
-/// Most pages of zeros a child holds at once in place of lent memory taken
-/// back ([`Child::answer_peer_fault`]): past them the oldest is moved to
-/// where the child touched now, so the parent's memory for them stays
-/// bounded and the child is never stopped for touching lent memory, however
-/// many lenders take theirs back over its life.
 pub const ZERO_PAGES: usize = 64;
 
-/// What the parent spawns with: its own capabilities and working space.
 #[derive(Clone, Copy, Debug)]
 pub struct Parent {
-    /// The parent's CapSpace.
     pub space: Cap,
-    /// A page-aligned address in the parent's address space with 2 MiB of
-    /// nothing mapped after it (2 MiB-aligned to enable large-page `Prepared`
-    /// loading): where the child's memory is filled in.
     pub scratch: usize,
-    /// An endpoint children report their exit on (each child gets a
-    /// send-only capability badged with its `id`).
     pub exit: Cap,
-    /// An endpoint the kernel reports a child's fault on, as a call badged
-    /// with the child's `id` plus [`FAULT_BADGE`] ([`Cap::NONE`]: a faulting
-    /// child stops and the kernel logs it). The child holds no capability
-    /// with that badge, so it cannot send what looks like its own fault. The message is the kernel's fault message
-    /// (`libsys::FAULT_LABEL`); whoever receives it decides what becomes of
-    /// the child, usually by destroying it.
     pub fault: Cap,
-    /// The debug console to pass on, or [`Cap::NONE`].
     pub debug: Cap,
-    /// Number of processors and clock calibration, passed on unchanged.
     pub cpus: u64,
-    /// See `cpus`.
     pub clock: [u64; 3],
-    /// The time page children are given read-only when their `Program`
-    /// names none ([`Cap::NONE`]: none).
     pub time: Cap,
-    /// The parent's own scheduling context (`slots::SCHED`; the root
-    /// task's `libsys::root::SLOT_CONTEXT`): what a child runs on when its
-    /// `Program` names none.
     pub sched: Cap,
-    /// Sanitized CPU ISA feature block propagated to every spawned child's
-    /// `ProcessInfo::cpu_features`.
     pub cpu_features: [u64; 4],
 }
 
-/// One capability to give the child.
 #[derive(Clone, Copy, Debug)]
 pub struct Grant {
-    /// The parent's capability ([`Cap::NONE`]: nothing; the child's slot
-    /// stays empty). Unless `give` is set the child's is derived from it:
-    /// revoking this one takes the child's away.
     pub cap: Cap,
-    /// The rights the child gets (at most the parent's).
     pub rights: Rights,
-    /// A badge for an endpoint or notification capability, or the range of
-    /// a hardware capability (start in the low half, end in the high half);
-    /// 0: none.
     pub badge: u64,
-    /// The child gets the capability itself and the parent no longer has
-    /// it (`rights` and `badge` are not used): the only way to pass on an
-    /// Untyped, which has one capability. It comes back with everything
-    /// else the child held only if it was made from the child's memory;
-    /// otherwise it is gone when the child is destroyed, unless the parent
-    /// takes it back first ([`Child::take_back`]).
     pub give: bool,
 }
 
 impl Grant {
-    /// Lend `cap` with `rights`: the child's capability is derived from it.
     pub const fn lend(cap: Cap, rights: Rights) -> Grant {
         Grant { cap, rights, badge: 0, give: false }
     }
-    /// The same with a badge (or a hardware capability's narrower range).
     pub const fn badged(cap: Cap, rights: Rights, badge: u64) -> Grant {
         Grant { cap, rights, badge, give: false }
     }
-    /// Give `cap` away: the child holds the capability itself.
     pub const fn give(cap: Cap) -> Grant {
         Grant { cap, rights: Rights::ALL, badge: 0, give: true }
     }
-    /// An empty slot, keeping the numbering of the grants after it.
     pub const fn none() -> Grant {
         Grant { cap: Cap::NONE, rights: Rights::NONE, badge: 0, give: false }
     }
 }
 
-/// A running child owned by its parent. Destroying it consumes this handle
-/// and returns its memory and capability slots to the parent's allocators.
-///
-/// ```compile_fail,E0382
-/// fn end_twice(child: silica_proc::Child) {
-///     child.destroy().unwrap();
-///     child.destroy().unwrap();
-/// }
-/// ```
 #[derive(Debug)]
 pub struct Child {
-    /// The block holding the child's tables, stack and image. If the
-    /// budget is contiguous it also backs all the child's own Untypeds.
     objects: Cap,
     objects_bits: u8,
-    /// The blocks of the rest of its budget, each given to it as two
-    /// Untypeds: its own memory ([`budget`]).
     pieces: Vec<(Cap, u8)>,
     mem_bits: u8,
     thread: Cap,
     space: Cap,
     aspace: Cap,
-    /// Pages of zeros mapped where lent memory was taken back, from the
-    /// parent's memory: a child cannot be made to pay for its peers.
     zero_pages: Vec<Object>,
 }
 
+const _: fn() = || {
+    trait MovesOnce<Marker> {
+        fn check() {}
+    }
+    impl<T: ?Sized> MovesOnce<()> for T {}
+    struct Duplicable;
+    impl<T: Clone> MovesOnce<Duplicable> for T {}
+    let _ = <Child as MovesOnce<_>>::check;
+};
+
 impl Parent {
-    /// The parent an ordinary program is: it spawns from its own Untyped,
-    /// into its own CapSpace, and its children report their exit on `exit`
-    /// (an endpoint of the program's) and print where it prints. `scratch`
-    /// is as in [`Parent::scratch`].
     pub fn of(info: &ProcessInfo, exit: Cap, scratch: usize) -> Parent {
         Parent {
             space: slots::SPACE,
@@ -178,46 +100,30 @@ impl Parent {
 }
 
 impl Child {
-    /// The Untyped holding the child's objects (its memory is in others).
     pub fn untyped(&self) -> Cap {
         self.objects
     }
 
-    /// Size in bits of the child's memory budget.
     pub fn mem_bits(&self) -> u8 {
         self.mem_bits
     }
 
-    /// The child's first thread.
     pub fn thread(&self) -> Cap {
         self.thread
     }
 
-    /// The child's CapSpace.
     pub fn space(&self) -> Cap {
         self.space
     }
 
-    /// The child's address space.
     pub fn aspace(&self) -> Cap {
         self.aspace
     }
 
-    /// Answer the kernel's report of the child's fault `m` (on
-    /// [`Parent::fault`]) if it is the child touching memory a peer lent it
-    /// and took back (an address from [`mem::PEER_BASE`] to
-    /// [`mem::PEER_END`]): a page of zeros is mapped there and the child
-    /// carries on, as `silica_rt::mem` promises every program. Returns
-    /// whether it was answered; any other fault is the child's own. The
-    /// child holds at most [`ZERO_PAGES`] of them: past that, the one it
-    /// was given longest ago goes (touched again, that place is answered
-    /// again), and its memory makes the new one.
     pub fn answer_peer_fault(&mut self, m: &sys::Message) -> bool {
         self.answer_peer_fault_parked(m, None)
     }
 
-    /// As [`Self::answer_peer_fault`], preserving the reply token returned
-    /// by [`silica_rt::ipc::Listener::recv_listening_parked`].
     pub fn answer_peer_fault_parked(&mut self, m: &sys::Message, parked: Option<silica_rt::ipc::Parked>) -> bool {
         let at = m.words[1];
         if m.info.label() != sys::FAULT_LABEL + sys::Fault::Page as u64 || !(mem::PEER_BASE..mem::PEER_END).contains(&at) {
@@ -225,9 +131,6 @@ impl Child {
         }
         if self.zero_pages.len() >= ZERO_PAGES {
             let oldest = self.zero_pages.remove(0);
-            // SAFETY: the parent maps it nowhere; destroying it unmaps it
-            // from the child, which faults again if it touches that place
-            // once more. Its memory comes back for the fresh page below.
             #[allow(unsafe_code)]
             unsafe {
                 oldest.destroy()
@@ -243,7 +146,6 @@ impl Child {
             self.zero_pages.push(page);
             return true;
         }
-        // SAFETY: mapped nowhere.
         #[allow(unsafe_code)]
         unsafe {
             page.destroy()
@@ -251,40 +153,27 @@ impl Child {
         false
     }
 
-    /// Capture the full architectural register snapshot of `self.thread` via
-    /// `Syscall::ThreadRegs` (for Crashpad/Breakpad-compatible minidumps).
     pub fn capture_regs(&self) -> Result<[u64; sys::THREAD_REGS_WORDS], Error> {
         capture_thread_regs(self.thread)
     }
 
-    /// Take back what slot `index` of the child's CapSpace holds (grant
-    /// `n` is at `slots::FIRST_GRANT + n`) into the parent's empty slot
-    /// `to`, keeping its place in the derivation tree: what a parent does
-    /// before destroying a child it gave something outright.
     pub fn take_back(&self, index: u64, to: u64) -> Result<(), Error> {
         sys::cap_move_from(slots::SPACE, to, self.space, index)
     }
 
-    /// End the child and take back all of its memory.
     pub fn destroy(self) -> Result<(), Error> {
-        // SAFETY: everything derived from this Untyped is the child's; the
-        // parent uses none of it.
         #[allow(unsafe_code)]
         unsafe {
-            // Checked here so that a failure is reported; returning the
-            // block revokes again, which is then nothing to do.
             sys::cap_revoke(self.objects)?;
             for (piece, _) in &self.pieces {
                 sys::cap_revoke(*piece)?;
             }
             give_back_budget(self.objects, self.objects_bits, &self.pieces);
         }
-        // The revocation emptied the other three slots.
         for cap in [self.thread, self.space, self.aspace] {
             release_slot(cap.0);
         }
         for page in self.zero_pages {
-            // SAFETY: mapped only in the child, which is gone.
             #[allow(unsafe_code)]
             unsafe {
                 page.destroy()
@@ -294,14 +183,10 @@ impl Child {
     }
 }
 
-/// Capture a thread's full architectural register file via `Syscall::ThreadRegs`
-/// (`sys::thread_regs_read`) into a caller-owned temporary `Frame` (destroyed
-/// immediately after readback).
 pub fn capture_thread_regs(thread: Cap) -> Result<[u64; sys::THREAD_REGS_WORDS], Error> {
     let page = Object::new(ObjectType::Frame, 12)?;
     let r = sys::thread_regs_read(thread, page.cap(), 0, false);
     if let Err(e) = r {
-        // SAFETY: `page` is not mapped anywhere.
         #[allow(unsafe_code)]
         unsafe {
             page.destroy()
@@ -316,7 +201,6 @@ pub fn capture_thread_regs(thread: Cap) -> Result<[u64; sys::THREAD_REGS_WORDS],
             regs[i] = u64::from_le_bytes(*chunk);
         }
     }
-    // SAFETY: `mapped` has been dropped; `page` is unmapped.
     #[allow(unsafe_code)]
     unsafe {
         page.destroy()
@@ -324,8 +208,6 @@ pub fn capture_thread_regs(thread: Cap) -> Result<[u64; sys::THREAD_REGS_WORDS],
     Ok(regs)
 }
 
-/// Format a structured Silica Crash Minidump (`SLMD` v1) carrying fault metadata
-/// and full GPR register snapshots for one or more threads.
 pub fn format_minidump(app_id: &str, ip: u64, addr: u64, code: u64, sp: u64, thread_regs: &[[u64; sys::THREAD_REGS_WORDS]]) -> Vec<u8> {
     let id_bytes = app_id.as_bytes();
     let id_len = id_bytes.len().min(64);
@@ -347,29 +229,16 @@ pub fn format_minidump(app_id: &str, ip: u64, addr: u64, code: u64, sp: u64, thr
     out
 }
 
-/// The seed a parent gives a child for its `start`th start: a keyed
-/// BLAKE2s of the parent's secret `boot` over the child's `name` and the
-/// start, so no two starts of any child share one, and knowing one says
-/// nothing about `boot` or about another's (the service manager's `seed`
-/// declaration; the entropy service is seeded so).
 pub fn seed(boot: &[u8; 32], name: &str, start: u64) -> [u8; 32] {
     silica_crypto::blake2s::Blake2s::keyed(boot).update(b"silica child seed").update(name.as_bytes()).update(&start.to_le_bytes()).finish()
 }
 
-/// Why a program could not be started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnError {
-    /// The image is not a loadable ELF file for this machine.
     Image(ElfError),
-    /// A segment is writable and executable, overlaps another, or lies
-    /// outside the addresses programs may use.
     Segment,
-    /// More than [`MAX_GRANTS`] capabilities, or an image in too many pieces.
     TooMany,
-    /// The parent's CapSpace has no free slot left.
     NoSlot,
-    /// A kernel operation failed: most often `NoMemory` (the budget is too
-    /// small for the image) or `BadCap` (a grant names no capability).
     Kernel(Error),
 }
 
@@ -379,104 +248,34 @@ impl From<Error> for SpawnError {
     }
 }
 
-/// A program to start: what [`spawn`] needs to know about the child.
 #[derive(Clone, Copy, Debug)]
 pub struct Program<'a> {
-    /// The ELF image.
     pub image: &'a [u8],
-    /// The child is made from `2^mem_bits` bytes in all, half of which it
-    /// can allocate from (at least 2^20: the child's tables, image and stack
-    /// come out of the other half).
     pub mem_bits: u8,
-    /// Badges the child's capability to the parent's exit endpoint, so the
-    /// parent knows whose exit report it receives.
     pub id: u64,
-    /// The capabilities the child gets, in order from `slots::FIRST_GRANT`.
     pub grants: &'a [Grant],
-    /// Words the child reads from `ProcessInfo::args`.
     pub args: [u64; 8],
-    /// Slots in its CapSpace, in bits (at least 8; room is needed for the
-    /// grants, one slot per megabyte of image, and what it makes itself).
     pub space_bits: u8,
-    /// Size in bits of its address-space object, at least: a header page,
-    /// the root table and one page table per further page. It is larger if
-    /// the image needs it, so this is for what the program maps itself.
     pub aspace_bits: u8,
-    /// Its log: a ring frame of `silica_rt::log::BITS` and what wakes the
-    /// log service (derived into `slots::LOG` and `slots::LOG_WAKE`); without
-    /// one it prints to the debug console.
     pub log: Option<(Cap, Cap)>,
-    /// Its own notification (derived, with every right, into
-    /// `slots::EVENTS`): what its parent tells it of its providers.
     pub events: Option<Cap>,
-    /// A page that outlives it (derived, readable and writable, into
-    /// `slots::KEEP`).
     pub keep: Option<Cap>,
-    /// The time page and whether it may set the time (derived into
-    /// `slots::TIME`). Without one, a program started by a program that
-    /// has a time page gets that page, read-only.
     pub time: Option<(Cap, bool)>,
-    /// Its options (`silica_rt::options`), at most
-    /// `silica_rt::OPTIONS_MAX` bytes: longer is refused.
     pub options: &'a [u8],
-    /// The scheduling context it runs on (`libsys::sched_fair`: one share
-    /// of one processor): its first thread is bound to it and runs on its
-    /// processor, and the child holds it readable (`slots::SCHED`), which
-    /// is all it can bind the threads it makes to, so its threads together
-    /// take that one share however many it makes. `None`: the parent's own
-    /// (`Parent::sched`), which the child then shares with its parent.
     pub sched: Option<Cap>,
-    /// Additional per-CPU `SchedContext` capabilities (derived read-only into
-    /// consecutive child CapSpace slots starting at `ProcessInfo::sched_more`)
-    /// so multi-threaded processes and nested spawners scale across cores.
     pub sched_extra: &'a [Cap],
-    /// Grant `Rights::GRANT` on `slots::SCHED` so a trusted launcher (e.g.
-    /// `sessiond`) can mint attenuated child fair `SchedContext`s without
-    /// holding global `Hw(FLAG_SCHED)`.
     pub sched_grant: bool,
-    /// Carve a fresh isolated fair `SchedContext` for this child out of the
-    /// child's own `objects` Untyped (Move #3: the child pays for its own
-    /// `SchedContext`, avoiding parent buddy fragmentation), configured from
-    /// `sched.unwrap_or(parent.sched)` via attenuated `sched_fair_mask`.
-    /// Falls back cleanly to sharing `sched.unwrap_or(parent.sched)` if the
-    /// parent's capability lacks `Rights::GRANT`.
     pub mint_sched: bool,
-    /// Its address space isolated against speculative execution
-    /// (`libsys::ASPACE_ISOLATED`): for a program that holds secrets. Every
-    /// switch into or out of it flushes the processor's predictors.
     pub isolated: bool,
-    /// The parent hears when it first waits for requests: a notification
-    /// and the badge the child signals it with, from `slots::SERVING`
-    /// (`silica_rt::serving`). What the service manager asks of a program
-    /// an update installed.
     pub says_serving: Option<(Cap, u64)>,
-    /// Size of the child's initial stack in bits (default 18 = 256 KiB;
-    /// small helper programs may pass as low as 12 = 4 KiB).
     pub stack_bits: u8,
-    /// Optional pre-loaded read-only image (`Prepared::new`) to share immutable
-    /// `.text`/`.rodata` frames across spawns without copying them.
     pub prepared: Option<&'a Prepared>,
-    /// Optional dynamic interpreter (`ld-silica.so`) ELF image, required when the
-    /// executable carries a `PT_INTERP` header.
     pub interp: Option<&'a [u8]>,
-    /// A quarter of its memory more to allocate from, as an Untyped in the
-    /// slot after its grants (counted among them), which the child adds
-    /// itself (`silica_rt::mem::add_source`, `2^(mem_bits - 2)` bytes). For
-    /// a child whose tables, stack and what it writes of its image fit in
-    /// the last quarter: one of a shared image.
     pub more: bool,
-    /// Prefer one contiguous `2^mem_bits` revocation root so the child's
-    /// largest Untyped is `2^(mem_bits - 1)` (half its budget) rather than
-    /// `2^(mem_bits - 2)`. Use when the child must allocate a contiguous
-    /// half-budget object (such as a TCP buffer pool) while keeping large
-    /// contiguous blocks in the parent unfragmented for other services.
-    /// Falls back to smaller pieces when no contiguous block is free.
     pub contiguous: bool,
 }
 
 impl<'a> Program<'a> {
-    /// `image` with 4 MiB, no grants, no arguments, on its parent's
-    /// scheduling context.
     pub fn new(image: &'a [u8], id: u64) -> Self {
         Program {
             image,
@@ -506,23 +305,11 @@ impl<'a> Program<'a> {
     }
 }
 
-/// The most loadable segments an image may have.
 pub const MAX_SEGMENTS: usize = 16;
 
-/// Check that `image` is a program [`spawn`] can load, without making
-/// anything: an ELF image for this machine whose loadable segments (at
-/// least one, at most [`MAX_SEGMENTS`]) are each writable or executable
-/// but not both, lie below the start-up record ([`INFO_VADDR`]) once
-/// rounded out to pages, and share no page. Returns each segment's page
-/// range, in file order. What the service manager checks a program sent
-/// to it with before it ends the program it replaces (`update`), and what
-/// `spawn` loads by; fuzzed (`system/proc/fuzz`, target `image`).
 struct CheckedImage<'a> {
     elf: Elf<'a>,
-    /// The segments, each with its pages, as they were when checked: the image
-    /// may be a file somebody writes to meanwhile, and is not asked again.
     segments: Vec<(Segment<'a>, (u64, u64))>,
-    /// The first of all the pages and the end of the last.
     span: (u64, u64),
 }
 
@@ -555,11 +342,6 @@ pub fn check_image(image: &[u8]) -> Result<Vec<(u64, u64)>, SpawnError> {
     Ok(check_image_elf(image)?.segments.into_iter().map(|(_, pages)| pages).collect())
 }
 
-/// The frames that cover the pages of `[start, end)`, as `(address, bits)`:
-/// each the largest that fits, up to 1 MiB. With `large`, and room for one,
-/// the first few lead up to a 2 MiB boundary and large pages follow: a
-/// linker starts a program's code wherever its data ends, and a compiler's
-/// 75 MB of it then took 38 page tables and as many times the TLB.
 fn frames(start: u64, end: u64, large: bool) -> impl Iterator<Item = (u64, u8)> {
     const LARGE: u64 = 1 << sys::LARGE_BITS;
     let boundary = start.next_multiple_of(LARGE);
@@ -574,8 +356,6 @@ fn frames(start: u64, end: u64, large: bool) -> impl Iterator<Item = (u64, u8)> 
     })
 }
 
-/// The page tables that hold `frames`, which are in the order of their
-/// addresses but for the segments, or a few more.
 fn page_tables(frames: impl Iterator<Item = (u64, u8)>) -> u64 {
     let mut last = u64::MAX;
     let mut tables = 0;
@@ -587,20 +367,13 @@ fn page_tables(frames: impl Iterator<Item = (u64, u8)>) -> u64 {
     tables
 }
 
-/// Size in bits of the address-space object `prog` starts with: what it asks
-/// for, or what its image needs if that is more. Its own mappings can add
-/// page tables later; before it runs nobody can.
 fn aspace_bits(prog: &Program) -> Result<u8, SpawnError> {
-    // Above the page tables of an image: the tables of its gigabytes, one
-    // more if it lies across two, and the one above them.
     let image = |tables: u64, (low, high): (u64, u64)| tables + (high.saturating_sub(low) >> 30) + 3;
     let whole = |bytes: &[u8]| -> Result<u64, SpawnError> {
         let CheckedImage { segments, span, .. } = check_image_elf(bytes)?;
         let frames = segments.iter().flat_map(|&(_, (start, end))| frames(start, end, false));
         Ok(image(page_tables(frames), span))
     };
-    // The header, the root, and three for the start-up record, IPC buffer
-    // and stack, which are next to each other.
     let mut pages = 5 + match prog.prepared {
         Some(prep) => image(prep.tables, prep.span),
         None => whole(prog.image)?,
@@ -611,11 +384,6 @@ fn aspace_bits(prog: &Program) -> Result<u8, SpawnError> {
     Ok(prog.aspace_bits.max((pages << 12).next_power_of_two().trailing_zeros() as u8))
 }
 
-/// Pre-validated ELF image with immutable read-only segments (`.text`,
-/// `.rodata`) loaded once into owned frames (2 MiB `LARGE_BITS` chunks where
-/// alignment allows) shared read-only across spawns, and owned writable `.data`
-/// initializers so callers can drop the raw ELF bytes immediately. Keep
-/// `Prepared` alive while children spawned from it run.
 pub struct Prepared {
     entry: u64,
     pie: bool,
@@ -626,7 +394,6 @@ pub struct Prepared {
     has_interp: bool,
     shared: Vec<SharedFrame>,
     writable: Vec<WritableChunk>,
-    /// The page tables both take ([`page_tables`]).
     tables: u64,
 }
 
@@ -646,9 +413,6 @@ struct WritableChunk {
 }
 
 impl Prepared {
-    /// Validate `image` and load its read-only segments once into frames owned
-    /// by this `Prepared`. Writable initializers are copied out so the caller
-    /// may drop `image` immediately after `Prepared::new` returns.
     pub fn new(p: &Parent, image: &[u8]) -> Result<Prepared, SpawnError> {
         let CheckedImage { elf, segments, span } = check_image_elf(image)?;
         let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
@@ -671,7 +435,6 @@ impl Prepared {
             let rights = Rights(
                 Rights::READ.0 | if writable { Rights::WRITE.0 } else { 0 } | if seg.flags & PF_X != 0 { Rights::EXEC.0 } else { 0 },
             );
-            // The next last.
             let mut todo: Vec<(u64, u8)> = frames(start, end, !writable && scratch_large).collect();
             todo.reverse();
             while let Some((at, bits)) = todo.pop() {
@@ -688,7 +451,6 @@ impl Prepared {
                     prep.writable.push(WritableChunk { vaddr: at as usize, bits, rights, data: data.to_vec(), offset });
                 } else {
                     let frame = match Object::new(ObjectType::Frame, bits) {
-                        // The memory is there, but not in one piece.
                         Err(Error::NoMemory) if bits > PIECE_MIN_BITS => {
                             todo.extend([(at + size / 2, bits - 1), (at, bits - 1)]);
                             continue;
@@ -697,7 +459,6 @@ impl Prepared {
                     };
                     if !data.is_empty() {
                         if let Err(e) = mem::map_growing(frame.cap(), p.scratch, rw) {
-                            // SAFETY: `frame` was not mapped.
                             #[allow(unsafe_code)]
                             unsafe {
                                 frame.destroy()
@@ -705,11 +466,9 @@ impl Prepared {
                             return Err(e.into());
                         }
                         copy(data, p.scratch + offset);
-                        // SAFETY: nothing else used the scratch mapping.
                         #[allow(unsafe_code)]
                         let unmap = unsafe { sys::unmap(frame.cap()) };
                         if let Err(e) = unmap {
-                            // SAFETY: cleanup on unmap error.
                             #[allow(unsafe_code)]
                             unsafe {
                                 frame.destroy()
@@ -727,7 +486,6 @@ impl Prepared {
         Ok(prep)
     }
 
-    /// Total writable + zero-init bytes required per child instance.
     pub fn writable_bytes(&self) -> u64 {
         self.writable.iter().map(|w| 1u64 << w.bits).sum()
     }
@@ -736,8 +494,6 @@ impl Prepared {
 impl Drop for Prepared {
     fn drop(&mut self) {
         for sf in self.shared.drain(..) {
-            // SAFETY: unmapped from the parent when created; destroying it
-            // revokes any derived read-only mappings in children.
             #[allow(unsafe_code)]
             unsafe {
                 sf.frame.destroy()
@@ -756,10 +512,6 @@ impl core::fmt::Debug for Prepared {
     }
 }
 
-/// Start `prog`: its first thread runs from its first instruction, on
-/// the processor of the scheduling context it is given. A given grant
-/// leaves the parent only on success. Keep its source slot reserved for
-/// the duration of this call.
 pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     let Program { image, mem_bits, .. } = *prog;
     if !(8..=20).contains(&prog.space_bits)
@@ -771,7 +523,6 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
         return Err(SpawnError::Kernel(Error::BadArg));
     }
     let prog = &Program { aspace_bits: aspace_bits(prog)?, ..*prog };
-    // Three slots for the child's objects and three to work with.
     let mut got = [0u64; 6];
     for i in 0..got.len() {
         let Some(s) = free_slot() else {
@@ -781,11 +532,6 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
         got[i] = s;
     }
     let give_back = |slots: &[u64]| slots.iter().for_each(|s| release_slot(*s));
-    // When `prog.contiguous` is set, prefer one revocation root for the whole
-    // budget so the child receives a `2^(mem_bits - 1)` Untyped (e.g. an 8 MiB
-    // TCP pool inside a 16 MiB budget). Other services keep `budget()` so they
-    // consume smaller pieces first and preserve large contiguous blocks in the
-    // parent; fragmented parents still fall back to `budget()` transparently.
     let blocks = objects_bits(p, prog).and_then(|ob| {
         if prog.contiguous {
             match mem::alloc(mem_bits) {
@@ -816,9 +562,6 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     let result = match build(p, &child, [Cap(got[3]), Cap(got[4]), Cap(got[5])], image, prog) {
         Ok(()) => Ok(child),
         Err(e) => {
-            // Nothing half-made stays behind: returning the blocks revokes
-            // them, which empties every slot used on the way.
-            // SAFETY: everything made from the blocks was the child's.
             #[allow(unsafe_code)]
             unsafe {
                 give_back_budget(child.objects, child.objects_bits, &child.pieces)
@@ -827,24 +570,13 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
             Err(e)
         }
     };
-    // On success both working slots are empty: their capabilities moved to the child.
     give_back(&got[3..]);
     result
 }
 
-/// Most blocks the rest of a child's budget may come in ([`budget`]).
 const MAX_PIECES: usize = 16;
-/// The smallest block the rest of a budget is made of: a parent whose free
-/// memory is in smaller pieces than this does not have it.
 const PIECE_MIN_BITS: u8 = 16;
 
-/// What the child's objects take of its budget, in bits: its address space,
-/// CapSpace, thread, stack, start-up record, IPC buffer and image (and a
-/// shared-image child's quarter more), each made where the kernel carves
-/// it, aligned to its size, so at most twice their sum. The rest of the
-/// budget is the child's own memory. Before, the objects had half of every
-/// budget, which a 32 MiB program's tables and stack left almost all unused,
-/// and that half had to be one free block.
 fn objects_bits(p: &Parent, prog: &Program) -> Result<u8, SpawnError> {
     let size = |ty: ObjectType, bits: u8| ty.storage_bits(bits.into()).map(|b| 1u64 << b).map_err(SpawnError::Kernel);
     let mut image: u64 = match prog.prepared {
@@ -870,24 +602,11 @@ fn objects_bits(p: &Parent, prog: &Program) -> Result<u8, SpawnError> {
     Ok(objects_block((2 * need).next_power_of_two().trailing_zeros() as u8, prog.mem_bits))
 }
 
-/// The block for objects that need `2^need` bytes, in a budget of
-/// `2^mem_bits`. The rest is a block of each size from this one's up, so in a
-/// budget far above what the objects need theirs is larger, and half of
-/// [`MAX_PIECES`] is always left for sizes that come in halves. Nothing is
-/// lost by it: the child has what the objects leave ([`leftover`]).
 fn objects_block(need: u8, mem_bits: u8) -> u8 {
     let least = mem_bits.saturating_sub(MAX_PIECES as u8 / 2);
     need.max(least).clamp(12, mem_bits.saturating_sub(1).max(12))
 }
 
-/// A child's budget of `2^bits` bytes: a block of `2^objects` for its
-/// objects, and the rest (one block of each size from `objects` to
-/// `bits - 1`) for its own memory; a size the parent has no free block of
-/// comes as two of half, and so on down. The child pays the same either
-/// way; what is asked of the parent is only that it have the memory, not
-/// that the memory be in one piece: a service manager with 56 MB free and
-/// no 16 MiB block could not start a 32 MiB program (the wasi check, once
-/// the volume's key holder took 4 MiB more).
 fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     fn gather(k: u8, pieces: &mut Vec<(Cap, u8)>) -> bool {
         if pieces.len() == MAX_PIECES {
@@ -907,7 +626,6 @@ fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     if (objects..bits).rev().all(|k| gather(k, &mut pieces)) {
         return Ok((block, pieces));
     }
-    // SAFETY: nothing was made from any of them.
     #[allow(unsafe_code)]
     unsafe {
         give_back_budget(block, objects, &pieces)
@@ -915,17 +633,11 @@ fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     Err(Error::NoMemory)
 }
 
-/// Where the next object of `2^bits` bytes ends, carved after `mark` in an
-/// Untyped: the kernel places it at `mark` rounded up to its size.
 fn carve(mark: u64, bits: u8) -> u64 {
     let size = 1u64 << bits;
     mark.next_multiple_of(size) + size
 }
 
-/// The Untypeds, largest alignment first from `mark`, that cover what is
-/// left of a block of `2^bits` bytes whose objects end at `mark`: each the
-/// largest that is aligned where it starts and fits, so none is lost to
-/// alignment but what lies below the first page boundary.
 fn leftover(mark: u64, bits: u8) -> Vec<u8> {
     let end = 1u64 << bits;
     let mut at = mark.next_multiple_of(1 << 12);
@@ -938,13 +650,8 @@ fn leftover(mark: u64, bits: u8) -> Vec<u8> {
     rest
 }
 
-/// Return a budget [`budget`] gave (revoking what was made from it).
-///
-/// # Safety
-/// Nothing the parent still uses was made from the blocks.
 #[allow(unsafe_code)]
 unsafe fn give_back_budget(objects: Cap, objects_bits: u8, pieces: &[(Cap, u8)]) {
-    // SAFETY: the caller's.
     unsafe {
         mem::free(objects, objects_bits);
         for &(piece, bits) in pieces {
@@ -955,37 +662,23 @@ unsafe fn give_back_budget(objects: Cap, objects_bits: u8, pieces: &[(Cap, u8)])
 
 fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: &Program) -> Result<(), SpawnError> {
     let Program { mem_bits, id, grants, args, space_bits, aspace_bits, isolated, stack_bits, prepared, .. } = *prog;
-    // The image's slots follow the grants, from slot 64 at the lowest: the
-    // slots from FIRST_GRANT to 64 a parent did not fill stay empty, for
-    // capabilities given to the program later (as a supervisor does).
     let granted = grants.len() as u64 + prog.more as u64;
     let first_image_slot = (slots::FIRST_GRANT + granted).max(FIRST_IMAGE_SLOT);
     if grants.len() > MAX_GRANTS || first_image_slot >= 1 << space_bits {
         return Err(SpawnError::TooMany);
     }
     let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
-    // Where the kernel carves next in the objects block (`carved`), so that
-    // what the objects leave of it is the child's too (`leftover`). The
-    // kernel places each object at the mark rounded up to its size, and
-    // memory below the mark is not carved again: so the objects are made
-    // largest first, which leaves no gap between them (made smallest first,
-    // a 1 MiB stack after 130 KiB of tables lost the 870 KiB below it).
     let mark = core::cell::Cell::new(0u64);
     let carved = |bits: u8| mark.set(carve(mark.get(), bits));
     let storage = |ty: ObjectType, bits: u8| ty.storage_bits(bits.into()).map_err(SpawnError::Kernel);
-    // A contiguous budget gives its first half directly to the child.
-    // Keep the other half for the objects and return any surplus below.
     if c.pieces.is_empty() {
         sys::retype(c.objects, ObjectType::Untyped, mem_bits - 1, p.space, own.0, 1)?;
         carved(mem_bits - 1);
     }
-    // If requested, carve a further quarter before the smaller objects.
     if prog.more {
         sys::retype(c.objects, ObjectType::Untyped, mem_bits - 2, p.space, tmp.0, 1)?;
         carved(mem_bits - 2);
     }
-    // Then its CapSpace, address space and stack, largest first. The stack
-    // waits in a working slot for the address space it is mapped in.
     let mut first =
         [(storage(ObjectType::CapSpace, space_bits)?, 0u8), (storage(ObjectType::AddressSpace, aspace_bits)?, 1), (stack_bits, 2)];
     if first[0].0 < first[1].0 {
@@ -1013,9 +706,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         sys::cap_move(c.space, slots::FIRST_GRANT + grants.len() as u64, tmp)?;
     }
 
-    // A frame of `bits`, optionally filled via the parent's scratch mapping,
-    // mapped at `vaddr` in the child, its capability left in the child's
-    // CapSpace at `slot`. Zero-only frames (stack, pure BSS) skip parent map/unmap.
     let next_slot = core::cell::Cell::new(first_image_slot);
     let place =
         |bits: u8, vaddr: usize, rights: Rights, slot: Option<u64>, fill: Option<&mut dyn FnMut(usize)>| -> Result<(), SpawnError> {
@@ -1024,7 +714,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             if let Some(fill) = fill {
                 mem::map_growing(tmp, p.scratch, rw)?;
                 fill(p.scratch);
-                // SAFETY: nothing but `fill`, which has returned, used the mapping.
                 #[allow(unsafe_code)]
                 unsafe {
                     sys::unmap(tmp)?
@@ -1040,9 +729,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             Ok(())
         };
 
-    /// Pick a randomized ASLR load bias so `[span_lo + bias, span_hi + bias)`
-    /// lies inside `[region_lo, region_hi)`. Aligns to 2 MiB when room permits,
-    /// otherwise 4 KiB.
     fn pick_aslr_bias(span_lo: u64, span_hi: u64, region_lo: u64, region_hi: u64) -> Result<u64, SpawnError> {
         let span = span_hi.checked_sub(span_lo).ok_or(SpawnError::Segment)?;
         let avail = region_hi.checked_sub(region_lo).and_then(|a| a.checked_sub(span)).ok_or(SpawnError::Segment)?;
@@ -1070,7 +756,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             let vaddr = (sf.vaddr as u64).checked_add(bias).ok_or(SpawnError::Segment)? as usize;
             sys::cap_derive(p.space, tmp.0, sf.frame.cap(), sf.rights, 0)?;
             if let Err(e) = sys::map(c.aspace, tmp, vaddr, sf.rights) {
-                // SAFETY: `tmp` holds the derived capability above.
                 #[allow(unsafe_code)]
                 unsafe {
                     let _ = sys::cap_delete(tmp);
@@ -1078,7 +763,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
                 return Err(if e == Error::Overlap || e == Error::BadArg { SpawnError::Segment } else { e.into() });
             }
             if let Err(e) = sys::cap_move(c.space, to, tmp) {
-                // SAFETY: `tmp` still holds the derived capability.
                 #[allow(unsafe_code)]
                 unsafe {
                     let _ = sys::cap_delete(tmp);
@@ -1109,9 +793,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         let CheckedImage { elf, segments, span } = check_image_elf(image)?;
         let bias = if elf.pie { pick_aslr_bias(span.0, span.1, PIE_REGION_LO, PIE_REGION_HI)? } else { 0 };
         let has_interp = elf.interp().map_err(SpawnError::Image)?.is_some();
-        // Cover each segment's [start, end) with frames: the largest power
-        // of two that fits what is left, up to 1 MiB each; made largest
-        // first (see `mark`), each where it is mapped whatever the order.
         let mut frames: Vec<_> = segments
             .iter()
             .enumerate()
@@ -1195,7 +876,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     } else {
         (main_entry as usize, 0)
     };
-    // The stack, made first, mapped now that the address space has its image.
     let stack_vaddr = if stack_bits >= sys::LARGE_BITS { LARGE_STACK_VADDR } else { STACK_VADDR };
     sys::map(c.aspace, own2, stack_vaddr, rw)?;
     let stack_slot = next_slot.replace(next_slot.get() + 1);
@@ -1203,16 +883,8 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         return Err(SpawnError::TooMany);
     }
     sys::cap_move(c.space, stack_slot, own2)?;
-    // The record itself takes the next slot.
     let first_free = next_slot.get();
-    // Its own memory: each block of the rest of its budget as two
-    // Untypeds (one is strictly smaller than what it is made from), the
-    // first in `slots::UNTYPED` and the others in the slots after the
-    // record, largest first.
     let sources = 2 * c.pieces.len() as u64;
-    // And what the objects leave of their block, after the start-up record,
-    // thread and IPC buffer still to come, in the slots after those: the same
-    // Untypeds the child adds as its own memory, as many as it reads.
     let thread_bits = storage(ObjectType::Thread, 0)?;
     let mut after_objs = carve(carve(carve(mark.get(), 12), thread_bits), sys::IPC_BUFFER_BITS);
     if prog.mint_sched {
@@ -1255,8 +927,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         sched_extra: sched_extra_count,
         cpu_features: p.cpu_features,
     };
-    // The program's own page, read-write: the runtime takes the seed of its
-    // random number generator from it and overwrites it (`silica_rt::random`).
     let mut seed = [0u8; 32];
     silica_rt::random::fill(&mut seed);
     place(
@@ -1282,10 +952,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         }
     }
 
-    // The thread, the smallest object, last but for its IPC buffer.
     sys::retype(c.objects, ObjectType::Thread, 0, p.space, c.thread.0, 1)?;
-    // The IPC buffer and (optional) badged fault endpoint: configure the
-    // thread in one call while both capabilities are in the parent's slots.
     sys::retype(c.objects, ObjectType::Frame, sys::IPC_BUFFER_BITS, p.space, tmp.0, 1)?;
     sys::map(c.aspace, tmp, IPC_VADDR, rw)?;
     let fault_cap = if p.fault != Cap::NONE {
@@ -1296,9 +963,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     };
     let configured = sys::thread_configure(c.thread, c.space, c.aspace, fault_cap, tmp);
     if fault_cap != Cap::NONE {
-        // SAFETY: a capability made above, used by nothing else; deleting
-        // it before returning `configured?` ensures the parent's working slot
-        // is empty even when `thread_configure` fails.
         #[allow(unsafe_code)]
         let deleted = unsafe { sys::cap_delete(own) };
         configured?;
@@ -1307,29 +971,18 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         configured?;
     }
     sys::cap_move(c.space, slots::IPC_BUFFER.0, tmp)?;
-    // If requested, carve a fresh isolated fair `SchedContext` for this child
-    // out of `c.objects` BEFORE carving leftover Untypeds (`rest`).
     let parent_sched = prog.sched.unwrap_or(p.sched);
     let sched_rights = if prog.sched_grant { Rights(Rights::READ.0 | Rights::GRANT.0) } else { Rights::READ };
     let mut minted_child_sched = false;
     if prog.mint_sched && sys::retype(c.objects, ObjectType::SchedContext, sched_bits(p.cpus as usize), p.space, own.0, 1).is_ok() {
         if sys::sched_fair_mask(own, libsys::SCHED_DEFAULT_WEIGHT, 0, parent_sched).is_ok() {
-            // Duplicate (sibling under `c.objects`, not child of `own`) so
-            // deleting our working slot `own` below does not revoke the child's
-            // capability; `child.destroy()` revoking `c.objects` still reclaims it.
             sys::cap_duplicate(c.space, slots::SCHED.0, own, sched_rights, 0)?;
             sys::thread_bind(c.thread, own)?;
             minted_child_sched = true;
         }
-        // SAFETY: `own` is a working slot carved above; the child holds its
-        // sibling capability under `c.objects` (or minting failed and we drop it).
         #[allow(unsafe_code)]
         let _ = unsafe { sys::cap_delete(own) };
     }
-    // The objects are all made: the rest of their block is the child's. Each
-    // piece is carved where `leftover` says, aligned to its size; were the
-    // kernel's mark past where `carve` reckons, a piece that no longer fits
-    // is left out, and its slot empty (which the child skips).
     for (i, &bits) in rest.iter().enumerate() {
         match sys::retype(c.objects, ObjectType::Untyped, bits, p.space, tmp.0, 1) {
             Ok(()) => sys::cap_move(c.space, rest_at + i as u64, tmp)?,
@@ -1338,7 +991,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         }
     }
 
-    // What every program starts with, then what this one was granted.
     sys::cap_duplicate(c.space, slots::THREAD.0, c.thread, Rights::ALL, 0)?;
     sys::cap_duplicate(c.space, slots::SPACE.0, c.space, Rights::ALL, 0)?;
     sys::cap_duplicate(c.space, slots::ASPACE.0, c.aspace, Rights::ALL, 0)?;
@@ -1350,7 +1002,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
         sys::cap_derive(c.space, slots::LOG.0, ring, Rights(Rights::READ.0 | Rights::WRITE.0), 0)?;
         sys::cap_derive(c.space, slots::LOG_WAKE.0, wake, Rights::WRITE, 0)?;
     }
-    // The wall clock: the page given, or this program's own, read-only.
     let time = prog.time.or_else(|| (p.time != Cap::NONE).then_some((p.time, false)));
     if let Some((page, writable)) = time {
         let rights = if writable { Rights(Rights::READ.0 | Rights::WRITE.0) } else { Rights::READ };
@@ -1365,10 +1016,6 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     if let Some((note, badge)) = prog.says_serving {
         sys::cap_derive(c.space, slots::SERVING.0, note, Rights::WRITE, badge)?;
     }
-    // Processor time: the context named, or the parent's own. The child
-    // holds it readable, to bind what it makes and to pass on; its first
-    // thread has no time until it is bound, and runs on the context's
-    // processor.
     if !minted_child_sched {
         sys::cap_derive(c.space, slots::SCHED.0, parent_sched, sched_rights, 0)?;
         for (i, &extra_sched) in prog.sched_extra.iter().take(sched_extra_count as usize).enumerate() {
@@ -1391,16 +1038,12 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
             }
             installed = i + 1;
         }
-        // SAFETY: the entry point of an image just loaded into the thread's
-        // address space, on the stack just mapped there.
         #[allow(unsafe_code)]
         unsafe {
             sys::thread_start(c.thread, entry, stack_vaddr + (1 << stack_bits), INFO_VADDR as u64, true)
         }
     })();
     if result.is_err() {
-        // The child never ran. Each successful move left its reserved
-        // parent slot empty. Derived grants go away with the child.
         let mut rollback = Ok(());
         for (i, g) in grants[..installed].iter().enumerate().rev() {
             if g.give
@@ -1415,32 +1058,22 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     result.map_err(Into::into)
 }
 
-/// Copy `data` to the address `to` in the parent's scratch mapping.
 fn copy(data: &[u8], to: usize) {
-    // SAFETY: `to` lies in a frame the caller has just mapped read-write at
-    // the scratch address, at least `data.len()` bytes before its end.
     #[allow(unsafe_code)]
     unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), to as *mut u8, data.len())
     }
 }
 
-/// Write the start-up record to the page mapped at `to`.
 fn write_seed(seed: &[u8; 32], to: usize) {
-    // SAFETY: `to` lies inside the same fresh page, mapped read-write, past
-    // the ProcessInfo (SEED_OFFSET + 32 <= 4096).
     #[allow(unsafe_code)]
     unsafe {
         core::ptr::copy_nonoverlapping(seed.as_ptr(), to as *mut u8, 32)
     }
 }
 
-/// Write the options, their length first, to the page at `to`.
 fn write_options(options: &[u8], to: usize) {
     let len = (options.len() as u16).to_le_bytes();
-    // SAFETY: `to` lies inside the same fresh page, mapped read-write, at
-    // OPTIONS_OFFSET, and the options were checked to fit before it
-    // (`spawn`: at most OPTIONS_MAX bytes after the two of length).
     #[allow(unsafe_code)]
     unsafe {
         core::ptr::copy_nonoverlapping(len.as_ptr(), to as *mut u8, 2);
@@ -1449,27 +1082,12 @@ fn write_options(options: &[u8], to: usize) {
 }
 
 fn write_info(info: &ProcessInfo, to: usize) {
-    // SAFETY: `to` is a fresh page mapped read-write, large enough for and
-    // aligned as a ProcessInfo.
     #[allow(unsafe_code)]
     unsafe {
         core::ptr::copy_nonoverlapping(core::ptr::from_ref(info), to as *mut ProcessInfo, 1)
     }
 }
 
-/// What a program holds, for its owner: every capability in the CapSpace
-/// `space` (a capability in the caller's own CapSpace), and once per
-/// thread among them, what that thread is doing. One line each on `out`:
-///
-/// ```text
-/// process <name>: <n> capabilities, <m> threads
-///   slot <i>: <type> rights <r> bits <b> object <id> badge <b> depth <d>
-///   thread <id>: <state> on processor <c>, at <ip>, waiting on <id>
-/// ```
-///
-/// An object's id (`SlotInfo::object`) is the same in every line about it,
-/// so a thread waiting on an endpoint names the id its capabilities show.
-/// Returns the numbers of capabilities and threads.
 pub fn report(out: &mut dyn core::fmt::Write, name: &str, space: Cap) -> Result<(u64, u64), Error> {
     let size = sys::inspect_slot(slots::SPACE, space.0)?.filter(|i| i.ty == ObjectType::CapSpace).ok_or(Error::WrongType)?;
     let slots = 1u64 << size.bits;
@@ -1479,7 +1097,6 @@ pub fn report(out: &mut dyn core::fmt::Write, name: &str, space: Cap) -> Result<
             caps += 1;
         }
     }
-    // Threads are listed once each, however many capabilities name them.
     let mut seen = [0u64; 64];
     for i in 1..slots {
         let Some(info) = sys::inspect_slot(space, i)? else { continue };
@@ -1533,9 +1150,6 @@ mod tests {
     use silica_rt::alloc;
     const PF_R: u32 = 4;
 
-    /// A small program can be given as much memory as there is: with a block
-    /// of each size and no more than eight, one of 1 MiB could not be given
-    /// 8 GiB, however much was free.
     #[test]
     fn any_budget_leaves_pieces_for_fragments() {
         for mem_bits in 20..=47u8 {
@@ -1547,8 +1161,6 @@ mod tests {
         assert_eq!(objects_block(20, 24), 20);
     }
 
-    /// An ELF image for this machine with one loadable segment per
-    /// `(vaddr, memsz, flags)`, each with 16 bytes in the file.
     fn image(segments: &[(u64, u64, u32)]) -> Vec<u8> {
         let mut f = alloc::vec![0u8; 64 + 56 * segments.len()];
         f[..6].copy_from_slice(b"\x7fELF\x02\x01");
@@ -1579,25 +1191,17 @@ mod tests {
             check_image(&image(&[(0x40_0000, 0x1800, rx), (0x40_2000, 0x10, rw)])),
             Ok(alloc::vec![(0x40_0000, 0x40_2000), (0x40_2000, 0x40_3000)])
         );
-        // Writable and executable at once.
         assert_eq!(check_image(&image(&[(0x40_0000, 0x1000, rx | PF_W)])), Err(SpawnError::Segment));
-        // Two segments in one page.
         assert_eq!(check_image(&image(&[(0x40_0000, 0x100, rx), (0x40_0800, 0x10, rw)])), Err(SpawnError::Segment));
-        // Past the start-up record, or rounding past the top of the addresses.
         assert_eq!(check_image(&image(&[(INFO_VADDR as u64 - 0x800, 0x1000, rw)])), Err(SpawnError::Segment));
         assert_eq!(check_image(&image(&[(u64::MAX - 0x20, 0x10, rw)])), Err(SpawnError::Segment));
-        // No segment at all, and too many.
         assert_eq!(check_image(&image(&[])), Err(SpawnError::Segment));
         let many: Vec<_> = (0..MAX_SEGMENTS as u64 + 1).map(|i| (0x40_0000 + i * 0x1000, 0x10, rw)).collect();
         assert_eq!(check_image(&image(&many)), Err(SpawnError::Segment));
         assert!(check_image(&image(&many[..MAX_SEGMENTS])).is_ok());
-        // Not ELF at all.
         assert_eq!(check_image(b"not a program\n"), Err(SpawnError::Image(ElfError::NotElf)));
     }
 
-    /// Frames cover a range whole and in order, small ones only as far as
-    /// the first large page and after the last, and their tables fit in the
-    /// address space a program starts with.
     #[test]
     fn a_large_program_gets_large_pages_and_the_tables_for_the_rest() {
         const LARGE: u64 = 1 << 21;
@@ -1619,7 +1223,6 @@ mod tests {
                 assert_eq!(at, end);
                 let whole = (end / LARGE).saturating_sub(start.div_ceil(LARGE));
                 assert_eq!(all.iter().filter(|f| f.1 == 21).count() as u64, if large { whole } else { 0 });
-                // A table for each 2 MiB that is not one large page.
                 let parts = (end - 1) / LARGE - start / LARGE + 1;
                 assert_eq!(page_tables(all.into_iter()), if large { parts - whole } else { parts }, "{start:#x}..{end:#x} {large}");
             }
@@ -1632,8 +1235,6 @@ mod tests {
         assert_eq!(bits(3 << 30, 16), Ok(23));
     }
 
-    /// What objects leave of their block is covered whole by aligned
-    /// Untypeds, each placed where the kernel would carve it.
     #[test]
     fn the_leftover_of_an_objects_block_is_covered_whole() {
         for bits in [13u8, 20, 24, 28] {
@@ -1643,7 +1244,6 @@ mod tests {
                 let mut covered = 0u64;
                 for k in leftover(mark, bits) {
                     assert!(k < bits, "a piece as large as its block");
-                    // Placed where the kernel carves it: at the mark, rounded up to its size.
                     assert_eq!(at.next_multiple_of(1 << k), at, "piece 2^{k} at {at:#x} is not aligned");
                     at = carve(at, k);
                     covered += 1 << k;
@@ -1653,7 +1253,6 @@ mod tests {
                 assert!(leftover(mark, bits).len() <= 2 * (bits as usize - 12), "too many pieces");
             }
         }
-        // Servo's case: a 256 MiB block whose objects end past 100 MB.
         let rest: u64 = leftover(100 << 20, 28).iter().map(|&k| 1u64 << k).sum();
         assert_eq!(rest, (256 << 20) - (100 << 20));
     }
@@ -1691,47 +1290,24 @@ mod tests {
     }
 }
 
-/// When a program that fails is started again: the service manager's
-/// services, the device manager's drivers. The first failure is restarted
-/// at once, so a program that fails once costs its clients only the start;
-/// each further failure soon after its start waits twice as long as the one
-/// before, from [`Restarts::SECOND`] up to [`Restarts::LONGEST`], so a
-/// program that fails as it starts does not take a processor with it. One
-/// that ran [`Restarts::STEADY`] before failing begins the count again: on
-/// a machine that runs for months, failures far apart are each the first.
-/// Nothing is given up on for good: a program that always fails is tried
-/// once a [`Restarts::LONGEST`], and shown as failed meanwhile. (Before, a
-/// service's fourth failure in the machine's life stopped it until reboot,
-/// restarts were immediate, and a start that failed was never tried again.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Restarts {
-    /// Failures in a row, each soon after its start.
     pub streak: u32,
-    /// Failures since the machine started.
     pub total: u32,
-    /// When it last started.
     started: u64,
-    /// When to start it again (0: it is not waiting to be).
     pub due: u64,
 }
 
 impl Restarts {
-    /// The wait before the second restart in a row.
     pub const SECOND: u64 = 100_000_000;
-    /// The longest wait.
     pub const LONGEST: u64 = 60_000_000_000;
-    /// How long a program must run for its next failure to count as a
-    /// first.
     pub const STEADY: u64 = 60_000_000_000;
 
-    /// It started at `now`.
     pub fn started(&mut self, now: u64) {
         self.started = now;
         self.due = 0;
     }
 
-    /// It failed (or could not be started) at `now`: returns when to start
-    /// it again.
     pub fn failed(&mut self, now: u64) -> u64 {
         self.total = self.total.saturating_add(1);
         if now.saturating_sub(self.started) >= Self::STEADY {
@@ -1742,13 +1318,11 @@ impl Restarts {
             1 => 0,
             n => Self::SECOND.saturating_mul(1 << (n - 2).min(20)).min(Self::LONGEST),
         };
-        // The start that follows is measured from when it is due.
         self.started = now + wait;
         self.due = (now + wait).max(1);
         self.due
     }
 
-    /// Not to be started again by itself (its owner stopped it).
     pub fn cancel(&mut self) {
         self.due = 0;
     }
@@ -1792,28 +1366,18 @@ mod restarts {
     }
 }
 
-/// Where a service asks to run (its declaration's `cpu=`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
-    /// On this processor.
     Fixed(u32),
-    /// Wherever its parent chooses.
     Any,
 }
 
-/// What the kernel says of the machine's processors, each slice by
-/// processor (`RootInfo`); one missing from a slice shares nothing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Processors<'a> {
-    /// How many there are.
     pub count: usize,
-    /// Which last-level cache each is on (`RootInfo::cpu_llc`).
     pub cache: &'a [u16],
-    /// The other hardware thread of its core (`RootInfo::cpu_smt_sibling`).
     pub sibling: &'a [u16],
-    /// Which memory it is near (`RootInfo::cpu_numa`).
     pub node: &'a [u8],
-    /// How fast its core is (`RootInfo::cpu_kind`).
     pub kind: &'a [u8],
 }
 
@@ -1822,9 +1386,6 @@ impl Processors<'_> {
         (self.cache.get(cpu).copied().unwrap_or(0), self.node.get(cpu).copied().unwrap_or(0))
     }
 
-    /// How much of a core `cpu` gives a service, best first: a fast core of
-    /// its own, a slow one, what is left of a core another thread uses, and
-    /// what is left of processor 0's, which everything else runs on.
     fn rank(&self, cpu: usize) -> u8 {
         match self.sibling.get(cpu).map(|&s| s as usize) {
             Some(0) => 3,
@@ -1834,18 +1395,9 @@ impl Processors<'_> {
     }
 }
 
-/// The processor each of `wanted` runs on: the one it names, or processor 0
-/// when the machine has no such processor (`true` beside it: the caller says
-/// so). Processor 0 is for what names it, on any machine with another.
-///
-/// The others go to the processor with the fewest services, those that named
-/// theirs counted first, so none is given a second while one has none. Among
-/// equals the better one is taken, and of the same
-/// rank one on another cache or memory than the last.
 pub fn place(wanted: &[Placement], processors: &Processors<'_>) -> Vec<(usize, bool)> {
     let cpus = processors.count.max(1);
     let mut order: Vec<usize> = (cpus.min(2) - 1..cpus).collect();
-    // The n-th of its rank and domain comes in round n of its rank.
     let round = |cpu: usize| {
         let same = |&o: &usize| processors.rank(o) == processors.rank(cpu) && processors.domain(o) == processors.domain(cpu);
         (1..cpu).filter(same).count()
@@ -1860,7 +1412,6 @@ pub fn place(wanted: &[Placement], processors: &Processors<'_>) -> Vec<(usize, b
     };
     wanted.iter().filter_map(named).for_each(|(c, _)| services[c] += 1);
     let mut give = || {
-        // The first of the least used: `order` is best first.
         let cpu = order.iter().min_by_key(|&&c| services[c]).copied().unwrap_or(0);
         services[cpu] += 1;
         cpu
@@ -1882,9 +1433,7 @@ mod placement {
         let of = |count| Processors { count, ..Processors::default() };
         let wanted = [P::Fixed(0), P::Any, P::Fixed(3), P::Any, P::Any, P::Fixed(9)];
         assert_eq!(place(&wanted, &of(4)), [(0, false), (1, false), (3, false), (2, false), (1, false), (0, true)]);
-        // `any` wraps past the last processor, never onto the first.
         assert_eq!(cpus(&[P::Any, P::Any, P::Any], &of(3)), [1, 2, 1]);
-        // One processor: everything on it, a named other one said to be missing.
         assert_eq!(place(&[P::Any, P::Fixed(1)], &of(1)), [(0, false), (0, true)]);
     }
 
@@ -1896,14 +1445,10 @@ mod placement {
 
     #[test]
     fn a_core_is_not_shared_while_another_is_idle() {
-        // Three fast cores of two threads and two slow ones of one.
         let sibling = [1, 0, 3, 2, 5, 4, SMT_NONE, SMT_NONE];
         let kind = [S, S, S, S, S, S, E, E];
         let machine = Processors { count: 8, sibling: &sibling, kind: &kind, ..Processors::default() };
-        // The free fast cores, the slow ones, the second threads, and only
-        // then the thread that takes from processor 0.
         assert_eq!(cpus(&[P::Any; 9], &machine), [2, 4, 6, 7, 3, 5, 1, 2, 4]);
-        // Nor the one another service named.
         let mixed = [P::Any, P::Any, P::Any, P::Any, P::Fixed(3), P::Any, P::Any];
         assert_eq!(cpus(&mixed, &machine), [2, 4, 6, 7, 3, 5, 1]);
     }
@@ -1926,35 +1471,20 @@ mod placement {
     }
 }
 
-/// Outcome of waiting for a service to end cleanly before a deadline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndOutcome {
-    /// Exited cleanly (exit status 0).
     InOrder,
-    /// Exited with non-zero status or an unanswered fault.
     Failed,
-    /// Did not exit before the deadline.
     TimedOut,
 }
 
-/// Action taken on each received message while waiting for a service to end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndStep {
-    /// Keep waiting (another service ended, a peer fault was answered, or an
-    /// unrelated message arrived).
     Continue,
-    /// The target service exited cleanly.
     InOrder,
-    /// The target service exited with non-zero status or an unanswered fault.
     Failed,
 }
 
-/// Wait for a service to end until `deadline`, calling `recv(deadline)` for
-/// each message and `handle(msg)` to process it.
-///
-/// The kernel bounds blocking, but delivers an already queued message even
-/// at an expired deadline. Check before *each* receive. Once a message has
-/// been taken it must be handled, including a fault from a different child.
 pub fn wait_for_end<M, E>(
     deadline: u64,
     mut now: impl FnMut() -> u64,
@@ -1977,9 +1507,6 @@ mod end_wait_tests {
     use super::{EndOutcome, EndStep, wait_for_end};
     use core::cell::Cell;
 
-    /// The kernel delivers an already-queued message on `recv(..., Wait::Until(deadline))`
-    /// even after `deadline` has passed. A hostile service that keeps faulting on peer
-    /// memory must not hold the shutdown wait past `deadline`.
     #[test]
     fn end_wait_stops_at_deadline_even_when_queued_faults_keep_arriving() {
         const DEADLINE: u64 = 10;
@@ -1991,9 +1518,6 @@ mod end_wait_tests {
             DEADLINE,
             || clock.get(),
             |_deadline| {
-                // Models `kernel-core`'s `recv`: a queued fault is delivered
-                // immediately without checking `deadline`. Cap iterations so
-                // the regression fails promptly instead of looping forever.
                 if clock.get() >= SAFETY_CAP {
                     Err(())
                 } else {

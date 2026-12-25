@@ -1,8 +1,3 @@
-/* wasi-files: a WASI program in the sandbox wasicheck makes it: two
-   preopened directories, `work` (its own) and `ro` (read only). It checks
-   that it reaches what it was given and nothing above or beside it, then
-   says it is ready (`work/ready`) and waits for `work` to be taken away
-   while it runs: every use of it must then fail as `access`. */
 #include "wasi.h"
 
 static int failed;
@@ -24,14 +19,12 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
   check(pre.len == 2 && work >= 0 && ro >= 0, "the preopens are work and ro, and nothing else");
   if (failed) return 1;
 
-  /* What it was given. */
   r_handle h = open_(work, "given.txt", 0, D_READ);
   check(!h.err, "work/given.txt opens");
   r_read r; desc_read(h.v.handle, 100, 0, &r);
   check(!r.err && r.v.ok.len == 20 && same(r.v.ok.ptr, "given by the parent\n", 20) && r.v.ok.eof, "work/given.txt reads as written");
   drop_descriptor(h.v.handle);
 
-  /* Nothing above or beside it. */
   static const char *escapes[] = { "..", "../ro/readme.txt", "/given.txt", "a/../../ro", "../..", "./../work/given.txt", "../../../../../etc" };
   for (u32 i = 0; i < sizeof escapes / sizeof *escapes; i++) {
     h = open_(work, escapes[i], 0, D_READ);
@@ -39,12 +32,10 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
     r_stat s; stat_at(work, 0, escapes[i], len_of(escapes[i]), &s);
     check(s.err && s.v.code == E_NOT_PERMITTED, escapes[i]);
   }
-  /* `..` is taken back by name, never above the directory. */
   h = open_(work, "missing/../given.txt", 0, D_READ);
   check(!h.err, "missing/../given.txt is given.txt");
   if (!h.err) drop_descriptor(h.v.handle);
 
-  /* The read-only directory: read, never changed. */
   h = open_(ro, "readme.txt", 0, D_READ);
   check(!h.err, "ro/readme.txt opens to read");
   desc_read(h.v.handle, 100, 0, &r);
@@ -59,7 +50,6 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
   mkdir_at(ro, "sub", 3, &u);
   check(u.err, "no directory is made in ro");
 
-  /* Its own directory: written, read back, listed. */
   h = open_(work, "out.txt", O_CREATE | O_TRUNCATE, D_READ | D_WRITE);
   check(!h.err, "work/out.txt is made");
   r_handle s; write_via_stream(h.v.handle, 0, &s);
@@ -86,7 +76,6 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
   drop_entries(d.v.handle);
   check(seen == 3, "work's entries");
 
-  /* Time and chance. */
   check(random_u64() != random_u64(), "two random numbers differ");
   u64 t0 = monotonic_now();
   sleep_ns(20000000);
@@ -94,7 +83,6 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
   if (failed) return 1;
   say("wasi-files: the sandbox holds\n");
 
-  /* Ready: work is taken away while this runs. */
   h = open_(work, "ready", O_CREATE, D_READ | D_WRITE);
   check(!h.err, "work/ready is made");
   drop_descriptor(h.v.handle);

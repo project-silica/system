@@ -1,10 +1,5 @@
-//! Text pages returned by the log reader. Its cursor counts source bytes.
 use alloc::string::String;
 
-/// Render at most `limit` source bytes into a reply. Supply up to three
-/// more bytes so a character crossing the limit can start the next page.
-/// Each malformed byte becomes one ASCII question mark, preserving the
-/// source byte offsets used by readers to bound their snapshots.
 pub fn read_text(bytes: &[u8], limit: usize, out: &mut String) {
     out.clear();
     for chunk in bytes.utf8_chunks() {

@@ -1,7 +1,3 @@
-//! A root task that tests what programs can do to each other (the M2 exit
-//! test's process-level items). It starts `stress` in its roles and prints
-//! one `TEST <name> PASS` or `ERROR: systest: <name>: ...` line per test,
-//! then `SYSTEST OK` when every test passed.
 #![no_std]
 #![no_main]
 
@@ -15,7 +11,6 @@ use silica_rt::ipc::{free_slot, release_slot};
 use silica_rt::mem::{self, Object};
 use silica_rt::{EXIT_LABEL, print, println};
 
-// The roles of `stress` (its first argument).
 const SERVER: u64 = 0;
 const CLIENT: u64 = 1;
 const REVOKER: u64 = 2;
@@ -35,37 +30,20 @@ struct Tests {
     root: Root,
     stress: &'static [u8],
     next_id: u64,
-    /// What the running test has made, taken back when it ends.
     children: [Option<Child>; 16],
     caps: [Option<Cap>; 16],
     objects: [Option<Object>; 8],
-    /// How long this machine took for a million round trips on one
-    /// processor (0 until that test has run): its pace, which the limits
-    /// on the tests after it follow ([`Tests::patience`]).
     pace: u64,
-    /// Time on each processor for the programs the tests start there:
-    /// one fair context each, made on first use (processor 0's is this
-    /// root task's own; it holds every processor's time).
     time: Vec<Option<Object>>,
 }
 
-/// The pace the limits are sized for: a million round trips on one
-/// processor took 14.4 s emulating aarch64 on the reference host
-/// (2026-11-24), far less under KVM, where the limits stay as written. On a
-/// hosted runner the same took 44 s, and the tests across processors up to
-/// 31 times their time here: a limit that does not follow the machine fails
-/// a slow run as if it were a hung one.
 const REFERENCE_PACE_NS: u64 = 15 * SECOND;
 
-/// How often a wait says it is still waiting (the harness ends a guest that
-/// says nothing for a minute: `tools/qemu.sh --quiet`).
 const SAY_NS: u64 = 10 * SECOND;
 
 type Outcome = Result<(), &'static str>;
 
 impl Tests {
-    /// A scheduling context on processor `cpu`: a program runs where its
-    /// time is, and is moved by binding it to time elsewhere.
     fn time_on(&mut self, cpu: usize) -> Result<Cap, &'static str> {
         if cpu == 0 {
             return Ok(Cap(libsys::root::SLOT_CONTEXT));
@@ -79,14 +57,10 @@ impl Tests {
         self.time[cpu].as_ref().map(Object::cap).ok_or("no scheduling context")
     }
 
-    /// Start `stress` in `role` on processor `cpu` (modulo how many there
-    /// are). Returns the program and the badge its exit report will carry.
     fn start(&mut self, role: u64, args: [u64; 2], cpu: u64, grants: &[Grant]) -> Result<(&Child, u64), &'static str> {
         self.start_with(role, [args[0], args[1], 0], cpu, grants)
     }
 
-    /// [`Tests::start`] with a third argument (a client's: where its
-    /// progress notification is among its grants).
     fn start_with(&mut self, role: u64, args: [u64; 3], cpu: u64, grants: &[Grant]) -> Result<(&Child, u64), &'static str> {
         let sched = self.time_on((cpu % self.root.parent.cpus) as usize)?;
         self.next_id += 1;
@@ -104,31 +78,21 @@ impl Tests {
         Ok((place.insert(child), self.next_id))
     }
 
-    /// A limit written for the reference pace, for this machine's: longer
-    /// in proportion where the machine is slower, never shorter.
     fn patience(&self, within: u64) -> u64 {
-        // (In 128 bits: two times in nanoseconds multiplied pass 2^64.)
         let scaled = u128::from(within) * u128::from(self.pace.max(REFERENCE_PACE_NS)) / u128::from(REFERENCE_PACE_NS);
         u64::try_from(scaled).unwrap_or(u64::MAX)
     }
 
-    /// The next exit report, as (badge, status), within `within` at the
-    /// reference pace ([`Tests::patience`]), saying every [`SAY_NS`] that
-    /// it still waits.
     fn next_exit(&self, within: u64) -> Result<(u64, i64), &'static str> {
         self.next_exit_watching(within, None)
     }
 
-    /// [`Tests::next_exit`], where the programs signal `progress` as they
-    /// get somewhere: then `within` is the longest without progress, not
-    /// the longest in all, and a slow machine is told from a stuck one.
     fn next_exit_watching(&self, within: u64, progress: Option<Cap>) -> Result<(u64, i64), &'static str> {
         let limit = self.patience(within);
         let began = silica_rt::clock().now();
         let (mut moved, mut said, mut signals) = (began, began, 0u64);
         let m = loop {
             let now = silica_rt::clock().now();
-            // Said every SAY_NS whatever woke it (progress wakes it often).
             if now - said >= SAY_NS {
                 println!(
                     "systest:   waiting for its programs: {} s, the last progress {} s ago ({signals} signals; the limit {} s without)",
@@ -157,7 +121,6 @@ impl Tests {
             }
         };
         let Some(m) = m else {
-            // Say where everyone is: the owner's first question.
             for c in self.children.iter().flatten() {
                 match sys::inspect_thread(c.thread()) {
                     Ok(t) => println!(
@@ -175,7 +138,6 @@ impl Tests {
         Ok((m.badge, m.words[0] as i64))
     }
 
-    /// Keep `cap` (in a slot from the allocator) until the test ends.
     fn keep(&mut self, cap: Cap) -> Result<Cap, &'static str> {
         *self.caps.iter_mut().find(|c| c.is_none()).ok_or("a test makes too many capabilities")? = Some(cap);
         Ok(cap)
@@ -189,7 +151,6 @@ impl Tests {
         self.object(ObjectType::Notification, 0)
     }
 
-    /// An object of type `ty` for the running test, destroyed when it ends.
     fn object(&mut self, ty: ObjectType, bits: u8) -> Result<Cap, &'static str> {
         let object = Object::new(ty, bits).map_err(|_| "cannot create a test object")?;
         let cap = object.cap();
@@ -197,7 +158,6 @@ impl Tests {
         Ok(cap)
     }
 
-    /// End the programs and delete the capabilities the test made, however it ended.
     fn clean(&mut self) -> Outcome {
         let mut result = Ok(());
         for c in self.children.iter_mut().filter_map(Option::take) {
@@ -205,10 +165,7 @@ impl Tests {
                 result = Err("cannot take back a program's memory");
             }
         }
-        // Newest first: a capability derived from an earlier one goes before it.
         for cap in self.caps.iter_mut().rev().filter_map(Option::take) {
-            // SAFETY: made by the test that has ended; nothing else uses it.
-            // (Deleting an empty slot is not an error.)
             #[allow(unsafe_code)]
             if unsafe { sys::cap_delete(cap) }.is_err() {
                 result = Err("cannot delete a test's capability");
@@ -216,7 +173,6 @@ impl Tests {
             release_slot(cap.0);
         }
         for object in self.objects.iter_mut().filter_map(Option::take) {
-            // SAFETY: made by the test that has ended; nothing else uses it.
             #[allow(unsafe_code)]
             unsafe {
                 object.destroy()
@@ -225,16 +181,8 @@ impl Tests {
         result
     }
 
-    /// `pairs` clients each exchange `count` round trips with a server of
-    /// their own; pair `i` runs on processors `cpus(i)`.
     fn round_trips(&mut self, pairs: u64, count: u64, cpus: impl Fn(u64) -> (u64, u64)) -> Outcome {
         let mut clients = [0u64; 8];
-        // The clients signal it as they go (every 4096 round trips): the
-        // limit is on a stretch without progress, not on the whole run. On
-        // an emulated machine with fewer host processors than it has, a
-        // round trip across processors waits for the host to schedule both
-        // (four pairs on eight emulated processors, two host ones: over
-        // eleven times one pair's time, 2026-11-24).
         let progress = self.notification()?;
         for i in 0..pairs {
             let ep = self.endpoint()?;
@@ -243,7 +191,6 @@ impl Tests {
             let grants = [Grant::badged(ep, SEND, 1), Grant::lend(progress, Rights::WRITE)];
             (_, clients[i as usize]) = self.start_with(CLIENT, [count, 0, 1], client_cpu, &grants)?;
         }
-        // Clients finish in any order.
         for _ in 0..pairs {
             let (who, status) = self.next_exit_watching(120 * SECOND, Some(progress))?;
             if !clients[..pairs as usize].contains(&who) {
@@ -256,11 +203,6 @@ impl Tests {
         Ok(())
     }
 
-    /// Round trips while the root task keeps moving both programs between
-    /// processors: a move is invisible to the thread moved, even in the
-    /// middle of a call, so the client loses and repeats nothing. How often
-    /// the root task runs beside the pair is the scheduler's to say, so
-    /// pairs follow one another until they were moved `MOVES` times.
     fn moved_mid_call(&mut self) -> Outcome {
         const MOVES: u64 = 50;
         let cpus = self.root.parent.cpus;
@@ -308,14 +250,10 @@ impl Tests {
         Ok(())
     }
 
-    /// A million round trips while a third program takes the client's
-    /// capability away and gives it back every 200 microseconds.
     fn revoke_and_regrant(&mut self) -> Outcome {
         let ep = self.endpoint()?;
         self.start(SERVER, [0, 0], 1, &[Grant::lend(ep, Rights::READ)])?;
         let (client, id) = self.start(CLIENT, [1_000_000, 1], 2, &[])?;
-        // The revoker's source is its own child of the endpoint, so revoking
-        // it touches only what the revoker granted.
         let source = Grant::lend(ep, SEND);
         let space = Grant::lend(client.space(), Rights::ALL);
         self.start(REVOKER, [200_000, 0], 3, &[source, space])?;
@@ -326,13 +264,10 @@ impl Tests {
         }
     }
 
-    /// Create a 256-slot capability table and use its last slot. The block
-    /// holding it must account for the size of each slot.
     fn object_storage(&mut self) -> Outcome {
         let space = Object::new(ObjectType::CapSpace, 8).map_err(|_| "cannot allocate a 256-slot CapSpace")?;
         let endpoint = self.endpoint()?;
         let copied = sys::cap_derive(space.cap(), 255, endpoint, Rights::READ, 0);
-        // SAFETY: this table holds only the derived endpoint and nobody uses it.
         #[allow(unsafe_code)]
         unsafe {
             space.destroy()
@@ -353,13 +288,6 @@ impl Tests {
         Ok(())
     }
 
-    /// A program that maps lent memory from lender after lender, each taking
-    /// it back while it is mapped and the program then touching every page,
-    /// is answered with zeros every time, never stopped, and maps each lend
-    /// where the last one was (`silica_rt::mem::Lent`). Before, its 65th
-    /// page of zeros was taken for a fault of its own and it was destroyed
-    /// (a service, by clients ending with memory lent to it), and every
-    /// lend took address space never used again.
     fn lent_memory_taken_back_any_number_of_times(&mut self) -> Outcome {
         const CYCLES: u64 = 200;
         const BITS: u64 = 16;
@@ -391,17 +319,6 @@ impl Tests {
         }
     }
 
-    /// A program uses 45% of its free memory in its heap at a time, as
-    /// 2 KiB pieces, then 32 KiB blocks, then 256 KiB blocks, four rounds:
-    /// every request is served and its free memory stops falling after the
-    /// first round. Before, the heap kept what was freed at each size for
-    /// that size alone, and the first round's 32 KiB blocks were refused
-    /// (block 24, with 256 KiB of the program's memory left).
-    /// A program takes its memory in 64 KiB blocks until it is refused,
-    /// gives them all back, and takes 1 MiB blocks: they must hold what the
-    /// small ones did. Before, a block given back was kept for a request of
-    /// its own size alone, and the 1 MiB requests were refused with all the
-    /// program's memory free.
     fn blocks_given_back_serve_any_size(&mut self) -> Outcome {
         let (_, id) = self.start_with(BLOCKS, [16, 20, 0], 0, &[])?;
         match self.next_exit(60 * SECOND)? {
@@ -411,12 +328,6 @@ impl Tests {
         }
     }
 
-    /// A server whose cache grows with every request keeps serving when it
-    /// is told its memory is low (`silica_rt::mem::watch_low`): it lets
-    /// the cache go and trims its heap. Without the watch (how every
-    /// program ran before) the same server ran out in the middle of a
-    /// request; that run is made too, so the test shows the pressure is
-    /// real.
     fn a_program_told_its_memory_is_low_keeps_serving(&mut self) -> Outcome {
         const REQUESTS: u64 = 200;
         let (_, id) = self.start_with(CACHE, [REQUESTS, 1, 0], 0, &[])?;
@@ -451,19 +362,10 @@ impl Tests {
         }
     }
 
-    /// A program's memory need not be in one piece: with no free block of
-    /// its whole budget but two of half, it starts, and allocates from all
-    /// of its own memory (the block program takes every 64 KiB block it
-    /// has, then every 1 MiB one, and checks it got as much as it holds).
-    /// Before, `spawn` failed with `NoMemory` however much was free (the
-    /// service manager of the http_e1000e check, 2026-12-05: 60 MB free,
-    /// no 32 MiB block for httpd).
     fn a_program_starts_from_memory_in_pieces(&mut self) -> Outcome {
         const BITS: u8 = 23;
         let mut held: Vec<(Cap, u8)> = Vec::new();
         let outcome = (|| {
-            // Every free block of the budget, and every one of half: what
-            // is left free is smaller.
             let mut whole = Vec::new();
             while let Ok(b) = mem::alloc(BITS) {
                 whole.push(b);
@@ -474,12 +376,8 @@ impl Tests {
             if whole.len() < 2 {
                 return Err("the machine has too little memory for the test");
             }
-            // Each whole block given back and taken again as its two
-            // halves; then one half of each goes back. Its buddy is held,
-            // so no two free halves make a whole block.
             let mut free_later = Vec::new();
             for b in whole {
-                // SAFETY: nothing was made from it.
                 #[allow(unsafe_code)]
                 unsafe {
                     mem::free(b, BITS)
@@ -490,7 +388,6 @@ impl Tests {
                 free_later.push(two);
             }
             for b in free_later {
-                // SAFETY: nothing was made from it.
                 #[allow(unsafe_code)]
                 unsafe {
                     mem::free(b, BITS - 1)
@@ -522,7 +419,6 @@ impl Tests {
             }
         })();
         for (b, bits) in held {
-            // SAFETY: nothing was made from them.
             #[allow(unsafe_code)]
             unsafe {
                 mem::free(b, bits)
@@ -531,13 +427,6 @@ impl Tests {
         outcome
     }
 
-    /// A program's memory is its budget less what its objects take: the
-    /// part of the block its tables, stack and image are carved from that
-    /// they leave over is its own too. An 8 MiB program with a 1 MiB stack
-    /// starts with at least 6 MiB to allocate. Before, the objects block
-    /// was rounded up to twice their size and what they left was never
-    /// handed out: this program had 4 MiB, and Servo (512 MiB, a 91 MB
-    /// image) 256 MiB of its 512, and ran out on its first real web page.
     fn a_program_gets_what_its_objects_leave(&mut self) -> Outcome {
         const BITS: u8 = 23;
         let sched = self.time_on(0)?;
@@ -561,12 +450,7 @@ impl Tests {
         }
     }
 
-    /// A program with 40 MiB of code that starts where its data ended starts
-    /// with the page tables a small one asks for: they follow its image.
-    /// Before, nothing added any until the program ran, and Clang (75 MB of
-    /// code) could not be started with gigabytes free.
     fn a_large_program_starts(&mut self) -> Outcome {
-        // `stress`, one of its headers that loads nothing made a segment.
         let mut image = self.stress.to_vec();
         let at = |f: &[u8], at: usize, n: usize| f[at..at + n].iter().rev().fold(0usize, |v, b| v << 8 | *b as usize);
         let (first, size, count) = (at(&image, 32, 8), at(&image, 54, 2), at(&image, 56, 2));
@@ -615,8 +499,6 @@ impl Tests {
         Ok(())
     }
 
-    /// A program that uses up its memory gets an error; a pair running
-    /// beside it is not affected, and the memory comes back with the program.
     fn exhaustion(&mut self) -> Outcome {
         let ep = self.endpoint()?;
         self.start(SERVER, [0, 0], 1, &[Grant::lend(ep, Rights::READ)])?;
@@ -630,7 +512,6 @@ impl Tests {
             }
         }
         self.clean()?;
-        // All of it is back: three more start and fill their memory again.
         for _ in 0..3 {
             self.start(HOG, [0, 0], 0, &[])?;
         }
@@ -642,10 +523,6 @@ impl Tests {
         Ok(())
     }
 
-    /// The owner's view of a running program: every capability it holds and
-    /// every thread with its state. A server waiting on an endpoint granted
-    /// with a badge is listed holding that endpoint in its first grant slot
-    /// and receiving on the very object the slot names.
     fn the_debug_console_lists_every_thread_and_capability(&mut self) -> Outcome {
         let ep = self.endpoint()?;
         let (server, _) = self.start(SERVER, [0, 0], 1, &[Grant::lend(ep, Rights::READ)])?;
@@ -685,12 +562,8 @@ impl Tests {
         Ok(())
     }
 
-    /// A capability revoked in the middle of a call fails the call on both
-    /// sides: the caller gets `Gone`, the server's reply `NoCaller`.
     fn revoked_mid_call(&mut self) -> Outcome {
         let ep = self.endpoint()?;
-        // The client's capability is derived from this one, not from `ep`
-        // itself, so it can be revoked while this task keeps receiving.
         let lent = self.keep(Cap(free_slot().ok_or("the root CapSpace is full")?))?;
         sys::cap_derive(self.root.parent.space, lent.0, ep, SEND, 5).map_err(|_| "cannot derive the capability to lend")?;
         let (_, id) = self.start(ONE_CALL, [0, 0], 1, &[Grant::lend(lent, SEND)])?;
@@ -698,8 +571,6 @@ impl Tests {
         if (m.badge, m.words[0]) != (5, 41) {
             return Err("the call arrived with the wrong badge or word");
         }
-        // The call is held, unanswered. Its capability goes.
-        // SAFETY: the only capability derived from `lent` is the client's.
         #[allow(unsafe_code)]
         unsafe { sys::cap_revoke(lent) }.map_err(|_| "cannot revoke the lent capability")?;
         if self.next_exit(10 * SECOND)? != (id, Error::Gone as i64) {
@@ -712,11 +583,8 @@ impl Tests {
     }
 }
 
-/// Program entry, called by libsys's `_start`.
-// SAFETY: the one definition of the symbol `_start` calls.
 #[unsafe(no_mangle)]
 extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3: u64) -> ! {
-    // The boot secret: the four words after the record (libsys::root::secret).
     let secret = [s0, s1, s2, s3];
     let root = match root::start(info, secret) {
         Ok(r) => r,
@@ -725,9 +593,6 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             finish(false)
         }
     };
-    // Its programs' faults come where their exits do: a fault on lent
-    // memory taken back is answered (`lent_memory_taken_back_any_number_of_times`),
-    // any other ends the test that made the program.
     let mut root = root;
     root.parent = silica_proc::Parent { fault: root.parent.exit, ..root.parent };
     let Some(stress) = ramdisk::find(root.archive, "stress") else {
@@ -771,7 +636,6 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     println!("systest: {cpus} processors, {} tests", tests.len());
     for (name, test) in tests {
         let began = silica_rt::clock().now();
-        // Whatever the test made is taken back before the next one starts.
         let outcome = test(&mut t).and(t.clean()).or_else(|e| t.clean().and(Err(e)).or(Err(e)));
         let took = silica_rt::clock().now() - began;
         if name == "a_million_round_trips_on_one_processor" && outcome.is_ok() {
@@ -792,20 +656,15 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
     finish(true)
 }
 
-/// The runtime's `memchr`, which the C library gives C.
 fn first_zero(bytes: &[u8]) -> Option<usize> {
     unsafe extern "C" {
         fn memchr(p: *const u8, byte: i32, n: usize) -> *const u8;
     }
-    // SAFETY: the slice's own bytes.
     #[allow(unsafe_code)]
     let at = unsafe { memchr(bytes.as_ptr(), 0, bytes.len()) };
     (!at.is_null()).then(|| at.addr() - bytes.as_ptr().addr())
 }
 
-/// What the compiler calls to copy, set and compare memory, and the search
-/// the C library has: at every length up to where each is in its longest
-/// loop, both ways over itself, they do what one byte at a time does.
 fn memory_moves_and_compares_as_bytes_do() -> Outcome {
     const N: usize = 1024;
     let byte = |i: usize| (i * 7 + i / 251) as u8;
@@ -813,7 +672,6 @@ fn memory_moves_and_compares_as_bytes_do() -> Outcome {
     for n in 0..400 {
         for (from, to) in [(64, 1), (64, 63), (64, 65), (64, 96), (65, 500), (500, 67)] {
             let mut m = start;
-            // The length is not one the compiler may know, or it calls nothing.
             m.copy_within(from..from + core::hint::black_box(n), to);
             let right = |(i, b): (usize, &u8)| *b == byte(if (to..to + n).contains(&i) { i - to + from } else { i });
             if !m.iter().enumerate().all(right) {
@@ -829,7 +687,6 @@ fn memory_moves_and_compares_as_bytes_do() -> Outcome {
         if n == 0 {
             continue;
         }
-        // One byte differs, first, in the middle or last.
         for d in [0, n / 2, n - 1] {
             let mut m = start;
             m[at + d] ^= 0x80;
@@ -847,11 +704,6 @@ fn memory_moves_and_compares_as_bytes_do() -> Outcome {
     Ok(())
 }
 
-/// The features the kernel found reached this program, and what is done with
-/// them is right on this architecture: digests the standards give, over
-/// more than every vector loop takes at once. A processor may lack any one of
-/// the instructions; one that runs Silica and lacks all of them is a block
-/// that was lost on the way.
 fn the_processors_instructions_are_in_use_and_right() -> Outcome {
     let has = silica_accel::features();
     println!("systest: in use: {has:?}");
@@ -867,11 +719,9 @@ fn the_processors_instructions_are_in_use_and_right() -> Outcome {
     for _ in 0..1000 {
         h.update(&a);
     }
-    // FIPS 180-4's example of a million times the letter a.
     if h.finish()[..8] != [0xcd, 0xc7, 0x6e, 0x5c, 0x99, 0x14, 0xfb, 0x92] {
         return Err("a wrong SHA-256");
     }
-    // Sealed, opened, and refused when one bit is another.
     let (key, nonce) = ([7; 32], [9; 12]);
     let mut tag = silica_crypto::aead::seal_detached(&key, &nonce, b"systest", &mut a);
     if tag != [0xb5, 0x7e, 0x28, 0x90, 0xe4, 0x93, 0xb3, 0x5d, 0xd3, 0xdf, 0x56, 0x7e, 0x5b, 0x7e, 0x8b, 0x36] {
@@ -888,7 +738,6 @@ fn the_processors_instructions_are_in_use_and_right() -> Outcome {
     }
 }
 
-/// Text written with `write!` into a fixed buffer (the test has no heap).
 struct Text {
     buf: [u8; 4096],
     len: usize,

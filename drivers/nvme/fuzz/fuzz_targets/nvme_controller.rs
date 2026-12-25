@@ -1,27 +1,3 @@
-//! An NVMe controller writes the completion queues of its driver and the
-//! Identify data the driver asks for, and reports its capabilities in a
-//! register; any of it may be nonsense. The fuzzer plays that controller
-//! against the driver's own code (`nvme`'s library), mixing an honest
-//! controller's moves (take commands from the submission queue, complete
-//! them in any order with the right phase, head and queue) with a hostile
-//! one's (any entry, any phase, any head, any queue, any command
-//! identifier). Given any input:
-//!
-//! - nothing panics or reads outside its memory;
-//! - the driver never believes more commands are submitted than the queue
-//!   holds, and a completion it takes names its own queue and moves the
-//!   head no further than what was submitted;
-//! - a completion naming a command not in progress is caught (the driver
-//!   gives up on the controller, as `main.rs` does), and an honest
-//!   controller never gets a protocol error;
-//! - Identify Namespace gives a namespace with blocks and a block size of
-//!   512 bytes to 64 KiB, or a reason; the active namespace list is
-//!   strictly increasing, without 0 or `u32::MAX`, within NN and at most
-//!   1024 long;
-//! - an I/O queue has 2 to `MAX_IO_ENTRIES` (1024) entries whatever CAP.MQES says.
-//!
-//! The first input byte picks what is fuzzed: the queue pair (its size from
-//! the second byte), or Identify data and the capabilities register.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -32,7 +8,6 @@ use nvme::{
 use silica_rt::mmio::Mmio;
 use std::collections::BTreeSet;
 
-/// Memory shared with the controller, zeroed, 8-byte aligned.
 struct Area(Vec<u64>);
 
 impl Area {
@@ -40,8 +15,6 @@ impl Area {
         Area(vec![0; bytes.div_ceil(8)])
     }
     fn mmio(&self) -> Mmio {
-        // SAFETY: this value's own heap memory, holding no Rust object but
-        // integers, alive until the end of the input, after every user.
         unsafe { Mmio::new(self.0.as_ptr() as usize, self.0.len() * 8) }
     }
 }
@@ -79,18 +52,13 @@ fn queue(mut input: Input) {
     let (sqm, cqm, bm) = (sq.mmio(), cq.mmio(), bells.mmio());
     let mut q = Queue::over(id, entries, sqm, cqm, bm.part(0, 4).unwrap(), bm.part(4, 4).unwrap()).expect("a queue that fits");
 
-    // The driver's commands in progress, by identifier, and the next one.
     let mut in_progress = BTreeSet::new();
     let mut cid = 0u16;
-    // The honest controller: the next submission entry it reads, commands
-    // it took and has not completed, where it posts the next completion,
-    // and with which phase.
     let (mut sq_head, mut taken, mut cq_tail, mut phase) = (0u16, Vec::<u16>::new(), 0u16, true);
     let mut hostile = false;
 
     while let Some(op) = input.u8() {
         match op % 8 {
-            // The driver submits a command and rings, unless the queue is full.
             0 => {
                 if !q.full() {
                     let mut c = [0u32; 16];
@@ -101,7 +69,6 @@ fn queue(mut input: Input) {
                     cid = cid.wrapping_add(1);
                 }
             }
-            // The driver takes completions, as its interrupt handler does.
             1 => {
                 loop {
                     match q.pop() {
@@ -121,7 +88,6 @@ fn queue(mut input: Input) {
                 }
                 q.release();
             }
-            // The honest controller takes the next command the doorbell says is there.
             2 => {
                 let tail = bm.read32(0) as u16;
                 if sq_head != tail {
@@ -129,9 +95,6 @@ fn queue(mut input: Input) {
                     sq_head = (sq_head + 1) % entries;
                 }
             }
-            // The honest controller completes one it took, if the
-            // completion queue has room (the driver's doorbell says where
-            // it has read to).
             3 => {
                 let Some(pick) = input.u8() else { break };
                 let cq_read = bm.read32(4) as u16;
@@ -149,7 +112,6 @@ fn queue(mut input: Input) {
                     phase = !phase;
                 }
             }
-            // A hostile controller writes any completion entry...
             4 => {
                 let (Some(slot), Some(dw2), Some(dw3)) = (input.u8(), input.u32(), input.u32()) else { break };
                 let at = (slot as usize % entries as usize) * 16;
@@ -157,8 +119,6 @@ fn queue(mut input: Input) {
                 cqm.write32(at + 12, dw3);
                 hostile = true;
             }
-            // ...or completes a command, honestly formed but with any
-            // identifier, head or queue.
             5 => {
                 let (Some(c), Some(head), Some(qid)) = (input.u16(), input.u16(), input.u8()) else { break };
                 let at = cq_tail as usize * 16;

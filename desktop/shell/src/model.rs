@@ -1,6 +1,3 @@
-//! Pure `#![no_std]` data model, Dock ordering/overflow engine, Command Prism
-//! search index, and shell interaction state for `shelld`.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -8,7 +5,6 @@ use alloc::vec::Vec;
 use silica_protocols::session::manager::PowerAction;
 use silica_ui::icons::{AppIcon, SvgIcon};
 
-/// Installed application metadata mirrored from `silica.session.Manager::apps`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellApp {
     pub app_id: String,
@@ -19,7 +15,6 @@ pub struct ShellApp {
     pub restarts: u32,
 }
 
-/// Open window summary mirrored from `silica.ui.Compositor::windows` (MRU order).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellWindow {
     pub surface_id: u32,
@@ -30,7 +25,6 @@ pub struct ShellWindow {
     pub fullscreen: bool,
 }
 
-/// Active capability grant mirrored from `silica.session.Manager::list_grants`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellGrant {
     pub grant_id: u64,
@@ -39,7 +33,6 @@ pub struct ShellGrant {
     pub scope_label: String,
 }
 
-/// Notification item mirrored from `silica.ui.Notifications::list`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellNotif {
     pub id: u64,
@@ -51,7 +44,6 @@ pub struct ShellNotif {
     pub read: bool,
 }
 
-/// Audio output device summary mirrored from `silica.audio.Mixer::list_outputs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioOutput {
     pub id: u32,
@@ -59,7 +51,6 @@ pub struct AudioOutput {
     pub active: bool,
 }
 
-/// Audio capture input device summary mirrored from `silica.audio.Mixer::list_inputs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioInput {
     pub id: u32,
@@ -67,7 +58,6 @@ pub struct AudioInput {
     pub active: bool,
 }
 
-/// Live audio mixer snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioSnapshot {
     pub volume_pct: u32,
@@ -83,7 +73,6 @@ impl Default for AudioSnapshot {
     }
 }
 
-/// Live network state mirrored from `silica.net.Tcp::inspect` (truthful; zero guessed link speed).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetSnapshot {
     pub ipv4: u32,
@@ -118,7 +107,6 @@ impl NetSnapshot {
     }
 }
 
-/// Cached home-file search entry (lazily walked, bounded).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HomeFileEntry {
     pub name: String,
@@ -126,7 +114,6 @@ pub struct HomeFileEntry {
     pub is_dir: bool,
 }
 
-/// Subset of user preferences relevant to the desktop shell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShellPrefs {
     pub dark_theme: bool,
@@ -158,7 +145,6 @@ impl Default for ShellPrefs {
     }
 }
 
-/// Which Dock popover is currently open (mutually exclusive).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PopoverKind {
     Clock,
@@ -169,7 +155,6 @@ pub enum PopoverKind {
     AppMenu(String),
 }
 
-/// Which centered shell overlay is currently open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
     None,
@@ -177,7 +162,6 @@ pub enum OverlayKind {
     Switcher,
 }
 
-/// One visual item on the left (applications) side of the Dock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DockAppSlot {
     pub app_id: String,
@@ -189,7 +173,6 @@ pub struct DockAppSlot {
     pub window_count: usize,
 }
 
-/// Grouped result item inside Command Prism.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrismResult {
     pub group: &'static str,
@@ -199,7 +182,6 @@ pub struct PrismResult {
     pub command: ShellCommand,
 }
 
-/// Concrete side-effect returned by shell UI interactions for `main.rs` to execute over IDL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellCommand {
     LaunchApp(String),
@@ -227,7 +209,6 @@ pub enum ShellCommand {
     CloseOverlay,
 }
 
-/// Map an `app_id` to its crisp squircle [`AppIcon`] (with deterministic fallback for third-party apps).
 pub fn app_icon_for(app_id: &str) -> AppIcon {
     match app_id {
         "files" => AppIcon::Files,
@@ -239,7 +220,6 @@ pub fn app_icon_for(app_id: &str) -> AppIcon {
     }
 }
 
-/// Settings categories searchable directly from Command Prism.
 pub const SETTINGS_PAGES: [(&str, &str, &str); 15] = [
     ("Appearance", "Theme, accent color, and wallpaper", "settings:appearance"),
     ("Dock", "Pin order, icon size, magnification, auto-hide", "settings:dock"),
@@ -258,7 +238,6 @@ pub const SETTINGS_PAGES: [(&str, &str, &str); 15] = [
     ("About This Machine", "Hardware, storage, startup security", "settings:system"),
 ];
 
-/// Complete pure shell state synchronized from `sessiond`, `compositor`, `audiod`, and `netd`.
 #[derive(Clone, Debug)]
 pub struct ShellModel {
     pub locked: bool,
@@ -315,7 +294,6 @@ impl ShellModel {
         }
     }
 
-    /// Resolve local time strings `(hh_mm, date_short, date_long)` using `prefs.timezone`.
     pub fn formatted_clock(&self) -> (String, String, String) {
         match self.wall_secs {
             Some(utc) => {
@@ -339,9 +317,6 @@ impl ShellModel {
         }
     }
 
-    /// Build the ordered list of Dock application slots:
-    /// 1. Pinned apps (in `prefs.dock_pins` order, filtered to installed apps).
-    /// 2. Running unpinned apps. The full library remains searchable in Prism.
     pub fn dock_apps(&self) -> Vec<DockAppSlot> {
         let mut out = Vec::new();
         let make_slot = |app_id: &str, name: &str, pinned: bool, running_flag: bool| -> DockAppSlot {
@@ -360,7 +335,6 @@ impl ShellModel {
             }
         };
 
-        // 1. Pinned apps in user preference order.
         for pin in &self.prefs.dock_pins {
             if let Some(app) = self.apps.iter().find(|a| a.app_id == *pin)
                 && !out.iter().any(|s: &DockAppSlot| s.app_id == app.app_id)
@@ -373,7 +347,6 @@ impl ShellModel {
                 out.push(make_slot(&app.app_id, &app.name, false, true));
             }
         }
-        // 3. Any running window whose app_id was not in `self.apps` yet.
         for w in &self.windows {
             if !w.app_id.is_empty() && !out.iter().any(|s| s.app_id.eq_ignore_ascii_case(&w.app_id)) {
                 let name = if w.title.is_empty() { w.app_id.as_str() } else { w.title.as_str() };
@@ -383,10 +356,6 @@ impl ShellModel {
         out
     }
 
-    /// Click semantics on a Dock app icon:
-    /// - Focused visible window -> minimize it.
-    /// - Minimized or unfocused window -> focus/restore it.
-    /// - Not running -> launch it.
     pub fn dock_app_click(&self, app_id: &str) -> ShellCommand {
         if let Some(w) = self.windows.iter().find(|w| w.app_id.eq_ignore_ascii_case(app_id)) {
             if w.focused && !w.minimized {
@@ -401,16 +370,13 @@ impl ShellModel {
         }
     }
 
-    /// Build deduplicated, grouped Command Prism results matching `self.prism_query`.
     pub fn prism_results(&self) -> Vec<PrismResult> {
         let q = self.prism_query.trim();
         let mut results = Vec::new();
         let matches_q = |a: &str, b: &str| -> bool { q.is_empty() || contains_ci(a, q) || contains_ci(b, q) };
 
-        // A category title beats incidental words in an app description.
         let page_match = !q.is_empty() && SETTINGS_PAGES.iter().any(|(title, _, _)| contains_ci(title, q));
 
-        // 1. Applications (strictly deduplicated by app_id).
         let mut seen_apps: Vec<&str> = Vec::new();
         for app in &self.apps {
             if seen_apps.contains(&app.app_id.as_str()) {
@@ -443,7 +409,6 @@ impl ShellModel {
             }
         }
 
-        // 2. Settings pages (shown on query match, or top 2 when empty).
         let mut settings_added = 0usize;
         for &(title, sub, target) in &SETTINGS_PAGES {
             if q.is_empty() && settings_added >= 2 {
@@ -461,7 +426,6 @@ impl ShellModel {
             }
         }
 
-        // 3. System Actions.
         let actions: [(&str, &str, SvgIcon, ShellCommand); 5] = [
             (
                 if self.prefs.dark_theme { "Switch to Light Theme" } else { "Switch to Dark Theme" },
@@ -490,7 +454,6 @@ impl ShellModel {
             }
         }
 
-        // 4. Home files (shown when query is non-empty, bounded to 6 hits).
         if !q.is_empty() {
             let mut file_hits = 0usize;
             for f in &self.home_files {
@@ -513,7 +476,6 @@ impl ShellModel {
         results
     }
 
-    /// Newest unread notification eligible for a top-right glass banner (suppressed when DND is on).
     pub fn banner_notification(&self) -> Option<&ShellNotif> {
         if self.prefs.dnd || self.locked {
             return None;
@@ -521,8 +483,6 @@ impl ShellModel {
         self.notifications.iter().rev().find(|n| !n.read)
     }
 
-    /// Insert before the visible pinned slot at the drop position. Hidden
-    /// pins for unavailable bundles keep their relative order.
     pub fn move_pin(&mut self, app_id: String, index: usize) {
         self.prefs.dock_pins.retain(|id| id != &app_id);
         let pos = self
@@ -536,33 +496,26 @@ impl ShellModel {
         self.prefs.dock_pins.insert(pos, app_id);
     }
 
-    /// Whether `app_id` is currently pinned in the Dock.
-    /// Whether any non-minimized window is currently in `Tile::Fullscreen` (hides the Dock).
     pub fn has_fullscreen_window(&self) -> bool {
         self.windows.iter().any(|w| w.fullscreen && !w.minimized)
     }
 
-    /// Whether any active capability grant represents a live user-consented Screen Sharing stream.
     pub fn has_active_screencast(&self) -> bool {
         self.grants.iter().any(|g| g.scope_label.starts_with("Screen sharing:"))
     }
 
-    /// Whether any active capability grant represents a live Microphone capture grant.
     pub fn has_active_microphone(&self) -> bool {
         self.grants.iter().any(|g| g.scope_label == "Microphone")
     }
 
-    /// Whether any active capability grant represents a live Camera capture grant.
     pub fn has_active_camera(&self) -> bool {
         self.grants.iter().any(|g| g.scope_label == "Camera")
     }
 
-    /// Whether any live privacy-sensitive media capture (screen, mic, or camera) is active.
     pub fn has_active_media_capture(&self) -> bool {
         self.has_active_screencast() || self.has_active_microphone() || self.has_active_camera()
     }
 
-    /// Human-readable summary of active media capture grants for the Dock indicator.
     pub fn active_media_capture_summary(&self) -> String {
         let mut parts: Vec<&'static str> = Vec::new();
         if self.has_active_screencast() {

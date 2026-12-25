@@ -1,17 +1,3 @@
-//! ext2, ext3 and ext4 (Linux's disks), read-only.
-//!
-//! What is read: files and directories, mapped by extents or by the older
-//! block lists, on volumes with any block size, 64-bit block numbers,
-//! flexible and meta block groups. What is not there: symbolic links,
-//! device nodes, encrypted files and files kept inside their inode.
-//!
-//! A volume whose journal holds changes not yet applied (it was not
-//! unmounted) is refused ([`Error::Invalid`]): read without them it would
-//! show a state that never was, and applying them is writing. Checksums
-//! are not checked: they detect a failing disk, not a hostile one, and
-//! everything here is checked against the medium anyway.
-//!
-//! An object's number is its inode's.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,7 +5,6 @@ use alloc::vec::Vec;
 use crate::{Entry, Error, Kind, Media, ROOT, Stat, Usage, Volume, le16, le32, read_at, valid_name};
 
 const DIR_MAX: u64 = 64 << 20;
-/// The root directory's inode.
 const ROOT_INODE: u64 = 2;
 
 const FILETYPE: u32 = 0x2;
@@ -32,7 +17,6 @@ const EA_INODE: u32 = 0x400;
 const CSUM_SEED: u32 = 0x2000;
 const LARGEDIR: u32 = 0x4000;
 const CASEFOLD: u32 = 0x20000;
-/// Features that change where things lie and are followed here.
 const KNOWN: u32 = FILETYPE | META_BG | EXTENTS | BITS64 | FLEX_BG | EA_INODE | CSUM_SEED | LARGEDIR | CASEFOLD;
 
 const FLAG_ENCRYPT: u32 = 0x800;
@@ -44,7 +28,6 @@ struct Inode {
     size: u64,
     modified_ns: u64,
     flags: u32,
-    /// The root of its block map.
     map: [u8; 60],
 }
 
@@ -69,7 +52,6 @@ pub struct Ext<M: Media> {
     inodes_per_group: u64,
     inode_size: u64,
     desc_size: u64,
-    /// Meta block groups start at this one (`u64::MAX`: none).
     first_meta: u64,
     sparse: bool,
     filetype: bool,
@@ -84,7 +66,6 @@ fn power_of(mut n: u64, base: u64) -> bool {
 }
 
 impl<M: Media> Ext<M> {
-    /// The volume on `m`.
     pub fn mount(mut m: M) -> Result<Ext<M>, Error> {
         let mut sb = [0u8; 1024];
         read_at(&mut m, 1024, &mut sb)?;
@@ -137,7 +118,6 @@ impl<M: Media> Ext<M> {
         Ok(e)
     }
 
-    /// Read block `n` of the volume into `self.buf`.
     fn load(&mut self, n: u64) -> Result<(), Error> {
         if n >= self.blocks {
             return Err(Error::Corrupt);
@@ -145,16 +125,12 @@ impl<M: Media> Ext<M> {
         self.m.read(n * self.block, &mut self.buf)
     }
 
-    /// Where group `g`'s descriptor lies, in bytes.
     fn descriptor(&self, g: u64) -> Result<u64, Error> {
         let per = self.block / self.desc_size;
         let meta = g / per;
         let block = if meta < self.first_meta {
-            // The table follows the first superblock.
             self.first_data_block + 1 + meta
         } else {
-            // One block of descriptors at the start of each meta group,
-            // after that group's copy of the superblock if it has one.
             let first = meta * per;
             let has_super = !self.sparse || first <= 1 || power_of(first, 3) || power_of(first, 5) || power_of(first, 7);
             first
@@ -192,7 +168,6 @@ impl<M: Media> Ext<M> {
         read_at(&mut self.m, at, &mut b[..have])?;
         let mut modified_ns = u64::from(le32(&b, 0x10)) * 1_000_000_000;
         if have >= 0x8C && le16(&b, 0x80) >= 12 {
-            // Two more bits of seconds, thirty of nanoseconds.
             let extra = le32(&b, 0x88);
             modified_ns = (u64::from(le32(&b, 0x10)) | u64::from(extra & 3) << 32) * 1_000_000_000 + u64::from(extra >> 2);
         }
@@ -207,8 +182,6 @@ impl<M: Media> Ext<M> {
         })
     }
 
-    /// Where block `logical` of a file lies, and how many blocks from
-    /// there lie one after another; `None` where the file has a hole.
     fn map(&mut self, inode: &Inode, logical: u64) -> Result<Option<(u64, u64)>, Error> {
         if inode.flags & (FLAG_INLINE | FLAG_ENCRYPT) != 0 {
             return Err(Error::Invalid);
@@ -220,11 +193,9 @@ impl<M: Media> Ext<M> {
         let mut above = None;
         loop {
             let (entries, depth) = (usize::from(le16(&node, 2)), le16(&node, 6));
-            // A tree is at most five deep, and each level is one less.
             if le16(&node, 0) != 0xF30A || entries > (node.len() - 12) / 12 || depth > 5 || above.is_some_and(|a| depth + 1 != a) {
                 return Err(Error::Corrupt);
             }
-            // The last entry that starts at or before the block.
             let Some(e) = (0..entries).map(|i| &node[12 + 12 * i..24 + 12 * i]).take_while(|e| u64::from(le32(e, 0)) <= logical).last()
             else {
                 return Ok(None);
@@ -232,7 +203,6 @@ impl<M: Media> Ext<M> {
             if depth == 0 {
                 let first = u64::from(le32(e, 0));
                 let len = le16(e, 4);
-                // More than 32768: set aside, never written (zeros).
                 let (len, written) = if len > 32768 { (u64::from(len - 32768), false) } else { (u64::from(len), true) };
                 if logical - first >= len || !written {
                     return Ok(None);
@@ -253,8 +223,6 @@ impl<M: Media> Ext<M> {
         }
     }
 
-    /// The older map: twelve blocks named in the inode, then lists of
-    /// blocks, lists of lists, and lists of those.
     fn map_list(&mut self, inode: &Inode, logical: u64) -> Result<Option<(u64, u64)>, Error> {
         let per = self.block / 4;
         let mut l = logical;
@@ -291,10 +259,6 @@ impl<M: Media> Ext<M> {
         Ok((at != 0).then_some((at, 1)))
     }
 
-    /// Walk directory `dir` from byte `from` of it: `each` is given where
-    /// an entry lies, its inode, its name and its type when the entry
-    /// says (0: it does not), and says whether to stop. Where the walk
-    /// stopped, or `None` at the end.
     fn walk(&mut self, dir: &Inode, from: u64, mut each: impl FnMut(u64, u64, &str, u8) -> bool) -> Result<Option<u64>, Error> {
         if dir.kind() != Some(Kind::Directory) {
             return Err(Error::NotADirectory);
@@ -336,8 +300,6 @@ impl<M: Media> Ext<M> {
         Ok(None)
     }
 
-    /// What kind of object an entry names: the entry's word where it has
-    /// one, else the inode's. `None`: nothing this system serves.
     fn kind_of(&mut self, inode: u64, hint: u8) -> Result<Option<Kind>, Error> {
         match hint {
             1 => Ok(Some(Kind::File)),

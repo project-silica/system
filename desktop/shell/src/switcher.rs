@@ -1,6 +1,3 @@
-//! `Super+Tab` MRU Application Switcher rendered on a centered
-//! `SurfaceRole::Overlay` via `silica_ui::kit`.
-
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,13 +12,11 @@ use silica_ui::tokens::{AccentColor, MaterialKind, Radii, ThemeKind, TypeRamp, a
 
 use crate::model::{ShellCommand, ShellModel};
 
-/// Logical `(width, height)` of the Switcher overlay.
 pub fn switcher_size(model: &ShellModel) -> (u32, u32) {
     let rows = model.windows.len().clamp(1, 6) as u32;
     (460, if model.windows.is_empty() { 296 } else { 112 + rows * 57 })
 }
 
-/// Build the declarative `Node<ShellCommand>` tree for the MRU window switcher.
 pub fn build_switcher_view(model: &ShellModel) -> Node<ShellCommand> {
     let header = row(
         "sw_hdr",
@@ -125,7 +120,6 @@ pub fn build_switcher_view(model: &ShellModel) -> Node<ShellCommand> {
         .material(MaterialKind::Popover)
 }
 
-/// Handle switcher keyboard navigation.
 pub fn handle_switcher_key(model: &mut ShellModel, ev: &UiEvent) -> (bool, Option<ShellCommand>) {
     let UiEvent::Key { usage, pressed, .. } = *ev else {
         return (false, None);

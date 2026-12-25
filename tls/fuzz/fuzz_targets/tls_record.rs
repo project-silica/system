@@ -1,6 +1,3 @@
-//! Coverage-guided fuzz target for `silica-tls`: record header/AEAD decoding,
-//! X.509 DER/PEM certificate parsing, and TLS 1.3 ClientConn/ServerConn
-//! handshake message parsing. Nothing may panic or overflow on arbitrary bytes.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -13,20 +10,17 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // 1. Record header parsing and AEAD record decryption.
     if let Ok(Some(hdr)) = record::parse_record_header(data, MAX_CIPHERTEXT) {
         let mut cipher = RecordCipher::new(&TrafficKeys { key: [0x5a; 32], iv: [0x3c; 12] });
         let body = &data[RECORD_HEADER_LEN..];
         let _ = cipher.decrypt(hdr.raw, body);
     }
 
-    // 2. X.509 strict DER & PEM certificate parsing and TrustAnchors verification.
     let _ = Certificate::from_der(data);
     let _ = TrustAnchors::from_der(data);
     let _ = TrustAnchors::from_pem(data);
     let _ = TrustAnchors::new().verify_chain(&[data.to_vec()], "example.com", 1_767_225_600);
 
-    // 3. ClientConn handshake / ServerHello parsing on arbitrary wire bytes.
     let cfg = ClientConfig {
         server_name: String::from("fuzz.silica.test"),
         alpn: vec![b"http/1.1".to_vec()],
@@ -38,7 +32,6 @@ fuzz_target!(|data: &[u8]| {
         let _ = client.feed(data);
     }
 
-    // 4. ServerConn handshake / ClientHello parsing on arbitrary wire bytes.
     let seed = [0x77u8; 32];
     let dummy_cert = build_ed25519_cert(
         &CertParams {

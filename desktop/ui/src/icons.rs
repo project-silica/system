@@ -1,14 +1,9 @@
-//! Pre-rasterized monochrome SVG UI icons ([`SvgIcon`]) and full-color Silica Glass
-//! squircle application icons ([`AppIcon`]).
-
 use crate::draw::{draw_line_aa, fill_circle, fill_rounded_rect, sd_rounded_box, stroke_circle, stroke_rounded_rect};
 use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear};
 pub use crate::icons_data::{ICON_SIZES, SvgIcon, icon_mask};
 use crate::math::round_f32;
 use crate::tokens::Color;
 
-/// Draw a pre-rasterized monochrome [`SvgIcon`] centered in logical `rect` with `color`,
-/// automatically choosing the crisp physical alpha mask matching `canvas.scale_pct`.
 pub fn draw_svg_icon(canvas: &mut Canvas<'_>, icon: SvgIcon, rect: Rect, color: Color) {
     if rect.is_empty() || color.a == 0 {
         return;
@@ -30,7 +25,6 @@ pub fn draw_svg_icon(canvas: &mut Canvas<'_>, icon: SvgIcon, rect: Rect, color: 
         return;
     }
 
-    // Center square icon inside `phys`.
     let draw_sz = target as i32;
     let dst_x0 = phys.x + ((phys.w as i32 - draw_sz) / 2);
     let dst_y0 = phys.y + ((phys.h as i32 - draw_sz) / 2);
@@ -40,7 +34,6 @@ pub fn draw_svg_icon(canvas: &mut Canvas<'_>, icon: SvgIcon, rect: Rect, color: 
     }
 
     if draw_sz as usize == msz {
-        // 1:1 exact blit with zero resampling blur.
         for y in icon_rect.y..icon_rect.bottom() {
             let sy = (y - dst_y0) as usize;
             let s_row = sy * msz;
@@ -54,7 +47,6 @@ pub fn draw_svg_icon(canvas: &mut Canvas<'_>, icon: SvgIcon, rect: Rect, color: 
             }
         }
     } else {
-        // Bilinear alpha resample from nearest pre-rasterized mask size.
         let scale = (msz as f32) / (draw_sz as f32);
         let max_s = (msz - 1) as f32;
         for y in icon_rect.y..icon_rect.bottom() {
@@ -85,7 +77,6 @@ pub fn draw_svg_icon(canvas: &mut Canvas<'_>, icon: SvgIcon, rect: Rect, color: 
     }
 }
 
-/// Full-color Silica Glass squircle application icons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppIcon {
     Terminal,
@@ -99,8 +90,6 @@ pub enum AppIcon {
 impl AppIcon {
     pub const ALL: [Self; 6] = [Self::Terminal, Self::Files, Self::Settings, Self::Text, Self::Browser, Self::Generic];
 
-    /// Map a canonical app ID to its built-in squircle artwork (third-party apps without a
-    /// bundled PNG icon fall back to [`AppIcon::Generic`]).
     pub fn from_app_id(id: &str) -> Self {
         match id {
             "terminal" => Self::Terminal,
@@ -124,7 +113,6 @@ impl AppIcon {
     }
 }
 
-/// Linearly interpolate two colors in linear-light sRGB space.
 #[inline]
 fn lerp_color_linear(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
@@ -141,8 +129,6 @@ fn lerp_color_linear(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
-/// Fill a Silica Glass squircle base with vertical linear gradient, subtle top specular wash,
-/// and crisp inner rim at logical `rect`.
 fn draw_squircle_base(canvas: &mut Canvas<'_>, rect: Rect, top: Color, bot: Color, rim: Color) {
     let phys = canvas.to_phys_rect(rect);
     let clipped = phys.intersect(canvas.clip).intersect(canvas.bounds());
@@ -161,7 +147,6 @@ fn draw_squircle_base(canvas: &mut Canvas<'_>, rect: Rect, top: Color, bot: Colo
         let py = (y as f32) + 0.5;
         let t = ((y - phys.y) as f32) * inv_h;
         let mut row_col = lerp_color_linear(top, bot, t);
-        // Subtle luminous sheen across the upper 35% of the icon tile.
         if t < 0.35 {
             let sheen = ((1.0 - t / 0.35) * 28.0) as u8;
             row_col = Color::composite_over(Color::rgba(255, 255, 255, sheen), row_col);
@@ -178,12 +163,10 @@ fn draw_squircle_base(canvas: &mut Canvas<'_>, rect: Rect, top: Color, bot: Colo
         }
     }
 
-    // Crisp 1 logical px inner specular border.
     let rad_logical = (rect.w.min(rect.h) as f32) * 0.24;
     stroke_rounded_rect(canvas, rect, rad_logical, 1.0, rim);
 }
 
-/// Draw a full-color Silica Glass squircle application icon centered in logical `rect`.
 pub fn draw_app_icon(canvas: &mut Canvas<'_>, icon: AppIcon, rect: Rect) {
     if rect.is_empty() {
         return;
@@ -198,7 +181,6 @@ pub fn draw_app_icon(canvas: &mut Canvas<'_>, icon: AppIcon, rect: Rect) {
         AppIcon::Terminal => {
             draw_squircle_base(canvas, sq, Color::rgb(0x28, 0x33, 0x3F), Color::rgb(0x12, 0x17, 0x1F), Color::rgba(255, 255, 255, 42));
             let sw = (s * 0.085).max(1.5);
-            // Crisp `>` chevron in luminous Silica teal + `_` cursor bar in crisp white.
             let accent = Color::rgb(0x64, 0xD2, 0xF0);
             draw_line_aa(canvas, x + s * 0.25, y + s * 0.34, x + s * 0.44, y + s * 0.50, sw, accent);
             draw_line_aa(canvas, x + s * 0.44, y + s * 0.50, x + s * 0.25, y + s * 0.66, sw, accent);
@@ -206,7 +188,6 @@ pub fn draw_app_icon(canvas: &mut Canvas<'_>, icon: AppIcon, rect: Rect) {
         }
         AppIcon::Files => {
             draw_squircle_base(canvas, sq, Color::rgb(0x4E, 0xA6, 0xD8), Color::rgb(0x24, 0x62, 0x8F), Color::rgba(255, 255, 255, 68));
-            // Layered ceramic-frosted folder back tab + front flap.
             let tab = Rect::new(sq.x + (s * 0.18) as i32, sq.y + (s * 0.25) as i32, (s * 0.30).max(4.0) as u32, (s * 0.18).max(3.0) as u32);
             fill_rounded_rect(canvas, tab, (s * 0.06).max(2.0), Color::rgba(235, 246, 255, 190));
             let body =
@@ -228,7 +209,6 @@ pub fn draw_app_icon(canvas: &mut Canvas<'_>, icon: AppIcon, rect: Rect) {
         }
         AppIcon::Text => {
             draw_squircle_base(canvas, sq, Color::rgb(0xFA, 0xF8, 0xF4), Color::rgb(0xE2, 0xDD, 0xD4), Color::rgba(28, 32, 36, 42));
-            // Top accent band + crisp ruled lines.
             let bar = Rect::new(sq.x + (s * 0.20) as i32, sq.y + (s * 0.24) as i32, (s * 0.60).max(6.0) as u32, (s * 0.10).max(3.0) as u32);
             fill_rounded_rect(canvas, bar, (s * 0.04).max(1.0), Color::rgb(0x2C, 0x72, 0x98));
             let sw = (s * 0.06).max(1.5);
@@ -243,7 +223,6 @@ pub fn draw_app_icon(canvas: &mut Canvas<'_>, icon: AppIcon, rect: Rect) {
             let cy = y + s * 0.5;
             let ring_r = s * 0.31;
             stroke_circle(canvas, cx, cy, ring_r, (s * 0.06).max(1.5), Color::rgba(245, 252, 255, 220));
-            // Compass needle: warm coral north tip + icy white south tip.
             let d = s * 0.19;
             draw_line_aa(canvas, cx, cy, cx + d, cy - d, (s * 0.09).max(2.0), Color::rgb(0xF5, 0x6A, 0x6A));
             draw_line_aa(canvas, cx, cy, cx - d, cy + d, (s * 0.09).max(2.0), Color::rgb(0xF2, 0xF9, 0xFC));

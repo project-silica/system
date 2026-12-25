@@ -1,4 +1,3 @@
-//! Directory presentation and keyboard focus. File capabilities stay in the runtime.
 use super::*;
 use silica_ui::icons::draw_svg_icon;
 use silica_ui::widgets::{TextInputAction, TextInputState, draw_text_input_content};

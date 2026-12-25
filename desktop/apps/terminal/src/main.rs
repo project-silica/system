@@ -1,13 +1,3 @@
-//! Silica OS M6 capability-scoped desktop **Terminal** binary.
-//!
-//! Connects to `silica.ui.Compositor` (`FIRST_GRANT + 0`), queries live telemetry
-//! from `silica.system.Manager` (`FIRST_GRANT + 1`) and `silica.session.Manager`
-//! (`FIRST_GRANT + 2`), wires focus-gated clipboard (`clipboard_set` / `clipboard_get`),
-//! cursor shapes (`set_cursor`), serves its `silica.ui.A11y` tree on the same
-//! single-thread event loop via `Listener::recv_listening(..., Wait::Forever)` with
-//! strictly `0` idle wakeups, recovers transparently from compositor restarts without
-//! losing terminal history or scrollback, and degrades gracefully when any capability
-//! is revoked mid-run. The surface itself is `silica_sdk::surface::Surface`.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -40,23 +30,17 @@ use silica_ui::tokens::{AccentColor, ThemeKind};
 
 silica_rt::main!(main);
 
-/// Canonical SDK capability grant slots provided by `sessiond` (`silica-app.toml`).
-/// Every provider is more trusted than the terminal, so no call carries a
-/// time limit: one that exits or is revoked ends the call from the kernel.
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + SLOT_COMPOSITOR);
 const SYSTEM: Cap = Cap(slots::FIRST_GRANT + SLOT_SYSTEM);
 const SESSION: Cap = Cap(slots::FIRST_GRANT + SLOT_SESSION);
 
-/// Smallest size the terminal grid lays out.
 const MIN_WIDTH: u32 = 200;
 const MIN_HEIGHT: u32 = 120;
 
-/// Check whether capability slot `cap` still holds an endpoint (not revoked/deleted).
 fn endpoint_alive(cap: Cap) -> bool {
     matches!(sys::inspect_slot(slots::SPACE, cap.0), Ok(Some(info)) if info.ty == ObjectType::Endpoint)
 }
 
-/// Map an IPC call error to a [`TelemetryError`], distinguishing revocation from restarts.
 fn map_telemetry_err<E>(cap: Cap, err: CallError<E>) -> TelemetryError {
     if !endpoint_alive(cap) {
         return TelemetryError::Revoked;
@@ -71,8 +55,6 @@ const fn is_maximized_or_tiled(tile: Tile) -> bool {
     matches!(tile, Tile::Left | Tile::Right | Tile::Maximized)
 }
 
-/// Live capability-backed telemetry provider querying `silica.system.Manager` and
-/// `silica.session.Manager`.
 struct LiveTelemetry {
     system: system_mgr::Client<Channel, Handle>,
     session: session_mgr::Client<Channel, Handle>,
@@ -153,12 +135,10 @@ impl TelemetryProvider for LiveTelemetry {
     }
 }
 
-/// Complete runtime state of the `terminal` application process.
 struct TerminalApp {
     telemetry: LiveTelemetry,
     terminal: TerminalWindow,
     surface: Surface,
-    /// Size the terminal grid was last laid out for.
     laid_out: (u32, u32),
     atlas: GlyphAtlas,
     a11y: A11yTree,
@@ -194,8 +174,6 @@ impl TerminalApp {
         }
     }
 
-    /// Create (or recreate after a compositor restart) the surface and paint,
-    /// keeping all terminal history, scrollback, and input.
     fn connect_surface(&mut self) {
         if !endpoint_alive(COMPOSITOR) || !self.surface.connect() {
             return;
@@ -206,7 +184,6 @@ impl TerminalApp {
         self.render_and_present();
     }
 
-    /// Reflow the grid for the attached size. Returns `true` if it changed.
     fn relayout(&mut self) -> bool {
         let size = (self.surface.width(), self.surface.height());
         if size == self.laid_out {
@@ -214,19 +191,15 @@ impl TerminalApp {
         }
         self.laid_out = size;
         self.terminal.resize_pixels(size.0, size.1);
-        // Old hits would route pointer events in the same batch to stale header rects.
         self.hits = WindowHeaderHits::default();
         true
     }
 
-    /// Push cursor shape update to compositor only when it changed.
     fn sync_cursor(&mut self) {
         let desired = self.terminal.desired_cursor();
         self.surface.set_cursor(desired);
     }
 
-    /// Render the terminal into the buffer the compositor is not showing and present it.
-    /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
     fn render_and_present(&mut self) {
         let kind = if self.surface.dark_theme() { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
         self.terminal.set_accent(AccentColor::from_u8(self.surface.accent()));
@@ -240,21 +213,17 @@ impl TerminalApp {
         self.surface.present(&[]);
     }
 
-    /// Ask for the tile a header control leads to; repaint when accepted.
     fn tile_with(&mut self, control: HeaderControl) -> bool {
         let Some(next) = self.surface.activate(control) else { return false };
         self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(next));
         true
     }
 
-    /// Apply a [`TerminalAction`] returned by input or A11y handling.
     fn apply_action(&mut self, action: TerminalAction) -> bool {
         match action {
             TerminalAction::None => false,
             TerminalAction::Redraw => true,
             TerminalAction::Copy(text) => {
-                // Over the clipboard limit nothing is copied: a cut copy would
-                // paste text the user never selected.
                 self.surface.clipboard_set(&text);
                 false
             }
@@ -276,11 +245,9 @@ impl TerminalApp {
         }
     }
 
-    /// Drain all pending `UiEvent`s from the surface ring with zero polling.
     fn drain_surface_events(&mut self) {
         let mut pending = Vec::new();
         self.surface.poll_events(&mut pending);
-        // Every configure (size, focus, theme, tile, scale) is drawn and presented.
         let mut dirty = self.surface.behind() | self.terminal.set_accent(AccentColor::from_u8(self.surface.accent()));
 
         for ev in pending {
@@ -291,7 +258,6 @@ impl TerminalApp {
                 UiEvent::Configure { .. } => {
                     dirty |= self.terminal.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
                     dirty |= self.relayout();
-                    // Losing focus closes menus and ends a selection drag.
                     let hits = self.hits.clone();
                     let action = self.terminal.handle_ui_event(ev, &hits, &mut self.telemetry);
                     dirty |= self.apply_action(action);
@@ -320,7 +286,6 @@ impl TerminalApp {
         }
     }
 
-    /// Handle signals delivered on `slots::EVENTS`.
     fn handle_signals(&mut self, bits: u64) {
         if bits & silica_rt::END != 0 {
             self.should_exit = true;

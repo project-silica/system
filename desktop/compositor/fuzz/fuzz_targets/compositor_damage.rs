@@ -1,9 +1,3 @@
-//! Any hostile byte stream driving `DamageTracker` and `CompositorCore`:
-//! hostile damage rectangles, extreme window geometry, rapid surface
-//! create/attach/present/tile/close cycles, keyboard & pointer event storms,
-//! lock-screen isolation, animations, software/hardware cursor toggling, and
-//! A11y tree aggregation + action dispatch never panic and always uphold
-//! strict geometry, locked-mode, and A11y bounds invariants.
 #![no_main]
 
 use compositor::{
@@ -17,8 +11,6 @@ use silica_protocols::ui::surface::Tile;
 use silica_ui::gamma::Rect;
 use silica_ui::tokens::ThemeKind;
 
-/// What every client lends: a pattern fixed per surface and row, so a
-/// region composed twice without new damage must come out the same.
 fn client_pixels(sid: u32, sy: u32, _sx: u32, dst: &mut [u32]) -> bool {
     dst.fill(0xFF00_0000 | (sid.wrapping_mul(0x0013_579B) ^ sy.wrapping_mul(0x0001_0203)));
     true
@@ -65,7 +57,6 @@ impl<'a> Cursor<'a> {
             0 => Rect::new(i32::from(self.i16()), i32::from(self.i16()), u32::from(self.u16()), u32::from(self.u16())),
             1 => Rect::new(self.i32(), self.i32(), self.u32(), self.u32()),
             2 => {
-                // Edge extremes: i32::MIN, i32::MAX, u32::MAX, zero dimensions.
                 let x = match self.u8().unwrap_or(0) % 4 {
                     0 => i32::MIN,
                     1 => i32::MAX,
@@ -183,8 +174,6 @@ fn assert_damage_invariants(dt: &DamageTracker) {
 
 fn assert_locked_invariants(core: &CompositorCore) {
     if core.is_locked() {
-        // The shell owns Prism and the capability popover. The compositor
-        // owns shortcut delivery, popup surfaces and their accessibility.
         assert!(!core.has_pending_hotkey(), "shell shortcut available while locked");
         assert!(core.windows().iter().all(|w| w.role != SurfaceRole::Popup), "popup retained while locked");
         if let Some(fid) = core.focused_window_id() {
@@ -197,10 +186,6 @@ fn assert_locked_invariants(core: &CompositorCore) {
 fuzz_target!(|data: &[u8]| {
     let mut cur = Cursor::new(data);
 
-    // -----------------------------------------------------------------------
-    // 1. Standalone hostile DamageTracker fuzzing (compact prefix so the
-    //    CompositorCore opcode stream starts within the first few bytes).
-    // -----------------------------------------------------------------------
     let dt_w = u32::from(cur.u8().unwrap_or(100)) * 16;
     let dt_h = u32::from(cur.u8().unwrap_or(80)) * 16;
     let mut dt = DamageTracker::new(dt_w, dt_h);
@@ -221,9 +206,6 @@ fuzz_target!(|data: &[u8]| {
     dt.clear();
     assert!(!dt.is_dirty());
 
-    // -----------------------------------------------------------------------
-    // 2. Stateful CompositorCore fuzzing (surfaces, damage, input, lock, A11y).
-    // -----------------------------------------------------------------------
     let mut core = CompositorCore::new();
     let cfg = cur.u8().unwrap_or(0);
     let primary_w: u32 = if cfg & 1 == 0 { 320 } else { 480 };
@@ -242,8 +224,6 @@ fuzz_target!(|data: &[u8]| {
     let mut surface_ids: Vec<u32> = Vec::new();
     let mut now_ns: u64 = 1_000_000_000;
     let mut composed_once = false;
-    // Whether the cursor is on a hardware plane: one mode at a time, as a
-    // real output has, changed only where a compose picks it (op 14).
     let mut hw_cursor_mode = false;
 
     for _ in 0..48 {
@@ -252,7 +232,6 @@ fuzz_target!(|data: &[u8]| {
 
         match op % 17 {
             0 => {
-                // Create surface with hostile geometry & role.
                 let role = role_from_byte(cur.u8().unwrap_or(0));
                 let app = app_id_from_byte(cur.u8().unwrap_or(0));
                 let w = u32::from(cur.u16());
@@ -263,9 +242,6 @@ fuzz_target!(|data: &[u8]| {
                 assert!(core.windows().len() <= MAX_SURFACES);
             }
             1 => {
-                // Attach a buffer: as an honest client (acknowledge the latest
-                // configure, lend its size), with a hostile serial, or with an
-                // arbitrary size. Only acknowledged sizes may ever stick.
                 if let Some(&sid) = surface_ids.get((cur.u8().unwrap_or(0) as usize) % surface_ids.len().max(1)) {
                     let mode = cur.u8().unwrap_or(0) % 3;
                     let (w, h, stride) = match (mode, core.configure_for(sid)) {
@@ -290,8 +266,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             2 => {
-                // Present hostile damage rects, drawn for the latest configure,
-                // the serial presented before, or a hostile serial.
                 if let Some(&sid) = surface_ids.get((cur.u8().unwrap_or(0) as usize) % surface_ids.len().max(1)) {
                     let cnt = (cur.u8().unwrap_or(0) & 7) as usize;
                     let mut rects = Vec::with_capacity(cnt);
@@ -327,7 +301,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             3 => {
-                // Set hostile glass regions.
                 if let Some(&sid) = surface_ids.get((cur.u8().unwrap_or(0) as usize) % surface_ids.len().max(1)) {
                     let cnt = (cur.u8().unwrap_or(0) & 7) as usize;
                     let mut rects = Vec::with_capacity(cnt);
@@ -338,7 +311,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             4 => {
-                // Title / configure ack.
                 if let Some(&sid) = surface_ids.get((cur.u8().unwrap_or(0) as usize) % surface_ids.len().max(1)) {
                     let app = app_id_from_byte(cur.u8().unwrap_or(0));
                     let _ = core.set_surface_title(sid, app);
@@ -348,7 +320,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             5 => {
-                // Tile / close action.
                 if !surface_ids.is_empty() {
                     let idx = (cur.u8().unwrap_or(0) as usize) % surface_ids.len();
                     let sid = surface_ids[idx];
@@ -371,7 +342,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             6 => {
-                // Focus or remove surface.
                 if !surface_ids.is_empty() {
                     let idx = (cur.u8().unwrap_or(0) as usize) % surface_ids.len();
                     let sid = surface_ids[idx];
@@ -383,21 +353,18 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             7 => {
-                // Toggle locked mode and assert strict lock invariants.
                 let locked = cur.u8().unwrap_or(0) & 1 != 0;
                 core.set_locked(locked);
                 assert_eq!(core.is_locked(), locked);
                 assert_locked_invariants(&core);
             }
             8 => {
-                // Switch / round-trip theme.
                 let dark = cur.u8().unwrap_or(0) & 1 != 0;
                 let kind = if dark { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
                 assert_eq!(wire_to_theme(theme_to_wire(kind)), kind);
                 core.set_theme(kind);
             }
             9 => {
-                // Update privacy indicators, accent, transparency preference, and keyboard layout.
                 let flags = cur.u8().unwrap_or(0);
                 core.set_privacy_indicators(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
                 core.set_reduce_transparency(flags & 8 != 0);
@@ -419,7 +386,6 @@ fuzz_target!(|data: &[u8]| {
                 assert_locked_invariants(&core);
             }
             10 => {
-                // Keyboard event storm + locked-mode keystroke isolation check.
                 let _ = core.drain_surface_events();
                 let usage = key_from_byte(cur.u8().unwrap_or(0));
                 let down = cur.u8().unwrap_or(0) & 1 != 0;
@@ -436,9 +402,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             11 => {
-                // Pointer move / rel / abs + clamping invariant.
-                // Bit 0 once chose the cursor plane here; the output's
-                // single mode now does (kept so saved inputs decode alike).
                 let mode = cur.u8().unwrap_or(0);
                 let hw_cursor = hw_cursor_mode;
                 match (mode >> 1) & 3 {
@@ -455,7 +418,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             12 => {
-                // Pointer button & wheel.
                 let b = cur.u8().unwrap_or(0);
                 let btn = if b & 1 == 0 { 1 } else { 2 };
                 let pressed = b & 2 != 0;
@@ -466,17 +428,13 @@ fuzz_target!(|data: &[u8]| {
                 assert_locked_invariants(&core);
             }
             13 => {
-                // Animation tick & settle invariant (zero idle wakeups once past end_ns).
                 let jump = if cur.u8().unwrap_or(0) & 1 == 0 { 20_000_000 } else { 200_000_000 };
                 now_ns = now_ns.saturating_add(jump);
                 let _ = core.tick_animation(now_ns);
             }
             14 => {
-                // Compose outputs and validate dirty rect & A11y tree invariants.
                 let hw_cursor = cur.u8().unwrap_or(0) & 1 != 0;
                 let out0_bounds = Rect::new(0, 0, primary_w, primary_h);
-                // Moving the cursor between the plane and the framebuffer
-                // repaints what the software cursor covered (the caller's part).
                 if hw_cursor != hw_cursor_mode {
                     core.mark_desktop_damage(out0_bounds);
                 }
@@ -488,7 +446,6 @@ fuzz_target!(|data: &[u8]| {
                 }
                 composed_once = true;
 
-                // Verify A11y tree invariants on primary output.
                 for node in core.a11y_tree().nodes() {
                     assert_ne!(node.id, 0);
                     assert!(node.bounds.w > 0 && node.bounds.h > 0);
@@ -512,7 +469,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             15 => {
-                // Dispatch A11y action on an existing or arbitrary node ID.
                 let nodes = core.a11y_tree().nodes();
                 let target_id = if !nodes.is_empty() && cur.u8().unwrap_or(0) & 1 == 0 {
                     nodes[(cur.u8().unwrap_or(0) as usize) % nodes.len()].id
@@ -526,7 +482,6 @@ fuzz_target!(|data: &[u8]| {
                 assert_locked_invariants(&core);
             }
             _ => {
-                // Burst >8 disjoint rects into DamageTracker to exercise coalescing & union collapse.
                 let mut burst = DamageTracker::new(primary_w, primary_h);
                 let count = 1 + ((cur.u8().unwrap_or(10) as usize) % 14);
                 for _ in 0..count {
@@ -537,8 +492,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // Settled: no window on screen whose state changed since its last
-    // presented frame ever counts as settled.
     let unsettled = core.windows().iter().filter(|w| !w.is_settled()).count() as u32 + u32::from(core.animation_deadline().is_some());
     assert_eq!(core.unsettled(), unsettled);
     for w in core.windows() {
@@ -547,9 +500,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // Any damage history composes to the pixels a full repaint gives: glass
-    // samples only layers beneath it composed in the same pass, never what
-    // an earlier frame left in the framebuffer.
     if composed_once {
         let hw_cursor = hw_cursor_mode;
         let _ = core.compose_output(0, &mut fb0, primary_w, hw_cursor, client_pixels);
@@ -560,7 +510,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(differ, 0, "a partial repaint differs from a full one in {differ} pixels");
     }
 
-    // Ensure compose runs on sufficiently long inputs even if opcode 14 wasn't picked.
     if !composed_once && data.len() >= 16 && core.any_dirty() {
         let _ = core.compose_output(0, &mut fb0, primary_w, false, |_sid, _sy, _sx, dst| {
             dst.fill(0xFF40_6080);

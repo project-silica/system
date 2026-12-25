@@ -1,10 +1,3 @@
-//! Command Prism (`Super` / Dock Prism button) rendered on a centered
-//! `SurfaceRole::Overlay` via `silica_ui::kit`.
-//!
-//! Searches installed apps, Settings categories, shell actions, and lazily
-//! walked `/home/<user>` files. Groups are strictly deduplicated — each
-//! non-empty group renders exactly one section header.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -20,10 +13,8 @@ use silica_ui::tokens::{AccentColor, MaterialKind, Radii, Theme, ThemeKind, Type
 
 use crate::model::{PrismResult, ShellCommand, ShellModel};
 
-/// Logical `(width, height)` of the Command Prism overlay.
 pub const PRISM_SIZE: (u32, u32) = (560, 440);
 
-/// Messages emitted by the Command Prism `kit` tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrismMsg {
     QueryChanged(String),
@@ -32,14 +23,12 @@ pub enum PrismMsg {
     Close,
 }
 
-/// The first keystroke after opening the overlay belongs to its search field.
 pub fn prism_runtime() -> silica_ui::kit::KitRuntime {
     let mut rt = silica_ui::kit::KitRuntime::new();
     rt.set_focused(Some("prism_search".into()));
     rt
 }
 
-/// Build the declarative `Node<PrismMsg>` tree for Command Prism.
 pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<PrismMsg> {
     let selected = if results.is_empty() { 0 } else { model.prism_selected.min(results.len() - 1) };
 
@@ -160,7 +149,6 @@ pub fn build_prism_view(model: &ShellModel, results: &[PrismResult]) -> Node<Pri
         .material(MaterialKind::Popover)
 }
 
-/// Handle Prism-level navigation keys (`Up`/`Down`/`Enter`/`Esc`) before forwarding to `kit`.
 pub fn handle_prism_key(model: &mut ShellModel, ev: &UiEvent) -> (bool, Option<ShellCommand>) {
     let UiEvent::Key { usage, pressed, .. } = *ev else {
         return (false, None);
@@ -195,7 +183,6 @@ pub fn handle_prism_key(model: &mut ShellModel, ev: &UiEvent) -> (bool, Option<S
     }
 }
 
-/// Apply a `PrismMsg` produced by the `kit` runtime.
 pub fn apply_prism_msg(model: &mut ShellModel, results: &[PrismResult], msg: PrismMsg) -> Option<ShellCommand> {
     match msg {
         PrismMsg::QueryChanged(q) => {

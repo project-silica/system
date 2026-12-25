@@ -1,9 +1,3 @@
-//! Coverage-guided fuzz target for the Intel I225/I226 (`i225`) core library.
-//!
-//! Exercises untrusted RX/TX descriptor write-backs across the 1024-entry rings,
-//! TX offload Context Descriptor caching, link status decoding, MAC/NVM (`RAL0`/
-//! `RAH0`/`EERD`) parsing, `SW_FW_SYNC` / `SWSM` lock state transitions, and
-//! register encoders with strict invariant assertions and zero `unsafe` code.
 #![no_main]
 
 use core::cell::RefCell;
@@ -49,8 +43,6 @@ impl DescMem for FuzzMem {
     }
 }
 
-/// Compact sparse register bank covering `RAL0`/`RAH0`, `SWSM`/`SW_FW_SYNC`,
-/// and `EEER`/`IPCNFG` without allocating 128 KiB per fuzz input.
 struct FuzzRegs {
     ral0: RefCell<u32>,
     rah0: RefCell<u32>,
@@ -121,7 +113,6 @@ fn take_u32(it: &mut core::slice::Iter<'_, u8>) -> u32 {
 fuzz_target!(|data: &[u8]| {
     let mut it = data.iter();
 
-    // 1. Link status, EERD, MDIC, and register encoding invariants.
     let status = take_u32(&mut it);
     assert_eq!(check_reg(status).is_err(), status == u32::MAX);
     match decode_link(status) {
@@ -160,7 +151,6 @@ fuzz_target!(|data: &[u8]| {
         assert_ne!(msix.eitr_value(0) & EITR_CNT_IGNR, 0);
     }
 
-    // 2. MAC / NVM parsing, EEE disable, and SW_FW_SYNC state transitions.
     let ral = take_u32(&mut it);
     let rah = take_u32(&mut it);
     let swsm = take_u32(&mut it);
@@ -206,7 +196,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(regs.read32(SW_FW_SYNC) & mask, 0, "released SW bits must be cleared");
     }
 
-    // 3. RX and TX 1024-entry rings with TX Context Descriptor caching and hostile write-backs.
     let mut rx: Ring<u32, FuzzMem> = Ring::over(FuzzMem::new(RING * DESC)).expect("RX ring fits");
     let mut tx: Ring<u32, FuzzMem> = Ring::over(FuzzMem::new(RING * DESC)).expect("TX ring fits");
 
@@ -230,7 +219,6 @@ fuzz_target!(|data: &[u8]| {
     while let Some(&op) = it.next() {
         let count = usize::from(op >> 3).min(16) + 1;
         match op & 7 {
-            // Enqueue RX buffers.
             0 => {
                 for _ in 0..count {
                     let full = rx.holding() == RING - 1;
@@ -242,7 +230,6 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
             }
-            // Honest RX completion write-back.
             1 => {
                 for _ in 0..count {
                     if rx_written >= rx_given.len() {
@@ -256,7 +243,6 @@ fuzz_target!(|data: &[u8]| {
                     rx_written += 1;
                 }
             }
-            // Pop RX completions & validate.
             2 => {
                 for _ in 0..count {
                     match rx.pop_rx() {
@@ -284,14 +270,12 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
             }
-            // Hostile RX ring corruption.
             3 => {
                 let (Some(&lo), Some(&hi), Some(&val)) = (it.next(), it.next(), it.next()) else { break };
                 let at = usize::from(u16::from_le_bytes([lo, hi])) % (RING * DESC);
                 rx.mem().write8(at, val);
                 rx_hostile = true;
             }
-            // Enqueue TX plain or offload (verifying Context Descriptor cache hit = +1 vs miss = +2).
             4 => {
                 for _ in 0..count {
                     let sel = *it.next().unwrap_or(&0);
@@ -316,7 +300,6 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
             }
-            // Honest TX completion + pop.
             5 => {
                 let mut cursor = tx.next;
                 for _ in 0..count {
@@ -341,14 +324,12 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
             }
-            // Hostile TX ring corruption.
             6 => {
                 let (Some(&lo), Some(&hi), Some(&val)) = (it.next(), it.next(), it.next()) else { break };
                 let at = usize::from(u16::from_le_bytes([lo, hi])) % (RING * DESC);
                 tx.mem().write8(at, val);
                 tx_hostile = true;
             }
-            // Link-down TX drain: verifies FIFO drain and TX context cache reset.
             _ => {
                 let mut drained = Vec::new();
                 tx.drain(|t| drained.push(t));

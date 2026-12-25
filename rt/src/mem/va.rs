@@ -1,14 +1,5 @@
-//! Zero-heap coalescing virtual address interval allocator (`VaPool`).
-//!
-//! Used by [`super::reserve`], [`super::unreserve`], and [`super::Lent`] so
-//! long-running Silica processes and services recycle freed VA ranges across
-//! `USER_TOP` without heap recursion or bump-only exhaustion.
-
-/// Page granularity for all VA reservations.
 const PAGE: u64 = 4096;
 
-/// Maximum disjoint free intervals tracked before dropping the highest
-/// fragment; coalescing keeps the active count small in practice.
 const MAX_FREE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,9 +12,6 @@ impl Interval {
     const EMPTY: Self = Self { start: 0, end: 0 };
 }
 
-/// Coalescing first-fit free-list interval allocator over `[base, end)`.
-/// Zero-initialized so static pools live strictly in `.bss` (`0` bytes in `.data`),
-/// and non-generic so all pools share one compiled copy of `alloc`/`free`/`insert`.
 pub(crate) struct VaPool {
     bump: u64,
     free: [Interval; MAX_FREE],
@@ -35,7 +23,6 @@ impl VaPool {
         Self { bump: 0, free: [Interval::EMPTY; MAX_FREE], nfree: 0 }
     }
 
-    /// Reserve `bytes` aligned to `align` (a power of two, clamped to >= 4 KiB).
     #[inline(never)]
     pub(crate) fn alloc(&mut self, base: u64, end: u64, bytes: u64, align: u64) -> Option<u64> {
         if self.bump == 0 {
@@ -72,8 +59,6 @@ impl VaPool {
         Some(aligned)
     }
 
-    /// Return `[addr, addr + bytes)` back to the pool, coalescing with
-    /// adjacent free intervals and retracting `bump` when the tail frees.
     #[inline(never)]
     pub(crate) fn free(&mut self, base: u64, addr: u64, bytes: u64) {
         if bytes == 0 {
@@ -147,7 +132,6 @@ mod tests {
         let _d = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
         let e = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
         let _f = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
-        // Free c and e first (nfree = 2), then insert disjoint a BEFORE both.
         p.free(b0, c, 0x1000);
         p.free(b0, e, 0x1000);
         p.free(b0, a, 0x1000);
@@ -155,7 +139,6 @@ mod tests {
         assert_eq!(p.free[0], Interval { start: a, end: a + 0x1000 });
         assert_eq!(p.free[1], Interval { start: c, end: c + 0x1000 });
         assert_eq!(p.free[2], Interval { start: e, end: e + 0x1000 });
-        // Re-allocating must return 3 distinct addresses: a, c, e.
         let r1 = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
         let r2 = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
         let r3 = p.alloc(b0, e0, 0x1000, 0x1000).unwrap();
@@ -165,7 +148,7 @@ mod tests {
     #[test]
     fn coalesces_adjacent_frees_and_reuses_at_different_sizes() {
         let mut p = VaPool::new();
-        let (b0, e0) = (0x1000_0000, 0x1010_0000); // 1 MiB
+        let (b0, e0) = (0x1000_0000, 0x1010_0000);
         let a = p.alloc(b0, e0, 0x40000, 0x1000).unwrap();
         let b = p.alloc(b0, e0, 0x40000, 0x1000).unwrap();
         let c = p.alloc(b0, e0, 0x40000, 0x1000).unwrap();
@@ -201,7 +184,7 @@ mod tests {
     #[test]
     fn repeated_mixed_size_churn_never_exhausts() {
         let mut p = VaPool::new();
-        let (b0, e0) = (0x80_0000_0000, 0x80_0100_0000); // 16 MiB
+        let (b0, e0) = (0x80_0000_0000, 0x80_0100_0000);
         for _ in 0..5000 {
             let x = p.alloc(b0, e0, 0x40_0000, 0x20_0000).expect("4 MiB");
             let y = p.alloc(b0, e0, 0x10_0000, 0x1000).expect("1 MiB");

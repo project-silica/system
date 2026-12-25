@@ -1,14 +1,8 @@
-//! Strict total DER ASN.1 and X.509 v3 certificate parser, Ed25519 chain
-//! verifier, RFC 6125 hostname matcher, and capability-scoped [`TrustAnchors`].
-//!
-//! Zero `unsafe`, zero ambient trust roots, zero panics on arbitrary bytes.
-
 use crate::Error;
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_formats::ed25519;
 
-// DER ASN.1 tag constants.
 const TAG_BOOLEAN: u8 = 0x01;
 const TAG_INTEGER: u8 = 0x02;
 const TAG_BIT_STRING: u8 = 0x03;
@@ -22,19 +16,13 @@ const TAG_GENERALIZED_TIME: u8 = 0x18;
 const TAG_SEQUENCE: u8 = 0x30;
 const TAG_SET: u8 = 0x31;
 
-/// Ed25519 OID (`1.3.101.112`).
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
-/// CommonName OID (`2.5.4.3`).
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
-/// SubjectAltName OID (`2.5.29.17`).
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
-/// BasicConstraints OID (`2.5.29.19`).
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
 
-/// Maximum certificate chain length accepted during verification.
 const MAX_CHAIN_LEN: usize = 8;
 
-/// Strict total DER ASN.1 cursor.
 struct DerReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -53,11 +41,9 @@ impl<'a> DerReader<'a> {
         self.data.get(self.pos).copied()
     }
 
-    /// Read one DER TLV, returning `(tag, raw_tlv_slice, value_slice)`.
     fn read_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), Error> {
         let start = self.pos;
         let tag = *self.data.get(self.pos).ok_or(Error::InvalidCertificate)?;
-        // High-tag-number form (low 5 bits all 1s) is unused in X.509 profiles here.
         if (tag & 0x1f) == 0x1f {
             return Err(Error::InvalidCertificate);
         }
@@ -70,13 +56,11 @@ impl<'a> DerReader<'a> {
             usize::from(len_byte)
         } else {
             let num_bytes = usize::from(len_byte & 0x7f);
-            // Indefinite length (0) or > 4 length octets rejected in strict DER.
             if num_bytes == 0 || num_bytes > 4 {
                 return Err(Error::InvalidCertificate);
             }
             let end_len = self.pos.checked_add(num_bytes).ok_or(Error::InvalidCertificate)?;
             let len_slice = self.data.get(self.pos..end_len).ok_or(Error::InvalidCertificate)?;
-            // Strict DER: no leading zero octet in multi-byte length.
             if len_slice[0] == 0 {
                 return Err(Error::InvalidCertificate);
             }
@@ -84,7 +68,6 @@ impl<'a> DerReader<'a> {
             for &b in len_slice {
                 val = (val << 8) | usize::from(b);
             }
-            // Strict DER: long form must only be used for lengths >= 128.
             if val < 128 {
                 return Err(Error::InvalidCertificate);
             }
@@ -124,7 +107,6 @@ impl<'a> DerReader<'a> {
 
     fn read_bit_string_bytes(&mut self) -> Result<&'a [u8], Error> {
         let (_, val) = self.expect_tag(TAG_BIT_STRING)?;
-        // First octet is unused-bits count; must be 0 for byte-aligned keys/signatures.
         if val.is_empty() || val[0] != 0 {
             return Err(Error::InvalidCertificate);
         }
@@ -136,11 +118,9 @@ impl<'a> DerReader<'a> {
         if val.is_empty() || val.len() > 5 {
             return Err(Error::InvalidCertificate);
         }
-        // Negative integer rejected.
         if val[0] & 0x80 != 0 {
             return Err(Error::InvalidCertificate);
         }
-        // Strict DER minimal encoding check.
         if val.len() > 1 && val[0] == 0 && (val[1] & 0x80) == 0 {
             return Err(Error::InvalidCertificate);
         }
@@ -156,37 +136,23 @@ impl<'a> DerReader<'a> {
     }
 }
 
-/// Parsed X.509 v3 Ed25519 certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Certificate {
-    /// Raw DER encoding of `TBSCertificate` (what the issuer signs).
     pub tbs_der: Vec<u8>,
-    /// Raw DER encoding of `issuer` Name.
     pub issuer_der: Vec<u8>,
-    /// Raw DER encoding of `subject` Name.
     pub subject_der: Vec<u8>,
-    /// Extracted CommonName (CN) values from `subject`.
     pub common_names: Vec<String>,
-    /// Extracted `dNSName` entries from SubjectAltName (`2.5.29.17`).
     pub san_dns: Vec<String>,
-    /// Extracted IPv4 `iPAddress` entries from SubjectAltName (`2.5.29.17`).
     pub san_ips: Vec<[u8; 4]>,
-    /// Validity `notBefore` (Unix epoch seconds).
     pub not_before: i64,
-    /// Validity `notAfter` (Unix epoch seconds).
     pub not_after: i64,
-    /// BasicConstraints `cA` flag (default `false`).
     pub is_ca: bool,
-    /// BasicConstraints optional `pathLenConstraint`.
     pub path_len: Option<u32>,
-    /// Subject's 32-byte Ed25519 public key.
     pub public_key: [u8; ed25519::PUBLIC_KEY],
-    /// 64-byte Ed25519 signature over `tbs_der`.
     pub signature: [u8; ed25519::SIGNATURE],
 }
 
 impl Certificate {
-    /// Strictly parse a single DER-encoded X.509 certificate.
     pub fn from_der(der: &[u8]) -> Result<Self, Error> {
         let mut outer = DerReader::new(der);
         let (_, mut cert) = outer.read_sequence()?;
@@ -203,7 +169,6 @@ impl Certificate {
         let mut signature = [0u8; ed25519::SIGNATURE];
         signature.copy_from_slice(sig_bytes);
 
-        // Optional [0] EXPLICIT version (default v1 = 0, v3 = 2).
         let mut version = 0u32;
         if tbs.peek_tag() == Some(0xa0) {
             let (_, ver_bytes) = tbs.expect_tag(0xa0)?;
@@ -215,23 +180,19 @@ impl Certificate {
             }
         }
 
-        // serialNumber: INTEGER (any non-empty DER integer).
         let (_, serial) = tbs.expect_tag(TAG_INTEGER)?;
         if serial.is_empty() {
             return Err(Error::InvalidCertificate);
         }
 
-        // signature AlgorithmIdentifier (must match outer).
         let tbs_alg = parse_ed25519_alg_id(&mut tbs)?;
         if tbs_alg != outer_alg {
             return Err(Error::InvalidCertificate);
         }
 
-        // issuer Name.
         let (issuer_raw, mut issuer_seq) = tbs.read_sequence()?;
         validate_name(&mut issuer_seq, None)?;
 
-        // validity SEQUENCE { notBefore, notAfter }.
         let (_, mut validity) = tbs.read_sequence()?;
         let not_before = parse_time(&mut validity)?;
         let not_after = parse_time(&mut validity)?;
@@ -240,12 +201,10 @@ impl Certificate {
             return Err(Error::InvalidCertificate);
         }
 
-        // subject Name (also extract CNs).
         let (subject_raw, mut subject_seq) = tbs.read_sequence()?;
         let mut common_names = Vec::new();
         validate_name(&mut subject_seq, Some(&mut common_names))?;
 
-        // subjectPublicKeyInfo SEQUENCE { algorithm, subjectPublicKey }.
         let (_, mut spki) = tbs.read_sequence()?;
         parse_ed25519_alg_id(&mut spki)?;
         let pk_bytes = spki.read_bit_string_bytes()?;
@@ -256,7 +215,6 @@ impl Certificate {
         let mut public_key = [0u8; ed25519::PUBLIC_KEY];
         public_key.copy_from_slice(pk_bytes);
 
-        // Optional [1] issuerUniqueID, [2] subjectUniqueID (v2+).
         if tbs.peek_tag() == Some(0x81) {
             let _ = tbs.expect_tag(0x81)?;
         }
@@ -264,7 +222,6 @@ impl Certificate {
             let _ = tbs.expect_tag(0x82)?;
         }
 
-        // Optional [3] EXPLICIT extensions (v3 only).
         let mut san_dns = Vec::new();
         let mut san_ips = Vec::new();
         let mut is_ca = false;
@@ -298,7 +255,6 @@ impl Certificate {
                     is_ca = ca;
                     path_len = plen;
                 } else if critical {
-                    // Reject unknown critical extensions per RFC 5280 §4.2 (except KeyUsage/EKU).
                     const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
                     const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
                     if oid != OID_KEY_USAGE && oid != OID_EXT_KEY_USAGE {
@@ -325,13 +281,10 @@ impl Certificate {
         })
     }
 
-    /// Check whether `now_secs` falls within `[not_before, not_after]`.
     pub fn is_valid_at(&self, now_secs: i64) -> bool {
         now_secs >= self.not_before && now_secs <= self.not_after
     }
 
-    /// Verify that `self` was issued and signed by `issuer` (requiring
-    /// `issuer.is_ca` and matching DN + valid Ed25519 signature).
     pub fn verify_issued_by(&self, issuer: &Certificate) -> Result<(), Error> {
         if !issuer.is_ca {
             return Err(Error::UntrustedCertificate);
@@ -345,12 +298,6 @@ impl Certificate {
         Ok(())
     }
 
-    /// Check whether this certificate matches `host` per RFC 6125.
-    ///
-    /// - IPv4 literals match `san_ips` only (never wildcards).
-    /// - When `san_dns` is non-empty, ONLY `san_dns` is checked (CN is ignored).
-    /// - When `san_dns` is empty, `common_names` is checked as fallback.
-    /// - Single-label wildcards (`*.example.com`) match one DNS label only.
     pub fn matches_hostname(&self, host: &str) -> bool {
         if host.is_empty() {
             return false;
@@ -365,32 +312,24 @@ impl Certificate {
     }
 }
 
-/// Capability-scoped set of trusted root CA certificates.
-///
-/// Constructed ONLY from explicit caller-provided PEM or DER bytes — NEVER
-/// ambient. An empty [`TrustAnchors`] rejects every server certificate.
 #[derive(Clone, Debug, Default)]
 pub struct TrustAnchors {
     anchors: Vec<Certificate>,
 }
 
 impl TrustAnchors {
-    /// Create an empty trust store (default-deny: trusts nothing).
     pub fn new() -> Self {
         Self { anchors: Vec::new() }
     }
 
-    /// Number of loaded root CA certificates.
     pub fn len(&self) -> usize {
         self.anchors.len()
     }
 
-    /// Whether the trust store is empty.
     pub fn is_empty(&self) -> bool {
         self.anchors.is_empty()
     }
 
-    /// Parse and add a single DER-encoded CA certificate.
     pub fn add_der(&mut self, der: &[u8]) -> Result<(), Error> {
         let cert = Certificate::from_der(der)?;
         if !cert.is_ca {
@@ -400,15 +339,12 @@ impl TrustAnchors {
         Ok(())
     }
 
-    /// Construct a [`TrustAnchors`] from one DER-encoded CA certificate.
     pub fn from_der(der: &[u8]) -> Result<Self, Error> {
         let mut ta = Self::new();
         ta.add_der(der)?;
         Ok(ta)
     }
 
-    /// Parse and add all `-----BEGIN CERTIFICATE-----` PEM blocks from `pem`.
-    /// Returns the number of certificates added.
     pub fn add_pem(&mut self, pem: &[u8]) -> Result<usize, Error> {
         let mut count = 0usize;
         let begin = b"-----BEGIN CERTIFICATE-----";
@@ -429,15 +365,12 @@ impl TrustAnchors {
         Ok(count)
     }
 
-    /// Construct a [`TrustAnchors`] from PEM-encoded CA certificate(s).
     pub fn from_pem(pem: &[u8]) -> Result<Self, Error> {
         let mut ta = Self::new();
         ta.add_pem(pem)?;
         Ok(ta)
     }
 
-    /// Verify a peer's certificate chain against these trust anchors,
-    /// `server_name`, and wall-clock `now_secs`.
     pub fn verify_chain(&self, chain_der: &[Vec<u8>], server_name: &str, now_secs: i64) -> Result<Certificate, Error> {
         if chain_der.is_empty() || chain_der.len() > MAX_CHAIN_LEN {
             return Err(Error::InvalidCertificate);
@@ -459,10 +392,8 @@ impl TrustAnchors {
             return Err(Error::CertificateExpired);
         }
 
-        // Direct anchor match (e.g., pinned self-signed CA cert) or chain walk.
         for depth in 0..chain.len() {
             let cur = &chain[depth];
-            // Check if any trusted anchor directly issued `cur` (or matches `cur`).
             for anchor in &self.anchors {
                 if !anchor.is_valid_at(now_secs) {
                     continue;
@@ -476,7 +407,6 @@ impl TrustAnchors {
                     return Ok(chain.swap_remove(0));
                 }
             }
-            // Otherwise verify link to next intermediate in chain.
             if depth + 1 < chain.len() {
                 let issuer = &chain[depth + 1];
                 if !issuer.is_valid_at(now_secs) {
@@ -533,7 +463,6 @@ fn parse_san_extension(ext_val: &[u8], dns_out: &mut Vec<String>, ip_out: &mut V
     while !seq.is_empty() {
         let (tag, _, val) = seq.read_tlv()?;
         match tag {
-            // [2] dNSName IMPLICIT IA5String
             0x82 => {
                 if !val.iter().all(|&b| b.is_ascii() && !b.is_ascii_control()) {
                     return Err(Error::InvalidCertificate);
@@ -541,7 +470,6 @@ fn parse_san_extension(ext_val: &[u8], dns_out: &mut Vec<String>, ip_out: &mut V
                 let s = core::str::from_utf8(val).map_err(|_| Error::InvalidCertificate)?;
                 dns_out.push(String::from(s));
             }
-            // [7] iPAddress IMPLICIT OCTET STRING
             0x87 if val.len() == 4 => {
                 ip_out.push([val[0], val[1], val[2], val[3]]);
             }
@@ -582,7 +510,6 @@ fn parse_time(r: &mut DerReader<'_>) -> Result<i64, Error> {
     let (tag, _, val) = r.read_tlv()?;
     let (year, rest) = match tag {
         TAG_UTC_TIME => {
-            // YYMMDDHHMMSSZ (13 bytes)
             if val.len() != 13 || val[12] != b'Z' {
                 return Err(Error::InvalidCertificate);
             }
@@ -591,7 +518,6 @@ fn parse_time(r: &mut DerReader<'_>) -> Result<i64, Error> {
             (year, &val[2..12])
         }
         TAG_GENERALIZED_TIME => {
-            // YYYYMMDDHHMMSSZ (15 bytes)
             if val.len() != 15 || val[14] != b'Z' {
                 return Err(Error::InvalidCertificate);
             }
@@ -637,7 +563,6 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
-/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -648,7 +573,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-/// Strict RFC 6125 DNS matching (exact or single-label `*.suffix`).
 pub fn dns_pattern_matches(pattern: &str, host: &str) -> bool {
     if pattern.is_empty() || host.is_empty() {
         return false;
@@ -656,15 +580,12 @@ pub fn dns_pattern_matches(pattern: &str, host: &str) -> bool {
     if pattern.eq_ignore_ascii_case(host) {
         return true;
     }
-    // Wildcard must be strictly `*.` at the leftmost label, with at least two
-    // labels remaining in the suffix (e.g. `*.example.com`, never `*.com`).
     let Some(suffix) = pattern.strip_prefix("*.") else {
         return false;
     };
     if suffix.contains('*') || !suffix.contains('.') || suffix.starts_with('.') || suffix.ends_with('.') {
         return false;
     }
-    // Host must have exactly one non-empty label before `.suffix`.
     let Some((first_label, rest)) = host.split_once('.') else {
         return false;
     };
@@ -674,7 +595,6 @@ pub fn dns_pattern_matches(pattern: &str, host: &str) -> bool {
     rest.eq_ignore_ascii_case(suffix)
 }
 
-/// Parse an IPv4 dotted-quad literal (`a.b.c.d`).
 pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let mut parts = s.split('.');
     let mut out = [0u8; 4];
@@ -753,19 +673,11 @@ fn decode_base64(input: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// DER X.509 v3 Ed25519 certificate builder (for Silica services & tests)
-// ---------------------------------------------------------------------------
-
-/// Parameters for generating a standards-compliant DER X.509 v3 Ed25519
-/// certificate via [`build_ed25519_cert`].
 pub struct CertParams<'a> {
     pub serial: u64,
     pub issuer_cn: &'a str,
     pub subject_cn: &'a str,
-    /// UTCTime `"YYMMDDHHMMSSZ"` or GeneralizedTime `"YYYYMMDDHHMMSSZ"`.
     pub not_before: &'a str,
-    /// UTCTime `"YYMMDDHHMMSSZ"` or GeneralizedTime `"YYYYMMDDHHMMSSZ"`.
     pub not_after: &'a str,
     pub subject_public_key: [u8; ed25519::PUBLIC_KEY],
     pub is_ca: bool,
@@ -822,30 +734,20 @@ fn der_uint(v: u64) -> Vec<u8> {
     der_tlv(TAG_INTEGER, &bytes)
 }
 
-/// Derive the 32-byte Ed25519 public key corresponding to `seed`.
 pub fn ed25519_public_key(seed: &[u8; ed25519::sign::SEED]) -> [u8; ed25519::PUBLIC_KEY] {
     ed25519::sign::public_key(seed)
 }
 
-/// Build and sign a DER-encoded X.509 v3 Ed25519 certificate using
-/// `issuer_seed`.
 pub fn build_ed25519_cert(params: &CertParams<'_>, issuer_seed: &[u8; ed25519::sign::SEED]) -> Vec<u8> {
     let mut tbs_body = Vec::new();
-    // [0] EXPLICIT version = v3 (2)
     tbs_body.extend_from_slice(&der_tlv(0xa0, &der_uint(2)));
-    // serialNumber
     tbs_body.extend_from_slice(&der_uint(params.serial));
-    // signature AlgorithmIdentifier
     tbs_body.extend_from_slice(&der_ed25519_alg_id());
-    // issuer
     tbs_body.extend_from_slice(&der_name_cn(params.issuer_cn));
-    // validity
     let mut val = der_time(params.not_before);
     val.extend_from_slice(&der_time(params.not_after));
     tbs_body.extend_from_slice(&der_tlv(TAG_SEQUENCE, &val));
-    // subject
     tbs_body.extend_from_slice(&der_name_cn(params.subject_cn));
-    // subjectPublicKeyInfo
     let mut spki = der_ed25519_alg_id();
     let mut pk_bs = Vec::with_capacity(33);
     pk_bs.push(0);
@@ -853,9 +755,7 @@ pub fn build_ed25519_cert(params: &CertParams<'_>, issuer_seed: &[u8; ed25519::s
     spki.extend_from_slice(&der_tlv(TAG_BIT_STRING, &pk_bs));
     tbs_body.extend_from_slice(&der_tlv(TAG_SEQUENCE, &spki));
 
-    // [3] EXPLICIT extensions
     let mut exts = Vec::new();
-    // BasicConstraints (critical = true)
     {
         let mut bc_seq = Vec::new();
         if params.is_ca {
@@ -867,7 +767,6 @@ pub fn build_ed25519_cert(params: &CertParams<'_>, issuer_seed: &[u8; ed25519::s
         ext.extend_from_slice(&der_tlv(TAG_OCTET_STRING, &bc_val));
         exts.extend_from_slice(&der_tlv(TAG_SEQUENCE, &ext));
     }
-    // SubjectAltName
     if !params.san_dns.is_empty() || !params.san_ips.is_empty() {
         let mut names = Vec::new();
         for dns in params.san_dns {
@@ -900,7 +799,7 @@ mod tests {
     use super::*;
     use core::slice::from_ref;
 
-    const TEST_NOW: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+    const TEST_NOW: i64 = 1_767_225_600;
 
     fn make_ca_and_leaf(
         ca_seed: &[u8; 32],
@@ -975,10 +874,8 @@ mod tests {
         assert!(ta.verify_chain(from_ref(&leaf_der), "foo.sub.silica.test", TEST_NOW).is_ok());
         assert!(ta.verify_chain(from_ref(&leaf_der), "127.0.0.1", TEST_NOW).is_ok());
 
-        // Multi-label wildcard and apex must NOT match *.sub.silica.test!
         assert_eq!(ta.verify_chain(from_ref(&leaf_der), "a.b.sub.silica.test", TEST_NOW), Err(Error::HostnameMismatch));
         assert_eq!(ta.verify_chain(from_ref(&leaf_der), "sub.silica.test", TEST_NOW), Err(Error::HostnameMismatch));
-        // SAN overrides CN (fallback.invalid must NOT match when SAN is present).
         assert_eq!(ta.verify_chain(from_ref(&leaf_der), "fallback.invalid", TEST_NOW), Err(Error::HostnameMismatch));
     }
 
@@ -991,17 +888,13 @@ mod tests {
         let (_, rogue_leaf) = make_ca_and_leaf(&rogue_seed, &leaf_seed, &["good.test"], "250101000000Z", "270101000000Z");
         let ta = TrustAnchors::from_der(&ca_der).unwrap();
 
-        // 1. Empty TrustAnchors fails closed (zero ambient roots).
         assert_eq!(TrustAnchors::new().verify_chain(from_ref(&leaf_der), "good.test", TEST_NOW), Err(Error::UntrustedCertificate));
 
-        // 2. Cert signed by untrusted/self-signed issuer rejected.
         assert_eq!(ta.verify_chain(from_ref(&rogue_leaf), "good.test", TEST_NOW), Err(Error::UntrustedCertificate));
 
-        // 3. Expired and not-yet-valid certificates rejected.
         assert_eq!(ta.verify_chain(from_ref(&leaf_der), "good.test", 1_900_000_000), Err(Error::CertificateExpired));
         assert_eq!(ta.verify_chain(from_ref(&leaf_der), "good.test", 1_700_000_000), Err(Error::CertificateExpired));
 
-        // 4. Non-CA leaf cannot sign another cert as an intermediate.
         let sub_leaf = build_ed25519_cert(
             &CertParams {
                 serial: 99,
@@ -1018,13 +911,11 @@ mod tests {
         );
         assert_eq!(ta.verify_chain(&[sub_leaf, leaf_der.clone()], "evil.test", TEST_NOW), Err(Error::UntrustedCertificate));
 
-        // 5. Tampered signature byte rejected.
         let mut tampered = leaf_der.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0x80;
         assert_eq!(ta.verify_chain(&[tampered], "good.test", TEST_NOW), Err(Error::UntrustedCertificate));
 
-        // 6. Non-canonical DER length rejected without panic.
         assert_eq!(Certificate::from_der(&[0x30, 0x80, 0x00, 0x00]), Err(Error::InvalidCertificate));
         assert_eq!(Certificate::from_der(&[0x30, 0x81, 0x05, 0, 0, 0, 0, 0]), Err(Error::InvalidCertificate));
         assert_eq!(Certificate::from_der(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]), Err(Error::InvalidCertificate));

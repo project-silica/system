@@ -1,8 +1,3 @@
-//! Shared USB HID Usage Page 7 (Keyboard/Keypad) key codes and US-ASCII translation.
-//!
-//! Single authoritative key table shared by `silica_ui::kit`, `silica_sdk`, desktop apps,
-//! and `sessiond` (replaces duplicated per-app `KEY_*` constants and `hid_usage_to_ascii`).
-
 use silica_protocols::ui::events::{MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER};
 
 pub const KEY_A: u16 = 0x04;
@@ -95,37 +90,31 @@ pub const KEY_RSHIFT: u16 = 0xE5;
 pub const KEY_RALT: u16 = 0xE6;
 pub const KEY_RSUPER: u16 = 0xE7;
 
-/// Whether `mods` has `Shift` held.
 #[inline]
 pub const fn has_shift(mods: u8) -> bool {
     (mods & MOD_SHIFT) != 0
 }
 
-/// Whether `mods` has `Ctrl` held.
 #[inline]
 pub const fn has_ctrl(mods: u8) -> bool {
     (mods & MOD_CTRL) != 0
 }
 
-/// Whether `mods` has `Alt` held.
 #[inline]
 pub const fn has_alt(mods: u8) -> bool {
     (mods & MOD_ALT) != 0
 }
 
-/// Whether `mods` has `Super` held.
 #[inline]
 pub const fn has_super(mods: u8) -> bool {
     (mods & MOD_SUPER) != 0
 }
 
-/// Whether `usage` is a modifier key (`Ctrl`, `Shift`, `Alt`, `Super`, `CapsLock`).
 #[inline]
 pub const fn is_modifier(usage: u16) -> bool {
     matches!(usage, KEY_LCTRL | KEY_RCTRL | KEY_LSHIFT | KEY_RSHIFT | KEY_LALT | KEY_RALT | KEY_LSUPER | KEY_RSUPER | KEY_CAPS_LOCK)
 }
 
-/// Translate a USB HID Page 7 key `usage` with `shift` into printable US-ASCII.
 pub const fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
     match usage {
         KEY_A..=KEY_Z => {
@@ -150,7 +139,6 @@ pub const fn hid_usage_to_ascii(usage: u16, shift: bool) -> Option<char> {
         KEY_COMMA => Some(if shift { '<' } else { ',' }),
         KEY_PERIOD => Some(if shift { '>' } else { '.' }),
         KEY_SLASH => Some(if shift { '?' } else { '/' }),
-        // Keypad operators & digits
         0x54 => Some('/'),
         0x55 => Some('*'),
         0x56 => Some('-'),

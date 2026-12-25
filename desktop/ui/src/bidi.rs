@@ -1,15 +1,7 @@
-//! Pure `#![no_std]` Unicode Bidirectional Algorithm (UAX #9).
-//!
-//! Computes embedding levels, base paragraph direction (P2/P3), explicit embeddings and
-//! isolates (X1–X8), weak type resolution (W1–W7), paired-bracket & neutral resolution
-//! (N0–N2), implicit levels (I1–I2), visual run reordering (L1–L2), and character
-//! mirroring (L4) without external crates.
-
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-/// Visual / paragraph text direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
     Ltr,
@@ -31,7 +23,6 @@ impl Direction {
     }
 }
 
-/// UAX #9 bidirectional character classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BidiClass {
     L,
@@ -59,30 +50,22 @@ pub enum BidiClass {
     PDI,
 }
 
-/// A contiguous byte slice of the input text ordered visually from left to right.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BidiRun {
-    /// Byte range within the original UTF-8 paragraph.
     pub range: Range<usize>,
-    /// Resolved UAX #9 embedding level (even = LTR, odd = RTL).
     pub level: u8,
-    /// Direction derived from `level`.
     pub dir: Direction,
 }
 
-/// Analyzed paragraph embedding levels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BidiParagraph {
     pub base_dir: Direction,
-    /// One embedding level per Unicode scalar value (`char`) in logical order.
     pub levels: Vec<u8>,
 }
 
-/// Classify a Unicode scalar value into its UAX #9 [`BidiClass`].
 pub fn bidi_class(ch: char) -> BidiClass {
     let cp = ch as u32;
     match cp {
-        // Explicit formatting characters
         0x202A => return BidiClass::LRE,
         0x202B => return BidiClass::RLE,
         0x202C => return BidiClass::PDF,
@@ -92,26 +75,21 @@ pub fn bidi_class(ch: char) -> BidiClass {
         0x2067 => return BidiClass::RLI,
         0x2068 => return BidiClass::FSI,
         0x2069 => return BidiClass::PDI,
-        0x061C => return BidiClass::AL, // Arabic Letter Mark (ALM)
-        0x200E => return BidiClass::L,  // LRM
-        0x200F => return BidiClass::R,  // RLM
-        // Paragraph & segment separators
+        0x061C => return BidiClass::AL,
+        0x200E => return BidiClass::L,
+        0x200F => return BidiClass::R,
         0x000A | 0x000D | 0x001C..=0x001E | 0x0085 | 0x2029 => return BidiClass::B,
         0x0009 | 0x000B | 0x001F => return BidiClass::S,
-        // Whitespace
         0x000C | 0x0020 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x205F | 0x3000 => return BidiClass::WS,
-        // Boundary neutral controls & zero-width formatters
         0x0000..=0x0008 | 0x000E..=0x001B | 0x007F..=0x0084 | 0x0086..=0x009F | 0x00AD | 0x200B..=0x200D | 0x2060..=0x2064 | 0xFEFF => {
             return BidiClass::BN;
         }
-        // ASCII fast path
         0x0030..=0x0039 => return BidiClass::EN,
         0x002B | 0x002D => return BidiClass::ES,
         0x0023..=0x0025 | 0x00A2..=0x00A5 | 0x00B0 | 0x00B1 | 0x20A0..=0x20CF => return BidiClass::ET,
         0x002C | 0x002E | 0x002F | 0x003A | 0x00A0 | 0x060C => return BidiClass::CS,
         0x0041..=0x005A | 0x0061..=0x007A => return BidiClass::L,
         0x0021..=0x0022 | 0x0026..=0x002A | 0x003B..=0x0040 | 0x005B..=0x0060 | 0x007B..=0x007E => return BidiClass::ON,
-        // Non-spacing combining marks (Latin, Greek, Cyrillic, Hebrew, Arabic, Devanagari, Thai, etc.)
         0x0300..=0x036F
         | 0x0483..=0x0489
         | 0x0591..=0x05BD
@@ -137,13 +115,10 @@ pub fn bidi_class(ch: char) -> BidiClass {
         | 0x0E34..=0x0E3A
         | 0x0E47..=0x0E4E
         | 0xFE00..=0xFE0F => return BidiClass::NSM,
-        // Arabic-Indic digits & decimal separators
         0x0660..=0x0669 | 0x066B..=0x066C => return BidiClass::AN,
         0x066A => return BidiClass::ET,
         0x06F0..=0x06F9 => return BidiClass::EN,
-        // Hebrew block & presentation forms (R)
         0x05BE | 0x05C0 | 0x05C3 | 0x05C6 | 0x05D0..=0x05F4 | 0xFB1D | 0xFB1F..=0xFB28 | 0xFB2A..=0xFB4F => return BidiClass::R,
-        // Arabic blocks & presentation forms (AL)
         0x0608
         | 0x060B
         | 0x060D
@@ -159,9 +134,7 @@ pub fn bidi_class(ch: char) -> BidiClass {
         | 0xFB50..=0xFD3D
         | 0xFD50..=0xFDFC
         | 0xFE70..=0xFEFC => return BidiClass::AL,
-        // Syriac / Thaana / NKo (R)
         0x07C0..=0x085F => return BidiClass::R,
-        // General punctuation, arrows, symbols, brackets
         0x2010..=0x2027 | 0x2030..=0x205E | 0x2190..=0x2BFF | 0x3001..=0x3003 | 0x3008..=0x301F | 0xFD3E..=0xFD3F => {
             return BidiClass::ON;
         }
@@ -170,7 +143,6 @@ pub fn bidi_class(ch: char) -> BidiClass {
     BidiClass::L
 }
 
-/// Return the UAX #9 mirrored glyph counterpart for paired brackets/operators in RTL runs (L4).
 pub const fn mirrored_char(ch: char) -> char {
     match ch {
         '(' => ')',
@@ -214,8 +186,6 @@ const fn is_closing_bracket(ch: char) -> bool {
     matches!(ch, ')' | ']' | '}' | '⟩' | '」' | '』' | '】')
 }
 
-/// Detect the UAX #9 paragraph base direction (rules P2–P3) from the first strong character
-/// outside explicit isolate spans.
 pub fn detect_base_direction(text: &str) -> Direction {
     let mut isolate_depth: usize = 0;
     for ch in text.chars() {
@@ -231,7 +201,6 @@ pub fn detect_base_direction(text: &str) -> Direction {
     Direction::Ltr
 }
 
-/// Fast check: whether `text` contains any RTL or explicit Bidi control characters.
 #[inline]
 pub fn needs_bidi(text: &str) -> bool {
     if text.is_ascii() {
@@ -279,7 +248,6 @@ fn is_explicit_or_bn(cls: BidiClass) -> bool {
     matches!(cls, BidiClass::LRE | BidiClass::RLE | BidiClass::LRO | BidiClass::RLO | BidiClass::PDF | BidiClass::BN)
 }
 
-/// Analyze a single paragraph using UAX #9 and return resolved per-char embedding levels.
 pub fn analyze(text: &str, base_dir: Option<Direction>) -> BidiParagraph {
     let base = base_dir.unwrap_or_else(|| detect_base_direction(text));
     let chars: Vec<char> = text.chars().collect();
@@ -292,7 +260,6 @@ pub fn analyze(text: &str, base_dir: Option<Direction>) -> BidiParagraph {
     let mut classes = orig_classes.clone();
     let mut levels = vec![base.level(); n];
 
-    // X1–X8: Explicit embeddings, overrides, and isolates.
     let mut stack: Vec<StatusEntry> = Vec::with_capacity(16);
     stack.push(StatusEntry { level: base.level(), override_cls: None, isolate: false });
     let mut overflow_isolate: usize = 0;
@@ -332,7 +299,6 @@ pub fn analyze(text: &str, base_dir: Option<Direction>) -> BidiParagraph {
                     BidiClass::RLI => true,
                     BidiClass::LRI => false,
                     BidiClass::FSI => {
-                        // Look ahead for first strong char before matching PDI.
                         let mut depth = 0usize;
                         let mut rtl = false;
                         for &c2 in &orig_classes[i + 1..] {
@@ -393,7 +359,6 @@ pub fn analyze(text: &str, base_dir: Option<Direction>) -> BidiParagraph {
             BidiClass::PDF => {
                 levels[i] = top.level;
                 if overflow_isolate > 0 {
-                    // ignore
                 } else if overflow_embedding > 0 {
                     overflow_embedding -= 1;
                 } else if !top.isolate && stack.len() >= 2 {
@@ -414,7 +379,6 @@ pub fn analyze(text: &str, base_dir: Option<Direction>) -> BidiParagraph {
         }
     }
 
-    // Partition into level runs and resolve W1–W7, N0–N2, I1–I2 per run.
     let mut start = 0usize;
     while start < n {
         let run_level = levels[start];
@@ -433,7 +397,6 @@ pub fn analyze(text: &str, base_dir: Option<Direction>) -> BidiParagraph {
         start = end;
     }
 
-    // L1: Reset whitespace/isolates/separators before B/S/end-of-paragraph to paragraph level.
     let mut i = n;
     while i > 0 {
         i -= 1;
@@ -474,7 +437,6 @@ pub fn analyze(text: &str, base_dir: Option<Direction>) -> BidiParagraph {
 
 fn resolve_weak(cls: &mut [BidiClass], sos: BidiClass) {
     let n = cls.len();
-    // W1: NSM takes previous non-BN type (or sos; isolates become ON).
     let mut prev = sos;
     for c in cls.iter_mut() {
         if is_explicit_or_bn(*c) {
@@ -486,7 +448,6 @@ fn resolve_weak(cls: &mut [BidiClass], sos: BidiClass) {
         prev = *c;
     }
 
-    // W2: EN -> AN when last strong type was AL.
     let mut last_strong = sos;
     for c in cls.iter_mut() {
         match *c {
@@ -496,14 +457,12 @@ fn resolve_weak(cls: &mut [BidiClass], sos: BidiClass) {
         }
     }
 
-    // W3: AL -> R.
     for c in cls.iter_mut() {
         if *c == BidiClass::AL {
             *c = BidiClass::R;
         }
     }
 
-    // W4: Single ES between ENs -> EN; single CS between ENs or ANs -> same number type.
     for i in 1..n.saturating_sub(1) {
         if cls[i] == BidiClass::ES {
             if prev_non_bn(cls, i) == Some(BidiClass::EN) && next_non_bn(cls, i) == Some(BidiClass::EN) {
@@ -520,7 +479,6 @@ fn resolve_weak(cls: &mut [BidiClass], sos: BidiClass) {
         }
     }
 
-    // W5: Sequence of ETs adjacent to EN -> EN.
     let mut i = 0;
     while i < n {
         if cls[i] == BidiClass::ET {
@@ -541,14 +499,12 @@ fn resolve_weak(cls: &mut [BidiClass], sos: BidiClass) {
         }
     }
 
-    // W6: Remaining ES, ET, CS -> ON.
     for c in cls.iter_mut() {
         if matches!(*c, BidiClass::ES | BidiClass::ET | BidiClass::CS) {
             *c = BidiClass::ON;
         }
     }
 
-    // W7: EN -> L when previous strong type is L.
     let mut last_strong = sos;
     for c in cls.iter_mut() {
         match *c {
@@ -593,7 +549,6 @@ fn resolve_neutral(chars: &[char], cls: &mut [BidiClass], run_level: u8, sos: Bi
     let n = cls.len();
     let embed_dir = if (run_level & 1) == 0 { BidiClass::L } else { BidiClass::R };
 
-    // N0: Paired brackets resolution (BD16).
     let mut open_stack: Vec<(usize, char)> = Vec::new();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for (i, &ch) in chars.iter().enumerate() {
@@ -644,7 +599,6 @@ fn resolve_neutral(chars: &[char], cls: &mut [BidiClass], run_level: u8, sos: Bi
         }
     }
 
-    // N1 & N2: Remaining neutrals / isolates take surrounding strong direction or embedding dir.
     let mut i = 0;
     while i < n {
         if strong_for_neutral(cls[i]).is_some() || is_explicit_or_bn(cls[i]) {
@@ -684,8 +638,6 @@ fn resolve_implicit(cls: &[BidiClass], levels: &mut [u8], run_level: u8) {
     }
 }
 
-/// Produce visually ordered (left-to-right) [`BidiRun`]s for a single line/paragraph using
-/// UAX #9 rule L2.
 pub fn visual_runs(text: &str, base_dir: Option<Direction>) -> Vec<BidiRun> {
     if text.is_empty() {
         return Vec::new();
@@ -714,7 +666,6 @@ pub fn visual_runs(text: &str, base_dir: Option<Direction>) -> Vec<BidiRun> {
         runs.push(BidiRun { range: byte_start..byte_end, level: lvl, dir: Direction::from_level(lvl) });
     }
 
-    // L2: From highest level down to lowest odd level, reverse contiguous sequences >= level.
     let max_level = runs.iter().map(|r| r.level).max().unwrap_or(0);
     let min_odd = runs.iter().map(|r| r.level).filter(|&l| (l & 1) == 1).min();
     if let Some(min_odd_lvl) = min_odd {

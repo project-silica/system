@@ -1,26 +1,11 @@
-//! DHCPv4 for a client (RFC 2131, options RFC 2132): the messages it sends
-//! to obtain and keep a lease, and what it reads in a server's answers.
-//!
-//! A message is the BOOTP header (236 bytes), the magic cookie, then
-//! options, each a code, a length and that many bytes, up to the End
-//! option. Options carried in the header's `sname` and `file` fields
-//! (option 52) are not read: a server that needs them for what a lease is
-//! made of is not supported, and its answer lacks what the stack needs.
-
 use crate::{Ipv4, Mac, Malformed, be32};
 
-/// The server's port.
 pub const SERVER_PORT: u16 = 67;
-/// The client's port.
 pub const CLIENT_PORT: u16 = 68;
-/// The fixed header before the magic cookie.
 const FIXED: usize = 236;
 const COOKIE: [u8; 4] = [99, 130, 83, 99];
-/// The options the client asks for: netmask, router, DNS servers, lease
-/// time, server identifier, renewal and rebinding times.
 const WANTED: [u8; 8] = [1, 3, 6, 42, 51, 54, 58, 59];
 
-/// A message's kind (option 53).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Discover = 1,
@@ -49,41 +34,26 @@ impl Kind {
     }
 }
 
-/// What a server's answer says, as far as the client uses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reply {
     pub kind: Kind,
-    /// The transaction it answers.
     pub xid: u32,
-    /// The client it is for.
     pub chaddr: Mac,
-    /// The address offered or given (`yiaddr`).
     pub address: Ipv4,
-    /// The server that answers (option 54).
     pub server: Option<Ipv4>,
-    /// Seconds the lease lasts (option 51; `u32::MAX`: for ever).
     pub lease: Option<u32>,
-    /// Seconds until the client renews (58) and rebinds (59).
     pub renew: Option<u32>,
     pub rebind: Option<u32>,
-    /// The subnet's prefix length (from the netmask, option 1).
     pub prefix: Option<u8>,
-    /// The first router (option 3).
     pub router: Option<Ipv4>,
-    /// Up to three DNS servers (option 6), unused ones unspecified.
     pub dns: [Ipv4; 3],
-    /// Up to three time servers (option 42, NTP servers), unused ones
-    /// unspecified: a step of the clock is confirmed by another server than
-    /// the one that asked for it, where there is one.
     pub ntp: [Ipv4; 3],
 }
 
-/// Read a server's answer (a UDP payload from port 67).
 pub fn parse(p: &[u8]) -> Result<Reply, Malformed> {
     if p.len() < FIXED + COOKIE.len() {
         return Err(Malformed::Truncated);
     }
-    // A reply, about Ethernet, six-byte addresses.
     if p[0] != 2 || p[1] != 1 || p[2] != 6 {
         return Err(Malformed::BadHeader);
     }
@@ -139,7 +109,6 @@ pub fn parse(p: &[u8]) -> Result<Reply, Malformed> {
                     *t = ip(v, i * 4);
                 }
             }
-            // A known option of a length it cannot have.
             (53 | 54 | 51 | 58 | 59 | 1, _) | (3 | 6 | 42, _) => return Err(Malformed::BadOptions),
             _ => {}
         }
@@ -149,33 +118,24 @@ pub fn parse(p: &[u8]) -> Result<Reply, Malformed> {
     Ok(r)
 }
 
-/// What the client sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {
-    /// Is there a server with an address for this client?
     Discover,
-    /// Take the address `address` from `server` (answering its offer).
     Select { address: Ipv4, server: Ipv4 },
-    /// Keep the address `address` the client already holds (renewing, to
-    /// its server; rebinding, to any).
     Renew { address: Ipv4 },
 }
 
-/// Write the message `ask` for the client `mac`, transaction `xid`,
-/// `secs` seconds into its attempt; returns its length (a UDP payload).
 pub fn build(out: &mut [u8], ask: Ask, mac: Mac, xid: u32, secs: u16) -> Option<usize> {
-    // Header, cookie, then at most 3 + 3 + 6 + 6 + 2 + 7 + 9 + 1 bytes of
-    // options; padded to the 300 bytes BOOTP relays and old servers expect.
     const LEN: usize = 300;
     let m = out.get_mut(..LEN)?;
     m.fill(0);
-    m[0] = 1; // a request
-    m[1] = 1; // Ethernet
+    m[0] = 1;
+    m[1] = 1;
     m[2] = 6;
     m[4..8].copy_from_slice(&xid.to_be_bytes());
     m[8..10].copy_from_slice(&secs.to_be_bytes());
     if let Ask::Renew { address } = ask {
-        m[12..16].copy_from_slice(&address.0); // ciaddr
+        m[12..16].copy_from_slice(&address.0);
     }
     m[28..34].copy_from_slice(&mac.0);
     m[FIXED..FIXED + 4].copy_from_slice(&COOKIE);
@@ -189,7 +149,6 @@ pub fn build(out: &mut [u8], ask: Ask, mac: Mac, xid: u32, secs: u16) -> Option<
         Ask::Select { .. } | Ask::Renew { .. } => Kind::Request,
     };
     put(&[53, 1, kind as u8]);
-    // The client identifier: hardware type and address (RFC 2132 9.14).
     put(&[61, 7, 1]);
     put(&mac.0);
     if let Ask::Select { address, server } = ask {
@@ -198,7 +157,6 @@ pub fn build(out: &mut [u8], ask: Ask, mac: Mac, xid: u32, secs: u16) -> Option<
         put(&[54, 4]);
         put(&server.0);
     }
-    // The largest message the client takes: an Ethernet MTU's worth.
     put(&[57, 2, 0x05, 0xDC]);
     put(&[55, WANTED.len() as u8]);
     put(&WANTED);
@@ -212,7 +170,6 @@ mod tests {
 
     const MAC: Mac = Mac([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
 
-    /// A server's answer as QEMU's user-mode network sends it.
     fn answer(kind: u8, xid: u32, options: &[u8]) -> [u8; 400] {
         let mut b = [0u8; 400];
         b[0] = 2;
@@ -251,27 +208,21 @@ mod tests {
     fn options_that_run_off_the_end_or_lie_about_lengths_are_refused() {
         let mut b = answer(5, 1, &[]);
         assert_eq!(parse(&b).unwrap().kind, Kind::Ack);
-        // No End before the packet ends.
         let mut short = b;
         short[FIXED + 7] = 0x77;
         assert_eq!(parse(&short[..FIXED + 9]).unwrap_err(), Malformed::BadOptions);
-        // An option whose length passes the end.
         let o = FIXED + 7;
         b[o..o + 3].copy_from_slice(&[12, 200, 0]);
         assert_eq!(parse(&b[..o + 20]).unwrap_err(), Malformed::BadOptions);
-        // A lease time of three bytes.
         let b = answer(5, 1, &[51, 3, 0, 0, 1]);
         assert_eq!(parse(&b).unwrap_err(), Malformed::BadOptions);
-        // A netmask that is not one.
         let b = answer(5, 1, &[1, 4, 255, 0, 255, 0]);
         assert_eq!(parse(&b).unwrap_err(), Malformed::BadOptions);
-        // No message type at all.
         let mut b = answer(5, 1, &[]);
         b[FIXED + 4] = 0;
         b[FIXED + 5] = 0;
         b[FIXED + 6] = 0;
         assert_eq!(parse(&b).unwrap_err(), Malformed::BadOptions);
-        // A request, not a reply; another cookie.
         let mut b = answer(5, 1, &[]);
         b[0] = 1;
         assert_eq!(parse(&b).unwrap_err(), Malformed::BadHeader);

@@ -1,48 +1,31 @@
-//! The entropy service's pool: what it knows that nobody else does, and how
-//! output is made from it, as a library the host tests check.
-//!
-//! The state is one 32-byte key. Input is mixed in by hashing it with the
-//! key into the next key (BLAKE2s, keyed), so the key stays unpredictable
-//! as long as any input ever was, and an input chosen to cancel another
-//! cannot. Output block `i` of an answer is BLAKE2s keyed with the key over
-//! a counter, and after every answer the key is replaced by one more such
-//! block that is never given out: whoever reads the state afterwards learns
-//! nothing about what was answered before (fast key erasure).
 #![no_std]
 #![deny(unsafe_code)]
 
 use silica_crypto::blake2s::Blake2s;
 
-/// Domain separation of the three uses of the key, and of a read's digest.
 const MIX: &[u8] = b"silica.entropy mix";
 const OUT: &[u8] = b"silica.entropy out";
 const NEXT: &[u8] = b"silica.entropy next key";
 const LAST: &[u8] = b"silica.entropy last read";
 
-/// The pool.
 pub struct Pool {
     key: [u8; 32],
     counter: u64,
 }
 
 impl Pool {
-    /// A pool keyed with `seed`.
     pub fn new(seed: [u8; 32]) -> Pool {
         Pool { key: seed, counter: 0 }
     }
 
-    /// Mix `input` into the key.
     pub fn mix(&mut self, input: &[u8]) {
         self.key = Blake2s::keyed(&self.key).update(MIX).update(input).finish();
     }
 
-    /// Fill `out` with output, then replace the key.
     pub fn fill(&mut self, out: &mut [u8]) {
         for chunk in out.chunks_mut(32) {
             let mut block = self.block(OUT);
             chunk.copy_from_slice(&block[..chunk.len()]);
-            // Not left on the stack: the last block, or the part of it the
-            // answer did not take, is output nobody else may see.
             block.fill(0);
             core::hint::black_box(&block);
         }
@@ -55,26 +38,10 @@ impl Pool {
     }
 }
 
-/// What of a device's read is kept for comparing the next with it: its
-/// digest, not its bytes. They went into the pool, and kept raw they stayed
-/// in this service's memory past their use (the audit of 2026-11-27).
 pub fn digest(read: &[u8]) -> [u8; 32] {
     Blake2s::new().update(LAST).update(read).finish()
 }
 
-/// Whether `read`, bytes a randomness device just gave, may be counted
-/// towards the pool being seeded: they pass the continuous health tests a
-/// noise source's output must (NIST SP 800-90B, 4.4), for the full entropy
-/// a device claims (8 bits a byte), and do not repeat the device's last
-/// read (`last`, its [`digest`]). Bytes that fail are still mixed in (they cannot weaken the
-/// pool) but are not counted: a broken device that gives constant bytes, or
-/// the same bytes every time, does not make the service say it is seeded.
-///
-/// - Repetition count: no value four times in a row (the cutoff for
-///   H = 8 at a false-positive rate of 2^-20: 1 + ceil(20 / 8)).
-/// - Proportion: no value more than 13 times among the 64 bytes asked for
-///   (the binomial's tail for p = 1/256 at 2^-20 is near 9; 13 leaves room).
-/// - At least 32 distinct values among 64 (about 56 are expected).
 pub fn healthy(read: &[u8], last: &[u8; 32]) -> Result<(), &'static str> {
     if read.len() < 16 {
         return Err("too few bytes to judge");
@@ -143,15 +110,12 @@ mod tests {
         let before = p.key;
         let mut out = [0u8; 64];
         p.fill(&mut out);
-        // The state left holds neither the old key nor anything answered.
         assert_ne!(p.key, before);
         assert!(!out.windows(32).any(|w| w == p.key));
     }
 
     #[test]
     fn output_is_not_lopsided() {
-        // Some 64 KiB: the share of one bits is within six standard
-        // deviations of a half (a smoke test, not a certification).
         let mut p = Pool::new([3; 32]);
         let mut buf = [0u8; 65536];
         p.fill(&mut buf);
@@ -173,7 +137,6 @@ mod tests {
         assert!(healthy(&run, &[0; 32]).is_err(), "a byte four times in a row");
         let two: [u8; 64] = core::array::from_fn(|i| if i % 2 == 0 { 0x55 } else { 0xAA });
         assert!(healthy(&two, &[0; 32]).is_err(), "two values alternating");
-        // What a generator gives passes, but not twice the same.
         let mut pool = Pool::new([9; 32]);
         let mut good = [0u8; 64];
         for _ in 0..1000 {

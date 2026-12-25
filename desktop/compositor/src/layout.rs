@@ -1,6 +1,3 @@
-//! Display outputs, bounded damage tracking, centered window placement with collision
-//! cascade and per-app geometry memory, exclusive zones for shell panels, and resize edges.
-
 use alloc::vec::Vec;
 use silica_protocols::ui::compositor::Anchor;
 use silica_protocols::ui::surface::Cursor;
@@ -8,11 +5,9 @@ use silica_ui::gamma::Rect;
 
 use crate::window::{PanelConfig, WindowState};
 
-/// Maximum disjoint damage rectangles tracked per output before coalescing to bounding union.
 pub const MAX_DAMAGE_RECTS: usize = 32;
 const DAMAGE_COLLAPSE_THRESHOLD: usize = 8;
 
-/// Cascade offset applied only when a newly centered window collides with an existing window origin.
 pub const CASCADE_STEP_PX: i32 = 28;
 
 #[inline]
@@ -23,9 +18,6 @@ const fn rects_touch_or_overlap(a: Rect, b: Rect) -> bool {
     a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
 }
 
-/// Bounded per-output damage tracker. Clamps every damage rect to output bounds, ignores empty
-/// rects, merges overlapping/adjacent rects, and collapses to bounding union once more than
-/// 8 disjoint rects accumulate so untrusted clients can never cause unbounded work or memory growth.
 #[derive(Clone, Debug, Default)]
 pub struct DamageTracker {
     bounds: Rect,
@@ -42,7 +34,6 @@ impl DamageTracker {
         self.mark_full();
     }
 
-    /// Output clamping bounds.
     #[inline]
     pub const fn bounds(&self) -> Rect {
         self.bounds
@@ -125,7 +116,6 @@ impl DamageTracker {
     }
 }
 
-/// Geometry of one physical display output in the compositor's unified desktop coordinate space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OutputGeometry {
     pub id: u32,
@@ -135,11 +125,9 @@ pub struct OutputGeometry {
     pub height: u32,
     pub refresh_mhz: u32,
     pub primary: bool,
-    /// Display scale factor in percent (`100` = 1x, `150` = 1.5x, `200` = 2x).
     pub scale_pct: u32,
 }
 
-/// Default HiDPI scale percentage from display mode resolution (`100`, `150`, or `200`).
 #[inline]
 pub const fn default_output_scale_pct(width: u32, height: u32) -> u32 {
     if width >= 3200 || height >= 1800 {
@@ -157,13 +145,11 @@ impl OutputGeometry {
         Rect::new(self.x, self.y, self.width, self.height)
     }
 
-    /// Bounding rectangle in virtual desktop coordinates.
     #[inline]
     pub const fn desktop_rect(self) -> Rect {
         self.rect()
     }
 
-    /// Effective clamped HiDPI scale percentage (`100..=400`).
     #[inline]
     pub const fn effective_scale_pct(self) -> u32 {
         let s = if self.scale_pct == 0 { default_output_scale_pct(self.width, self.height) } else { self.scale_pct };
@@ -177,7 +163,6 @@ impl OutputGeometry {
     }
 }
 
-/// Which edge or corner of a floating window is being hovered or resized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeEdge {
     N,
@@ -201,8 +186,6 @@ impl ResizeEdge {
     }
 }
 
-/// Compute the usable work area on `out`, shrinking by every anchored `Panel`'s exclusive zone
-/// (and legacy bottom dock reserve when no bottom `Panel` is registered).
 pub fn work_area_with_panels(out: OutputGeometry, panels: &[PanelConfig], legacy_bottom_reserve: u32) -> Rect {
     let mut left = out.x;
     let mut top = out.y;
@@ -232,7 +215,6 @@ pub fn work_area_with_panels(out: OutputGeometry, panels: &[PanelConfig], legacy
     Rect::new(left, top, w, h)
 }
 
-/// Compute anchored screen rectangle for a [`PanelConfig`] of requested `(width, height)` on `out`.
 pub fn panel_rect_on_output(out: OutputGeometry, cfg: PanelConfig, width: u32, height: u32) -> Rect {
     let w = width.clamp(1, out.width.max(1));
     let h = height.clamp(1, out.height.max(1));
@@ -245,8 +227,6 @@ pub fn panel_rect_on_output(out: OutputGeometry, cfg: PanelConfig, width: u32, h
     }
 }
 
-/// Compute popup screen rectangle anchored at `(anchor_x, anchor_y)` in `parent` local coordinates,
-/// clamped strictly inside `out`.
 pub fn popup_rect_on_output(out: OutputGeometry, parent: Rect, anchor_x: i32, anchor_y: i32, width: u32, height: u32) -> Rect {
     let w = width.clamp(1, out.width.max(1));
     let h = height.clamp(1, out.height.max(1));
@@ -259,13 +239,6 @@ pub fn popup_rect_on_output(out: OutputGeometry, parent: Rect, anchor_x: i32, an
     Rect::new(x, y, w, h)
 }
 
-/// Compute popup screen rectangle anchored to `(anchor_x, anchor_y, anchor_w, anchor_h)` in `parent`
-/// local coordinates with automatic screen-edge flip before clamping strictly inside `out`.
-///
-/// Places the popup below the anchor rect `(anchor_x, anchor_y + anchor_h)` by default. When that
-/// overflows the bottom edge of `out` and more room exists above the anchor, flips above
-/// `(anchor_y - height)`. Similarly, when overflowing the right edge with more room to the left,
-/// flips left-aligned to the anchor's right edge before clamping inside `out`.
 #[allow(clippy::too_many_arguments)]
 pub fn popup_rect_on_output_v2(
     out: OutputGeometry,
@@ -314,9 +287,6 @@ pub fn popup_rect_on_output_v2(
     Rect::new(x, y, w, h)
 }
 
-/// Center a new normal/dialog window on `work` (or restore `remembered` geometry if provided),
-/// cascading by `(CASCADE_STEP_PX, CASCADE_STEP_PX)` only when another visible window already
-/// shares that exact origin.
 pub fn place_centered_with_cascade(
     work: Rect,
     existing: &[WindowState],

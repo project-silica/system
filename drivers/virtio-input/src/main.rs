@@ -1,10 +1,3 @@
-//! The virtio input device driver (virtio 1.2, section 5.8).
-//!
-//! Provides `silica.input.Device` v3 for virtio keyboards, relative pointers
-//! (mice), absolute tablets/touchscreens, and composite HID devices. Linux
-//! evdev codes are translated once here into `silica_input::Event` 8-byte
-//! tagged records so nothing above the driver knows Linux's event numbers.
-//! Key repeats (`value >= 2`) and unknown event types are dropped.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -28,15 +21,9 @@ use virtio_input::keys;
 
 silica_rt::main!(main);
 
-/// The notification bit of the event queue's interrupt.
 const INTERRUPT: u64 = 2;
-/// The notification bit of the configuration interrupt, on an entry of its own.
 const CONFIG: u64 = 4;
-/// Event buffers kept with the device.
 const BUFFERS: u16 = 64;
-/// Event records kept while no client is connected: what is typed before the
-/// console has attached (at boot, typed by a test or a person who did not
-/// wait for the prompt) is given to it when it does.
 const EARLY: usize = 64;
 
 struct Probed {
@@ -86,7 +73,6 @@ fn probe_config(config: Mmio) -> Probed {
     if config.len() < 8 {
         return probed;
     }
-    // Device name (`VIRTIO_INPUT_CFG_ID_NAME`).
     config.write8(0, CFG_ID_NAME);
     config.write8(1, 0);
     let max_name = config.len().saturating_sub(8).min(probed.name.len());
@@ -99,7 +85,6 @@ fn probe_config(config: Mmio) -> Probed {
     }
     probed.name_len = name_len;
 
-    // Supported event bitmaps (`VIRTIO_INPUT_CFG_EV_BITS`).
     let mut bitmap = [0u8; 128];
     let mut caps = Capabilities::default();
 
@@ -149,23 +134,18 @@ const fn kind_label(kind: Kind) -> &'static str {
 
 struct InputDevice {
     queue: Queue,
-    /// One 8-byte event per buffer, written by the device.
     events: DmaMemory,
     kind: Kind,
     name: [u8; 64],
     name_len: usize,
     translator: Translator,
-    /// The client's ring and what to signal, once connected.
     client: Option<(Handle, Producer<8>, Handle)>,
-    /// Where the client's ring is mapped: let go of with the client.
     mapped: Option<mem::Lent>,
-    /// Events that came before any client, oldest first.
     early: [[u8; 8]; EARLY],
     early_len: usize,
     _interrupt: Interrupt,
     _config: Option<Interrupt>,
     transport: Transport,
-    /// The configuration interrupt shares the queue's.
     config_shared: bool,
 }
 
@@ -175,7 +155,6 @@ impl device::Server<Handle> for InputDevice {
     }
 
     fn connect(&mut self, ring: Handle, events: Handle) -> Result<ConnectReply, Error> {
-        // One client: another may take over only once it has gone.
         self.forget_gone_client();
         if self.client.is_some() {
             return Err(Error::InUse);
@@ -184,10 +163,8 @@ impl device::Server<Handle> for InputDevice {
             Ok(Some(s)) if s.ty == ObjectType::Frame && s.bits == 12 && s.rights.has(Rights(3)) => {}
             _ => return Err(Error::BadMemory),
         }
-        // Where lent memory goes: memory the client takes back reads as zeros.
         let mapped = mem::Lent::map(ring.cap(), 12, Rights(3)).map_err(|_| Error::BadMemory)?;
         let mut producer = Producer::new(mapped.region(), RING_RECORDS).ok_or(Error::BadMemory)?;
-        // What arrived before anyone listened goes first, in order.
         let mut added = false;
         for record in &self.early[..self.early_len] {
             added |= producer.push(record).is_ok();
@@ -207,10 +184,6 @@ impl InputDevice {
         core::str::from_utf8(&self.name[..self.name_len]).ok().filter(|s| !s.is_empty()).unwrap_or(kind_label(self.kind))
     }
 
-    /// Forget a client that has ended (or taken its ring back): its ring's
-    /// capability went with it, and what arrives until the next one connects
-    /// (a console or compositor restarting) waits in `early` instead of going
-    /// into memory nobody reads.
     fn forget_gone_client(&mut self) {
         if let Some((ring, _, _)) = &self.client
             && !matches!(sys::inspect_slot(slots::SPACE, ring.cap().0), Ok(Some(_)))
@@ -239,8 +212,6 @@ impl Events for InputDevice {
     }
 
     fn signals(&mut self, bits: u64) {
-        // A device that gave up asks to be reset: nothing it says now is
-        // believed, and with no request timeout here nothing else would see it.
         let shared = self.config_shared && bits & INTERRUPT != 0;
         if (bits & CONFIG != 0 || shared) && self.transport.needs_reset() {
             println!("ERROR: virtio-input: the device asks to be reset; giving up on it");
@@ -274,8 +245,6 @@ impl Events for InputDevice {
             let early_len = &mut self.early_len;
             self.translator.feed(ev_type, code, value, |ev: Event| {
                 let record = ev.encode();
-                // A client that does not keep up loses the newest events, and so
-                // do events arriving before there is one, past the first EARLY.
                 if let Some((_, ring, _)) = client {
                     added |= ring.push(&record).is_ok();
                 } else if *early_len < EARLY {
@@ -315,9 +284,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let config_vector = Transport::config_vector(&device, 1);
     let config_irq = if config_vector != 0 { Some(Interrupt::bind_to(&device, config_vector, signals.sender(CONFIG)?)?) } else { None };
     transport.config_interrupt(config_vector)?;
-    // Enable kernel watched interrupts only when the event queue owns a
-    // dedicated (non-shared) MSI-X vector; shared/legacy vectors keep normal
-    // interrupt delivery so config-change interrupts are never suppressed.
     if config_vector != 0 {
         let _ = queue.watch(&interrupt);
     }

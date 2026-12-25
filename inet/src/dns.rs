@@ -1,24 +1,10 @@
-//! DNS over UDP (RFC 1035) IPv4 `A` record query builder and response parser.
-//!
-//! Every parser operates on an untrusted byte slice with zero allocation and
-//! strict bounds/loop protection: compression pointers must point strictly
-//! backwards past the 12-byte header, pointer hops are bounded to
-//! [`MAX_POINTER_HOPS`], and total decompressed wire name length is capped at
-//! 255 bytes.
-
 use crate::{IpAddr, Ipv4, Ipv6, be16, be32};
 
-/// Standard DNS server UDP port.
 pub const PORT: u16 = 53;
-/// RFC 1035 fixed message header length in bytes.
 pub const HEADER: usize = 12;
-/// Maximum ASCII hostname length (encodes to at most 255 wire bytes).
 pub const MAX_NAME: usize = 253;
-/// Maximum single label length in bytes.
 pub const MAX_LABEL: usize = 63;
-/// Maximum IPv4 `A` records returned from a single DNS response.
 pub const MAX_ADDRS: usize = 8;
-/// Maximum DNS-over-UDP query size (RFC 1035 §2.3.4).
 pub const MAX_QUERY: usize = 512;
 
 pub const MAX_POINTER_HOPS: usize = 16;
@@ -35,7 +21,6 @@ pub const TYPE_OPT: u16 = 41;
 pub const TYPE_SVCB: u16 = 64;
 pub const TYPE_HTTPS: u16 = 65;
 const CLASS_IN: u16 = 1;
-/// Advertised EDNS0 UDP payload size (RFC 6891 / DNS Flag Day 2020 safe MTU).
 pub const EDNS_UDP_SIZE: u16 = 1232;
 
 const FLAG_QR: u16 = 0x8000;
@@ -45,25 +30,18 @@ const RCODE_MASK: u16 = 0x000F;
 const RCODE_NOERROR: u16 = 0;
 const RCODE_NXDOMAIN: u16 = 3;
 
-/// Why a DNS response was rejected or produced no addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResponseError {
-    /// Truncated packet, mismatched txid, invalid header flags, or malformed
-    /// wire names/records (including cyclic or out-of-bounds pointers).
     Malformed,
-    /// Domain does not exist (`NXDOMAIN`) or `NOERROR` with zero IPv4 `A` records.
     NotFound,
-    /// Server reported failure (`SERVFAIL`, `REFUSED`, or other non-zero RCODE).
     ServerFailure,
 }
 
-/// Decoded dual-stack (`A` and/or `AAAA`) records and minimum TTL from a DNS response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpResponse {
     pub addrs: [IpAddr; MAX_ADDRS],
     pub count: usize,
     pub ttl_s: u32,
-    /// `true` when the DNS server set `TC=1` (caller should retry over TCP port 53).
     pub truncated: bool,
 }
 
@@ -73,7 +51,6 @@ impl IpResponse {
     }
 }
 
-/// Decoded IPv4 `A` records and minimum TTL from a DNS response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Response {
     pub addrs: [Ipv4; MAX_ADDRS],
@@ -82,17 +59,11 @@ pub struct Response {
 }
 
 impl Response {
-    /// The resolved IPv4 addresses (1 to [`MAX_ADDRS`]).
     pub fn addrs(&self) -> &[Ipv4] {
         &self.addrs[..self.count]
     }
 }
 
-/// Strict RFC 1035 / RFC 1123 ASCII hostname validation.
-///
-/// Requires `1..=253` bytes, dot-separated labels of `1..=63` bytes composed
-/// only of `[A-Za-z0-9-]`, with no empty labels (`..`, leading/trailing `.`),
-/// no leading or trailing `-` in any label, and no control characters.
 pub fn validate_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_NAME {
@@ -112,16 +83,10 @@ pub fn validate_name(name: &str) -> bool {
     true
 }
 
-/// Build an RFC 1035 standard recursive IPv4 `A` query for `name` with `txid`.
-///
-/// Returns the encoded length on success, or `None` if `name` fails
-/// [`validate_name`] or `out` is too short.
 pub fn build_query(out: &mut [u8], txid: u16, name: &str) -> Option<usize> {
     build_query_type(out, txid, name, TYPE_A, false)
 }
 
-/// Build a DNS query of record type `qtype` (`TYPE_A` or `TYPE_AAAA`),
-/// optionally appending an EDNS0 OPT pseudo-record (`EDNS_UDP_SIZE = 1232`).
 pub fn build_query_type(out: &mut [u8], txid: u16, name: &str, qtype: u16, edns0: bool) -> Option<usize> {
     if !validate_name(name) {
         return None;
@@ -130,10 +95,10 @@ pub fn build_query_type(out: &mut [u8], txid: u16, name: &str, qtype: u16, edns0
     let total = HEADER + name.len() + 2 + 4 + opt_len;
     let buf = out.get_mut(..total)?;
     buf[0..2].copy_from_slice(&txid.to_be_bytes());
-    buf[2..4].copy_from_slice(&[0x01, 0x00]); // QR=0, OPCODE=0, RD=1
-    buf[4..6].copy_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    buf[2..4].copy_from_slice(&[0x01, 0x00]);
+    buf[4..6].copy_from_slice(&1u16.to_be_bytes());
     buf[6..10].fill(0);
-    buf[10..12].copy_from_slice(&(u16::from(edns0)).to_be_bytes()); // ARCOUNT=0 or 1
+    buf[10..12].copy_from_slice(&(u16::from(edns0)).to_be_bytes());
     let mut pos = HEADER;
     for label in name.as_bytes().split(|&b| b == b'.') {
         buf[pos] = label.len() as u8;
@@ -147,7 +112,6 @@ pub fn build_query_type(out: &mut [u8], txid: u16, name: &str, qtype: u16, edns0
     buf[pos + 2..pos + 4].copy_from_slice(&CLASS_IN.to_be_bytes());
     pos += 4;
     if edns0 {
-        // Root name (0), TYPE=OPT(41), CLASS=UDP payload size(1232), TTL=0, RDLEN=0.
         buf[pos] = 0;
         buf[pos + 1..pos + 3].copy_from_slice(&TYPE_OPT.to_be_bytes());
         buf[pos + 3..pos + 5].copy_from_slice(&EDNS_UDP_SIZE.to_be_bytes());
@@ -157,17 +121,6 @@ pub fn build_query_type(out: &mut [u8], txid: u16, name: &str, qtype: u16, edns0
     Some(pos)
 }
 
-/// Validate and skip an RFC 1035 domain name starting at `offset`, returning
-/// the byte offset immediately after the name in the main packet stream.
-///
-/// Enforces strict compression-loop protection:
-/// - Only standard labels (`0x00..=0x3F`) and compression pointers (`0xC0..=0xFF`)
-///   are accepted (reserved `0x40`/`0x80` label bits are rejected).
-/// - Compression pointers must target a prior byte at or after [`HEADER`]
-///   (`HEADER <= target < cur`), making self-pointers, forward pointers, and
-///   cycles structurally impossible.
-/// - Pointer hops are bounded to [`MAX_POINTER_HOPS`] (16).
-/// - Total decompressed wire length is bounded to [`MAX_WIRE_NAME`] (255).
 fn skip_name(pkt: &[u8], offset: usize) -> Option<usize> {
     let mut cur = offset;
     let mut after_first_ptr: Option<usize> = None;
@@ -199,8 +152,6 @@ fn skip_name(pkt: &[u8], offset: usize) -> Option<usize> {
             0xC0 => {
                 let lo = *pkt.get(cur + 1)?;
                 let target = (((len_byte & 0x3F) as usize) << 8) | (lo as usize);
-                // Strictly backward pointer past the 12-byte header: prevents
-                // self-loops, mutual cycles, forward jumps, and header reads.
                 if target < HEADER || target >= cur || target >= pkt.len() {
                     return None;
                 }
@@ -218,8 +169,6 @@ fn skip_name(pkt: &[u8], offset: usize) -> Option<usize> {
     }
 }
 
-/// Parse an untrusted DNS response packet for `expected_txid`, extracting up
-/// to [`MAX_ADDRS`] IPv4 `A` records and their minimum TTL.
 pub fn parse_response(pkt: &[u8], expected_txid: u16) -> Result<Response, ResponseError> {
     if pkt.len() < HEADER {
         return Err(ResponseError::Malformed);
@@ -267,7 +216,6 @@ pub fn parse_response(pkt: &[u8], expected_txid: u16) -> Result<Response, Respon
             if count < MAX_ADDRS {
                 addrs[count] = Ipv4([pkt[pos], pkt[pos + 1], pkt[pos + 2], pkt[pos + 3]]);
                 count += 1;
-                // RFC 2181 §8: TTL with MSB set is treated as 0.
                 let ttl = if raw_ttl & 0x8000_0000 != 0 { 0 } else { raw_ttl };
                 min_ttl = min_ttl.min(ttl);
             }
@@ -281,8 +229,6 @@ pub fn parse_response(pkt: &[u8], expected_txid: u16) -> Result<Response, Respon
     Ok(Response { addrs, count, ttl_s: min_ttl })
 }
 
-/// Parse an untrusted DNS response for `expected_txid`, extracting `A` and/or
-/// `AAAA` records (`want_v4`, `want_v6`), minimum TTL, and the `TC` truncation bit.
 pub fn parse_response_ip(pkt: &[u8], expected_txid: u16, want_v4: bool, want_v6: bool) -> Result<IpResponse, ResponseError> {
     if pkt.len() < HEADER {
         return Err(ResponseError::Malformed);
@@ -374,12 +320,6 @@ pub fn parse_response_ip(pkt: &[u8], expected_txid: u16, want_v4: bool, want_v6:
     Ok(IpResponse { addrs, count, ttl_s: if count == 0 { 0 } else { min_ttl }, truncated })
 }
 
-/// Parse an untrusted DNS response for `expected_txid` and arbitrary `want_qtype`
-/// (e.g. `HTTPS = 65`, `SVCB = 64`, `TXT = 16`, `SRV = 33`, `CNAME = 5`, `PTR = 12`).
-///
-/// Packs matching answer records into `out` as consecutive entries:
-/// `[rtype: u16 LE, rclass: u16 LE, ttl_s: u32 LE, rdlen: u16 LE, rdata[rdlen]]`.
-/// Returns `(bytes_written, count, min_ttl_s, truncated)`.
 pub fn parse_response_rr(
     pkt: &[u8],
     expected_txid: u16,
@@ -498,14 +438,12 @@ mod tests {
         assert!(validate_name("localhost"));
         assert!(validate_name("example.com"));
         assert!(validate_name("a-1.b-2.example.org"));
-        // Exact 63-char label and exact 253-char name.
         let l63 = "a".repeat(63);
         assert!(validate_name(&l63));
         let max_name = std::format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(61));
         assert_eq!(max_name.len(), 253);
         assert!(validate_name(&max_name));
 
-        // Invalid names.
         for bad in [
             "",
             ".",
@@ -554,19 +492,16 @@ mod tests {
 
     #[test]
     fn parse_cname_plus_chained_compression_a() {
-        // Question at offset 12: "\x03www\x07example\x03com\x00" (17 bytes, "example.com" at offset 16).
         let mut pkt = make_header(0x4242, 0x8180, 1, 2);
         push_question(&mut pkt, "www.example.com");
-        // Answer 1: CNAME pointing to 12, RDATA = "\x04real" + ptr(16) -> starts at `cname_rdata`.
         pkt.extend_from_slice(&0xC00Cu16.to_be_bytes());
-        pkt.extend_from_slice(&5u16.to_be_bytes()); // CNAME
+        pkt.extend_from_slice(&5u16.to_be_bytes());
         pkt.extend_from_slice(&CLASS_IN.to_be_bytes());
         pkt.extend_from_slice(&600u32.to_be_bytes());
-        pkt.extend_from_slice(&7u16.to_be_bytes()); // 1+4+2
+        pkt.extend_from_slice(&7u16.to_be_bytes());
         let cname_rdata = pkt.len() as u16;
         pkt.extend_from_slice(b"\x04real");
-        pkt.extend_from_slice(&0xC010u16.to_be_bytes()); // ptr -> offset 16 ("example.com")
-        // Answer 2: A record whose NAME points to `cname_rdata` (2-hop pointer chain!).
+        pkt.extend_from_slice(&0xC010u16.to_be_bytes());
         push_a_ptr(&mut pkt, cname_rdata, 45, [10, 0, 2, 99]);
 
         let resp = parse_response(&pkt, 0x4242).unwrap();
@@ -590,48 +525,38 @@ mod tests {
 
     #[test]
     fn rejects_cyclic_and_hostile_compression_pointers() {
-        // Self-pointer at offset 12 -> 0xC0 0x0C.
         let mut self_loop = make_header(0x1111, 0x8180, 1, 0);
         self_loop.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
         assert_eq!(parse_response(&self_loop, 0x1111), Err(ResponseError::Malformed));
 
-        // 2-node mutual cycle: offset 12 -> 14, offset 14 -> 12.
         let mut cycle = make_header(0x1111, 0x8180, 1, 0);
         cycle.extend_from_slice(&[0xC0, 0x0E, 0xC0, 0x0C, 0, 1, 0, 1]);
         assert_eq!(parse_response(&cycle, 0x1111), Err(ResponseError::Malformed));
 
-        // Pointer into header (offset 0).
         let mut hdr_ptr = make_header(0x1111, 0x8180, 1, 0);
         hdr_ptr.extend_from_slice(&[0xC0, 0x00, 0, 1, 0, 1]);
         assert_eq!(parse_response(&hdr_ptr, 0x1111), Err(ResponseError::Malformed));
 
-        // Pointer past packet end.
         let mut oob_ptr = make_header(0x1111, 0x8180, 1, 0);
         oob_ptr.extend_from_slice(&[0xC0, 0xFE, 0, 1, 0, 1]);
         assert_eq!(parse_response(&oob_ptr, 0x1111), Err(ResponseError::Malformed));
 
-        // Chain exceeding MAX_POINTER_HOPS (17 hops).
         let mut deep = make_header(0x1111, 0x8180, 0, 1);
-        deep.extend_from_slice(b"\x01a\x00"); // offset 12
+        deep.extend_from_slice(b"\x01a\x00");
         let mut prev = 12u16;
         for _ in 0..=MAX_POINTER_HOPS {
             let cur = deep.len() as u16;
             deep.extend_from_slice(&(0xC000u16 | prev).to_be_bytes());
             prev = cur;
         }
-        // Start answer name directly at offset 12? Instead put the answer name at the end pointing to `prev`.
-        // Build with 1 question that starts with the 17-hop chain:
         let mut deep2 = make_header(0x1111, 0x8180, 1, 1);
-        // Question 0 at 12: "\x01a\x00" + QTYPE + QCLASS
         deep2.extend_from_slice(b"\x01a\x00\x00\x01\x00\x01");
-        // Dummy CNAME records chaining pointers backward 17 times
         let mut target = 12u16;
         for _ in 0..MAX_POINTER_HOPS {
             let next = deep2.len() as u16;
             deep2.extend_from_slice(&(0xC000u16 | target).to_be_bytes());
             target = next;
         }
-        // Replace header to have qd=0, an=1 starting at offset 12? Even simpler: call skip_name directly!
         assert_eq!(skip_name(&deep, prev as usize), None, "17 pointer hops must be rejected");
     }
 
@@ -641,28 +566,21 @@ mod tests {
         push_question(&mut pkt, "a.b");
         push_a_ptr(&mut pkt, 12, 60, [1, 2, 3, 4]);
 
-        // Wrong txid.
         assert_eq!(parse_response(&pkt, 0x8888), Err(ResponseError::Malformed));
-        // QR=0 (query, not response).
         let mut qr0 = pkt.clone();
         qr0[2] &= !0x80;
         assert_eq!(parse_response(&qr0, 0x9999), Err(ResponseError::Malformed));
-        // Non-zero OPCODE.
         let mut op = pkt.clone();
         op[2] |= 0x08;
         assert_eq!(parse_response(&op, 0x9999), Err(ResponseError::Malformed));
-        // NXDOMAIN (RCODE 3).
         let mut nx = make_header(0x9999, 0x8183, 1, 0);
         push_question(&mut nx, "nope.invalid");
         assert_eq!(parse_response(&nx, 0x9999), Err(ResponseError::NotFound));
-        // SERVFAIL (RCODE 2) and REFUSED (RCODE 5).
         assert_eq!(parse_response(&make_header(0x9999, 0x8182, 0, 0), 0x9999), Err(ResponseError::ServerFailure));
         assert_eq!(parse_response(&make_header(0x9999, 0x8185, 0, 0), 0x9999), Err(ResponseError::ServerFailure));
-        // NOERROR with 0 A records.
         let mut empty = make_header(0x9999, 0x8180, 1, 0);
         push_question(&mut empty, "aaaa-only.example");
         assert_eq!(parse_response(&empty, 0x9999), Err(ResponseError::NotFound));
-        // Every prefix shorter than full packet is truncated -> Malformed.
         for cut in 0..pkt.len() {
             assert_eq!(parse_response(&pkt[..cut], 0x9999), Err(ResponseError::Malformed), "cut at {cut}");
         }
@@ -672,7 +590,6 @@ mod tests {
     fn parse_https_and_txt_rrsets() {
         let mut pkt = make_header(0x4242, 0x8180, 1, 2);
         push_question(&mut pkt, "example.com");
-        // RR 1: HTTPS (type 65), class IN, ttl 300, rdata [0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3']
         let https_rdata: &[u8] = &[0, 1, 0, 0, 1, 0, 3, 2, b'h', b'3'];
         pkt.extend_from_slice(&[0xC0, 12]);
         pkt.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
@@ -680,7 +597,6 @@ mod tests {
         pkt.extend_from_slice(&300u32.to_be_bytes());
         pkt.extend_from_slice(&(https_rdata.len() as u16).to_be_bytes());
         pkt.extend_from_slice(https_rdata);
-        // RR 2: TXT (type 16), class IN, ttl 120
         let txt_rdata: &[u8] = &[5, b'h', b'e', b'l', b'l', b'o'];
         pkt.extend_from_slice(&[0xC0, 12]);
         pkt.extend_from_slice(&TYPE_TXT.to_be_bytes());

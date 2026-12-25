@@ -1,5 +1,3 @@
-# Stable Rust, the same release in every repository (tools/init.sh checks it).
-# Miri and fuzzing alone use a nightly, which os/manifest.toml names.
 [toolchain]
 channel = "1.100.1"
 components = ["clippy", "rustfmt"]

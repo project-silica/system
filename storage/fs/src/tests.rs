@@ -1,6 +1,3 @@
-//! The engine against a device that records every write, loses power at
-//! any of them, and lies.
-
 extern crate std;
 
 use alloc::boxed::Box;
@@ -20,20 +17,14 @@ enum Event {
     Flush,
 }
 
-/// What the tests share with the device the volume is on.
 #[derive(Default)]
 struct Shared {
-    /// The device as it is when every write so far has landed.
     now: Vec<Rc<[u8; BLOCK]>>,
-    /// Everything done to it since `base`.
     events: Vec<Event>,
     base: Vec<Rc<[u8; BLOCK]>>,
-    /// Blocks read, and trips to the device for them.
     reads: u64,
     trips: u64,
-    /// Seals made (`crypt::nonces`) when each event happened.
     sealed: Vec<usize>,
-    /// Fail every write from this many events on.
     fail_at: Option<usize>,
 }
 
@@ -47,7 +38,6 @@ impl Ram {
         Ram(Rc::new(RefCell::new(Shared { base: now.clone(), now, ..Shared::default() })))
     }
 
-    /// A device holding `image`.
     fn of(image: Vec<Rc<[u8; BLOCK]>>) -> Ram {
         Ram(Rc::new(RefCell::new(Shared { base: image.clone(), now: image, ..Shared::default() })))
     }
@@ -60,16 +50,12 @@ impl Ram {
         self.0.borrow().events.len()
     }
 
-    /// (writes, flushes) since event `from`.
     fn io(&self, from: usize) -> (usize, usize) {
         let s = self.0.borrow();
         let writes = s.events[from..].iter().filter(|e| matches!(e, Event::Write(..))).count();
         (writes, s.events.len() - from - writes)
     }
 
-    /// The device after power was cut when `at` events had happened:
-    /// everything flushed is there; of the writes after the last flush,
-    /// those `keep` says (by their number since the flush).
     fn cut(&self, at: usize, keep: &mut dyn FnMut(usize) -> bool) -> Vec<Rc<[u8; BLOCK]>> {
         let s = self.0.borrow();
         let mut image = s.base.clone();
@@ -167,7 +153,6 @@ impl Rng {
     }
 }
 
-/// Everything in the volume: each path, and a file's bytes.
 type Model = BTreeMap<String, Option<Vec<u8>>>;
 
 fn contents(fs: &mut Fs<Ram>) -> Result<Model, Error> {
@@ -208,7 +193,6 @@ fn contents(fs: &mut Fs<Ram>) -> Result<Model, Error> {
     Ok(out)
 }
 
-/// Resolve a path of the model.
 fn resolve(fs: &mut Fs<Ram>, path: &str) -> u64 {
     path.split('/').filter(|c| !c.is_empty()).fold(ROOT, |dir, name| fs.lookup(dir, name).expect("a path of the model resolves").0)
 }
@@ -217,9 +201,6 @@ fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').expect("a model path has a slash")
 }
 
-/// A random walk over the operations, kept in step with a model. Returns
-/// the model as of each commit, with the number of device events when the
-/// commit was known to be durable.
 fn churn(fs: &mut Fs<Ram>, ram: &Ram, rng: &mut Rng, model: &mut Model, steps: usize, commits: &mut Vec<(usize, Model)>) -> bool {
     let mut now = 1;
     for _ in 0..steps {
@@ -332,14 +313,11 @@ fn churn(fs: &mut Fs<Ram>, ram: &Ram, rng: &mut Rng, model: &mut Model, steps: u
             _ => fs.checkpoint_now(),
         };
         if fs.usage().generation != generation {
-            // Whatever committed did so before the operation changed
-            // anything, or the operation was the commit.
             commits.push((ram.events(), before.clone()));
         }
         if r.is_err() {
             *model = before;
         }
-        // The device failed: the volume takes no more changes.
         if r == Err(Error::Io) {
             return true;
         }
@@ -366,7 +344,6 @@ fn what_is_written_is_read_and_survives_mounting() {
     assert_eq!(fs.read(docs, 0, &mut back), Err(Error::NotAFile));
     let stat = fs.stat(file).unwrap();
     assert_eq!((stat.kind, stat.size, stat.modified_ns), (Kind::File, 10_100, 7));
-    // Not synced: a mount of what is on the device does not have it.
     let mut old = mount(&Ram::of(ram.image())).unwrap();
     assert_eq!(old.lookup(ROOT, "docs"), Err(Error::NotFound));
     fs.sync().unwrap();
@@ -379,7 +356,6 @@ fn what_is_written_is_read_and_survives_mounting() {
         assert_eq!(back[100..10_100], data[..]);
         fs.audit(true).unwrap();
     }
-    // Truncating, and growing again: what was cut reads as zeros.
     fs.truncate(file, 150, 8).unwrap();
     fs.truncate(file, 9000, 9).unwrap();
     assert_eq!(fs.read(file, 0, &mut back), Ok(9000));
@@ -387,7 +363,6 @@ fn what_is_written_is_read_and_survives_mounting() {
     assert!(back[150..9000].iter().all(|b| *b == 0));
     fs.sync().unwrap();
     fs.audit(true).unwrap();
-    // An object that is gone is gone for whoever holds its number.
     fs.unlink(docs, "a.txt", 10).unwrap();
     assert_eq!(fs.stat(file), Err(Error::NotFound));
     assert_eq!(fs.read(file, 0, &mut back), Err(Error::NotFound));
@@ -410,7 +385,6 @@ fn names_cannot_reach_outside_a_directory() {
         assert_eq!(fs.rename(dir, name, ROOT, "x", 2), Err(Error::InvalidName), "{name:?}");
         assert_eq!(fs.rename(ROOT, "secret", dir, name, 2), Err(Error::InvalidName), "{name:?}");
     }
-    // A directory cannot be moved under itself.
     let inner = fs.create(dir, "inner", Kind::Directory, 3).unwrap();
     assert_eq!(fs.rename(ROOT, "jail", inner, "loop", 4), Err(Error::Invalid));
     assert_eq!(fs.rename(ROOT, "jail", dir, "loop", 4), Err(Error::Invalid));
@@ -423,16 +397,12 @@ fn a_sync_is_the_data_one_superblock_and_one_flush() {
     let file = fs.create(ROOT, "log", Kind::File, 1).unwrap();
     fs.write(file, 0, &[1; BLOCK], 1).unwrap();
     fs.sync().unwrap();
-    // Overwriting one block and syncing, as a database does, forever: the
-    // log holds each item once however often it changes.
     for round in 0..500u32 {
         let at = ram.events();
         fs.write(file, 0, &[round as u8; BLOCK], 2).unwrap();
         fs.sync().unwrap();
         assert_eq!(ram.io(at), (2, 1), "round {round}");
     }
-    // Appending: each sync adds an item to the log; now and then the log
-    // moves to a chain block (one more write), rarely a checkpoint.
     let at = ram.events();
     let mut worst = 0;
     let rounds = 2000;
@@ -455,10 +425,6 @@ fn a_sync_is_the_data_one_superblock_and_one_flush() {
     fs.audit(true).unwrap();
 }
 
-/// The oracle: cut the power at every write, with every write since the
-/// last flush landed, or none, or all but one, or a random half; mount;
-/// what is there is the volume as of the last commit, or the one under
-/// way. Then the volume works: it is written, synced, mounted and audited.
 fn power_cuts(seed: u64, blocks: u64, steps: usize) {
     let mut rng = Rng(seed);
     let (ram, mut fs) = format(blocks);
@@ -472,7 +438,6 @@ fn power_cuts(seed: u64, blocks: u64, steps: usize) {
     let events = ram.events();
     let first = commits[0].0;
     for at in first..=events {
-        // The last commit durable at the cut, and the one after it.
         let last = commits.iter().rposition(|(e, _)| *e <= at).expect("the format is a commit");
         let pending = at - ram.0.borrow().events[..at].iter().rposition(|e| matches!(e, Event::Flush)).map_or(0, |i| i + 1);
         let mut cuts: Vec<Vec<bool>> = vec![vec![true; pending]];
@@ -482,7 +447,6 @@ fn power_cuts(seed: u64, blocks: u64, steps: usize) {
                 let mut keep = vec![true; pending];
                 keep[lost] = false;
                 cuts.push(keep.clone());
-                // And only the last write landed, of those after `lost`.
                 keep.iter_mut().for_each(|k| *k = false);
                 keep[pending - 1 - lost] = true;
                 cuts.push(keep);
@@ -490,7 +454,6 @@ fn power_cuts(seed: u64, blocks: u64, steps: usize) {
             cuts.push((0..pending).map(|_| rng.below(2) == 0).collect());
         }
         for keep in cuts {
-            // Seals after the last event before the cut belong to writes that never happened.
             crate::crypt::nonces::branch(Some(if at == 0 { 0 } else { ram.0.borrow().sealed[at - 1] }));
             let cut = Ram::of(ram.cut(at, &mut |i| keep[i]));
             let mut fs = mount(&cut).unwrap_or_else(|e| panic!("seed {seed}: cut at {at} keeping {keep:?} does not mount: {e:?}"));
@@ -498,7 +461,6 @@ fn power_cuts(seed: u64, blocks: u64, steps: usize) {
             let ok = found == commits[last].1 || commits.get(last + 1).is_some_and(|(_, m)| found == *m);
             assert!(ok, "seed {seed}: cut at {at} keeping {keep:?} is neither commit {last} nor the next");
             fs.audit(true).unwrap_or_else(|e| panic!("seed {seed}: cut at {at} keeping {keep:?} fails its audit: {e:?}"));
-            // Only some: the oracle above is what each cut is for.
             if at % 7 == 0 {
                 let id = match fs.create(ROOT, "after", Kind::File, 9) {
                     Ok(id) => id,
@@ -537,11 +499,6 @@ fn power_cut_at_every_write_on_a_nearly_full_volume() {
 
 #[test]
 fn blocks_the_last_checkpoint_points_at_stay_until_the_next() {
-    // A small volume and many syncs: the search for a free block comes
-    // round to every block given back, again and again. A block of the
-    // checkpoint's tree given back when a log commit was durable (rather
-    // than the next checkpoint) would be written over here, and the mount
-    // that follows would find the tree it starts from broken.
     let (ram, mut fs) = format(120);
     let file = fs.create(ROOT, "f", Kind::File, 1).unwrap();
     fs.write(file, 0, &[0; 3 * BLOCK], 1).unwrap();
@@ -568,8 +525,6 @@ fn blocks_the_last_checkpoint_points_at_stay_until_the_next() {
     }
 }
 
-/// A volume with something of everything on it: directories, small and
-/// large files, a log in the superblock and in the chain.
 fn populated(blocks: u64) -> (Ram, Model, Model) {
     let (ram, mut fs) = format(blocks);
     let mut rng = Rng(0xC0FFEE);
@@ -579,8 +534,6 @@ fn populated(blocks: u64) -> (Ram, Model, Model) {
     fs.checkpoint_now().unwrap();
     churn(&mut fs, &ram, &mut rng, &mut model, 40, &mut commits);
     fs.sync().unwrap();
-    // One more commit, so the tests know the volume as of the last and
-    // as of the one before.
     let before = model.clone();
     let id = fs.create(ROOT, "last-commit", Kind::File, 5).unwrap();
     fs.write(id, 0, &[0x5a; 3 * BLOCK], 5).unwrap();
@@ -590,8 +543,6 @@ fn populated(blocks: u64) -> (Ram, Model, Model) {
     (ram, before, model)
 }
 
-/// Mount and read everything: `Ok` with what was read, or the error that
-/// stopped it.
 fn read_all(image: Vec<Rc<[u8; BLOCK]>>) -> Result<Model, Error> {
     let mut fs = mount(&Ram::of(image))?;
     let found = contents(&mut fs)?;
@@ -601,11 +552,6 @@ fn read_all(image: Vec<Rc<[u8; BLOCK]>>) -> Result<Model, Error> {
 
 #[test]
 fn a_changed_block_is_never_read_as_data() {
-    // The attack: someone with the device (and without the key; with a
-    // clear key, a failing device) changes a block. Every block in use is
-    // tried, with one bit changed and with all of it changed: what is read
-    // afterwards is what was written, or the commit before it, or an
-    // error. Never anything else.
     let (ram, before, model) = populated(400);
     let image = ram.image();
     assert_eq!(read_all(image.clone()), Ok(model.clone()));
@@ -627,8 +573,6 @@ fn a_changed_block_is_never_read_as_data() {
             changed[block] = Rc::new(bad);
             match read_all(changed) {
                 Ok(found) if found == model => {}
-                // The newest superblock is gone, or a block written with it:
-                // as after a cut of power, the commit before it stands.
                 Ok(found) if found == before => older += 1,
                 Ok(_) => panic!("block {block} changed and something else was read"),
                 Err(Error::Corrupt | Error::Locked) => refused += 1,
@@ -641,15 +585,11 @@ fn a_changed_block_is_never_read_as_data() {
 
 #[test]
 fn a_block_put_back_as_it_was_is_refused() {
-    // The attack a checksum beside the data does not see: a block replaced
-    // by an older version of itself, which is as well formed as the new.
     let (ram, mut fs) = format(300);
     let file = fs.create(ROOT, "balance", Kind::File, 1).unwrap();
     fs.write(file, 0, &[1; BLOCK], 1).unwrap();
     fs.checkpoint_now().unwrap();
     let old = ram.image();
-    // Rewritten until the search for a free block has come round, so the
-    // file's block lies where an older one of it did.
     let mut rounds = 0u32;
     let moved = loop {
         rounds += 1;
@@ -691,13 +631,10 @@ fn only_the_key_opens_a_volume() {
     assert!(matches!(open(Access::Kek(&[0x12; 32], [0; 12])), Err(Error::Locked)));
     let mut back = [0u8; 100];
     assert_eq!(open(Access::Kek(&kek, [0; 12])).unwrap().read(file, 0, &mut back), Ok(text.len()));
-    // Nothing of the file or its name is on the device in the clear.
     let hay: Vec<u8> = ram.image().iter().flat_map(|b| b.iter().copied()).collect();
     for needle in [&text[..], b"secret", &[0x77; 32]] {
         assert!(!hay.windows(needle.len()).any(|w| w == needle));
     }
-    // A second key (a recovery key beside the TPM's), then the first one
-    // revoked: it opens nothing any more, not even the superblock before.
     let recovery = [0x33; 32];
     fs.set_slot(1, Some(Access::Kek(&recovery, [2; 12]))).unwrap();
     assert!(open(Access::Kek(&kek, [0; 12])).is_ok());
@@ -706,7 +643,6 @@ fn only_the_key_opens_a_volume() {
     assert!(matches!(open(Access::Kek(&kek, [0; 12])), Err(Error::Locked)));
     assert_eq!(open(Access::Kek(&recovery, [0; 12])).unwrap().read(file, 0, &mut back), Ok(text.len()));
     assert_eq!(&back[..text.len()], text);
-    // The last slot cannot be emptied: nobody could open the volume.
     assert_eq!(fs.set_slot(1, None), Err(Error::Invalid));
 }
 
@@ -715,7 +651,6 @@ fn a_full_volume_says_so_and_keeps_working() {
     let (ram, mut fs) = format(1024);
     let mut files = Vec::new();
     let mut written = 0u64;
-    // Fill it: files, and blocks in them, until there is no room.
     'fill: for n in 0..10_000 {
         let id = match fs.create(ROOT, &format!("f{n}"), Kind::File, 1) {
             Ok(id) => id,
@@ -738,7 +673,6 @@ fn a_full_volume_says_so_and_keeps_working() {
         }
     }
     assert!(written > 900, "only {written} of 1020 blocks could be filled");
-    // Whatever still fits, until nothing does.
     let mut more = 0;
     while fs.create(ROOT, &format!("d{more}"), Kind::Directory, 2) != Err(Error::NoSpace) {
         more += 1;
@@ -747,7 +681,6 @@ fn a_full_volume_says_so_and_keeps_working() {
     assert_eq!(fs.write(files[0].1, 0, &[0; BLOCK], 2), Err(Error::NoSpace));
     fs.sync().unwrap();
     fs.audit(true).unwrap();
-    // Everything that was accepted is there, after a mount too.
     let mut seen = mount(&Ram::of(ram.image())).unwrap();
     for (n, id, blocks) in &files {
         let mut back = vec![0u8; 13 * BLOCK];
@@ -755,7 +688,6 @@ fn a_full_volume_says_so_and_keeps_working() {
         assert!(back[..*blocks as usize * BLOCK].iter().all(|b| *b == *n as u8));
     }
     seen.audit(true).unwrap();
-    // A full volume can still be emptied, and what is freed can be used.
     for d in 0..more {
         fs.unlink(ROOT, &format!("d{d}"), 3).unwrap();
     }
@@ -770,7 +702,6 @@ fn a_full_volume_says_so_and_keeps_working() {
     fs.sync().unwrap();
     let audit = fs.audit(true).unwrap();
     assert_eq!((audit.files, audit.data_blocks), (1, written - 8));
-    // Filling and emptying leaks nothing: all but the tree is free again.
     fs.unlink(ROOT, "big", 5).unwrap();
     fs.checkpoint_now().unwrap();
     let usage = fs.usage();
@@ -808,7 +739,6 @@ fn large_directories_and_files() {
     }
     assert_eq!(seen.len() as u64, count);
     assert!(pages > 20);
-    // A file of 40 MB with a hole, read back whole.
     let file = fs.create(ROOT, "big", Kind::File, 1).unwrap();
     let chunk: Vec<u8> = (0..1 << 20).map(|i| (i % 251) as u8).collect();
     for mb in (0..40u64).filter(|mb| *mb != 17) {
@@ -824,7 +754,6 @@ fn large_directories_and_files() {
     let audit = fs.audit(false).unwrap();
     assert_eq!(audit.data_blocks, 39 * 256);
     assert!(audit.tree_blocks > 200, "a tree of several levels");
-    // Removing every other entry, then all: the tree gives its blocks back.
     for n in (0..count).step_by(2) {
         fs.unlink(dir, &format!("entry-{n:05}"), 3).unwrap();
     }
@@ -850,8 +779,6 @@ impl<T> Pipe for T {}
 
 #[test]
 fn a_device_that_fails_loses_nothing_committed() {
-    // Fail the device at every point of a run; the volume stops writing
-    // (every later change is refused) and the device mounts as a commit.
     let (probe, _, model) = populated(300);
     let events = probe.events();
     drop(model);
@@ -873,8 +800,6 @@ fn a_device_that_fails_loses_nothing_committed() {
     }
 }
 
-/// Not a test: what the engine costs on this machine, device excluded.
-/// `cargo test -p silica-fs --release -- --ignored --nocapture cost`
 #[test]
 #[ignore]
 fn cost() {
@@ -942,9 +867,6 @@ fn cost() {
     fs.sync().unwrap();
 }
 
-/// What the fuzz targets do with an input, here so that what a fuzzer
-/// found stays found: every input of the committed corpus runs as a test,
-/// sealed (the fuzzer runs them unsealed).
 #[allow(dead_code)]
 #[path = "../fuzz/fuzz_targets/common.rs"]
 mod fuzzed;
@@ -964,16 +886,11 @@ fn the_fuzz_corpus_still_passes() {
     }
 }
 
-/// A volume of version 2 (whose names are placed by BLAKE2s) mounts, finds
-/// every name it has, takes new ones and stays version 2; a new volume is
-/// version 3.
 #[test]
 fn a_version_2_volume_is_mounted_as_it_is() {
     let version = |ram: &Ram| -> Vec<u32> { ram.image()[..2].iter().map(|b| u32::from_le_bytes([b[8], b[9], b[10], b[11]])).collect() };
     let (ram, mut fs) = format(512);
     assert_eq!(version(&ram), [crate::sb::VERSION; 2]);
-    // As the engine before version 3 wrote it: names placed by BLAKE2s,
-    // and both superblocks saying 2.
     fs.write_as_version(2);
     let names: Vec<String> = (0..200).map(|i| format!("f{i}")).collect();
     let dir = fs.create(ROOT, "d", Kind::Directory, 1).unwrap();
@@ -1008,7 +925,6 @@ fn a_version_2_volume_is_mounted_as_it_is() {
 fn extent_runs_coalesce_split_and_truncate() {
     let (ram, mut fs) = format(2048);
     let f = fs.create(ROOT, "big", Kind::File, 1).unwrap();
-    // Write 100 contiguous blocks (400 KiB) in one transaction -> coalesced into 2 runs (60 + 40).
     let mut expected = vec![0u8; 100 * BLOCK];
     for b in 0..100usize {
         expected[b * BLOCK..(b + 1) * BLOCK].fill((b as u8).wrapping_mul(7).wrapping_add(1));
@@ -1017,24 +933,20 @@ fn extent_runs_coalesce_split_and_truncate() {
     fs.checkpoint_now().unwrap();
     let a = fs.audit(true).unwrap();
     assert_eq!(a.data_blocks, 100);
-    // 100 blocks as single-block items required 2+ leaves; coalesced into 2 runs fits in 1 leaf.
     assert_eq!(a.tree_blocks, 1, "100 contiguous blocks should fit in one leaf via extent runs");
 
-    // Overwrite 1 block in the middle of the first 60-block run (splits into [0..10), [10..11), [11..60)).
     let mid = [0xEEu8; BLOCK];
     expected[10 * BLOCK..11 * BLOCK].copy_from_slice(&mid);
     fs.write(f, (10 * BLOCK) as u64, &mid, 3).unwrap();
     fs.sync().unwrap();
     fs.audit(true).unwrap();
 
-    // Multi-block overwrite spanning across the split boundary (blocks 8..15).
     let span = vec![0x5Au8; 7 * BLOCK];
     expected[8 * BLOCK..15 * BLOCK].copy_from_slice(&span);
     fs.write(f, (8 * BLOCK) as u64, &span, 4).unwrap();
     fs.sync().unwrap();
     fs.audit(true).unwrap();
 
-    // Remount from disk (replaying log) and verify every byte.
     drop(fs);
     let mut fs = mount(&ram).unwrap();
     fs.audit(true).unwrap();
@@ -1042,7 +954,6 @@ fn extent_runs_coalesce_split_and_truncate() {
     assert_eq!(fs.read(f, 0, &mut got).unwrap(), expected.len());
     assert_eq!(got, expected);
 
-    // Truncate in the middle of the second run (to 25 blocks + 123 bytes).
     let new_len = 25 * BLOCK + 123;
     fs.truncate(f, new_len as u64, 5).unwrap();
     fs.sync().unwrap();
@@ -1055,7 +966,6 @@ fn extent_runs_coalesce_split_and_truncate() {
     assert_eq!(fs.read(f, 0, &mut got2).unwrap(), new_len);
     assert_eq!(got2, expected[..new_len]);
 
-    // Grow back by 1 block and confirm tail of block 25 was zeroed.
     fs.truncate(f, (26 * BLOCK) as u64, 6).unwrap();
     let mut tail = vec![0xFFu8; BLOCK - 123];
     assert_eq!(fs.read(f, new_len as u64, &mut tail).unwrap(), BLOCK - 123);
@@ -1064,9 +974,6 @@ fn extent_runs_coalesce_split_and_truncate() {
     fs.audit(true).unwrap();
 }
 
-/// Deterministic Simulation Test (DST): 32 reproducible 64-bit seeds driving
-/// randomized create/write/truncate/rename/unlink/sync/crash-cut/remount
-/// sequences against an in-memory reference model oracle.
 #[test]
 fn dst_seeded_random_ops_and_crash_cuts() {
     use std::collections::BTreeMap;
@@ -1093,7 +1000,6 @@ fn dst_seeded_random_ops_and_crash_cuts() {
             let name = names[rng.below(names.len() as u64) as usize];
             match rng.below(6) {
                 0 => {
-                    // Create or write to file.
                     let id = match fs.lookup(ROOT, name) {
                         Ok((id, Kind::File)) => id,
                         Err(Error::NotFound) => {
@@ -1117,7 +1023,6 @@ fn dst_seeded_random_ops_and_crash_cuts() {
                     }
                 }
                 1 => {
-                    // Truncate existing file.
                     if let Ok((id, Kind::File)) = fs.lookup(ROOT, name) {
                         let new_len = rng.below(2 * BLOCK as u64);
                         if fs.truncate(id, new_len, step).is_ok() {
@@ -1126,7 +1031,6 @@ fn dst_seeded_random_ops_and_crash_cuts() {
                     }
                 }
                 2 => {
-                    // Rename file.
                     let dst = names[rng.below(names.len() as u64) as usize];
                     if name != dst
                         && fs.rename(ROOT, name, ROOT, dst, step).is_ok()
@@ -1136,18 +1040,15 @@ fn dst_seeded_random_ops_and_crash_cuts() {
                     }
                 }
                 3 => {
-                    // Unlink file.
                     if fs.unlink(ROOT, name, step).is_ok() {
                         live.remove(name);
                     }
                 }
                 4 => {
-                    // Sync: live state becomes durable.
                     fs.sync().unwrap();
                     committed = live.clone();
                 }
                 _ => {
-                    // Simulated abrupt power-cut: drop uncommitted state, remount, verify oracle!
                     drop(fs);
                     fs = mount(&ram).unwrap();
                     fs.audit(true).unwrap();
@@ -1175,12 +1076,10 @@ fn trim_clean_sheds_clean_pages_and_preserves_dirty_data() {
     fs.write(committed_id, 0, &committed_data, 2).unwrap();
     fs.sync().unwrap();
 
-    // Populate clean page cache by reading back.
     let mut readback = vec![0u8; committed_data.len()];
     assert_eq!(fs.read(committed_id, 0, &mut readback).unwrap(), committed_data.len());
     assert_eq!(readback, committed_data);
 
-    // Also create uncommitted dirty pages.
     let dirty_id = fs.create(ROOT, "dirty", Kind::File, 3).unwrap();
     let dirty_data = vec![0x5Au8; BLOCK * 3];
     fs.write(dirty_id, 0, &dirty_data, 4).unwrap();
@@ -1189,14 +1088,12 @@ fn trim_clean_sheds_clean_pages_and_preserves_dirty_data() {
     assert!(clean_before >= 8, "expected >=8 clean cached pages, got {clean_before}");
     assert_eq!(dirty_before, 3);
 
-    // Simulate Pressure::Critical: shed all clean blocks while preserving dirty ones.
     fs.trim_clean(0);
     let (clean_after, dirty_after, nodes_after) = fs.cached_counts();
     assert_eq!(clean_after, 0, "trim_clean(0) must evict all clean cached pages");
     assert_eq!(dirty_after, 3, "trim_clean(0) must never drop dirty pages");
     assert_eq!(nodes_after, 0, "trim_clean(0) must evict all clean cached tree nodes");
 
-    // Both committed and dirty files read back identically.
     readback.fill(0);
     assert_eq!(fs.read(committed_id, 0, &mut readback).unwrap(), committed_data.len());
     assert_eq!(readback, committed_data);
@@ -1207,16 +1104,12 @@ fn trim_clean_sheds_clean_pages_and_preserves_dirty_data() {
     fs.audit(true).unwrap();
 }
 
-/// Files of 1000 blocks: read from one end to the other, in one call or in
-/// small ones, they take few trips to the device; read here and there, no
-/// block nobody asked for. One bad block fails who reads it and nobody else.
 #[test]
 fn what_is_read_through_is_as_read_and_not_kept() {
     let cfg = Config { nodes: 256, pages: 64, dirty_pages: 32, dirty_nodes: 256 };
     let (ram, mut fs) = format(8192);
     let f = fs.create(ROOT, "f", Kind::File, 1).unwrap();
     let data: Vec<u8> = (0..500 * BLOCK + 77).map(|i| (i / 5 + i / BLOCK) as u8).collect();
-    // A hole of ten blocks at 200, and one block at 300 changed in memory.
     let mut want = data.clone();
     want[200 * BLOCK..210 * BLOCK].fill(0);
     fs.write(f, 0, &data[..200 * BLOCK], 1).unwrap();
@@ -1252,7 +1145,6 @@ fn a_file_is_read_in_runs() {
     let data: Vec<u8> = (0..BLOCKS * BLOCK).map(|i| (i / 7 + i / BLOCK) as u8).collect();
     let f = fs.create(ROOT, "f", Kind::File, 1).unwrap();
     fs.write(f, 0, &data, 1).unwrap();
-    // Every tenth again, so that the file lies in many pieces.
     let g = fs.create(ROOT, "g", Kind::File, 1).unwrap();
     fs.write(g, 0, &data, 1).unwrap();
     fs.sync().unwrap();
@@ -1263,7 +1155,6 @@ fn a_file_is_read_in_runs() {
     drop(fs);
     let read = |id: u64, order: &mut dyn Iterator<Item = (usize, usize)>| {
         let mut fs = Fs::mount(ram.clone(), Access::Clear, cfg).unwrap();
-        // The tree's own nodes are read by then.
         let mut last = [0];
         fs.read(id, (BLOCKS * BLOCK - 1) as u64, &mut last).unwrap();
         let before = {
@@ -1285,12 +1176,10 @@ fn a_file_is_read_in_runs() {
             let small = read(id, &mut (0..data.len()).step_by(size).map(|at| (at, size.min(data.len() - at))));
             assert!(small.0 <= BLOCKS as u64 + 40 && small.1 <= 48, "{size} at a time: {small:?}");
         }
-        // Backwards, two apart: nothing asked for beyond each.
         let apart = read(id, &mut (0..BLOCKS / 3).rev().map(|i| (3 * i * BLOCK, BLOCK)));
         assert!(apart.0 <= BLOCKS as u64 / 3 + 40, "here and there: {apart:?}");
     }
 
-    // One block of `f` damaged on the device: found by what it holds.
     let mut fs = Fs::mount(ram.clone(), Access::Clear, cfg).unwrap();
     let count = |ram: &Ram| ram.0.borrow().reads;
     let from = count(&ram);

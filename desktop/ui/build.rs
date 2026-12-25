@@ -1,5 +1,3 @@
-//! Prepare the project-silica profile artwork once on the build host. Neither
-//! the compositor's first frame nor About needs a PNG decoder or a heap copy.
 use std::{env, fs, path::PathBuf};
 
 fn main() {
@@ -18,7 +16,6 @@ fn main() {
                     for (channel, value) in sum.iter_mut().zip([r, g, b]) {
                         *channel += u32::from(value);
                     }
-                    // Sample the rounded tile mask at the original resolution.
                     let dx = 100usize.saturating_sub(i.min(459 - i));
                     let dy = 100usize.saturating_sub(j.min(459 - j));
                     covered += u32::from(dx * dx + dy * dy <= 100 * 100);

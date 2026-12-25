@@ -1,8 +1,3 @@
-//! DHCPv6 client wire format (RFC 8415): Solicit, Advertise, Request, Reply,
-//! and Information-Request (stateless DNS discovery).
-//!
-//! Zero-allocation, `#![deny(unsafe_code)]`, strictly bounds-checked.
-
 use crate::icmpv6::MAX_RA_DNS;
 use crate::{Ipv6, Mac, Malformed, be16, be32};
 
@@ -25,7 +20,6 @@ pub const OPT_DNS_SERVERS: u16 = 23;
 
 pub const MAX_DUID: usize = 32;
 
-/// Build a 10-byte DUID-LL (`type = 3`, `hw = Ethernet(1)`, `mac`).
 pub fn duid_ll(mac: Mac) -> [u8; 10] {
     [0, 3, 0, 1, mac.0[0], mac.0[1], mac.0[2], mac.0[3], mac.0[4], mac.0[5]]
 }
@@ -51,7 +45,6 @@ fn put_opt(buf: &mut [u8], pos: &mut usize, code: u16, data: &[u8]) -> Option<()
     Some(())
 }
 
-/// Build a DHCPv6 Solicit or Information-Request message.
 pub fn build_solicit(out: &mut [u8], msg_type: u8, xid: [u8; 3], mac: Mac, iaid: u32) -> Option<usize> {
     if out.len() < 4 {
         return None;
@@ -71,7 +64,6 @@ pub fn build_solicit(out: &mut [u8], msg_type: u8, xid: [u8; 3], mac: Mac, iaid:
     Some(pos)
 }
 
-/// Build a DHCPv6 Request echoing the server DUID and offered IA_NA address.
 pub fn build_request(out: &mut [u8], xid: [u8; 3], mac: Mac, server_duid: &[u8], iaid: u32, addr: Ipv6) -> Option<usize> {
     if out.len() < 4 {
         return None;
@@ -84,7 +76,6 @@ pub fn build_request(out: &mut [u8], xid: [u8; 3], mac: Mac, server_duid: &[u8],
     put_opt(out, &mut pos, OPT_SERVERID, server_duid)?;
     put_opt(out, &mut pos, OPT_ELAPSED_TIME, &[0, 0])?;
     put_opt(out, &mut pos, OPT_ORO, &OPT_DNS_SERVERS.to_be_bytes())?;
-    // IA_NA (12 B) + IAADDR sub-option (4 B hdr + 24 B body = 28 B) = 40 B.
     let mut ia = [0u8; 40];
     ia[0..4].copy_from_slice(&iaid.to_be_bytes());
     ia[12..14].copy_from_slice(&OPT_IAADDR.to_be_bytes());
@@ -94,7 +85,6 @@ pub fn build_request(out: &mut [u8], xid: [u8; 3], mac: Mac, server_duid: &[u8],
     Some(pos)
 }
 
-/// Parse an untrusted DHCPv6 Advertise or Reply message.
 pub fn parse_reply(pkt: &[u8], expected_xid: [u8; 3], expected_mac: Mac) -> Result<Reply, Malformed> {
     if pkt.len() < 4 {
         return Err(Malformed::Truncated);
@@ -200,7 +190,6 @@ mod tests {
         assert_eq!(buf[0], MSG_SOLICIT);
         assert!(n > 20);
 
-        // Build a synthetic Reply with CLIENTID, SERVERID, IA_NA(IAADDR), DNS_SERVERS.
         let mut rep = [0u8; 256];
         rep[0] = MSG_REPLY;
         rep[1..4].copy_from_slice(&xid);

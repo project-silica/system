@@ -11,9 +11,7 @@ bench = false
 
 [features]
 default = ["rt"]
-# Programs on the native runtime: `AppWindow`, `Grants`, `entry!`, `Surface<Rt>`.
 rt = ["dep:silica-rt"]
-# Rust `std` programs on Silica's libc: `Surface<Native>`.
 native = ["dep:silica-native", "silica-ui/std"]
 
 [dependencies]

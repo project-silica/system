@@ -1,25 +1,3 @@
-//! Checks the filesystem service (`silica.fs.Directory`, `silica.fs.File`)
-//! on the machine's data volume, over two boots of one image and one disk.
-//!
-//! The first boot (the volume has no `fscheck` directory) checks what a
-//! client relies on and what an attacker tries (`TEST fs.<name> PASS` for
-//! each), leaves files for the second, and then writes records to a file,
-//! one commit each, saying `fscheck: committed <k>` after each `sync`
-//! returned; in between it has the service restarted under its writes.
-//! The machine is cut off at some record (the test's harness ends the
-//! emulator: power lost). The second boot finds the directory: the files
-//! are as they were left, every record said committed is there, the volume
-//! fills to a clean `no_space` and empties again.
-//!
-//! The recovery key (the harness's `boot_secret`):
-//! `fscheck.recovery=make` leaves a file, has a recovery key made twice
-//! and prints both; `fscheck.recover=<key>` (with `fscheck.old=<key>`), on
-//! a machine whose secret does not open the volume, finds no volume, is
-//! refused with a wrong key, a short one, the key made first, and without
-//! `admin`, opens the volume with the key, and finds the file.
-//!
-//! Grants: 0 the volume's root with every scope, 1 the root to read only,
-//! 2 the service manager (to restart `fsd`).
 #![no_std]
 #![no_main]
 
@@ -39,7 +17,6 @@ use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// A client and the capability it calls through, to lend on.
 struct Held<C> {
     client: C,
     cap: Cap,
@@ -76,11 +53,9 @@ const SECOND: u64 = 1_000_000_000;
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const ALL: u32 = 0x1f;
-/// The frame file data moves in: 2 MiB.
 const FRAME_BITS: u8 = 21;
 const FRAME: usize = 1 << FRAME_BITS;
 const RECORD: usize = 4096;
-/// The longest the service may take to answer after it was restarted.
 const RECOVERY_NS: u64 = 250_000_000;
 
 fn grant(n: u64) -> Cap {
@@ -95,7 +70,6 @@ fn pass(name: &str) {
     println!("TEST fs.{name} PASS");
 }
 
-/// A capability of this program's, lent: a copy that what receives it keeps.
 fn lend(cap: Cap, rights: Rights) -> Result<Handle, String> {
     let slot = free_slot().ok_or("no free slot")?;
     if let Err(e) = sys::cap_derive(slots::SPACE, slot, cap, rights, 0) {
@@ -113,12 +87,10 @@ fn as_file(h: Handle) -> File {
     Held { client: file::Client::from(Channel::new(h.cap())), cap: h.cap(), _own: Some(h) }
 }
 
-/// What byte `at` of a file written with `seed` holds.
 fn word(seed: u64, n: u64) -> u64 {
     (n ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17) ^ seed
 }
 
-/// The frame, and a file's data through it.
 struct Mover {
     memory: Memory,
 }
@@ -148,7 +120,6 @@ impl Mover {
         true
     }
 
-    /// Write `bytes` of the pattern `seed` at `offset` (a multiple of 8).
     fn write(&self, f: &mut File, seed: u64, offset: u64, bytes: usize) -> Result<(), CallError<FileError>> {
         let mut done = 0;
         while done < bytes {
@@ -168,7 +139,6 @@ impl Mover {
         Ok(())
     }
 
-    /// Whether `bytes` at `offset` are the pattern `seed`.
     fn check(&self, f: &mut File, seed: u64, offset: u64, bytes: usize) -> Result<bool, String> {
         let mut done = 0;
         while done < bytes {
@@ -194,11 +164,9 @@ impl Mover {
     }
 }
 
-/// A piece of a file in a frame of the service's.
 struct Piece {
     from: u64,
     bits: u8,
-    /// Which frame it is.
     object: u64,
     frame: Handle,
 }
@@ -217,8 +185,6 @@ impl Piece {
         matches!(sys::inspect_slot(slots::SPACE, self.frame.cap().0), Ok(Some(_)))
     }
 
-    /// Whether it holds the pattern `seed`, up to the file's end at `size`,
-    /// and zeros after that.
     fn holds(&self, seed: u64, size: u64) -> Result<bool, String> {
         let lent = Lent::map(self.frame.cap(), self.bits, Rights::READ).map_err(|e| format!("mapping a file's frame: {e:?}"))?;
         let mut page = [0u8; 4096];
@@ -235,7 +201,6 @@ impl Piece {
     }
 }
 
-/// Every name in a directory, a page at a time.
 fn names(d: &mut Dir) -> Result<Vec<String>, String> {
     let mut all = Vec::new();
     let mut cursor = 0;
@@ -270,7 +235,6 @@ fn expect<T>(what: &str, r: Result<T, CallError<DirError>>, want: DirError) -> R
     }
 }
 
-/// Wait for the volume: the root is watched, so its arrival is heard.
 fn volume(root: &mut Dir) -> Result<(), String> {
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     let deadline = now() + 30 * SECOND;
@@ -307,7 +271,6 @@ fn files(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     expect("removing a directory that has entries", root.unlink("t"), DirError::NotEmpty)?;
     pass("files");
 
-    // 3 MiB and 8 bytes through a lent frame, in the service's pieces.
     let mut big = as_file(t.create_file("big").map_err(|e| format!("create_file: {e:?}"))?.file);
     let size = 3 * FRAME / 2 + 8;
     mover.write(&mut big, 7, 0, size).map_err(|e| format!("write_frame: {e:?}"))?;
@@ -324,7 +287,6 @@ fn files(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     t.unlink("big").map_err(|e| format!("unlink: {e:?}"))?;
     pass("frames");
 
-    // A directory too large for one message, listed whole and once.
     let mut many = as_dir(t.create_dir("many").map_err(|e| format!("create_dir: {e:?}"))?.dir);
     for n in 0..500 {
         many.create_file(&format!("file-with-a-name-of-some-length-{n:04}")).map_err(|e| format!("create_file {n}: {e:?}"))?;
@@ -344,7 +306,6 @@ fn files(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     }
     pass("listing");
 
-    // Renaming: over a file, to another directory, and not into itself.
     let mut a = as_dir(t.create_dir("a").map_err(|e| format!("create_dir: {e:?}"))?.dir);
     let mut b = as_dir(a.create_dir("b").map_err(|e| format!("create_dir: {e:?}"))?.dir);
     let mut one = as_file(t.create_file("one").map_err(|e| format!("create_file: {e:?}"))?.file);
@@ -383,7 +344,6 @@ fn files(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     trash.unlink("moved").map_err(|e| format!("Trash cleanup: {e:?}"))?;
     t.unlink("Trash").map_err(|e| format!("Trash cleanup: {e:?}"))?;
     println!("fscheck: native Terminal home commands verified");
-    // The capability made before the renames is the file's still.
     if one.read(0, 8).map_err(|e| format!("read through a capability from before the renames: {e:?}"))?.data != b"one" {
         return Err(String::from("a capability to a file names another after its renames"));
     }
@@ -393,12 +353,9 @@ fn files(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     Ok(())
 }
 
-/// What a program that holds a capability tries, to reach what it was not
-/// given.
 fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     let mut t = as_dir(root.open_dir("t", ALL).map_err(|e| format!("open_dir: {e:?}"))?.dir);
     let mut inner = as_dir(t.open_dir("a", ALL).map_err(|e| format!("open_dir: {e:?}"))?.dir);
-    // Names: one component of a directory, nothing that leads out of it.
     let long = "x".repeat(256);
     for name in ["..", ".", "", "a/b", "../t", "/", "a\0b", "t/..", long.as_str()] {
         let what = format!("the name {:?}", &name[..name.len().min(12)]);
@@ -413,8 +370,6 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     }
     pass("names_confined");
 
-    // Scopes: a capability does what it says and no more, and nothing
-    // made from it does more.
     let mut reader = dir_at(grant(1));
     reader.stat().map_err(|e| format!("the root, to read: {e:?}"))?;
     denied("create_file with read", reader.create_file("x"))?;
@@ -438,14 +393,12 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     denied("create_file after restrict to read", narrowed.create_file("x"))?;
     let mut ro = as_file(t.open_file("small", READ).map_err(|e| format!("open_file: {e:?}"))?.file);
     denied("write to a file opened to read", ro.write(0, b"x"))?;
-    // A file's capability does not speak the directory's protocol.
     let mut confused = dir_at(ro.cap());
     if confused.create_file("x").is_ok() || confused.open_dir("t", ALL).is_ok() || confused.unlink("small").is_ok() {
         return Err(String::from("a file's capability was served as a directory"));
     }
     pass("scopes");
 
-    // rename_to: only into a directory of this service the caller may add to.
     let to = lend(reader.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0))?;
     expect("moving into a directory held to read", t.rename_to("small", to, "stolen"), DirError::Invalid)?;
     let to = lend(ro.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0))?;
@@ -454,20 +407,17 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     expect("moving into another service's endpoint", t.rename_to("small", to, "x"), DirError::Invalid)?;
     let own = Object::new(ObjectType::Endpoint, 0).map_err(|_| "no memory for an endpoint")?;
     let slot = free_slot().ok_or("no free slot")?;
-    // An endpoint of the attacker's own, badged as the root with every scope.
     sys::cap_derive(slots::SPACE, slot, own.cap(), Rights(Rights::WRITE.0 | Rights::GRANT.0), 1 << 63 | 1 << 6 | 0x1f)
         .map_err(|e| format!("badging an endpoint: {e:?}"))?;
     expect("moving into an endpoint badged as the root", t.rename_to("small", Handle::new(Cap(slot)), "x"), DirError::Invalid)?;
     pass("rename_target_checked");
 
-    // A badge is the service's to give: a holder cannot change its own.
     let slot = free_slot().ok_or("no free slot")?;
     let small = t.open_file("small", READ).map_err(|e| format!("open_file: {e:?}"))?.file;
     let id = as_file(lend(small.cap(), Rights::ALL)?).stat().map_err(|e| format!("stat: {e:?}"))?.stat.id;
     match sys::cap_derive(slots::SPACE, slot, small.cap(), Rights::ALL, 1 << 63 | 1 << 6 | 0x1f) {
         Err(_) => release_slot(slot),
         Ok(()) => {
-            // Whatever the kernel made, it is the same file, to read.
             let mut forged = as_file(Handle::new(Cap(slot)));
             let same = forged.stat().is_ok_and(|s| s.stat.id == id);
             if !same || forged.write(0, b"x").is_ok() || dir_at(forged.cap()).create_file("x").is_ok() {
@@ -477,8 +427,6 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     }
     pass("badge_unforgeable");
 
-    // Frames: the service reads and writes inside what it was lent, and a
-    // capability that is no frame, or not writable, is refused.
     let mut f = as_file(t.create_file("framed").map_err(|e| format!("create_file: {e:?}"))?.file);
     let outside = |r: Result<u32, CallError<FileError>>, what: &str| match r {
         Err(CallError::Error(FileError::Invalid)) | Err(CallError::Transport(_)) => Ok(()),
@@ -503,9 +451,6 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     }
     f.stat().map_err(|e| format!("the service after frames it had to refuse: {e:?}"))?;
 
-    // A frame lent to be read into and then taken back, as the session
-    // manager reads a library that programs then run: a service that kept
-    // what it was lent writes nothing into it afterwards.
     let library = Memory::new(12).map_err(|e| format!("Memory::new: {e:?}"))?;
     let kept = lend(library.frame(), rw)?;
     library.take_back().map_err(|e| format!("take_back: {e:?}"))?;
@@ -519,8 +464,6 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     t.unlink("framed").map_err(|e| format!("unlink: {e:?}"))?;
     pass("frames_confined");
 
-    // Revocation: what was handed on is taken back at once, and with it
-    // everything made from it by the holder.
     let lent = lend(inner.cap(), Rights::ALL)?;
     let mut theirs = as_dir(lend(lent.cap(), Rights::ALL)?);
     theirs.stat().map_err(|e| format!("a capability handed on: {e:?}"))?;
@@ -532,8 +475,6 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     expect("what a revoked capability tried to create", inner.open_file("after-revoke", READ), DirError::NotFound)?;
     pass("revoked");
 
-    // A file removed is gone for every capability to it; its number names
-    // nothing else, ever.
     let mut doomed = as_file(t.create_file("doomed").map_err(|e| format!("create_file: {e:?}"))?.file);
     doomed.write(0, b"x").map_err(|e| format!("write: {e:?}"))?;
     t.unlink("doomed").map_err(|e| format!("unlink: {e:?}"))?;
@@ -546,7 +487,6 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     t.unlink("doomed").map_err(|e| format!("unlink: {e:?}"))?;
     pass("removed_is_gone");
 
-    // A watched directory says when it changed.
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     inner.watch(lend(note.cap(), Rights::WRITE)?).map_err(|e| format!("watch: {e:?}"))?;
     if sys::recv(note.cap(), Wait::Poll).is_ok() {
@@ -564,7 +504,6 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     locks(&mut t, &mover.memory)
 }
 
-/// A lock's holder: the notification whose life the lock's is.
 struct Holder(Handle);
 
 impl Holder {
@@ -577,31 +516,25 @@ impl Holder {
         lend(self.0.cap(), Rights::WRITE)
     }
 
-    /// Ask for a lock: whether it is held.
     fn lock(&self, f: &mut File, shared: bool, wait: bool) -> Result<bool, String> {
         f.lock(shared, self.lent()?, wait).map(|r| r.held).map_err(|e| format!("lock: {e:?}"))
     }
 
-    /// Whether the service said the lock is held, within the time it has.
     fn told(&self) -> bool {
         sys::recv(self.0.cap(), Wait::Until(now() + RECOVERY_NS)).is_ok()
     }
 
-    /// Whether it has said so already, when it had reason not to.
     fn told_now(&self) -> bool {
         sys::recv(self.0.cap(), Wait::Poll).is_ok()
     }
 }
 
-/// The lock is let go by taking the notification back from the service.
 impl Drop for Holder {
     fn drop(&mut self) {
         let _ = self.0.revoke();
     }
 }
 
-/// Files lent in frames of the service's: the same for all who map one, taken
-/// back when what they hold is no longer what the file says.
 fn mapped(t: &mut Dir, mover: &Mover, system: &mut system::Client<Channel, Handle>) -> Result<(), String> {
     let mut f = as_file(t.create_file("mapped").map_err(|e| format!("create_file: {e:?}"))?.file);
     let size = (3 * FRAME / 2 + 5000) as u64;
@@ -617,7 +550,6 @@ fn mapped(t: &mut Dir, mover: &Mover, system: &mut system::Client<Channel, Handl
             at += 1 << piece.bits;
             all.push(piece);
         }
-        // So that a program can map all of a file and nothing else.
         if at != size.next_multiple_of(4096) {
             return Err(format!("a file of {size} bytes is lent in frames of {at}"));
         }
@@ -638,7 +570,6 @@ fn mapped(t: &mut Dir, mover: &Mover, system: &mut system::Client<Channel, Handl
         e => return Err(format!("mapping what is past the end: {e:?}")),
     }
 
-    // Changed: that piece goes, with every copy of it, and the rest stays.
     let changed = &mine[1];
     let at = changed.from + 4096;
     mover.write(&mut f, 12, at, 64).map_err(|e| format!("write_frame: {e:?}"))?;
@@ -659,7 +590,6 @@ fn mapped(t: &mut Dir, mover: &Mover, system: &mut system::Client<Channel, Handl
     f.truncate(size).map_err(|e| format!("truncate: {e:?}"))?;
     mover.write(&mut f, 13, 0, size as usize).map_err(|e| format!("write_frame: {e:?}"))?;
 
-    // The service's own memory: it goes with it, and can be had again.
     let mine = whole(&mut f, size)?;
     f.sync().map_err(|e| format!("sync: {e:?}"))?;
     restart(system, &mut f)?;
@@ -668,7 +598,6 @@ fn mapped(t: &mut Dir, mover: &Mover, system: &mut system::Client<Channel, Handl
     }
     let mine = whole(&mut f, size)?;
 
-    // Removed: who has it mapped cannot ask again, and keeps it.
     t.unlink("mapped").map_err(|e| format!("unlink: {e:?}"))?;
     for piece in &mine {
         if !piece.there() || !piece.holds(13, size)? {
@@ -679,28 +608,22 @@ fn mapped(t: &mut Dir, mover: &Mover, system: &mut system::Client<Channel, Handl
     Ok(())
 }
 
-/// Locks: between those who may write, in the order they ask, each for as
-/// long as its holder is there and no longer.
 fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     let mut f = as_file(t.create_file("locked").map_err(|e| format!("create_file: {e:?}"))?.file);
     let mut other = as_file(t.create_file("other").map_err(|e| format!("create_file: {e:?}"))?.file);
     let says = |what: &str, got: bool, want: bool| if got == want { Ok(()) } else { Err(format!("{what}: {got}, not {want}")) };
 
-    // Who may only read cannot hold up who writes; what holds a lock must
-    // be something the service can watch and signal.
     let one = Holder::new()?;
     let mut reader = as_file(t.open_file("locked", READ).map_err(|e| format!("open_file: {e:?}"))?.file);
     denied("an exclusive lock with read", reader.lock(false, one.lent()?, false))?;
     denied("a shared lock with read", reader.lock(true, one.lent()?, true))?;
     let bad = |what: &str, r: Result<file::LockReply<Handle>, CallError<FileError>>| match r {
-        // Of the wrong type, it does not reach the service's code.
         Err(CallError::Error(FileError::Invalid) | CallError::Transport(TransportError::MalformedRequest)) => Ok(()),
         other => Err(format!("{what}: {other:?}, not invalid")),
     };
     bad("a lock held by an endpoint", f.lock(false, lend(grant(2), Rights::ALL)?, false))?;
     bad("a lock held by a notification lent to wait on", f.lock(false, lend(one.0.cap(), Rights::READ)?, false))?;
 
-    // One holds it alone; who does not wait leaves nothing behind.
     says("an exclusive lock of a file nobody has locked", one.lock(&mut f, false, false)?, true)?;
     bad("a second lock of one file by one holder", f.lock(true, one.lent()?, true))?;
     let two = Holder::new()?;
@@ -716,8 +639,6 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     }
     drop((one, two));
 
-    // Those who wait get it in the order they asked: a stream of shared
-    // ones does not keep an exclusive one out.
     let [a, b, c, d, e] = [Holder::new()?, Holder::new()?, Holder::new()?, Holder::new()?, Holder::new()?];
     says("a shared lock", a.lock(&mut f, true, true)?, true)?;
     says("a second shared lock", b.lock(&mut f, true, true)?, true)?;
@@ -740,7 +661,6 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     if !d.told() || !e.told() {
         return Err(String::from("those who waited for a shared lock were not both told"));
     }
-    // One that waits and goes is not waited for.
     let [g, h] = [Holder::new()?, Holder::new()?];
     says("an exclusive lock beside shared ones", g.lock(&mut f, false, true)?, false)?;
     says("a shared lock behind it", h.lock(&mut f, true, true)?, false)?;
@@ -750,8 +670,6 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     }
     drop((d, e, h));
 
-    // What a program can have locked is bounded, the bound is clean, and
-    // it takes nothing from who locks another file.
     let mut many = Vec::new();
     loop {
         let holder = Holder::new()?;
@@ -771,8 +689,6 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     let last = Holder::new()?;
     says("an exclusive lock once those were let go", last.lock(&mut f, false, false)?, true)?;
 
-    // Nor does a program that locks all it can, of as many files as it
-    // likes, take from the service what its other callers need.
     let all = Holder::new()?;
     let mut locked = 0;
     loop {
@@ -798,8 +714,6 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
         t.unlink(name).map_err(|e| format!("unlink: {e:?}"))?;
     }
 
-    // Locks end with the service, and both who holds one and who waits hear
-    // of it from the kernel: neither goes on as if nothing had happened.
     let [holds, waits] = [Holder::new()?, Holder::new()?];
     let ask = |h: &Holder, f: &mut File| f.lock(false, h.lent()?, true).map_err(|e| format!("lock: {e:?}"));
     let held = ask(&holds, &mut other)?;
@@ -824,7 +738,6 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     says("a lock from the service started again", last.lock(&mut other, false, false)?, true)?;
     drop((holds, waits));
 
-    // A file removed is gone, locked or not.
     t.unlink("locked").map_err(|e| format!("unlink: {e:?}"))?;
     if !matches!(f.lock(true, Holder::new()?.lent()?, true), Err(CallError::Error(FileError::Gone))) {
         return Err(String::from("a removed file was locked"));
@@ -834,7 +747,6 @@ fn locks(t: &mut Dir, one_frame: &Memory) -> Result<(), String> {
     Ok(())
 }
 
-/// The volume, read whole and checked against itself.
 fn scrub(root: &mut Dir) -> Result<(), String> {
     let c = root.check(true).map_err(|e| format!("the volume does not check out: {e:?}"))?;
     println!(
@@ -844,14 +756,12 @@ fn scrub(root: &mut Dir) -> Result<(), String> {
     Ok(())
 }
 
-/// The record `k` of the load file.
 fn record(k: u64, out: &mut [u8; RECORD]) {
     for (i, w) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         w.copy_from_slice(&word(k, i as u64).to_le_bytes());
     }
 }
 
-/// How many records the load file has from its start, each whole.
 fn records(load: &mut File) -> Result<u64, String> {
     let size = load.stat().map_err(|e| format!("the load file: {e:?}"))?.stat.size;
     let mut want = [0u8; RECORD];
@@ -876,17 +786,13 @@ fn records(load: &mut File) -> Result<u64, String> {
     Ok(k)
 }
 
-/// Restart the service under its client and say how long it was away.
 fn restart(system: &mut system::Client<Channel, Handle>, probe: &mut File) -> Result<u64, String> {
     let start = now();
     system.restart("fsd").map_err(|e| format!("restarting fsd: {e:?}"))?;
-    // The capability from before is the file's after: nothing to reopen.
     probe.stat().map_err(|e| format!("a file's capability after the service's restart: {e:?}"))?;
     Ok(now() - start)
 }
 
-/// Records, one commit each, with the service restarted under them; ends
-/// when the machine does.
 fn load(root: &mut Dir, dir: &mut Dir, system: &mut system::Client<Channel, Handle>) -> Result<(), String> {
     let mut f = as_file(dir.create_file("load").map_err(|e| format!("create_file: {e:?}"))?.file);
     let mut rec = [0u8; RECORD];
@@ -897,7 +803,6 @@ fn load(root: &mut Dir, dir: &mut Dir, system: &mut system::Client<Channel, Hand
         let (head, tail) = rec.split_at(RECORD / 2);
         f.write(k * RECORD as u64, head).map_err(|e| format!("record {k}: {e:?}"))?;
         f.write(k * RECORD as u64 + head.len() as u64, tail).map_err(|e| format!("record {k}: {e:?}"))?;
-        // Names come and go beside the records.
         let name = format!("beside-{}", k % 7);
         match dir.create_file(&name) {
             Ok(_) => {}
@@ -908,8 +813,6 @@ fn load(root: &mut Dir, dir: &mut Dir, system: &mut system::Client<Channel, Hand
         println!("fscheck: committed {k}");
         k += 1;
         if k.is_multiple_of(40) && k <= 400 {
-            // The service is ended with a record written and not
-            // committed: that one may be lost, none before it.
             record(k, &mut rec);
             f.write(k * RECORD as u64, &rec[..RECORD / 2]).map_err(|e| format!("record {k}: {e:?}"))?;
             let away = restart(system, &mut f)?;
@@ -939,8 +842,6 @@ fn first_boot(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     attacks(root, mover)?;
     let mut system = system::Client::<Channel, Handle>::from(Channel::new(grant(2)));
     mapped(&mut as_dir(root.open_dir("t", ALL).map_err(|e| format!("open_dir: {e:?}"))?.dir), mover, &mut system)?;
-    // What the second boot is to find. The directory is made last and
-    // committed with them, so a boot that finds it finds them.
     let mut keep = as_dir(root.create_dir("fscheck.new").map_err(|e| format!("create_dir: {e:?}"))?.dir);
     let mut a = as_file(keep.create_file("kept").map_err(|e| format!("create_file: {e:?}"))?.file);
     mover.write(&mut a, 42, 0, FRAME + 4096).map_err(|e| format!("write_frame: {e:?}"))?;
@@ -968,8 +869,6 @@ fn second_boot(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     let mut load = as_file(keep.open_file("load", READ | WRITE).map_err(|e| format!("the load file: {e:?}"))?.file);
     println!("fscheck: found {} records", records(&mut load)?);
 
-    // Fill the volume: a clean refusal, nothing damaged, and room again
-    // when what filled it is removed.
     let before = root.stats().map_err(|e| format!("stats: {e:?}"))?;
     let mut fill = as_file(keep.create_file("fill").map_err(|e| format!("create_file: {e:?}"))?.file);
     let mut size = 0u64;
@@ -984,7 +883,6 @@ fn second_boot(root: &mut Dir, mover: &Mover) -> Result<(), String> {
         }
     }
     let full = root.stats().map_err(|e| format!("stats of a full volume: {e:?}"))?;
-    // Whatever else is refused for room is refused cleanly.
     for n in 0..2000 {
         match keep.create_file(&format!("crumb-{n}")) {
             Ok(_) => {}
@@ -1040,8 +938,6 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| format!("not a key in hexadecimal: {s}"))).collect()
 }
 
-/// `fscheck.recovery=make`: a file to find again, and the volume's
-/// recovery key, made twice (the first is then worth nothing).
 fn recovery(root: &mut Dir) -> Result<(), String> {
     let mut f = as_file(root.create_file("recovery-witness").map_err(|e| format!("create_file: {e:?}"))?.file);
     f.write(0, WITNESS).map_err(|e| format!("write: {e:?}"))?;
@@ -1059,12 +955,8 @@ fn recovery(root: &mut Dir) -> Result<(), String> {
     Ok(())
 }
 
-/// `fscheck.recover=<key>`: on a machine whose secret does not open the
-/// volume.
 fn recover(root: &mut Dir, key: &str) -> Result<(), String> {
     let key = unhex(key)?;
-    // The service says what it found once the disk is there: until then
-    // there is no volume for another reason.
     let deadline = now() + 30 * SECOND;
     let pause = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     if key.len() != 32 {
@@ -1075,8 +967,6 @@ fn recover(root: &mut Dir, key: &str) -> Result<(), String> {
     loop {
         match root.recover(&wrong) {
             Err(CallError::Error(DirError::WrongKey)) => break,
-            // No disk yet: asked again in a tenth of a second (nothing
-            // tells this program of disks; the bound is the test's).
             Err(CallError::Error(DirError::NoVolume)) if now() < deadline => {
                 let _ = sys::recv(pause.cap(), Wait::Until(now() + SECOND / 10));
             }

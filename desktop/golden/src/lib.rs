@@ -1,24 +1,8 @@
-//! Golden images: what a screen must look like, approved by a person.
-//!
-//! A golden is a PNG under a crate's `goldens/` directory, named after the
-//! screen it shows. A test renders the screen and calls [`assert_golden!`];
-//! the frame must match the golden pixel for pixel, outside regions the caller
-//! names as live (a clock). On a mismatch the actual frame and a diff image are
-//! written to `$SILICA_GOLDEN_OUT` (default: `<temp>/silica-golden`) for review.
-//!
-//! `tools/golden.sh --update` (`SILICA_GOLDEN_UPDATE=1`) rewrites the goldens
-//! from what the code renders now; the PR then shows the changed images, and
-//! approving the PR approves them. A golden is never created implicitly: a
-//! test without one fails until it is made on purpose.
-
 use std::path::{Path, PathBuf};
 
 pub use silica_png::Image;
 use silica_png::{decode, encode_bgra_png};
 
-/// A rectangle of the frame the comparison skips (a value that changes on its
-/// own, such as a clock): its pixels are neither compared nor, on update,
-/// trusted to stay the same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
     pub x: u32,
@@ -33,14 +17,10 @@ impl Region {
     }
 }
 
-/// How two frames of the same size differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Difference {
-    /// Pixels that differ in any channel, outside the skipped regions.
     pub pixels: usize,
-    /// The largest difference in any one channel.
     pub max_channel: u8,
-    /// The smallest rectangle holding every differing pixel: (x, y, w, h).
     pub bounds: Option<(u32, u32, u32, u32)>,
 }
 
@@ -48,7 +28,6 @@ fn channel_delta(a: u32, b: u32) -> u8 {
     (0..4).map(|s| ((a >> (s * 8)) as u8).abs_diff((b >> (s * 8)) as u8)).max().unwrap_or(0)
 }
 
-/// Compare two frames; frames of different sizes are an error.
 pub fn compare(expected: &Image, actual: &Image, skip: &[Region]) -> Result<Difference, String> {
     if (expected.width, expected.height) != (actual.width, actual.height) {
         return Err(format!("size {}x{} differs from the golden's {}x{}", actual.width, actual.height, expected.width, expected.height));
@@ -73,8 +52,6 @@ pub fn compare(expected: &Image, actual: &Image, skip: &[Region]) -> Result<Diff
     Ok(d)
 }
 
-/// A review image: the actual frame faded to grey, differing pixels in
-/// magenta, skipped regions tinted blue.
 pub fn diff_image(expected: &Image, actual: &Image, skip: &[Region]) -> Vec<u32> {
     let mut out = Vec::with_capacity(actual.pixels.len());
     for y in 0..actual.height {
@@ -96,27 +73,20 @@ pub fn diff_image(expected: &Image, actual: &Image, skip: &[Region]) -> Vec<u32>
     out
 }
 
-/// A golden's name: lower-case letters, digits and dashes, so a name read
-/// from a guest's output can never leave the goldens directory.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// What [`check`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// The frame matches the golden.
     Matched,
-    /// The golden was (re)written from the frame (update mode).
     Written,
 }
 
-/// Where actual and diff images go for review.
 pub fn review_dir() -> PathBuf {
     std::env::var_os("SILICA_GOLDEN_OUT").map_or_else(|| std::env::temp_dir().join("silica-golden"), PathBuf::from)
 }
 
-/// Whether goldens are being rewritten (`tools/golden.sh --update`).
 pub fn updating() -> bool {
     std::env::var("SILICA_GOLDEN_UPDATE").is_ok_and(|v| v == "1")
 }
@@ -128,8 +98,6 @@ fn write_png(path: &Path, image: &Image) -> Result<(), String> {
     std::fs::write(path, encode_bgra_png(image.width, image.height, &image.pixels)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Check `actual` against `<goldens>/<name>.png`, or rewrite the golden when
-/// `update` is set (only if it changed, so unchanged goldens keep their bytes).
 pub fn check(goldens: &Path, name: &str, actual: &Image, skip: &[Region], review: &Path, update: bool) -> Result<Outcome, String> {
     if !valid_name(name) {
         return Err(format!("golden name {name:?} is not lower-case letters, digits and dashes"));
@@ -177,8 +145,6 @@ pub fn check(goldens: &Path, name: &str, actual: &Image, skip: &[Region], review
     ))
 }
 
-/// Panic unless the frame matches `<crate>/goldens/<name>.png` (see the
-/// crate documentation); used through [`assert_golden!`].
 pub fn assert_golden(crate_dir: &str, name: &str, width: u32, height: u32, bgra: &[u32]) {
     assert_eq!(bgra.len(), width as usize * height as usize, "{name}: {width}x{height} frame has {} pixels", bgra.len());
     let actual = Image { width, height, pixels: bgra.to_vec() };
@@ -187,8 +153,6 @@ pub fn assert_golden(crate_dir: &str, name: &str, width: u32, height: u32, bgra:
     }
 }
 
-/// `assert_golden!(name, width, height, bgra_pixels)`: the frame must match
-/// the calling crate's `goldens/<name>.png`.
 #[macro_export]
 macro_rules! assert_golden {
     ($name:expr, $width:expr, $height:expr, $pixels:expr) => {
@@ -223,10 +187,8 @@ mod tests {
         let goldens = dir.join("goldens");
         let review = dir.join("review");
         let frame = image(&[0xFF112233; 6], 3);
-        // No golden: an error, with the actual frame written for review.
         assert!(check(&goldens, "screen", &frame, &[], &review, false).is_err());
         assert!(review.join("screen.actual.png").exists());
-        // Update writes it; then it matches.
         assert_eq!(check(&goldens, "screen", &frame, &[], &review, true), Ok(Outcome::Written));
         assert_eq!(check(&goldens, "screen", &frame, &[], &review, false), Ok(Outcome::Matched));
         let mut other = frame.clone();

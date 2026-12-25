@@ -1,34 +1,3 @@
-//! The TPM, checked (`checks=tpm`; the machine has a TPM 2.0): through the
-//! device manager and its driver, as any program holding the `tpm` scope
-//! meets it.
-//!
-//! - `device`: the device manager lists it; it says what it is.
-//! - `measured`: the PCRs the loader extends (8: the command line, 9: the
-//!   signed statement of what booted, 11: closed behind the machine's
-//!   secret) are not as the firmware left them; printed, for the harness
-//!   to compare with the image.
-//! - `random`: bits that differ; counts outside 1..=64 are refused.
-//! - `extend`: a PCR after `pcr_extend` is SHA-256(before || digest); a PCR
-//!   or a digest that is not one is refused.
-//! - `seal`: a secret sealed to PCRs comes back; the blob does not hold it.
-//! - `tamper`: the blob with any one byte changed, cut short, or made of
-//!   nothing is refused, and never opens.
-//! - `policy`: after one of its PCRs is extended the blob is refused, by
-//!   the TPM (`policy_mismatch`); a new one sealed now opens.
-//! - `quote`: the TPM's statement names the caller's nonce and the digest
-//!   of the PCRs read through the driver; statement, signature and key are
-//!   printed for a verifier outside the machine (the test harness checks
-//!   the signature with another implementation).
-//! - `restart`: the driver restarted under its clients: the capability
-//!   opened before still answers, and what was sealed before still opens
-//!   (the key is the TPM's; the driver holds none).
-//! - `scopes`: a capability to the device manager without `tpm` sees the
-//!   TPM listed and cannot open it.
-//!
-//! Prints `TEST tpm.<name> PASS` per check and `TPMCHECK OK`.
-//!
-//! Grants: 0 the device manager (`tpm`, `control`), 1 the device manager
-//! (`block`, `list`).
 #![no_std]
 #![no_main]
 
@@ -46,11 +15,7 @@ use silica_rt::{ProcessInfo, println, slots};
 silica_rt::main!(main);
 
 const SECOND: u64 = 1_000_000_000;
-/// The PCR the checks extend: the one the platform leaves to whoever runs
-/// (TCG PC Client profile: 16, "debug").
 const PCR: u32 = 16;
-/// What the secret is sealed to: the PCR above and the firmware's
-/// secure-boot state.
 const MASK: u32 = 1 << PCR | 1 << 7;
 
 type Tpm = tpm::Client<Channel, Handle>;
@@ -78,10 +43,6 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// The TPM's identity at the device manager, waited for on the device
-/// manager's word (`watch`, then `list`): its driver is started after the
-/// buses are walked. The bound is a backstop: past it the machine has no
-/// TPM, which is this test's failure.
 fn find(devices: &mut Devices) -> Result<u32, String> {
     let changed = silica_rt::mem::Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     let slot = silica_rt::ipc::free_slot().ok_or("no free slot")?;
@@ -109,7 +70,6 @@ fn seal(t: &mut Tpm, secret: &[u8]) -> Result<Vec<u8>, String> {
     Ok(t.seal(MASK, secret).map_err(|e| format!("seal: {e:?}"))?.blob.to_vec())
 }
 
-/// What `unseal` says of `blob`: the secret, or the driver's refusal.
 fn unseal(t: &mut Tpm, blob: &[u8]) -> Result<Result<Vec<u8>, Error>, String> {
     match t.unseal(blob) {
         Ok(r) => Ok(Ok(r.secret.to_vec())),
@@ -118,7 +78,6 @@ fn unseal(t: &mut Tpm, blob: &[u8]) -> Result<Result<Vec<u8>, Error>, String> {
     }
 }
 
-/// `r` was refused as an argument that is not one.
 fn invalid<T>(what: &str, r: Result<T, CallError<Error>>) -> Result<(), String> {
     match r {
         Err(CallError::Error(Error::Invalid)) => Ok(()),
@@ -142,10 +101,6 @@ fn run() -> Result<(), String> {
     }
     pass("device");
 
-    // What the loader measured (a machine with a TPM boots measured): the
-    // command line, the signed statement of what booted, and the door it
-    // closed behind the machine's secret. Printed for the test harness,
-    // which knows what each must be.
     for pcr in [8, 9, 11] {
         let value = read(&mut t, pcr)?;
         if value == [0; 32] {
@@ -197,7 +152,6 @@ fn run() -> Result<(), String> {
         Ok(s) if s == secret => {}
         r => return Err(format!("what was sealed came back as {r:?}")),
     }
-    // The longest and the shortest secret; what is neither.
     for n in [1usize, 128] {
         let long: Vec<u8> = (0..n).map(|i| i as u8 ^ 0x5a).collect();
         let b = seal(&mut t, &long)?;
@@ -212,9 +166,6 @@ fn run() -> Result<(), String> {
     println!("tpmcheck: a secret of 32 bytes is a blob of {}", blob.len());
     pass("seal");
 
-    // One byte changed, everywhere in the blob: its header, its sizes,
-    // the TPM's private part (integrity-protected by the TPM) and its
-    // public part (bound to the private one by name).
     let mut refused = [0u32; 2];
     for at in 0..blob.len() {
         let mut bad = blob.clone();
@@ -262,8 +213,6 @@ fn run() -> Result<(), String> {
     if key.len() != 64 || sig.len() != 64 {
         return Err(format!("a key of {} bytes and a signature of {}", key.len(), sig.len()));
     }
-    // TPMS_ATTEST: magic, type (quote), who signed, the caller's nonce,
-    // clock, firmware, then the PCR selection and the digest of the PCRs.
     let said = statement(&attest).ok_or_else(|| format!("not a quote: {}", hex(&attest)))?;
     if said.nonce != nonce {
         return Err(format!("the quote names the nonce {}, not the caller's", hex(said.nonce)));
@@ -286,7 +235,6 @@ fn run() -> Result<(), String> {
     println!("tpmcheck: quote sig {}", hex(&sig));
     pass("quote");
 
-    // The driver, restarted three times under its client.
     for round in 0..3 {
         devices.restart(id).map_err(|e| format!("restart: {e:?}"))?;
         let start = silica_rt::clock().now();
@@ -304,7 +252,6 @@ fn run() -> Result<(), String> {
     }
     pass("restart");
 
-    // Without the `tpm` scope: listed, not opened; and not restarted.
     let listed = others.list(manager::Class::Tpm, 0).map_err(|e| format!("list: {e:?}"))?.devices.iter().any(|d| d.id == id);
     if !listed {
         return Err(String::from("a capability with `list` does not see the TPM"));
@@ -327,7 +274,6 @@ struct Statement<'a> {
     digest: &'a [u8],
 }
 
-/// The parts of a quote's `TPMS_ATTEST` (TPM 2.0 Part 2, 10.12.12).
 fn statement(a: &[u8]) -> Option<Statement<'_>> {
     fn take<'a>(a: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
         let (head, tail) = a.split_at_checked(n)?;

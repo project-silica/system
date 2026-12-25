@@ -1,7 +1,5 @@
 use core::{fmt, ops::RangeInclusive, str::FromStr};
 
-/// A device manager identity, printed as `[segment:]bus:device.function` in hex.
-/// An omitted segment means zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PciAddress(pub u32);
 
@@ -14,7 +12,6 @@ impl PciAddress {
         (self.0 >> 8) as u8
     }
 
-    /// Whether a port's downstream bus range includes this function.
     pub fn on_buses(self, segment: u16, buses: RangeInclusive<u8>) -> bool {
         self.segment() == segment && buses.contains(&self.bus())
     }

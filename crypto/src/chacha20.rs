@@ -1,9 +1,5 @@
-//! ChaCha20 (RFC 8439 section 2.4): a 256-bit key, a 96-bit nonce and a
-//! 32-bit block counter make a key stream that is added to the data.
-
 use silica_accel::chacha20 as accel;
 
-/// What block `counter` starts from (section 2.3).
 fn state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
     let mut init = [0u32; 16];
     init[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
@@ -17,7 +13,6 @@ fn state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16] {
     init
 }
 
-/// The 64-byte block of key stream number `counter`.
 pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     let mut init = state(key, counter, nonce);
     let out = accel::block(&init);
@@ -25,8 +20,6 @@ pub fn block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
     out
 }
 
-/// The key stream's first eight blocks: [`crate::aead`] makes its one-time key
-/// of block 0 and encrypts from block 1, so a short message takes one step.
 pub(crate) fn front(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; accel::LEN] {
     let mut init = state(key, 0, nonce);
     let mut out = [0; accel::LEN];
@@ -35,9 +28,6 @@ pub(crate) fn front(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; accel::LEN] {
     out
 }
 
-/// Add the key stream from block `counter` on to `data` in place: the same
-/// call encrypts and decrypts. The counter does not wrap: `data` may be at
-/// most 2^32 - `counter` blocks long, as RFC 8439 requires.
 pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
     let blocks = data.len().div_ceil(64) as u64;
     assert!(blocks == 0 || u64::from(counter) + blocks - 1 <= u64::from(u32::MAX), "ChaCha20's block counter would wrap");
@@ -51,7 +41,6 @@ pub fn apply(key: &[u8; 32], counter: u32, nonce: &[u8; 12], data: &mut [u8]) {
         let mut ks = [0; accel::LEN];
         accel::xor(&init, &mut ks);
         accel::add(rest, &ks);
-        // The keystream is as secret as the key.
         crate::wipe(&mut ks);
     } else if !rest.is_empty() {
         let mut ks = accel::block(&init);
@@ -68,7 +57,6 @@ mod tests {
 
     #[test]
     fn rfc8439_block() {
-        // Section 2.3.2.
         let key: [u8; 32] = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")[..32].try_into().unwrap();
         let nonce: [u8; 12] = hex("000000090000004a00000000")[..12].try_into().unwrap();
         let want = hex("10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e
@@ -78,7 +66,6 @@ mod tests {
 
     #[test]
     fn rfc8439_encryption() {
-        // Section 2.4.2.
         let key: [u8; 32] = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")[..32].try_into().unwrap();
         let nonce: [u8; 12] = hex("000000000000004a00000000")[..12].try_into().unwrap();
         let mut text =
@@ -100,8 +87,6 @@ mod wide_tests {
     fn wide_kernel_is_the_block_function() {
         let key: [u8; 32] = core::array::from_fn(|i| (i * 7 + 3) as u8);
         let nonce: [u8; 12] = core::array::from_fn(|i| (i * 31 + 1) as u8);
-        // Every length around the wide kernel's 512 bytes, and counters
-        // near where the low word carries.
         for len in [0usize, 1, 63, 64, 511, 512, 513, 1024, 1100, 4096] {
             for counter in [0u32, 1, 0xffff_fff0 - 80] {
                 let mut data: [u8; 4096] = core::array::from_fn(|i| (i * 13) as u8);

@@ -1,36 +1,3 @@
-//! The volumes service (`silica.fs.Volumes`): other systems' volumes on
-//! the machine's partitions and disks, each read by a process of its own.
-//!
-//! # One process a volume
-//!
-//! What lies on a partition another system wrote is hostile input, and the
-//! code that reads it (`silica-interop`, four formats) is the largest
-//! parser of such input in the system. So this service reads none of it.
-//! For each volume it starts `volfs`, from its own memory, with two
-//! capabilities: a fresh endpoint, which is the volume, and one to this
-//! service's endpoint badged for that process, through which it opens its
-//! partition and no other (this service answers
-//! `silica.block.Partitions`' `open` for it with the partition it was
-//! started for, whatever it asks). A volume that breaks its reader has
-//! that, and 2 MiB, and no more.
-//!
-//! # What this service knows
-//!
-//! Only what the kernel and the processes say: a process's end and its
-//! faults arrive as messages on the endpoint the clients call, badged by
-//! the kernel with the process's number, as does the process's word on
-//! its volume ([`silica_fs_serve::MOUNT_LABEL`]). It never calls a
-//! volume's process and never waits for one: `open` returns the root's
-//! capability at once, and the volume's process answers through it when
-//! it has mounted the volume, or says why it could not.
-//!
-//! # Closing is revocation
-//!
-//! Every capability to a volume, its files and its directories is a
-//! capability to the volume's endpoint, which is this service's object.
-//! `close`, the process's end and its fault all end the same way: the
-//! process is destroyed, its memory comes back, and the endpoint with it
-//! every capability to it, in one step, whoever holds them.
 #![no_std]
 #![no_main]
 
@@ -52,36 +19,21 @@ use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// Grants: the service's endpoint, the block server, the device manager,
-/// the volumes' program.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const PARTITIONS: Cap = Cap(slots::FIRST_GRANT + 1);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 2);
 const PROGRAM: u64 = slots::FIRST_GRANT + 3;
 
-/// Badges on this service's endpoint. A volume's process reports its end
-/// with its number (below `OPENER`), opens its partition with its number
-/// plus `OPENER`, and the kernel reports its faults with its number plus
-/// `FAULT_BADGE`; the service manager's capabilities for clients are from
-/// `CLIENTS` up and carry neither.
 const OPENER: u64 = 1 << 31;
 const CLIENTS: u64 = 1 << 32;
 
-/// A volume's process is made from 4 MiB, all of which but its stack, its
-/// tables and what of its program it writes it allocates from
-/// (`silica_proc::spawn`): a quarter of a megabyte of the medium kept, the
-/// formats' tables (the numbers of the objects used last, 320 KiB at most),
-/// its buffers. The service's own memory holds three.
 const MEM_BITS: u8 = 22;
 
 struct Volume {
     device: u32,
     whole: bool,
-    /// Its process's number, never used again.
     id: u64,
     child: Child,
-    /// What its clients call: this service's object, so that ending the
-    /// volume ends every capability to it.
     endpoint: OwnedObject,
     state: State,
     format: Format,
@@ -90,15 +42,11 @@ struct Volume {
 struct Service {
     volumes: Vec<Volume>,
     parent: Parent,
-    /// The volumes' program: what it only reads is in memory once, mapped
-    /// by every volume's process.
     image: Prepared,
     next_id: u64,
     partitions: partitions::Client<Channel, Handle>,
     devices: manager::Client<Channel, Handle>,
-    /// The badge of the call being answered.
     caller: u64,
-    /// What `list` last answered.
     listed: Vec<volumes::Volume>,
 }
 
@@ -107,8 +55,6 @@ fn name(device: u32, whole: bool) -> (&'static str, u32) {
 }
 
 impl Service {
-    /// A capability to the blocks of `device`, which signals `gone` when
-    /// their driver ends.
     fn device(&mut self, device: u32, whole: bool, gone: Option<Handle>) -> Result<Handle, partitions::Error> {
         if whole {
             self.devices.open(device, gone).map(|r| r.driver).map_err(|e| match e {
@@ -123,8 +69,6 @@ impl Service {
         }
     }
 
-    /// End volume `at`: its process, its memory, and every capability to
-    /// it (the endpoint is destroyed as it is dropped).
     fn end(&mut self, at: usize) {
         let v = self.volumes.swap_remove(at);
         if v.child.destroy().is_err() {
@@ -133,8 +77,6 @@ impl Service {
     }
 
     fn start(&mut self, device: u32, whole: bool) -> Result<usize, Error> {
-        // Asked of the block server now, so that a partition that is not
-        // there is the caller's answer, not the volume's.
         self.device(device, whole, None).map_err(|e| match e {
             partitions::Error::NoSuchPartition => Error::NoSuchDevice,
             _ => Error::Gone,
@@ -144,8 +86,6 @@ impl Service {
         let id = self.next_id;
         let grants = [
             Grant::lend(endpoint.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0)),
-            // With GRANT: its calls carry a capability (what to signal when
-            // the driver ends).
             Grant::badged(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), OPENER | id),
         ];
         let program = Program {
@@ -165,14 +105,11 @@ impl Service {
         Ok(self.volumes.len() - 1)
     }
 
-    /// A message from a volume's process or the kernel's word on one.
     fn report(&mut self, msg: &sys::Message) {
         let Some(at) = self.volumes.iter().position(|v| v.id == msg.badge & !FAULT_BADGE) else { return };
         let v = &mut self.volumes[at];
         let (what, n) = name(v.device, v.whole);
         if msg.badge & FAULT_BADGE != 0 {
-            // Memory a client lent it and took back is zeros to it, as to
-            // every program; any other fault is its own.
             if v.child.answer_peer_fault(msg) {
                 return;
             }
@@ -219,8 +156,6 @@ impl volumes::Server<Handle> for Service {
             scope::FS_READ
         };
         let mut at = self.volumes.iter().position(|v| v.device == device && v.whole == whole);
-        // One that could not be mounted is tried again: the medium may be
-        // another now.
         if let Some(failed) = at.filter(|i| self.volumes[*i].state == State::Failed) {
             self.end(failed);
             at = None;
@@ -242,8 +177,6 @@ impl volumes::Server<Handle> for Service {
     }
 }
 
-/// What a volume's process is answered: `silica.block.Partitions`, of
-/// which `open` gives the one partition it was started for.
 struct Opener<'a> {
     service: &'a mut Service,
     id: u64,
@@ -261,8 +194,6 @@ impl partitions::Server<Handle> for Opener<'_> {
     }
 }
 
-/// The volumes' program: the file of the boot archive in `slot`, copied
-/// (the frame is the service manager's; zeros follow the image in it).
 fn program(slot: u64) -> Option<Vec<u8>> {
     let info = sys::inspect_slot(slots::SPACE, slot).ok()??;
     if info.ty != ObjectType::Frame {
@@ -283,10 +214,7 @@ fn main(info: &'static ProcessInfo) -> i64 {
         println!("ERROR: volumes: no address space to start a volume's process with");
         return 1;
     };
-    // The processes report their end, and the kernel their faults, on
-    // the endpoint the clients call.
     let parent = Parent { fault: ENDPOINT, ..Parent::of(info, ENDPOINT, scratch) };
-    // `Prepared` owns its shared RX frames and writable data copies; drop the raw ELF immediately.
     let image = match Prepared::new(&parent, &image) {
         Ok(p) => p,
         Err(e) => {

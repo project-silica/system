@@ -1,22 +1,3 @@
-//! Measures the filesystem service (`silica.fs.Directory`, `silica.fs.File`)
-//! on the machine's data volume, as a program sees it: every number is
-//! what a client waits for, the calls included. The sequences are the
-//! Linux baseline's (os/bench/linux/init.c, on ext4 on the same machine),
-//! so the two systems are timed doing the same thing:
-//!
-//! - `fs_open_read_close`: a 4 KiB file of 64 opened by name in its
-//!   directory, read whole, and closed (its capability dropped); the
-//!   median of 2,000 after 200 not counted. The files were written and
-//!   made durable before: both systems read them from memory.
-//! - `fs_write4k_sync_p99`: 4 KiB written at one of 256 places of a 1 MiB
-//!   file and made durable (`sync`; Linux: `fdatasync`); the 99th
-//!   percentile of 500 after 50.
-//! - `fs_metadata_ops`: a file created, renamed and removed, 3 operations,
-//!   1,000 times: operations a second. Nothing is made durable meanwhile
-//!   (Linux's metadata is in memory until its journal commits too).
-//!
-//! `BENCH <metric> <value> <unit>` for each; `ERROR: fsbench: ...` if the
-//! volume cannot be measured. Grant 0: the volume's root.
 #![no_std]
 #![no_main]
 
@@ -40,13 +21,9 @@ type File = file::Client<Channel, Handle>;
 
 const SECOND: u64 = 1_000_000_000;
 const READ: u32 = 1;
-/// The measurements start once the system is up, as blkcheck's do (and
-/// Linux's, whose benchmark is all there is once it runs).
 const SETTLED: u64 = 500_000_000;
 const FILES: usize = 64;
 const PAGE: usize = 4096;
-/// The most one call carries: what fsd answers a read with, and what fits
-/// in a message beside a write's other words.
 const CHUNK: usize = 4096;
 
 fn now() -> u64 {
@@ -62,7 +39,6 @@ fn lend(cap: Cap, rights: Rights) -> Result<Handle, String> {
     Ok(Handle::new(Cap(slot)))
 }
 
-/// Until the data volume is there (fsd mounts it as the disk appears).
 fn volume(root: &mut Dir) -> Result<(), String> {
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     let deadline = now() + 30 * SECOND;
@@ -86,16 +62,12 @@ fn settle() {
     }
 }
 
-/// An open file: the client, and the capability it calls through (dropped
-/// with it: the close).
 struct Open(File, #[expect(dead_code, reason = "held for its drop: the close")] Handle);
 
 fn file_at(h: Handle) -> Open {
     Open(file::Client::from(Channel::new(h.cap())), h)
 }
 
-/// A file's first `len` bytes, read as a program reads: as many calls as
-/// it takes, [`CHUNK`] at most each.
 fn read_all(f: &mut File, len: usize, into: &mut Vec<u8>) -> Result<(), String> {
     into.clear();
     while into.len() < len {
@@ -145,8 +117,6 @@ fn open_read_close(d: &mut Dir) -> Result<u64, String> {
             took.push(now() - t);
         }
     }
-    // Where the time goes, in a pass of its own (its clock reads would
-    // be part of the measurement above).
     let mut parts = [Vec::with_capacity(1000), Vec::with_capacity(1000), Vec::with_capacity(1000)];
     for i in 0..1000 {
         let t = now();
@@ -213,7 +183,6 @@ fn metadata(d: &mut Dir) -> Result<u64, String> {
 fn run() -> Result<(), String> {
     let mut root: Dir = dir::Client::from(Channel::new(Cap(slots::FIRST_GRANT)));
     volume(&mut root)?;
-    // A directory of its own, new on every boot (the disk is new too).
     let held = root.create_dir("fsbench").map_err(|e| format!("create_dir: {e:?}"))?.dir;
     let mut d: Dir = dir::Client::from(Channel::new(held.cap()));
     settle();

@@ -1,10 +1,3 @@
-//! Intel High Definition Audio (HDA 1.0a) pure `#![no_std]` core.
-//!
-//! Covers register definitions, verb encoding, parameter decoders, a cycle-safe
-//! dynamic codec widget graph walker (playback + full-duplex capture across
-//! Realtek ALC256, Intel Display Audio HDMI/DP, and QEMU `hda-duplex`),
-//! `DPLBASE` position resolution, `UNSOL` jack-sense decoding, 16/24-bit BDL
-//! layouts, and the period DMA playback/capture state machines.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -14,29 +7,24 @@ use alloc::vec::Vec;
 use silica_audio::protocol::Format;
 use silica_audio::{available_frames, frame_spans, free_frames};
 
-// ---------------------------------------------------------------------------
-// Stream Geometry & Format Constants (48 kHz, stereo, 16-bit & 24-bit LE)
-// ---------------------------------------------------------------------------
-
 pub const SAMPLE_RATE_HZ: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
-pub const FRAME_BYTES: usize = 4; // S16LE stereo: 2 ch * 2 bytes
-pub const FRAME_BYTES_24: usize = 8; // S24LE in 32-bit HDA container: 2 ch * 4 bytes
-pub const PERIOD_FRAMES: u32 = 480; // 10 ms @ 48 kHz
-pub const PERIOD_BYTES: usize = PERIOD_FRAMES as usize * FRAME_BYTES; // 1920
-pub const PERIOD_BYTES_24: usize = PERIOD_FRAMES as usize * FRAME_BYTES_24; // 3840
+pub const FRAME_BYTES: usize = 4;
+pub const FRAME_BYTES_24: usize = 8;
+pub const PERIOD_FRAMES: u32 = 480;
+pub const PERIOD_BYTES: usize = PERIOD_FRAMES as usize * FRAME_BYTES;
+pub const PERIOD_BYTES_24: usize = PERIOD_FRAMES as usize * FRAME_BYTES_24;
 pub const MAX_PERIOD_BYTES: usize = PERIOD_BYTES_24;
 pub const NUM_PERIODS: usize = 4;
-pub const CYCLIC_BYTES: u32 = (NUM_PERIODS * PERIOD_BYTES) as u32; // 7680
-pub const CYCLIC_BYTES_24: u32 = (NUM_PERIODS * PERIOD_BYTES_24) as u32; // 15360
-pub const STREAM_TAG: u8 = 1; // Output Stream 0 tag (1..=15)
-pub const CAPTURE_STREAM_TAG: u8 = 2; // Input Stream 0 tag (1..=15)
+pub const CYCLIC_BYTES: u32 = (NUM_PERIODS * PERIOD_BYTES) as u32;
+pub const CYCLIC_BYTES_24: u32 = (NUM_PERIODS * PERIOD_BYTES_24) as u32;
+pub const STREAM_TAG: u8 = 1;
+pub const CAPTURE_STREAM_TAG: u8 = 2;
 
-/// HDA stream format `BITS` fields (16-bit = `0x0010`, 24-bit in 32-bit container = `0x0030`).
 pub const HDA_FMT_BITS_16: u16 = 0x0010;
 pub const HDA_FMT_BITS_24: u16 = 0x0030;
-pub const HDA_FMT_48KHZ_16BIT_STEREO: u16 = HDA_FMT_BITS_16 | 0x0001; // 0x0011
-pub const HDA_FMT_48KHZ_24BIT_STEREO: u16 = HDA_FMT_BITS_24 | 0x0001; // 0x0031
+pub const HDA_FMT_48KHZ_16BIT_STEREO: u16 = HDA_FMT_BITS_16 | 0x0001;
+pub const HDA_FMT_48KHZ_24BIT_STEREO: u16 = HDA_FMT_BITS_24 | 0x0001;
 
 const _: () = {
     assert!(FRAME_BYTES == 4 && FRAME_BYTES_24 == 8);
@@ -47,7 +35,6 @@ const _: () = {
     assert!(CYCLIC_BYTES_24 == 15360 && CYCLIC_BYTES_24 as usize <= (1 << 14));
 };
 
-/// Active hardware stream geometry derived from the negotiated PCM format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamGeometry {
     pub format: Format,
@@ -82,14 +69,9 @@ impl StreamGeometry {
     }
 }
 
-/// Select 24-bit hardware-native geometry when `PARAM_PCM_SIZE_RATE` bit 19 (`PCM_CAP_B24`) is set.
 pub const fn select_stream_geometry(pcm_size_rate: u32) -> StreamGeometry {
     if pcm_size_rate & PCM_CAP_B24 != 0 { StreamGeometry::s24le() } else { StreamGeometry::s16le() }
 }
-
-// ---------------------------------------------------------------------------
-// HDA 1.0a MMIO Register Map, Bit Masks, Verbs & Parameters
-// ---------------------------------------------------------------------------
 
 pub const REG_GCAP: usize = 0x00;
 pub const REG_VMIN: usize = 0x02;
@@ -224,10 +206,6 @@ pub const PIN_SENSE_PRESENCE: u32 = 1 << 31;
 pub const MAX_WIDGET_CONNS: usize = 32;
 pub const MAX_PATH_LEN: usize = 16;
 
-// ---------------------------------------------------------------------------
-// Hardware Register Decoders, Stream Offsets & DPLBASE Position Resolution
-// ---------------------------------------------------------------------------
-
 pub const fn is_dead_hw32(v: u32) -> bool {
     v == u32::MAX
 }
@@ -277,28 +255,14 @@ pub const fn output_stream_index(iss: u8, out_idx: u8) -> u8 {
     iss + out_idx
 }
 
-/// Encode the 32-bit `SDnCTL` + `SDnSTS` dword (`+0x00..+0x03`).
-///
-/// Bits 31:24 (`SDnSTS`, RW1C) are always strictly zero so writing this value to
-/// `sd_base + SD_CTL_LO` never accidentally clears pending `BCIS`/`FIFOE`/`DESE`
-/// status bits while atomically updating `SDnCTL[23:0]` (including `STRM` tag).
 pub const fn sd_ctl_dword(stream_tag: u8, ctl_lo: u16) -> u32 {
     (((stream_tag & 0x0F) as u32) << 20) | (ctl_lo as u32)
 }
 
-/// Byte offset of stream `sd_idx`'s 32-bit DMA position inside the 4 KiB `DPLBASE` page (8 bytes/entry).
 pub const fn dpl_entry_offset(sd_idx: u8) -> usize {
     (sd_idx as usize) * 8
 }
 
-/// Resolve the active stream DMA byte position from `DPLBASE` RAM first (zero MMIO),
-/// distinguishing real hardware wrapping legitimately to byte `0` (`*dpl_ever_nonzero == true`)
-/// from emulators such as QEMU that never write `DPLBASE` (`*dpl_ever_nonzero == false`).
-///
-/// Once `DPLBASE` reports any valid non-zero offset `< cyclic_bytes`, `*dpl_ever_nonzero`
-/// latches to `true` and subsequent `0` readings are trusted directly without falling back
-/// to `SD_LPIB` MMIO. If neither source is valid, return `None` rather
-/// than reporting a wrap and releasing descriptors still owned by DMA.
 pub fn resolve_dma_pos(dpl_pos: u32, dpl_ever_nonzero: &mut bool, cyclic_bytes: u32, read_lpib: impl FnOnce() -> u32) -> Option<u32> {
     if cyclic_bytes == 0 {
         return None;
@@ -329,10 +293,6 @@ pub const fn decode_ring_size(size_reg: u8) -> Option<(u8, u16)> {
         None
     }
 }
-
-// ---------------------------------------------------------------------------
-// Verb Builder, Parameter & UNSOL RIRB Decoders
-// ---------------------------------------------------------------------------
 
 pub const fn verb(cad: u8, nid: u8, verb_id: u16, payload: u16) -> u32 {
     let head = (((cad & 0x0F) as u32) << 28) | ((nid as u32) << 20);
@@ -377,7 +337,6 @@ pub const fn parse_func_group_type(raw: u32) -> u8 {
     (raw & 0xFF) as u8
 }
 
-/// Decoded HDA unsolicited response from an 8-byte RIRB entry (HDA 1.0a §7.3.6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnsolEvent {
     pub cad: u8,
@@ -504,10 +463,6 @@ pub const fn amp_gain_payload(set_output: bool, set_input: bool, index: u8, mute
     }
     p | ((gain & 0x7F) as u16)
 }
-
-// ---------------------------------------------------------------------------
-// Dynamic Codec Graph Walker (Playback + Full-Duplex Capture + UNSOL)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WidgetInfo {
@@ -670,7 +625,6 @@ fn score_input_pin(w: &WidgetInfo) -> Option<(InputKind, u32)> {
     Some((kind, base + pin_presence_bonus(w)))
 }
 
-/// Cycle-safe BFS from `pin_nid` upstream to the nearest Audio Output (DAC).
 fn find_dac_path(codec: &CodecGraph, pin_nid: u8) -> Option<Vec<PathStep>> {
     let (mut visited, mut downstream, mut queue) = ([false; 256], [None; 256], [(0u8, 0usize); 256]);
     let (mut head, mut tail, mut found_dac) = (0usize, 1usize, None);
@@ -721,7 +675,6 @@ fn find_dac_path(codec: &CodecGraph, pin_nid: u8) -> Option<Vec<PathStep>> {
     Some(steps)
 }
 
-/// Cycle-safe BFS from `adc_nid` upstream to the highest-scoring input `PinComplex`.
 fn find_input_pin_path(codec: &CodecGraph, adc_nid: u8) -> Option<(InputKind, u32, Vec<PathStep>)> {
     let (mut visited, mut parent, mut queue) = ([false; 256], [None; 256], [(0u8, 0usize); 256]);
     let (mut head, mut tail, mut best_pin) = (0usize, 1usize, None);
@@ -851,8 +804,6 @@ pub fn select_best_input_route(codecs: &[CodecGraph]) -> Option<(usize, InputRou
     best
 }
 
-/// Negotiate common 16/24-bit `StreamGeometry` across all reachable output/capture
-/// converters (including hotpluggable pins on the same or alternate codecs).
 pub fn select_bus_geometry(
     codecs: &[CodecGraph],
     out_route: &(usize, OutputRoute),
@@ -955,8 +906,6 @@ pub fn build_route_verbs(route: &OutputRoute, codec: &CodecGraph, stream_tag: u8
     for (pos, step) in route.steps.iter().enumerate() {
         let Some(w) = codec.widget(step.nid) else { continue };
         if pos == 0 {
-            // Program converter format BEFORE attaching stream tag so live cross-codec
-            // switches never transiently latch an active HDA stream with a stale format.
             verbs.push(verb(cad, w.nid, VERB_SET_STREAM_FORMAT, format));
             verbs.push(verb(cad, w.nid, VERB_SET_CONVERTER_STREAM, ((stream_tag & 0x0F) as u16) << 4));
             if w.caps & AWC_DIGITAL != 0 {
@@ -970,7 +919,6 @@ pub fn build_route_verbs(route: &OutputRoute, codec: &CodecGraph, stream_tag: u8
         if matches!(w.widget_type(), WidgetType::AudioSelector | WidgetType::PinComplex) && w.connections.len() > 1 {
             verbs.push(verb(cad, w.nid, VERB_SET_CONN_SELECT, step.conn_index as u16));
         }
-        // On a PinComplex, AWC_IN_AMP is the capture (mic/line-in) amp, not playback.
         if w.widget_type() != WidgetType::PinComplex && w.caps & AWC_IN_AMP != 0 && step.conn_index < 16 {
             push_amp_unmute(&mut verbs, cad, w.nid, false, true, step.conn_index, w.effective_in_amp_caps(codec.afg_in_amp_caps));
             push_mute_unused_mixer_inputs(&mut verbs, cad, w, step.conn_index);
@@ -1078,10 +1026,6 @@ pub const fn codec_display_name(vendor_id: u16, device_id: u16, kind: RouteKind)
     }
 }
 
-// ---------------------------------------------------------------------------
-// BDL Layout & Period DMA Playback / Capture State Machines
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BdlEntry {
     pub addr: u64,
@@ -1140,7 +1084,6 @@ impl RingCore {
     }
 
     fn step_periods(&mut self, dma_pos: u32) -> usize {
-        // An IRQ alone does not prove that DMA released a period.
         if dma_pos >= self.geom.cyclic_bytes {
             return 0;
         }
@@ -1239,8 +1182,6 @@ impl PlaybackState {
         mut read_ring: impl FnMut(usize, &mut [u8]),
         mut write_dma: impl FnMut(usize, &[u8]),
     ) -> u32 {
-        // DMA may traverse the entire BDL before the next service call.
-        // Every descriptor must be ready before RUN is asserted.
         for p in 0..NUM_PERIODS {
             let _ = self.fill_one_period(p, write_pos, &mut read_ring, &mut write_dma);
         }
@@ -1370,10 +1311,6 @@ impl CaptureState {
         DrainResult { periods_drained: n, write_pos: self.0.cursor, frames_written: written_total, overruns_added: ov_total }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Comprehensive Host Unit & DST Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1523,7 +1460,6 @@ mod tests {
         assert_eq!((input_stream_base(0), input_stream_index(0), dpl_entry_offset(0)), (0x80, 0, 0));
         assert_eq!((output_stream_base(g.iss, 0), output_stream_index(g.iss, 0), dpl_entry_offset(7)), (0x80 + 7 * 0x20, 7, 56));
 
-        // Real silicon DPLBASE: non-zero latches `dpl_ever_nonzero`, then wrap-to-0 trusts DPLBASE with zero MMIO.
         let mut dpl_seen = false;
         let mut mmio_called = false;
         assert_eq!(
@@ -1537,13 +1473,12 @@ mod tests {
         assert_eq!(
             resolve_dma_pos(0, &mut dpl_seen, CYCLIC_BYTES, || {
                 mmio_called = true;
-                CYCLIC_BYTES - 64 // simulated lagging SD_LPIB must NOT be consulted
+                CYCLIC_BYTES - 64
             }),
             Some(0)
         );
         assert!(dpl_seen && !mmio_called);
 
-        // QEMU fallback: DPLBASE always 0 -> dpl_ever_nonzero stays false -> consults SD_LPIB.
         let mut qemu_dpl_seen = false;
         assert_eq!(
             resolve_dma_pos(0, &mut qemu_dpl_seen, CYCLIC_BYTES, || {
@@ -1554,7 +1489,6 @@ mod tests {
         );
         assert!(!qemu_dpl_seen && mmio_called);
 
-        // Out-of-range DPLBASE must NOT latch dpl_ever_nonzero and falls back safely.
         let mut bad_dpl_seen = false;
         assert_eq!(resolve_dma_pos(CYCLIC_BYTES + 4, &mut bad_dpl_seen, CYCLIC_BYTES, || u32::MAX), None);
         assert!(!bad_dpl_seen);
@@ -1579,7 +1513,6 @@ mod tests {
         assert_eq!(cap >> 24, 0);
         assert_eq!((cap >> 20) & 0x0F, CAPTURE_STREAM_TAG as u32);
 
-        // Tag > 15 must be masked to 4 bits and never spill into bits 31:24 (SD_STS).
         let masked = sd_ctl_dword(0xFF, SD_CTL_SRST);
         assert_eq!(masked >> 24, 0);
         assert_eq!((masked >> 20) & 0x0F, 0x0F);
@@ -1615,7 +1548,6 @@ mod tests {
         assert!(verbs.contains(&verb(0, 0x02, VERB_SET_POWER_STATE, POWER_D0)));
         assert!(verbs.contains(&verb(0, 0x21, VERB_SET_POWER_STATE, POWER_D0)));
         assert!(verbs.contains(&verb(0, 0x02, VERB_SET_AMP_GAIN_MUTE, amp_gain_payload(true, false, 0, false, 0x57))));
-        // Unused mixer input index 1 (0x0B loopback) is explicitly muted.
         assert!(verbs.contains(&verb(0, 0x0C, VERB_SET_AMP_GAIN_MUTE, amp_gain_payload(false, true, 1, true, 0))));
         assert!(verbs.contains(&verb(0, 0x21, VERB_SET_PIN_CONTROL, PIN_CTL_OUT_EN | PIN_CTL_HP_EN)));
         assert!(verbs.contains(&verb(0, 0x21, VERB_SET_EAPD_BTL, EAPD_ENABLE)));
@@ -1629,8 +1561,6 @@ mod tests {
         let ev = parse_unsol_rirb((hp_jack.tag as u32) << 26, RIRB_EX_UNSOL).expect("unsol");
         assert_eq!(ev, UnsolEvent { cad: 0, tag: hp_jack.tag, subtag: 0 });
 
-        // Unplug headphones -> deactivate ALC256 (mute + EAPD=0 + PIN_CTL=0 + STREAM=0)
-        // and dynamically switch to Intel HDMI Display Audio (Codec 2) with DIGEN=1.
         assert!(apply_pin_sense_update(&mut codecs, ev.cad, hp_jack.nid, 0));
         let (new_idx, new_route) = select_best_codec_route(&codecs).expect("hdmi fallback");
         assert_eq!((new_idx, new_route.cad, new_route.kind, new_route.pin_nid()), (1, 2, RouteKind::Digital, 0x04));
@@ -1651,7 +1581,6 @@ mod tests {
         assert!(hdmi_verbs.contains(&verb(2, 0x02, VERB_SET_DIGI_CONV_1, DIGI_CONV_EN)));
         assert!(hdmi_verbs.contains(&verb(2, 0x04, VERB_SET_PIN_CONTROL, PIN_CTL_OUT_EN)));
 
-        // Replug headphones -> deactivate HDMI (PIN_CTL=0 + DIGI_CONV_1=0 + STREAM=0) -> back to HP.
         let deact_hdmi = build_deactivate_route_verbs(&new_route, &codecs[1]);
         assert!(deact_hdmi.contains(&verb(2, 0x04, VERB_SET_PIN_CONTROL, 0)));
         assert!(deact_hdmi.contains(&verb(2, 0x02, VERB_SET_DIGI_CONV_1, 0)));
@@ -1885,9 +1814,6 @@ mod tests {
 
     #[test]
     fn selector_nonzero_index_and_amp_unity_gain_clamping() {
-        // 0 dB unity gain: mute-only -> 0, ALC256 0..0x57 (-65.25..0 dB) -> 0x57,
-        // boost amp (offset 0x17 < num_steps 0x3F -> +30 dB max) -> 0x17 (0 dB, never clips!),
-        // mic boost (offset 0, 3 steps) -> 0 (0 dB), malformed offset > num_steps -> clamped to num_steps.
         assert_eq!(amp_unity_gain(0x8000_0000), 0);
         assert_eq!(amp_unity_gain(0x8002_5757), 0x57);
         assert_eq!(amp_unity_gain(0x8005_3F17), 0x17);
@@ -1905,7 +1831,6 @@ mod tests {
             widgets: vec![
                 widget(4, awc_out(AWC_OUT_AMP), vec![]),
                 widget(9, (0x3 << 20) | AWC_CONN_LIST | AWC_IN_AMP | AWC_OUT_AMP, vec![0x70, 0x71, 4]),
-                // Bidirectional combo pin with AWC_IN_AMP: playback route must NOT touch its capture input amp.
                 pin(0x1B, (0x4 << 20) | AWC_CONN_LIST | AWC_IN_AMP | AWC_OUT_AMP, PIN_CAP_OUT, 0x0101_4010, 0, vec![9]),
             ],
         };
@@ -1922,7 +1847,6 @@ mod tests {
     #[test]
     fn bus_geometry_intersects_same_codec_hotplug_dacs() {
         let mut c = alc256_codec(0, true);
-        // Make Speaker pin 0x14 physically connected (fixed internal speaker) and routed to 16-bit-only DAC 0x03.
         c.widget_mut(0x14).unwrap().config_default = 0x9017_0110;
         c.widget_mut(0x14).unwrap().connections = vec![0x0D];
         let dac3 = c.widget_mut(0x03).unwrap();
@@ -1932,7 +1856,6 @@ mod tests {
         let codecs = vec![c];
         let out_sel = select_best_codec_route(&codecs).expect("hp");
         assert_eq!(out_sel.1.dac_nid(), 0x02);
-        // Must downgrade to 16-bit because unplugging headphones switches to Speaker -> 16-bit-only DAC 0x03.
         assert_eq!(select_bus_geometry(&codecs, &out_sel, None), StreamGeometry::s16le());
     }
 }

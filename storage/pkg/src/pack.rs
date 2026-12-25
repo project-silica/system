@@ -1,22 +1,3 @@
-//! Packed signed system bundles carried in a single boot-archive file (`syspkgs`).
-//!
-//! Format (little-endian):
-//! ```text
-//! 0   "SILICA SYSPK" (12 bytes)
-//! 12  version: u32 (1)
-//! 16  bundles: u32 (0..=MAX_BUNDLES)
-//!     for each bundle:
-//!       manifest_len: u32, manifest bytes
-//!       sig: [u8; pkgsig::LEN]
-//!       file_count: u32 (must equal manifest.len())
-//!       for each file (in manifest order):
-//!         file_len: u64, file bytes
-//! ```
-//!
-//! Untrusted until `pkgstore` checks every bundle's Ed25519 + ML-DSA-87
-//! signature against `system.keys` and every file's BLAKE2s-256 against its
-//! manifest.
-
 use alloc::vec;
 use alloc::vec::Vec;
 use silica_formats::pkgsig;
@@ -25,17 +6,14 @@ use crate::{Invalid, Manifest};
 
 const PACK_MAGIC: &[u8; 12] = b"SILICA SYSPK";
 const PACK_VERSION: u32 = 1;
-/// Maximum bundles in one system pack.
 pub const MAX_BUNDLES: usize = 64;
 
-/// Byte range `[offset, offset + len)` inside the `syspkgs` backing frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub offset: usize,
     pub len: usize,
 }
 
-/// One parsed entry from a `syspkgs` archive (before signature/digest verification).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackBundle {
     pub manifest: Span,
@@ -43,8 +21,6 @@ pub struct PackBundle {
     pub files: Vec<Span>,
 }
 
-/// Read-only random-access byte source (a slice in tests, or a `Lent` read-only
-/// frame in `pkgstore` so ELFs are never copied into heap).
 pub trait PackReader {
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
@@ -66,14 +42,12 @@ impl PackReader for [u8] {
     }
 }
 
-/// Borrowed bundle inputs passed to [`encode_pack`].
 pub struct PackInput<'a> {
     pub manifest: &'a [u8],
     pub sig: &'a [u8; pkgsig::LEN],
     pub files: &'a [&'a [u8]],
 }
 
-/// Encode signed bundles (with files in manifest order) into a `syspkgs` blob.
 pub fn encode_pack(bundles: &[PackInput<'_>]) -> Result<Vec<u8>, Invalid> {
     if bundles.len() > MAX_BUNDLES {
         return Err(Invalid::Format);
@@ -104,10 +78,6 @@ pub fn encode_pack(bundles: &[PackInput<'_>]) -> Result<Vec<u8>, Invalid> {
     Ok(out)
 }
 
-/// Parse the structural spans of a `syspkgs` archive without copying file payloads.
-///
-/// Callers MUST verify `sig` against `system.keys` and every file's digest
-/// against its manifest before trusting any bundle.
 pub fn parse_pack<R: PackReader + ?Sized>(src: &R) -> Result<Vec<PackBundle>, Invalid> {
     let total = src.len();
     if total < 20 {
@@ -172,7 +142,6 @@ pub fn parse_pack<R: PackReader + ?Sized>(src: &R) -> Result<Vec<PackBundle>, In
         }
         out.push(PackBundle { manifest, sig, files });
     }
-    // Page-aligned ramdisk frames pad trailing bytes with zeros; refuse non-zero tail.
     let mut chunk = vec![0u8; 4096];
     while at < total {
         let n = chunk.len().min(total - at);

@@ -6,17 +6,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# What the device manager starts this driver for, and the configuration it
-# sets before (silica_driver documents the forms): 0x60 = 0x0003 (a reset on
-# the second timeout, the 1 kHz clock, no interrupt), 0x68 = 0x02 (enabled).
 [package.metadata.silica]
 drivers = ["pci 8086:25ab"]
 config = ["60:2:0003", "68:1:02"]
-# Its registers are all it uses: no DMA, so it runs (and the machine is
-# watched) where DMA cannot be confined. Its device is left without bus
-# mastering, so it raises no interrupts either (a message interrupt is a
-# write the device masters the bus for, and INTx is off): it needs none.
-# Only an exact device identity may say so (`pci`, not a class).
 dma = false
 
 [[bin]]

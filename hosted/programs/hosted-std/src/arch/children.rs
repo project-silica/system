@@ -1,5 +1,3 @@
-//! Programs a program starts (`__silica_sys_native_proc_spawn_ex`).
-
 unsafe extern "C" {
     fn __silica_sys_native_obj_new(ty: u32, bits: u8, slot_out: *mut u64) -> u64;
     fn __silica_sys_native_obj_destroy(id: u64) -> i32;
@@ -36,7 +34,6 @@ struct Spawn {
 const ID: u64 = 7;
 const FAULT_BADGE: u64 = 1 << 62;
 
-/// Start `image`: its handle, or the error number.
 fn start(image: &[u8], ends_on: u64) -> Result<u64, i32> {
     let spec = Spawn {
         image_ptr: image.as_ptr(),
@@ -62,23 +59,19 @@ fn start(image: &[u8], ends_on: u64) -> Result<u64, i32> {
         opts_len: 0,
     };
     let mut child = 0;
-    // SAFETY: the image lives through the call, and empty lists are null with
-    // no length, as the call allows.
     match unsafe { __silica_sys_native_proc_spawn_ex(&spec, &mut child) } {
         0 => Ok(child),
         e => Err(e),
     }
 }
 
-/// A program of one page that does what no program may, at its first
-/// instruction.
 fn faults_at_once() -> Vec<u8> {
     const AT: u64 = 0x40_0000;
     const CODE: u64 = 64 + 56;
     #[cfg(target_arch = "x86_64")]
-    let (machine, instruction): (u16, &[u8]) = (62, &[0x0f, 0x0b]); // ud2
+    let (machine, instruction): (u16, &[u8]) = (62, &[0x0f, 0x0b]);
     #[cfg(target_arch = "aarch64")]
-    let (machine, instruction): (u16, &[u8]) = (183, &[0; 4]); // udf #0
+    let (machine, instruction): (u16, &[u8]) = (183, &[0; 4]);
     let size = CODE + instruction.len() as u64;
     let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     for half in [2u16, machine] {
@@ -92,7 +85,6 @@ fn faults_at_once() -> Vec<u8> {
     for half in [64u16, 56, 1, 64, 0, 0] {
         elf.extend(half.to_le_bytes());
     }
-    // Loaded, readable and executable.
     for word in [1u32, 5] {
         elf.extend(word.to_le_bytes());
     }
@@ -110,15 +102,12 @@ pub fn run_checks(check: fn(&str, bool)) {
     const FOREVER: u32 = 1;
     let image = faults_at_once();
     let mut ends_on = 0;
-    // SAFETY: the slot goes to a local.
     let object = unsafe { __silica_sys_native_obj_new(ENDPOINT, 0, &mut ends_on) };
     check("what is no program is refused as that", start(b"not a program", ends_on) == Err(ENOEXEC));
     check("a program with nowhere to say it ended is refused", start(&image, 0) == Err(EBADF));
     let child = start(&image, ends_on);
     check("a program is started", child.is_ok());
     let (mut badge, mut label, mut words) = (0, 0, [0u64; 4]);
-    // SAFETY: the message goes to locals; the endpoint and the child are this
-    // function's own.
     unsafe {
         let heard = __silica_sys_native_raw_recv(ends_on, FOREVER, 0, &mut badge, &mut label, words.as_mut_ptr()) == 0;
         const INSTRUCTION_FAULT: u64 = 0xFFFF_0000_0000 + 2;

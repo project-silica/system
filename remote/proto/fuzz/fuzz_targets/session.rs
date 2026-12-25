@@ -1,12 +1,3 @@
-//! The remote management session as a hostile connection drives it: bytes
-//! on TCP before any handshake (anyone on the network), and, after an
-//! honest handshake, messages that are forged or that are sealed honestly
-//! around a hostile plaintext (an owner's client that is broken). Nothing
-//! may panic; a forged message never opens, an honest one always does, and
-//! every view a parser returns lies inside its input. With wire version 2
-//! it also makes honest handshakes carrying the fuzzer's payloads (a
-//! stamp, or anything else) and ones the network changed on the way: a
-//! payload arrives whole, a changed message never opens.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -18,7 +9,6 @@ fn inside(outer: &[u8], inner: &[u8]) {
     assert!(i >= o && i + inner.len() <= o + outer.len(), "a view outside its input");
 }
 
-/// Every whole message in `input`, as the machine's service finds them.
 fn frames(mut input: &[u8], mut each: impl FnMut(&[u8])) {
     loop {
         match Frames::next(input) {
@@ -41,10 +31,6 @@ fn plaintext(plain: &[u8]) {
     }
 }
 
-/// An honest handshake whose two payloads the fuzzer chooses (a first
-/// message's stamp, or anything an owner's client might put there): both
-/// arrive whole, the stamp parser takes exactly what a stamp is, and the
-/// session's keys agree both ways.
 fn payloads(machine: &Keypair, owner: &Keypair, rest: &[u8]) {
     let [a, b, rest @ ..] = rest else { return };
     let (n1, n2) = (usize::from(*a) % 129, usize::from(*b) % 65);
@@ -68,14 +54,10 @@ fn payloads(machine: &Keypair, owner: &Keypair, rest: &[u8]) {
     assert_eq!(owner_side.open(&mut m).map(|n| &m[..n]), Ok(rest), "the machine's message opens for the owner");
 }
 
-/// An honest handshake whose first or second message the network changes
-/// (the fuzzer's bytes XORed in at the positions it names): a changed
-/// message never opens, an unchanged one always does.
 fn tampered(machine: &Keypair, owner: &Keypair, rest: &[u8]) {
     let [which, rest @ ..] = rest else { return };
     let mut first = [0u8; noise::FIRST + silica_remote::STAMP];
     let (init, n1) = Initiator::start(PROLOGUE, owner, &machine.public, &mut [3; 32], &silica_remote::stamp(5), &mut first).unwrap();
-    // Flips that cancel out change nothing: what changed is compared.
     let flip = |m: &mut [u8]| {
         for pair in rest.chunks_exact(2) {
             let at = usize::from(pair[0]) % m.len();
@@ -107,11 +89,6 @@ fn tampered(machine: &Keypair, owner: &Keypair, rest: &[u8]) {
     }
 }
 
-/// The hash the handshake is built on, as the fuzzer feeds it: BLAKE2s
-/// over the fuzzer's bytes in the pieces it chooses (each boundary a
-/// different path through the block buffer) gives the one-shot digest;
-/// keyed and as HMAC and HKDF under a key of the fuzzer's, it is a
-/// function of its inputs (computed twice, the same).
 fn hashes(rest: &[u8]) {
     use silica_crypto::blake2s::{Blake2s, hash, hkdf2, hmac};
     let [k, cut, rest @ ..] = rest else { return };
@@ -137,8 +114,6 @@ fuzz_target!(|data: &[u8]| {
     let machine = Keypair::new([7; 32]);
     let owner = Keypair::new([9; 32]);
     match mode {
-        // Modes added with wire version 2 take the top nine values, so the
-        // seeds made before keep their meaning (mode % 3).
         247..=249 => hashes(rest),
         250..=252 => payloads(&machine, &owner, rest),
         253..=255 => tampered(&machine, &owner, rest),
@@ -146,23 +121,17 @@ fuzz_target!(|data: &[u8]| {
     }
     match mode % 3 {
         _ if mode >= 247 => {}
-        // Before a handshake: whatever arrives is a first message.
         0 => frames(rest, |f| {
             let mut m = f.to_vec();
             if let Ok((r, n)) = Responder::read(PROLOGUE, &machine, &mut m) {
-                // Only the owner's key, sealed to this machine, opens; the
-                // fuzzer holds neither secret.
                 assert!(n <= m.len());
                 let _ = r.peer();
                 let _ = silica_remote::stamp_of(&m[..n]);
             }
-            // The time a payload carries, on anything.
             if let Some(t) = silica_remote::stamp_of(f) {
                 assert_eq!(silica_remote::stamp(t)[..], f[..]);
             }
         }),
-        // An open session, then frames: an even first byte is sealed by the
-        // honest owner around the rest, an odd one is sent as it is.
         1 => {
             let mut first = [0u8; noise::FIRST + silica_remote::STAMP];
             let made = silica_remote::stamp(u64::from(mode));
@@ -187,7 +156,6 @@ fuzz_target!(|data: &[u8]| {
                 }
             });
         }
-        // The parsers of a plaintext, on anything.
         _ => plaintext(rest),
     }
 });

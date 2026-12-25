@@ -1,15 +1,3 @@
-//! Silica Glass Desktop Shell (`shelld`) — unprivileged, restartable desktop
-//! chrome process (`Dock`, `Popovers`, `Command Prism`, `App Switcher`,
-//! `Notification Banners`, and `Lock / Login`).
-//!
-//! Holds ZERO root filesystem authority. Talks strictly over typed IDL protocols:
-//! - `silica.ui.Compositor:surface+shell`
-//! - `silica.session.Manager:observe+control+launch`
-//! - `silica.audio.Mixer:control`
-//! - `silica.net.Tcp:observe`
-//! - `silica.ui.Notifications:shell` (obtained from `sessiond::open_notifications`)
-//! - Read-only `/home/<user>` `silica.fs.Directory` (obtained from `sessiond::open_home`, dropped on lock)
-
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -49,7 +37,6 @@ use shelld::switcher::{build_switcher_view, handle_switcher_key, switcher_size};
 
 silica_rt::main!(shell_main);
 
-// Non-colliding `slots::EVENTS` bits for zero-poll event-driven wakeups.
 const SIG_DOCK_EV: u64 = 1 << 16;
 const SIG_POPUP_EV: u64 = 1 << 17;
 const SIG_OVERLAY_EV: u64 = 1 << 18;
@@ -60,13 +47,6 @@ const SIG_HOTKEY: u64 = 1 << 22;
 const SIG_PREFS_CHANGED: u64 = 1 << 23;
 const SIG_NOTIF_CHANGED: u64 = 1 << 24;
 
-// Canonical init service grant order from `system/desktop/shell/Cargo.toml`:
-//   needs = [
-//     "silica.ui.Compositor:surface+shell",
-//     "silica.session.Manager:observe+control+launch",
-//     "silica.audio.Mixer:control",
-//     "silica.net.Tcp:observe",
-//   ]
 const SLOT_COMPOSITOR: Cap = Cap(slots::FIRST_GRANT);
 const SLOT_SESSION: Cap = Cap(slots::FIRST_GRANT + 1);
 const SLOT_AUDIO: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -95,7 +75,6 @@ struct ShellAppState {
     display_h: u32,
     atlas: GlyphAtlas,
 
-    // Active surfaces (created/destroyed strictly on demand).
     login_surf: Option<Surface>,
     login_view: LoginView,
     dock_surf: Option<Surface>,
@@ -425,7 +404,6 @@ impl ShellAppState {
         self.model.home_files = entries;
     }
 
-    /// Tear down or spawn Login vs Dock surfaces whenever locked state flips.
     fn sync_lock_surfaces(&mut self) {
         if self.model.locked {
             self.picture = None;
@@ -610,8 +588,6 @@ impl ShellAppState {
         surf.set_initial_dark_theme(self.model.prefs.dark_theme);
         if surf.connect() {
             let mat = [MaterialRegion { x: 0, y: 0, width: ow, height: oh, radius: Radii::PANEL, kind: MaterialKind::Popover }];
-            // A launcher is all content. The fallback window title bar would
-            // steal presses on the search field and Escape button.
             let content = silica_protocols::ui::surface::Rect { x: 0, y: 0, width: ow, height: oh };
             surf.set_regions(&[], &[content], &mat);
             self.overlay_surf = Some(surf);
@@ -623,7 +599,6 @@ impl ShellAppState {
     }
 
     fn close_overlay(&mut self) {
-        // Explicitly remove the input grab before focusing the selected window.
         if let Some(mut surface) = self.overlay_surf.take() {
             surface.activate(silica_sdk::HeaderControl::Close);
         }
@@ -680,8 +655,6 @@ impl ShellAppState {
                     self.dock_view.launch(target.split(':').next().unwrap_or(&target), silica_rt::clock().now());
                     self.dirty_dock = true;
                 }
-                // Activation delivers arguments to an existing app. Only the
-                // shell can bring its window back in front of the desktop.
                 let launched = if let Some(page) = target.strip_prefix("settings:") {
                     let args = [page];
                     self.sess.launch_with_args("settings", Array::new(&args)).ok().map(|_| "settings")
@@ -921,7 +894,6 @@ impl ShellAppState {
         let mut cmds: Vec<ShellCommand> = Vec::new();
         let mut login_acts: Vec<LoginAction> = Vec::new();
 
-        // 1. Login surface events
         if let Some(ref mut surf) = self.login_surf {
             let mut evs = Vec::new();
             surf.poll_events(&mut evs);
@@ -976,7 +948,6 @@ impl ShellAppState {
         if let Some(s) = &mut self.picture {
             s.poll_events(&mut Vec::new());
         }
-        // 2. Dock surface events
         let mut dock_configured = false;
         if let Some(ref mut surf) = self.dock_surf {
             let mut evs = Vec::new();
@@ -1001,7 +972,6 @@ impl ShellAppState {
             self.refresh_session();
         }
 
-        // 3. Popover surface events
         if let (Some(kind), Some(surf)) = (self.popup_kind.clone(), self.popup_surf.as_mut()) {
             let mut evs = Vec::new();
             surf.poll_events(&mut evs);
@@ -1031,7 +1001,6 @@ impl ShellAppState {
             }
         }
 
-        // 4. Overlay surface events (Prism or Switcher)
         if self.overlay_kind != OverlayKind::None
             && let Some(surf) = self.overlay_surf.as_mut()
         {
@@ -1096,7 +1065,6 @@ impl ShellAppState {
             }
         }
 
-        // 5. Notification banner events
         if let (Some(nid), Some(surf)) = (self.banner_notif_id, self.banner_surf.as_mut())
             && let Some(notif) = self.model.notifications.iter().find(|n| n.id == nid).cloned()
         {
@@ -1126,7 +1094,6 @@ impl ShellAppState {
         let th = self.current_theme();
         let dark = self.model.prefs.dark_theme;
 
-        // 1. Login surface
         if self.dirty_login
             && let Some(ref mut surf) = self.login_surf
         {
@@ -1141,7 +1108,6 @@ impl ShellAppState {
 
         self.dirty_dock |= self.dock_view.advance(silica_rt::clock().now());
         self.ensure_dock_surface();
-        // 2. Dock surface
         if self.dirty_dock
             && let Some(ref mut surf) = self.dock_surf
             && let Some(mut canvas) = surf.scaled_canvas()
@@ -1156,7 +1122,6 @@ impl ShellAppState {
             self.dirty_dock = false;
         }
 
-        // 3. Popover surface
         if self.dirty_popup
             && let (Some(kind), Some(surf)) = (self.popup_kind.clone(), self.popup_surf.as_mut())
         {
@@ -1171,7 +1136,6 @@ impl ShellAppState {
             }
         }
 
-        // 4. Overlay surface
         if self.dirty_overlay
             && self.overlay_kind != OverlayKind::None
             && let Some(surf) = self.overlay_surf.as_mut()
@@ -1204,7 +1168,6 @@ impl ShellAppState {
             }
         }
 
-        // 5. Notification banner surface
         if self.dirty_banner
             && let (Some(nid), Some(surf)) = (self.banner_notif_id, self.banner_surf.as_mut())
             && let Some(notif) = self.model.notifications.iter().find(|n| n.id == nid).cloned()
@@ -1221,7 +1184,6 @@ impl ShellAppState {
         }
     }
 
-    /// Reconnect surfaces and watches cleanly if the compositor restarted.
     fn recover_if_lost(&mut self) {
         let comp_lost = self.compositor_needs_reconnect
             || self.dock_surf.as_ref().is_some_and(|s| s.lost().is_some())
@@ -1340,7 +1302,6 @@ fn shell_main(_info: &'static ProcessInfo) -> i64 {
         app.refresh_clock();
 
         if bits == 0 && !app.dock_view.animating() {
-            // Minute boundary crossed — update displayed clock.
             app.dirty_dock = true;
             app.dirty_login = true;
             if app.popup_kind == Some(PopoverKind::Clock) {

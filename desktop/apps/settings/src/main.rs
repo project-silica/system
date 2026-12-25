@@ -1,16 +1,3 @@
-//! Silica OS M6 desktop **Settings** application binary (`#![no_std]`, `#![no_main]`,
-//! `#![forbid(unsafe_code)]`).
-//!
-//! Spawned by `sessiond` from the boot archive with strictly capability-scoped grants:
-//! - `FIRST_GRANT + 0`: `silica.ui.Compositor` (`surface`)
-//! - `FIRST_GRANT + 1`: `silica.device.Manager` (`list`)
-//! - `FIRST_GRANT + 2`: `silica.audio.Mixer` (`control`)
-//! - `FIRST_GRANT + 3`: `silica.net.Tcp` (`observe`)
-//! - `FIRST_GRANT + 4`: `silica.system.Manager` (`observe`)
-//! - `FIRST_GRANT + 5`: `silica.system.Slots` (`read`)
-//! - `FIRST_GRANT + 6`: `silica.session.Manager` (`observe+control`)
-//! - `slots::EVENTS`: bit 0 signalled on compositor restart, bit 31 (`silica_rt::END`) on shutdown.
-
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -55,9 +42,6 @@ const SIG_SESSION_CHANGED: u64 = match app_signal_bit(1) {
 
 silica_rt::main!(main);
 
-/// Canonical SDK capability grants received from `sessiond` (`silica-app.toml`).
-/// Every provider is more trusted than this app, so no call carries a time
-/// limit: a provider that exits or is revoked ends the call from the kernel.
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + SLOT_COMPOSITOR);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + SLOT_DEVICES);
 const MIXER: Cap = Cap(slots::FIRST_GRANT + SLOT_AUDIO);
@@ -66,7 +50,6 @@ const SYSTEM: Cap = Cap(slots::FIRST_GRANT + SLOT_SYSTEM);
 const SLOTS: Cap = Cap(slots::FIRST_GRANT + SLOT_SLOTS);
 const SESSION: Cap = Cap(slots::FIRST_GRANT + SLOT_SESSION);
 
-/// Smallest size the settings layout supports.
 const MIN_WIDTH: u32 = 360;
 const MIN_HEIGHT: u32 = 300;
 
@@ -74,7 +57,6 @@ const fn is_maximized_or_tiled(tile: Tile) -> bool {
     matches!(tile, Tile::Left | Tile::Right | Tile::Maximized)
 }
 
-/// Live runtime state of the `settings` application.
 struct SettingsRuntime {
     ui: SettingsApp,
     surface: Surface,
@@ -123,8 +105,6 @@ impl SettingsRuntime {
         }
     }
 
-    /// Register persistent event-driven device-class watches (`silica.device.Manager::watch`)
-    /// so hot-plugging USB/input/display/audio/network hardware updates Settings live with 0 polling.
     fn register_device_watches(&mut self) {
         for class in [
             dev_mgr::Class::Display,
@@ -140,15 +120,12 @@ impl SettingsRuntime {
         }
     }
 
-    /// Arm one-shot session preference/state watch (`silica.session.Manager::watch_preferences`)
-    /// so theme, accent, grants, and compositor restarts update Settings live with 0 polling.
     fn register_session_watch(&mut self) {
         if let Some(note) = Self::derive_event_note(SIG_SESSION_CHANGED) {
             let _ = self.session.watch_preferences(note);
         }
     }
 
-    /// Connect (or reconnect after a compositor restart) and lay out for the configured size.
     fn connect_surface(&mut self) -> bool {
         if !self.surface.connect() {
             return false;
@@ -160,17 +137,14 @@ impl SettingsRuntime {
         true
     }
 
-    /// Push cursor shape update to compositor only when it changed.
     fn sync_cursor(&mut self) {
         let desired = self.ui.desired_cursor();
         self.surface.set_cursor(desired);
     }
 
-    /// Query every live IPC backend truthfully, degrading gracefully if any capability is unavailable/revoked.
     fn refresh_snapshot(&mut self) {
         let mut snap = SettingsSnapshot::default();
 
-        // 1. Compositor displays & theme
         if let Ok(rep) = self.surface.compositor().displays() {
             snap.displays_available = true;
             for d in rep.displays.iter() {
@@ -193,7 +167,6 @@ impl SettingsRuntime {
             .filter_map(|d| self.surface.compositor().variable_mode(d.id).is_ok_and(|r| r.supported).then_some(d.id))
             .collect();
 
-        // 2. Device manager: Input, USB, Network, TPM2
         let mut dev_any_ok = false;
         for (class, kind) in [(dev_mgr::Class::Input, DeviceKind::Input), (dev_mgr::Class::Usb, DeviceKind::Usb)] {
             let (ok, list) = list_devices_by_class(&mut self.devices, class, kind);
@@ -212,7 +185,6 @@ impl SettingsRuntime {
         }
         snap.devices_available = dev_any_ok;
 
-        // 3. Audio mixer outputs & telemetry
         let mut audio = AudioSnapshot::default();
         if let Ok(rep) = self.mixer.list_outputs() {
             audio.available = true;
@@ -242,7 +214,6 @@ impl SettingsRuntime {
         }
         snap.audio = audio;
 
-        // 4. Network stack (`silica.net.Tcp::inspect`)
         if let Ok(rep) = self.net.inspect() {
             snap.network.available = true;
             snap.network.ipv4 = rep.ipv4;
@@ -254,7 +225,6 @@ impl SettingsRuntime {
             snap.network.listeners = rep.listeners;
         }
 
-        // 5. System manager (`list` + `memory`)
         let mut from = 0u32;
         for _ in 0..32 {
             match self.system.list(from) {
@@ -281,7 +251,6 @@ impl SettingsRuntime {
             snap.system.mem_held_bytes = mem_rep.held;
         }
 
-        // 6. A/B System Slots (`silica.system.Slots::status`)
         snap.system.slots = match self.slots_client.status() {
             Ok(rep) => {
                 let mut entries = Vec::new();
@@ -294,7 +263,6 @@ impl SettingsRuntime {
             Err(_) => SlotsState::Unavailable,
         };
 
-        // 7. Session manager (`status`)
         if let Ok(rep) = self.session.status() {
             let st = rep.status;
             snap.system.session_user = String::from(st.user);
@@ -377,8 +345,6 @@ impl SettingsRuntime {
         self.ui.update_snapshot(snap);
     }
 
-    /// Render the current UI frame into the buffer the compositor is not showing, and present it.
-    /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
     fn render_and_present(&mut self) {
         self.ui.resize(self.surface.width(), self.surface.height());
         let Some(canvas) = self.surface.canvas() else { return };
@@ -388,7 +354,6 @@ impl SettingsRuntime {
         self.surface.present(&[]);
     }
 
-    /// Execute a semantic [`SettingsAction`] with truthful rollback on IPC error or revocation.
     fn execute_action(&mut self, action: SettingsAction) {
         match action {
             SettingsAction::SelectMode(id, width, height) => {
@@ -496,12 +461,10 @@ impl SettingsRuntime {
         }
     }
 
-    /// Drain all pending UI events from the compositor ring, coalescing rapid slider volume IPCs.
     fn drain_surface_events(&mut self) {
         let mut events = Vec::new();
         self.surface.poll_events(&mut events);
 
-        // Every configure (size, focus, theme, tile, scale) is drawn and presented.
         let mut needs_redraw = self.surface.behind();
         let mut needs_refresh = false;
         let mut pending_volume: Option<(u32, bool)> = None;
@@ -510,7 +473,6 @@ impl SettingsRuntime {
 
         for ev in events {
             if let UiEvent::Configure { .. } = ev {
-                // The surface already re-lent its buffers; the event carries the attached size.
                 let prev_size = self.ui.size();
                 self.ui.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
                 let outcome = self.ui.handle_event(ev);
@@ -541,7 +503,6 @@ impl SettingsRuntime {
             if let Some(act) = outcome.action {
                 match act {
                     SettingsAction::SetVolume(pct, muted) => {
-                        // Coalesce rapid drag SetVolume IPCs within the same event batch.
                         pending_volume = Some((pct, muted));
                     }
                     other => {
@@ -575,7 +536,6 @@ impl SettingsRuntime {
         }
     }
 
-    /// Handle signals on `slots::EVENTS`.
     fn handle_signals(&mut self, bits: u64) {
         if bits & silica_rt::END != 0 {
             silica_rt::exit(0);
@@ -597,7 +557,6 @@ impl SettingsRuntime {
     }
 }
 
-/// Paginate `silica.device.Manager::list` for a single device class.
 fn list_devices_by_class(
     client: &mut dev_mgr::Client<Channel, Handle>,
     class: dev_mgr::Class,
@@ -636,8 +595,6 @@ fn main(info: &'static ProcessInfo) -> i64 {
         });
     let mut rt = SettingsRuntime::new(initial_dark, initial_tab);
 
-    // Register live event watches BEFORE the initial snapshot so changes between
-    // watch registration and initial list/status are never missed (Move #2).
     rt.register_device_watches();
     rt.register_session_watch();
     rt.refresh_snapshot();

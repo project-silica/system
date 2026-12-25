@@ -8,8 +8,6 @@ publish.workspace = true
 
 [package.metadata.silica]
 drivers = ["pci 8086:a0c8", "class 04.03.00"]
-# Tiger Lake / Intel HDA TCSEL (offset 0x44, 1 byte = 0x00 -> TC0 snoop)
-# enables coherent CPU cache snooping for DMA while keeping PCI config read-only.
 config = ["44:1:00"]
 
 [lib]

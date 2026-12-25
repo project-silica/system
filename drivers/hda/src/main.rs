@@ -1,15 +1,3 @@
-//! Intel High Definition Audio (HDA 1.0a) driver providing `silica.audio.Device` v1.
-//!
-//! Targets Intel Tiger Lake-LP HDA/cAVS (`8086:a0c8` BAR 0 legacy HDA +
-//! Realtek ALC256 3.5mm jack/mic + Intel Display Audio HDMI/DP) and QEMU
-//! (`-device intel-hda -device hda-duplex`).
-//!
-//! Security & minimalism:
-//! - `#![forbid(unsafe_code)]`; all MMIO/DMA goes through `Mmio` and `Dma`/`DmaMemory`.
-//! - IOMMU least-privilege: CORB, BDLs, and playback PCM DMA buffers are mapped
-//!   device read-only; only RIRB, `DPLBASE`, and capture PCM DMA are device read-write.
-//! - Independent per-direction single-holder ownership (`in_use`); revoked client
-//!   rings (`mem::Lent`) stop only that stream cleanly; zero idle wakeups when stopped.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -57,9 +45,9 @@ silica_rt::main!(main);
 
 const IRQ_SIGNAL: u64 = MSI_SIGNAL;
 const RESET_TIMEOUT_NS: u64 = 100_000_000;
-const CRST_HOLD_NS: u64 = 100_000; // HDA 1.0a tRST >= 100 us link reset pulse
+const CRST_HOLD_NS: u64 = 100_000;
 const CODEC_ENUM_TIMEOUT_NS: u64 = 50_000_000;
-const CODEC_SETTLE_NS: u64 = 2_000_000; // >= 2 ms after CRST=1 (spec min 521 us; Tiger Lake ALC256 + HDMI need ~1-2 ms)
+const CODEC_SETTLE_NS: u64 = 2_000_000;
 const VERB_TIMEOUT_NS: u64 = 50_000_000;
 const STREAM_RESET_TIMEOUT_NS: u64 = 50_000_000;
 const MAX_RING_BITS: u8 = 30;
@@ -109,10 +97,6 @@ fn settle_u32(regs: &Mmio, off: usize, timeout: u64, what: &'static str, pred: i
     })
 }
 
-// ---------------------------------------------------------------------------
-// Codec Command Transport (CORB/RIRB DMA with ICOI/ICII Immediate fallback)
-// ---------------------------------------------------------------------------
-
 struct CorbRirb {
     _corb: DmaMemory,
     corb_mem: Mmio,
@@ -157,9 +141,6 @@ impl VerbBus {
         regs.write8(REG_CORBSIZE, (corb_reg & !0x03) | corb_sel);
         regs.write16(REG_CORBWP, 0);
 
-        // Intel PCH CORBRP reset sequence (HDA 1.0a §3.3.21): write 1<<15, bounded wait
-        // for bit 15 == 1 (tolerant of QEMU timeout which does not latch bit 15, but still
-        // failing closed on dead hardware 0xFFFF), then write 0 and wait for bit 15 == 0.
         regs.write16(REG_CORBRP, CORBRP_RST);
         match settle_u16(regs, REG_CORBRP, 2_000_000, "HDA CORBRP reset assert", |v| v & CORBRP_RST != 0) {
             Ok(()) => {}
@@ -176,9 +157,6 @@ impl VerbBus {
         regs.write32(REG_RIRBUBASE, (rirb_addr >> 32) as u32);
         regs.write8(REG_RIRBSIZE, (rirb_reg & !0x03) | rirb_sel);
         regs.write16(REG_RIRBWP, RIRBWP_RST);
-        // Set RINTCNT to 0xFF (255) while running polled CORB/RIRB enumeration so
-        // controllers (and QEMU ich9-intel-hda) do not stall CORB after 1 response
-        // when RIRBCTL_RINTCTL is disabled; `enable_unsol_irq` sets RINTCNT = 1.
         regs.write16(REG_RINTCNT, 0xFF);
         regs.write8(REG_RIRBSTS, RIRBSTS_RINTFL | RIRBSTS_RIRBOIS);
 
@@ -258,7 +236,6 @@ impl VerbBus {
     fn send(&mut self, regs: &Mmio, cad: u8, cmd: u32) -> Result<u32, DeviceError> {
         match self {
             VerbBus::CorbRirb(cr) => {
-                // Prevent polled-mode RINTCNT saturation on large multi-codec scans (>255 verbs).
                 if cr.corb_wp & 0x7F == 0 {
                     regs.write16(REG_RINTCNT, 0xFF);
                 }
@@ -352,10 +329,6 @@ impl VerbBus {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Codec Enumeration over VerbBus
-// ---------------------------------------------------------------------------
-
 fn enumerate_codec(bus: &mut VerbBus, regs: &Mmio, cad: u8) -> Result<Option<CodecGraph>, DeviceError> {
     let get_p = |bus: &mut VerbBus, nid, p| bus.send(regs, cad, verb(cad, nid, VERB_GET_PARAMETER, p));
     let vid_did = get_p(bus, 0, PARAM_VENDOR_ID)?;
@@ -440,10 +413,6 @@ fn enumerate_codec(bus: &mut VerbBus, regs: &Mmio, cad: u8) -> Result<Option<Cod
     }
     Ok(Some(CodecGraph { cad, vendor_id, device_id, afg_nid, afg_out_amp_caps, afg_in_amp_caps, afg_pcm_caps, widgets }))
 }
-
-// ---------------------------------------------------------------------------
-// Stream Hardware & Slot Management (Shared across Playback & Capture)
-// ---------------------------------------------------------------------------
 
 fn cap_live(cap: Cap) -> bool {
     matches!(sys::inspect_slot(slots::SPACE, cap.0), Ok(Some(_)))
@@ -540,8 +509,6 @@ impl StreamHw {
         if !is_dead_hw32(ssync) && (ssync & ssync_bit != 0) {
             regs.write32(REG_SSYNC, ssync & !ssync_bit);
         }
-        // 32-bit write with bits 31:24 == 0 preserves RW1C SD_STS while atomically setting
-        // RUN | IOCE | FEIE | DEIE and STRM tag in bits 23:20.
         regs.write32(self.sd_base + SD_CTL_LO, sd_ctl_dword(self.stream_tag, SD_CTL_RUN | SD_CTL_IOCE | SD_CTL_FEIE | SD_CTL_DEIE));
     }
 
@@ -752,7 +719,6 @@ impl HdaDriver {
                         );
                         self.active_output = (new_idx, new_route);
                     } else {
-                        // Roll back to previous output route so audio is not left muted/detached.
                         let restore =
                             build_route_verbs(&self.active_output.1, &self.codecs[self.active_output.0], STREAM_TAG, self.geom.hda_fmt);
                         for cmd in restore {
@@ -1056,9 +1022,6 @@ impl Events for HdaDriver {
         if inject::pending(Fault::Missed) {
             return;
         }
-        // Drain all active interrupt sources in a bounded loop so INTSTS.GIS drops to 0
-        // before returning, preventing edge-triggered MSI/MSI-X loss under concurrent
-        // playback + capture + UNSOL jack events.
         for pass in 0..MAX_IRQ_PASSES {
             let intsts = self.regs.read32(REG_INTSTS);
             if is_dead_hw32(intsts) {
@@ -1091,10 +1054,6 @@ impl Events for HdaDriver {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Entry Point & Hardware Bring-Up
-// ---------------------------------------------------------------------------
 
 fn main(info: &ProcessInfo) -> i64 {
     match run(info) {
@@ -1185,7 +1144,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let allow_capture = gcap.iss > 0 && input_stream_base(0) + SD_STRIDE <= regs.len();
     let dma = Dma::new(&device)?;
 
-    // 1. Reset HDA controller (CRST: 0 -> hold >= 100 us -> 1) with IRQs, DPLBASE, and SSYNC masked.
     regs.write32(REG_INTCTL, 0);
     regs.write16(REG_WAKEEN, 0);
     regs.write32(REG_DPLBASE, 0);
@@ -1196,8 +1154,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         return Err(DeviceError::Protocol("HDA GCTL read as 0xFFFFFFFF"));
     }
     if gctl & GCTL_CRST != 0 {
-        // Clear stale STATESTS BEFORE asserting CRST=0 so controllers that repopulate
-        // STATESTS during CRST 1->0 reset (e.g. QEMU ich9-intel-hda) keep their codec bits.
         regs.write16(REG_STATESTS, STATESTS_CODEC_MASK);
         regs.write32(REG_GCTL, gctl & !GCTL_CRST);
         settle_u32(&regs, REG_GCTL, RESET_TIMEOUT_NS, "HDA CRST assert", |g| g & GCTL_CRST == 0)?;
@@ -1206,8 +1162,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     regs.write32(REG_GCTL, GCTL_CRST);
     settle_u32(&regs, REG_GCTL, RESET_TIMEOUT_NS, "HDA CRST release", |g| g & GCTL_CRST != 0)?;
 
-    // 2. Wait at least 2 ms after CRST=1 before reading STATESTS (spec minimum 521 us;
-    //    Tiger Lake PCH + Realtek ALC256 on SDI 0 + Intel Display Audio HDMI on SDI 2 need ~1-2 ms).
     wait_ns(CODEC_SETTLE_NS, "HDA codec SDI settle");
     let mut statests = regs.read16(REG_STATESTS);
     if is_dead_hw16(statests) {
@@ -1231,13 +1185,11 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     statests &= STATESTS_CODEC_MASK;
     regs.write16(REG_STATESTS, statests);
 
-    // 3. Probe codecs, select output + optional capture routes, negotiate 16/24-bit, arm UNSOL.
     let Some(setup) = configure_codecs(&regs, &dma, gcap.ok64, statests, allow_capture)? else {
         println!("hda: no usable audio output route found across STATESTS={statests:#06x}; leaving controller alone");
         silica_rt::exit(0);
     };
 
-    // 4. Allocate and enable 4 KiB RW DMA Position Buffer (`DPUBASE` / `DPLBASE | 1`).
     let pos_buf = dma.memory(12, true)?;
     let pos_addr = pos_buf.device_address();
     check_dma_addr(pos_addr, gcap.ok64)?;
@@ -1247,7 +1199,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     regs.write32(REG_DPUBASE, (pos_addr >> 32) as u32);
     regs.write32(REG_DPLBASE, (pos_addr as u32) | DPLBASE_ENABLE);
 
-    // 5. Allocate playback BDL (RO) + PCM (RO), and optional capture BDL (RO) + PCM (RW).
     let pb_hw = StreamHw::alloc(&dma, gcap.ok64, pb_sd_base, pb_stream_idx, STREAM_TAG, setup.geom, false)?;
     pb_hw.stop(&regs);
     let capture = if setup.active_input.is_some() {
@@ -1258,7 +1209,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         None
     };
 
-    // 6. Bind interrupts: MSI-X vector 0 if present, else `devmgr`'s PCI MSI on `slots::EVENTS`.
     let signals = Signals::new()?;
     let msix = if device.config().msix().is_some() { Some(Interrupt::bind_to(&device, 0, signals.sender(IRQ_SIGNAL)?)?) } else { None };
     #[cfg(feature = "harness")]

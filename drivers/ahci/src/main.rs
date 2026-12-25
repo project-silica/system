@@ -1,13 +1,3 @@
-//! The SATA AHCI 1.3.1 controller driver: one active SATA disk as a
-//! `silica.block.Device`.
-//!
-//! Uses PCI BAR 5 (ABAR) and single-vector PCI MSI bound by `devmgr` to
-//! `slots::EVENTS` (`pci::MSI_SIGNAL`), keeping PCI configuration space
-//! read-only. Transfers go directly between client-registered DMA frames and
-//! the controller via zero-copy PRDTs, using up to 32-deep SATA NCQ
-//! (`READ_FPDMA_QUEUED` / `WRITE_FPDMA_QUEUED` + `PxSACT`) when supported by
-//! both HBA and drive, with strict `Op::Flush` barrier serialization and
-//! graceful fallback to legacy `READ_DMA_EXT` / `WRITE_DMA_EXT`.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -67,12 +57,11 @@ fn write_cmd_raw(cl_mem: &Mmio, tables_mem: &Mmio, tables_addr: u64, slot: usize
         tables_mem.write32(po + 8, 0);
         tables_mem.write32(po + 12, p.dbc);
     }
-    // Command header at `slot * 32`: CFL=5 dwords, W bit 6, PRDTL in bits 16..31.
     let ho = slot * 32;
     let flags = 5u32 | if write { 1 << 6 } else { 0 } | ((prdts.len() as u32) << 16);
     let ctba = tables_addr + toff as u64;
     cl_mem.write32(ho, flags);
-    cl_mem.write32(ho + 4, 0); // PRDBC cleared
+    cl_mem.write32(ho + 4, 0);
     cl_mem.write32(ho + 8, ctba as u32);
     cl_mem.write32(ho + 12, (ctba >> 32) as u32);
     cl_mem.write32(ho + 16, 0);
@@ -86,14 +75,11 @@ struct Disk {
     info: Info,
     regs: Mmio,
     port: usize,
-    /// Command List (offset 0, 1 KiB for 32 headers) + Received FIS (offset 1024, 256 B).
     _cl_fb: DmaMemory,
     cl_mem: Mmio,
-    /// Up to 32 × 256-byte Command Tables (4 KiB for <=16 slots, 8 KiB for 17..=32 slots).
     tables: DmaMemory,
     tables_mem: Mmio,
     slots: Vec<Option<(Ticket, u64)>>,
-    /// Flush ticket parked while waiting for active NCQ commands to drain to 0.
     queued_flush: Option<(Ticket, u64)>,
     oldest: Oldest,
     queue: PortQueue,
@@ -119,8 +105,6 @@ impl Disk {
             return;
         }
         self.queue.mark_pending(slot, CmdKind::NonQueued);
-        // Ring PxCI immediately: Flush is never batched with NCQ commands, and
-        // Service::next_flush() may invoke start(Flush) outside pump().
         self.kick();
     }
 
@@ -201,7 +185,6 @@ impl BlockDevice for Disk {
             fence(Ordering::Release);
             dma::write_barrier();
             if sact != 0 {
-                // AHCI 1.3.1 §5.5.2: PxSACT MUST be written before PxCI for NCQ commands.
                 self.regs.write32(port_reg(self.port, PX_SACT), sact);
                 dma::write_barrier();
             }
@@ -215,10 +198,6 @@ impl BlockDevice for Disk {
             return;
         }
         let _ = bits;
-        // Edge-triggered MSI drain loop (AHCI 1.3.1 §10.7.2.1): clear PxIS and
-        // complete ready slots before clearing HBA IS, then verify PxIS stayed
-        // 0 after IS clear so a completion arriving in that window never leaves
-        // IS latched without a fresh MSI edge. Bounded to prevent livelock.
         for _ in 0..MAX_DRAIN_ITERS {
             let pis = self.regs.read32(port_reg(self.port, PX_IS));
             if pis != 0 && pis != u32::MAX {
@@ -248,9 +227,6 @@ impl BlockDevice for Disk {
                 let _ = stop_port(&self.regs, self.port);
                 self.give_up(DeviceError::Protocol("AHCI port taskfile/bus error"));
             }
-            // Read PxCI before PxSACT: NCQ clears PxCI on queue-ack and PxSACT on
-            // Set Device Bits completion, so reading PxCI first avoids missing a
-            // concurrent SDB completion.
             let ci = self.regs.read32(port_reg(self.port, PX_CI));
             let sact = self.regs.read32(port_reg(self.port, PX_SACT));
             #[cfg(feature = "harness")]
@@ -271,9 +247,6 @@ impl BlockDevice for Disk {
                     self.issue_flush(flush_slot, ticket);
                 }
             }
-            // Only clear HBA IS once PxIS has drained; then re-read PxIS to
-            // flush the posted write and catch any completion that landed just
-            // before IS was cleared.
             if self.regs.read32(port_reg(self.port, PX_IS)) != 0 {
                 continue;
             }
@@ -302,11 +275,6 @@ impl BlockDevice for Disk {
     }
 }
 
-/// Place an AHCI port into the idle state per AHCI 1.3.1 §10.1.2.
-///
-/// Strictly separates the two phases: first clears `PxCMD.ST` and waits up to
-/// 500 ms for `PxCMD.CR == 0`, and ONLY THEN clears `PxCMD.FRE` and waits up
-/// to 500 ms for `PxCMD.FR == 0`.
 fn stop_port(regs: &Mmio, port: usize) -> Result<(), DeviceError> {
     let read_cmd = || -> Result<u32, DeviceError> {
         let cmd = regs.read32(port_reg(port, PX_CMD));
@@ -316,7 +284,6 @@ fn stop_port(regs: &Mmio, port: usize) -> Result<(), DeviceError> {
         Ok(cmd)
     };
 
-    // Phase 1: clear ST (if set) and settle until CR == 0 (500 ms per AHCI §10.1.2).
     match next_stop_port_step(read_cmd()?) {
         StopPortStep::ClearSt(next) => {
             regs.write32(port_reg(port, PX_CMD), next);
@@ -329,7 +296,6 @@ fn stop_port(regs: &Mmio, port: usize) -> Result<(), DeviceError> {
         StopPortStep::ClearFre(_) | StopPortStep::WaitFr | StopPortStep::Idle => {}
     }
 
-    // Phase 2: only once ST == 0 and CR == 0, clear FRE and settle until FR == 0 (500 ms).
     match next_stop_port_step(read_cmd()?) {
         StopPortStep::ClearFre(next) => {
             regs.write32(port_reg(port, PX_CMD), next);
@@ -348,8 +314,6 @@ fn stop_port(regs: &Mmio, port: usize) -> Result<(), DeviceError> {
 }
 
 fn start_port(regs: &Mmio, port: usize) -> Result<(), DeviceError> {
-    // Enable FIS receive + spin-up/power-on first so the device can deliver
-    // its initial D2H FIS after HBA reset and clear PxTFD.BSY.
     let cmd = regs.read32(port_reg(port, PX_CMD)) | PX_CMD_FRE | PX_CMD_SUD | PX_CMD_POD;
     regs.write32(port_reg(port, PX_CMD), cmd);
     let _ = regs.read32(port_reg(port, PX_CMD));
@@ -360,7 +324,6 @@ fn start_port(regs: &Mmio, port: usize) -> Result<(), DeviceError> {
         }
         Ok(tfd & (TFD_BSY | TFD_DRQ) == 0)
     })?;
-    // AHCI §10.1.2: verify PxCMD.CR == 0 before setting PxCMD.ST.
     silica_driver::settle(PORT_STOP_TIMEOUT_NS, "AHCI port CR clear before start", || {
         let c = regs.read32(port_reg(port, PX_CMD));
         if c == u32::MAX {
@@ -373,7 +336,6 @@ fn start_port(regs: &Mmio, port: usize) -> Result<(), DeviceError> {
     Ok(())
 }
 
-/// Perform AHCI 1.3.1 §10.6.3 BIOS/OS Handoff via `BOHC` when `CAP2.BOH` is set.
 fn bios_handoff(regs: &Mmio) -> Result<(), DeviceError> {
     let cap2 = regs.read32(CAP2);
     if cap2 == u32::MAX {
@@ -387,7 +349,7 @@ fn bios_handoff(regs: &Mmio) -> Result<(), DeviceError> {
         return Err(DeviceError::Protocol("AHCI registers read as all ones"));
     }
     regs.write32(BOHC, bohc_request_os_ownership(bohc));
-    let _ = regs.read32(BOHC); // flush posted MMIO write
+    let _ = regs.read32(BOHC);
     match silica_driver::settle(BOHC_BOS_TIMEOUT_NS, "AHCI BIOS/OS handoff (BOS)", || {
         let v = regs.read32(BOHC);
         if v == u32::MAX {
@@ -424,9 +386,6 @@ fn bios_handoff(regs: &Mmio) -> Result<(), DeviceError> {
     Ok(())
 }
 
-/// Probe a present port whose `PxSIG` has not yet latched by enabling `FRE`
-/// with a valid temporary `CLB`/`FB` so the initial Register D2H FIS can latch
-/// `PxSIG` and clear `PxTFD.BSY`/`DRQ`. Stops the port if it is not ATA.
 fn probe_unlatched_port(regs: &Mmio, port: usize, cl_addr: u64, fb_addr: u64) -> Result<bool, DeviceError> {
     stop_port(regs, port)?;
     regs.write32(port_reg(port, PX_CLB), cl_addr as u32);
@@ -478,12 +437,8 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     }
     let dma = Dma::new(&device)?;
 
-    // AHCI 1.3.1 §10.6.3: take OS ownership via BOHC BEFORE touching HBA reset.
     bios_handoff(&regs)?;
 
-    // Quick probe before HBA reset: when staggered spin-up (CAP.SSS) is not
-    // active and no implemented port reports a connected/negotiating SATA
-    // device, exit immediately so we don't stall on empty q35 ICH9 AHCI.
     let cap_pre = regs.read32(CAP);
     if cap_pre == u32::MAX {
         return Err(DeviceError::Protocol("AHCI registers read as all ones"));
@@ -498,7 +453,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         silica_rt::exit(0)
     }
 
-    // Enable AHCI mode and perform HBA reset.
     regs.write32(GHC, regs.read32(GHC) | GHC_AE);
     regs.write32(GHC, regs.read32(GHC) | GHC_HR);
     silica_driver::settle(RESET_TIMEOUT_NS, "AHCI HBA reset", || {
@@ -522,8 +476,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
             break;
         }
         valid_ports_mask |= 1u32 << p;
-        // If CAP.SSS (staggered spin-up) is set, assert SUD + POD on each
-        // implemented port so bare-metal drives spin up and negotiate COMRESET.
         if cap_sss(cap) {
             let cmd = regs.read32(port_reg(p, PX_CMD));
             regs.write32(port_reg(p, PX_CMD), cmd | PX_CMD_SUD | PX_CMD_POD);
@@ -538,10 +490,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let cl_addr = cl_fb.device_address();
     let fb_addr = cl_addr + 1024;
 
-    // Poll implemented ports across a bounded settle window (200 ms), returning
-    // immediately once an ATA disk is ready (zero extra delay on QEMU) while
-    // skipping non-ATA signatures (ATAPI, SEMB, PM) and allowing COMRESET links
-    // on bare metal to settle.
     let mut found_port = None;
     let mut skipped_mask: u32 = 0;
     match silica_driver::settle(PORT_PROBE_TIMEOUT_NS, "AHCI SATA port discovery", || {
@@ -566,15 +514,12 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
                 skipped_mask |= bit;
                 continue;
             }
-            // Link is up (DET=3, IPM=1) but PxSIG is not latched yet: enable FRE
-            // with our temporary CLB/FB so the initial D2H FIS latches PxSIG.
             if probe_unlatched_port(&regs, p, cl_addr, fb_addr)? {
                 found_port = Some(p);
                 return Ok(true);
             }
             skipped_mask |= bit;
         }
-        // Stop waiting early if every implemented port has already been ruled out.
         Ok(found_port.is_some() || skipped_mask == valid_ports_mask)
     }) {
         Ok(()) | Err(DeviceError::Timeout(_)) => {}
@@ -596,7 +541,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     regs.write32(IS, 1 << port);
     start_port(&regs, port)?;
 
-    // Run ATA IDENTIFY DEVICE on slot 0 (polled before enabling interrupts).
     let id_buf = dma.memory(12, true)?;
     let mut prdts = [PrdtEntry { dba: 0, dbau: 0, dbc: 0 }; MAX_PRDT];
     let n = build_prdt(id_buf.device_address(), 512, &mut prdts).ok_or(DeviceError::Protocol("bad IDENTIFY PRDT"))?;
@@ -637,7 +581,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         stuck_mask: 0,
     };
 
-    // Clear pending status/errors and enable port + HBA interrupts (including SDBE for NCQ).
     disk.regs.write32(port_reg(port, PX_SERR), u32::MAX);
     disk.regs.write32(port_reg(port, PX_IS), u32::MAX);
     disk.regs.write32(IS, 1 << port);

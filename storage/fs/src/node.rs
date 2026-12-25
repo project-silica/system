@@ -1,17 +1,9 @@
-//! The two kinds of tree block: a leaf, a slotted page of items, and an
-//! inner node, separator keys and pointers. Both decoders are total: any
-//! 4096 bytes are either a node every later operation is safe on, or
-//! [`Error::Corrupt`].
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::crypt::Ptr;
 use crate::{BLOCK, Error};
 
-/// What an item is about (`obj`), which of its items (`kind`), and where
-/// in it (`off`). Items sort by all three, so everything of one object is
-/// together and a file's blocks are in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key {
     pub obj: u64,
@@ -27,7 +19,6 @@ impl Key {
         Key { obj, kind, off }
     }
 
-    /// Big-endian, so encoded keys compare as bytes the way keys do.
     pub fn encode(&self) -> [u8; Key::LEN] {
         let mut b = [0u8; Key::LEN];
         b[..8].copy_from_slice(&self.obj.to_be_bytes());
@@ -36,7 +27,6 @@ impl Key {
         b
     }
 
-    /// The key encoded at `at` of a block.
     fn at(b: &[u8; BLOCK], at: usize) -> Key {
         let k: &[u8; Key::LEN] = b[at..at + Key::LEN].try_into().unwrap_or(&[0; Key::LEN]);
         let w = |i: usize| u64::from_be_bytes([k[i], k[i + 1], k[i + 2], k[i + 3], k[i + 4], k[i + 5], k[i + 6], k[i + 7]]);
@@ -49,7 +39,6 @@ impl Key {
     }
 }
 
-/// The longest value an item may have.
 pub const MAX_VAL: usize = 1024;
 
 const KIND_LEAF: u8 = 1;
@@ -57,18 +46,8 @@ const KIND_INNER: u8 = 2;
 const HDR: usize = 8;
 const SLOT: usize = Key::LEN + 4;
 
-/// A leaf: `n` slots (key, where its value starts, how long it is) growing
-/// up from the header, the values growing down from the end.
-///
-/// | offset | field |
-/// | --- | --- |
-/// | 0 | 1 |
-/// | 2 | u16 n |
-/// | 4 | u16 heap: where the lowest value starts |
-/// | 8 | slots: key (17), u16 offset, u16 length |
 pub struct Leaf {
     buf: Box<[u8; BLOCK]>,
-    /// Bytes of values in use (the heap may have holes where values were).
     live: usize,
 }
 
@@ -81,7 +60,6 @@ fn wr16(b: &mut [u8], at: usize, v: usize) {
 }
 
 impl Leaf {
-    /// Bytes items may take in a leaf: their slots and their values.
     pub const ROOM: usize = BLOCK - HDR;
 
     pub fn new() -> Leaf {
@@ -111,8 +89,6 @@ impl Leaf {
             }
             live += len;
         }
-        // Values that overlap could not be told from values that do not,
-        // except that together they claim more than the page has.
         if slots_end + live > BLOCK {
             return Err(Error::Corrupt);
         }
@@ -127,7 +103,6 @@ impl Leaf {
         rd16(&self.buf[..], 4)
     }
 
-    /// Bytes its items take: what decides whether two leaves fit in one.
     pub fn used(&self) -> usize {
         self.len() * SLOT + self.live
     }
@@ -142,16 +117,12 @@ impl Leaf {
         &self.buf[off..off + rd16(&self.buf[..], at + 2)]
     }
 
-    /// `Ok(i)`: item `i` has `key`. `Err(i)`: none has, and it would be
-    /// item `i`.
     #[inline]
     pub fn search(&self, key: &Key) -> Result<usize, usize> {
         let (mut lo, mut hi) = (0, self.len());
         while lo < hi {
             let mid = (lo + hi) / 2;
             let at = HDR + mid * SLOT;
-            // As integers: the bytes compare the same way (`Key::encode`),
-            // one word at a time instead of a byte.
             match Key::at(&self.buf, at).cmp(key) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
@@ -161,7 +132,6 @@ impl Leaf {
         Err(lo)
     }
 
-    /// Move the values together at the end of the page without heap allocation.
     #[cold]
     #[inline(never)]
     fn compact(&mut self) {
@@ -183,8 +153,6 @@ impl Leaf {
         self.buf.copy_from_slice(&fresh);
     }
 
-    /// Make `key` item `i` with value `val`; `false` (and nothing changed)
-    /// when the leaf has no room.
     #[inline]
     pub fn insert(&mut self, i: usize, key: &Key, val: &[u8]) -> bool {
         debug_assert!(val.len() <= MAX_VAL);
@@ -220,14 +188,10 @@ impl Leaf {
         if n == 1 {
             wr16(&mut self.buf[..], 4, BLOCK);
         } else if off == self.heap() {
-            // Reclaim tail-of-heap immediately (common for create->rename->unlink),
-            // avoiding periodic full-page compaction.
             wr16(&mut self.buf[..], 4, off + len);
         }
     }
 
-    /// Give item `i` the value `val`; `false` when it does not fit (the
-    /// item is then gone: the caller splits and inserts it).
     #[inline]
     pub fn replace(&mut self, i: usize, val: &[u8]) -> bool {
         let at = HDR + i * SLOT + Key::LEN;
@@ -241,8 +205,6 @@ impl Leaf {
         self.insert(i, &key, val)
     }
 
-    /// Move every item of `right` (all greater than this leaf's) here. The
-    /// caller has checked they fit.
     pub fn absorb(&mut self, right: &Leaf) {
         for i in 0..right.len() {
             let ok = self.insert(self.len(), &right.key(i), right.val(i));
@@ -250,9 +212,6 @@ impl Leaf {
         }
     }
 
-    /// Split in two with `key` = `val` added: this leaf keeps the lower
-    /// half by bytes, the upper half is returned. Either half has room for
-    /// more: an item is at most a quarter of a page.
     pub fn split_with(&mut self, key: &Key, val: &[u8]) -> Leaf {
         let at = match self.search(key) {
             Ok(i) => {
@@ -281,25 +240,16 @@ impl Leaf {
         right
     }
 
-    /// The page as it goes to disk.
     pub fn bytes(&self) -> &[u8; BLOCK] {
         &self.buf
     }
 }
 
-/// An inner node: `kids[i]` holds every key from `keys[i]` up to
-/// `keys[i + 1]`; the first holds everything below `keys[1]`, whatever
-/// `keys[0]` says.
-///
-/// On disk: 2, then `u16 n` at 2, then from 8 `n` times a key (17) and a
-/// pointer (28).
 pub struct Inner {
     pub keys: Vec<Key>,
     pub kids: Vec<Child>,
 }
 
-/// A node's child: on disk, or changed since the last checkpoint and in
-/// memory only (an index into the tree's own table).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Child {
     Disk(Ptr),
@@ -307,7 +257,6 @@ pub enum Child {
 }
 
 impl Inner {
-    /// Most children a node has.
     pub const MAX: usize = (BLOCK - HDR) / (Key::LEN + Ptr::LEN);
 
     fn parse(buf: &[u8; BLOCK]) -> Result<Inner, Error> {
@@ -330,7 +279,6 @@ impl Inner {
         Ok(Inner { keys, kids })
     }
 
-    /// The page as it goes to disk. Every child is on disk by then.
     pub fn encode(&self) -> Box<[u8; BLOCK]> {
         let mut buf = crate::zeroed();
         buf[0] = KIND_INNER;
@@ -346,7 +294,6 @@ impl Inner {
         buf
     }
 
-    /// Which child holds `key`.
     pub fn child_for(&self, key: &Key) -> usize {
         self.keys[1..].partition_point(|k| k <= key)
     }

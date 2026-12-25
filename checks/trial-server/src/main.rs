@@ -1,6 +1,3 @@
-//! trial-server: provides the protocol `sample.Echo` on the endpoint
-//! capability it is granted as grant number 0, for ever.
-
 #![no_std]
 #![no_main]
 
@@ -8,14 +5,12 @@ use silica_idl_rt::Array;
 use silica_rt::ipc::Handle;
 use silica_rt::sys::Cap;
 
-include!(concat!(env!("OUT_DIR"), "/sample_echo.rs")); // defines `pub mod echo`
+include!(concat!(env!("OUT_DIR"), "/sample_echo.rs"));
 
 silica_rt::main!(main);
 
-/// Most records `echo_records` accepts in one request.
 const MAX_RECORDS: usize = 4;
 
-/// The provider: it keeps no state.
 struct Provider;
 
 impl echo::Server<Handle> for Provider {

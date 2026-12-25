@@ -1,12 +1,5 @@
-//! Poly1305 (RFC 8439 section 2.5): a one-time authenticator. The 32-byte
-//! key must never authenticate two messages; [`crate::aead`] derives a
-//! fresh one for each.
-//!
-//! The state is limbs of 44, 44 and 42 bits (`silica_accel::poly1305`).
-
 use silica_accel::poly1305::{M42, M44};
 
-/// A Poly1305 computation in progress.
 pub struct Poly1305 {
     r: [u64; 3],
     h: [u64; 3],
@@ -21,14 +14,11 @@ fn le(b: &[u8], at: usize) -> u64 {
 
 impl Poly1305 {
     pub fn new(key: &[u8; 32]) -> Self {
-        // r, clamped as the RFC says.
         let (t0, t1) = (le(key, 0), le(key, 8));
         let r = [t0 & 0xffc_0fff_ffff, ((t0 >> 44) | (t1 << 20)) & 0xfff_ffc0_ffff, (t1 >> 24) & 0x00f_ffff_fc0f];
         Poly1305 { r, h: [0; 3], pad: [le(key, 16), le(key, 24)], buf: [0; 16], len: 0 }
     }
 
-    /// Whole 16-byte blocks; `hibit` is 2^128 for each (in the top limb),
-    /// 0 for the padded last one (whose 1 byte is already in it).
     fn blocks(&mut self, m: &[[u8; 16]], hibit: u64) {
         silica_accel::poly1305::blocks(&mut self.h, &self.r, hibit, m);
     }
@@ -52,8 +42,6 @@ impl Poly1305 {
         self.len = rest.len();
     }
 
-    /// Pad what was given so far with zeros to a multiple of 16 bytes (the
-    /// AEAD's layout).
     pub fn pad16(&mut self) {
         if self.len > 0 {
             self.buf[self.len..].fill(0);
@@ -71,7 +59,6 @@ impl Poly1305 {
             self.blocks(&[b], 0);
         }
         let [mut h0, mut h1, mut h2] = self.h;
-        // Carry fully.
         let mut c = h1 >> 44;
         h1 &= M44;
         h2 += c;
@@ -90,7 +77,6 @@ impl Poly1305 {
         c = h0 >> 44;
         h0 &= M44;
         h1 += c;
-        // g = h - p = h + 5 - 2^130; take it when it did not go negative.
         let mut g0 = h0 + 5;
         c = g0 >> 44;
         g0 &= M44;
@@ -98,12 +84,10 @@ impl Poly1305 {
         c = g1 >> 44;
         g1 &= M44;
         let g2 = (h2 + c).wrapping_sub(1 << 42);
-        // All ones when g2 did not borrow (h >= p), else zero.
         let take_g = (g2 >> 63).wrapping_sub(1);
         h0 = (h0 & !take_g) | (g0 & take_g);
         h1 = (h1 & !take_g) | (g1 & take_g);
         h2 = (h2 & !take_g) | (g2 & M42 & take_g);
-        // h mod 2^128, then + pad.
         let lo = u128::from(h0 | h1 << 44) + u128::from(self.pad[0]);
         let hi = u128::from(h1 >> 20 | h2 << 24) + u128::from(self.pad[1]) + (lo >> 64);
         let mut out = [0u8; 16];
@@ -114,7 +98,6 @@ impl Poly1305 {
     }
 }
 
-/// The tag of `message` under the one-time `key`.
 pub fn tag(key: &[u8; 32], message: &[u8]) -> [u8; 16] {
     let mut p = Poly1305::new(key);
     p.update(message);
@@ -129,8 +112,6 @@ fn wipe_wide(w: &mut [u64]) {
 }
 
 impl Poly1305 {
-    /// Its key (`r`, `pad`) and what it computed are secret: zeroed,
-    /// as dropping it does.
     fn forget(&mut self) {
         wipe_wide(&mut self.r);
         wipe_wide(&mut self.h);
@@ -150,8 +131,6 @@ mod tests {
     use super::*;
     use crate::hex;
 
-    /// What it holds of its one-time key and of the message is gone once it
-    /// is done with (`forget`, which its drop runs; `finish` drops it).
     #[test]
     fn its_key_and_state_are_zeroed_when_done_with() {
         let mut p = Poly1305::new(&[0x5a; 32]);
@@ -163,7 +142,6 @@ mod tests {
 
     #[test]
     fn rfc8439_tag() {
-        // Section 2.5.2.
         let key: [u8; 32] = hex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")[..32].try_into().unwrap();
         let t = tag(&key, b"Cryptographic Forum Research Group");
         assert_eq!(t[..], hex("a8061dc1305136c6c22b8baf0c0127a9")[..16]);
@@ -184,12 +162,10 @@ mod tests {
 
     #[test]
     fn rfc8439_appendix_a3_edge_cases() {
-        // Test vector #5: h reaches p exactly in the last reduction.
         let mut key = [0u8; 32];
         key[0] = 2;
         let t = tag(&key, &[0xff; 16]);
         assert_eq!(t[..], hex("03000000000000000000000000000000")[..16]);
-        // Test vector #6: the pad's carry wraps around 2^128.
         let mut key = [0u8; 32];
         key[0] = 2;
         key[16..].fill(0xff);
@@ -197,7 +173,6 @@ mod tests {
         m[0] = 2;
         let t = tag(&key, &m);
         assert_eq!(t[..], hex("03000000000000000000000000000000")[..16]);
-        // Test vector #8: h is p exactly before the pad.
         let mut key = [0u8; 32];
         key[0] = 1;
         let m = hex("fffffffffffffffffffffffffffffffffbfefefefefefefefefefefefefefefe01010101010101010101010101010101");
@@ -210,11 +185,7 @@ mod tests {
 mod against_the_definition {
     use super::*;
 
-    /// The tag by the RFC's own description, with numbers as wide as it
-    /// takes and no thought for speed: ((sum of blocks * r^k) mod p) + s.
     fn slow(key: &[u8; 32], msg: &[u8]) -> [u8; 16] {
-        // 2^130 - 5 fits no integer type: work in 5 limbs of 32 bits, bit
-        // by bit (Russian peasant multiplication), reducing as we go.
         type N = [u64; 5];
         const P: N = [0xffff_fffb, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 3];
         fn norm(a: &mut N) {
@@ -299,8 +270,6 @@ mod against_the_definition {
         for round in 0..1600 {
             let mut key = [0u8; 32];
             let mut msg = [0u8; 700];
-            // Random bytes, and the extremes that make limbs carry: all
-            // ones, all zeros, in key and message.
             for b in key.iter_mut().chain(msg.iter_mut()) {
                 *b = match round % 4 {
                     0 => next() as u8,

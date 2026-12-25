@@ -1,4 +1,3 @@
-//! Dock artwork in a 48-point design grid. No bitmap resampling at small sizes.
 use silica_ui::draw::{draw_line_aa, fill_circle, fill_rounded_rect, stroke_circle, stroke_rounded_rect};
 use silica_ui::gamma::{Canvas, Rect};
 use silica_ui::icons::AppIcon;
@@ -28,7 +27,6 @@ pub fn tile(c: &mut Canvas<'_>, r: Rect, app: Option<AppIcon>) {
     stroke_rounded_rect(c, r, radius, 1., white.with_alpha(88));
     match app {
         None => {
-            // A folded diamond, cut into four differently lit facets.
             for i in 0..=14 {
                 let d = i as f32;
                 for (dir, shade) in [(-1., white), (1., rgb(174, 237, 255))] {

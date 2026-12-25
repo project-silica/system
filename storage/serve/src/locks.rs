@@ -1,31 +1,11 @@
-//! The locks of a volume's files: who holds which, and who waits, in the
-//! order they asked (`silica.fs.File`'s `lock`).
-//!
-//! There is one rule: a lock is held when no earlier one of its file, held
-//! or waited for, conflicts with it. Two conflict unless both are shared.
-//! So those who wait are served in turn, and a stream of shared locks
-//! keeps no exclusive one out.
-//!
-//! Whether a holder is still there is the kernel's to say, not this
-//! module's: it is asked ([`Holder::alive`]) wherever the answer decides
-//! something, so a lock let go a moment ago stands in nobody's way.
-
 use alloc::vec::Vec;
 
-/// Locks one file can have, held and waited for.
 const OF_A_FILE: usize = 64;
-/// Locks there can be, of every file together: each costs the server two
-/// capability slots, of the 1024 a program has.
 const ALL: usize = 256;
 
-/// What a lock lasts as long as.
 pub trait Holder {
-    /// Whether it is still there.
     fn alive(&self) -> bool;
-    /// Tell it that the lock is its own now. A holder that is gone is found
-    /// out by [`Holder::alive`].
     fn tell(&self);
-    /// Whether `other` is the same one.
     fn same(&self, other: &Self) -> bool;
 }
 
@@ -46,33 +26,24 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < b_end && b_start < a_end
 }
 
-/// Why a lock was not even kept to wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// The holder has a lock of this file, or waits for one.
     Twice,
-    /// There are as many as there can be.
     NoRoom,
 }
 
-/// The locks, in the order they were asked for.
 pub struct Locks<H>(Vec<Lock<H>>);
 
 impl<H: Holder> Locks<H> {
-    /// None.
     pub const fn new() -> Locks<H> {
         Locks(Vec::new())
     }
 
-    /// Lock the whole `file` for `holder`: whether it is held.
     #[cfg(test)]
     pub fn lock(&mut self, file: u64, shared: bool, holder: H, wait: bool) -> Result<bool, Refused> {
         self.lock_range(file, 0, 0, shared, holder, wait)
     }
 
-    /// Lock `[offset, offset + len)` (or `[offset, u64::MAX)` when `len == 0`)
-    /// of `file` for `holder`: whether it is held. One that is not is kept to
-    /// be held in its turn if it is to `wait`, else forgotten.
     pub fn lock_range(&mut self, file: u64, offset: u64, len: u64, shared: bool, holder: H, wait: bool) -> Result<bool, Refused> {
         self.settle(Some(file));
         if self.0.len() >= ALL {
@@ -100,8 +71,6 @@ impl<H: Holder> Locks<H> {
         Ok(held)
     }
 
-    /// Forget the locks (of `file`, or of every one) whose holder is gone,
-    /// and give those that waited for them what is theirs now.
     pub fn settle(&mut self, file: Option<u64>) {
         self.0.retain(|l| file.is_some_and(|f| f != l.file) || l.holder.alive());
         for i in 0..self.0.len() {
@@ -164,7 +133,6 @@ mod tests {
         assert_eq!(l.lock(1, false, program(), false), Ok(false));
         assert_eq!(l.lock(2, false, program(), false), Ok(true));
         assert_eq!(l.lock(1, true, a.clone(), true), Err(Refused::Twice));
-        // Nobody heard of its end yet: who asks finds out.
         a.end();
         assert_eq!(l.lock(1, true, program(), false), Ok(true));
     }
@@ -218,7 +186,6 @@ mod tests {
             assert_eq!(l.lock(file, true, program(), false), Err(Refused::NoRoom));
         }
         assert_eq!(l.lock(99, true, program(), false), Err(Refused::NoRoom));
-        // Room in all is found at once, whoever's file it was.
         all[0].end();
         assert_eq!(l.lock(99, true, program(), false), Ok(true));
     }
@@ -232,17 +199,12 @@ mod tests {
 
         let mut l = Locks::new();
         let [a, b, c] = [program(), program(), program()];
-        // Exclusive lock on RESERVED byte does not block SHARED_FIRST range.
         assert_eq!(l.lock_range(1, RESERVED, 1, false, a.clone(), false), Ok(true));
         assert_eq!(l.lock_range(1, SHARED_FIRST, SHARED_SIZE, true, b.clone(), false), Ok(true));
-        // Exclusive lock on PENDING byte does not conflict with RESERVED or SHARED_FIRST.
         assert_eq!(l.lock_range(1, PENDING, 1, false, c.clone(), false), Ok(true));
-        // Exclusive lock on SHARED_FIRST range conflicts with b's shared lock and waits.
         let waiter = program();
         assert_eq!(l.lock_range(1, SHARED_FIRST, SHARED_SIZE, false, waiter.clone(), true), Ok(false));
-        // Whole-file lock conflicts with all held ranges.
         assert_eq!(l.lock(1, false, program(), false), Ok(false));
-        // Releasing b wakes waiter without needing a or c to release.
         b.end();
         l.settle(Some(1));
         assert_eq!(waiter.told(), 1);

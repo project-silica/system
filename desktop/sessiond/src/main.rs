@@ -1,21 +1,3 @@
-//! Capability-scoped desktop session, authentication, preferences, notifications,
-//! powerbox file picker, and application supervisor (`sessiond`).
-//!
-//! Responsibilities:
-//! - Serves `silica.session.Manager` v3 (`observe`, `control`, `launch`).
-//! - Serves `silica.ui.Notifications` v1 (`notify`, `shell`) with kernel-attested
-//!   sender identity from capability badges (apps cannot spoof sender names).
-//! - Serves `silica.session.Picker` v1 (`open`, `save`) presenting a trusted
-//!   powerbox overlay over `/home/<user>` and returning only the chosen file cap.
-//! - Seals local credentials with TPM 2.0 dictionary-attack lockout (`CRD3`) when
-//!   a TPM is present, or a memory-hard KDF (`CRD2`) otherwise.
-//! - Watches `silica.pkg.Store` (`pkgstore::watch`, M7a-05) for live bundle
-//!   installs/removals with zero polling, and signals `watch_preferences` listeners.
-//! - Persists typed `Preferences` atomically to `/home/<user>/.silica/preferences`
-//!   and `slots::KEEP`, propagating theme, accent, layout, and reduce-transparency
-//!   directly to the compositor.
-//! - Spawns all desktop applications from `pkgstore` in canonical `SLOT_*` grant
-//!   order with dedicated revocable CSpace gates for O(1) `revoke_grant`.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -84,7 +66,6 @@ use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// Grants from `init`: 0 our `silica.session.Manager` endpoint, 1..=11 `needs` in order.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -98,13 +79,11 @@ const FS_ROOT: Cap = Cap(slots::FIRST_GRANT + 9);
 const ENTROPY: Cap = Cap(slots::FIRST_GRANT + 10);
 const MIXER_PLAY: Cap = Cap(slots::FIRST_GRANT + 11);
 
-/// Directory and file scope bitmasks for `silica.fs.Directory` and `silica.fs.File`.
 const DIR_RO_RIGHTS: u32 = 1 << 0;
 const DIR_RW_RIGHTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
 const FILE_RO_RIGHTS: u32 = 1 << 0;
 const FILE_READ_CHUNK: usize = 3584;
 
-/// Notification bits on `slots::EVENTS` (needs 0..=11 from `init`, plus local wakeups).
 const SIG_COMPOSITOR_RESTART: u64 = 1 << 0;
 const SIG_DEVMGR_RESTART: u64 = 1 << 3;
 const SIG_PKGSTORE_RESTART: u64 = 1 << 7;
@@ -115,10 +94,6 @@ const SIG_PKGSTORE_CHANGED: u64 = 1 << 20;
 const SIG_LOW_MEM: u64 = 1 << 21;
 const SIG_WAKELOCK_GONE: u64 = 1 << 22;
 
-/// Keep-page layout (`slots::KEEP`, 4096 bytes):
-/// - `0..528`: workspace state (`SES1`)
-/// - `528..1560`: cached credential record (`KCR1`)
-/// - `1600..3200`: cached typed preferences (`PRF1`)
 const KEEP_MAGIC: [u8; 4] = *b"SES1";
 const KEEP_CRED_OFFSET: usize = 528;
 const KEEP_CRED_MAGIC: [u8; 4] = *b"KCR1";
@@ -132,13 +107,6 @@ const PREFS_DIR: &str = ".silica";
 const PREFS_FILE: &str = "preferences";
 const PREFS_TMP_FILE: &str = ".preferences.tmp";
 
-/// Badge partitioning on `ENDPOINT`:
-/// - `badge & FAULT_BADGE != 0`: kernel fault reports for spawned children
-/// - `badge & CLIENTS != 0`: `silica.session.Manager` RPCs from `init`-badged callers or apps
-/// - `badge & BADGE_LOADER != 0`: `silica.pkg.Loader` RPCs (low 29 bits = `child_id`)
-/// - `badge & BADGE_NOTIFY != 0`: `silica.ui.Notifications` RPCs (low 29 bits = `child_id`)
-/// - `badge & BADGE_PICKER != 0`: `silica.session.Picker` RPCs (low 29 bits = `child_id`)
-/// - otherwise (`1..BADGE_LOADER`): child app exit reports
 const BADGE_LOADER: u64 = 1 << 29;
 const BADGE_NOTIFY: u64 = 1 << 30;
 const BADGE_PICKER: u64 = 1 << 31;
@@ -147,7 +115,6 @@ const BADGE_POWER: u64 = BADGE_LOADER | BADGE_NOTIFY;
 const CLIENTS: u64 = 1 << 32;
 const CHILD_ID_MASK: u64 = (1 << 29) - 1;
 
-/// IPC call timeout for peer services so a hung peer never stalls `sessiond`.
 const SERVICE_CALL_LIMIT: u64 = 1_500_000_000;
 
 const _: () = {
@@ -179,7 +146,6 @@ struct LiveGrant {
     gates: Vec<Handle>,
 }
 
-/// What kind of `silica.session.Picker` RPC is parked awaiting user interaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingPickerKind {
     OpenFile,
@@ -192,8 +158,6 @@ enum PendingPickerKind {
     SaveFileV2,
 }
 
-/// A queued per-caller Picker request awaiting the active modal dialog to finish
-/// (bounded to 8 globally, max 1 queued per caller).
 struct QueuedPicker {
     parked: Parked,
     caller_badge: u64,
@@ -203,7 +167,6 @@ struct QueuedPicker {
     write: bool,
 }
 
-/// Parked asynchronous Picker call driven by `SIG_PICKER_EVENTS` in `sessiond`'s main loop.
 struct PendingPicker {
     parked: Parked,
     caller_badge: u64,
@@ -212,7 +175,6 @@ struct PendingPicker {
     modal: picker::ActivePicker,
 }
 
-/// Queued files from an unlimited `Picker::open_files_session @5`, drained via `next_picked_file @6`.
 struct PickedSession {
     id: u32,
     caller_child_id: u64,
@@ -233,7 +195,6 @@ struct RunningApp {
     child_id: u64,
     child: Child,
     events: OwnedObject,
-    /// Optional `silica.app.Activation` endpoint (kept alive so `sessiond` can activate running single-instance apps).
     activation: Option<OwnedObject>,
     grants: Vec<LiveGrant>,
 }
@@ -263,49 +224,27 @@ struct SessionService {
     running: Vec<RunningApp>,
     app_restarts: Vec<(String, Restarts)>,
     next_child_id: u64,
-    /// Watchers registered via `SessionManager::watch_preferences` (signaled on prefs/state/apps/grants change).
     pref_watchers: Vec<(u64, Handle)>,
-    /// Watchers registered via `Notifications::watch` (signaled on post/dismiss/respond/dnd).
     notif_watchers: Vec<(u64, Handle)>,
-    /// Revocable gates for read-only `/home/<user>` handles handed out via `open_home` (revoked on lock).
     home_gates: Vec<(Handle, Handle)>,
-    /// Signed bundles indexed by package name (for resolving `manifest.libs` and `silica-runtime`).
     library_bundles: BTreeMap<String, [u8; PKG_DIGEST]>,
-    /// Authorized library bundle digests per running `child_id` for `silica.pkg.Loader`.
     loader_grants: BTreeMap<u64, Vec<[u8; PKG_DIGEST]>>,
-    /// Immutable shared physical `Frame` cache for verified `.so` images (`(bundle_id, soname)` -> `(Memory, exact_len)`).
     loader_frames: BTreeMap<([u8; PKG_DIGEST], String), (mem::Memory, u64)>,
-    /// Pre-loaded shared RX `.text`/`.rodata` `Prepared` images keyed by bundle digest
-    /// (`(Prepared, optional PT_INTERP soname, raw ELF byte length)`). Unused entries are
-    /// evicted on `SIG_LOW_MEM` pressure from `mem::watch_low`.
     prepared_apps: BTreeMap<[u8; PKG_DIGEST], (Prepared, Option<String>, usize)>,
-    /// Low-memory notification handle kept alive for `mem::watch_low`.
     low_mem_note: Option<Handle>,
-    /// Root notification used to derive per-grant `netd.delegate` revocation tokens.
     net_revoke_root: Option<OwnedObject>,
-    /// Active non-blocking Picker modal parked on a kernel reply token (at most one at a time).
     pending_picker: Option<PendingPicker>,
-    /// Concurrent per-caller Picker requests queued behind `pending_picker` (max 8 globally, 1/caller).
     queued_pickers: VecDeque<QueuedPicker>,
-    /// Monotonic counter for opt-in app-scoped crash minidumps (`crashes/<app>-<seq>.minidump`).
     crash_seq: u32,
-    /// Active unlimited multi-file picker sessions awaiting `next_picked_file @6` draining.
     picked_sessions: Vec<PickedSession>,
     next_picked_session_id: u32,
-    /// Dynamic grants owned by non-child callers (e.g. test harnesses), revocable via `revoke_grant`.
     standalone_grants: Vec<(LiveGrant, OwnedObject)>,
-    /// Backing notification objects kept alive for per-app runtime grants (e.g. screencast watch).
     runtime_grant_objects: Vec<(u64, OwnedObject)>,
-    /// Current caller badge (used during Notifications / Picker / Pressure dispatch).
     active_badge: u64,
     listed_grants: Vec<GrantRecord<'static>>,
-    /// Total Untyped memory observed at sessiond startup (for pressure headroom ratio).
     initial_mem_bytes: u64,
-    /// Active memory-pressure subscribers and revocable Untyped leases.
     pressure: PressureLedger<Handle, mem::UntypedLease>,
-    /// Active power/battery/thermal watchers and CapNotice-bound wake-locks.
     power: PowerLedger<Handle, (Handle, Handle)>,
-    /// Per-app notification interaction event ring watchers (`watch_events @7`).
     notif_event_watchers: Vec<(String, mem::Lent, Handle, usize)>,
 }
 
@@ -408,8 +347,6 @@ impl SessionService {
         home.open_dir("Fonts", DIR_RO_RIGHTS).ok().map(|r| r.dir)
     }
 
-    /// Persist a bounded Silica crash minidump (`SLMD` v1, <= 4 KiB) to the
-    /// user's `crashes/` directory (opt-in app-scoped telemetry, never ambient).
     fn persist_minidump(&mut self, app_id: &str, dump: &[u8]) {
         if dump.len() > 4096 {
             return;
@@ -437,8 +374,6 @@ impl SessionService {
         }
     }
 
-    /// Push live Capability Shield privacy indicators (Camera / Microphone / Screen Share)
-    /// to the compositor's tamper-proof HUD overlay.
     fn sync_privacy_indicators(&mut self) {
         let mut cam = false;
         let mut mic = false;
@@ -508,7 +443,6 @@ impl SessionService {
         }
     }
 
-    /// Push all compositor-visible preferences (theme, accent, keyboard layout, reduce transparency).
     fn sync_prefs_to_compositor(&mut self) {
         let prefs = self.core.prefs().clone();
         let wire_theme = if prefs.dark_theme { WireTheme::DarkPrism } else { WireTheme::DaylightQuartz };
@@ -562,7 +496,6 @@ impl SessionService {
         self.notify_pref_watchers();
     }
 
-    /// Register `pkgstore.watch` so bundle installs/removals immediately refresh the app catalog (M7a-05).
     fn watch_pkgstore(&mut self) {
         if !matches!(sys::inspect_slot(slots::SPACE, PKG_STORE.0), Ok(Some(i)) if i.ty == ObjectType::Endpoint) {
             return;
@@ -637,7 +570,6 @@ impl SessionService {
         k.write_bytes(KEEP_CRED_OFFSET + 6, &bytes[..len]);
     }
 
-    /// Persist typed preferences to `slots::KEEP` and atomically to `/home/<user>/.silica/preferences`.
     fn save_preferences(&mut self) {
         let encoded = self.core.prefs().encode();
         let bytes = encoded.as_bytes();
@@ -1110,8 +1042,6 @@ impl SessionService {
             cur_dir = dir::Client::<Channel, Handle>::from(Channel::owned_within(next_dir.dir, SERVICE_CALL_LIMIT));
         }
         let bin_file = cur_dir.open_file(comps[comps.len() - 1], FILE_RO_RIGHTS).map_err(|_| Error::SpawnFailed)?;
-        // Load or reuse `Prepared` shared RX `.text`/`.rodata` frames (dropping raw ELF
-        // bytes immediately once prepared; falls back to direct raw ELF if tight on RAM).
         let mut fallback_image: Option<Vec<u8>> = None;
         let (interp_name, elf_bytes_for_plan) = if let Some((prep, interp, _)) = self.prepared_apps.get(&bundle_id) {
             (interp.clone(), prep.writable_bytes() as usize)
@@ -1182,7 +1112,6 @@ impl SessionService {
             child_grants[SLOT_ACTIVATION as usize] = Grant::lend(act.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0));
         }
 
-        // Dynamic PIE / shared-library support (`silica.pkg.Loader`, capability-scoped).
         let mut authorized_lib_bundles: Vec<[u8; PKG_DIGEST]> = Vec::new();
         if interp_name.is_some() || !manifest.libs.is_empty() {
             authorized_lib_bundles.push(bundle_id);
@@ -1317,7 +1246,6 @@ impl SessionService {
                             .and_then(|root| derive_handle(root.cap(), Rights::READ, 0))
                             .ok_or(Error::SpawnFailed)?;
                         let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
-                        // Per-app GPU hostmem budget: bounded to min(256 MiB, app memory budget).
                         let gpu_budget = (1u64 << manifest.memory_bits.min(28)).max(64 * 1024 * 1024);
                         if let Ok(rep) = gpu.delegate(watch_child, gpu_budget)
                             && let Some(g) = derive_handle(rep.device.cap(), rights, 0)
@@ -1391,7 +1319,6 @@ impl SessionService {
                         scope_labels.push(cap.scope_label());
                         template_gates.push(vec![g, bundle_rep.root]);
                     }
-                    // Optional read-only user `~/Fonts` grant (zero-copy `File::map_ro` ready).
                     if let Some(uf_handle) = self.open_user_fonts()
                         && let Some(g) = derive_handle(uf_handle.cap(), rights, 0)
                     {
@@ -1515,8 +1442,6 @@ impl SessionService {
             let watch_gate =
                 self.net_revoke_root.as_ref().and_then(|root| derive_handle(root.cap(), Rights::READ, 0)).ok_or(Error::SpawnFailed)?;
             let watch_child = derive_handle(watch_gate.cap(), Rights::READ, 0).ok_or(Error::SpawnFailed)?;
-            // The application is a client of the network's own, and so is its
-            // resolver, which that client opens.
             if let Ok(rep) = self.net.delegate(net_scopes, watch_child) {
                 let mut gates = vec![watch_gate];
                 let mut give = |slot: u64, cap: Handle| {
@@ -1572,8 +1497,6 @@ impl SessionService {
         } else {
             Vec::new()
         };
-        // Each application has a fair `SchedContext` of its own, minted from
-        // `slots::SCHED[GRANT]`.
         let mut plan = launch_memory_plan(manifest.memory_bits, has_ui, elf_bytes_for_plan, &displays, mem::available());
         let prep_ref = self.prepared_apps.get(&bundle_id).map(|(p, _, _)| p);
         let raw_slice: &[u8] = fallback_image.as_deref().unwrap_or(&[]);
@@ -1752,7 +1675,6 @@ impl SessionService {
         }
     }
 
-    /// Zero idle wakeups when no app restart backoff is pending (`Wait::Forever`).
     fn next_wait(&self) -> Wait {
         let mut deadline = u64::MAX;
         if self.core.state() == State::Active {
@@ -2016,7 +1938,6 @@ impl SessionService {
             && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
     }
 
-    /// The library `soname` of one bundle, in the memory its programs share.
     fn read_library(&mut self, bundle: &[u8; PKG_DIGEST], soname: &str) -> Result<(mem::Memory, u64), pkg_loader::Error> {
         let opened = self.pkgstore.open(bundle).map_err(|_| pkg_loader::Error::NotFound)?;
         let mut root = dir::Client::<Channel, Handle>::from(Channel::owned_within(opened.root, SERVICE_CALL_LIMIT));
@@ -2058,8 +1979,6 @@ impl SessionService {
         Err(pkg_loader::Error::NotFound)
     }
 
-    /// Give back the libraries no running program may load: the last program
-    /// of their bundle ended, or the bundle was replaced since.
     fn drop_unused_libraries(&mut self) {
         let Self { loader_frames, loader_grants, .. } = self;
         loader_frames.retain(|(bundle, _), _| loader_grants.values().any(|granted| granted.contains(bundle)));
@@ -2381,7 +2300,6 @@ impl SessionService {
             return encode_error_reply(reply, reply_caps, ordinal, picker_proto::VERSION, &picker_proto::Error::Unavailable).unwrap_or(0);
         }
         if self.pending_picker.is_some() {
-            // Queue concurrent per-caller picker requests (bounded to 8 globally, max 1 per caller).
             let already = self.pending_picker.as_ref().is_some_and(|p| p.caller_child_id == caller_child_id && caller_child_id != 0)
                 || self.queued_pickers.iter().any(|q| q.caller_child_id == caller_child_id && caller_child_id != 0);
             if already || self.queued_pickers.len() >= 8 {
@@ -2527,7 +2445,6 @@ impl SessionService {
         }
     }
 
-    /// Drive the active non-blocking Picker overlay when `SIG_PICKER_EVENTS` arrives.
     fn step_active_picker(&mut self) {
         let outcome = match self.pending_picker.as_mut() {
             Some(p) => {
@@ -2545,7 +2462,6 @@ impl SessionService {
         let Some(pending) = self.pending_picker.take() else {
             return;
         };
-        // Drop `modal` before replying so the trusted overlay closes immediately.
         drop(pending.modal);
         let ordinal = Self::picker_ordinal(pending.kind);
         let mut reply = vec![0u8; MAX_MESSAGE];
@@ -2653,9 +2569,6 @@ impl SessionService {
         self.promote_next_picker();
     }
 
-    /// Mint an O(1)-revocable `silica.ui.Screencast` capability bound to a Capability Shield grant.
-    /// Revoking the grant in Capability Shield revokes `watch_gate` -> kernel `CapNotice` fires
-    /// `SIG_SURFACE_GONE` in `compositor` -> immediate O(1) stream teardown.
     fn mint_screencast_grant(
         &mut self,
         caller_badge: u64,
@@ -2810,7 +2723,6 @@ impl session_mgr::Server<Handle> for SessionService {
     }
 
     fn get_preferences<'a>(&'a mut self) -> GetPreferencesReply<'a> {
-        // Handled directly in `answer_session_rpc` for borrowed `dock_pins`.
         GetPreferencesReply {
             prefs: WirePreferences {
                 dark_theme: self.core.prefs().dark_theme,
@@ -3175,8 +3087,6 @@ impl pressure_proto::Server<Handle> for SessionService {
         let caller_id = self.active_badge & CHILD_ID_MASK;
         self.pressure.validate_lease_request(caller_id, bits)?;
         let (obj, untyped) = mem::UntypedLease::prepare(bits).map_err(|_| pressure_proto::Error::NoMemory)?;
-        // Account for the actual parent allocation and any CSpace growth.
-        // A new cache must leave enough headroom to avoid immediate reclaim.
         let free = mem::available();
         if self.pressure.effective_level(free, self.initial_mem_bytes.max(free)) != pressure_proto::Level::Normal {
             drop(untyped);
@@ -3220,8 +3130,6 @@ fn read_file_bounded(f: &mut file::Client<Channel, Handle>, max_bytes: usize) ->
     (out.len() == size).then_some(out)
 }
 
-/// The whole of a file in memory of its own, put there by the file's service.
-/// At most half of the memory there is, as for a program's image.
 fn read_into_memory(f: &mut file::Client<Channel, Handle>) -> Result<(mem::Memory, u64), &'static str> {
     const PIECE: u64 = 4 << 20;
     let size = f.stat().map_err(|_| "its size is not known")?.stat.size;
@@ -3240,8 +3148,6 @@ fn read_into_memory(f: &mut file::Client<Channel, Handle>) -> Result<(mem::Memor
             _ => return Err("it cannot be read"),
         }
     }
-    // What the file's service was lent, it has no more: the memory is the
-    // library as it was read, whatever becomes of that service.
     memory.take_back().map_err(|_| "it cannot be taken back from its service")?;
     Ok((memory, size))
 }

@@ -1,11 +1,3 @@
-//! Lock screen and First-run Setup / Login view rendered by `shelld` on a
-//! full-screen `SurfaceRole::Login` surface.
-//!
-//! Renders over the deterministic Silica Glass wallpaper with a cached silk backdrop,
-//! handles keyboard & pointer input for passphrase entry (zeroing local buffers on
-//! submit/lock), live theme toggle, and real Restart / Shut Down buttons backed by
-//! `SessionManager::power`.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -21,20 +13,14 @@ use silica_ui::keys::{KEY_BACKSPACE, KEY_ENTER, KEY_TAB};
 use silica_ui::kit::glass;
 use silica_ui::tokens::{Color, Theme};
 
-/// Action returned by [`LoginView::handle_event`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginAction {
-    /// First-run credentials creation `(user, passphrase)`.
     Setup(String, String),
-    /// Unlock / authenticate existing account `(user, passphrase)`.
     Unlock(String, String),
-    /// Toggle light/dark theme from the lock screen.
     ToggleTheme,
-    /// Power control requested from the lock screen (`Restart` / `ShutDown`).
     Power(PowerAction),
 }
 
-/// Interactive state for the `shelld` Lock & Login screen.
 pub struct LoginView {
     pub user: String,
     passphrase: String,
@@ -76,12 +62,10 @@ impl LoginView {
         }
     }
 
-    /// Free the cached background when the session leaves Login.
     pub fn release_wallpaper(&mut self) {
         self.wallpaper_cache = Vec::new();
     }
 
-    /// Clear both setup entries on cancel, error or unlock.
     pub fn clear_secrets(&mut self) {
         for secret in [&mut self.passphrase, &mut self.confirmation] {
             let len = secret.len();
@@ -96,7 +80,6 @@ impl LoginView {
         }
     }
 
-    /// Render the Lock / Login surface and refresh its accessibility tree.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -114,13 +97,9 @@ impl LoginView {
         let key = (w, h, dark);
         let count = w as usize * h as usize;
         if self.wallpaper_cache.capacity() < count {
-            // The surface already owns its new front and back buffers.
-            // A stale backdrop must never crowd out the replacement.
             self.release_wallpaper();
         }
         if self.wallpaper_cache.is_empty() && self.wallpaper_cache.try_reserve_exact(count).is_err() {
-            // The cache is optional. Draw into the client frame at the same
-            // physical scale if a third full-size allocation won't fit.
             glass::silk(&mut Canvas::new(canvas.pixels, w, h, canvas.stride), Rect::new(0, 0, w, h), dark);
         } else {
             if self.wallpaper_key != key || self.wallpaper_cache.len() != count {
@@ -320,7 +299,6 @@ impl LoginView {
         }
     }
 
-    /// Process a `UiEvent` on the Login surface. Returns `(dirty, action)`.
     pub fn handle_event(&mut self, ev: UiEvent, configured: bool) -> (bool, Option<LoginAction>) {
         match ev {
             UiEvent::PointerMove { x, y, .. } => {

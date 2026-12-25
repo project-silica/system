@@ -1,4 +1,3 @@
-//! Text owns individual document grants. No directory or volume grant is needed.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -91,14 +90,11 @@ impl Text {
         self.render_and_present();
     }
 
-    /// Push cursor shape update to compositor only when it changed.
     fn sync_cursor(&mut self) {
         let desired = self.state.desired_cursor();
         self.surface.set_cursor(desired);
     }
 
-    /// Render the UI into the buffer the compositor is not showing and present it.
-    /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
     fn render_and_present(&mut self) {
         let theme = if self.surface.dark_theme() { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
         self.state.set_accent(AccentColor::from_u8(self.surface.accent()));
@@ -172,7 +168,6 @@ impl Text {
                 }
             }
             FilesCommand::ClipboardSet(text) => {
-                // Over the clipboard limit nothing is copied (never a cut copy).
                 self.surface.clipboard_set(&text);
             }
             FilesCommand::ClipboardGet => {
@@ -206,11 +201,9 @@ impl Text {
             _ => {}
         }
     }
-    /// Drain all queued input/configure events from the 4 KiB shared event ring.
     fn handle_surface_events(&mut self) {
         let mut events = Vec::new();
         self.surface.poll_events(&mut events);
-        // Every configure (size, focus, theme, tile, scale) is drawn and presented.
         let mut needs_redraw = self.surface.behind() | self.state.set_accent(AccentColor::from_u8(self.surface.accent()));
 
         let now_ns = silica_rt::clock().now();
@@ -225,9 +218,7 @@ impl Text {
             }
             match ev {
                 UiEvent::Configure { .. } => {
-                    // The surface already re-lent its buffers for the configured size.
                     self.state.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
-                    // Losing focus closes menus and clears hover.
                     let _ = self.state.handle_event_at(ev, now_ns);
                     needs_redraw = true;
                 }

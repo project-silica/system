@@ -1,29 +1,3 @@
-//! Intel I225-V / I225-LM / I226-V (Foxville) 2.5GbE network driver for Silica.
-//!
-//! Serves `silica.net.Device` via `silica_net::service::Service` over BAR 0
-//! registers (`Mmio`) and IOMMU-confined DMA rings (`Dma`, `DmaMemory`).
-//! Frames are transferred zero-copy directly between the NIC and client-lent
-//! frames; the driver CPU never reads or writes packet payloads.
-//!
-//! Hardware model:
-//! - One Advanced RX queue (`0xC000`, 1024 × 16 B = 16 KiB ring, 1-buffer 2 KiB
-//!   descriptors via `SRRCTL0`) and one Advanced TX queue (`0xE000`, 1024 × 16 B,
-//!   plain data descriptors plus cached Context + Data descriptors for L4
-//!   checksum offload and TCP/IPv4 TSO). Both queues use Foxville prefetch/host/
-//!   write-back thresholds (`PTHRESH=8, HTHRESH=4, WTHRESH=1`).
-//! - Real-silicon `SW_FW_SYNC` (`SWSM.SWESMBI`) locking around `CTRL.RST`,
-//!   `EERD` NVM reads, and PHY/EEE programming (`EEER = 0`, `IPCNFG` EEE clear,
-//!   Clause-45 MMD `7.0x0020` 2.5GBASE-T advertisement verification).
-//! - Extended MSI-X interrupt architecture (`GPIE.MSIX_MODE`, `IVAR0`,
-//!   `IVAR_MISC`, `EIMS`/`EIMC`/`EIAC`/`EIAM`): RX on vector 0 (`EITR` 32 µs),
-//!   TX on vector 1 (`EITR` 32 µs), Link/Other on vector 2 (`EITR` 0), with
-//!   automatic single-vector fallback on vector 0 when fewer than 3 entries exist.
-//! - Clean shutdown on `silica_rt::END`: masks interrupts, disables RX/TX queues
-//!   and MAC units, clears `CTRL_EXT.DRV_LOAD`, and exits 0.
-//! - Untrusted hardware stance: any out-of-order `DD`, multi-descriptor `!EOP`,
-//!   length `> RECEIVE_BYTES`, `0xFFFF_FFFF` dead-device register/descriptor read,
-//!   or TX watchdog timeout (`TX_TIMEOUT_NS`) silences the NIC and exits non-zero
-//!   so `devmgr` resets and restarts the driver cleanly.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -61,21 +35,13 @@ use silica_rt::{ProcessInfo, println};
 
 silica_rt::main!(main);
 
-/// Transmit watchdog timeout (5 seconds; shortened to `ARMED_TIMEOUT_NS` in harness runs).
 const TX_TIMEOUT_NS: u64 = 5_000_000_000;
-/// Bounded wait for `CTRL.RST` self-clear (I225 datasheet: ~3 ms typical, 100 ms max).
 const RESET_TIMEOUT_NS: u64 = 100_000_000;
-/// Bounded wait for PCIe master transactions to drain (`STATUS.GIO_MASTER_ENABLE == 0`).
 const PCIE_MASTER_TIMEOUT_NS: u64 = 50_000_000;
-/// Bounded wait for NVM auto-read (`EECD.AUTO_RD`).
 const NVM_TIMEOUT_NS: u64 = 50_000_000;
-/// Bounded wait for `RXDCTL.ENABLE` / `TXDCTL.ENABLE` state transitions.
 const QUEUE_TIMEOUT_NS: u64 = 50_000_000;
-/// Bounded wait for `SW_FW_SYNC` (`SWSM.SWESMBI`) lock acquisition/release.
 const SWFW_TIMEOUT_NS: u64 = 100_000_000;
-/// Bounded wait for a single `EERD` 16-bit NVM/Shadow-RAM read.
 const EERD_TIMEOUT_NS: u64 = 10_000_000;
-/// Bounded wait for a single `MDIC` internal PHY transaction (~64 µs typical).
 const MDIC_TIMEOUT_NS: u64 = 10_000_000;
 
 fn now() -> u64 {
@@ -110,8 +76,6 @@ struct Nic {
 }
 
 impl Nic {
-    /// Silence the controller: mask all interrupts, stop MAC RX/TX and descriptor
-    /// queues, and clear `CTRL_EXT.DRV_LOAD` so firmware knows no driver owns it.
     fn quiesce(&self) {
         self.regs.write32(IMC, u32::MAX);
         self.regs.write32(EIMC, u32::MAX);
@@ -165,8 +129,6 @@ impl Nic {
         silica_rt::exit(2)
     }
 
-    /// Link dropped: stop TX queue 0, fail all held TX tickets with `Status::Io`,
-    /// reset `TDH0`/`TDT0` to 0, and re-enable TX queue 0 so link-up resumes cleanly.
     fn drop_transmits(&mut self, done: &mut Completions<'_>) {
         let tctl = self.regs.read32(TCTL);
         let txdctl = self.regs.read32(TXDCTL0);
@@ -343,7 +305,6 @@ impl silica_net::service::Device for Nic {
             if self.rx.holding() > 0 && inject::pending(Fault::Garbage) {
                 let words = self.rings[0].shared();
                 let o = self.rx.next * DESC;
-                // Corrupt oldest RX descriptor: length past buffer, DD set, no EOP.
                 words.write16(o + 12, u16::MAX);
                 words.write32(o + 8, RXD_STAT_DD);
             }
@@ -382,8 +343,6 @@ impl silica_net::service::Device for Nic {
         let rearm = self.msix.rearm_mask(bits);
         if rearm != 0 {
             self.regs.write32(EIMS, rearm);
-            // Guard against a completion arriving in the window between ring drain
-            // and EIMS unmask so no MSI-X edge can ever be lost under 2.5GbE load.
             if !missed {
                 self.drain_rx(done);
                 if !holding {
@@ -398,7 +357,6 @@ impl silica_net::service::Device for Nic {
     }
 
     fn timeout(&mut self, done: &mut Completions<'_>) {
-        // Reclaim anything completed without an interrupt before declaring a hang.
         self.signals(0, done, &mut |_| {});
         if self.deadline().is_some_and(|d| d <= now()) {
             self.give_up(DeviceError::Timeout("a frame the device never sent"));
@@ -416,12 +374,6 @@ fn main(info: &ProcessInfo) -> i64 {
     }
 }
 
-/// Acquire `mask` bits in `SW_FW_SYNC` via `SWSM.SWESMBI` using bounded `settle`.
-///
-/// Strictly honors firmware/software ownership on real I225/I226 silicon
-/// (`SWSM.SWESMBI` is released immediately after updating `SW_FW_SYNC`). On
-/// timeout, attempts stale software-bit recovery (never clearing firmware-owned
-/// bits) before failing closed so the driver never races Intel ME/AMT firmware.
 fn acquire_swfw_sync(regs: &Mmio, mask: u32) -> Result<(), DeviceError> {
     match silica_driver::settle(SWFW_TIMEOUT_NS, "SW_FW_SYNC acquire", || {
         try_acquire_swfw_sync(regs, mask).map_err(|b| DeviceError::Protocol(b.why()))
@@ -443,14 +395,12 @@ fn acquire_swfw_sync(regs: &Mmio, mask: u32) -> Result<(), DeviceError> {
     }
 }
 
-/// Release `mask` bits in `SW_FW_SYNC` via `SWSM.SWESMBI` using bounded `settle`.
 fn release_swfw_sync(regs: &Mmio, mask: u32) -> Result<(), DeviceError> {
     silica_driver::settle(SWFW_TIMEOUT_NS, "SW_FW_SYNC release", || {
         try_release_swfw_sync(regs, mask).map_err(|b| DeviceError::Protocol(b.why()))
     })
 }
 
-/// Execute `f` while holding `SW_FW_SYNC` (`mask`), always releasing once acquired.
 fn with_swfw_sync<T>(regs: &Mmio, mask: u32, f: impl FnOnce() -> Result<T, DeviceError>) -> Result<T, DeviceError> {
     acquire_swfw_sync(regs, mask)?;
     let result = f();
@@ -464,8 +414,6 @@ fn with_swfw_sync<T>(regs: &Mmio, mask: u32, f: impl FnOnce() -> Result<T, Devic
     }
 }
 
-/// Read one 16-bit word from Shadow RAM / NVM via `EERD` (`0x12014`).
-/// Caller must hold `SW_FW_SYNC`.
 fn read_eerd_word(regs: &Mmio, word_addr: u16) -> Result<u16, DeviceError> {
     regs.write32(EERD, eerd_cmd(word_addr));
     let mut out = 0u16;
@@ -480,9 +428,6 @@ fn read_eerd_word(regs: &Mmio, word_addr: u16) -> Result<u16, DeviceError> {
     Ok(out)
 }
 
-/// Read the burned-in MAC from `RAL0`/`RAH0`, falling back to an `SW_FW_SYNC`-protected
-/// `EERD` read of NVM words `0..=2`, and finally to a locally administered address
-/// only when NVM words read cleanly as unprogrammed/invalid (never on EERD timeout).
 fn read_mac_with_eerd(regs: &Mmio, device_id: u32) -> Result<(u64, bool), DeviceError> {
     let low = regs.read32(RAL0);
     let high = regs.read32(RAH0);
@@ -508,8 +453,6 @@ fn read_mac_with_eerd(regs: &Mmio, device_id: u32) -> Result<(u64, bool), Device
     read_or_init_mac(regs, device_id).map_err(|b| DeviceError::Protocol(b.why()))
 }
 
-/// Disable broken I225-V B2/B3 Energy-Efficient Ethernet and verify 2.5GBASE-T
-/// copper auto-negotiation under `SW_FW_SYNC`.
 fn configure_phy_and_eee(regs: &Mmio) -> Result<(), DeviceError> {
     with_swfw_sync(regs, SW_FW_LOCK_MASK, || {
         disable_eee(regs).map_err(|b| DeviceError::Protocol(b.why()))?;
@@ -553,9 +496,7 @@ fn configure_phy_and_eee(regs: &Mmio) -> Result<(), DeviceError> {
     })
 }
 
-/// Reset the I225 controller cleanly under `SW_FW_SYNC` and wait for reset + `EECD.AUTO_RD`.
 fn reset(regs: &Mmio) -> Result<(), DeviceError> {
-    // Disable PCIe master transactions before reset so pending DMA cannot hang the bus.
     let ctrl_pre = check_reg(regs.read32(CTRL)).map_err(|b| DeviceError::Protocol(b.why()))?;
     regs.write32(CTRL, ctrl_pre | CTRL_GIO_MASTER_DISABLE);
     silica_driver::settle(PCIE_MASTER_TIMEOUT_NS, "STATUS.GIO_MASTER_ENABLE to clear", || {
@@ -563,7 +504,6 @@ fn reset(regs: &Mmio) -> Result<(), DeviceError> {
         Ok(status & STATUS_GIO_MASTER_ENABLE == 0)
     })?;
 
-    // Silence all interrupts and stop RX/TX before resetting.
     regs.write32(IMC, u32::MAX);
     regs.write32(EIMC, u32::MAX);
     regs.write32(IAM, 0);
@@ -617,14 +557,11 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         regs.write32(MTA + 4 * i, 0);
     }
 
-    // Disable EEE (I225-V B2/B3 link-drop errata) and ensure 2.5GBASE-T AN advertisement.
     configure_phy_and_eee(&regs)?;
 
-    // Set Link Up; keep auto-negotiation active for 10M/100M/1G/2.5G.
     let ctrl = check_reg(regs.read32(CTRL)).map_err(|b| DeviceError::Protocol(b.why()))?;
     regs.write32(CTRL, ctrl | CTRL_SLU);
 
-    // MSI-X binding: RX=0, TX=1, Link/Other=2 (or single-vector fallback on 0).
     let signals = Signals::new()?;
     let vectors = device.config().msix().map_or(0, |m| m.vectors) as u32;
     let lines = device.lines.end.saturating_sub(device.lines.start);
@@ -645,7 +582,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     #[cfg(feature = "harness")]
     inject::interrupts(signals.sender(SIG_RX | SIG_TX)?);
 
-    // Configure Extended MSI-X interrupt routing, auto-clear, and auto-mask.
     regs.write32(GPIE, GPIE_DEFAULT);
     regs.write32(IVAR0, msix.ivar0);
     regs.write32(IVAR_MISC, msix.ivar_misc);
@@ -655,7 +591,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     regs.write32(EIAC, msix.eiac);
     regs.write32(EIAM, msix.eiam);
 
-    // Allocate descriptor rings and configure Foxville packet buffers + max DMA TX fetch.
     let (rx_memory, rx) = alloc_ring(&dma)?;
     let (tx_memory, tx) = alloc_ring(&dma)?;
     regs.write32(RXPBSIZE, RXPBSIZE_DEFAULT);
@@ -663,7 +598,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     regs.write32(DTXMXPKTSZ, DTXMXPKTSZ_DEFAULT);
     clear_pba(&regs).map_err(|b| DeviceError::Protocol(b.why()))?;
 
-    // RX Queue 0: Advanced 1-buffer 2 KiB descriptors + RLPML + RX checksum verification.
     let rx_at = rx_memory.device_address();
     regs.write32(RDBAL0, rx_at as u32);
     regs.write32(RDBAH0, (rx_at >> 32) as u32);
@@ -680,7 +614,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     })?;
     regs.write32(RCTL, RCTL_DEFAULT);
 
-    // TX Queue 0: Advanced descriptors, pad short packets, copper IPG.
     let tx_at = tx_memory.device_address();
     regs.write32(TDBAL0, tx_at as u32);
     regs.write32(TDBAH0, (tx_at >> 32) as u32);
@@ -695,7 +628,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     })?;
     regs.write32(TCTL, TCTL_DEFAULT);
 
-    // Inform firmware that OS driver is active, then unmask interrupts.
     set_drv_load(&regs).map_err(|b| DeviceError::Protocol(b.why()))?;
     regs.write32(IMS, IMS_LSC);
     regs.write32(EIMS, msix.eims);

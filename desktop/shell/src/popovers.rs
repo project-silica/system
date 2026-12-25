@@ -1,7 +1,3 @@
-//! Declarative `silica_ui::kit` views for every Dock popover (`SurfaceRole::Popup`):
-//! Clock + Calendar + Notification History, Network, Sound, Capability Shield,
-//! Control Center, and secondary-click App Context Menu.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -16,7 +12,6 @@ use silica_ui::tokens::{AccentColor, Color, Elevation, MaterialKind, Radii, Them
 
 use crate::model::{PopoverKind, ShellCommand, ShellModel};
 
-/// Preferred logical `(width, height)` for each popover kind.
 pub fn popover_size(kind: &PopoverKind, model: &ShellModel) -> (u32, u32) {
     match kind {
         PopoverKind::Clock => (364, 340),
@@ -37,7 +32,6 @@ pub fn popover_size(kind: &PopoverKind, model: &ShellModel) -> (u32, u32) {
     }
 }
 
-/// Build the declarative `Node<ShellCommand>` tree for `kind`.
 pub fn build_popover_view(kind: &PopoverKind, model: &ShellModel) -> Node<ShellCommand> {
     let body = match kind {
         PopoverKind::Clock => build_clock_popover(model),
@@ -62,7 +56,6 @@ fn build_clock_popover(model: &ShellModel) -> Node<ShellCommand> {
     )
     .gap(2);
 
-    // Compact notification history list.
     let notif_header = row(
         "clk_nhdr",
         vec![

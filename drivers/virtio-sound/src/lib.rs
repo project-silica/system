@@ -1,10 +1,3 @@
-//! Virtio 1.2 §5.14 Sound device protocol types, stream negotiation, and
-//! period scheduler (`#![no_std]`, `#![forbid(unsafe_code)]`).
-//!
-//! This crate's library core is pure host-testable logic shared by the
-//! `virtio-sound` Silica driver binary (`src/main.rs`). All wire structures
-//! use explicit little-endian byte encoding/decoding with checked bounds so
-//! malformed or hostile device responses fail closed without panicking.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -16,26 +9,17 @@ use silica_audio::{
     free_frames,
 };
 
-// ---------------------------------------------------------------------------
-// Virtio-Sound 1.2 (§5.14) Constants
-// ---------------------------------------------------------------------------
-
-/// Virtqueue indices (Virtio 1.2 §5.14.2).
 pub const VQ_CONTROL: u16 = 0;
 pub const VQ_EVENT: u16 = 1;
 pub const VQ_TX: u16 = 2;
 pub const VQ_RX: u16 = 3;
-/// Total number of virtqueues defined by Virtio 1.2 §5.14.2.
 pub const VQ_COUNT: u16 = 4;
 
-/// Optional feature bit: device supports control elements (§5.14.3).
 pub const F_CTLS: u64 = 1 << 0;
 
-/// PCM dataflow directions (§5.14.6.6).
 pub const D_OUTPUT: u8 = 0;
 pub const D_INPUT: u8 = 1;
 
-/// Control request codes (§5.14.6).
 pub const R_JACK_INFO: u32 = 0x0001;
 pub const R_JACK_REMAP: u32 = 0x0002;
 pub const R_PCM_INFO: u32 = 0x0100;
@@ -46,24 +30,20 @@ pub const R_PCM_START: u32 = 0x0104;
 pub const R_PCM_STOP: u32 = 0x0105;
 pub const R_CHMAP_INFO: u32 = 0x0200;
 
-/// Asynchronous event codes on `eventq` (§5.14.6.2).
 pub const EVT_JACK_CONNECTED: u32 = 0x1000;
 pub const EVT_JACK_DISCONNECTED: u32 = 0x1001;
 pub const EVT_PCM_PERIOD_ELAPSED: u32 = 0x1100;
 pub const EVT_PCM_XRUN: u32 = 0x1101;
 
-/// Common status codes (§5.14.6).
 pub const S_OK: u32 = 0x8000;
 pub const S_BAD_MSG: u32 = 0x8001;
 pub const S_NOT_SUPP: u32 = 0x8002;
 pub const S_IO_ERR: u32 = 0x8003;
 
-/// PCM sample format indices (§5.14.6.6.1).
 pub const FMT_S16: u8 = 5;
 pub const FMT_S24: u8 = 15;
 pub const FMT_FLOAT: u8 = 19;
 
-/// PCM frame rate indices (§5.14.6.6.1).
 pub const RATE_5512: u8 = 0;
 pub const RATE_8000: u8 = 1;
 pub const RATE_11025: u8 = 2;
@@ -79,7 +59,6 @@ pub const RATE_176400: u8 = 11;
 pub const RATE_192000: u8 = 12;
 pub const RATE_384000: u8 = 13;
 
-/// Packed wire sizes in bytes.
 pub const CONFIG_SIZE: usize = 12;
 pub const HDR_SIZE: usize = 4;
 pub const EVENT_SIZE: usize = 8;
@@ -87,57 +66,33 @@ pub const QUERY_INFO_SIZE: usize = 16;
 pub const PCM_HDR_SIZE: usize = 8;
 pub const PCM_INFO_SIZE: usize = 32;
 pub const PCM_SET_PARAMS_SIZE: usize = 24;
-/// `struct virtio_snd_pcm_xfer` is 4 bytes (`le32 stream_id`, §5.14.6.6.3).
 pub const PCM_XFER_SIZE: usize = 4;
-/// `struct virtio_snd_pcm_status` is 8 bytes (`le32 status` + `le32 latency_bytes`, §5.14.6.6.3).
 pub const PCM_STATUS_SIZE: usize = 8;
 
-/// Upper bound on PCM streams queried from device configuration (prevents
-/// hostile devices from requesting unbounded control response allocations).
 pub const MAX_STREAMS: usize = 64;
 
-/// Number of pipelined DMA period buffers kept in flight while streaming.
 pub const PERIOD_COUNT: usize = 4;
 
-/// Default DMA period length in PCM frames (10 ms @ 48 kHz = 480 frames).
 pub const DEFAULT_PERIOD_FRAMES: u32 = 480;
 
-/// Byte stride per DMA period buffer slot (supports up to 8 KiB/period, e.g.
-/// 96 kHz stereo F32LE = 7680 B). Four slots fit in one 32 KiB DMA frame.
 pub const PERIOD_STRIDE_BYTES: usize = 8192;
 
-/// Power-of-two size in bits of one direction's DMA period data frame (32 KiB).
 pub const PERIOD_DMA_BITS: u8 = 15;
 
-/// Maximum client-lent ring frame size in bits (16 MiB) accepted by `open_stream`.
 pub const MAX_RING_BITS: u8 = 24;
 
-/// Bulk bounce chunk size when `src` and `dst` have mismatched 8-byte alignment
-/// phases (2048 B covers a full 1920 B 48 kHz stereo S16LE period in one call).
 const COPY_CHUNK: usize = 2048;
-/// Small silence slice for leading/trailing sub-word bytes in `zero_period`.
 const ZERO8: [u8; 8] = [0u8; 8];
 
-// ---------------------------------------------------------------------------
-// Wire Helpers & Errors
-// ---------------------------------------------------------------------------
-
-/// Wire-level decoding or device protocol error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
-    /// Input buffer was shorter than the wire structure or declared payload.
     Truncated,
-    /// Status word is not a valid `VIRTIO_SND_S_*` code.
     InvalidStatus(u32),
-    /// Device returned a valid non-OK status code.
     DeviceStatus(Status),
-    /// PCM direction byte is neither `D_OUTPUT` (0) nor `D_INPUT` (1).
     InvalidDirection(u8),
-    /// `channels_min` / `channels_max` range is invalid (`min == 0` or `min > max`).
     InvalidChannels { min: u8, max: u8 },
 }
 
-/// Validated Virtio-Sound status code (§5.14.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
     Ok,
@@ -147,7 +102,6 @@ pub enum Status {
 }
 
 impl Status {
-    /// Decode a raw `le32` status code; rejects any value outside `0x8000..=0x8003`.
     pub const fn from_raw(raw: u32) -> Result<Self, WireError> {
         match raw {
             S_OK => Ok(Self::Ok),
@@ -158,7 +112,6 @@ impl Status {
         }
     }
 
-    /// Wire representation of this status code.
     pub const fn raw(self) -> u32 {
         match self {
             Self::Ok => S_OK,
@@ -169,17 +122,14 @@ impl Status {
     }
 }
 
-/// Bitmask for a Virtio-Sound format index (`1 << fmt`).
 pub const fn fmt_bit(fmt: u8) -> u64 {
     if fmt < 64 { 1u64 << fmt } else { 0 }
 }
 
-/// Bitmask for a Virtio-Sound rate index (`1 << rate`).
 pub const fn rate_bit(rate: u8) -> u64 {
     if rate < 64 { 1u64 << rate } else { 0 }
 }
 
-/// Sample rate in Hz for a Virtio-Sound `VIRTIO_SND_PCM_RATE_*` index.
 pub const fn rate_hz(rate: u8) -> Option<u32> {
     match rate {
         RATE_5512 => Some(5_512),
@@ -212,11 +162,6 @@ fn read_le64(buf: &[u8], off: usize) -> Result<u64, WireError> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-// ---------------------------------------------------------------------------
-// Wire Structs (Virtio 1.2 §5.14)
-// ---------------------------------------------------------------------------
-
-/// Virtio-Sound device configuration space (`struct virtio_snd_config`, §5.14.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceConfig {
     pub jacks: u32,
@@ -225,7 +170,6 @@ pub struct DeviceConfig {
 }
 
 impl DeviceConfig {
-    /// Decode 12 bytes of device configuration space.
     pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
         if buf.len() < CONFIG_SIZE {
             return Err(WireError::Truncated);
@@ -233,7 +177,6 @@ impl DeviceConfig {
         Ok(Self { jacks: read_le32(buf, 0)?, streams: read_le32(buf, 4)?, chmaps: read_le32(buf, 8)? })
     }
 
-    /// Encode to 12 little-endian bytes.
     pub fn encode(self) -> [u8; CONFIG_SIZE] {
         let mut out = [0u8; CONFIG_SIZE];
         out[0..4].copy_from_slice(&self.jacks.to_le_bytes());
@@ -242,13 +185,11 @@ impl DeviceConfig {
         out
     }
 
-    /// Stream count clamped to [`MAX_STREAMS`].
     pub const fn bounded_streams(self) -> usize {
         if self.streams as usize > MAX_STREAMS { MAX_STREAMS } else { self.streams as usize }
     }
 }
 
-/// Common 4-byte header (`struct virtio_snd_hdr`, §5.14.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hdr {
     pub code: u32,
@@ -267,14 +208,12 @@ impl Hdr {
         Ok(Self { code: read_le32(buf, 0)? })
     }
 
-    /// Decode a 4-byte control response header as a validated [`Status`].
     pub fn decode_status(buf: &[u8]) -> Result<Status, WireError> {
         let hdr = Self::decode(buf)?;
         Status::from_raw(hdr.code)
     }
 }
 
-/// Asynchronous device event (`struct virtio_snd_event`, §5.14.6.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Event {
     pub code: u32,
@@ -297,7 +236,6 @@ impl Event {
     }
 }
 
-/// Item information query request (`struct virtio_snd_query_info`, §5.14.6.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryInfo {
     pub code: u32,
@@ -307,7 +245,6 @@ pub struct QueryInfo {
 }
 
 impl QueryInfo {
-    /// Construct an `R_PCM_INFO` query for `count` streams starting at `start_id`.
     pub const fn pcm_info(start_id: u32, count: u32) -> Self {
         Self { code: R_PCM_INFO, start_id, count, size: PCM_INFO_SIZE as u32 }
     }
@@ -329,8 +266,6 @@ impl QueryInfo {
     }
 }
 
-/// PCM control header (`struct virtio_snd_pcm_hdr`, §5.14.6.6.2).
-/// Used for `R_PCM_PREPARE`, `R_PCM_RELEASE`, `R_PCM_START`, and `R_PCM_STOP`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcmHdr {
     pub code: u32,
@@ -373,7 +308,6 @@ impl PcmHdr {
     }
 }
 
-/// PCM stream capability descriptor (`struct virtio_snd_pcm_info`, §5.14.6.6.2.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PcmInfo {
     pub hda_fn_nid: u32,
@@ -398,7 +332,6 @@ impl PcmInfo {
         out
     }
 
-    /// Decode and validate a 32-byte `PcmInfo` descriptor.
     pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
         if buf.len() < PCM_INFO_SIZE {
             return Err(WireError::Truncated);
@@ -423,7 +356,6 @@ impl PcmInfo {
         })
     }
 
-    /// Whether this stream supports `channels`, `virtio_format`, and `virtio_rate`.
     pub const fn supports(&self, channels: u8, virtio_format: u8, virtio_rate: u8) -> bool {
         channels >= self.channels_min
             && channels <= self.channels_max
@@ -432,13 +364,6 @@ impl PcmInfo {
     }
 }
 
-/// Decode an `R_PCM_INFO` response buffer (`virtio_snd_hdr` + `out.len()` `PcmInfo` items).
-///
-/// Fails closed if:
-/// - the buffer is shorter than 4 bytes,
-/// - the status code is invalid or non-`S_OK`,
-/// - the payload is shorter than `out.len() * PCM_INFO_SIZE`,
-/// - any `PcmInfo` item has an invalid direction or channel range.
 pub fn decode_pcm_info_response(buf: &[u8], out: &mut [PcmInfo]) -> Result<usize, WireError> {
     let status = Hdr::decode_status(buf)?;
     if status != Status::Ok {
@@ -455,7 +380,6 @@ pub fn decode_pcm_info_response(buf: &[u8], out: &mut [PcmInfo]) -> Result<usize
     Ok(out.len())
 }
 
-/// PCM stream parameter request (`struct virtio_snd_pcm_set_params`, §5.14.6.6.2.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcmSetParams {
     pub stream_id: u32,
@@ -502,10 +426,6 @@ impl PcmSetParams {
     }
 }
 
-/// PCM I/O transfer header (`struct virtio_snd_pcm_xfer`, §5.14.6.6.3).
-///
-/// Per Virtio 1.2 §5.14.6.6.3, `virtio_snd_pcm_xfer` consists solely of a
-/// 4-byte little-endian `stream_id` (followed directly by PCM frame bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcmXfer {
     pub stream_id: u32,
@@ -525,7 +445,6 @@ impl PcmXfer {
     }
 }
 
-/// PCM I/O transfer completion status (`struct virtio_snd_pcm_status`, §5.14.6.6.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PcmStatus {
     pub status: Status,
@@ -550,11 +469,6 @@ impl PcmStatus {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stream Negotiation
-// ---------------------------------------------------------------------------
-
-/// Negotiated device-wide PCM geometry and discovered stream IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NegotiatedDevice {
     pub playback_stream: Option<u32>,
@@ -570,7 +484,6 @@ pub struct NegotiatedDevice {
 }
 
 impl NegotiatedDevice {
-    /// Direction capability bitmask for `silica.audio.Device::Info::directions`.
     pub const fn directions_mask(&self) -> u32 {
         let mut mask = 0;
         if self.playback_stream.is_some() {
@@ -582,7 +495,6 @@ impl NegotiatedDevice {
         mask
     }
 
-    /// Stream ID for `direction`, if exposed by the device.
     pub const fn stream_id(&self, direction: Direction) -> Option<u32> {
         match direction {
             Direction::Playback => self.playback_stream,
@@ -591,7 +503,6 @@ impl NegotiatedDevice {
         }
     }
 
-    /// Build `R_PCM_SET_PARAMS` for `stream_id` with `period_count` hardware periods.
     pub const fn set_params(&self, stream_id: u32, period_count: u32) -> PcmSetParams {
         let period_bytes = self.period_bytes as u32;
         PcmSetParams {
@@ -606,22 +517,13 @@ impl NegotiatedDevice {
     }
 }
 
-/// Format preference order: S16LE first (standard desktop/QEMU default), then S24LE, then F32LE.
 const PREFERRED_FORMATS: [(u8, Format); 3] = [(FMT_S16, Format::PcmS16le), (FMT_S24, Format::PcmS24le), (FMT_FLOAT, Format::PcmF32le)];
 
-/// Sample rate preference order: 48 kHz first, then 44.1 kHz, 96 kHz, 32 kHz, 16 kHz.
 const PREFERRED_RATES: [(u8, u32); 5] =
     [(RATE_48000, 48_000), (RATE_44100, 44_100), (RATE_96000, 96_000), (RATE_32000, 32_000), (RATE_16000, 16_000)];
 
-/// Channel count preference order: stereo first, then mono.
 const PREFERRED_CHANNELS: [u8; 2] = [2, 1];
 
-/// Negotiate playback (and matching capture, if exposed) stream geometry from
-/// the `PcmInfo` descriptors returned by `R_PCM_INFO`.
-///
-/// Strongly prefers stereo 48 kHz S16LE (480 frames = 10 ms = 1920 bytes/period).
-/// Falls back across supported channels/rates/formats while keeping
-/// `period_bytes <= PERIOD_STRIDE_BYTES`.
 pub fn negotiate_streams(infos: &[PcmInfo]) -> Option<NegotiatedDevice> {
     let has_playback = infos.iter().any(|p| p.direction == D_OUTPUT);
     let primary_dir = if has_playback { D_OUTPUT } else { D_INPUT };
@@ -630,7 +532,7 @@ pub fn negotiate_streams(infos: &[PcmInfo]) -> Option<NegotiatedDevice> {
         for &(virtio_rate, sample_rate_hz) in &PREFERRED_RATES {
             for &(virtio_format, format) in &PREFERRED_FORMATS {
                 let Some(fb) = frame_bytes(u32::from(channels), format) else { continue };
-                let period_frames = sample_rate_hz / 100; // 10 ms period (480 @ 48 kHz)
+                let period_frames = sample_rate_hz / 100;
                 if period_frames == 0 {
                     continue;
                 }
@@ -676,33 +578,23 @@ pub fn negotiate_streams(infos: &[PcmInfo]) -> Option<NegotiatedDevice> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Memory Abstractions (Shared by Silica Mmio & Host DST)
-// ---------------------------------------------------------------------------
-
-/// Byte-slice memory backing (DMA period buffers or shared ring regions).
 pub trait ByteMem {
-    /// Total byte length of this backing region.
     fn len(&self) -> usize;
 
-    /// Whether this backing region is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Backing address offset modulo 8 (`0` means 8-byte aligned for `read_u64`/`write_u64`).
     fn align8_offset(&self, offset: usize) -> usize {
         offset & 7
     }
 
-    /// Read one 64-bit little-endian word at an 8-byte aligned `offset`.
     fn read_u64(&self, offset: usize) -> u64 {
         let mut buf = [0u8; 8];
         self.read_bytes(offset, &mut buf);
         u64::from_le_bytes(buf)
     }
 
-    /// Write one 64-bit little-endian word at an 8-byte aligned `offset`.
     fn write_u64(&self, offset: usize, value: u64) {
         self.write_bytes(offset, &value.to_le_bytes());
     }
@@ -711,7 +603,6 @@ pub trait ByteMem {
     fn write_bytes(&self, offset: usize, src: &[u8]);
 }
 
-/// Client-lent PCM ring memory accessed with acquire/release header ordering.
 pub trait RingMem: ByteMem {
     fn load_acquire_u32(&self, offset: usize) -> u32;
     fn store_release_u32(&self, offset: usize, value: u32);
@@ -753,14 +644,6 @@ impl RingMem for silica_rt::mmio::Mmio {
     }
 }
 
-/// Copy `len` contiguous bytes from `src[src_off..]` to `dst[dst_off..]`.
-///
-/// When `src_off` and `dst_off` share the same 8-byte alignment phase, peels
-/// at most 7 lead bytes and copies 64-bit words directly (4x unrolled = 32 B
-/// per iteration via `read_u64`/`write_u64`) without an intermediate bounce
-/// buffer. When alignment phases differ (e.g. wraparound at an odd 4-byte
-/// frame), performs bulk `read_bytes`/`write_bytes` transfers up to
-/// [`COPY_CHUNK`] bytes at a time (16-byte `Mmio` bursts).
 fn copy_mem<S: ByteMem, D: ByteMem>(src: &S, mut src_off: usize, dst: &D, mut dst_off: usize, mut len: usize) {
     if len == 0 {
         return;
@@ -815,7 +698,6 @@ fn copy_mem<S: ByteMem, D: ByteMem>(src: &S, mut src_off: usize, dst: &D, mut ds
     }
 }
 
-/// Zero-fill `len` bytes of a DMA period buffer using aligned 64-bit stores.
 fn zero_period<P: ByteMem>(period: &P, mut dst_off: usize, mut len: usize) {
     if len == 0 {
         return;
@@ -844,11 +726,6 @@ fn zero_period<P: ByteMem>(period: &P, mut dst_off: usize, mut len: usize) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Stream Scheduler & Period Ring Transfer State Machine
-// ---------------------------------------------------------------------------
-
-/// Lifecycle state of one PCM direction on the client-facing side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamState {
     Closed,
@@ -856,54 +733,36 @@ pub enum StreamState {
     Running,
 }
 
-/// Virtio-Sound 1.2 §5.14.6.6 hardware PCM stream state machine.
-///
-/// Tracks the exact device-side state of a PCM stream so every control command
-/// obeys QEMU `virtio-sound-pci` transition law:
-/// `Idle -> SET_PARAMS -> ParamsSet -> PREPARE -> Prepared -> START -> Running`
-/// `-> STOP -> Stopped -> RELEASE -> Idle`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HwPcmState {
-    /// Initial or released state; accepts `R_PCM_SET_PARAMS`.
     Idle,
-    /// Parameters configured; accepts `R_PCM_SET_PARAMS` or `R_PCM_PREPARE`.
     ParamsSet,
-    /// Stream prepared; accepts `R_PCM_SET_PARAMS`, `R_PCM_PREPARE`, `R_PCM_START`, or `R_PCM_RELEASE`.
     Prepared,
-    /// Stream actively running; accepts only `R_PCM_STOP`.
     Running,
-    /// Stream stopped; accepts `R_PCM_START` or `R_PCM_RELEASE` (MUST release before `SET_PARAMS`).
     Stopped,
 }
 
 impl HwPcmState {
-    /// Whether `R_PCM_SET_PARAMS` is legal in this state (§5.14.6.6.2.2).
     pub const fn can_set_params(self) -> bool {
         matches!(self, Self::Idle | Self::ParamsSet | Self::Prepared)
     }
 
-    /// Whether `R_PCM_PREPARE` is legal in this state (§5.14.6.6.2.3).
     pub const fn can_prepare(self) -> bool {
         matches!(self, Self::ParamsSet | Self::Prepared)
     }
 
-    /// Whether `R_PCM_START` is legal in this state (§5.14.6.6.2.4).
     pub const fn can_start(self) -> bool {
         matches!(self, Self::Prepared | Self::Stopped)
     }
 
-    /// Whether `R_PCM_STOP` is required before `R_PCM_RELEASE` (§5.14.6.6.2.5).
     pub const fn needs_stop(self) -> bool {
         matches!(self, Self::Running)
     }
 
-    /// Whether `R_PCM_RELEASE` is required to return the stream to `Idle`.
     pub const fn needs_release(self) -> bool {
         matches!(self, Self::Prepared | Self::Stopped)
     }
 
-    /// Next control command required to bring the hardware stream to `Idle` (or `ParamsSet`),
-    /// or `None` if no teardown command is needed or valid.
     pub const fn next_teardown_cmd(self) -> Option<u32> {
         match self {
             Self::Running => Some(R_PCM_STOP),
@@ -912,40 +771,33 @@ impl HwPcmState {
         }
     }
 
-    /// Transition after a successful `R_PCM_SET_PARAMS`.
     pub const fn on_set_params(self) -> Option<Self> {
         if self.can_set_params() { Some(Self::ParamsSet) } else { None }
     }
 
-    /// Transition after a successful `R_PCM_PREPARE`.
     pub const fn on_prepare(self) -> Option<Self> {
         if self.can_prepare() { Some(Self::Prepared) } else { None }
     }
 
-    /// Transition after a successful `R_PCM_START`.
     pub const fn on_start(self) -> Option<Self> {
         if self.can_start() { Some(Self::Running) } else { None }
     }
 
-    /// Transition after a successful `R_PCM_STOP`.
     pub const fn on_stop(self) -> Option<Self> {
         if self.needs_stop() { Some(Self::Stopped) } else { None }
     }
 
-    /// Transition after a successful `R_PCM_RELEASE`.
     pub const fn on_release(self) -> Option<Self> {
         if self.needs_release() { Some(Self::Idle) } else { None }
     }
 }
 
-/// Summary of one playback period refill from client ring to DMA period buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RefillReport {
     pub frames_copied: u32,
     pub underrun: bool,
 }
 
-/// Summary of one capture period drain from DMA period buffer to client ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrainReport {
     pub frames_received: u32,
@@ -953,31 +805,22 @@ pub struct DrainReport {
     pub overrun: bool,
 }
 
-/// Classification of a virtqueue completion on `txq` or `rxq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompletionAction {
-    /// Completion belonged to an older generation or a stopped/closed stream;
-    /// the slot was reclaimed and must not be resubmitted.
     IgnoredStale { slot: usize },
-    /// Normal completion with `S_OK`.
     Completed { slot: usize, latency_bytes: u32, data_bytes: u32 },
-    /// Device returned a valid non-OK status code (`S_IO_ERR`, `S_BAD_MSG`, `S_NOT_SUPP`).
     DeviceError { slot: usize, status: Status },
-    /// Device violated protocol (unknown slot, duplicate completion, short status write, or invalid status code).
     ProtocolError,
 }
 
-/// Encode `(generation, slot)` into a virtqueue request token.
 pub const fn encode_token(generation: u32, slot: usize) -> u64 {
     ((generation as u64) << 16) | ((slot as u64) & 0xFFFF)
 }
 
-/// Decode a virtqueue request token into `(generation, slot)`.
 pub const fn decode_token(token: u64) -> (u32, usize) {
     ((token >> 16) as u32, (token & 0xFFFF) as usize)
 }
 
-/// Pure, host-testable per-direction PCM stream scheduler and ring engine.
 #[derive(Debug)]
 pub struct StreamScheduler {
     direction: Direction,
@@ -989,7 +832,6 @@ pub struct StreamScheduler {
     state: StreamState,
     hw_state: HwPcmState,
     capacity_frames: u32,
-    /// Driver's authoritative ring cursor: `read_pos` for playback, `write_pos` for capture.
     cursor: u32,
     frames_transferred: u64,
     underruns: u64,
@@ -999,7 +841,6 @@ pub struct StreamScheduler {
 }
 
 impl StreamScheduler {
-    /// Create a new closed scheduler for one stream direction.
     pub const fn new(
         direction: Direction,
         stream_id: u32,
@@ -1044,7 +885,6 @@ impl StreamScheduler {
         self.hw_state
     }
 
-    /// Record a successful `R_PCM_SET_PARAMS` hardware transition.
     pub fn note_hw_set_params(&mut self) -> bool {
         match self.hw_state.on_set_params() {
             Some(next) => {
@@ -1055,7 +895,6 @@ impl StreamScheduler {
         }
     }
 
-    /// Record a successful `R_PCM_PREPARE` hardware transition.
     pub fn note_hw_prepare(&mut self) -> bool {
         match self.hw_state.on_prepare() {
             Some(next) => {
@@ -1066,7 +905,6 @@ impl StreamScheduler {
         }
     }
 
-    /// Record a successful `R_PCM_START` hardware transition.
     pub fn note_hw_start(&mut self) -> bool {
         match self.hw_state.on_start() {
             Some(next) => {
@@ -1077,7 +915,6 @@ impl StreamScheduler {
         }
     }
 
-    /// Record a successful `R_PCM_STOP` hardware transition.
     pub fn note_hw_stop(&mut self) -> bool {
         match self.hw_state.on_stop() {
             Some(next) => {
@@ -1088,7 +925,6 @@ impl StreamScheduler {
         }
     }
 
-    /// Record a successful `R_PCM_RELEASE` hardware transition.
     pub fn note_hw_release(&mut self) -> bool {
         match self.hw_state.on_release() {
             Some(next) => {
@@ -1135,7 +971,6 @@ impl StreamScheduler {
         self.generation
     }
 
-    /// Attach a validated client ring of `capacity_frames` starting at `initial_cursor`.
     pub fn open(&mut self, capacity_frames: u32, initial_cursor: u32) -> Result<(), Error> {
         if self.is_open() {
             return Err(Error::InUse);
@@ -1152,16 +987,12 @@ impl StreamScheduler {
         Ok(())
     }
 
-    /// Detach the client ring (after stopping hardware if needed).
     pub fn close(&mut self) {
         self.state = StreamState::Closed;
         self.capacity_frames = 0;
         self.generation = self.generation.wrapping_add(1).max(1);
     }
 
-    /// Transition `Stopped -> Running`. Returns `Ok(true)` if the caller must
-    /// issue `SET_PARAMS -> PREPARE -> START` and submit periods, or `Ok(false)`
-    /// if already running.
     pub fn begin_start(&mut self) -> Result<bool, Error> {
         match self.state {
             StreamState::Closed => Err(Error::NotOpen),
@@ -1173,7 +1004,6 @@ impl StreamScheduler {
         }
     }
 
-    /// Roll back a failed `begin_start` if hardware setup failed.
     pub fn abort_start(&mut self) {
         if self.state == StreamState::Running {
             self.state = StreamState::Stopped;
@@ -1181,9 +1011,6 @@ impl StreamScheduler {
         }
     }
 
-    /// Transition `Running -> Stopped`. Returns `Ok(true)` if the stream was
-    /// running and hardware must receive `R_PCM_STOP` + `R_PCM_RELEASE`, or
-    /// `Ok(false)` if already stopped.
     pub fn begin_stop(&mut self) -> Result<bool, Error> {
         match self.state {
             StreamState::Closed => Err(Error::NotOpen),
@@ -1196,7 +1023,6 @@ impl StreamScheduler {
         }
     }
 
-    /// Reserve the next free period buffer slot for submission.
     pub fn take_free_slot(&mut self) -> Option<(usize, u64)> {
         if self.state != StreamState::Running {
             return None;
@@ -1211,7 +1037,6 @@ impl StreamScheduler {
         None
     }
 
-    /// Reserve a specific `slot` (e.g. immediately after reclaiming it on completion).
     pub fn take_slot(&mut self, slot: usize) -> Option<u64> {
         if self.state != StreamState::Running || slot >= self.max_periods || self.in_flight[slot] {
             return None;
@@ -1221,7 +1046,6 @@ impl StreamScheduler {
         Some(encode_token(self.generation, slot))
     }
 
-    /// Undo a slot reservation if `Queue::add` failed before submission.
     pub fn undo_slot(&mut self, slot: usize) {
         if slot < self.max_periods && self.in_flight[slot] {
             self.in_flight[slot] = false;
@@ -1229,14 +1053,6 @@ impl StreamScheduler {
         }
     }
 
-    /// Fill DMA period `slot` (at byte offset `slot * PERIOD_STRIDE_BYTES`) from
-    /// the client's playback ring using at most 2 contiguous word-aligned bulk
-    /// transfers across the ring wrap boundary.
-    ///
-    /// Hostile ring pointers (`write_pos - read_pos > capacity_frames`) or
-    /// out-of-bounds backing regions fail closed to 0 available frames: the
-    /// period is filled with silence and `underruns` is incremented without
-    /// panicking or advancing `read_pos` past valid data.
     pub fn fill_playback_period<R: RingMem, P: ByteMem>(&mut self, ring: &R, period: &P, slot: usize) -> RefillReport {
         if slot >= self.max_periods || self.period_bytes > PERIOD_STRIDE_BYTES {
             self.underruns = self.underruns.saturating_add(1);
@@ -1288,11 +1104,6 @@ impl StreamScheduler {
         RefillReport { frames_copied: copied_frames, underrun }
     }
 
-    /// Drain captured PCM frames from DMA period `slot` into the client's
-    /// capture ring using at most 2 contiguous word-aligned bulk transfers
-    /// across the ring wrap boundary. Hostile `read_pos` values or undersized
-    /// buffers fail closed to 0 free frames (counts an overrun without
-    /// overwriting unread memory or panicking).
     pub fn drain_capture_period<R: RingMem, P: ByteMem>(&mut self, ring: &R, period: &P, slot: usize, data_bytes: u32) -> DrainReport {
         let got_frames = (data_bytes as usize).checked_div(self.frame_bytes).map_or(0, |f| f.min(self.period_frames as usize) as u32);
         if slot >= self.max_periods || self.period_bytes > PERIOD_STRIDE_BYTES || ring.len() < HEADER_BYTES {
@@ -1339,8 +1150,6 @@ impl StreamScheduler {
         DrainReport { frames_received: got_frames, frames_written: written, overrun }
     }
 
-    /// Process a virtqueue completion (`token`, `written` bytes, and the 8-byte
-    /// `PcmStatus` read from the slot's status buffer).
     pub fn on_completion(&mut self, token: u64, written: u32, status_bytes: &[u8; PCM_STATUS_SIZE]) -> CompletionAction {
         let (epoch, slot) = decode_token(token);
         if slot >= self.max_periods || !self.in_flight[slot] {
@@ -1375,19 +1184,16 @@ impl StreamScheduler {
         CompletionAction::Completed { slot, latency_bytes: pcm_status.latency_bytes, data_bytes }
     }
 
-    /// Record a hardware-reported XRUN event (`VIRTIO_SND_EVT_PCM_XRUN`).
     pub fn note_xrun(&mut self) {
         if self.state == StreamState::Running {
             self.underruns = self.underruns.saturating_add(1);
         }
     }
 
-    /// Whether the client requested period-completion wakeups (`OFF_WAKE_FLAGS & 1 != 0`).
     pub fn client_wants_wake<R: RingMem>(ring: &R) -> bool {
         ring.len() >= OFF_WAKE_FLAGS + 4 && (ring.load_acquire_u32(OFF_WAKE_FLAGS) & 1 != 0)
     }
 
-    /// Live telemetry for `silica.audio.Device::stats`.
     pub fn stats(&self) -> Result<Stats, Error> {
         if !self.is_open() {
             return Err(Error::NotOpen);
@@ -1395,10 +1201,6 @@ impl StreamScheduler {
         Ok(Stats { frames_transferred: self.frames_transferred, underruns: self.underruns, running: self.is_running() })
     }
 }
-
-// ---------------------------------------------------------------------------
-// Comprehensive Host Unit & DST Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1530,7 +1332,6 @@ mod tests {
         let params_bytes = params.encode();
         assert_eq!(params_bytes.len(), 24);
         assert_eq!(PcmSetParams::decode(&params_bytes).unwrap(), params);
-        // Check exact byte offsets per Virtio 1.2 §5.14.6.6.2.2.
         assert_eq!(u32::from_le_bytes(params_bytes[0..4].try_into().unwrap()), R_PCM_SET_PARAMS);
         assert_eq!(params_bytes[20], 2);
         assert_eq!(params_bytes[21], FMT_S16);
@@ -1564,27 +1365,23 @@ mod tests {
         assert_eq!(PcmXfer::decode(&[0u8; 3]), Err(WireError::Truncated));
         assert_eq!(PcmStatus::decode(&[0u8; 7]), Err(WireError::Truncated));
 
-        // Invalid status codes rejected.
         assert_eq!(Status::from_raw(0), Err(WireError::InvalidStatus(0)));
         assert_eq!(Status::from_raw(0x7FFF), Err(WireError::InvalidStatus(0x7FFF)));
         assert_eq!(Status::from_raw(0x8004), Err(WireError::InvalidStatus(0x8004)));
         let bad_st = [0xFF, 0xFF, 0x00, 0x00, 0, 0, 0, 0];
         assert_eq!(PcmStatus::decode(&bad_st), Err(WireError::InvalidStatus(0xFFFF)));
 
-        // Non-OK status in R_PCM_INFO response.
         let mut out = [PcmInfo::default(); 1];
         assert_eq!(decode_pcm_info_response(&S_NOT_SUPP.to_le_bytes(), &mut out), Err(WireError::DeviceStatus(Status::NotSupp)));
         assert_eq!(decode_pcm_info_response(&S_IO_ERR.to_le_bytes(), &mut out), Err(WireError::DeviceStatus(Status::IoErr)));
         assert_eq!(decode_pcm_info_response(&S_BAD_MSG.to_le_bytes(), &mut out), Err(WireError::DeviceStatus(Status::BadMsg)));
         assert_eq!(decode_pcm_info_response(&0x1234_5678u32.to_le_bytes(), &mut out), Err(WireError::InvalidStatus(0x1234_5678)));
 
-        // Truncated R_PCM_INFO payload after S_OK.
         let mut trunc = Vec::new();
         trunc.extend_from_slice(&S_OK.to_le_bytes());
         trunc.extend_from_slice(&[0u8; 31]);
         assert_eq!(decode_pcm_info_response(&trunc, &mut out), Err(WireError::Truncated));
 
-        // Invalid direction in PcmInfo.
         let mut bad_dir = PcmInfo {
             hda_fn_nid: 0,
             features: 0,
@@ -1597,7 +1394,6 @@ mod tests {
         .encode();
         assert_eq!(PcmInfo::decode(&bad_dir), Err(WireError::InvalidDirection(2)));
 
-        // Invalid channel ranges (min == 0 or min > max).
         bad_dir[24] = D_OUTPUT;
         bad_dir[25] = 0;
         bad_dir[26] = 2;
@@ -1659,7 +1455,6 @@ mod tests {
 
     #[test]
     fn stream_negotiation_fallbacks_and_unsupportable_devices() {
-        // Fallback to mono 44.1 kHz F32LE capture-only stream.
         let mono_cap = PcmInfo {
             hda_fn_nid: 0,
             features: 0,
@@ -1679,7 +1474,6 @@ mod tests {
         assert_eq!(dev.format, Format::PcmF32le);
         assert_eq!(dev.period_bytes, 441 * 4);
 
-        // Device offering only unsupported format (S8 = bit 3) returns None.
         let unsupported = PcmInfo {
             hda_fn_nid: 0,
             features: 0,
@@ -1695,13 +1489,11 @@ mod tests {
     #[test]
     fn playback_ring_wraparound_refill_and_underrun_accounting() {
         let cap = ring_capacity_frames(MIN_RING_BYTES, 2, Format::PcmS16le).unwrap();
-        assert_eq!(cap, 4080); // (16384 - 64) / 4
+        assert_eq!(cap, 4080);
         let ring = HostMem::new(MIN_RING_BYTES);
         let periods = HostMem::new(1 << PERIOD_DMA_BITS);
         ring.write_u32(OFF_CAPACITY, cap);
 
-        // Start near the tail of the 4080-frame ring so the first period wraps
-        // across the end of the ring buffer back to offset HEADER_BYTES.
         let start_pos = cap - 200;
         ring.write_u32(OFF_READ_POS, start_pos);
         ring.write_u32(OFF_WRITE_POS, start_pos);
@@ -1712,12 +1504,10 @@ mod tests {
         assert!(sched.begin_start().unwrap());
         assert!(StreamScheduler::client_wants_wake(&ring));
 
-        // Client produces 1.5 periods (720 frames) spanning the ring tail wrap.
         let samples: Vec<u32> = (0..720u32).map(|i| 0xA000_0000 | i).collect();
         write_client_frames(&ring, start_pos, &samples, cap);
         ring.write_u32(OFF_WRITE_POS, start_pos.wrapping_add(720));
 
-        // Period 0: full 480 frames copied, zero underruns.
         let (slot0, tok0) = sched.take_free_slot().unwrap();
         assert_eq!(slot0, 0);
         let r0 = sched.fill_playback_period(&ring, &periods, slot0);
@@ -1725,7 +1515,6 @@ mod tests {
         assert_eq!(ring.read_u32(OFF_READ_POS), start_pos.wrapping_add(480));
         assert_eq!(read_period_frames(&periods, slot0, 480), samples[..480]);
 
-        // Period 1: only 240 frames left -> 240 copied + 240 silence + underrun counted!
         let (slot1, tok1) = sched.take_free_slot().unwrap();
         assert_eq!(slot1, 1);
         let r1 = sched.fill_playback_period(&ring, &periods, slot1);
@@ -1735,13 +1524,11 @@ mod tests {
         assert_eq!(&got1[..240], &samples[480..720]);
         assert!(got1[240..].iter().all(|&s| s == 0));
 
-        // Period 2: empty ring -> full silence + second underrun.
         let (slot2, _tok2) = sched.take_free_slot().unwrap();
         let r2 = sched.fill_playback_period(&ring, &periods, slot2);
         assert_eq!(r2, RefillReport { frames_copied: 0, underrun: true });
         assert!(read_period_frames(&periods, slot2, 480).iter().all(|&s| s == 0));
 
-        // Complete period 0 and 1.
         let ok_status = PcmStatus { status: Status::Ok, latency_bytes: 1920 }.encode();
         assert_eq!(
             sched.on_completion(tok0, PCM_STATUS_SIZE as u32, &ok_status),
@@ -1767,7 +1554,6 @@ mod tests {
         sched.open(cap, 100).unwrap();
         sched.begin_start().unwrap();
 
-        // Hostile client jumps write_pos way past capacity and scribbles over header's read_pos & capacity.
         ring.write_u32(OFF_WRITE_POS, 100 + cap + 500);
         ring.write_u32(OFF_READ_POS, 0xDEAD_BEEF);
         ring.write_u32(OFF_CAPACITY, 1);
@@ -1791,7 +1577,6 @@ mod tests {
         sched.begin_start().unwrap();
         ring.write_u32(OFF_READ_POS, start_pos);
 
-        // Fill DMA period slot 0 with known pattern.
         let pattern: Vec<u32> = (0..480u32).map(|i| 0xC000_0000 | i).collect();
         let mut raw = Vec::with_capacity(1920);
         for s in &pattern {
@@ -1809,7 +1594,6 @@ mod tests {
         assert_eq!(dr, DrainReport { frames_received: 480, frames_written: 480, overrun: false });
         assert_eq!(ring.read_u32(OFF_WRITE_POS), start_pos + 480);
 
-        // Verify wrapped data in client ring matches pattern byte-for-byte.
         let (o1, l1, o2, l2) = frame_spans(start_pos, 480, cap, 4).unwrap();
         assert_eq!(l1, 100 * 4);
         assert_eq!(l2, 380 * 4);
@@ -1817,7 +1601,6 @@ mod tests {
         read_back.extend_from_slice(&ring.slice(o2, l2));
         assert_eq!(read_back, raw);
 
-        // Hostile client moves read_pos way behind (diff > cap) -> free_frames == 0 -> overrun!
         ring.write_u32(OFF_READ_POS, start_pos.wrapping_sub(cap));
         let dr2 = sched.drain_capture_period(&ring, &periods, slot, 1920);
         assert_eq!(dr2, DrainReport { frames_received: 480, frames_written: 0, overrun: true });
@@ -1838,28 +1621,22 @@ mod tests {
         assert_eq!(sched.take_free_slot(), None);
         assert_eq!(sched.in_flight_count(), 4);
 
-        // Short completion (e.g. Fault::Short written = 1) -> ProtocolError.
         let ok_status = PcmStatus { status: Status::Ok, latency_bytes: 0 }.encode();
         assert_eq!(sched.on_completion(t0, 1, &ok_status), CompletionAction::ProtocolError);
-        // Duplicate completion for slot 0 (no longer in flight) -> ProtocolError.
         assert_eq!(sched.on_completion(t0, 8, &ok_status), CompletionAction::ProtocolError);
 
-        // Invalid raw status code -> ProtocolError.
         let bad_raw = [0x99, 0x99, 0, 0, 0, 0, 0, 0];
         assert_eq!(sched.on_completion(t1, 8, &bad_raw), CompletionAction::ProtocolError);
 
-        // Valid device error status (S_IO_ERR) -> DeviceError + underrun counted.
         let io_err = PcmStatus { status: Status::IoErr, latency_bytes: 0 }.encode();
         assert_eq!(sched.on_completion(t2, 8, &io_err), CompletionAction::DeviceError { slot: 2, status: Status::IoErr });
         assert_eq!(sched.stats().unwrap().underruns, 1);
 
-        // Stop stream before slot 3 completes -> completion is reclaimed as IgnoredStale.
         assert!(sched.begin_stop().unwrap());
         assert_eq!(sched.on_completion(t3, 8, &ok_status), CompletionAction::IgnoredStale { slot: 3 });
         assert_eq!(sched.in_flight_count(), 0);
         assert!(!sched.is_running());
 
-        // Hardware XRUN only increments when running.
         sched.note_xrun();
         assert_eq!(sched.stats().unwrap().underruns, 1);
     }
@@ -1875,18 +1652,15 @@ mod tests {
         sched.open(cap, 0).unwrap();
         assert_eq!(sched.open(cap, 0), Err(Error::InUse));
 
-        // Run 3 start/stop cycles across 200 periods (~2 seconds of 48 kHz audio,
-        // wrapping the 4080-frame ring >23 times) verifying bit-exact sample continuity.
         let mut client_write = 0u32;
         let mut next_sample = 1u32;
         let mut expected_out = 1u32;
 
         for _cycle in 0..3 {
             assert!(sched.begin_start().unwrap());
-            assert!(!sched.begin_start().unwrap()); // idempotent start
+            assert!(!sched.begin_start().unwrap());
 
             let mut queue: Vec<(usize, u64)> = Vec::new();
-            // Pre-fill 4 periods from client before priming DMA slots.
             for _ in 0..PERIOD_COUNT {
                 let batch: Vec<u32> = (0..480)
                     .map(|_| {
@@ -1906,7 +1680,6 @@ mod tests {
                 queue.push((slot, tok));
             }
 
-            // Stream 64 more periods with continuous client replenishment.
             for step in 0..64 {
                 let (done_slot, done_tok) = queue.remove(0);
                 let out_frames = read_period_frames(&periods, done_slot, 480);
@@ -1919,7 +1692,6 @@ mod tests {
                     CompletionAction::Completed { slot, .. } if slot == done_slot
                 ));
 
-                // Client wakes on OFF_WAKE_FLAGS & 1 and supplies another period.
                 ring.write_u32(OFF_WAKE_FLAGS, u32::from(step % 2 == 0));
                 assert_eq!(StreamScheduler::client_wants_wake(&ring), step % 2 == 0);
                 let batch: Vec<u32> = (0..480)
@@ -1939,11 +1711,9 @@ mod tests {
                 queue.push((done_slot, tok));
             }
 
-            // Stop stream and drain all remaining in-flight slots as stale.
             assert!(sched.begin_stop().unwrap());
-            assert!(!sched.begin_stop().unwrap()); // idempotent stop
+            assert!(!sched.begin_stop().unwrap());
             for (slot, tok) in queue.drain(..) {
-                // Advance expected_out for the 4 queued-but-unplayed periods.
                 expected_out = expected_out.wrapping_add(480);
                 assert_eq!(sched.on_completion(tok, PCM_STATUS_SIZE as u32, &ok_status), CompletionAction::IgnoredStale { slot });
             }
@@ -1963,7 +1733,6 @@ mod tests {
 
     #[test]
     fn monotonic_u32_cursor_wraparound_works_cleanly() {
-        // Power-of-two capacity stays congruent across u32::MAX wrap.
         let cap = 2048u32;
         let ring = HostMem::new(MIN_RING_BYTES);
         let periods = HostMem::new(1 << PERIOD_DMA_BITS);
@@ -1992,8 +1761,6 @@ mod tests {
 
     #[test]
     fn bulk_copy_wraparound_aligned_odd_and_partial_exactness() {
-        // 1) Stereo S16LE (4 B/frame): test aligned wrap (tail=200) and odd-frame wraps (tail=1, 3, 7)
-        //    plus partial periods (1, 3, 13, 479 frames) verifying byte-for-byte match and silence fill.
         let cap = ring_capacity_frames(MIN_RING_BYTES, 2, Format::PcmS16le).unwrap();
         let periods = HostMem::new(1 << PERIOD_DMA_BITS);
 
@@ -2012,7 +1779,6 @@ mod tests {
                 }
                 ring.write_u32(OFF_WRITE_POS, start_pos.wrapping_add(avail_frames));
 
-                // Pre-poison DMA period slot with 0xEE to prove silence zero-fill covers every tail byte.
                 periods.write_bytes(PERIOD_STRIDE_BYTES, &vec![0xEEu8; 1920]);
 
                 let mut sched = StreamScheduler::new(Direction::Playback, 0, 480, 4, 1920, PERIOD_COUNT);
@@ -2021,7 +1787,6 @@ mod tests {
                 let (slot, _) = sched.take_free_slot().unwrap();
                 assert_eq!(slot, 0);
 
-                // Exercise slot 1 as well to verify non-zero slot offsets.
                 let (slot1, _) = sched.take_free_slot().unwrap();
                 let rep = sched.fill_playback_period(&ring, &periods, slot1);
                 assert_eq!(rep, RefillReport { frames_copied: avail_frames, underrun: avail_frames < 480 });
@@ -2029,7 +1794,6 @@ mod tests {
                 assert_eq!(&got[..expected.len()], &expected[..], "tail={tail_frames} avail={avail_frames}");
                 assert!(got[expected.len()..].iter().all(|&b| b == 0), "tail={tail_frames} avail={avail_frames} silence mismatch");
 
-                // For aligned wrap (tail=200, avail=480), confirm 64-bit word fast path was used.
                 if tail_frames == 200 && avail_frames == 480 {
                     let (reads, _) = ring.word_ops();
                     assert_eq!(reads, 1920 / 8, "aligned playback period must copy via 64-bit words");
@@ -2037,10 +1801,9 @@ mod tests {
             }
         }
 
-        // 2) Mono S16LE (2 B/frame) odd-byte-offset wraparound for both playback and capture.
         let mono_cap = ring_capacity_frames(MIN_RING_BYTES, 1, Format::PcmS16le).unwrap();
         let ring = HostMem::new(MIN_RING_BYTES);
-        let start_pos = mono_cap - 5; // 10 bytes before end -> wraps after 10 bytes (offset % 8 == 2)!
+        let start_pos = mono_cap - 5;
         let raw_in: Vec<u8> = (0..480 * 2).map(|i| ((i * 37 + 5) & 0xFF) as u8).collect();
         periods.write_bytes(0, &raw_in);
         ring.write_u32(OFF_READ_POS, start_pos);
@@ -2084,14 +1847,12 @@ mod tests {
             assert_eq!(pb.cursor(), cursor);
             assert!(periods.slice(0, 1920).iter().all(|&b| b == 0));
         }
-        // Out-of-range slot and undersized ring/period fail closed without panicking.
         assert_eq!(pb.fill_playback_period(&ring, &periods, PERIOD_COUNT), RefillReport { frames_copied: 0, underrun: true });
         let tiny = HostMem::new(16);
         assert_eq!(pb.fill_playback_period(&tiny, &periods, 0), RefillReport { frames_copied: 0, underrun: true });
         assert_eq!(pb.fill_playback_period(&ring, &tiny, 0), RefillReport { frames_copied: 0, underrun: true });
         assert!(!StreamScheduler::client_wants_wake(&tiny));
 
-        // Capture hostile read_pos values (ahead of cursor or > cap behind cursor).
         let mut cap_sched = StreamScheduler::new(Direction::Capture, 1, 480, 4, 1920, PERIOD_COUNT);
         cap_sched.open(cap, cursor).unwrap();
         cap_sched.begin_start().unwrap();
@@ -2118,63 +1879,50 @@ mod tests {
         assert_eq!(sched.hw_state(), HwPcmState::Idle);
         assert_eq!(sched.hw_state().next_teardown_cmd(), None);
 
-        // Forbidden transitions from Idle: PREPARE, START, STOP, RELEASE must all be rejected.
         assert!(!sched.note_hw_prepare());
         assert!(!sched.note_hw_start());
         assert!(!sched.note_hw_stop());
         assert!(!sched.note_hw_release());
         assert_eq!(sched.hw_state(), HwPcmState::Idle);
 
-        // Idle -> SET_PARAMS -> ParamsSet
         assert!(sched.note_hw_set_params());
         assert_eq!(sched.hw_state(), HwPcmState::ParamsSet);
         assert_eq!(sched.hw_state().next_teardown_cmd(), None);
-        // Forbidden from ParamsSet: START, STOP, RELEASE
         assert!(!sched.note_hw_start());
         assert!(!sched.note_hw_stop());
         assert!(!sched.note_hw_release());
-        // Re-applying SET_PARAMS from ParamsSet is legal (e.g., retry after refused PREPARE).
         assert!(sched.note_hw_set_params());
         assert_eq!(sched.hw_state(), HwPcmState::ParamsSet);
 
-        // ParamsSet -> PREPARE -> Prepared
         assert!(sched.note_hw_prepare());
         assert_eq!(sched.hw_state(), HwPcmState::Prepared);
         assert_eq!(sched.hw_state().next_teardown_cmd(), Some(R_PCM_RELEASE));
-        // Forbidden from Prepared: STOP
         assert!(!sched.note_hw_stop());
 
-        // Prepared -> RELEASE -> Idle (rollback path when START fails)
         assert!(sched.note_hw_release());
         assert_eq!(sched.hw_state(), HwPcmState::Idle);
 
-        // Full cycle: Idle -> SET_PARAMS -> PREPARE -> START -> STOP -> RELEASE -> Idle
         assert!(sched.note_hw_set_params());
         assert!(sched.note_hw_prepare());
         assert!(sched.note_hw_start());
         assert_eq!(sched.hw_state(), HwPcmState::Running);
         assert_eq!(sched.hw_state().next_teardown_cmd(), Some(R_PCM_STOP));
-        // Forbidden from Running: SET_PARAMS, PREPARE, START, RELEASE
         assert!(!sched.note_hw_set_params());
         assert!(!sched.note_hw_prepare());
         assert!(!sched.note_hw_start());
         assert!(!sched.note_hw_release());
 
-        // Running -> STOP -> Stopped
         assert!(sched.note_hw_stop());
         assert_eq!(sched.hw_state(), HwPcmState::Stopped);
-        // Critical QEMU rule: Stopped MUST RELEASE before SET_PARAMS, and NEVER STOP twice!
         assert!(!sched.note_hw_set_params());
         assert!(!sched.note_hw_prepare());
         assert!(!sched.note_hw_stop());
         assert_eq!(sched.hw_state().next_teardown_cmd(), Some(R_PCM_RELEASE));
 
-        // Stopped -> RELEASE -> Idle
         assert!(sched.note_hw_release());
         assert_eq!(sched.hw_state(), HwPcmState::Idle);
         assert_eq!(sched.hw_state().next_teardown_cmd(), None);
 
-        // Stream reuse after full release: SET_PARAMS -> PREPARE -> START succeeds again.
         assert!(sched.note_hw_set_params());
         assert!(sched.note_hw_prepare());
         assert!(sched.note_hw_start());

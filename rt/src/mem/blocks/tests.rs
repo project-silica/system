@@ -1,8 +1,3 @@
-//! The tree against a model of the kernel's Untyped rules: children carved
-//! upward from a watermark that returns to the start only when an Untyped
-//! has no children, a child strictly smaller than its parent, and only an
-//! empty Untyped deleted.
-
 extern crate std;
 use super::*;
 use std::collections::HashMap;
@@ -78,9 +73,6 @@ impl Ops for Kernel {
     }
 }
 
-/// Memory given back at one size serves another: a source used up in
-/// 64 KiB blocks and given back is one 4 MiB block again, then four of
-/// 1 MiB. Before, the freed blocks were kept for 64 KiB requests alone.
 #[test]
 fn memory_freed_at_one_size_serves_another() {
     let mut k = Kernel::default();
@@ -108,8 +100,6 @@ fn memory_freed_at_one_size_serves_another() {
     assert!(!b.free(999), "a slot never handed out is not taken");
 }
 
-/// What a program takes and gives back over and over costs no kernel call but
-/// its own: the block is there as it was.
 #[test]
 fn a_block_given_back_serves_the_next_request_of_its_size_as_it_is() {
     let mut k = Kernel::default();
@@ -125,9 +115,6 @@ fn a_block_given_back_serves_the_next_request_of_its_size_as_it_is() {
     assert_eq!((k.carves, k.slots.len()), (carves, blocks), "it was merged and split again");
 }
 
-/// Random requests and returns at every size: blocks never overlap, every
-/// byte is either free or handed out, and when all are back the tree is
-/// its sources again.
 #[test]
 fn random_use_keeps_the_tree_whole() {
     let mut k = Kernel::default();
@@ -171,8 +158,6 @@ fn random_use_keeps_the_tree_whole() {
     assert_eq!(b.available(), total);
 }
 
-/// A table with no room for a split's two halves refuses the request and
-/// leaves the tree as it was.
 #[test]
 fn no_room_for_records_refuses_without_harm() {
     let mut k = Kernel::default();
@@ -214,9 +199,6 @@ impl Ops for FailingKernel {
     }
 }
 
-/// As many blocks as the memory holds, not as a table made beforehand has
-/// room for: 64 MiB in pages. (A browser had 1,000 blocks and 750 MiB free,
-/// and was refused a page.)
 #[test]
 fn blocks_are_limited_by_memory_alone() {
     let bits = if cfg!(miri) { 24 } else { 26 };
@@ -230,7 +212,6 @@ fn blocks_are_limited_by_memory_alone() {
     let table = b.len() * size_of::<Record>();
     assert_eq!((held.len() << 12) + table, 1 << bits, "all but the table is the program's");
     assert!(table < 1 << (bits - 5), "a page's records take less than a 32nd of it");
-    // Given back in another order than they were taken.
     let half = held.split_off(held.len() / 2);
     for s in half.into_iter().chain(held.into_iter().rev()) {
         assert!(b.free(s));
@@ -238,8 +219,6 @@ fn blocks_are_limited_by_memory_alone() {
     assert_eq!(b.available() as usize + table, 1 << bits);
 }
 
-/// A table that cannot be had (no memory for it) leaves the tree as it was,
-/// and the blocks the records still hold are given.
 #[test]
 fn a_table_refused_leaves_the_tree_whole() {
     struct NoTables(Kernel);
@@ -270,9 +249,6 @@ fn a_table_refused_leaves_the_tree_whole() {
     assert_eq!((b.records(), b.available()), (1, 1 << 24));
 }
 
-/// A carve failure partway down a multi-level split rolls back every split
-/// level cleanly, leaving the original source whole with no leaked nodes or
-/// kernel Untyped children.
 #[test]
 fn mid_split_carve_failure_rolls_back_cleanly() {
     for carves_left in 0..8 {
@@ -288,8 +264,6 @@ fn mid_split_carve_failure_rolls_back_cleanly() {
     }
 }
 
-/// Upfront record check rejects a multi-level split before any carve when
-/// the table has enough room for one level (2 records) but not all levels.
 #[test]
 fn upfront_record_check_prevents_partial_split() {
     let mut k = Kernel::default();
@@ -299,7 +273,6 @@ fn upfront_record_check_prevents_partial_split() {
         assert!(b.add_source(&mut k, s, 12));
         assert!(b.alloc(&mut k, 12).is_ok());
     }
-    // 1 free 14-bit source + 3 unused records (needs 4 records to split 14 -> 12).
     let src = k.source((FIRST as u64) << 30, 14);
     assert!(b.add_source(&mut k, src, 14));
     let before = k.carves;

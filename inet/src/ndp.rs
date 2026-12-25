@@ -1,9 +1,3 @@
-//! IPv6 Neighbor Discovery cache & SLAAC state machine (RFC 4861 / RFC 4862).
-//!
-//! Zero-allocation bounded neighbor table (`NEIGHBORS = 64`) and stateless
-//! address autoconfiguration (EUI-64 link-local, RS/RA, `/64` global address,
-//! default router, and RDNSS servers).
-
 use crate::icmpv6::{MAX_RA_DNS, RouterAdv};
 use crate::{Ipv6, Mac};
 
@@ -21,7 +15,6 @@ struct Entry {
     used: bool,
 }
 
-/// Bounded IPv6 Neighbor Cache (64 entries).
 pub struct NeighborCache {
     entries: [Entry; NEIGHBORS],
 }
@@ -58,7 +51,6 @@ impl NeighborCache {
             *e = Entry { ip, mac, expires, used: true };
             return;
         }
-        // Evict the entry nearest expiration.
         if let Some(oldest) = self.entries.iter_mut().min_by_key(|e| e.expires) {
             *oldest = Entry { ip, mac, expires, used: true };
         }
@@ -71,7 +63,6 @@ impl NeighborCache {
     }
 }
 
-/// Active IPv6 SLAAC + DHCPv6 interface configuration.
 #[derive(Clone, Copy, Debug)]
 pub struct Ipv6State {
     pub mac: Mac,
@@ -110,7 +101,6 @@ impl Ipv6State {
         }
     }
 
-    /// Whether a Router Solicitation should be transmitted at `now`.
     pub fn poll_rs(&mut self, now: u64) -> bool {
         if self.router.is_some() || self.rs_sent >= MAX_RS || now < self.next_rs {
             return false;
@@ -120,7 +110,6 @@ impl Ipv6State {
         true
     }
 
-    /// Next SLAAC timer deadline (for `netd`'s event wait).
     pub fn deadline(&self) -> Option<u64> {
         let mut best: Option<u64> = None;
         if self.router.is_none() && self.rs_sent < MAX_RS {
@@ -135,7 +124,6 @@ impl Ipv6State {
         best
     }
 
-    /// Expire timed-out router or SLAAC addresses.
     pub fn tick(&mut self, now: u64) {
         if self.router.is_some() && self.router_expires != 0 && now >= self.router_expires {
             self.router = None;
@@ -150,12 +138,10 @@ impl Ipv6State {
         }
     }
 
-    /// Whether `addr` is one of this interface's unicast IPv6 addresses.
     pub fn is_mine(&self, addr: Ipv6) -> bool {
         addr == self.link_local || self.global == Some(addr)
     }
 
-    /// Choose the best source IPv6 address for reaching `dst`.
     pub fn source_for(&self, dst: Ipv6) -> Ipv6 {
         if dst.is_loopback() {
             Ipv6::LOOPBACK
@@ -166,7 +152,6 @@ impl Ipv6State {
         }
     }
 
-    /// Determine the next-hop IPv6 address for `dst` (either on-link `dst` or default router).
     pub fn next_hop(&self, dst: Ipv6) -> Option<Ipv6> {
         if dst.is_link_local() || dst.is_multicast() {
             return Some(dst);
@@ -180,7 +165,6 @@ impl Ipv6State {
         self.router
     }
 
-    /// Apply a received Router Advertisement from `src` (must be link-local).
     pub fn on_ra(&mut self, src: Ipv6, ra: &RouterAdv, neighbors: &mut NeighborCache, now: u64) {
         if !src.is_link_local() {
             return;
@@ -216,7 +200,6 @@ impl Ipv6State {
         }
     }
 
-    /// Install a DHCPv6-assigned global IPv6 address and/or DNS servers.
     pub fn apply_dhcpv6(&mut self, addr: Option<(Ipv6, u32)>, dns: &[Ipv6], now: u64) {
         if let Some((ip, valid_s)) = addr
             && !ip.is_unspecified()

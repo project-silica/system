@@ -1,7 +1,3 @@
-//! Silica OS desktop chrome: Silica Glass wallpapers, bottom Telemetry Rail dock,
-//! frosted-glass window headers, Command Prism overlay, Capability Shield popover,
-//! and 8 px Prism Login card.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,23 +11,18 @@ use crate::gamma::{Canvas, Rect};
 use crate::tokens::{Theme, ThemeKind};
 use crate::widgets::{ButtonState, ButtonStyle, ScrollbarState, SliderState, draw_button, draw_scrollbar, draw_slider};
 
-/// Unified single-row frosted-glass window header height (logical pixels).
 pub const WINDOW_HEADER_H: u32 = 36;
 
-/// Unified tabbed two-row frosted-glass window header height (logical pixels).
 pub const WINDOW_HEADER_TABBED_H: u32 = 68;
 
-/// The desktop, login surface and previews share one resolution-independent sheet.
 pub fn render_wallpaper(buf: &mut [u32], width: u32, height: u32, kind: ThemeKind) {
     if width != 0 && height != 0 && (width as usize).saturating_mul(height as usize) <= buf.len() {
         crate::kit::glass::silk(&mut Canvas::new(buf, width, height, width), Rect::new(0, 0, width, height), kind.is_dark());
     }
 }
 
-/// Maximum number of dynamic `pkgstore` / third-party app slots shown in the bottom Telemetry Rail.
 pub const MAX_DOCK_EXTRA_APPS: usize = 6;
 
-/// View model for one dynamic application slot in the bottom Telemetry Rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DockAppView<'a> {
     pub name: &'a str,
@@ -39,7 +30,6 @@ pub struct DockAppView<'a> {
     pub focused: bool,
 }
 
-/// Interactive item currently hovered or pressed in the bottom Telemetry Rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockHover {
     App(usize),
@@ -50,36 +40,21 @@ pub enum DockHover {
     Shield,
 }
 
-/// Live data bound into the bottom Telemetry Rail dock.
 #[derive(Clone, Copy, Debug)]
 pub struct DockState<'a> {
-    /// Whether each of the 4 dock apps (`Prism`, `Terminal`, `Files`, `Settings`) is running.
     pub running: [bool; 4],
-    /// Currently focused dock app index (`0..4`), if any.
     pub focused_app: Option<usize>,
-    /// Currently hovered dock item for live visual feedback + tooltip pill.
     pub hovered: Option<DockHover>,
-    /// Currently pressed dock item for tactile click feedback.
     pub pressed: Option<DockHover>,
-    /// Clock hours:minutes string (e.g. `"3:45"`).
     pub clock_hm: &'a str,
-    /// Short 3-letter month (e.g. `"DEC"`).
     pub date_month: &'a str,
-    /// Day of month (e.g. `"9"`).
     pub date_day: &'a str,
-    /// Network link label (e.g. `"2.5G"` or `"Offline"`).
     pub net_label: &'a str,
-    /// Whether network link is currently up.
     pub net_up: bool,
-    /// Master volume percentage (`0..=100`).
     pub audio_pct: u32,
-    /// Whether master audio is muted.
     pub audio_muted: bool,
-    /// Active capability grants count shown on the Shield badge.
     pub active_grants: u32,
-    /// Whether the Capability Shield popover is currently open.
     pub shield_open: bool,
-    /// Dynamic installed or running `pkgstore` applications (up to [`MAX_DOCK_EXTRA_APPS`]).
     pub extra_apps: &'a [DockAppView<'a>],
 }
 
@@ -104,15 +79,11 @@ impl Default for DockState<'static> {
     }
 }
 
-/// Computed hit-target rectangles for every interactive element of the bottom Telemetry Rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DockLayout {
     pub dock: Rect,
-    /// App slots: `[Prism, Terminal, Files, Settings]`.
     pub apps: [Rect; 4],
-    /// Dynamic installed/running `pkgstore` app slots (`0..extra_count`).
     pub extra_apps: [Rect; MAX_DOCK_EXTRA_APPS],
-    /// Number of active slots in `extra_apps`.
     pub extra_count: usize,
     pub separator: Rect,
     pub clock: Rect,
@@ -121,11 +92,6 @@ pub struct DockLayout {
     pub shield: Rect,
 }
 
-/// Compute exact golden proportions for the floating bottom Telemetry Rail (`48 px` tall,
-/// floating `16 px` above bottom screen edge, centered horizontally).
-///
-/// On narrow viewports, gaps and telemetry tiles shrink gracefully so every child remains
-/// strictly inside `dock` without overflowing `dock.right()`.
 pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockLayout {
     const DOCK_H: u32 = 48;
     const BOTTOM_MARGIN: i32 = 16;
@@ -170,7 +136,6 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
 
     let mut needed = calc_needed(pad_x, app_size, app_gap, sep_pad, tile_gap, clock_w, net_w, audio_w, shield_w);
 
-    // Stage 1: tighten horizontal padding & gaps on narrow viewports.
     if needed > max_dock_w {
         let deficit = needed - max_dock_w;
         let slack_pad = (pad_x - 6) * 2;
@@ -188,7 +153,6 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
         needed = calc_needed(pad_x, app_size, app_gap, sep_pad, tile_gap, clock_w, net_w, audio_w, shield_w);
     }
 
-    // Stage 2: shrink wide telemetry chips (`network` then `clock`) down to compact minimums.
     if needed > max_dock_w {
         let over = needed - max_dock_w;
         let shrink_net = over.min(net_w.saturating_sub(34));
@@ -202,7 +166,6 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
         needed -= shrink_clk;
     }
 
-    // Stage 3: compact app slots & icon tiles on ultra-narrow viewports.
     if needed > max_dock_w {
         pad_x = 4;
         sep_pad = 4;
@@ -250,7 +213,6 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
         *slot = clamp_slot(cur_x, app_y, app_size, app_size);
         cur_x += (app_size + app_gap) as i32;
     }
-    // Remove trailing app_gap and add sep_pad
     cur_x = cur_x - (app_gap as i32) + (sep_pad as i32);
     let separator = clamp_slot(cur_x, dock.y + 12, 1, 24);
     cur_x += 1 + (sep_pad as i32);
@@ -270,7 +232,6 @@ pub fn layout_dock(screen_w: u32, screen_h: u32, state: &DockState<'_>) -> DockL
     DockLayout { dock, apps, extra_apps, extra_count, separator, clock, network, audio, shield }
 }
 
-/// Render the floating bottom Telemetry Rail dock and append its nodes to `a11y`.
 pub fn draw_dock(
     canvas: &mut Canvas<'_>,
     atlas: &mut GlyphAtlas,
@@ -311,7 +272,6 @@ pub fn draw_dock(
         let icon_color = if is_focused || is_pressed || is_hovered { th.accent_primary } else { th.text_primary };
         draw_icon(canvas, APP_ICONS[i], icon_rect, icon_color);
 
-        // 18x2 px active running indicator centered 3 px above dock bottom edge.
         if is_running || is_focused {
             let ind = Rect::new(r.x + ((r.w as i32 - 18) / 2), layout.dock.bottom() - 5, 18, 2);
             let ind_col = if is_focused { th.accent_primary } else { th.text_secondary };
@@ -391,10 +351,8 @@ pub fn draw_dock(
         a11y.push(A11yNode::new(dock_id, Role::Button, app.name, val, r).with_state(flags).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
     }
 
-    // 1x24 px hairline separator
     canvas.blend_rect(layout.separator, th.divider_hairline);
 
-    // 1. Clock Chip: 14 px SemiBold HM + stacked 9 px Medium MONTH / DAY
     let cr = layout.clock;
     let clock_hov = state.hovered == Some(DockHover::Clock);
     let clock_prs = state.pressed == Some(DockHover::Clock);
@@ -431,7 +389,6 @@ pub fn draw_dock(
             .with_state(STATE_LIVE),
     );
 
-    // 2. Network Pill: 6 px status dot + 12 px Medium label
     let nr = layout.network;
     let net_hov = state.hovered == Some(DockHover::Network);
     let net_prs = state.pressed == Some(DockHover::Network);
@@ -476,7 +433,6 @@ pub fn draw_dock(
         .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
 
-    // 3. Audio Waveform: 5 crisp vertical rounded bars (2 px wide)
     let ar = layout.audio;
     let audio_hov = state.hovered == Some(DockHover::Audio);
     let audio_prs = state.pressed == Some(DockHover::Audio);
@@ -488,7 +444,7 @@ pub fn draw_dock(
         stroke_rounded_rect(canvas, ar, 8.0, 1.0, th.divider_hairline);
     }
     let bar_profiles: [u32; 5] = [55, 90, 100, 75, 45];
-    let bars_total_w = 5 * 2 + 4 * 3; // 22 px
+    let bars_total_w = 5 * 2 + 4 * 3;
     let bx0 = ar.x + ((ar.w as i32 - bars_total_w) / 2);
     let cy = ar.y + (ar.h as i32) / 2;
     let vol_pct = if state.audio_muted { 0 } else { state.audio_pct.min(100) };
@@ -515,7 +471,6 @@ pub fn draw_dock(
         .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
 
-    // 4. Capability Shield + 14 px circular count badge
     let sr = layout.shield;
     let shield_hov = state.hovered == Some(DockHover::Shield);
     let shield_prs = state.pressed == Some(DockHover::Shield);
@@ -562,7 +517,6 @@ pub fn draw_dock(
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
 
-    // 5. Floating frosted-glass tooltip pill above hovered dock item (suppressed when shield popover is open over shield).
     if let Some(hov) = state.hovered {
         let (anchor, tip): (Rect, String) = match hov {
             DockHover::App(i) if i < 4 => (layout.apps[i], String::from(APP_NAMES[i])),
@@ -604,7 +558,6 @@ pub fn draw_dock(
     }
 }
 
-/// Window header control button identifier for hover/pressed feedback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowHeaderButton {
     Minimize,
@@ -613,7 +566,6 @@ pub enum WindowHeaderButton {
     Close,
 }
 
-/// Interactive hit regions returned by [`draw_window_header_v2`].
 #[derive(Clone, Debug, Default)]
 pub struct WindowHeaderHits {
     pub header: Rect,
@@ -622,13 +574,9 @@ pub struct WindowHeaderHits {
     pub expand: Rect,
     pub close: Rect,
     pub tabs: Vec<Rect>,
-    /// Accessibility node IDs of the window controls in the tree the header
-    /// was drawn into (`0` when not drawn).
     pub a11y: WindowHeaderA11yIds,
 }
 
-/// Accessibility node IDs of the four window controls. Window actions are
-/// dispatched by these IDs, never by node names an application can copy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowHeaderA11yIds {
     pub minimize: u32,
@@ -638,7 +586,6 @@ pub struct WindowHeaderA11yIds {
 }
 
 impl WindowHeaderA11yIds {
-    /// Which window control `node` is, if any. `0` never names a control.
     pub fn control(&self, node: u32) -> Option<WindowHeaderButton> {
         let is = |id: u32| id != 0 && id == node;
         if is(self.minimize) {
@@ -655,9 +602,6 @@ impl WindowHeaderA11yIds {
     }
 }
 
-/// Copy the nodes [`draw_window_header_v2`] put in its own `header` tree into
-/// `dst` under `parent`, and rewrite `hits.a11y` to the control IDs in `dst`.
-/// Returns `(header id, dst id)` for every node, in header order.
 pub fn graft_header_a11y(dst: &mut A11yTree, parent: u32, header: &A11yTree, hits: &mut WindowHeaderHits) -> Vec<(u32, u32)> {
     let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(header.nodes().len());
     for node in header.nodes() {
@@ -680,7 +624,6 @@ pub fn graft_header_a11y(dst: &mut A11yTree, parent: u32, header: &A11yTree, hit
     id_map
 }
 
-/// Configuration and interactive state for [`draw_window_header_v2`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WindowHeaderOpts<'a> {
     pub title: &'a str,
@@ -694,9 +637,6 @@ pub struct WindowHeaderOpts<'a> {
     pub pressed_btn: Option<WindowHeaderButton>,
 }
 
-/// Full-featured frosted-glass window header supporting floating (`12 px`) vs maximized/tiled (`0 px`)
-/// corner radius, 4 crisp controls (`minimize`, `split`, `expand`/`restore`, `close`) with hover/press
-/// state, clear unfocused visual dimming, and zero conflicting outer border.
 pub fn draw_window_header_v2(
     canvas: &mut Canvas<'_>,
     atlas: &mut GlyphAtlas,
@@ -710,15 +650,10 @@ pub fn draw_window_header_v2(
         return hits;
     }
 
-    // Optical glass blur and outer 16 px window corner clipping are owned exclusively by
-    // the compositor's material service (`Surface::set_regions`). Clients leave the header
-    // transparent (`alpha == 0`) for live backdrop glass; on opaque host-preview canvases,
-    // fill with the crisp elevated surface token without running any client-side blur.
     let mid_alpha = canvas.get_pixel(rect.x + (rect.w as i32) / 2, rect.y + (rect.h as i32) / 2).map_or(255, |px| px >> 24);
     if mid_alpha > 0 {
         canvas.fill_rect(rect, th.surface_elevated);
     }
-    // Bottom hairline separating header from content surface.
     canvas.blend_rect(Rect::new(rect.x + 1, rect.bottom() - 1, rect.w.saturating_sub(2), 1), th.divider_hairline);
 
     let header_id = a11y.push(A11yNode::new(0, Role::Panel, opts.title, if opts.focused { "Focused" } else { "Inactive" }, rect));
@@ -770,7 +705,6 @@ pub fn draw_window_header_v2(
     draw_ctrl(canvas, WindowHeaderButton::Expand, hits.expand, expand_icon);
     draw_ctrl(canvas, WindowHeaderButton::Close, hits.close, Icon::Close);
 
-    // Title on left (visibly dimmed when unfocused while preserving WCAG AA)
     let title_x = rect.x + 14;
     let title_col = if opts.focused { th.text_primary } else { th.text_secondary };
     let (tw, th_px) = atlas.measure_text(FontFamily::Sans, 14, Weight::SemiBold, opts.title);
@@ -778,7 +712,6 @@ pub fn draw_window_header_v2(
     let title_y = rect.y + ((title_row_h as i32 - th_px as i32) / 2);
     draw_text_truncated(canvas, atlas, title_x, title_y, max_title_w, FontFamily::Sans, 14, Weight::SemiBold, title_col, opts.title);
 
-    // Optional capability/status badge beside title
     if let Some((badge_text, is_ok)) = opts.badge {
         let (bw, _) = atlas.measure_text(FontFamily::Sans, 11, Weight::Medium, badge_text);
         let pill_w = bw + 16;
@@ -805,7 +738,6 @@ pub fn draw_window_header_v2(
     hits.a11y.close =
         a11y.push(A11yNode::new(header_id, Role::Button, "Close Window", "", hits.close).with_actions(ACTION_ACTIVATE | ACTION_FOCUS));
 
-    // Horizontal tab strip (second row when tabs is non-empty)
     if !opts.tabs.is_empty() && rect.h > title_row_h + 4 {
         let tab_bar = Rect::new(rect.x + 1, rect.y + (title_row_h as i32), rect.w.saturating_sub(2), rect.h - title_row_h - 1);
         canvas.blend_rect(Rect::new(tab_bar.x, tab_bar.y, tab_bar.w, 1), th.divider_hairline);
@@ -845,14 +777,13 @@ pub fn draw_window_header_v2(
                     .with_state(if is_active { STATE_SELECTED } else { 0 })
                     .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
             );
-            tx += (tab_w as i32) + 8; // 20 px visual text-to-text spacing (6+6+8)
+            tx += (tab_w as i32) + 8;
         }
     }
 
     hits
 }
 
-/// One searchable result item inside the Command Prism overlay.
 #[derive(Clone, Copy, Debug)]
 pub struct PrismItem<'a> {
     pub category: &'a str,
@@ -861,7 +792,6 @@ pub struct PrismItem<'a> {
     pub icon: Icon,
 }
 
-/// Hit targets returned by [`draw_command_prism_hits`].
 #[derive(Clone, Debug, Default)]
 pub struct PrismHits {
     pub card: Rect,
@@ -869,7 +799,6 @@ pub struct PrismHits {
     pub rows: Vec<Rect>,
 }
 
-/// Render Command Prism and return exact clickable/hoverable row hit rectangles.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_command_prism_hits(
     canvas: &mut Canvas<'_>,
@@ -888,7 +817,6 @@ pub fn draw_command_prism_hits(
     let cat_h: u32 = 24;
     let footer_h: u32 = 32;
 
-    // Cap visible rows so overlay always fits comfortably within 720p viewports.
     let max_items = items.len().min(7);
     let mut content_h: u32 = 8;
     let mut last_cat = "";
@@ -912,7 +840,6 @@ pub fn draw_command_prism_hits(
     draw_glass_panel(canvas, card, 12, th, true);
     let dlg_id = a11y.push(A11yNode::new(0, Role::Dialog, "Command Prism", query, card).with_actions(ACTION_DISMISS));
 
-    // Search input row
     let esc_rect = Rect::new(card.right() - 12 - 40, card.y + 17, 36, 22);
     let input_rect = Rect::new(card.x + 12, card.y + 8, (esc_rect.x - (card.x + 12) - 6).max(40) as u32, search_h - 16);
     draw_icon(canvas, Icon::Search, Rect::new(input_rect.x + 4, input_rect.y + 10, 20, 20), th.accent_primary);
@@ -951,7 +878,6 @@ pub fn draw_command_prism_hits(
     } else {
         let end_x =
             draw_text_truncated(canvas, atlas, text_x, text_y, text_max_w, FontFamily::Sans, 22, Weight::Regular, th.text_primary, query);
-        // Subtle 2 px caret bar
         fill_rounded_rect(canvas, Rect::new(end_x + 2, text_y + 2, 2, qh.saturating_sub(4)), 1.0, th.accent_primary);
     }
     a11y.push(
@@ -1056,7 +982,6 @@ pub fn draw_command_prism_hits(
 
     a11y.push(A11yNode::new(dlg_id, Role::Button, "Dismiss Command Prism", "Esc", esc_rect).with_actions(ACTION_ACTIVATE | ACTION_DISMISS));
 
-    // Footer hint strip (strictly clipped/truncated to card width)
     canvas.blend_rect(Rect::new(card.x + 1, list_bottom, card.w.saturating_sub(2), 1), th.divider_hairline);
     draw_text_truncated(
         canvas,
@@ -1074,7 +999,6 @@ pub fn draw_command_prism_hits(
     PrismHits { card, esc_rect, rows }
 }
 
-/// View model for one active capability grant displayed in the Capability Shield popover.
 #[derive(Clone, Copy, Debug)]
 pub struct CapGrantView<'a> {
     pub grant_id: u64,
@@ -1083,7 +1007,6 @@ pub struct CapGrantView<'a> {
     pub revocable: bool,
 }
 
-/// Hit targets returned by [`draw_cap_popover_scrollable`].
 #[derive(Clone, Debug, Default)]
 pub struct PopoverHits {
     pub bounds: Rect,
@@ -1091,8 +1014,6 @@ pub struct PopoverHits {
     pub scrollbar_rect: Rect,
 }
 
-/// Scrollable Capability Shield popover supporting arbitrarily many active grants (`> 6`)
-/// via a proportional [`ScrollbarState`], with exact `hovered_revoke` button indexing.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_cap_popover_scrollable(
     canvas: &mut Canvas<'_>,
@@ -1123,7 +1044,6 @@ pub fn draw_cap_popover_scrollable(
         A11yNode::new(0, Role::Popover, "Active Capabilities", format!("{} grants", grants.len()), bounds).with_actions(ACTION_DISMISS),
     );
 
-    // Header row
     draw_icon(canvas, Icon::Shield, Rect::new(bounds.x + 14, bounds.y + 12, 18, 18), th.accent_primary);
     draw_text(canvas, atlas, bounds.x + 38, bounds.y + 12, FontFamily::Sans, 14, Weight::SemiBold, th.text_primary, "Active Capabilities");
 
@@ -1210,7 +1130,6 @@ pub fn draw_cap_popover_scrollable(
 
         let vis_btn = btn_rect.intersect(list_viewport);
         if grant.revocable {
-            // Index into `hits.revoke_buttons` (NOT `grants`) so System grants never skew hover highlight.
             let rev_idx = hits.revoke_buttons.len();
             let hovered = hovered_revoke == Some(rev_idx);
             let fill = if hovered { th.status_danger } else { th.surface_elevated };
@@ -1247,7 +1166,6 @@ pub fn draw_cap_popover_scrollable(
     hits
 }
 
-/// Interactive hit targets returned by [`draw_audio_popover`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AudioPopoverHits {
     pub panel: Rect,
@@ -1256,8 +1174,6 @@ pub struct AudioPopoverHits {
     pub settings_rect: Rect,
 }
 
-/// Render the Dock Audio Output popover anchored `8 px` above `dock_y` with a live volume
-/// slider, mute toggle button, and Sound Settings shortcut.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_audio_popover(
     canvas: &mut Canvas<'_>,
@@ -1328,14 +1244,12 @@ pub fn draw_audio_popover(
     AudioPopoverHits { panel, slider_rect, mute_rect, settings_rect }
 }
 
-/// Interactive hit targets returned by [`draw_clock_popover`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockPopoverHits {
     pub panel: Rect,
     pub theme_rect: Rect,
 }
 
-/// Render the Dock Clock & Theme popover anchored `8 px` above `dock_y`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_clock_popover(
     canvas: &mut Canvas<'_>,
@@ -1417,14 +1331,12 @@ pub fn draw_clock_popover(
     ClockPopoverHits { panel, theme_rect }
 }
 
-/// Interactive hit targets returned by [`draw_network_popover`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetworkPopoverHits {
     pub panel: Rect,
     pub settings_rect: Rect,
 }
 
-/// Render the Dock Network status popover anchored `8 px` above `dock_y`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_network_popover(
     canvas: &mut Canvas<'_>,
@@ -1496,7 +1408,6 @@ pub fn draw_network_popover(
     NetworkPopoverHits { panel, settings_rect }
 }
 
-/// Interactive hit targets returned by [`draw_login_card_v3`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoginHits {
     pub card: Rect,
@@ -1505,7 +1416,6 @@ pub struct LoginHits {
     pub theme_toggle: Rect,
 }
 
-/// Interactive hover/press visual feedback state for [`draw_login_card_v3`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LoginInteraction {
     pub hovered_submit: bool,
@@ -1514,7 +1424,6 @@ pub struct LoginInteraction {
     pub hovered_input: bool,
 }
 
-/// Which control currently holds keyboard focus on the Login screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LoginFocus {
     #[default]
@@ -1523,10 +1432,6 @@ pub enum LoginFocus {
     ThemeToggle,
 }
 
-/// Full-featured Login / first-boot account setup card renderer.
-///
-/// When `setup_mode` is `true`, no credential has been sealed on disk yet: the card prompts
-/// the operator to choose an initial passphrase rather than unlocking an existing account.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_login_card_v3(
     canvas: &mut Canvas<'_>,
@@ -1551,7 +1456,6 @@ pub fn draw_login_card_v3(
     let submit_label = if setup_mode { "Set Passphrase & Unlock" } else { "Unlock Session" };
     let dialog_title = if setup_mode { "First-Boot Setup" } else { "Session Login" };
 
-    // Top-right live theme toggle button
     let theme_toggle = Rect::new((screen_w as i32) - 56, 20, 36, 36);
     draw_glass_panel(canvas, theme_toggle, 10, th, false);
     if ui.hovered_theme {
@@ -1573,7 +1477,6 @@ pub fn draw_login_card_v3(
             .with_actions(ACTION_ACTIVATE | ACTION_FOCUS),
     );
 
-    // Reserve the 24 px error slot permanently so displaying an error never jumps the Submit button.
     const ERR_SLOT_H: u32 = 24;
     let card_w: u32 = 360.min(screen_w.saturating_sub(32));
     let card_h: u32 = 216 + ERR_SLOT_H;
@@ -1581,7 +1484,6 @@ pub fn draw_login_card_v3(
     let total_h = clock_block_h + 24 + card_h;
     let top_y = (((screen_h as i32) - (total_h as i32)) / 2).max(24);
 
-    // 56 px Light Clock + Date above Prism card
     let (cw, ch) = atlas.measure_text(FontFamily::Sans, 56, Weight::Light, clock_hm);
     let clock_x = ((screen_w as i32) - (cw as i32)) / 2;
     draw_text(canvas, atlas, clock_x, top_y, FontFamily::Sans, 56, Weight::Light, th.text_primary, clock_hm);
@@ -1602,7 +1504,6 @@ pub fn draw_login_card_v3(
         .with_state(STATE_LIVE),
     );
 
-    // Centered 12 px frosted-glass Prism card
     let card_x = ((screen_w as i32) - (card_w as i32)) / 2;
     let card_y = top_y + (clock_block_h as i32) + 24;
     let card = Rect::new(card_x, card_y, card_w, card_h);
@@ -1610,7 +1511,6 @@ pub fn draw_login_card_v3(
 
     let dlg_id = a11y.push(A11yNode::new(0, Role::Dialog, dialog_title, user, card));
 
-    // Prism emblem + User / Setup header
     let emblem_rect = Rect::new(card.x + ((card.w as i32 - 36) / 2), card.y + 20, 36, 36);
     fill_rounded_rect(canvas, emblem_rect, 10.0, th.accent_tint);
     draw_icon(canvas, Icon::Prism, emblem_rect.inset(7), th.accent_primary);
@@ -1629,7 +1529,6 @@ pub fn draw_login_card_v3(
         heading,
     );
 
-    // Passphrase input (8 px inner radius + danger border on error + focus ring + >20 dot scrolling)
     let pass_input = Rect::new(card.x + 24, card.y + 98, card.w.saturating_sub(48), 38);
     let has_err = error_msg.is_some();
     let pass_focused = focused == LoginFocus::Passphrase;
@@ -1678,7 +1577,6 @@ pub fn draw_login_card_v3(
             let overflowed = pass_len > max_visible;
             let start_x = pass_input.x + 38;
             for i in 0..shown_dots {
-                // Fade the leftmost 2 dots gently when > max_visible characters are scrolled left.
                 let col = if overflowed && i == 0 {
                     th.text_primary.with_alpha(90)
                 } else if overflowed && i == 1 {
@@ -1700,7 +1598,6 @@ pub fn draw_login_card_v3(
             .with_actions(ACTION_FOCUS),
     );
 
-    // Reserved error message slot (constant vertical cadence whether Some or None)
     let err_y = pass_input.bottom() + 8;
     if let Some(err) = error_msg {
         let (ew, _) = atlas.measure_text(FontFamily::Sans, 12, Weight::Medium, err);
@@ -1709,7 +1606,6 @@ pub fn draw_login_card_v3(
         draw_text_truncated(canvas, atlas, ex, err_y, max_err_w, FontFamily::Sans, 12, Weight::Medium, th.status_danger, err);
     }
 
-    // Unlock / Setup button at a fixed Y position (8 px radius + WCAG AA tokens + focus ring)
     let submit_btn = Rect::new(card.x + 24, pass_input.bottom() + 12 + (ERR_SLOT_H as i32), card.w.saturating_sub(48), 36);
     let btn_fill = if ui.pressed_submit {
         th.accent_pressed

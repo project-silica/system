@@ -1,10 +1,3 @@
-/*
- * A C program on the hosted ABI (silica.h): files, a directory listing,
- * threads and a futex, the clock. Run by hostedcheck with the directory it
- * works in ("work") and one it may only read ("ro"); once it has said so
- * (the file "ready"), the parent takes "work" away, and every later use of
- * it fails with -SILICA_EACCES.
- */
 #include <silica.h>
 
 static void say(const char *s) {
@@ -21,7 +14,6 @@ static void check(const char *what, int ok) {
         failed = 1;
 }
 
-/* What a call returned, when a check of it failed. */
 static void got(long v) {
     char b[24];
     int i = 23;
@@ -122,7 +114,6 @@ int main(int argc, char **argv, char **envp) {
     check("no absolute path escapes its directory", silica_open("/work/../ro/readme.txt", SILICA_O_READ) == -SILICA_EACCES);
     check("it cannot write what it may only read", silica_open("/ro/x", SILICA_O_WRITE | SILICA_O_CREATE) == -SILICA_EACCES);
 
-    /* Attack: silica_rename cannot escape granted directory or cross grants. */
     int ren_rc = silica_rename("out.txt", "../escape");
     check("silica_rename rejects .. escape with -EACCES", ren_rc == -SILICA_EACCES);
     if (ren_rc != -SILICA_EACCES)
@@ -144,7 +135,6 @@ int main(int argc, char **argv, char **envp) {
     if (ren_rc != -SILICA_EACCES)
         got(ren_rc);
 
-    /* Attack: silica_truncate on read-only granted directory file fails -EACCES. */
     int ro_fd = silica_open("/ro/readme.txt", SILICA_O_READ);
     int tr_ro = ro_fd >= 0 ? silica_truncate(ro_fd, 0) : -1;
     check("silica_truncate on read-only grant file fails -EACCES", ro_fd >= 0 && tr_ro == -SILICA_EACCES);
@@ -153,7 +143,6 @@ int main(int argc, char **argv, char **envp) {
     if (ro_fd >= 0)
         silica_close(ro_fd);
 
-    /* Functional: silica_rename within work (same directory and across subdirectories). */
     check("silica_rename renames inside work", silica_rename("out.txt", "renamed.txt") == 0);
     check("old name is gone after silica_rename", silica_stat("out.txt", &st) == -SILICA_ENOENT);
     check("silica_mkdir for cross-subdir rename", silica_mkdir("mvdir") == 0);
@@ -166,7 +155,6 @@ int main(int argc, char **argv, char **envp) {
     check("silica_rename moves back from subdirectory", silica_rename("mvdir/moved.txt", "out.txt") == 0);
     check("cleanup mvdir", silica_remove("mvdir") == 0);
 
-    /* Functional: silica_truncate shrink and extend with zeros. */
     fd = silica_open("trunc.txt", SILICA_O_READ_WRITE | SILICA_O_CREATE | SILICA_O_TRUNCATE);
     check("truncate test write", fd >= 0 && silica_write(fd, "hello world", 11) == 11);
     check("silica_truncate shrinks file", fd >= 0 && silica_truncate(fd, 5) == 0);
@@ -184,7 +172,6 @@ int main(int argc, char **argv, char **envp) {
         silica_close(fd);
     check("cleanup trunc.txt", silica_remove("trunc.txt") == 0);
 
-    /* Functional: 64 KiB+ bulk read/write round-trip via lent Frame (read_frame/write_frame). */
     const size_t bulk_base = 80 * 1024;
     const size_t bulk_extra = 5000;
     const size_t bulk_total = bulk_base + bulk_extra;
@@ -228,7 +215,6 @@ int main(int argc, char **argv, char **envp) {
     if (rbuf)
         silica_free(rbuf, bulk_total, 16);
 
-    /* Functional: silica_pipe producer/consumer across threads with EOF and -EPIPE. */
     int pfd[2] = {-1, -1};
     check("silica_pipe creates pipe", silica_pipe(pfd) == 0 && pfd[0] >= 0 && pfd[1] >= 0);
     uint32_t pt = silica_thread_start(pipe_producer, (uintptr_t)pfd[1], 64 * 1024);

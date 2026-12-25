@@ -1,11 +1,3 @@
-//! Silica OS M6 visual design system and `#![no_std]` software UI renderer.
-//!
-//! Implements the **Light** (Light) and **Dark** (Dark) semantic token
-//! system, gamma-2.2 linear compositing, 2x separable Kawase optical glass panels,
-//! analytical SDF primitives & geometric vector icons, TrueType outline rasterization
-//! (`ttf-parser`), `silica.ui.A11y` tree management, desktop chrome widgets, and pure-Rust
-//! PNG encoding for self-regression snapshots.
-
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -74,7 +66,6 @@ mod tests {
                 let glass_over_mid = Color::composite_over(th.glass_fill, th.canvas_bg_mid);
                 let ok_pill_bg = Color::composite_over(th.status_ok_tint, th.surface_primary);
 
-                // Body & primary text >= 4.5:1
                 check(&std::format!("{tag} text_primary on surface_primary"), th.text_primary, th.surface_primary, 4.5);
                 check(&std::format!("{tag} text_primary on surface_elevated"), th.text_primary, th.surface_elevated, 4.5);
                 check(&std::format!("{tag} text_primary on glass"), th.text_primary, glass_over_mid, 4.5);
@@ -84,7 +75,6 @@ mod tests {
                 check(&std::format!("{tag} text_muted on surface_primary"), th.text_muted, th.surface_primary, 4.5);
                 check(&std::format!("{tag} text_muted on surface_elevated"), th.text_muted, th.surface_elevated, 4.5);
 
-                // Semantic status & accent pairs
                 check(&std::format!("{tag} status_ok on surface_primary"), th.status_ok, th.surface_primary, 4.5);
                 check(&std::format!("{tag} status_ok on ok_pill_bg"), th.status_ok, ok_pill_bg, 4.5);
                 check(&std::format!("{tag} status_warn on surface_primary"), th.status_warn, th.surface_primary, 4.5);
@@ -92,7 +82,6 @@ mod tests {
                 check(&std::format!("{tag} accent_primary on surface_primary"), th.accent_primary, th.surface_primary, 3.0);
                 check(&std::format!("{tag} accent_primary on glass"), th.accent_primary, glass_over_mid, 3.0);
 
-                // Extended interactive semantic tokens (WCAG AA)
                 let sel_over_primary = Color::composite_over(th.selection_bg, th.surface_primary);
                 check(&std::format!("{tag} text_on_accent on accent_primary"), th.text_on_accent, th.accent_primary, 4.5);
                 check(&std::format!("{tag} text_on_accent on accent_hover"), th.text_on_accent, th.accent_hover, 4.5);
@@ -107,7 +96,6 @@ mod tests {
                 check(&std::format!("{tag} disabled_text on disabled_fill"), th.disabled_text, th.disabled_fill, 4.5);
                 check(&std::format!("{tag} scrollbar_thumb_active on surface_primary"), th.scrollbar_thumb_active, th.surface_primary, 3.0);
 
-                // Terminal reading pane (always dark ink with Dark light ink text)
                 check(&std::format!("{tag} dark text_primary on surface_terminal"), DARK_PRISM.text_primary, th.surface_terminal, 4.5);
             }
         }
@@ -125,14 +113,11 @@ mod tests {
         for i in 1..4096 {
             assert!(LIN_TO_SRGB[i] >= LIN_TO_SRGB[i - 1]);
         }
-        // No two neighbours share a linear value, so each comes back as it was:
-        // a row of pixels blends by this without looking for alpha 0 and 255.
         for s in 0u8..=255 {
             let lin = SRGB_TO_LIN[s as usize] as usize;
             let back = LIN_TO_SRGB[lin];
             assert_eq!(back, s, "sRGB {s} -> lin {lin} -> {back}");
         }
-        // 50% linear blend of black and white is brighter in sRGB (~186) than naive sRGB average (127)
         let mid = Color::from_bgra_u32(blend_pixel_linear(Color::rgb(0, 0, 0).to_bgra_u32(), Color::rgb(255, 255, 255), 128));
         assert!(mid.r > 175 && mid.r < 198, "expected linear 50% gray ~186, got {}", mid.r);
     }
@@ -150,7 +135,6 @@ mod tests {
             let end_x = draw_text(&mut canvas, &mut atlas, 8, 12, family, 18, Weight::Regular, Color::rgb(20, 24, 28), sample);
             assert!(end_x > 100, "rendered text must advance pen");
 
-            // Confirm non-empty antialiased coverage (both interior dark pixels and intermediate AA edges)
             let mut full_ink = 0usize;
             let mut aa_edge = 0usize;
             for &px in canvas.pixels.iter() {
@@ -164,14 +148,12 @@ mod tests {
             assert!(full_ink > 150, "{family:?} expected solid glyph interior pixels, got {full_ink}");
             assert!(aa_edge > 80, "{family:?} expected antialiased edge pixels, got {aa_edge}");
 
-            // Monotonic measure_text
             let (w1, h1) = measure_text(family, 14, Weight::Regular, "Sil");
             let (w2, h2) = measure_text(family, 14, Weight::Regular, "Silica");
             let (w3, _) = measure_text(family, 14, Weight::Regular, "Silica OS");
             assert!(w1 > 0 && w1 < w2 && w2 < w3);
             assert!(h1 >= 14 && h1 == h2);
 
-            // LRU stays strictly bounded even after rasterizing > capacity glyphs
             for ch in ' '..='~' {
                 let mut s = [0u8; 4];
                 let st = ch.encode_utf8(&mut s);
@@ -204,12 +186,9 @@ mod tests {
         let mut atlas = GlyphAtlas::new();
         for (w, h) in resolutions {
             let viewport = Rect::new(0, 0, w, h);
-            // Only allocate a small canvas for 2560x1440? No, 2560x1440*4 = 14 MiB is totally fine on host,
-            // and tests the real full-res layout & rendering paths!
             let mut buf = vec![0xFF20_2428u32; (w as usize) * (h as usize)];
             let th = theme(ThemeKind::DaylightQuartz);
 
-            // 1. Dock + Tabbed Window Header + Single Window Header
             {
                 let mut canvas = Canvas::new(&mut buf, w, h, w);
                 let mut a11y = A11yTree::new();
@@ -250,7 +229,6 @@ mod tests {
                     verify_no_sibling_overlap(&a11y, parent).expect("zero sibling overlap");
                 }
 
-                // Focus traversal + snapshot paging
                 let first = a11y.focus_next().expect("focusable nodes exist");
                 let second = a11y.focus_next().expect("second focusable");
                 assert_ne!(first, second);
@@ -259,7 +237,6 @@ mod tests {
                 assert!(!page.is_empty() && (page.len() as u32) < total && generation > 0);
             }
 
-            // 2. Command Prism overlay
             {
                 let mut canvas = Canvas::new(&mut buf, w, h, w);
                 let mut a11y = A11yTree::new();
@@ -270,7 +247,6 @@ mod tests {
                 verify_no_sibling_overlap(&a11y, 3).expect("prism list items");
             }
 
-            // 3. Capability Shield Popover
             {
                 let mut canvas = Canvas::new(&mut buf, w, h, w);
                 let mut a11y = A11yTree::new();
@@ -292,7 +268,6 @@ mod tests {
                 verify_no_sibling_overlap(&a11y, 1).expect("popover children");
             }
 
-            // 4. Login Card
             {
                 let mut canvas = Canvas::new(&mut buf, w, h, w);
                 let mut a11y = A11yTree::new();
@@ -332,7 +307,6 @@ mod tests {
         let mut a11y = A11yTree::new();
         let mut canvas = Canvas::new(&mut buf, w, h, w);
 
-        // Window 1: Files (tabbed frosted header + crisp Tier-2 reading surface)
         let files_win = Rect::new(64, 56, 560, 480);
         fill_rounded_rect(&mut canvas, files_win, 8.0, th.surface_primary);
         let files_hdr = Rect::new(files_win.x, files_win.y, files_win.w, 68);
@@ -368,7 +342,6 @@ mod tests {
             draw_text(&mut canvas, &mut atlas, files_win.x + 450, ry + 7, FontFamily::Sans, 12, Weight::Regular, th.text_muted, date);
         }
 
-        // Window 2: Terminal (single-row frosted header + high-contrast ink pane)
         let term_win = Rect::new(664, 96, 552, 420);
         fill_rounded_rect(&mut canvas, term_win, 8.0, th.surface_terminal);
         let term_hdr = Rect::new(term_win.x, term_win.y, term_win.w, 36);
@@ -402,7 +375,6 @@ mod tests {
             );
         }
 
-        // Bottom Telemetry Rail Dock
         let dock_state = DockState { shield_open: with_popover, ..DockState::default() };
         let dock_layout = layout_dock(w, h, &dock_state);
         draw_dock(&mut canvas, &mut atlas, th, &dock_layout, &dock_state, &mut a11y);
@@ -491,7 +463,6 @@ mod tests {
             );
         }
 
-        // Also test BackdropCache reuse produces identical output to uncached blur.
         let mut cache_buf_a = vec![0u32; 200 * 120];
         render_wallpaper(&mut cache_buf_a, 200, 120, ThemeKind::DaylightQuartz);
         let mut cache_buf_b = cache_buf_a.clone();
@@ -501,7 +472,6 @@ mod tests {
             let mut cache = BackdropCache::new();
             cache.draw_glass_panel(&mut c, panel, 8, 10, &DAYLIGHT_QUARTZ, false, 1);
             assert!(cache.is_valid(panel, 1, 10));
-            // Second draw hits cache without re-blurring
             cache.draw_glass_panel(&mut c, panel, 8, 10, &DAYLIGHT_QUARTZ, false, 1);
         }
         {
@@ -535,7 +505,6 @@ mod tests {
         }
         assert_eq!(sum, 0, "4x4 Bayer dither must have exact zero DC bias");
 
-        // Out-of-bounds / negative / huge clip rects must never panic
         let mut buf = vec![0xFF10_2030u32; 32 * 32];
         let mut canvas = Canvas::new(&mut buf, 32, 32, 32);
         {
@@ -572,14 +541,12 @@ mod tests {
             "Silica OS ultra-long filename with spaces    and more",
         );
         assert!(end_x >= x);
-        // Strictly zero ink pixels outside x + max_w
         for py in 0..48i32 {
             for px in (x + max_w as i32)..200i32 {
                 assert_eq!(canvas.get_pixel(px, py), Some(sentinel), "truncated text overflowed max_width at ({px},{py})");
             }
         }
 
-        // UTF-8 char_index_at_x / x_for_char_index safety & roundtrip
         let sample = "Silica · café";
         for (idx, _) in sample.char_indices() {
             let px = x_for_char_index(FontFamily::Sans, 14, Weight::Regular, sample, idx);
@@ -587,7 +554,6 @@ mod tests {
             assert!(sample.is_char_boundary(back));
             assert_eq!(back, idx, "caret roundtrip mismatch at byte {idx} (px={px})");
         }
-        // Mid-codepoint byte index must clamp safely without panicking
         let mid_eacute = "Silica · caf".len() + 1;
         assert!(!sample.is_char_boundary(mid_eacute));
         let _ = x_for_char_index(FontFamily::Sans, 14, Weight::Regular, sample, mid_eacute);
@@ -600,7 +566,6 @@ mod tests {
         let (w, h) = (240u32, 160u32);
         let mut base = vec![0u32; (w * h) as usize];
         render_wallpaper(&mut base, w, h, ThemeKind::DarkPrism);
-        // Add a high-contrast vertical stripe inside the panel region to expose any blur seam!
         for y in 0..h as usize {
             for x in 110..130usize {
                 base[y * w as usize + x] = Color::rgb(240, 220, 80).to_bgra_u32();
@@ -608,21 +573,19 @@ mod tests {
         }
         let panel = Rect::new(32, 32, 176, 96);
 
-        // 1. Full repaint vs partial-damage clipped repaint of the right half of `panel`
         let mut full_buf = base.clone();
         {
             let mut c = Canvas::new(&mut full_buf, w, h, w);
             draw_glass_panel(&mut c, panel, 12, &DARK_PRISM, false);
         }
         let mut partial_buf = base.clone();
-        let damage = Rect::new(118, 40, 70, 80); // cuts straight through the bright stripe!
+        let damage = Rect::new(118, 40, 70, 80);
         {
             let mut c = Canvas::new(&mut partial_buf, w, h, w);
             let mut clipped = c.with_clip(damage);
             let mut scratch = BlurScratch::new();
             scratch.draw_glass_panel(&mut clipped, panel, 12, &DARK_PRISM, false);
         }
-        // Every pixel inside `damage` must match the full repaint bit-for-bit (zero seam!)
         for y in damage.y..damage.bottom() {
             for x in damage.x..damage.right() {
                 let idx = (y as usize) * (w as usize) + (x as usize);
@@ -634,8 +597,6 @@ mod tests {
             }
         }
 
-        // 2. Glass panel WITH shadow must produce identical interior glass pixels to WITHOUT shadow
-        //    (shadow_ambient is strictly outside `rect` and never baked into the glass blur!)
         let mut shadow_buf = base.clone();
         {
             let mut c = Canvas::new(&mut shadow_buf, w, h, w);
@@ -649,11 +610,10 @@ mod tests {
             }
         }
 
-        // 3. `stroke_rounded_rect` and `draw_shadow_outside` interior-skip under partial clip inside interior
         let bg = Color::rgb(0xAA, 0xBB, 0xCC).to_bgra_u32();
         let mut skip_buf = vec![bg; 160 * 160];
         let box_r = Rect::new(10, 10, 140, 140);
-        let inner_clip = Rect::new(50, 50, 40, 40); // strictly inside core/skip zone!
+        let inner_clip = Rect::new(50, 50, 40, 40);
         {
             let mut c = Canvas::new(&mut skip_buf, 160, 160, 160);
             let mut cc = c.with_clip(inner_clip);
@@ -664,14 +624,12 @@ mod tests {
             assert_eq!(px, bg, "interior-skip failed under partial clip inside rect");
         }
 
-        // 4. `fill_rounded_rect_bordered` has zero background bleed on opaque fill+border boundary
         let neon_bg = Color::rgb(0xFF, 0x00, 0xFF).to_bgra_u32();
         let mut border_buf = vec![neon_bg; 80 * 80];
         {
             let mut c = Canvas::new(&mut border_buf, 80, 80, 80);
             fill_rounded_rect_bordered(&mut c, Rect::new(10, 10, 60, 60), 10.0, Color::rgb(250, 250, 250), Color::rgb(40, 80, 120), 2.0);
         }
-        // Center pixel is exact fill; pixel on straight top border edge is exact border (no magenta bleed)
         let center = Color::from_bgra_u32(border_buf[40 * 80 + 40]);
         assert_eq!(center, Color::rgb(250, 250, 250));
         let top_border = Color::from_bgra_u32(border_buf[11 * 80 + 40]);
@@ -683,7 +641,6 @@ mod tests {
         let mut atlas = GlyphAtlas::new();
         let th = &DAYLIGHT_QUARTZ;
 
-        // 1. Narrow screen dock never overflows dock.right()
         let dock_state = DockState::default();
         for screen_w in [320u32, 420, 640, 1280] {
             let dl = layout_dock(screen_w, 600, &dock_state);
@@ -697,7 +654,6 @@ mod tests {
             assert!(dl.shield.right() <= dl.dock.right());
         }
 
-        // 2. WindowHeader v2: unified height 36, 4 buttons, maximized_or_tiled mode
         let mut buf = vec![0xFF20_2428u32; 800 * 600];
         {
             let mut c = Canvas::new(&mut buf, 800, 600, 800);
@@ -721,7 +677,6 @@ mod tests {
             verify_within_bounds(&a11y, Rect::new(0, 0, 800, 600)).expect("header v2 within bounds");
         }
 
-        // 3. Dock popovers (Audio, Clock, Network) & Scrollable Capability Popover (>6 grants + hovered_revoke)
         {
             let mut c = Canvas::new(&mut buf, 800, 600, 800);
             let mut a11y = A11yTree::new();
@@ -752,7 +707,6 @@ mod tests {
             let top = draw_cap_popover_scrollable(&mut c, &mut atlas, th, 600, 536, &grants, Some(0), &mut sb, &mut a11y);
             assert!(sb.is_visible());
             assert!(!top.scrollbar_rect.is_empty());
-            // Scroll to bottom so grant 8 is visible and revocable
             sb.set_offset(sb.max_offset());
             a11y.clear();
             let bot = draw_cap_popover_scrollable(&mut c, &mut atlas, th, 600, 536, &grants, Some(0), &mut sb, &mut a11y);
@@ -760,7 +714,6 @@ mod tests {
             verify_within_bounds(&a11y, Rect::new(0, 0, 800, 600)).expect("scrollable cap popover within bounds");
         }
 
-        // 4. Command Prism empty state & clickable esc_rect
         {
             let mut c = Canvas::new(&mut buf, 800, 600, 800);
             let mut a11y = A11yTree::new();
@@ -771,7 +724,6 @@ mod tests {
             verify_no_sibling_overlap(&a11y, 1).expect("prism dialog children non-overlapping");
         }
 
-        // 5. Login card fixed Submit button position (with/without error) and >20 dots
         {
             let mut c = Canvas::new(&mut buf, 800, 600, 800);
             let mut a11y_ok = A11yTree::new();
@@ -816,7 +768,6 @@ mod tests {
             assert_eq!(h_ok.submit_btn, h_err.submit_btn, "submit button must not jump when error appears");
         }
 
-        // 6. All new vector icons render without panicking
         {
             let mut c = Canvas::new(&mut buf, 800, 600, 800);
             let new_icons = [
@@ -851,8 +802,6 @@ mod tests {
 
     #[test]
     fn renderer_fast_paths_are_bit_exact_with_the_scalar_blend() {
-        // `blend_rect` (lookup table over opaque spans, scalar elsewhere): every
-        // alpha, over opaque and translucent destinations, against `blend_pixel_linear`.
         let dsts: Vec<u32> = (0u32..256)
             .map(|i| 0xFF00_0000 | (i << 16) | (((i * 7) & 0xFF) << 8) | (255 - i))
             .chain((0u32..64).map(|i| ((i * 4) << 24) | 0x0044_88CC))
@@ -867,8 +816,6 @@ mod tests {
             }
         }
 
-        // `blit_bgra` (8-pixel opaque / clear runs, scalar elsewhere): runs that are
-        // opaque, clear, and mixed, against the per-pixel definition.
         let src: Vec<u32> = (0u32..320)
             .map(|i| match (i / 8) % 4 {
                 0 => 0xFF00_0000 | i,
@@ -897,7 +844,6 @@ mod tests {
         Canvas::new(&mut got, 64, 5, 64).blit_bgra(&src, 64, 5, 64, 0, 0);
         assert_eq!(got, want, "blit_bgra differs from the per-pixel blend");
 
-        // `dither_span`: every value of a colour, from every column and row of the matrix.
         for (x, y) in (0..4).flat_map(|x| (0..4).map(move |y| (x, y))) {
             for alpha in [0u32, 0xFF00_0000] {
                 let row: Vec<u32> = (0u32..256).map(|v| alpha | v << 16 | (255 - v) << 8 | (v ^ 0x55)).flat_map(|px| [px; 7]).collect();
@@ -914,7 +860,6 @@ mod tests {
         use crate::bidi::Direction;
         use crate::font::{FontSlot, shape_text};
 
-        // 1. Real weights produce genuinely distinct outlines (Regular vs Medium vs Bold)
         let mut atlas = GlyphAtlas::new();
         let mut render_char = |w: Weight| -> usize {
             let mut buf = vec![0xFFFF_FFFFu32; 40 * 40];
@@ -930,7 +875,6 @@ mod tests {
             "real weights must thicken stems: reg={ink_reg} med={ink_med} bold={ink_bold}"
         );
 
-        // 2. OpenType GPOS kerning: "AV" must be narrower than "A" + "V" separately
         let run_a = shape_text(FontFamily::Sans, 32, Weight::Regular, None, "A");
         let run_v = shape_text(FontFamily::Sans, 32, Weight::Regular, None, "V");
         let run_av = shape_text(FontFamily::Sans, 32, Weight::Regular, None, "AV");
@@ -941,7 +885,6 @@ mod tests {
             run_a.width + run_v.width
         );
 
-        // 3. International script fallback + Arabic contextual shaping
         let ar = shape_text(FontFamily::Sans, 16, Weight::Regular, Some(Direction::Rtl), "الإعدادات");
         assert!(!ar.glyphs.is_empty());
         assert!(ar.glyphs.iter().all(|g| g.font == FontSlot::Arabic && g.rtl));
@@ -955,7 +898,6 @@ mod tests {
         let th = shape_text(FontFamily::Sans, 16, Weight::Regular, None, "สวัสดี");
         assert!(th.glyphs.iter().all(|g| g.font == FontSlot::Thai));
 
-        // 4. Shaped-run cache hits and stays strictly bounded
         let before = atlas.shaped_run_count();
         let _ = atlas.measure_text(FontFamily::Sans, 13, Weight::Regular, "Silica Glass");
         let after_first = atlas.shaped_run_count();
@@ -977,7 +919,6 @@ mod tests {
         use crate::linebreak::{BreakKind, line_breaks};
         use crate::widgets::TextInputState;
 
-        // UAX #9 Bidi
         assert_eq!(detect_base_direction("Hello"), Direction::Ltr);
         assert_eq!(detect_base_direction("مرحبا"), Direction::Rtl);
         assert_eq!(detect_base_direction("שלום"), Direction::Rtl);
@@ -989,41 +930,35 @@ mod tests {
         assert_eq!(para.base_dir, Direction::Rtl);
         let runs = visual_runs(mixed, None);
         assert!(runs.len() >= 3, "expected RTL + LTR digits + RTL runs: {runs:?}");
-        // In RTL paragraph, "عالم" (logically last) appears visually first (leftmost),
-        // digits "2026" stay LTR in the middle, and "مرحبا" appears rightmost.
         assert!(runs.first().unwrap().range.start > runs.last().unwrap().range.start);
 
-        // UAX #14 Line Breaking
         let breaks = line_breaks("Silica Glass\nfast-path (ok)");
         assert!(breaks.iter().any(|b| b.kind == BreakKind::Mandatory && b.byte_offset == 13));
         assert!(breaks.iter().any(|b| b.kind == BreakKind::Opportunity && b.byte_offset == 7));
-        assert!(breaks.iter().any(|b| b.kind == BreakKind::Opportunity && b.byte_offset == 18)); // after '-'
-        // Never break inside "(ok)"
+        assert!(breaks.iter().any(|b| b.kind == BreakKind::Opportunity && b.byte_offset == 18));
         let open_paren = "Silica Glass\nfast-path (".len();
         assert!(!breaks.iter().any(|b| b.byte_offset == open_paren));
 
-        // UAX #29 Extended Grapheme Clusters + TextInputState integration
-        let combining = "e\u{0301}x"; // e + combining acute + x
+        let combining = "e\u{0301}x";
         assert_eq!(grapheme_boundaries(combining), vec![0, 3, 4]);
         assert_eq!(next_grapheme_boundary(combining, 0), 3);
         assert_eq!(prev_grapheme_boundary(combining, 3), 0);
 
-        let zwj = "\u{1F469}\u{200D}\u{1F680}!"; // woman astronaut + !
+        let zwj = "\u{1F469}\u{200D}\u{1F680}!";
         assert_eq!(next_grapheme_boundary(zwj, 0), zwj.len() - 1);
 
         let mut input = TextInputState::new(64);
         input.set_text(combining);
         assert_eq!(input.cursor, 4);
-        input.handle_key(0x50, 0, '\0'); // Left
+        input.handle_key(0x50, 0, '\0');
         assert_eq!(input.cursor, 3, "left from end lands before 'x'");
-        input.handle_key(0x50, 0, '\0'); // Left
+        input.handle_key(0x50, 0, '\0');
         assert_eq!(input.cursor, 0, "left skips whole e+acute grapheme cluster");
-        input.handle_key(0x4F, 0, '\0'); // Right
+        input.handle_key(0x4F, 0, '\0');
         assert_eq!(input.cursor, 3, "right skips whole e+acute grapheme cluster");
-        input.handle_key(0x2A, 0, '\0'); // Backspace
+        input.handle_key(0x2A, 0, '\0');
         assert_eq!(input.text, "x", "backspace removes entire grapheme cluster, not just combining mark");
 
-        // l10n catalogs, CLDR plurals, RTL mirroring
         let en = Catalog::new(Locale::from_tag("en-US"));
         let ar = Catalog::new(Locale::from_tag("ar-EG"));
         let es = Catalog::new(Locale::from_tag("es"));
@@ -1044,14 +979,12 @@ mod tests {
     fn phase2_linear_blur_srgb_lut_and_spring_motion() {
         use crate::tokens::{Motion, SpringState};
 
-        // True piecewise sRGB LUT matches Color::relative_luminance on pure channels
         for v in [0u8, 5, 10, 11, 32, 128, 200, 255] {
             let expected = Color::rgb(v, v, v).relative_luminance();
             let got = (SRGB_TO_LIN[v as usize] as f32) / 4095.0;
             assert!((got - expected).abs() < 0.001, "sRGB LUT mismatch at {v}: lut={got} vs rel_lum={expected}");
         }
 
-        // Linear-light blur preserves physical energy (bright white stripe on black blurs brighter than naive sRGB average)
         let mut buf = vec![0xFF00_0000u32; 64 * 64];
         for y in 0..64 {
             for x in 32..64 {
@@ -1062,13 +995,11 @@ mod tests {
             let mut c = Canvas::new(&mut buf, 64, 64, 64);
             blur_region_2x(&mut c, Rect::new(0, 0, 64, 64), 8);
         }
-        // Right at the boundary (x=31..32, y=32), linear 50% energy maps to sRGB ~186 (not naive ~127)
         let mid_l = Color::from_bgra_u32(buf[32 * 64 + 31]).r as u32;
         let mid_r = Color::from_bgra_u32(buf[32 * 64 + 32]).r as u32;
         let avg = (mid_l + mid_r) / 2;
         assert!(avg > 165, "linear-light blur midpoint should be ~186 sRGB, got {avg}");
 
-        // Critically-damped spring converges monotonically to target
         let mut sp = SpringState::at(0.0);
         sp.target = 100.0;
         let mut settled = false;
@@ -1093,7 +1024,6 @@ mod tests {
 
         let mut atlas = GlyphAtlas::new();
 
-        // 1. Text ramp + weights + kerning + international scripts (Light 1x, Dark 1x, Light 2x)
         let render_text_sheet = |atlas: &mut GlyphAtlas, kind: ThemeKind, scale_pct: u16| -> (u32, u32, Vec<u32>) {
             let lw = 860u32;
             let lh = 420u32;
@@ -1119,14 +1049,12 @@ mod tests {
                     );
                     y += style.line_height as i32 + Metrics::SPACE_2 as i32;
                 }
-                // Weight comparison row (Regular / Medium / Bold)
                 let wx = Metrics::SPACE_5 as i32;
                 let x1 = draw_text(&mut c, atlas, wx, y, FontFamily::Sans, 15, Weight::Regular, th.text_primary, "Regular Weight   ");
                 let x2 = draw_text(&mut c, atlas, x1, y, FontFamily::Sans, 15, Weight::Medium, th.text_primary, "Medium Weight   ");
                 draw_text(&mut c, atlas, x2, y, FontFamily::Sans, 15, Weight::Bold, th.text_primary, "Bold Weight");
                 y += 28;
 
-                // International & RTL scripts (Arabic RTL, Hebrew RTL, Devanagari, Thai)
                 let ar_cat = Catalog::new(Locale::Ar);
                 let ar_line = std::format!(
                     "{} · {} · {}",
@@ -1175,7 +1103,6 @@ mod tests {
             silica_golden::assert_golden!(name, pw, ph, &px);
         }
 
-        // 2. Design token swatches: accents, radii, elevation levels, and glass materials (Light/Dark)
         let render_tokens_sheet = |atlas: &mut GlyphAtlas, kind: ThemeKind| -> (u32, u32, Vec<u32>) {
             let (w, h) = (760u32, 520u32);
             let th = theme(kind);
@@ -1183,7 +1110,6 @@ mod tests {
             render_wallpaper(&mut buf, w, h, kind);
             {
                 let mut c = Canvas::new(&mut buf, w, h, w);
-                // Top card on surface_primary for accent swatches & radii
                 let top_card = Rect::new(20, 20, 720, 220);
                 draw_elevation_shadow_outside(&mut c, top_card, Radii::CARD as f32, Elevation::Level2, kind.is_dark());
                 fill_rounded_rect_bordered(&mut c, top_card, Radii::CARD as f32, th.surface_primary, th.glass_border, 1.0);
@@ -1207,7 +1133,6 @@ mod tests {
                     );
                 }
 
-                // Radii + Elevation demo cards
                 for (i, (label, rad, elev)) in [
                     ("Control r=8", Radii::CONTROL, Elevation::Level1),
                     ("Card r=12", Radii::CARD, Elevation::Level2),
@@ -1223,7 +1148,6 @@ mod tests {
                     draw_text(&mut c, atlas, r.x + 14, r.y + 30, FontFamily::Sans, 13, Weight::Medium, th.text_primary, label);
                 }
 
-                // Bottom row: Silica Glass material samples directly over wallpaper
                 for (i, (label, mat)) in [
                     ("Sidebar", MaterialKind::WindowSidebar),
                     ("Toolbar", MaterialKind::Toolbar),
@@ -1247,7 +1171,6 @@ mod tests {
             silica_golden::assert_golden!(name, w, h, &px);
         }
 
-        // 3. Monochrome SVG icon sheet + full-color squircle app icons (Light 1x, Dark 1x, Light 2x)
         let render_icons_sheet = |atlas: &mut GlyphAtlas, kind: ThemeKind, scale_pct: u16| -> (u32, u32, Vec<u32>) {
             let (lw, lh) = (680u32, 420u32);
             let pw = (lw * scale_pct as u32) / 100;

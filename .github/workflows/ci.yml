@@ -1,6 +1,5 @@
 name: Check
 on:
-  # A branch is checked as its pull request; main as it is pushed.
   push:
     branches: [main]
   pull_request:

@@ -1,36 +1,10 @@
-//! Wall-clock time: what time it is in the world, beside the monotonic
-//! clock (`crate::clock`), which only counts from boot.
-//!
-//! The service manager makes one page for the whole system, the time page
-//! (`slots::TIME`), and every program it or a service starts can read it.
-//! It holds the wall clock as an offset from the monotonic clock, so
-//! reading the time is a few loads and the monotonic clock's own read: no
-//! call. Written under a sequence word (odd while being written), so a
-//! reader never sees half an update:
-//!
-//! | offset | what |
-//! | --- | --- |
-//! | 0 | sequence (u32) |
-//! | 8 | nanoseconds since 1970-01-01T00:00:00Z at monotonic time 0 (u64) |
-//! | 16 | where the time came from ([`Source`], u32) |
-//! | 24 | monotonic nanoseconds when it was last set (u64) |
-//!
-//! At boot the service manager sets it from the firmware's clock (the
-//! machine's battery-backed real-time clock, read by the loader). A
-//! program given the page writable (a service declaring `sets_time`: the
-//! network stack, for its time-server client) sets it later with [`set`].
-
 use crate::mmio::Mmio;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-/// Where the time came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// Nowhere: the wall clock is not known.
     None,
-    /// The firmware's clock, read at boot.
     Firmware,
-    /// A time server.
     Network,
 }
 
@@ -52,23 +26,17 @@ impl Source {
     }
 }
 
-/// The wall clock as read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Wall {
-    /// Nanoseconds since 1970-01-01T00:00:00Z (UTC, no leap seconds).
     pub ns: u64,
     pub source: Source,
 }
 
-/// Where this program mapped the time page:
-/// `0` = not yet mapped, `2` = mapping in progress, `1` = unavailable,
-/// `>= 4096` = mapped page address.
 const UNINIT: usize = 0;
 const UNAVAILABLE: usize = 1;
 const MAPPING: usize = 2;
 static MAPPED: AtomicUsize = AtomicUsize::new(UNINIT);
 
-/// The time page, mapped read-only the first time it is asked for.
 fn page() -> Option<Mmio> {
     loop {
         match MAPPED.load(Ordering::Acquire) {
@@ -86,8 +54,6 @@ fn page() -> Option<Mmio> {
                 }
             }
             at => {
-                // SAFETY: mapped above, among lent memory, whose addresses are
-                // never given to anything else (`crate::mem::peer`).
                 #[allow(unsafe_code)]
                 return Some(unsafe { Mmio::new(at, 4096) });
             }
@@ -95,8 +61,6 @@ fn page() -> Option<Mmio> {
     }
 }
 
-/// What time it is, when the program can know: `None` without a time page
-/// or when the page has no consistent time.
 pub fn now() -> Option<Wall> {
     let p = page()?;
     let (offset, source) = read(&p);
@@ -106,11 +70,7 @@ pub fn now() -> Option<Wall> {
     Some(Wall { ns: offset.wrapping_add(crate::clock().now()), source })
 }
 
-/// The offset and source in a time page, read whole. Return the same
-/// unknown time as an unset page if the writer cannot finish an update.
 pub fn read(p: &Mmio) -> (u64, Source) {
-    // Retry once for an update that overlapped the first sample. Readers
-    // can run at higher priority than the writer, or outlive it.
     for _ in 0..2 {
         let before = p.load_acquire32(0);
         if before & 1 != 0 {
@@ -127,8 +87,6 @@ pub fn read(p: &Mmio) -> (u64, Source) {
     (0, Source::None)
 }
 
-/// Set the wall clock in a time page mapped writable: `wall_ns` is the
-/// time at monotonic time `at`. One writer at a time.
 pub fn set(p: &Mmio, wall_ns: u64, at: u64, source: Source) {
     let seq = p.read32(0);
     p.store_release32(0, seq.wrapping_add(1) | 1);
@@ -139,8 +97,6 @@ pub fn set(p: &Mmio, wall_ns: u64, at: u64, source: Source) {
     p.store_release32(0, (seq | 1).wrapping_add(1));
 }
 
-/// A moment as the calendar says it (UTC, the proleptic Gregorian
-/// calendar).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Civil {
     pub year: i64,
@@ -152,11 +108,9 @@ pub struct Civil {
 }
 
 impl Civil {
-    /// The moment `seconds` after 1970-01-01T00:00:00Z.
     pub fn from_unix(seconds: u64) -> Civil {
         let days = (seconds / 86_400) as i64;
         let rest = seconds % 86_400;
-        // Howard Hinnant's days-to-civil: exact for every day.
         let z = days + 719_468;
         let era = z.div_euclid(146_097);
         let doe = z.rem_euclid(146_097);
@@ -171,7 +125,6 @@ impl Civil {
 }
 
 impl core::fmt::Display for Civil {
-    /// ISO 8601: `2026-11-24T01:23:45Z`.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", self.year, self.month, self.day, self.hour, self.minute, self.second)
     }
@@ -189,8 +142,7 @@ mod tests {
         assert_eq!(format!("{}", Civil::from_unix(951_782_400)), "2000-02-29T00:00:00Z", "a leap day of a year divisible by 400");
         assert_eq!(format!("{}", Civil::from_unix(4_107_456_000)), "2100-02-28T00:00:00Z");
         assert_eq!(format!("{}", Civil::from_unix(4_107_542_400)), "2100-03-01T00:00:00Z", "no leap day in 2100");
-        assert_eq!(format!("{}", Civil::from_unix(1_795_483_425)), "2026-11-24T01:23:45Z", "as Python's datetime says");
-        // Every day of four centuries against counting days one by one.
+        assert_eq!(format!("{}", Civil::from_unix(1_795_483_425)), "2026-11-24T01:23:45Z");
         let (mut y, mut m, mut d) = (1970i64, 1u8, 1u8);
         for day in 0..146_097u64 {
             let c = Civil::from_unix(day * 86_400 + 86_399);
@@ -210,7 +162,6 @@ mod tests {
     #[test]
     fn a_page_reads_what_was_set() {
         let words: &'static mut [u64] = std::vec::Vec::leak(std::vec![0u64; 512]);
-        // SAFETY: leaked memory of the test's own, holding only integers.
         #[allow(unsafe_code)]
         let p = unsafe { Mmio::new(words.as_mut_ptr() as usize, 4096) };
         assert_eq!(read(&p), (0, Source::None));
@@ -219,8 +170,6 @@ mod tests {
         assert_eq!(p.read32(0) % 2, 0, "even once written");
         set(&p, 2_000, 1_000, Source::Network);
         assert_eq!(read(&p), (1_000, Source::Network));
-        // The writer stopped after opening the next update. Its partial
-        // offset must never escape, and readers must still return.
         p.store_release32(0, 5);
         p.write64(8, 999);
         assert_eq!(read(&p), (0, Source::None));

@@ -1,7 +1,3 @@
-//! Dual-stack holder-paid UDP sockets (`silica.net.Udp`) and async dual-stack
-//! DNS resolver (`silica.net.Dns`) with TTL cache, local `localhost` resolution,
-//! EDNS0, and TCP truncation fallback, multiplexed over `netd`'s single endpoint.
-
 use crate::tcp::{Out, UDP_TX_BIT, Watched, ip_to_sock, owner_id, sock_to_ip};
 use silica_idl_rt::Array;
 use silica_inet::dhcp_client::Lease;
@@ -23,33 +19,24 @@ use silica_rt::sys::{self, Cap, ObjectType, Rights};
 
 const SECOND: u64 = 1_000_000_000;
 
-/// Bit 63 distinguishes child capabilities minted by `netd` (UDP sockets and
-/// DNS resolvers) from service-manager `silica.net.Tcp` grants (bit 63 == 0).
 pub const BADGE_CHILD_BIT: u64 = 1 << 63;
-/// Within child capabilities (`BADGE_CHILD_BIT` set), bit 62 selects DNS
-/// (`silica.net.Dns`); bit 62 clear selects UDP (`silica.net.Udp`).
 pub const BADGE_DNS_BIT: u64 = 1 << 62;
 
-/// `TCP_PORT_IS_PEER` + 16-bit port field inside `scope::of(badge)`.
 const PEER_PORT_BIT: u64 = 1 << 17;
 const PEER_PORT_MASK: u64 = (0xFFFFu64 << 1) | PEER_PORT_BIT;
 
 const MAX_UDP_PER_CALLER: usize = 256;
 const MAX_UDP_GLOBAL: usize = 1024;
 const UDP_RING_BITS: core::ops::RangeInclusive<u8> = 16..=22;
-/// Maximum single UDP datagram payload (IPv4 1500 MTU - 20 - 8).
 pub const MAX_DGRAM: usize = 1472;
-/// Maximum coalesced UDP GSO ring write when `set_gso` is enabled (64 KiB).
 pub const MAX_GSO_BYTES: usize = 65536;
-/// Fixed header preceding each datagram inside a holder-paid UDP ring:
-/// `[flags: u8, rsv: u8, port: u16 LE, len: u32 LE, hi: u64 LE, lo: u64 LE]`.
 pub const UDP_FRAME_HDR: usize = 24;
 
 const MAX_DNS_QUERIES: usize = 256;
 const MAX_DNS_PER_CALLER: usize = 64;
 const MAX_DNS_CACHE: usize = 1024;
 const DNS_NEG_TTL_S: u32 = 30;
-const MAX_DNS_WIRE: usize = dns::HEADER + dns::MAX_NAME + 6 + 11; // +11 for EDNS0 OPT
+const MAX_DNS_WIRE: usize = dns::HEADER + dns::MAX_NAME + 6 + 11;
 const DNS_RETRY: u64 = SECOND;
 const DNS_TIMEOUT: u64 = 5 * SECOND;
 
@@ -146,13 +133,9 @@ struct UdpSocket {
     rx: StreamProducer,
     tx: StreamConsumer,
     opts: udp_proto::UdpOptions,
-    /// Active UDP GSO/GRO segment size in bytes (`0` = disabled; `1..=1472` = enabled).
     gso_segment_size: u16,
-    /// Learned path MTU in bytes (default 1500; clamped by ICMPv4/ICMPv6 Packet Too Big).
     path_mtu: u16,
-    /// Pending RX notification coalescing flag (flushed once per RX burst via `flush_udp_rx`).
     rx_dirty: bool,
-    /// Scratch for `recv_from` / `recv_from_v2` RPC reads from the holder's own ring.
     tx_hdr: [u8; UDP_FRAME_HDR],
     tx_hdr_have: usize,
     tx_body_want: usize,
@@ -198,7 +181,6 @@ impl UdpSocket {
     }
 }
 
-/// A datagram drained from a caller's holder-paid UDP TX ring, ready to send.
 pub struct TxDatagram {
     pub local: IpAddr,
     pub local_port: u16,
@@ -236,7 +218,6 @@ enum DnsState {
         query_len: u16,
         retry_at: u64,
         timeout_at: u64,
-        /// Set when a UDP answer had `TC=1` and needs TCP port 53 fallback.
         need_tcp: bool,
     },
     Done(DnsCacheHit),
@@ -263,8 +244,6 @@ pub struct UdpDns {
     sockets: Vec<UdpSocket>,
     next_sock_id: u32,
     queries: Vec<Option<DnsQuery>>,
-    /// Bitmask of occupied slots in `queries` (`queries_mask == 0` skips all
-    /// hot-path cache-line scans over the 24 KiB `queries` table).
     queries_mask: u64,
     next_query_id: u32,
     cache: Vec<DnsCacheEntry>,
@@ -275,7 +254,6 @@ pub struct UdpDns {
 }
 
 impl UdpDns {
-    /// Zero-allocation placeholder for temporary `core::mem::replace` swaps.
     pub fn new_empty(note: Cap) -> UdpDns {
         UdpDns {
             note,
@@ -325,9 +303,6 @@ impl UdpDns {
         self.sockets.len() as u32
     }
 
-    /// Fast O(1) check before borrowing `Stack` for DNS-over-TCP fallback:
-    /// avoids swapping `UdpDns` or touching the 24 KiB `queries` table on the
-    /// hot TCP/UDP data path when no DNS work exists.
     pub fn has_dns_tcp_work(&self) -> bool {
         if self.dns_tcp.is_some() {
             return true;
@@ -373,8 +348,6 @@ impl UdpDns {
         Ok(Handle::new(Cap(slot)))
     }
 
-    /// Legacy v1 `open_udp`: callers must use `open_udp_v2` with a holder-paid
-    /// ring `Frame` so `netd` never allocates heap datagrams on untrusted callers' behalf.
     pub fn open_udp(&mut self, caller_badge: u64, _port: u16, _ready: Handle) -> Result<tcp_proto::OpenUdpReply<Handle>, tcp_proto::Error> {
         if !scope::has(caller_badge, scope::TCP_UDP) {
             return Err(tcp_proto::Error::NotGranted);
@@ -382,7 +355,6 @@ impl UdpDns {
         Err(tcp_proto::Error::BadMemory)
     }
 
-    /// Open a dual-stack holder-paid UDP socket backed by caller-lent `ring` (`Frame`).
     pub fn open_udp_v2(
         &mut self,
         caller_badge: u64,
@@ -557,7 +529,6 @@ impl UdpDns {
         Ok((local, sock.local_port))
     }
 
-    /// Drain caller-lent UDP TX rings into ready-to-send datagrams (up to `limit`).
     pub fn pump_udp_tx(
         &mut self,
         lease: Option<&Lease>,
@@ -584,7 +555,6 @@ impl UdpDns {
                             let (_dst, _port, len) = decode_dgram_hdr(&sock.tx_hdr);
                             let max_len = if sock.gso_segment_size > 0 { MAX_GSO_BYTES } else { MAX_DGRAM };
                             if len > max_len {
-                                // Malformed ring framing: drop remaining bytes cleanly.
                                 sock.tx_hdr_have = 0;
                                 sock.tx_body_want = 0;
                                 sock.tx_body_have = 0;
@@ -662,7 +632,6 @@ impl UdpDns {
     }
 
     pub fn recv_from(&mut self, _badge: u64) -> Result<udp_proto::RecvFromReply<'_>, udp_proto::Error> {
-        // Callers read directly from their holder-paid RX ring (`open_udp_v2`).
         Err(udp_proto::Error::WouldBlock)
     }
 
@@ -708,7 +677,6 @@ impl UdpDns {
         Ok(udp_proto::PathMtuReply { mtu: self.sockets[idx].path_mtu })
     }
 
-    /// Flush coalesced RX wakeups once per receive burst (GRO batching).
     pub fn flush_udp_rx(&mut self) {
         for sock in &mut self.sockets {
             if sock.rx_dirty {
@@ -718,8 +686,6 @@ impl UdpDns {
         }
     }
 
-    /// Clamp learned path MTU on matching UDP socket(s) after ICMPv4
-    /// Fragmentation Needed or ICMPv6 Packet Too Big.
     pub fn on_udp_pmtu(&mut self, local: IpAddr, local_port: u16, mtu: u16) {
         let min_mtu: u16 = if matches!(local, IpAddr::V6(_)) { 1280 } else { 576 };
         let clamped = mtu.max(min_mtu);
@@ -786,9 +752,6 @@ impl UdpDns {
         self.dns_query_v2(badge, lease, ipv6_dns, now, name, dns_proto::QueryKind::A, ready)
     }
 
-    /// Start an async dual-stack DNS query; returns `(query_id, Some(slot))` if
-    /// a network packet should be sent immediately, or `(query_id, None)` when
-    /// answered immediately from `localhost` or the TTL cache.
     #[allow(clippy::too_many_arguments)]
     pub fn dns_query_v2(
         &mut self,
@@ -821,7 +784,6 @@ impl UdpDns {
             }
         };
 
-        // 1. Offline local `localhost` resolution (never hits the wire).
         if is_localhost(trimmed) {
             let mut addrs = [IpAddr::V4(Ipv4::UNSPECIFIED); dns::MAX_ADDRS];
             let count = match kind {
@@ -846,7 +808,6 @@ impl UdpDns {
             return Ok((id, None));
         }
 
-        // 2. TTL cache hit (positive or negative NXDOMAIN).
         if let Some(hit) = self.cache_lookup(trimmed, kind.raw(), now) {
             let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
             let _ = sys::signal(ready.cap.cap());
@@ -1010,8 +971,6 @@ impl UdpDns {
         Ok(dns_proto::CancelReply {})
     }
 
-    /// Apply a parsed DNS message (from UDP or TCP-53 fallback) to pending query `slot`.
-    /// Returns `Some(slot)` if a follow-up UDP query (e.g. AAAA phase) should be sent now.
     fn apply_dns_message(&mut self, slot: usize, now: u64, data: &[u8], from_tcp: bool) -> Option<usize> {
         let q = self.queries.get_mut(slot)?.as_mut()?;
         let DnsState::Pending {
@@ -1106,8 +1065,6 @@ impl UdpDns {
         None
     }
 
-    /// Route an incoming dual-stack UDP datagram to an in-flight DNS query or a
-    /// bound holder-paid UDP socket. Returns `(consumed, optional_follow_up_dns_slot)`.
     pub fn on_udp_rx(&mut self, now: u64, src: IpAddr, src_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) -> (bool, Option<usize>) {
         if src_port == dns::PORT {
             let matched = self.queries.iter().position(|q_opt| {
@@ -1124,8 +1081,6 @@ impl UdpDns {
         (self.deliver_to_socket(src, src_port, dst, dst_port, data), None)
     }
 
-    /// Deliver an incoming TCP segment to an active DNS-over-TCP (port 53) fallback
-    /// connection. Returns `(consumed, optional_follow_up_dns_slot)`.
     pub fn on_dns_tcp_segment(&mut self, now: u64, local: IpAddr, remote: IpAddr, seg: &Segment<'_>) -> (bool, Option<usize>) {
         let Some(dt) = self.dns_tcp.as_mut() else {
             return (false, None);
@@ -1168,7 +1123,6 @@ impl UdpDns {
         (true, None)
     }
 
-    /// Drive DNS-over-TCP (port 53) fallback for any pending query marked `need_tcp`.
     pub fn pump_dns_tcp(&mut self, now: u64, local_v4: Option<Ipv4>, local_v6: Option<Ipv6>, out: &mut impl Out) {
         if self.dns_tcp.is_none() {
             let need = self.queries.iter().enumerate().find_map(|(slot, q_opt)| {

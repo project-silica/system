@@ -1,22 +1,11 @@
-//! Ethernet II frames: destination, source, EtherType, payload. The frame
-//! check sequence is the device's; frames here start at the destination
-//! address and end at the payload's last byte (padding included).
-
 use crate::{Mac, Malformed, be16};
 
-/// Bytes of header before the payload.
 pub const HEADER: usize = 14;
-/// The shortest frame on the wire without its check sequence: shorter ones
-/// are padded with zeros by the sender.
 pub const MIN_FRAME: usize = 60;
-/// IPv4.
 pub const IPV4: u16 = 0x0800;
-/// ARP.
 pub const ARP: u16 = 0x0806;
-/// IPv6.
 pub const IPV6: u16 = 0x86DD;
 
-/// A frame's header and payload, borrowed from the frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame<'a> {
     pub dst: Mac,
@@ -25,9 +14,6 @@ pub struct Frame<'a> {
     pub payload: &'a [u8],
 }
 
-/// Read a frame. A tagged frame (802.1Q) or an 802.3 length field instead
-/// of an EtherType is reported as it is: the caller drops what it does not
-/// speak.
 pub fn parse(frame: &[u8]) -> Result<Frame<'_>, Malformed> {
     if frame.len() < HEADER {
         return Err(Malformed::Truncated);
@@ -40,7 +26,6 @@ pub fn parse(frame: &[u8]) -> Result<Frame<'_>, Malformed> {
     Ok(Frame { dst: mac(0), src: mac(6), ethertype: be16(frame, 12), payload: &frame[HEADER..] })
 }
 
-/// Write a header into `out` and return the payload's place after it.
 pub fn header(out: &mut [u8], dst: Mac, src: Mac, ethertype: u16) -> Option<&mut [u8]> {
     if out.len() < HEADER {
         return None;
@@ -51,9 +36,6 @@ pub fn header(out: &mut [u8], dst: Mac, src: Mac, ethertype: u16) -> Option<&mut
     Some(&mut out[HEADER..])
 }
 
-/// The length to send for a frame of `len` bytes: at least [`MIN_FRAME`],
-/// the bytes after the frame's end zeroed in `out` by the caller's buffer
-/// (`pad` does it).
 pub fn pad(out: &mut [u8], len: usize) -> usize {
     let to = len.max(MIN_FRAME).min(out.len());
     if to > len {

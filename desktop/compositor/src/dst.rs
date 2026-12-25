@@ -1,11 +1,3 @@
-//! Seeded deterministic simulation testing (DST) model harness for [`CompositorCore`].
-//!
-//! Shared between host `cargo test` (`dst_compositor_sequence_invariants`) and the
-//! `compositor_sequence` libFuzzer target. Drives randomized sequences of window creation,
-//! panels, popups, configure/ack/attach/present, regions, pushed a11y, tiling, resize,
-//! pointer/keyboard input, lock/unlock, theme/accent, output resize, and sudden client death,
-//! asserting every structural and liveness invariant after every single step.
-
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,7 +13,6 @@ use crate::layout::OutputGeometry;
 use crate::window::MaterialRegionSpec;
 use crate::{CompositorCore, hid};
 
-/// Deterministic SplitMix64 PRNG for reproducible host DST runs.
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
 
@@ -43,7 +34,6 @@ impl Rng {
     }
 }
 
-/// One deterministic transition step driven into [`CompositorCore`].
 #[derive(Clone, Copy, Debug)]
 pub enum DstOp {
     CreateWindow { role_idx: u8, app_idx: u8, w: u16, h: u16, min_w: u16, min_h: u16 },
@@ -68,7 +58,6 @@ pub enum DstOp {
 }
 
 impl DstOp {
-    /// Generate a random [`DstOp`] from `rng` (weighted toward realistic multi-window workflows).
     pub fn random(rng: &mut Rng) -> Self {
         match rng.range(38) {
             0 | 1 => Self::CreateWindow {
@@ -131,11 +120,9 @@ impl DstOp {
     }
 }
 
-/// Assert every structural, grab, focus, buffer, popup, and lifecycle invariant of [`CompositorCore`].
 pub fn assert_invariants(core: &CompositorCore) {
     let windows = core.windows();
 
-    // 1. Every live window has consistent phase/visibility and is never Dead.
     for w in windows {
         assert!(!w.phase.is_dead(), "dead window {} remained in active window list", w.id);
         assert_eq!(
@@ -152,7 +139,6 @@ pub fn assert_invariants(core: &CompositorCore) {
         }
     }
 
-    // 2. Focus is unique and always on a valid, non-minimized window (Login only when locked).
     let focused: Vec<_> = windows.iter().filter(|w| w.focused).collect();
     assert!(focused.len() <= 1, "multiple focused windows: {:?}", focused.iter().map(|w| w.id).collect::<Vec<_>>());
     if let Some(fw) = focused.first() {
@@ -161,7 +147,6 @@ pub fn assert_invariants(core: &CompositorCore) {
         assert_eq!(login, core.is_locked(), "window {} (login: {login}) holds focus, locked: {}", fw.id, core.is_locked());
     }
 
-    // 3. No grab names a removed/missing window; popup grab entries are live Popups.
     match core.active_grab() {
         Grab::None => {}
         Grab::Move { window_id, .. } | Grab::Resize { window_id, .. } | Grab::Implicit { window_id, .. } => {
@@ -181,7 +166,6 @@ pub fn assert_invariants(core: &CompositorCore) {
         }
     }
 
-    // 4. Popups always have an existing parent and never survive lock.
     for w in windows {
         if w.role == SurfaceRole::Popup {
             assert!(!core.is_locked(), "popup {} survived lock screen", w.id);
@@ -190,13 +174,11 @@ pub fn assert_invariants(core: &CompositorCore) {
         }
     }
 
-    // 5. Hover target always names an existing window if set.
     if let Some(hid_id) = core.hovered_window_id() {
         assert!(windows.iter().any(|w| w.id == hid_id), "hovered_surface names missing window {hid_id}");
     }
 }
 
-/// Execute one [`DstOp`] on `core` using a bounded host framebuffer `fb`, then check all invariants.
 pub fn step(core: &mut CompositorCore, fb: &mut Vec<u32>, op: DstOp, step_idx: u64) {
     let apps = ["terminal", "files", "settings", "text", "browser"];
     let pick_id = |core: &CompositorCore, pick: u8| -> Option<u32> {
@@ -363,7 +345,6 @@ pub fn step(core: &mut CompositorCore, fb: &mut Vec<u32>, op: DstOp, step_idx: u
                     true
                 });
                 let _ = core.take_frame_done_windows();
-                // After Compose + take_frame_done_windows, zero windows may still have pending frame_done.
                 for w in core.windows() {
                     assert!(
                         !w.pending_frame_done,
@@ -379,7 +360,6 @@ pub fn step(core: &mut CompositorCore, fb: &mut Vec<u32>, op: DstOp, step_idx: u
     assert_invariants(core);
 }
 
-/// Run a complete seeded DST sequence of `steps` random operations over a fresh [`CompositorCore`].
 pub fn run_seeded_sequence(seed: u64, steps: usize) {
     let mut rng = Rng::new(seed);
     let mut core = CompositorCore::new();
@@ -398,6 +378,5 @@ pub fn run_seeded_sequence(seed: u64, steps: usize) {
         let op = DstOp::random(&mut rng);
         step(&mut core, &mut fb, op, i as u64);
     }
-    // Always finish with a Compose pass so any pending frame_done is verified delivered.
     step(&mut core, &mut fb, DstOp::Compose, steps as u64);
 }

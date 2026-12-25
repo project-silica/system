@@ -57,7 +57,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // Also fuzz direct sub-parsers without waiting for IPv6 checksum mutation.
     let src = Ipv6::link_local_from_mac(Mac([0x52, 0x55, 0, 0, 0, 1]));
     let dst = state.link_local;
     let _ = icmpv6::parse(data, src, dst);

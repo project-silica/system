@@ -93,7 +93,6 @@ impl Shell {
                 let mut src = File::from(Channel::owned(file));
                 let stat = src.stat().map_err(|_| READ_FAILED)?.stat;
                 if cmd == "cat" {
-                    // Bound the work and scrollback of a single interactive read.
                     if stat.size > 64 * 1024 {
                         return Err("Use open for files over 64 KiB");
                     }

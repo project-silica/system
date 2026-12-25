@@ -1,44 +1,3 @@
-//! The NVMe controller driver: one namespace of an NVMe controller (PCI
-//! class 01.08.02) as a `silica.block.Device`.
-//!
-//! Written against the NVM Express Base Specification 2.0 (sections 3.1
-//! registers, 3.5 controller initialization, 4.1 queues, 4.3 PRPs, 5 admin
-//! commands) and the NVM Command Set Specification 1.0 (I/O commands,
-//! Identify Namespace). One admin queue pair and one I/O queue pair, PRPs
-//! for data. MSI-X entry 0 is the admin queue's and entry 1 the I/O
-//! queue's; a controller with one vector (or a driver granted one line)
-//! has both queues interrupt on entry 0, and every interrupt is then looked
-//! at as the I/O queue's.
-//!
-//! Namespaces: every active one is identified (the first 1024 the
-//! controller lists), the first this driver can serve is served, and each
-//! of the others is reported with why it is not: one whose format carries
-//! metadata or a block size outside 512 bytes to 64 KiB, and every one after
-//! the served one, since the device manager names one disk per controller.
-//! Blocks of 512 bytes to 64 KiB are served alike: a 4 KiB block that starts
-//! part-way into a page of the client's memory spans two pages, and the PRPs
-//! say so. A controller with no namespace this driver can serve is left
-//! alone (the driver ends with status 0, which is not a failure).
-//!
-//! The device is not trusted: every completion's phase, queue, submission
-//! queue head and command identifier is checked against what the driver
-//! submitted before anything is done with it, and so is the namespace list.
-//! A controller that answers nonsense, reports fatal status or stops
-//! answering ends the driver with a failure; the device manager then starts
-//! it again, which resets the controller, and the block client sends its
-//! requests again.
-//!
-//! Not handled yet: serving more than one namespace (each would be a disk
-//! of its own: the device manager's identities and endpoints are one per
-//! PCI function today), namespaces with metadata or protection information,
-//! more than one I/O queue, namespaces attached or detached while the driver
-//! runs (they are seen when it is next started).
-//!
-//! Asked to end as the machine turns off, the block service flushes the
-//! controller's cache and the driver shuts it down in order (`CC.SHN`,
-//! waiting for `CSTS.SHST` as long as the controller's RTD3E says), so it
-//! records no unsafe shutdown.
-
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -67,7 +26,6 @@ use nvme::{
 
 silica_rt::main!(main);
 
-// Controller registers (base specification, section 3.1.4).
 const CAP: usize = 0x00;
 const VS: usize = 0x08;
 const CC: usize = 0x14;
@@ -78,12 +36,9 @@ const ACQ: usize = 0x30;
 const DOORBELLS: usize = 0x1000;
 
 const CC_EN: u32 = 1;
-/// I/O submission entries of 64 bytes (2^6), completion entries of 16 (2^4);
-/// NVM command set, 4 KiB pages, round robin: all zero.
 const CC_ENTRY_SIZES: u32 = (6 << 16) | (4 << 20);
 const CSTS_RDY: u32 = 1;
 const CSTS_CFS: u32 = 2;
-/// How long a controller that gives no RTD3E may take to shut down.
 const SHUTDOWN_NS: u64 = 5_000_000_000;
 
 const ADMIN_CREATE_SQ: u32 = 0x01;
@@ -96,20 +51,12 @@ const IO_WRITE: u32 = 0x01;
 const IO_READ: u32 = 0x02;
 
 const ADMIN_ENTRIES: u16 = 32;
-/// How long an admin command may take (the specification gives none).
 const ADMIN_TIMEOUT_NS: u64 = 5_000_000_000;
-/// How often a register is read while waiting for the controller.
 const POLL_NS: u64 = 50_000;
-/// The longest between two looks at the admin queue while a command is in
-/// progress (the interval doubles from `POLL_NS` up to this).
 const ADMIN_POLL_MAX_NS: u64 = 10_000_000;
 
-// The bits of the driver's notification: interrupt n signals 2 << n.
 const ADMIN_BIT: u64 = 2;
 const IO_BIT: u64 = 4;
-/// How long the controller may take over an I/O command before the driver
-/// gives up on it (Linux's default too): it ends, and the device manager
-/// starts it again, which resets the controller.
 const IO_TIMEOUT_NS: u64 = 30_000_000_000;
 
 fn main(info: &'static silica_rt::ProcessInfo) -> i64 {
@@ -126,13 +73,10 @@ fn now() -> u64 {
     silica_rt::clock().now()
 }
 
-/// The smallest power of two (at least a page) holding `bytes`, in bits.
 fn bits_for(bytes: usize) -> u8 {
     bytes.next_power_of_two().trailing_zeros().max(12) as u8
 }
 
-/// A 64-bit register as two 32-bit accesses, low half first: what every
-/// controller accepts.
 fn read64(regs: &Mmio, at: usize) -> u64 {
     regs.read32(at) as u64 | (regs.read32(at + 4) as u64) << 32
 }
@@ -142,12 +86,8 @@ fn write64(regs: &Mmio, at: usize, value: u64) {
     regs.write32(at + 4, (value >> 32) as u32);
 }
 
-/// Queue pair `id` of `entries` entries in new DMA memory, with its
-/// doorbells, and the device addresses of its submission and completion
-/// queues.
 fn queue(dma: &Dma, regs: &Mmio, stride: usize, id: u16, entries: u16) -> Result<(Queue, (DmaMemory, DmaMemory), u64, u64), DeviceError> {
     let bell = |n: usize| regs.part(DOORBELLS + n * stride, 4).ok_or(DeviceError::Missing("a doorbell inside BAR 0"));
-    // The device only reads its submissions; only completions are its to write.
     let sq = dma.memory(bits_for(entries as usize * 64), false)?;
     let cq = dma.memory(bits_for(entries as usize * 16), true)?;
     let q = Queue::over(id, entries, sq.shared(), cq.shared(), bell(2 * id as usize)?, bell(2 * id as usize + 1)?)
@@ -156,20 +96,13 @@ fn queue(dma: &Dma, regs: &Mmio, stride: usize, id: u16, entries: u16) -> Result
     Ok((q, (sq, cq), sq_at, cq_at))
 }
 
-/// The controller during bring-up, when the driver waits for one thing at a time.
 struct Controller {
     regs: Mmio,
-    /// CAP.TO: the longest CSTS.RDY may take to follow CC.EN.
     ready_ns: u64,
-    /// The driver's notification, where the admin queue's interrupt arrives.
     listen: Cap,
     admin: Queue,
     admin_mem: (DmaMemory, DmaMemory),
     cid: u16,
-    /// Every bit its admin waits took from that notification: it is the
-    /// driver's one notification, so they took its parent's
-    /// `silica_rt::END` and its clients' wake-ups too (`main` gives them
-    /// back before it serves).
     taken: u64,
 }
 
@@ -181,7 +114,6 @@ impl Controller {
         }
     }
 
-    /// Wait for CSTS.RDY to read `ready`, as long as CAP.TO allows.
     fn wait_ready(&self, ready: bool) -> Result<(), DeviceError> {
         silica_driver::settle(self.ready_ns, if ready { "CSTS.RDY to set" } else { "CSTS.RDY to clear" }, || {
             let status = self.status()?;
@@ -192,33 +124,20 @@ impl Controller {
         })
     }
 
-    /// Run one admin command to completion: its completion's first word.
     fn admin(&mut self, mut command: [u32; 16], what: &'static str) -> Result<u32, DeviceError> {
         self.cid = (self.cid + 1) & 0x7FFF;
         command[0] |= (self.cid as u32) << 16;
-        // An injected fault (`inject`): this command's interrupt is lost.
         #[cfg(feature = "harness")]
         let lose_interrupt = inject::planned() == Some(Fault::AdminMissed) && inject::due() == Some(Fault::AdminMissed);
         self.admin.push(&command);
         self.admin.ring();
         let start = now();
         let deadline = start + ADMIN_TIMEOUT_NS;
-        // The interrupt normally ends the wait; the queue is looked at
-        // again after a poll interval that doubles from POLL_NS, so a lost
-        // interrupt costs milliseconds, not the whole timeout, and a
-        // controller that has died is seen as soon (CSTS).
         let mut poll = POLL_NS;
-        // A lost interrupt is lost from the moment the command is rung,
-        // whether the completion comes before the first look or after: the
-        // fault is committed here, not when (or if) the interrupt arrives.
         #[cfg(feature = "harness")]
         let lost = lose_interrupt && inject::pending(Fault::AdminMissed);
         #[cfg(not(feature = "harness"))]
         let lost = false;
-        // An injected fault: the controller answers this, its first admin
-        // command, 3 s late. The driver waits as it does for any answer,
-        // and whatever it is told meanwhile (its parent's END: the machine
-        // turned off as it comes up) arrives during this wait.
         #[cfg(feature = "harness")]
         if inject::planned() == Some(Fault::SlowStart) && inject::due() == Some(Fault::SlowStart) && inject::pending(Fault::SlowStart) {
             let late = now() + 3_000_000_000;
@@ -255,7 +174,6 @@ impl Controller {
                 return Err(DeviceError::Timeout(what));
             }
             let until = (t + poll).min(deadline);
-            // Lost: the driver does not know it came, and waits on.
             woken = match sys::recv(self.listen, Wait::Until(until)) {
                 Ok(m) => {
                     self.taken |= m.badge;
@@ -288,20 +206,13 @@ impl Controller {
     }
 }
 
-/// Namespace `nsid` as Identify Namespace describes it: `Ok(Err(why))` for
-/// one this driver cannot serve, `Err` for a controller that cannot be
-/// relied on.
 fn namespace(ctl: &mut Controller, buffer: &DmaMemory, nsid: u32) -> Result<Result<Namespace, &'static str>, DeviceError> {
     ctl.identify(buffer, 0, nsid, "Identify Namespace")?;
     nvme::namespace(&buffer.shared(), nsid)
 }
 
-/// The controller's active namespaces, in increasing order (at most
-/// [`MAX_NAMESPACES`]). `namespaces` is Identify Controller's NN.
 fn active_namespaces(ctl: &mut Controller, buffer: &DmaMemory, version: u32, namespaces: u32) -> Result<Vec<u32>, DeviceError> {
     if version < 0x0001_0100 {
-        // No list before NVMe 1.1: every identifier up to NN, the inactive
-        // ones told apart by Identify Namespace.
         return Ok((1..=namespaces.min(MAX_NAMESPACES as u32)).collect());
     }
     match ctl.identify(buffer, 2, 0, "Identify Active Namespace List") {
@@ -311,8 +222,6 @@ fn active_namespaces(ctl: &mut Controller, buffer: &DmaMemory, version: u32, nam
     }
 }
 
-/// Multi-frame PRP list pool backed by small 16 KiB (order-14) or 4 KiB
-/// (order-12) DMA frames, indexed in O(1) without hot-path allocations.
 struct PrpPool {
     frames: Vec<DmaMemory>,
     mems: Vec<Mmio>,
@@ -320,11 +229,6 @@ struct PrpPool {
     slots: u16,
 }
 
-/// Allocate a multi-frame PRP list pool trying larger DMA frame orders first
-/// (`256 KiB -> 128 KiB -> 64 KiB -> 16 KiB -> 4 KiB`) to minimize kernel
-/// Frame objects and VT-d IOTLB flushes on hot-unplug, while gracefully
-/// falling back and scaling `slots` down to at least `min_slots` under tight
-/// or fragmented memory.
 fn alloc_prp_pool(dma: &Dma, desired_slots: u16, min_slots: u16) -> Result<PrpPool, DeviceError> {
     let try_order = |frame_bits: u8, lists_per_frame: usize| -> Result<Option<PrpPool>, DeviceError> {
         let needed = prp_frames_needed(desired_slots, lists_per_frame);
@@ -364,46 +268,29 @@ fn alloc_prp_pool(dma: &Dma, desired_slots: u16, min_slots: u16) -> Result<PrpPo
         {
             return Ok(pool);
         }
-        // Drop partial larger-order pool before trying smaller frames so its
-        // memory is immediately reclaimed for the fallback order.
     }
     Err(DeviceError::Kernel(sys::Error::NoMemory))
 }
 
-/// The driver's part of the block service: the I/O queue pair.
 struct Disk {
     dma: Dma,
     info: Info,
     regs: Mmio,
     nsid: u32,
-    /// Active namespace IDs served by this controller (first is the default).
     ns_ids: Vec<u32>,
-    /// Per-namespace geometry `(nsid, block_bits, Info)`.
     ns_list: Vec<(u32, u32, Info)>,
     io: Queue,
-    /// Multi-frame PRP list pool (16 KiB or 4 KiB DMA frames), read by the device.
     prp_frames: Vec<DmaMemory>,
     prp_mems: Vec<Mmio>,
     prp_lists_per_frame: usize,
-    /// The request each command identifier carries, while the device has
-    /// it, and when it was started.
     tickets: Vec<Option<(Ticket, u64)>>,
-    /// The oldest of them, found without a walk.
     oldest: Oldest,
     free: Vec<u16>,
-    /// Commands pushed since the doorbell was last rung.
     unrung: bool,
-    /// Cached monotonic timestamp for the current submission batch (reset in `kick`).
     batch_now: u64,
-    /// The bit the I/O queue's interrupt signals: `IO_BIT`, or `ADMIN_BIT`
-    /// when both queues share a vector (which interrupt an injected
-    /// `missed` loses).
     #[cfg(feature = "harness")]
     io_bit: u64,
-    /// How long the controller may take to shut down (Identify Controller's
-    /// RTD3E, nanoseconds), or a few seconds when it gives none.
     shutdown_ns: u64,
-    // Kept alive for as long as the controller may use them.
     _admin: Queue,
     _admin_mem: (DmaMemory, DmaMemory),
     _io_mem: (DmaMemory, DmaMemory),
@@ -411,8 +298,6 @@ struct Disk {
 }
 
 impl Disk {
-    /// The PRP entries of `blocks` blocks at device address `address`, the
-    /// list (if one is needed) written in command `cid`'s place.
     fn prps(&self, cid: u16, address: u64, blocks: u32, max_blocks: u32, block_bits: u32) -> Option<(u64, u64)> {
         match plan_prps(address, blocks, max_blocks, block_bits, PRP_LIST_BYTES)? {
             PrpPlan::Single { prp1 } => Some((prp1, 0)),
@@ -432,9 +317,6 @@ impl Disk {
     }
 }
 
-/// The controller cannot be relied on: end, so that the device manager
-/// resets it by starting the driver again and the client sends again what
-/// was in progress.
 fn give_up(why: DeviceError) -> ! {
     println!("nvme: giving up on the controller: {:?}", why);
     silica_rt::exit(2)
@@ -509,8 +391,6 @@ impl BlockDevice for Disk {
         self.tickets[cid as usize] = Some((ticket, at));
         let tickets = &self.tickets;
         self.oldest.started(cid as u32, at, tickets.len(), |s, t| tickets[s as usize].is_some_and(|(_, x)| x == t));
-        // An injected fault (`silica_driver::inject`): the controller never
-        // sees this command.
         #[cfg(feature = "harness")]
         if inject::due() == Some(Fault::Stuck) && inject::pending(Fault::Stuck) {
             return Ok(());
@@ -522,7 +402,6 @@ impl BlockDevice for Disk {
 
     fn kick(&mut self) {
         self.batch_now = 0;
-        // An injected fault: the controller resets itself instead.
         #[cfg(feature = "harness")]
         if inject::pending(Fault::Reset) {
             self.regs.write32(CC, self.regs.read32(CC) & !CC_EN);
@@ -536,8 +415,6 @@ impl BlockDevice for Disk {
     }
 
     fn signals(&mut self, bits: u64, done: &mut Completions<'_>) {
-        // An injected fault: this interrupt never came (what it brought
-        // waits for the next look).
         #[cfg(feature = "harness")]
         if bits & self.io_bit != 0 && inject::pending(Fault::Missed) {
             return;
@@ -551,7 +428,6 @@ impl BlockDevice for Disk {
             };
             taken += 1;
             let cid = c.cid;
-            // An injected fault: the controller wrote nonsense in it.
             #[cfg(feature = "harness")]
             let cid = if inject::pending(Fault::Garbage) { u16::MAX } else { cid };
             let Some((ticket, _)) = self.tickets.get_mut(cid as usize).and_then(Option::take) else {
@@ -563,7 +439,6 @@ impl BlockDevice for Disk {
         if taken > 0 {
             self.io.release();
         } else if bits & (ADMIN_BIT | IO_BIT) != 0 {
-            // An interrupt with nothing to show for it: is the controller still well?
             match self.regs.read32(CSTS) {
                 u32::MAX => give_up(DeviceError::Protocol("the registers read as all ones: the controller is gone")),
                 s if s & CSTS_CFS != 0 => give_up(DeviceError::Protocol("the controller reports fatal status")),
@@ -579,7 +454,6 @@ impl BlockDevice for Disk {
     }
 
     fn timeout(&mut self, done: &mut Completions<'_>) {
-        // What finished without an interrupt first, then the verdict.
         self.signals(0, done);
         if self.deadline().is_some_and(|d| d <= now()) {
             give_up(DeviceError::Timeout("an I/O command the controller never completed"));
@@ -587,10 +461,6 @@ impl BlockDevice for Disk {
     }
 
     fn shutdown(&mut self) {
-        // A normal shutdown (NVMe base specification 2.0, 3.6.2): CC.SHN
-        // 01b, then CSTS.SHST reads 10b once the controller has made what
-        // it holds durable. A controller turned off without it records an
-        // unsafe shutdown and may lose what its cache held.
         let cc = self.regs.read32(CC);
         if cc == u32::MAX {
             println!("nvme: controller gone during shutdown; skipping shutdown wait");
@@ -636,13 +506,10 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         let io = if msix.vectors >= 2 && lines >= 2 { Some(Interrupt::bind_to(&device, 1, signals.sender(IO_BIT)?)?) } else { None };
         (Some(admin), io)
     } else if cfg.msi().is_some() {
-        // Single-vector PCI MSI is already bound by `devmgr` to `slots::EVENTS`
-        // on `pci::MSI_SIGNAL` (which equals `ADMIN_BIT`).
         (None, None)
     } else {
         return Err(DeviceError::Missing("MSI-X or MSI"));
     };
-    // Injected interrupts arrive as the I/O queue's would.
     #[cfg(feature = "harness")]
     let io_bit = if io_irq.is_some() { IO_BIT } else { ADMIN_BIT };
     #[cfg(feature = "harness")]
@@ -673,10 +540,8 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         taken: 0,
     };
 
-    // Reset: a driver started again finds the controller as the last one left it.
     let cc = regs.read32(CC);
     if cc & CC_EN != 0 {
-        // Let an enable in progress finish first; a controller in fatal state never will.
         let _ = ctl.wait_ready(true);
         regs.write32(CC, cc & !CC_EN);
         if rdy_settle && let Some(bits) = signals.wait(Some(silica_rt::clock().now().saturating_add(RDY_SETTLE_DELAY_NS))) {
@@ -716,7 +581,6 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         };
     }
 
-    // All active namespaces this driver can serve; the first is the default.
     let max_bytes = max_transfer_bytes(mdts, MAX_TRANSFER);
     let mut ns_ids: Vec<u32> = Vec::new();
     let mut ns_list: Vec<(u32, u32, Info)> = Vec::new();
@@ -732,28 +596,23 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
                 ns_ids.push(ns.id);
                 ns_list.push((ns.id, ns.block_bits, info_ns));
             }
-            // Before NVMe 1.1 the identifiers tried include inactive ones.
             Err(why) if version < 0x0001_0100 && why == NO_BLOCKS => {}
             Err(why) => println!("nvme: namespace {nsid}: not served: {why}"),
         }
     }
     drop(buffer);
     let Some(&(default_nsid, _, ref default_info)) = ns_list.first() else {
-        // Nothing here this driver will ever serve: ending well leaves the
-        // controller alone, where a failure would have it started again.
         println!("nvme: no namespace this driver can serve; leaving the controller alone");
         silica_rt::exit(0)
     };
     let info_out = default_info.clone();
 
-    // One I/O queue pair (zero-based counts of submission and completion queues).
     let mut c = [0u32; 16];
     c[0] = ADMIN_SET_FEATURES;
     c[10] = FEATURE_QUEUES;
     ctl.admin(c, "Set Features (Number of Queues)")?;
     let (io, io_mem, sq, cq) = queue(&dma, &regs, stride, 1, io_entries)?;
     let vector = io_irq.is_some() as u32;
-    // Physically contiguous, interrupts on, on `vector`.
     ctl.create_queue(ADMIN_CREATE_CQ, &io, cq, vector << 16 | 3, "Create I/O Completion Queue")?;
     ctl.create_queue(ADMIN_CREATE_SQ, &io, sq, (io.id as u32) << 16 | 1, "Create I/O Submission Queue")?;
 
@@ -807,14 +666,7 @@ fn run(info: &silica_rt::ProcessInfo) -> Result<Infallible, DeviceError> {
         _io_mem: io_mem,
         _interrupts: (admin_irq, io_irq),
     };
-    // What the admin waits took that was not theirs goes back on the
-    // notification, for the loop below to see: the parent's END above all.
-    // Taken and dropped, a machine turned off while this driver was coming
-    // up was never told to the service, which never flushed the cache or
-    // shut the controller down, and was ended where it stood 8 s later
-    // (shutdown_flush on a hosted runner, 2026-11-26).
     let back = ctl.taken & !ADMIN_BIT;
-    // (The capability that signals them lives as long as the driver.)
     if back != 0 {
         let _ = sys::signal(signals.sender(back)?);
     }

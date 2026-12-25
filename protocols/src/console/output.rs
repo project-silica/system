@@ -3,9 +3,7 @@ use core::convert::Infallible;
 use silica_idl_rt::{CallError, Capability, Transport};
 
 impl<T: Transport<C>, C: Capability> terminal::Client<T, C> {
-    /// Write a complete UTF-8 string. On failure, earlier writes may already be visible.
     pub fn write_all(&mut self, mut text: &str) -> Result<(), CallError<Infallible>> {
-        // The write request carries two u32 lengths: the field list and its string.
         const MAX_TEXT: usize = silica_idl_rt::MAX_MESSAGE - silica_idl_rt::HEADER_LEN - 8;
         while !text.is_empty() {
             let (chunk, rest) = text.split_at(text.floor_char_boundary(MAX_TEXT.min(text.len())));

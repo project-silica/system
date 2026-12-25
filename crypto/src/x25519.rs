@@ -1,11 +1,4 @@
-//! X25519 (RFC 7748): Diffie-Hellman on Curve25519.
-//!
-//! Field elements are five 51-bit limbs with 128-bit products; the ladder
-//! swaps by mask. Nothing branches on, or indexes by, a secret.
-
-/// A private key: 32 random bytes (clamped when used).
 pub type Secret = [u8; 32];
-/// A public key, or the result of an exchange.
 pub type Public = [u8; 32];
 
 const MASK: u64 = (1 << 51) - 1;
@@ -21,8 +14,6 @@ impl Fe {
     const ZERO: Fe = Fe([0; 5]);
     const ONE: Fe = Fe([1, 0, 0, 0, 0]);
 
-    /// The low 255 bits of `b`, little-endian (bit 255 is ignored, as the
-    /// RFC requires of a u-coordinate).
     fn from_bytes(b: &[u8; 32]) -> Fe {
         Fe([
             load8(b, 0) & MASK,
@@ -33,10 +24,8 @@ impl Fe {
         ])
     }
 
-    /// The canonical encoding: fully reduced mod p = 2^255 - 19.
     fn to_bytes(self) -> [u8; 32] {
         let mut h = self.carry().carry().0;
-        // q = 1 when h >= p: whether h + 19 reaches 2^255.
         let mut q = (h[0] + 19) >> 51;
         q = (h[1] + q) >> 51;
         q = (h[2] + q) >> 51;
@@ -60,7 +49,6 @@ impl Fe {
         out
     }
 
-    /// Limbs back under 2^51 (the first a little over), value unchanged.
     fn carry(self) -> Fe {
         let mut h = self.0;
         for i in 0..4 {
@@ -77,8 +65,6 @@ impl Fe {
         Fe([a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3], a[4] + b[4]])
     }
 
-    /// `self - b`, adding 2p first so that no limb goes below zero (each of
-    /// `b`'s limbs is under 2^52: every operand here is a carried result).
     fn sub(self, b: Fe) -> Fe {
         let (a, b) = (self.0, b.0);
         Fe([
@@ -91,7 +77,6 @@ impl Fe {
         .carry()
     }
 
-    /// The 128-bit limbs of a product, carried back to 51 bits.
     fn reduce(r: [u128; 5]) -> Fe {
         let m = u128::from(MASK);
         let mut r = r;
@@ -101,7 +86,6 @@ impl Fe {
         r[4] += r[3] >> 51;
         let c = (r[4] >> 51) as u64;
         let mut h = [(r[0] & m) as u64, (r[1] & m) as u64, (r[2] & m) as u64, (r[3] & m) as u64, (r[4] & m) as u64];
-        // Inputs under 2^54 keep c under 2^59.4, so 19c fits.
         h[0] += c * 19;
         h[1] += h[0] >> 51;
         h[0] &= MASK;
@@ -130,10 +114,7 @@ impl Fe {
         Fe::reduce(self.0.map(|x| u128::from(x) * k))
     }
 
-    /// `self^(p-2)`, the inverse (0 for 0). The exponent is public, so
-    /// branching on its bits reveals nothing.
     fn invert(self) -> Fe {
-        // p - 2 = 2^255 - 21: bits 254..5 set, then 01011.
         let mut r = Fe::ONE;
         for bit in (0..255).rev() {
             r = r.square();
@@ -145,7 +126,6 @@ impl Fe {
         r
     }
 
-    /// Swap `a` and `b` when `swap` is 1, by mask.
     fn cswap(swap: u64, a: &mut Fe, b: &mut Fe) {
         let mask = 0u64.wrapping_sub(swap);
         for i in 0..5 {
@@ -156,7 +136,6 @@ impl Fe {
     }
 }
 
-/// The scalar multiplication `k * u` (RFC 7748 section 5).
 pub fn x25519(k: &Secret, u: &Public) -> Public {
     let mut k = *k;
     k[0] &= 248;
@@ -191,20 +170,15 @@ pub fn x25519(k: &Secret, u: &Public) -> Public {
     x2.mul(z2.invert()).to_bytes()
 }
 
-/// The public key of `secret`.
 pub fn public(secret: &Secret) -> Public {
     let mut nine = [0u8; 32];
     nine[0] = 9;
     x25519(secret, &nine)
 }
 
-/// The peer's key was of small order: the exchange gives all zeros, which
-/// no honest peer's key does (RFC 7748 section 6.1). Refused, so that a
-/// peer cannot force a known shared secret.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LowOrder;
 
-/// The shared secret of `secret` and the peer's `public`.
 pub fn exchange(secret: &Secret, public: &Public) -> Result<[u8; 32], LowOrder> {
     let s = x25519(secret, public);
     if crate::equal(&s, &[0; 32]) { Err(LowOrder) } else { Ok(s) }
@@ -221,7 +195,6 @@ mod tests {
 
     #[test]
     fn rfc7748_vectors() {
-        // Section 5.2.
         let k = h32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
         let u = h32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
         assert_eq!(x25519(&k, &u), h32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"));
@@ -247,7 +220,6 @@ mod tests {
 
     #[test]
     fn rfc7748_exchange() {
-        // Section 6.1.
         let a = h32("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
         let b = h32("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
         assert_eq!(public(&a), h32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
@@ -260,7 +232,6 @@ mod tests {
     #[test]
     fn small_order_points_are_refused() {
         let a = [7u8; 32];
-        // 0, 1, and a point of order 8.
         for u in ["00", "01", "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"] {
             let mut p = [0u8; 32];
             let b = hex(u);
@@ -272,7 +243,6 @@ mod tests {
 
     #[test]
     fn non_canonical_u_reduces() {
-        // p + 9 encodes the same point as 9 (bit 255 ignored, then reduced).
         let k = [0x11u8; 32];
         let mut pu = h32("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f");
         pu[0] = pu[0].wrapping_add(9);

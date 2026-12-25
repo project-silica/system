@@ -1,18 +1,3 @@
-//! Virtio 1.2 §5.7 2D GPU driver (`pci 1af4:1050`).
-//!
-//! Provides `silica.display.Device` v4 with multi-output (`max_outputs=2+`)
-//! scanout discovery, zero-copy IOMMU client frame backing, dirty-rectangle host
-//! transfer/flush, pipelined async `done` notifications, and a 64x64 hardware
-//! cursor plane.
-//!
-//! Memory isolation:
-//! - DMA is confined via `silica_driver::dma::Dma` (IOMMU) whenever the platform
-//!   supports it (`VIRTIO_F_ACCESS_PLATFORM` required by `Transport::negotiate`).
-//! - Client pixel frames are mapped read-only directly into the IOMMU via
-//!   `Dma::share(frame, bits, false)` (zero CPU pixel copies), falling back to a
-//!   driver-owned `BackingBuffer` + `silica_rt::mem::Lent` only when direct
-//!   attachment or stride layout is incompatible.
-//! - Each output enforces single-holder ownership (`Error::InUse`).
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -63,25 +48,17 @@ use virtio_gpu::{
 
 silica_rt::main!(main);
 
-/// Signal bit for `controlq` (queue 0) MSI-X interrupt.
 const CONTROL_IRQ: u64 = 1 << 1;
-/// Signal bit for `cursorq` (queue 1) MSI-X interrupt (when dedicated).
 const CURSOR_IRQ: u64 = 1 << 2;
-/// Signal bit for device configuration MSI-X interrupt (when dedicated).
 const CONFIG_IRQ: u64 = 1 << 3;
-/// Signal bit for kernel `CapNotice` revoking a delegated `silica.gpu.Device` grant.
 const SIG_GPU_GRANT_REVOKED: u64 = 1 << 4;
 
-/// Badge tags routing `silica.gpu.*` protocols alongside `silica.display.Device` on `SERVICE`.
 const BADGE_TAG_SHIFT: u32 = 56;
 const BADGE_TAG_GPU_DEV: u64 = 1;
 const BADGE_TAG_GPU_CTX: u64 = 2;
 const BADGE_TAG_GPU_BUF: u64 = 3;
 const BADGE_TAG_GPU_FENCE: u64 = 4;
-/// On a buffer's capability: it is one that was exported, to use the buffer
-/// and not to do with it what its owner may.
 const BADGE_BUF_EXPORTED: u64 = 1 << 55;
-/// What of the badge names the object: a number no other object ever has.
 const BADGE_OBJECT: u64 = BADGE_BUF_EXPORTED - 1;
 
 const fn badge(tag: u64, object: u64) -> u64 {
@@ -116,21 +93,18 @@ fn watch_gpu_cap(watched: Cap, listen: Cap) -> Option<Handle> {
     Some(notice)
 }
 
-/// Guest backing Frame + IOMMU mapping kept alive while a 3D/blob resource exists.
 struct ResBacking3d {
     res_id: u32,
     frame: Handle,
     shared: Shared,
 }
 
-/// Active `CapNotice` watch for one delegated `silica.gpu.Device` client.
 struct GpuWatch {
     delegation_id: u32,
     watch_cap: Handle,
     _notice: Handle,
 }
 
-/// In-flight async fenced `CMD_SUBMIT_3D` descriptor tracked on `controlq`.
 struct PendingSubmit3d {
     token: u64,
     delegation_id: u32,
@@ -143,31 +117,22 @@ struct PendingSubmit3d {
     cmd_shared: Option<(Handle, Shared)>,
 }
 
-/// Client `Notification` registered to fire when fence `seq` completes on hardware.
 struct FenceNotify {
     seq: u64,
     notify: Handle,
 }
 
-/// Desired virtqueue sizes (power of two; clamped to device offered size).
 const CONTROL_QUEUE_SIZE: u16 = 64;
 const CURSOR_QUEUE_SIZE: u16 = 32;
-/// Fenced submissions in `controlq` at a time, of three descriptors each: of
-/// one client, and of all.
 const MAX_FENCED_PER_CLIENT: usize = 4;
 const MAX_FENCED_SUBMITS: usize = 12;
 
-/// Normal command timeout (5 s; shortened to `ARMED_TIMEOUT_NS` when a harness fault is armed).
 const CMD_TIMEOUT_NS: u64 = 5_000_000_000;
-/// Short timeout used during best-effort `END` shutdown teardown.
 const SHUTDOWN_TIMEOUT_NS: u64 = 250_000_000;
 
-/// Base Virtio-GPU 2D resource IDs (non-zero per Virtio 1.2 §5.7.6.7).
 const SCANOUT_RES_BASE: u32 = 1;
 const CURSOR_RES_BASE: u32 = 100;
 
-/// Driver-owned DMA backing storage used ONLY as a fallback when a client frame
-/// cannot be zero-copy attached directly through the IOMMU.
 struct BackingBuffer {
     chunks: Vec<DmaMemory>,
     lens: Vec<usize>,
@@ -176,8 +141,6 @@ struct BackingBuffer {
 impl BackingBuffer {
     fn alloc(dma: &Dma, total_bytes: usize) -> Result<Self, DeviceError> {
         let need = (total_bytes.max(4096) + 4095) & !4095;
-        // Fast path: allocate a single contiguous DmaMemory when power-of-two rounding
-        // wastes at most 2 MiB (covers 1024x768, 1280x800, 1920x1080 in 1 DMA entry).
         if let Some(bits) = frame_bits_for(need)
             && bits <= 25
             && ((1usize << bits) - need) <= (2 << 20)
@@ -192,11 +155,10 @@ impl BackingBuffer {
             return Ok(Self { chunks, lens });
         }
 
-        // Fallback: greedy power-of-two decomposition (fits in the dedicated admin buffer).
         let mut chunks = Vec::new();
         let mut lens = Vec::new();
         let mut remaining = need;
-        let mut max_bits: u8 = 23; // 8 MiB ceiling per scatter-gather chunk
+        let mut max_bits: u8 = 23;
         while remaining > 0 {
             if chunks.len() >= ADMIN_MAX_BACKING_ENTRIES {
                 return Err(DeviceError::Kernel(sys::Error::NoMemory));
@@ -244,7 +206,6 @@ impl BackingBuffer {
     }
 }
 
-/// Per-output lazy 64x64 hardware cursor state.
 struct CursorState {
     resource_id: u32,
     backing: DmaMemory,
@@ -253,38 +214,25 @@ struct CursorState {
     hot_y: u32,
 }
 
-/// Backing storage currently attached to a scanout's 2D host resource.
 enum OutputBacking {
-    /// No backing attached to the host resource.
     None,
-    /// Zero-copy: client frame mapped read-only directly into the IOMMU via `Dma::share`.
-    /// Must stay mapped until `RESOURCE_DETACH_BACKING` completes on the GPU.
     ZeroCopy { shared: Shared, attached_len: usize },
-    /// Fallback: driver-owned DMA backing buffer + read-only `mem::Lent` client mapping.
     Copied { backing: BackingBuffer, lent: mem::Lent },
 }
 
-/// Runtime state for one connected Virtio-GPU scanout / output.
 struct OutputState {
     desc: OutputDesc,
     resource_id: u32,
-    /// Whether `desc.scanout_id` is currently bound to a resource via `SET_SCANOUT`.
     scanout_bound: bool,
-    /// Resource ID currently bound to `desc.scanout_id` (either `resource_id` for
-    /// compositor scanout or an imported GPU `res_id` during direct scanout).
     active_scanout_res: u32,
     backing: OutputBacking,
-    /// Client's attached frame capability and size in bits.
     attached: Option<(Handle, u8)>,
-    /// Byte length of the attached client frame (`1usize << bits`), or 0 when detached.
     frame_bytes: usize,
-    /// Badge of the client that attached `attached`.
     attacher: u64,
     cursor: Option<CursorState>,
 }
 
 impl OutputState {
-    /// Returns true if a client frame is currently attached and still live.
     fn is_attached_live(&self) -> bool {
         self.attached.as_ref().is_some_and(|(f, _)| matches!(sys::inspect_slot(slots::SPACE, f.cap().0), Ok(Some(_))))
     }
@@ -296,7 +244,6 @@ struct Gpu {
     controlq: Queue,
     cursorq: Queue,
     signals: Signals,
-    /// Self-sender for `silica_rt::END`: returned via `take_wake` if `END` arrives mid-RPC.
     end_wake: Cap,
     end_requested: bool,
     _control_irq: Interrupt,
@@ -307,19 +254,13 @@ struct Gpu {
     display_pending: bool,
     num_scanouts: u32,
     mode_notes: [Option<Handle>; virtio_gpu::MAX_OUTPUTS],
-    /// Reusable 4 KiB DMA page for `controlq` command requests:
-    /// `[0..1024)` holds 8 pipelined present batch slots; `[1024..4096)` holds sync admin commands.
     cmd_buf: DmaMemory,
-    /// Reusable 4 KiB DMA page for `controlq` command responses (same layout as `cmd_buf`).
     resp_buf: DmaMemory,
-    /// Reusable 4 KiB DMA page for `cursorq` commands.
     cursor_cmd_buf: DmaMemory,
     next_token: u64,
-    /// Multi-slot pool of in-flight `TRANSFER_TO_HOST_2D + RESOURCE_FLUSH` batches.
     present_pool: PresentPool<Option<Handle>>,
     outputs: Vec<OutputState>,
     idl_outputs: Vec<Output>,
-    /// 3D / Venus / Blob capability-isolated state machine.
     gpu3d: Gpu3dState,
     gpu3d_shm_pool: Option<BarPool>,
     gpu3d_shm_bar_off: u64,
@@ -354,8 +295,6 @@ fn proto_to_device(e: ProtoError) -> DeviceError {
 }
 
 impl Gpu {
-    /// Fatal device/protocol failure: mark device failed and exit nonzero so `devmgr`
-    /// restarts the driver and resets the device cleanly.
     fn give_up(&self, why: DeviceError) -> ! {
         println!("ERROR: virtio-gpu: {why:?}; giving up on the device");
         self.transport.fail();
@@ -367,8 +306,6 @@ impl Gpu {
         self.next_token
     }
 
-    // A queue wait can consume the config interrupt. Latch it here and
-    // defer admin commands until the outstanding transaction has retired.
     fn clear_config_events(&mut self) {
         if let Some(cfg) = self.transport.device_config().filter(|c| c.len() >= CFG_MIN_LEN) {
             let events = cfg.read32(CFG_EVENTS_READ);
@@ -406,9 +343,6 @@ impl Gpu {
             if next.get(idx) == Some(&desc) {
                 continue;
             }
-            // Keep the attachment as a reservation until its owner revokes
-            // the old frame. No other endpoint may win the gap between the
-            // mode notice and the compositor's next attach.
             let reserved = self.outputs[idx].attached.take();
             let holder = self.outputs[idx].attacher;
             self.detach_output_backing(idx, limit)?;
@@ -430,9 +364,6 @@ impl Gpu {
                 continue;
             }
             let res_id = SCANOUT_RES_BASE + desc.id;
-            // The old resource was disabled before detach. Never blank a
-            // new head: the host can report its temporary fallback size
-            // as a mode change before we attach the first real buffer.
             let create = encode_resource_create_2d(res_id, FORMAT_B8G8R8X8_UNORM, desc.width, desc.height);
             self.control_nodata(&create, io_limit(CMD_TIMEOUT_NS), "RESOURCE_CREATE_2D")?;
 
@@ -482,7 +413,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Validate both `RESP_OK_NODATA` responses for a completed present batch and signal `done`.
     fn finish_completed_present(&mut self, completed: CompletedPresent<Option<Handle>>) -> Result<(), DeviceError> {
         if (completed.xfer_written as usize) < CTRL_HDR_LEN || (completed.flush_written as usize) < CTRL_HDR_LEN {
             return Err(DeviceError::Protocol("short transfer/flush response"));
@@ -503,11 +433,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Drain all currently completed descriptors from `controlq`.
-    ///
-    /// Matches `expected_admin` (if waiting on a synchronous admin command) and
-    /// finishes any completed async present batches from `present_pool`.
-    /// Returns `(any_popped, admin_written)`.
     fn drain_controlq_for(&mut self, expected_admin: Option<u64>) -> Result<(bool, Option<u32>), DeviceError> {
         let mut any_popped = false;
         let mut admin_written = None;
@@ -541,14 +466,11 @@ impl Gpu {
         Ok((any_popped, admin_written))
     }
 
-    /// Drain completed `controlq` descriptors (for async present batches).
     fn drain_controlq(&mut self) -> Result<bool, DeviceError> {
         let (popped, _) = self.drain_controlq_for(None)?;
         Ok(popped)
     }
 
-    /// Block directly on `signals.wait(Some(deadline))` (zero polling timers) until
-    /// `expected_token` completes on `controlq`.
     fn wait_admin_token(&mut self, expected_token: u64, timeout_ns: u64, what: &'static str) -> Result<u32, DeviceError> {
         let (_, got) = self.drain_controlq_for(Some(expected_token))?;
         if let Some(written) = got {
@@ -574,7 +496,6 @@ impl Gpu {
                     }
                 }
                 None => {
-                    // Final queue check recovers cleanly from a missed interrupt (`Fault::Missed`).
                     let (_, got) = self.drain_controlq_for(Some(expected_token))?;
                     if let Some(written) = got {
                         return Ok(written);
@@ -586,8 +507,6 @@ impl Gpu {
         }
     }
 
-    /// Block directly on `signals.wait(Some(deadline))` (zero polling timers) until
-    /// `ready(self)` holds as `controlq` completions drain.
     fn wait_present_until(&mut self, mut ready: impl FnMut(&Self) -> bool, timeout_ns: u64, what: &'static str) -> Result<(), DeviceError> {
         self.drain_controlq()?;
         if ready(self) {
@@ -624,7 +543,6 @@ impl Gpu {
         }
     }
 
-    /// Submit one synchronous `controlq` command and copy up to `resp_out.len()` reply bytes.
     fn control_cmd_resp(&mut self, cmd: &[u8], resp_out: &mut [u8], timeout_ns: u64, what: &'static str) -> Result<usize, DeviceError> {
         if cmd.len() > ADMIN_BUF_LEN || resp_out.len() > ADMIN_BUF_LEN || resp_out.len() < CTRL_HDR_LEN {
             return Err(DeviceError::Protocol("virtio-gpu admin command/response exceeds buffer"));
@@ -665,7 +583,6 @@ impl Gpu {
         });
     }
 
-    /// A new fence for a submission, and the client's capability to it.
     fn fence_for(&mut self, client: u32, ctx_id: u32, ring_idx: u8) -> Result<(u64, Handle), gpu_ctx::Error> {
         let seq = self.gpu3d.alloc_fence(client, ctx_id, ring_idx).map_err(map_ctx_err)?;
         let Some(cap) = derive_service_cap(badge(BADGE_TAG_GPU_FENCE, seq)) else {
@@ -675,21 +592,16 @@ impl Gpu {
         Ok((seq, cap))
     }
 
-    /// Signal `notify` when fence `seq` completes, in place of what was
-    /// given for it before: one is kept for each fence.
     fn notify_fence(&mut self, seq: u64, notify: Handle) {
         self.gpu3d_fence_notifies.retain(|n| n.seq != seq);
         self.gpu3d_fence_notifies.push(FenceNotify { seq, notify });
     }
 
-    /// A capability for a client to its resource `res_id`, or to what it
-    /// `exported` of it.
     fn buffer_cap(&self, res_id: u32, exported: bool) -> Option<Handle> {
         let serial = self.gpu3d.resource(res_id).ok()?.serial;
         derive_service_cap(badge(BADGE_TAG_GPU_BUF, serial) | if exported { BADGE_BUF_EXPORTED } else { 0 })
     }
 
-    /// The owner and number of the buffer the caller has, if it is its own.
     fn own_buffer(&self) -> Result<(u32, u32), gpu_buf::Error> {
         if self.caller & BADGE_BUF_EXPORTED != 0 {
             return Err(gpu_buf::Error::Refused);
@@ -697,9 +609,6 @@ impl Gpu {
         self.gpu3d.resource_of(self.caller & BADGE_OBJECT).map_err(map_buf_err)
     }
 
-    /// The frame of the GPU's window that shows host resource `res_id` of
-    /// `owner`, placed there by the device unless it already is. Nothing of
-    /// the window stays taken when it fails.
     fn map_window(&mut self, owner: u32, res_id: u32) -> Result<Cap, gpu_buf::Error> {
         let (at, len, placed) = self.gpu3d.map_host_blob(owner, res_id).map_err(map_buf_err)?;
         let frame = self.place_in_window(res_id, at, len, placed);
@@ -728,8 +637,6 @@ impl Gpu {
         pool.frame(at, len.trailing_zeros() as u8, cached).map_err(|_| gpu_buf::Error::Hardware)
     }
 
-    /// Take host resource `res_id` out of the GPU's window, and out of every
-    /// program that mapped it.
     fn unmap_window(&mut self, caller: u32, res_id: u32) -> Result<(), gpu_buf::Error> {
         let Some((at, len)) = self.gpu3d.unmap_host_blob(caller, res_id).map_err(map_buf_err)? else { return Ok(()) };
         if let Some(pool) = self.gpu3d_shm_pool.as_mut() {
@@ -789,8 +696,6 @@ impl Gpu {
         }
     }
 
-    /// Submit one synchronous `controlq` admin command using `[ADMIN_BUF_OFFSET..4096)`
-    /// and wait for its `RESP_OK_NODATA` reply.
     fn control_nodata(&mut self, cmd: &[u8], timeout_ns: u64, what: &'static str) -> Result<(), DeviceError> {
         if cmd.len() > ADMIN_BUF_LEN {
             return Err(DeviceError::Protocol("virtio-gpu admin command exceeds buffer"));
@@ -821,7 +726,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Submit `GET_DISPLAY_INFO` and decode the 408-byte `RESP_OK_DISPLAY_INFO`.
     fn get_display_info(&mut self) -> Result<DisplayInfo, DeviceError> {
         let timeout_ns = io_limit(CMD_TIMEOUT_NS);
         if self.controlq.room() < 2 {
@@ -855,12 +759,6 @@ impl Gpu {
         decode_display_info(&raw[..copy_len]).map_err(proto_to_device)
     }
 
-    /// Enqueue `TRANSFER_TO_HOST_2D` + `RESOURCE_FLUSH` into a free present batch slot
-    /// with a single `controlq` doorbell.
-    ///
-    /// When `done` is `Some(notify)`, returns immediately so other outputs can pipeline
-    /// concurrently; `Events::signals` verifies completion and signals `notify`.
-    /// When `done` is `None`, blocks on `signals.wait` until this output's flush completes.
     fn submit_transfer_and_flush(
         &mut self,
         output: u32,
@@ -870,8 +768,6 @@ impl Gpu {
         done: Option<Handle>,
     ) -> Result<(), DeviceError> {
         let timeout_ns = io_limit(CMD_TIMEOUT_NS);
-        // Reap any already-completed batches first; wait only if this same output is
-        // still in flight or no batch slot / descriptor room is currently free.
         self.wait_present_until(
             |g| !g.present_pool.has_output(output) && g.present_pool.has_free_slot() && g.controlq.room() >= 4,
             timeout_ns,
@@ -933,9 +829,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Zero-copy strided transfer for multi-row rectangles whose `stride != mode_w`:
-    /// issues single-row `TRANSFER_TO_HOST_2D` commands directly from the IOMMU-attached
-    /// client frame followed by one `RESOURCE_FLUSH`, avoiding any multi-MiB driver copy.
     fn submit_strided_zero_copy(
         &mut self,
         output: u32,
@@ -962,9 +855,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Submit one 56-byte `cursorq` command (`UPDATE_CURSOR` or `MOVE_CURSOR`) and wait
-    /// directly on `signals.wait(Some(deadline))` (zero polling timers) for completion
-    /// (Virtio 1.2 §5.7.6.8: no response buffer).
     fn send_cursor(&mut self, cmd: &[u8; CURSOR_CMD_LEN], timeout_ns: u64, what: &'static str) -> Result<(), DeviceError> {
         self.cursor_cmd_buf.shared().write_bytes(0, cmd);
         let token = self.alloc_token();
@@ -989,7 +879,6 @@ impl Gpu {
                     if had_config {
                         self.clear_config_events();
                     }
-                    // Service concurrent async present completions if CONTROL_IRQ fired too.
                     let ctrl_popped = if bits & CONTROL_IRQ != 0 { self.drain_controlq()? } else { false };
                     match self.cursorq.pop()? {
                         Some((got, _)) if got == token => return Ok(()),
@@ -1013,16 +902,12 @@ impl Gpu {
         }
     }
 
-    /// Attach a scatter-gather backing list to `res_id` via `RESOURCE_ATTACH_BACKING`.
     fn attach_resource_backing(&mut self, res_id: u32, entries: &[MemEntry]) -> Result<(), DeviceError> {
         let mut attach_buf = [0u8; ADMIN_BUF_LEN];
         let attach_len = encode_resource_attach_backing(res_id, entries, &mut attach_buf).map_err(proto_to_device)?;
         self.control_nodata(&attach_buf[..attach_len], io_limit(CMD_TIMEOUT_NS), "RESOURCE_ATTACH_BACKING")
     }
 
-    /// Wait for any in-flight presents on `idx`, disable its scanout, issue
-    /// `RESOURCE_DETACH_BACKING` and wait for completion, and ONLY THEN release
-    /// its IOMMU `Shared` mapping or fallback `BackingBuffer`.
     fn detach_output_backing(&mut self, idx: usize, timeout_ns: u64) -> Result<(), DeviceError> {
         let out_id = idx as u32;
         self.wait_present_until(|g| !g.present_pool.has_output(out_id), timeout_ns, "drain present before detach")?;
@@ -1047,8 +932,6 @@ impl Gpu {
         Ok(())
     }
 
-    /// Demote a zero-copy-attached output to a driver-owned `BackingBuffer` + `mem::Lent`
-    /// fallback when a caller presents a multi-row rectangle with `stride != mode_w`.
     fn demote_to_copied(&mut self, idx: usize) -> Result<(), Error> {
         let (frame_cap, bits) = match self.outputs[idx].attached.as_ref() {
             Some((h, b)) => (h.cap(), *b),
@@ -1108,13 +991,12 @@ impl Gpu {
         Ok(())
     }
 
-    /// Ensure the lazy 64x64 cursor resource exists for output `idx`.
     fn ensure_cursor_resource(&mut self, idx: usize) -> Result<u32, DeviceError> {
         if let Some(c) = &self.outputs[idx].cursor {
             return Ok(c.resource_id);
         }
         let res_id = CURSOR_RES_BASE + idx as u32;
-        let backing = self.dma.memory(14, false)?; // 16 KiB = 64 * 64 * 4
+        let backing = self.dma.memory(14, false)?;
         let create = encode_resource_create_2d(res_id, FORMAT_B8G8R8A8_UNORM, CURSOR_WIDTH, CURSOR_HEIGHT);
         self.control_nodata(&create, io_limit(CMD_TIMEOUT_NS), "cursor RESOURCE_CREATE_2D")?;
         let entry = [MemEntry { addr: backing.device_address(), length: CURSOR_BYTES as u32 }];
@@ -1123,9 +1005,6 @@ impl Gpu {
         Ok(res_id)
     }
 
-    /// Clean shutdown on `silica_rt::END`: drain in-flight presents, hide cursors,
-    /// unbind scanouts, detach/unshare/unref all host resources, reset the virtio
-    /// device, and exit 0.
     fn shutdown(&mut self) -> ! {
         if let Some(pub_id) = self.gpu3d_published_id.take()
             && let Some(bus) = self.gpu3d_bus.as_mut()
@@ -1172,7 +1051,6 @@ impl Gpu {
             let _ = self.control_nodata(&unref, SHUTDOWN_TIMEOUT_NS, "shutdown unref scanout");
         }
         let _ = self.transport.reset();
-        // Device is now reset (no DMA possible); release any remaining ZeroCopy mappings.
         for i in 0..count {
             let old = core::mem::replace(&mut self.outputs[i].backing, OutputBacking::None);
             if let OutputBacking::ZeroCopy { shared, .. } = old {
@@ -1218,7 +1096,6 @@ impl device::Server<Handle> for Gpu {
         let old = next[i];
         next[i].width = width;
         next[i].height = height;
-        // Keep a horizontally synthesized desktop contiguous.
         let mut edge = old.x.saturating_add(old.width as i32);
         for o in &mut next[i + 1..] {
             if o.x != edge || o.y != old.y {
@@ -1253,14 +1130,12 @@ impl device::Server<Handle> for Gpu {
         let scanout_bytes = out.desc.backing_bytes().ok_or(Error::BadMemory)?;
         let (res_id, scanout_id, w, h) = (out.resource_id, out.desc.scanout_id, out.desc.width, out.desc.height);
 
-        // Ensure any previous dead backing is cleanly detached before replacing it.
         if let Err(e) = self.detach_output_backing(idx, io_limit(CMD_TIMEOUT_NS)) {
             self.give_up(e);
         }
 
         let full = GpuRect { x: 0, y: 0, width: w, height: h };
 
-        // Fast path: map client frame read-only directly into the IOMMU (zero CPU copies).
         if frame_bytes >= scanout_bytes
             && let Ok(shared) = self.dma.share(pixels.cap(), bits, false)
         {
@@ -1289,8 +1164,6 @@ impl device::Server<Handle> for Gpu {
             self.dma.unshare(shared);
         }
 
-        // Fallback: driver-owned BackingBuffer + read-only mem::Lent (only if dma.share
-        // failed or client frame is smaller than full scanout size).
         let lent = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| Error::BadMemory)?;
         let backing = match BackingBuffer::alloc(&self.dma, scanout_bytes) {
             Ok(b) => b,
@@ -1337,7 +1210,6 @@ impl device::Server<Handle> for Gpu {
             return Err(Error::NotAttached);
         }
         if !out.is_attached_live() {
-            // Client revoked its frame; detach before refusing so GPU never DMAs unmapped IOVA.
             if let Err(e) = self.detach_output_backing(idx, io_limit(CMD_TIMEOUT_NS)) {
                 self.give_up(e);
             }
@@ -1362,7 +1234,6 @@ impl device::Server<Handle> for Gpu {
             self.outputs[idx].active_scanout_res = resource_id;
         }
 
-        // Fast path: zero-copy IOMMU transfer (ZERO CPU pixel copies, ZERO driver backing RAM).
         if let OutputBacking::ZeroCopy { attached_len, .. } = &self.outputs[idx].backing {
             let attached_len = *attached_len;
             if can_zero_copy_present(mode_w, gpu_rect, offset, stride, attached_len) {
@@ -1379,12 +1250,9 @@ impl device::Server<Handle> for Gpu {
                 }
                 return Ok(PresentOutputReply {});
             }
-            // Only demote to driver-owned backing when the client offset exceeds 32-bit zero-copy range.
             self.demote_to_copied(idx)?;
         }
 
-        // Fallback path: wait for any in-flight present on this output before updating its
-        // driver-owned backing buffer, copy only the damaged rectangle, then transfer+flush.
         if let Err(e) =
             self.wait_present_until(|g| !g.present_pool.has_output(output), io_limit(CMD_TIMEOUT_NS), "wait output idle before copy")
         {
@@ -1420,7 +1288,6 @@ impl device::Server<Handle> for Gpu {
             return Err(Error::NotAttached);
         }
         let (mode_w, mode_h, scanout_id, active_res) = (out.desc.width, out.desc.height, out.desc.scanout_id, out.active_scanout_res);
-        // Validate that `res_id` is a live GPU resource covering this output's scanout mode.
         let r = self.gpu3d.resource(res_id).map_err(|_| Error::BadMemory)?;
         if r.width < mode_w || r.height < mode_h {
             return Err(Error::Outside);
@@ -1456,7 +1323,6 @@ impl device::Server<Handle> for Gpu {
         let Some(out) = self.outputs.get(idx) else {
             return Err(Error::NoSuchOutput);
         };
-        // If a client holds this output, only that holder may update its cursor.
         if out.is_attached_live() && self.caller != out.attacher {
             return Err(Error::NotAttached);
         }
@@ -1478,7 +1344,6 @@ impl device::Server<Handle> for Gpu {
                     }
                     _ => return Err(Error::BadMemory),
                 };
-                // Map via Lent so revoking the cursor frame mid-copy yields zeros and never faults.
                 let lent = mem::Lent::map(frame.cap(), bits, Rights::READ).map_err(|_| Error::BadMemory)?;
                 let res_id = match self.ensure_cursor_resource(idx) {
                     Ok(id) => id,
@@ -1903,9 +1768,6 @@ impl gpu_ctx::Server<Handle> for Gpu {
         }
 
         if want_fence {
-            // The queue is everyone's, and how long these are in it is up to
-            // whoever submits them: each client has a few, and there is
-            // always room for the rest.
             let pending = &self.gpu3d_pending_submits;
             if pending.len() >= MAX_FENCED_SUBMITS || pending.iter().filter(|p| p.delegation_id == del_id).count() >= MAX_FENCED_PER_CLIENT
             {
@@ -1916,7 +1778,6 @@ impl gpu_ctx::Server<Handle> for Gpu {
         let resp_dma = self.dma.memory(12, true).map_err(|_| gpu_ctx::Error::OutOfMemory)?;
         resp_dma.shared().write_bytes(0, &[0u8; CTRL_HDR_LEN]);
 
-        // Zero-copy IOMMU share of caller's command frame when possible; bounded DMA copy fallback otherwise.
         let (payload_addr, cmd_shared, cmd_dma_opt) = if let Ok(sh) = self.dma.share(cmd_frame.cap(), bits, false) {
             (sh.address + u64::from(offset), Some((cmd_frame, sh)), None)
         } else {
@@ -2158,16 +2019,11 @@ impl gpu_buf::Server<Handle> for Gpu {
         };
         let blob_mem = r.blob_mem;
         let owner_del = r.owner_delegation;
-        // Guest-backed blobs (`Guest` / `Host3dGuest` / backed 3D resources) return a derived
-        // capability to that buffer's own isolated `Frame` (zero cross-client SHM exposure).
         if let Some(backing) = self.gpu3d_res_backing.iter().find(|b| b.res_id == res_id) {
             let rights = if exported { Rights::READ } else { Rights(Rights::READ.0 | Rights::WRITE.0) };
             let cap = derive_frame_handle(backing.frame.cap(), rights).ok_or(gpu_buf::Error::Hardware)?;
             return Ok(gpu_buf::MapReply { frame: cap, map_cache: gpu3d::MAP_CACHE_CACHED });
         }
-        // Host3D mappable blob: map via VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB inside driver-managed SHM,
-        // then carve an isolated power-of-two `Frame` capability from the SHM BAR Device Untyped
-        // covering ONLY `[shm_off, shm_off + shm_len)` (zero cross-client SHM exposure).
         if blob_mem == BLOB_MEM_HOST3D {
             let frame_cap = self.map_window(owner_del, res_id)?;
             let cache = self.gpu3d.resource(res_id).map_err(map_buf_err)?.map_cache;
@@ -2238,8 +2094,6 @@ fn s_rights(cap: Cap) -> u8 {
     sys::inspect_slot(slots::SPACE, cap.0).ok().flatten().map_or(0, |s| s.rights.0)
 }
 
-/// Probe Virtio-GPU PCI `VIRTIO_PCI_CAP_SHM` (`shmid == SHM_ID_HOST_VISIBLE = 1`),
-/// returning `(bar_idx, bar_offset, len_bytes)` when present.
 fn probe_shm_host_visible(device: &Device) -> Option<(usize, u64, u64)> {
     let config = device.config();
     let reg = config.registers();
@@ -2291,7 +2145,6 @@ impl Events for Gpu {
         if bits & SIG_GPU_GRANT_REVOKED != 0 {
             self.check_revoked_gpu_watches();
         }
-        // Drain completed async present batches and fenced 3D submissions.
         let _ = match self.drain_controlq() {
             Ok(p) => p,
             Err(e) => self.give_up(e),
@@ -2305,9 +2158,6 @@ impl Events for Gpu {
         }
         if core::mem::take(&mut self.display_pending) {
             let fresh = self.get_display_info().and_then(|mut info| {
-                // Host window sizes are suggestions. A transient 640x480
-                // placeholder at startup, or a window larger than our
-                // selectable scanouts, must not displace a usable mode.
                 for old in &self.outputs {
                     let hint = &mut info.pmodes[old.desc.scanout_id as usize].rect;
                     if hint.width < 800 || hint.height < 600 || u64::from(hint.width) * u64::from(hint.height) > 1920 * 1080 {
@@ -2325,7 +2175,6 @@ impl Events for Gpu {
                 self.give_up(e);
             }
         }
-        // Drain any stray cursorq completions; protocol violations still reset.
         loop {
             match self.cursorq.pop() {
                 Ok(Some(_)) => {}
@@ -2336,12 +2185,10 @@ impl Events for Gpu {
     }
 
     fn deadline(&self) -> Option<u64> {
-        // Zero idle wakeups when no async present is in flight; otherwise enforce timeout.
         self.present_pool.oldest_submitted_at().map(|t| t.saturating_add(io_limit(CMD_TIMEOUT_NS)))
     }
 
     fn timer(&mut self) {
-        // Reap any completions that finished without an interrupt (`Fault::Missed`).
         if let Err(e) = self.drain_controlq() {
             self.give_up(e);
         }
@@ -2354,8 +2201,6 @@ impl Events for Gpu {
     }
 
     fn take_wake(&mut self) -> Option<Cap> {
-        // If END arrived during an in-flight RPC wait, wake immediately after the reply
-        // is sent so `signals` runs clean shutdown.
         self.end_requested.then_some(self.end_wake).or_else(|| self.display_pending.then_some(self.config_wake))
     }
 }
@@ -2435,7 +2280,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     let mut cursorq = transport.queue(&dma, 1, CURSOR_QUEUE_SIZE, 1, Some(cursor_vector))?;
     transport.config_interrupt(if config_shared { 0 } else { config_vector })?;
 
-    // Enable kernel watched interrupts on dedicated (non-shared) MSI-X vectors.
     if !config_shared && cursor_irq.is_some() {
         let _ = controlq.watch(&control_irq);
     }
@@ -2500,7 +2344,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         caller: 0,
     };
 
-    // Discover 3D / Venus capability sets when hardware offers VIRTIO_GPU_F_VIRGL.
     if supports_3d && num_capsets > 0 {
         let mut capsets = Vec::new();
         let mut idl_capsets = Vec::new();
@@ -2527,7 +2370,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     gpu.idl_outputs.try_reserve_exact(table.len()).map_err(|_| sys::Error::NoMemory)?;
 
     let mut descs: Vec<OutputDesc> = table.iter().copied().collect();
-    // Query hardware EDID refresh rates when VIRTIO_GPU_F_EDID is negotiated.
     if supports_edid {
         let mut raw = [0u8; RESP_EDID_LEN];
         for d in &mut descs {
@@ -2542,7 +2384,6 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     }
     gpu.rebuild(&descs)?;
 
-    // Publish `Class::Gpu` on `devmgr` when 3D/Venus or Blob resources are offered.
     if (supports_3d || supports_blob)
         && let Some(root_ep) = derive_service_cap(badge(BADGE_TAG_GPU_DEV, 0))
         && let Some(pub_ep) = derive_service_cap(badge(BADGE_TAG_GPU_DEV, 0))

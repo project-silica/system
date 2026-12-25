@@ -1,27 +1,3 @@
-//! Runs WebAssembly programs on the WASI host (`system/wasi`), each the
-//! host's own program with the module and nothing but what this service
-//! grants it:
-//!
-//! - `wasi-files` in a sandbox of two directories of the data volume made
-//!   for it here, `work` (its own, holding a file it is given) and `ro`
-//!   (read only). It checks it reaches them and nothing above or beside
-//!   them; once it says it is ready (`work/ready`, which the watch on
-//!   `work` tells this service of), the capability to `work` it was given
-//!   is revoked while it runs, and it must see every later use fail
-//!   (`access`) and exit with 0.
-//! - `wasi-hog`, with 32 pages of memory at most and nothing else: it
-//!   takes all the memory it may, which must stop at 32 pages, and then
-//!   recurses without end: the host must end it with a trap (status 3),
-//!   and nothing else may notice.
-//! - `wasi-forge`, which names a handle it was never given: a trap
-//!   (status 3), the handle reaching nothing.
-//!
-//! `TEST wasi.<name> PASS` for each that ended as it must; `WASICHECK OK`
-//! once all did. What the programs print is in the log as
-//! `wasicheck/wasi-<name>`.
-//!
-//! Grants: 0 a directory of the data volume, to make the sandbox in; 1 the
-//! service manager (`logs`); 2 the WASI host's image; 3, 4, 5, 6 the modules.
 #![no_std]
 #![no_main]
 
@@ -46,8 +22,6 @@ silica_rt::main!(main);
 const ROOT: Cap = Cap(slots::FIRST_GRANT);
 const SYSTEM: Cap = Cap(slots::FIRST_GRANT + 1);
 const HOST: u64 = slots::FIRST_GRANT + 2;
-/// Each program: its name, its module's grant, the status it must end
-/// with, and its options past the module's.
 const PROGRAMS: [(&str, u64, i64, &str); 4] = [
     ("files", slots::FIRST_GRANT + 3, 0, "dirs=work:1,ro:2:r pages=16"),
     ("hog", slots::FIRST_GRANT + 4, 3, "pages=32"),
@@ -55,15 +29,11 @@ const PROGRAMS: [(&str, u64, i64, &str); 4] = [
     ("component", slots::FIRST_GRANT + 6, 0, "dirs=work:1,ro:2:r pages=16 env=APP_MODE=sandbox"),
 ];
 const SECOND: u64 = 1_000_000_000;
-/// The longest a program may take: it is a test, judged against the
-/// harness's own limit.
 const LIMIT_NS: u64 = 60 * SECOND;
 const READ: u32 = 1;
 
 type Dir = dir::Client<Channel, Handle>;
 
-/// A capability of this program's, derived into a new slot: revoking it
-/// takes back whatever was derived from it, and only that.
 fn lend(cap: Cap, rights: Rights) -> Result<Handle, String> {
     let slot = free_slot().ok_or("no free slot")?;
     if let Err(e) = sys::cap_derive(slots::SPACE, slot, cap, rights, 0) {
@@ -73,7 +43,6 @@ fn lend(cap: Cap, rights: Rights) -> Result<Handle, String> {
     Ok(Handle::new(Cap(slot)))
 }
 
-/// The WASI host's image: the file in `slot`, copied.
 fn image(slot: u64) -> Result<Vec<u8>, String> {
     let info = sys::inspect_slot(slots::SPACE, slot).ok().flatten().ok_or("the image is not there")?;
     if info.ty != ObjectType::Frame {
@@ -85,7 +54,6 @@ fn image(slot: u64) -> Result<Vec<u8>, String> {
     Ok(image)
 }
 
-/// A log for the program `name`: the ring and what wakes the log service.
 fn log(name: &str) -> Option<(Object, Handle)> {
     let ring = Object::new(ObjectType::Frame, silica_rt::log::BITS).ok()?;
     let lent = lend(ring.cap(), Rights(Rights::READ.0 | Rights::WRITE.0)).ok()?;
@@ -94,7 +62,6 @@ fn log(name: &str) -> Option<(Object, Handle)> {
     Some((ring, wake))
 }
 
-/// Wait, up to a second, until the log service has read the log `ring`.
 fn drained(ring: Cap) {
     let Ok(region) = mem::peer(ring, silica_rt::log::BITS, Rights::READ) else { return };
     let Some(view) = Producer::<{ silica_rt::log::RECORD }>::new(region, silica_rt::log::RECORDS) else { return };
@@ -104,7 +71,6 @@ fn drained(ring: Cap) {
     }
 }
 
-/// A new directory `name` in `parent`, holding one file.
 fn directory(parent: &mut Dir, name: &str, file: &str, text: &[u8]) -> Result<(Dir, Handle), String> {
     let h = parent.create_dir(name).map_err(|e| format!("creating {name}: {e:?}"))?.dir;
     let mut d: Dir = dir::Client::from(Channel::new(h.cap()));
@@ -126,7 +92,6 @@ fn run(
     let (name, module, want, extra) = program;
     let call = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0);
     let mut grants = vec![Grant::lend(Cap(module), Rights::READ)];
-    // The sandbox, for the program that has one.
     let mut sandbox = None;
     if extra.contains("dirs=") {
         let (work, work_cap) = directory(root, &format!("wasi-{name}"), "given.txt", b"given by the parent\n")?;
@@ -192,8 +157,6 @@ fn run(
     };
     child.destroy().map_err(|e| format!("wasi-{name} cannot be destroyed: {e:?}"))?;
     if let Some((_, _, note, ..)) = sandbox {
-        // SAFETY: the notification's only other holder, the file service's
-        // watch, signals a slot nobody waits on once it is gone.
         unsafe { note.destroy() };
     }
     result
@@ -218,8 +181,6 @@ fn main(info: &'static ProcessInfo) -> i64 {
     };
     let mut root: Dir = dir::Client::from(Channel::new(ROOT));
     let mut failed = 0;
-    // The logs outlive the programs: the log service reads what they
-    // wrote after they are gone, from rings that must still be there.
     let logs: Vec<_> = PROGRAMS.iter().map(|p| log(&format!("wasi-{}", p.0))).collect();
     for (id, p) in PROGRAMS.into_iter().enumerate() {
         match run(&parent, &mut root, &host, p, id as u64 + 1, logs[id].as_ref()) {

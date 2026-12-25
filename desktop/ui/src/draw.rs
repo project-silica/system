@@ -1,14 +1,8 @@
-//! Analytical signed-distance antialiased vector primitives and crisp `1.5 px`
-//! monochrome geometric icons.
-
 use crate::font::{FontFamily, GlyphAtlas, Weight, draw_text_truncated};
 use crate::gamma::{BlendLut, Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear};
 use crate::math::{ceil_f32, cos_f32, floor_f32, round_f32, sin_f32, sqrt_f32};
 use crate::tokens::{Color, Elevation};
 
-/// Signed distance from point `(px, py)` to a rounded box centered at `(cx, cy)`
-/// with half-extents `(hx, hy)` and corner radius `r`.
-/// Negative inside, positive outside.
 #[inline]
 pub fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
     let qx = (px - cx).abs() - (hx - r);
@@ -20,7 +14,6 @@ pub fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f
     outside + inside - r
 }
 
-/// Signed distance from `(px, py)` to the line segment `(x0, y0)-(x1, y1)`.
 #[inline]
 fn dist_point_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
     let vx = x1 - x0;
@@ -40,14 +33,8 @@ fn cov_from_sdf(d: f32) -> u8 {
     (c * 255.0 + 0.5) as u8
 }
 
-/// Pixels of a row whose coverage is worked out once for many rows.
 const COLUMNS: usize = 64;
 
-/// Blend `color` over `area` by the coverage `cov(x, y)` of an outline whose
-/// corners and edges lie outside `inner`, and which covers nothing inside it.
-///
-/// Above and below `inner` such a coverage is the same in all of its columns,
-/// and beside it in all of its rows: only the corners need every pixel's own.
 fn blend_outline(canvas: &mut Canvas<'_>, area: Rect, inner: Rect, color: Color, cov: impl Fn(i32, i32) -> u8) {
     let stride = canvas.stride as usize;
     let place = |x: i32, y: i32| (y as usize) * stride + x as usize;
@@ -69,7 +56,6 @@ fn blend_outline(canvas: &mut Canvas<'_>, area: Rect, inner: Rect, color: Color,
         if x0 == x1 {
             continue;
         }
-        // Rows next to each other often have the same alpha, too.
         let color = color.with_alpha(((color.a as u32 * cov(x0, y) as u32 + 127) / 255) as u8);
         let span = &mut canvas.pixels[place(x0, y)..][..(x1 - x0) as usize];
         if color.a == 255 {
@@ -103,7 +89,6 @@ fn blend_outline(canvas: &mut Canvas<'_>, area: Rect, inner: Rect, color: Color,
     }
 }
 
-/// Fill an antialiased rounded rectangle using analytical SDF coverage and linear-light sRGB blending.
 pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color: Color) {
     if color.a == 0 || rect.is_empty() {
         return;
@@ -138,7 +123,6 @@ pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color
         let in_mid_y = y >= inner_y0 && y < inner_y1;
         let row = (y as usize) * stride;
         if in_mid_y && inner_x0 < inner_x1 {
-            // Fast horizontal span in the strictly-interior middle band.
             let sx0 = clipped.x.max(rect.x) as usize;
             let sx1 = clipped.right().min(rect.right()) as usize;
             if color.a == 255 {
@@ -189,7 +173,6 @@ pub fn fill_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color
     }
 }
 
-/// Stroke an antialiased rounded rectangle inset by logical `width_px` inside logical `rect`.
 pub fn stroke_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, width_px: f32, color: Color) {
     let phys_rect = canvas.to_phys_rect(rect);
     let phys_r = canvas.to_phys_f32(radius);
@@ -197,7 +180,6 @@ pub fn stroke_rounded_rect(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, wid
     stroke_rounded_rect_phys(canvas, phys_rect, phys_r, phys_w, color);
 }
 
-/// Stroke an antialiased rounded rectangle using physical coordinates directly.
 pub(crate) fn stroke_rounded_rect_phys(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, width_px: f32, color: Color) {
     if color.a == 0 || rect.is_empty() || width_px <= 0.0 {
         return;
@@ -219,8 +201,6 @@ pub(crate) fn stroke_rounded_rect_phys(canvas: &mut Canvas<'_>, rect: Rect, radi
     });
 }
 
-/// Fill an antialiased rounded rectangle with an inset `border_w`-pixel border in a single
-/// analytical pass, eliminating double-coverage corner anti-aliasing seams.
 pub fn fill_rounded_rect_bordered(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, fill: Color, border: Color, border_w: f32) {
     if rect.is_empty() {
         return;
@@ -247,7 +227,6 @@ pub fn fill_rounded_rect_bordered(canvas: &mut Canvas<'_>, rect: Rect, radius: f
     let cx = (rect.x as f32) + hx;
     let cy = (rect.y as f32) + hy;
 
-    // Strictly interior fast-path band where inner_cov == 1.0 and border_cov == 0.0.
     let inner_margin = ceil_f32(r + border_w + 1.5) as i32;
     let edge_margin = ceil_f32(border_w + 1.5) as i32;
     let fast_y0 = rect.y + inner_margin;
@@ -332,7 +311,6 @@ pub fn fill_rounded_rect_bordered(canvas: &mut Canvas<'_>, rect: Rect, radius: f
     }
 }
 
-/// Fill an antialiased circle centered at logical `(cx, cy)` with logical radius `r`.
 pub fn fill_circle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, color: Color) {
     if color.a == 0 || r <= 0.0 {
         return;
@@ -364,7 +342,6 @@ pub fn fill_circle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, color: Col
     }
 }
 
-/// Stroke an antialiased circle centered at logical `(cx, cy)` with logical radius `r` and stroke `width_px`.
 pub fn stroke_circle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, width_px: f32, color: Color) {
     if color.a == 0 || r <= 0.0 || width_px <= 0.0 {
         return;
@@ -399,16 +376,12 @@ pub fn stroke_circle(canvas: &mut Canvas<'_>, cx: f32, cy: f32, r: f32, width_px
     }
 }
 
-/// Snap an axis-aligned coordinate to pixel centers (for odd widths) or pixel edges (for even widths)
-/// so crisp 1–2 px icon strokes never soften across adjacent pixel rows/columns.
 #[inline]
 fn snap_axis_coord(v: f32, thickness: f32) -> f32 {
     let odd_px = (round_f32(thickness) as i32) & 1 == 1;
     if odd_px { floor_f32(v) + 0.5 } else { round_f32(v) }
 }
 
-/// Draw an antialiased round-capped line segment from logical `(x0, y0)` to `(x1, y1)` with logical `thickness`.
-/// Axis-aligned horizontal and vertical strokes are pixel-snapped for crisp rendering at 1x and 2x.
 pub fn draw_line_aa(canvas: &mut Canvas<'_>, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: Color) {
     if color.a == 0 || thickness <= 0.0 {
         return;
@@ -454,9 +427,6 @@ pub fn draw_line_aa(canvas: &mut Canvas<'_>, x0: f32, y0: f32, x1: f32, y1: f32,
     }
 }
 
-/// Draw a soft architectural elevation shadow strictly OUTSIDE logical rounded `rect`
-/// (masking out pixels inside `rect` with complementary edge AA), so translucent glass panels
-/// never receive interior shadow darkening.
 pub(crate) fn draw_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, color: Color, spread: i32, dy: i32) {
     if color.a == 0 || rect.is_empty() || spread <= 0 {
         return;
@@ -485,12 +455,10 @@ pub(crate) fn draw_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius: f
     let cy_rect = (rect.y as f32) + hy;
     let cy_shad = cy_rect + (dy as f32);
 
-    // Inside the panel and its shadow both, away from their corners, nothing shows.
     let core = rect.inset(ceil_f32(r + 1.0) as i32);
     let core = Rect::new(core.x, core.y + dy.max(0), core.w, core.h.saturating_sub(dy.unsigned_abs()));
     blend_outline(canvas, outer, core, color, |x, y| {
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-        // Exclude pixels strictly inside the casting panel rounded rect.
         let outside_mask = (sd_rounded_box(px, py, cx, cy_rect, hx, hy, r) + 0.5).clamp(0.0, 1.0);
         if outside_mask <= 0.0 {
             return 0;
@@ -499,15 +467,12 @@ pub(crate) fn draw_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius: f
         if d >= sp {
             return 0;
         }
-        // Smooth cubic falloff outside the box edge.
         let t = (d / sp).clamp(0.0, 1.0);
         let falloff = (1.0 - t) * (1.0 - t) * (1.0 - 0.35 * t) * outside_mask;
         (falloff * 255.0 + 0.5) as u8
     });
 }
 
-/// Draw a layered ambient + directional key elevation shadow strictly outside logical `rect`
-/// using a Silica Glass [`Elevation`] token.
 pub fn draw_elevation_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius: f32, elevation: Elevation, dark: bool) {
     let spec = elevation.spec(dark);
     if spec.ambient_spread > 0 && spec.ambient_alpha > 0 {
@@ -520,8 +485,6 @@ pub fn draw_elevation_shadow_outside(canvas: &mut Canvas<'_>, rect: Rect, radius
     }
 }
 
-/// Draw a full-pill badge (`radius = height / 2`) with optional 1 px border and centered,
-/// strictly clipped/truncated caption text.
 pub fn draw_pill(
     canvas: &mut Canvas<'_>,
     rect: Rect,
@@ -552,7 +515,6 @@ pub fn draw_pill(
     }
 }
 
-/// Crisp `1.5 px`-stroke geometric monochrome vector icons used across Silica OS chrome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Icon {
     Prism,
@@ -588,7 +550,6 @@ pub enum Icon {
     Moon,
 }
 
-/// Render geometric vector `icon` centered within `rect` in `color`.
 pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) {
     if rect.is_empty() || color.a == 0 {
         return;
@@ -601,7 +562,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
 
     match icon {
         Icon::Prism => {
-            // Faceted crystalline Silica prism: tall diamond + inner refraction edges.
             let top = (cx, cy - r);
             let right = (cx + r * 0.88, cy);
             let bot = (cx, cy + r);
@@ -611,7 +571,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             draw_line_aa(canvas, right.0, right.1, bot.0, bot.1, stroke, color);
             draw_line_aa(canvas, bot.0, bot.1, left.0, left.1, stroke, color);
             draw_line_aa(canvas, left.0, left.1, top.0, top.1, stroke, color);
-            // Internal prism facets (slightly softer for crystalline depth).
             let facet = color.with_alpha(((color.a as u32) * 165 / 255) as u8);
             draw_line_aa(canvas, left.0, left.1, mid.0, mid.1, stroke * 0.8, facet);
             draw_line_aa(canvas, right.0, right.1, mid.0, mid.1, stroke * 0.8, facet);
@@ -619,22 +578,18 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             draw_line_aa(canvas, bot.0, bot.1, mid.0, mid.1, stroke * 0.8, facet);
         }
         Icon::Terminal => {
-            // Rounded terminal frame + `>_` prompt glyph.
             let bx = floor_f32(cx - r) as i32;
             let by = floor_f32(cy - r * 0.82) as i32;
             let bw = ceil_f32(r * 2.0) as u32;
             let bh = ceil_f32(r * 1.64) as u32;
             stroke_rounded_rect(canvas, Rect::new(bx, by, bw, bh), (s * 0.14).max(2.0), stroke, color);
-            // `>` chevron
             let lx = cx - r * 0.52;
             let mx = cx - r * 0.12;
             draw_line_aa(canvas, lx, cy - r * 0.28, mx, cy, stroke, color);
             draw_line_aa(canvas, mx, cy, lx, cy + r * 0.28, stroke, color);
-            // `_` cursor bar
             draw_line_aa(canvas, cx + r * 0.08, cy + r * 0.28, cx + r * 0.52, cy + r * 0.28, stroke, color);
         }
         Icon::Files | Icon::Folder => {
-            // Architectural outline folder with top-left tab.
             let x0 = cx - r;
             let x1 = cx + r;
             let y0 = cy - r * 0.72;
@@ -653,7 +608,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             }
         }
         Icon::Settings => {
-            // Crisp 8-tooth geometric gear.
             stroke_circle(canvas, cx, cy, r * 0.62, stroke, color);
             stroke_circle(canvas, cx, cy, r * 0.24, stroke * 0.9, color);
             for i in 0..8 {
@@ -664,7 +618,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             }
         }
         Icon::Browser => {
-            // Minimalist monochrome globe: outer circle + equator + curved meridian arcs.
             let gr = r * 0.92;
             stroke_circle(canvas, cx, cy, gr, stroke, color);
             draw_line_aa(canvas, cx - gr, cy, cx + gr, cy, stroke * 0.85, color);
@@ -683,7 +636,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             }
         }
         Icon::Shield => {
-            // Minimalist capability shield outline.
             let x0 = cx - r * 0.78;
             let x1 = cx + r * 0.78;
             let y_top = cy - r * 0.92;
@@ -715,7 +667,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             stroke_rounded_rect(canvas, Rect::new(bx, by, side, side), 1.5, stroke, color);
         }
         Icon::Restore => {
-            // Front square (lower-left) + back overlapping L-edges (upper-right).
             let side_f = (r * 1.24).max(4.0);
             let off = r * 0.34;
             let fx = cx - r * 0.76;
@@ -770,7 +721,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             draw_line_aa(canvas, rx, cy, lx, cy + r * 0.62, stroke, color);
         }
         Icon::FolderPlus => {
-            // Architectural outline folder + centered `+` inside.
             let x0 = cx - r;
             let x1 = cx + r;
             let y0 = cy - r * 0.72;
@@ -789,7 +739,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             draw_line_aa(canvas, cx, py - pd, cx, py + pd, stroke * 0.9, color);
         }
         Icon::Copy => {
-            // Front document + offset back document outline.
             let dw = ceil_f32(r * 1.12).max(4.0) as u32;
             let dh = ceil_f32(r * 1.32).max(5.0) as u32;
             let fx = floor_f32(cx - r * 0.24) as i32;
@@ -805,7 +754,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             draw_line_aa(canvas, bx1, by0, bx1, fy as f32, stroke, color);
         }
         Icon::Trash => {
-            // Lid + handle + slightly tapered bin + 2 vertical slats.
             let y_lid = cy - r * 0.56;
             draw_line_aa(canvas, cx - r * 0.84, y_lid, cx + r * 0.84, y_lid, stroke, color);
             draw_line_aa(canvas, cx - r * 0.30, y_lid, cx - r * 0.26, cy - r * 0.86, stroke, color);
@@ -838,7 +786,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             let bx = floor_f32(cx - (bw as f32) * 0.5) as i32;
             let by = floor_f32(cy - r * 0.12) as i32;
             stroke_rounded_rect(canvas, Rect::new(bx, by, bw, bh), 2.0, stroke, color);
-            // Shackle arch (top semicircle + legs)
             let sr = r * 0.44;
             let sy = (by as f32) - sr * 0.25;
             let mut prev_x = cx - sr;
@@ -871,7 +818,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             draw_line_aa(canvas, x2, cy + r * 0.72, x1, cy + r * 0.30, stroke, color);
             draw_line_aa(canvas, x1, cy + r * 0.30, x0, cy + r * 0.30, stroke, color);
             draw_line_aa(canvas, x0, cy + r * 0.30, x0, cy - r * 0.30, stroke, color);
-            // Two wave arcs on right
             for &(wr, span) in &[(r * 0.44, 0.75f32), (r * 0.78, 0.85f32)] {
                 let mut px = x2 + cos_f32(-span) * wr;
                 let mut py = cy + sin_f32(-span) * wr;
@@ -895,7 +841,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             draw_line_aa(canvas, x2, cy + r * 0.72, x1, cy + r * 0.30, stroke, color);
             draw_line_aa(canvas, x1, cy + r * 0.30, x0, cy + r * 0.30, stroke, color);
             draw_line_aa(canvas, x0, cy + r * 0.30, x0, cy - r * 0.30, stroke, color);
-            // Crisp mute X on right
             let mx = cx + r * 0.56;
             let md = r * 0.32;
             draw_line_aa(canvas, mx - md, cy - md, mx + md, cy + md, stroke, color);
@@ -934,7 +879,6 @@ pub fn draw_icon(canvas: &mut Canvas<'_>, icon: Icon, rect: Rect, color: Color) 
             }
         }
         Icon::Moon => {
-            // Crisp SDF crescent moon: inside outer circle, outside shifted inner circle.
             let mr = r * 0.82;
             let cut_x = cx + mr * 0.42;
             let cut_y = cy - mr * 0.28;
@@ -965,9 +909,6 @@ mod tests {
     use super::*;
     use alloc::vec::Vec;
 
-    /// Shadows and borders work coverage out once for whole rows and columns.
-    /// Drawn through a clip of one pixel there is nothing to share, so that
-    /// draws what each pixel's own coverage gives.
     #[test]
     fn an_outline_is_drawn_as_its_pixels_are() {
         const W: u32 = 120;

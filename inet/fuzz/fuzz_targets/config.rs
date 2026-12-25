@@ -1,7 +1,3 @@
-//! The network stack's settings (`silica_inet::config::parse`): an owner's
-//! `net.config` file, or a test image's boot options, of any bytes. It
-//! either says why it refuses them or gives settings whose lease never ends
-//! and whose prefix and port are in range; it never panics.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

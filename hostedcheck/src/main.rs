@@ -1,35 +1,3 @@
-//! Runs the hosted programs: `hosted-std`, an unmodified Rust program
-//! built against Rust's own `std`, and `hosted-c`, a C program written
-//! against `silica.h`, each linked with the hosted runtime
-//! (`system/hosted`) and nothing else.
-//!
-//! Each runs in a sandbox of two directories of the data volume, made
-//! for it here: `work`, which it may change and which holds a file it is
-//! given, and `ro`, which it may only read. That is all it holds: no other
-//! directory, no service, no name above either (each program checks what
-//! it can and cannot reach, and exits with a failure if anything is
-//! wrong). Once a program says it is done (it creates `ready` in `work`,
-//! which the watch on `work` tells this service of), the capability to
-//! `work` it was given is revoked while it runs: every later use of it
-//! fails, as `EACCES`, which the program waits to see before it exits.
-//!
-//! `hosted-std` is also started to make a fault that no handler of its own
-//! answers: this program must be told of it as of one in a program that has
-//! none.
-//!
-//! `TEST hosted.<std|c> PASS` once a program exited with 0; `HOSTEDCHECK
-//! OK` once both did.
-//!
-//! What the programs print is in the log as `hostedcheck/hosted-<name>`.
-//!
-//! `hosted-std` is also given the network stack, to listen on port 7 and
-//! nothing more (this service's own capability, lent): it refuses another
-//! port and connecting out itself, and serves the connection the test's
-//! host makes.
-//!
-//! Grants: 0 a directory of the data volume, to make the sandboxes in;
-//! 1 the service manager (`logs`: the programs' logs); 2 the network stack
-//! (`listen=7`); 3 and 4 the programs' images.
 #![no_std]
 #![no_main]
 
@@ -60,16 +28,12 @@ const TCP: Cap = Cap(slots::FIRST_GRANT + 2);
 const TCP_LOOPBACK: Cap = Cap(slots::FIRST_GRANT + 3);
 const IMAGES: [(&str, u64); 3] = [("std", slots::FIRST_GRANT + 4), ("c", slots::FIRST_GRANT + 5), ("net", slots::FIRST_GRANT + 4)];
 const SECOND: u64 = 1_000_000_000;
-/// The longest a program may take: it is a test, judged against the
-/// harness's own limit.
 const LIMIT_NS: u64 = 60 * SECOND;
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 
 type Dir = dir::Client<Channel, Handle>;
 
-/// A capability of this program's, derived into a new slot: revoking it
-/// takes back whatever was derived from it, and only that.
 fn lend(cap: Cap, rights: Rights) -> Result<Handle, String> {
     let slot = free_slot().ok_or("no free slot")?;
     if let Err(e) = sys::cap_derive(slots::SPACE, slot, cap, rights, 0) {
@@ -79,8 +43,6 @@ fn lend(cap: Cap, rights: Rights) -> Result<Handle, String> {
     Ok(Handle::new(Cap(slot)))
 }
 
-/// A program's image: the file in `slot`, copied (the frame is the service
-/// manager's; zeros follow the image in it).
 fn image(slot: u64) -> Result<Vec<u8>, String> {
     let info = sys::inspect_slot(slots::SPACE, slot).ok().flatten().ok_or("the image is not there")?;
     if info.ty != ObjectType::Frame {
@@ -92,8 +54,6 @@ fn image(slot: u64) -> Result<Vec<u8>, String> {
     Ok(image)
 }
 
-/// A log for the program `name`, from the service manager: the ring and
-/// what wakes the log service. `None`: the program prints to the console.
 fn log(name: &str) -> Option<(Object, Handle)> {
     let ring = Object::new(ObjectType::Frame, silica_rt::log::BITS).ok()?;
     let lent = lend(ring.cap(), Rights(Rights::READ.0 | Rights::WRITE.0)).ok()?;
@@ -102,10 +62,6 @@ fn log(name: &str) -> Option<(Object, Handle)> {
     Some((ring, wake))
 }
 
-/// Wait, up to a second, until the log service has read what is in the
-/// log `ring`: the rings are this program's memory and go when it ends,
-/// with whatever a program wrote last and the log service had not yet
-/// read (as a failing program's last words were).
 fn drained(ring: Cap) {
     let Ok(region) = mem::peer(ring, silica_rt::log::BITS, Rights::READ) else { return };
     let Some(view) = Producer::<{ silica_rt::log::RECORD }>::new(region, silica_rt::log::RECORDS) else { return };
@@ -115,7 +71,6 @@ fn drained(ring: Cap) {
     }
 }
 
-/// A new directory `name` in `parent`, holding one file.
 fn directory(parent: &mut Dir, name: &str, file: &str, text: &[u8]) -> Result<(Dir, Handle), String> {
     let h = parent.create_dir(name).map_err(|e| format!("creating {name}: {e:?}"))?.dir;
     let mut d: Dir = dir::Client::from(Channel::new(h.cap()));
@@ -126,7 +81,6 @@ fn directory(parent: &mut Dir, name: &str, file: &str, text: &[u8]) -> Result<(D
     Ok((d, h))
 }
 
-/// Where each of a program's threads is: what a test that hangs says.
 fn where_stuck(name: &str, child: &silica_proc::Child) {
     for slot in 0..1u64 << 10 {
         if let Ok(t) = sys::inspect_thread_in(child.space(), slot) {
@@ -141,8 +95,6 @@ fn where_stuck(name: &str, child: &silica_proc::Child) {
     }
 }
 
-/// Whether this program can have `given.txt` of `work` to itself, waiting
-/// for it up to a second if it is to.
 fn lockable(work: &mut Dir, wait: bool) -> Result<bool, String> {
     let h = work.open_file("given.txt", READ | WRITE).map_err(|e| format!("opening given.txt: {e:?}"))?.file;
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
@@ -151,7 +103,6 @@ fn lockable(work: &mut Dir, wait: bool) -> Result<bool, String> {
         .map_err(|e| format!("lock: {e:?}"))?
         .held
         || wait && sys::recv(note.cap(), Wait::Until(silica_rt::clock().now() + SECOND)).is_ok();
-    // SAFETY: nothing of this program's waits on it any longer.
     unsafe { note.destroy() };
     Ok(held)
 }
@@ -160,13 +111,9 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     let image = image(slot)?;
     let (mut work, work_cap) = directory(root, &format!("hosted-{name}"), "given.txt", b"given by the parent\n")?;
     let (mut ro_full, _ro_cap) = directory(root, &format!("hosted-{name}-ro"), "readme.txt", b"read only\n")?;
-    // Read-only by the file service's scopes: the program may lend it on,
-    // and whatever it lends can only read.
     let ro = ro_full.restrict(READ).map_err(|e| format!("restrict: {e:?}"))?.dir;
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     work.watch(lend(note.cap(), Rights::WRITE)?).map_err(|e| format!("watch: {e:?}"))?;
-    // What the program holds of `work`: derived from this, which is
-    // revoked once it says it is ready.
     let theirs = lend(work_cap.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0))?;
     let call = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0);
     let mut dns_handle: Option<Handle> = None;
@@ -188,7 +135,6 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     } else {
         ""
     };
-    // Options are the environment: std reads its threads' stack size there.
     let options = format!("dirs=work:0,ro:1{net_opts} mode={name} arg=phase1-arg RUST_MIN_STACK=262144");
     let prog = Program {
         mem_bits: 24,
@@ -214,8 +160,6 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
         };
         if m.signals().is_some() {
             if !revoked && work.open_file("ready", READ).is_ok() {
-                // Its lock is on a file it can no longer reach, and is still
-                // its own: only its end (below) lets go of it.
                 if name == "std" && lockable(&mut work, false)? {
                     break Err(String::from("a file hosted-std has locked was locked again"));
                 }
@@ -248,8 +192,6 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
         }
     };
     child.destroy().map_err(|e| format!("hosted-{name} cannot be destroyed: {e:?}"))?;
-    // SAFETY: the notification's only other holder, the file service's
-    // watch, signals a slot nobody waits on once it is gone.
     unsafe { note.destroy() };
     result?;
     if name == "std" && !lockable(&mut work, true)? {
@@ -258,14 +200,12 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     Ok(())
 }
 
-/// Expected fault kind and word 1 of the fault message.
 const FAULTS: [(&str, sys::Fault, u64); 3] = [
     ("declined", sys::Fault::Page, 0x1_2340),
     ("inherited", sys::Fault::Page, 0x1_2340),
     ("breakpoint", sys::Fault::Exception, arch::BREAKPOINT),
 ];
 
-/// Start a child whose fault must reach its parent despite any handler.
 fn faults(parent: &Parent, (name, kind, address): (&str, sys::Fault, u64), id: u64) -> Result<(), String> {
     let image = image(IMAGES[0].1)?;
     let options = format!("fault={name}");
@@ -303,8 +243,6 @@ fn main(info: &'static ProcessInfo) -> i64 {
     let parent = Parent { fault: endpoint.cap(), ..Parent::of(info, endpoint.cap(), scratch) };
     let mut root: Dir = dir::Client::from(Channel::new(ROOT));
     let mut failed = 0;
-    // The logs outlive the programs: the log service reads what they
-    // wrote after they are gone, from rings that must still be there.
     let logs: Vec<_> = IMAGES.iter().map(|(name, _)| log(&format!("hosted-{name}"))).collect();
     for (id, (name, slot)) in IMAGES.into_iter().enumerate() {
         match run(&parent, &mut root, name, slot, id as u64 + 1, logs[id].as_ref()) {

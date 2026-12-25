@@ -1,40 +1,28 @@
-//! ICMP for IPv4 (RFC 792): echo requests and replies. Other messages are
-//! parsed as their type and code, checksum checked, and left to the stack.
-
 use crate::Malformed;
 use crate::checksum;
 
-/// The header: type, code, checksum, and four bytes the type defines.
 pub const HEADER: usize = 8;
-/// An echo reply.
 pub const ECHO_REPLY: u8 = 0;
-/// A destination that cannot be reached.
 pub const UNREACHABLE: u8 = 3;
-/// An echo request.
 pub const ECHO_REQUEST: u8 = 8;
 
-/// A message: its type and code, the four type-defined bytes, the rest.
 #[derive(Clone, Copy, Debug)]
 pub struct Message<'a> {
     pub kind: u8,
     pub code: u8,
-    /// For echoes: the identifier and sequence number.
     pub rest: [u8; 4],
     pub data: &'a [u8],
 }
 
 impl Message<'_> {
-    /// An echo's identifier.
     pub fn id(&self) -> u16 {
         u16::from_be_bytes([self.rest[0], self.rest[1]])
     }
-    /// An echo's sequence number.
     pub fn seq(&self) -> u16 {
         u16::from_be_bytes([self.rest[2], self.rest[3]])
     }
 }
 
-/// Read a message (an IPv4 payload).
 pub fn parse(p: &[u8]) -> Result<Message<'_>, Malformed> {
     if p.len() < HEADER {
         return Err(Malformed::Truncated);
@@ -45,15 +33,8 @@ pub fn parse(p: &[u8]) -> Result<Message<'_>, Malformed> {
     Ok(Message { kind: p[0], code: p[1], rest: [p[4], p[5], p[6], p[7]], data: &p[HEADER..] })
 }
 
-/// "Fragmentation needed and don't fragment set" (type 3, code 4).
 pub const FRAGMENTATION_NEEDED: u8 = 4;
 
-/// What a "fragmentation needed" message says (RFC 1191): the most the
-/// next hop carries (bytes) and the TCP segment it quotes, as its sender
-/// sent it: source and destination address, ports, sequence number. `None`
-/// for any other message, or one that quotes no TCP segment whole enough.
-/// A router that gives no size (an older one, 0) is taken to carry half the
-/// packet it quotes.
 pub fn too_big(m: &Message<'_>) -> Option<(u16, QuotedTcp)> {
     if m.kind != UNREACHABLE || m.code != FRAGMENTATION_NEEDED {
         return None;
@@ -82,7 +63,6 @@ pub fn too_big(m: &Message<'_>) -> Option<(u16, QuotedTcp)> {
     ))
 }
 
-/// The TCP segment an ICMP error quotes ([`too_big`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuotedTcp {
     pub src: crate::Ipv4,
@@ -92,7 +72,6 @@ pub struct QuotedTcp {
     pub seq: u32,
 }
 
-/// The UDP datagram an ICMPv4 Fragmentation Needed error quotes ([`too_big_udp`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuotedUdp {
     pub src: crate::Ipv4,
@@ -101,8 +80,6 @@ pub struct QuotedUdp {
     pub dst_port: u16,
 }
 
-/// Parse an ICMPv4 Type 3 Code 4 ("Fragmentation needed") message quoting a UDP
-/// datagram (RFC 1191 / RFC 8899 QUIC DPLPMTUD).
 pub fn too_big_udp(m: &Message<'_>) -> Option<(u16, QuotedUdp)> {
     if m.kind != UNREACHABLE || m.code != FRAGMENTATION_NEEDED {
         return None;
@@ -125,8 +102,6 @@ pub fn too_big_udp(m: &Message<'_>) -> Option<(u16, QuotedUdp)> {
     ))
 }
 
-/// Write an echo request or reply (`kind`) carrying `data`; returns its
-/// length.
 pub fn echo(out: &mut [u8], kind: u8, id: u16, seq: u16, data: &[u8]) -> Option<usize> {
     let len = HEADER + data.len();
     let m = out.get_mut(..len)?;
@@ -157,9 +132,6 @@ mod tests {
         assert!(echo(&mut b[..10], ECHO_REPLY, 0, 0, &[0; 3]).is_none());
     }
 
-    /// A router's "fragmentation needed": its size and the quoted segment's
-    /// addresses, ports and sequence number; nothing from another message,
-    /// a quote too short, or one of another protocol.
     #[test]
     fn a_router_s_word_on_a_packet_too_large_is_read() {
         let mut quote = [0u8; 28];

@@ -1,10 +1,3 @@
-//! [`Surface`] against a compositor built to fail: a fake runtime
-//! ([`Mock`]) whose channels reach an in-process compositor that can exit
-//! (`peer_gone`), revoke the surface, refuse sizes, and write a ring that
-//! announces more records than it holds. Every case checks that the
-//! surface neither hangs nor draws into the buffer on screen, and reports
-//! what the kernel would have told it.
-
 extern crate std;
 
 use super::*;
@@ -20,10 +13,8 @@ use silica_shm::ring;
 
 use crate::platform::{Grant, Platform};
 
-/// A capability the fake runtime hands out: plain, a lent ring, or lent pixels (their address).
 #[derive(Debug)]
 enum MockCap {
-    /// An endpoint or notification (its kernel object type).
     Plain(&'static str),
     Ring(Mmio),
     Pixels(usize),
@@ -40,53 +31,31 @@ impl Capability for MockCap {
 
 #[derive(Default)]
 struct World {
-    /// What every call fails with (the compositor exited, or revoked us).
     fail: Option<TransportError>,
-    /// Size of the first configure.
     configure: (u32, u32),
-    /// Configures sent `(serial, width, height)`; `attach` accepts only the
-    /// size of the one last acknowledged, as the compositor does.
     sent: Vec<(u64, u32, u32)>,
     acked_size: Option<(u32, u32)>,
-    /// Pixel memory above this size exponent cannot be had (`None`: any).
     pixel_bits_limit: Option<u8>,
-    /// The minimum `create_window` carried.
     created_min: Option<(u32, u32)>,
-    /// The event ring the client lent.
     ring: Option<Mmio>,
-    /// GPU buffers attached: slot, size, stride in bytes.
     gpu_attached: Vec<(u32, u32, u32, u32)>,
-    /// Sizes attached, in order.
     attached: Vec<(u32, u32)>,
     front: Option<usize>,
     back: Option<usize>,
-    /// Address of the buffer on screen.
     shown: Option<usize>,
-    /// Times the buffer on screen was let go of (its window left the screen).
     shown_lost: u32,
-    /// Surfaces made, and attaches still to be refused (a compositor that took
-    /// neither the new size nor the old).
     creates: u32,
     refuse_attaches: u32,
     presents: Vec<u32>,
-    /// The configure serial each present named.
     drawn_for: Vec<u64>,
     acked: Vec<u64>,
-    /// Window actions asked for, in order; refused while `refuse_actions`.
     actions: Vec<(Tile, bool)>,
     refuse_actions: bool,
-    /// Clipboard texts that reached the compositor.
     clipboard: Vec<String>,
-    /// Last glass regions sent to the compositor.
     glass: Vec<Vec<WireRect>>,
-    /// Number of presents that carried a `frame_done` notification cap.
     paced_presents: usize,
-    /// Badges passed to `derive` when connecting.
     derived_badges: Vec<u64>,
-    /// Whether the custom surface-channel factory was invoked.
     custom_factory_used: bool,
-    /// Optional extra event pushed into the ring during `create_window` before
-    /// `Surface::connect()` arms `events.sleep()`.
     extra_on_create: Option<UiEvent>,
     local_signals: Vec<u64>,
     fail_signal: bool,
@@ -141,7 +110,6 @@ struct Pixels(Vec<u32>);
 impl Drop for Pixels {
     fn drop(&mut self) {
         let addr = self.0.as_ptr() as usize;
-        // A buffer let go of is revoked: the compositor can no longer show it.
         let _ = WORLD.try_with(|w| {
             if let Ok(mut w) = w.try_borrow_mut() {
                 if w.shown == Some(addr) {
@@ -236,7 +204,6 @@ impl surface::Server<MockCap> for World {
         self.attached.push((width, height));
         self.front = Some(mem_of(&pixels));
         self.back = None;
-        // The compositor shows the new buffer at once (its last frame until a present).
         self.shown = self.front;
         Ok(surface::AttachReply {})
     }
@@ -422,7 +389,6 @@ impl compositor::Server<MockCap> for World {
         let MockCap::Ring(region) = ring else { return Err(compositor::Error::BadMemory) };
         self.created_min = Some((min_width, min_height));
         self.creates += 1;
-        // The window's first `Configure` is in its ring before the reply.
         self.ring = Some(region);
         let (width, height) = self.configure;
         self.sent.push((7, width, height));
@@ -580,14 +546,12 @@ fn connected() -> Surface<Mock> {
     s
 }
 
-/// Queue `ev` on the ring the client lent, as the compositor does.
 fn send(ev: UiEvent) {
     let ring = world(|w| w.ring).expect("ring lent");
     let mut p = ring::Producer::<RECORD_SIZE>::new(ring, UI_EVENT_RING_CAP).expect("ring");
     p.push(&ev.encode()).expect("room");
 }
 
-/// Queue a configure the compositor remembers (so it can be acknowledged).
 fn send_configure(width: u32, height: u32, flags: u32, serial: u32, scale_pct: u16) {
     world(|w| w.sent.push((u64::from(serial), width, height)));
     send(UiEvent::Configure { width, height, flags, serial, scale_pct });
@@ -629,7 +593,6 @@ fn a_compositor_that_exits_mid_resize_is_reported_not_waited_for() {
     assert!(s.frame().is_none(), "no buffer to draw into without a compositor");
     assert!(!s.present(&[]));
 
-    // A new compositor comes up (`SIG_COMPOSITOR_RESTART`): connect again.
     world(|w| w.fail = None);
     assert!(s.connect());
     assert_eq!(s.lost(), None);
@@ -648,7 +611,6 @@ fn a_revoked_surface_is_reported_as_revoked() {
 #[test]
 fn without_memory_for_a_configured_size_the_acknowledged_one_stays() {
     let mut s = connected();
-    // 800x600 fits in 2^21 bytes; 1600x1200 needs 2^23, which cannot be had.
     world(|w| w.pixel_bits_limit = Some(21));
     send_configure(1600, 1200, 1, 8, 100);
     let mut out = Vec::new();
@@ -660,7 +622,6 @@ fn without_memory_for_a_configured_size_the_acknowledged_one_stays() {
     assert_eq!(out, [UiEvent::Configure { width: 800, height: 600, flags: 1, serial: 8, scale_pct: 100 }]);
     assert!(drawing_addr(&mut s) != 0);
 
-    // Memory back: the next configure is followed.
     world(|w| w.pixel_bits_limit = None);
     send_configure(1600, 1200, 1, 9, 100);
     s.poll_events(&mut out);
@@ -672,7 +633,6 @@ fn without_memory_for_a_configured_size_the_acknowledged_one_stays() {
 fn the_compositor_is_told_the_minimum_and_its_configure_is_followed() {
     let mut s = connected();
     assert_eq!(world(|w| w.created_min), Some((100, 80)), "the minimum goes to the compositor");
-    // Tiled on a small screen: below the minimum, and still the size to draw.
     send_configure(60, 40, 0b10, 9, 200);
     let mut out = Vec::new();
     s.poll_events(&mut out);
@@ -698,7 +658,6 @@ fn an_unchanged_size_is_still_acknowledged() {
 fn a_ring_announcing_more_than_it_holds_is_skipped_not_trusted() {
     let mut s = connected();
     send_configure(800, 600, 0, 8, 100);
-    // The compositor claims a thousand records in a ring of 128.
     let ring = world(|w| w.ring).expect("ring");
     let tail = ring.read32(0);
     ring.write32(0, tail.wrapping_add(1000));
@@ -707,7 +666,6 @@ fn a_ring_announcing_more_than_it_holds_is_skipped_not_trusted() {
     assert!(out.is_empty(), "records read from a broken ring: {out:?}");
     assert!(s.is_connected());
 
-    // Once the producer writes sense again, events flow.
     send_configure(800, 600, 0b10, 9, 100);
     s.poll_events(&mut out);
     assert_eq!(out, [UiEvent::Configure { width: 800, height: 600, flags: 0b10, serial: 9, scale_pct: 100 }]);
@@ -772,7 +730,6 @@ fn custom_channel_factory_event_signal_and_seqlock_state_are_used() {
     let badges = world(|w| w.derived_badges.clone());
     assert!(badges.contains(&custom_sig), "event notification must carry custom signal bit");
 
-    // Seqlock level-triggered state slot delivers configure + accent even without a ring record.
     let ring = world(|w| w.ring).expect("ring");
     world(|w| w.sent.push((12, 900, 700)));
     let mut slot = silica_shm::seqlock::SeqSlotWriter::<STATE_SLOT_WORDS>::new(ring, STATE_SLOT_OFFSET).expect("slot");
@@ -791,7 +748,6 @@ fn custom_channel_factory_event_signal_and_seqlock_state_are_used() {
     assert_eq!((s.width(), s.height(), s.scale_pct(), s.accent(), s.dark_theme()), (900, 700, 150, 3, true));
     assert!(out.iter().any(|e| matches!(e, UiEvent::Configure { width: 900, height: 700, serial: 12, scale_pct: 150, .. })));
 
-    // Push-model accessibility tree sends cleanly via set_a11y_tree.
     let mut tree = A11yTree::new();
     tree.push(silica_ui::a11y::A11yNode::new(0, silica_ui::a11y::Role::Button, "OK", "", silica_ui::gamma::Rect::new(0, 0, 40, 24)));
     assert!(s.push_a11y_tree(&tree));
@@ -809,10 +765,6 @@ fn present_paced_and_glass_regions_reach_compositor() {
     assert!(world(|w| w.derived_badges.contains(&SIG_FRAME_DONE)));
 }
 
-/// Maximize or resize never takes a window off the screen: the buffer
-/// shown is let go of only after the buffer of the new size is attached,
-/// whichever of the two was shown, growing and shrinking. (It was let go of
-/// first, and the compositor took the revoked buffer for the client gone.)
 #[test]
 fn a_resize_keeps_the_window_on_screen_until_the_new_size_is_attached() {
     for presents in 1..=2 {
@@ -832,9 +784,6 @@ fn a_resize_keeps_the_window_on_screen_until_the_new_size_is_attached() {
     }
 }
 
-/// A compositor that is there but takes neither the new size nor the old
-/// one is not a compositor gone: the window is made again, at the size
-/// configured, rather than waiting for a restart that never comes.
 #[test]
 fn a_surface_refused_both_sizes_is_made_again_not_given_up() {
     let mut s = connected();
@@ -849,8 +798,6 @@ fn a_surface_refused_both_sizes_is_made_again_not_given_up() {
     assert!(s.present(&[]));
 }
 
-/// Every frame says which configure it was drawn for: the one applied when
-/// its buffer was handed out, not one that arrived while it was drawn.
 #[test]
 fn a_present_names_the_configure_its_frame_was_drawn_for() {
     let mut s = connected();
@@ -858,13 +805,11 @@ fn a_present_names_the_configure_its_frame_was_drawn_for() {
     assert_eq!(world(|w| w.drawn_for.clone()), [7]);
     assert!(!s.behind());
 
-    // Focus and theme arrive in a configure: the window is behind until it presents.
     send_configure(800, 600, 0b10, 8, 100);
     let mut out = Vec::new();
     s.poll_events(&mut out);
     assert!(s.behind());
     let _ = s.frame();
-    // A configure applied after the buffer was handed out is not in this frame.
     send_configure(800, 600, 0b11, 9, 100);
     s.poll_events(&mut out);
     assert!(s.present(&[]));
@@ -891,7 +836,6 @@ fn a_gpu_drawn_surface_acknowledges_a_size_with_the_frame_that_has_it() {
     assert_eq!(world(|w| (w.gpu_attached.clone(), w.paced_presents)), (vec![(0, 800, 600, 3200), (1, 800, 600, 3200)], 2));
     assert!(!s.behind());
 
-    // A new size: the old frames stay on screen, unacknowledged, until a frame has it.
     send_configure(1000, 700, 0, 8, 100);
     s.poll_events(&mut Vec::new());
     assert_eq!((s.width(), s.height()), (1000, 700));
@@ -900,7 +844,6 @@ fn a_gpu_drawn_surface_acknowledges_a_size_with_the_frame_that_has_it() {
     assert!(s.attach_gpu(0, buffer(), 4000, 1) && s.present_gpu(0, &[], s.configured(), 1 << 40));
     assert_eq!(world(|w| w.acked.clone()), vec![serial, 8]);
 
-    // The same size again is acknowledged at once.
     send_configure(1000, 700, 1, 9, 100);
     s.poll_events(&mut Vec::new());
     assert_eq!(world(|w| w.acked.clone()), vec![serial, 8, 9]);
@@ -923,10 +866,6 @@ fn a_surface_drawn_by_a_software_driver_lends_the_drivers_frames() {
     assert!(world(|w| w.gpu_attached.is_empty() && w.back.is_some() && w.back != w.front));
 }
 
-/// If a second event arrives in the surface's event ring before `Surface::connect()`
-/// calls `events.sleep()`, `events.sleep()` clears `SLEEPING` and returns `false`.
-/// Ignoring that `false` leaves the ring disarmed so subsequent input (such as
-/// clicking Escape on a newly opened Command Prism overlay) never wakes the client.
 #[test]
 fn connect_keeps_event_wakeups_armed_when_extra_event_arrives_before_sleep() {
     world(|w| {

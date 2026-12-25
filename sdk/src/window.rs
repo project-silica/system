@@ -1,7 +1,3 @@
-//! Ergonomic capability-scoped GUI windowing, 12 px translucent Silica chrome,
-//! zero-idle-wakeup event loop, release-before-grow resizing, and `silica.ui.A11y`
-//! serving, built on [`Surface`].
-
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_protocols::ui::a11y::Action as A11yAction;
@@ -23,17 +19,11 @@ pub use crate::surface::{HeaderControl, next_expand_tile, next_split_tile};
 pub use crate::surface::{MAX_SURFACE_HEIGHT, MAX_SURFACE_WIDTH, surface_frame_bits, tile_from_configure_flags};
 use crate::surface::{SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
 
-/// Minimum supported surface width in logical pixels.
 pub const MIN_SURFACE_WIDTH: u32 = 240;
-/// Minimum supported surface height in logical pixels.
 pub const MIN_SURFACE_HEIGHT: u32 = 160;
-/// Standard two-row tabbed frosted-glass window header height in pixels.
 pub const TABBED_HEADER_HEIGHT: u32 = 68;
-/// Outer corner radius of Silica desktop windows in pixels.
 pub const WINDOW_CORNER_RADIUS: f32 = 12.0;
 
-/// Clamp a requested initial surface size to `MIN_SURFACE_*..=MAX_SURFACE_*` (the
-/// compositor configures the size actually drawn).
 pub const fn clamp_surface_size(width: u32, height: u32) -> (u32, u32) {
     let w = if width < MIN_SURFACE_WIDTH {
         MIN_SURFACE_WIDTH
@@ -52,32 +42,18 @@ pub const fn clamp_surface_size(width: u32, height: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Configuration for opening an [`AppWindow`].
 #[derive(Clone, Debug)]
 pub struct WindowConfig {
-    /// Human-readable window title displayed in the header and Dock.
     pub title: String,
-    /// Initial requested width in logical pixels (clamped to `240..=3840`).
     pub width: u32,
-    /// Initial requested height in logical pixels (clamped to `160..=2160`).
     pub height: u32,
-    /// Frosted-glass header height in pixels (default [`DEFAULT_HEADER_HEIGHT`] = `36`).
     pub header_height: u32,
-    /// Compositor surface role (default [`SurfaceRole::Normal`]).
     pub role: SurfaceRole,
-    /// When `true` (default), [`AppWindow`] automatically clears transparent
-    /// 12 px rounded corners, paints the themed body and translucent header
-    /// with interactive `[split] [expand] [x]` controls before calling
-    /// [`App::render`]. Set `false` to call [`RenderCtx::draw_header`] manually
-    /// (for example to supply custom badges or horizontal tabs).
     pub auto_chrome: bool,
-    /// Optional status badge rendered beside the window title when `auto_chrome` is enabled.
     pub header_badge: Option<(String, bool)>,
 }
 
 impl WindowConfig {
-    /// Create a standard [`SurfaceRole::Normal`] window configuration with
-    /// automatic 12 px translucent Silica chrome.
     pub fn new(title: impl Into<String>, width: u32, height: u32) -> Self {
         let title = title.into();
         let (w, h) = clamp_surface_size(width, height);
@@ -92,92 +68,63 @@ impl WindowConfig {
         }
     }
 
-    /// Override the frosted-glass header strip height in pixels.
     pub fn with_header_height(mut self, header_height: u32) -> Self {
         self.header_height = header_height;
         self
     }
 
-    /// Enable or disable automatic window header & rounded body drawing.
     pub fn with_auto_chrome(mut self, auto_chrome: bool) -> Self {
         self.auto_chrome = auto_chrome;
         self
     }
 
-    /// Set an optional status pill badge `(label, is_ok)` shown in the automatic header.
     pub fn with_badge(mut self, label: impl Into<String>, is_ok: bool) -> Self {
         self.header_badge = Some((label.into(), is_ok));
         self
     }
 }
 
-/// Why opening an [`AppWindow`] failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowError {
-    /// Application does not hold a live `ui` (`silica.ui.Compositor:surface`) grant.
     NoCompositorGrant,
-    /// Kernel refused creating the local `silica.ui.A11y` endpoint (out of memory/slots).
     EndpointAllocFailed,
 }
 
-/// Frame rendering context passed to [`App::render`].
 pub struct RenderCtx<'a> {
-    /// Software `BGRA8888` canvas sized to `(width, height)`.
     pub canvas: Canvas<'a>,
-    /// Shared TrueType glyph cache (`FontFamily::Sans` / `FontFamily::Mono`).
     pub atlas: &'a mut GlyphAtlas,
-    /// Accessibility tree for the current frame (`silica.ui.A11y`).
     pub a11y: &'a mut A11yTree,
-    /// Active desktop theme kind (`DaylightQuartz` or `DarkPrism`).
     pub theme_kind: ThemeKind,
-    /// Active semantic color palette matching `theme_kind`.
     pub theme: &'static Theme,
-    /// Current surface width in logical pixels.
     pub width: u32,
-    /// Current surface height in logical pixels.
     pub height: u32,
-    /// Frosted-glass header strip height in logical pixels.
     pub header_height: u32,
-    /// Whether this window currently holds keyboard focus.
     pub focused: bool,
-    /// Current compositor tile state.
     pub tile: Tile,
-    /// Root `Role::Window` A11y node ID (if header/chrome created one).
     pub window_a11y_id: u32,
     header_state: HeaderState,
     header_hits: &'a mut WindowHeaderHits,
 }
 
 impl<'a> RenderCtx<'a> {
-    /// Rectangle of the usable client content area directly below the header strip.
     pub fn content_rect(&self) -> Rect {
         let hh = self.header_height.min(self.height);
         Rect::new(0, hh as i32, self.width, self.height.saturating_sub(hh))
     }
 
-    /// Corner radius of this window (`0.0` when maximized or tiled, `12.0` when floating).
     pub const fn corner_radius(&self) -> f32 {
         if matches!(self.tile, Tile::Floating) { WINDOW_CORNER_RADIUS } else { 0.0 }
     }
 
-    /// Fill the window body with the active theme's `surface_primary` background
-    /// (outer 16 px rounded corners and border rim are owned by the compositor).
     pub fn clear_window_surface(&mut self) {
         let full = Rect::new(0, 0, self.width, self.height);
         self.canvas.fill_rect(full, self.theme.surface_primary);
     }
 
-    /// Draw Silica's translucent rounded frosted-glass window header with
-    /// interactive hover/press states for the `[min] [split] [expand] [x]` controls.
-    ///
-    /// Automatically stores the returned [`WindowHeaderHits`] so [`AppWindow`]
-    /// handles pointer clicks and A11y actions on the window controls.
     pub fn draw_header(&mut self, title: &str, badge: Option<(&str, bool)>) -> WindowHeaderHits {
         self.draw_header_with_tabs(title, badge, &[], 0, None)
     }
 
-    /// Draw Silica's frosted-glass window header with optional horizontal tabs
-    /// and interactive hover/press feedback on the window controls.
     pub fn draw_header_with_tabs(
         &mut self,
         title: &str,
@@ -193,8 +140,6 @@ impl<'a> RenderCtx<'a> {
         }
         let maximized_or_tiled = !matches!(self.tile, Tile::Floating);
 
-        // Leave the header transparent so the compositor's `MaterialService` renders
-        // live linear-light `MaterialKind::Toolbar` glass behind the controls and title.
         for y in hdr_rect.y..hdr_rect.bottom() {
             let off = (y as usize) * (self.canvas.stride as usize) + (hdr_rect.x as usize);
             let w = hdr_rect.w as usize;
@@ -218,18 +163,15 @@ impl<'a> RenderCtx<'a> {
         };
         let mut hits = draw_window_header_v2(&mut self.canvas, self.atlas, self.theme, hdr_rect, &opts, &mut hdr_a11y);
 
-        // Header nodes go under the window root; control IDs then name nodes in the window's tree.
         graft_header_a11y(self.a11y, self.window_a11y_id, &hdr_a11y, &mut hits);
 
         *self.header_hits = hits.clone();
         hits
     }
 
-    /// No-op: the compositor owns the 16 px rounded corners and 1 px specular rim/border.
     pub fn draw_window_border(&mut self) {}
 }
 
-/// Event context passed to [`App::on_event`] and [`App::on_a11y_action`].
 pub struct EventCtx<'a> {
     grants: &'a Grants,
     header_hits: &'a WindowHeaderHits,
@@ -242,146 +184,101 @@ pub struct EventCtx<'a> {
 }
 
 impl<'a> EventCtx<'a> {
-    /// Current surface width in logical pixels.
     pub const fn width(&self) -> u32 {
         self.surface.width()
     }
 
-    /// Current surface height in logical pixels.
     pub const fn height(&self) -> u32 {
         self.surface.height()
     }
 
-    /// Active desktop theme kind (`DaylightQuartz` or `DarkPrism`).
     pub const fn theme_kind(&self) -> ThemeKind {
         theme_kind(self.surface.dark_theme())
     }
 
-    /// Active semantic theme palette.
     pub fn theme(&self) -> &'static Theme {
         theme(self.theme_kind())
     }
 
-    /// Whether the window currently has keyboard focus.
     pub const fn focused(&self) -> bool {
         self.surface.focused()
     }
 
-    /// Current compositor tile state.
     pub const fn tile(&self) -> Tile {
         self.surface.tile()
     }
 
-    /// Application's startup capability grants.
     pub const fn grants(&self) -> &Grants {
         self.grants
     }
 
-    /// Last rendered window header hit rectangles (for tab hit-testing).
     pub const fn header_hits(&self) -> &WindowHeaderHits {
         self.header_hits
     }
 
-    /// Schedule a repaint and damage present after event processing completes.
     pub fn request_redraw(&mut self) {
         self.redraw = true;
     }
 
-    /// Request closing the window and exiting the event loop cleanly.
     pub fn request_close(&mut self) {
         self.close_requested = true;
     }
 
-    /// Request a window tile transition (`Floating`, `Left`, `Right`, `Maximized`).
     pub fn request_tile(&mut self, tile: Tile) {
         self.tile_request = Some(tile);
     }
 
-    /// Dynamically update the status badge rendered in the window header when
-    /// `auto_chrome` is enabled.
     pub fn set_badge(&mut self, label: impl Into<String>, ok: bool) {
         self.badge_update = Some(Some((label.into(), ok)));
         self.redraw = true;
     }
 
-    /// Clear any status badge from the window header.
     pub fn clear_badge(&mut self) {
         self.badge_update = Some(None);
         self.redraw = true;
     }
 
-    /// Dynamically update the window title shown in the header and Dock.
     pub fn set_title(&mut self, title: impl Into<String>) {
         self.title_update = Some(title.into());
         self.redraw = true;
     }
 
-    /// Set the pointer cursor shape shown while the pointer is over or captured
-    /// by this window (deduplicated against the last requested cursor).
     pub fn set_cursor(&mut self, cursor: Cursor) {
         self.surface.set_cursor(cursor);
     }
 
-    /// Write UTF-8 text to the focus-gated desktop clipboard.
     pub fn clipboard_set(&mut self, text: &str) -> bool {
         self.surface.clipboard_set(text)
     }
 
-    /// Read UTF-8 text from the focus-gated desktop clipboard.
     pub fn clipboard_get(&mut self) -> Option<String> {
         self.surface.clipboard_get()
     }
 }
 
-/// Application trait driven by [`AppWindow::run`] and [`run_app`].
-///
-/// Implement [`App::render`] to paint your UI, [`App::on_event`] to react to
-/// keyboard, pointer, focus, theme, or resize events, and optionally
-/// [`App::build_a11y`] / [`App::on_a11y_action`] for full desktop accessibility.
 pub trait App {
-    /// Render the application frame into `ctx.canvas`.
     fn render(&mut self, ctx: &mut RenderCtx<'_>);
 
-    /// Handle one [`UiEvent`]. Return `true` to trigger a repaint and damage present.
     fn on_event(&mut self, ev: UiEvent, ctx: &mut EventCtx<'_>) -> bool {
         let _ = (ev, ctx);
         false
     }
 
-    /// Handle an accessibility action (`silica.ui.A11y::perform`) for `node`.
-    /// Return `true` if handled (triggering a repaint).
     fn on_a11y_action(&mut self, node: u32, action: A11yAction, ctx: &mut EventCtx<'_>) -> bool {
         let _ = (node, action, ctx);
         false
     }
 
-    /// Handle an application-defined notification bit on `slots::EVENTS`
-    /// (bits outside `silica_rt::END`, compositor restart `1 << 0`, and surface
-    /// events `1 << 16`). Return `true` to trigger a repaint and damage present.
     fn on_signal(&mut self, bits: u64, ctx: &mut EventCtx<'_>) -> bool {
         let _ = (bits, ctx);
         false
     }
 
-    /// Populate application-specific nodes into `tree`, attaching top-level
-    /// controls to `window_id` (`Role::Window`).
-    ///
-    /// Called immediately after [`App::render`]. Window chrome nodes added by
-    /// [`RenderCtx::draw_header`] are already present in `tree`.
     fn build_a11y(&mut self, tree: &mut A11yTree, window_id: u32) {
         let _ = (tree, window_id);
     }
 }
 
-/// Managed Silica desktop application window.
-///
-/// Handles:
-/// - `silica.ui.Surface` creation & compositor restart reconnection (`slots::EVENTS` bit 0)
-/// - Two client-lent buffers drawn in place, with release-before-grow resize (up to `3840x2160`)
-/// - 12 px translucent Silica frosted-glass window chrome and hover/press controls
-/// - Zero-idle-wakeup `UiEvent` ring consumption via `Listener::recv_listening(..., Wait::Forever)`
-/// - Full `silica.ui.A11y` tree pagination & action dispatch on the same single-threaded loop
-/// - Live theme synchronization (`DaylightQuartz` / `DarkPrism`)
 pub struct AppWindow {
     config: WindowConfig,
     grants: Grants,
@@ -391,7 +288,6 @@ pub struct AppWindow {
     header_hits: WindowHeaderHits,
     header_state: HeaderState,
     should_exit: bool,
-    /// Root `Role::Window` node of the last rendered accessibility tree.
     window_a11y_id: u32,
 }
 
@@ -400,14 +296,10 @@ const fn theme_kind(dark: bool) -> ThemeKind {
 }
 
 impl AppWindow {
-    /// Open a managed desktop window using the process's current capability [`Grants`].
     pub fn open(config: WindowConfig) -> Result<Self, WindowError> {
-        // The window's first `Configure`, in its ring at creation, carries the theme before anything renders.
         Self::open_inner(config, Grants::current(), false)
     }
 
-    /// Open a managed desktop window using `info` (`ProcessInfo::args[0]` carries
-    /// the initial dark-theme flag passed by `sessiond`).
     pub fn open_with_info(config: WindowConfig, info: &ProcessInfo) -> Result<Self, WindowError> {
         let grants = Grants::from_process(info);
         let initial_dark = info.args[0] != 0;
@@ -438,28 +330,22 @@ impl AppWindow {
         })
     }
 
-    /// Borrow the typed capability grants held by this application.
     pub const fn grants(&self) -> &Grants {
         &self.grants
     }
 
-    /// Current surface width in logical pixels.
     pub const fn width(&self) -> u32 {
         self.surface.width()
     }
 
-    /// Current surface height in logical pixels.
     pub const fn height(&self) -> u32 {
         self.surface.height()
     }
 
-    /// Current active theme kind.
     pub const fn theme_kind(&self) -> ThemeKind {
         theme_kind(self.surface.dark_theme())
     }
 
-    /// Run the zero-idle-wakeup event loop until the window is closed or `slots::EVENTS`
-    /// receives `silica_rt::END`. Returns the process exit code (`0` on clean exit).
     pub fn run<A: App>(mut self, app: &mut A) -> i64 {
         self.connect(app);
 
@@ -472,7 +358,6 @@ impl AppWindow {
         0
     }
 
-    /// Create the surface (if the compositor grant is live) and paint the first frame.
     fn connect<A: App>(&mut self, app: &mut A) {
         if self.grants.compositor().is_some_and(Grants::is_alive) && self.surface.connect() {
             self.render_and_present(app);
@@ -498,7 +383,6 @@ impl AppWindow {
         self.window_a11y_id = window_a11y_id;
 
         let mut ctx = RenderCtx {
-            // Drawn in place: the compositor is showing the other buffer.
             canvas,
             atlas: &mut self.atlas,
             a11y: &mut self.a11y,
@@ -529,7 +413,6 @@ impl AppWindow {
         app.build_a11y(&mut self.a11y, window_a11y_id);
         let _ = self.surface.push_a11y_tree(&self.a11y);
 
-        // A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
         self.surface.present(&[]);
     }
 
@@ -552,7 +435,6 @@ impl AppWindow {
     fn drain_surface_events<A: App>(&mut self, app: &mut A) {
         let mut pending = Vec::new();
         self.surface.poll_events(&mut pending);
-        // Every configure is drawn and presented, so the window settles.
         let mut dirty = self.surface.behind();
 
         for ev in pending {
@@ -570,7 +452,6 @@ impl AppWindow {
                 continue;
             }
 
-            // First check built-in header controls (`minimize` / `split` / `expand` / `close`).
             let hdr_act = self.header_state.handle_event(ev, &self.header_hits);
             if hdr_act != HeaderAction::None {
                 dirty |= self.apply_header_action(hdr_act);
@@ -628,8 +509,6 @@ impl AppWindow {
         }
     }
 
-    /// Run `f` with an [`EventCtx`] over the current window state and return
-    /// its result together with the requests the application made.
     fn with_event_ctx<R>(&mut self, f: impl FnOnce(&mut EventCtx<'_>) -> R) -> (R, CtxRequests) {
         let mut ctx = EventCtx {
             grants: &self.grants,
@@ -652,8 +531,6 @@ impl AppWindow {
         (r, requests)
     }
 
-    /// Carry out what the application asked for through an [`EventCtx`].
-    /// Returns `true` when it asked to close (the loop is ending).
     fn apply_requests(&mut self, requests: CtxRequests) -> bool {
         if let Some(badge) = requests.badge {
             self.config.header_badge = badge;
@@ -672,7 +549,6 @@ impl AppWindow {
     }
 }
 
-/// What an application asked for during one [`EventCtx`] callback.
 struct CtxRequests {
     redraw: bool,
     close: bool,
@@ -681,11 +557,6 @@ struct CtxRequests {
     title: Option<String>,
 }
 
-/// Open a standard Silica GUI window with title `title` and initial size
-/// `(width, height)` and run `app` until closed (strictly zero idle wakeups).
-///
-/// Returns `0` on clean exit, or `1` if the application lacks a `ui` grant or
-/// cannot allocate its local A11y endpoint.
 pub fn run_app<A: App>(title: &str, width: u32, height: u32, mut app: A) -> i64 {
     let config = WindowConfig::new(title, width, height);
     match AppWindow::open(config) {
@@ -694,7 +565,6 @@ pub fn run_app<A: App>(title: &str, width: u32, height: u32, mut app: A) -> i64 
     }
 }
 
-/// Open a configured Silica GUI window using `info` and run `app` until closed.
 pub fn run_app_with_config<A: App>(config: WindowConfig, info: &ProcessInfo, mut app: A) -> i64 {
     match AppWindow::open_with_info(config, info) {
         Ok(win) => win.run(&mut app),
@@ -702,23 +572,13 @@ pub fn run_app_with_config<A: App>(config: WindowConfig, info: &ProcessInfo, mut
     }
 }
 
-/// What a `silica.ui.A11y::perform` request resolves to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum A11yDispatch {
-    /// A window control: handled by the SDK.
     Header(HeaderAction),
-    /// Keyboard focus moves to the node; the app is told.
     Focus,
-    /// Anything else belongs to the application.
     App,
 }
 
-/// Decide who handles `action` on node `node_id`.
-///
-/// Window controls are recognised by the node IDs the SDK recorded when it
-/// drew them (`controls`), and a window close by `Dismiss` only on the window
-/// root (`window_root`). Names are labels the application chooses, so they
-/// never select a window action.
 fn classify_a11y_action(node_id: u32, action: A11yAction, controls: &WindowHeaderA11yIds, window_root: u32) -> A11yDispatch {
     let is = |id: u32| id != 0 && id == node_id;
     match action {
@@ -744,11 +604,8 @@ mod tests {
         assert_eq!(clamp_surface_size(4096, 2160), (4096, 2160));
         assert_eq!(clamp_surface_size(9000, 9000), (MAX_SURFACE_WIDTH, MAX_SURFACE_HEIGHT));
 
-        // 640 * 480 * 4 = 1,228,800 -> next_power_of_two = 2^21 (2 MiB)
         assert_eq!(surface_frame_bits(640, 480), Some(21));
-        // 1920 * 1200 * 4 = 9,216,000 -> next_power_of_two = 2^24 (16 MiB)
         assert_eq!(surface_frame_bits(1920, 1200), Some(24));
-        // Tiny surface floors at 4 KiB page (2^12)
         assert_eq!(surface_frame_bits(16, 16), Some(12));
     }
 
@@ -797,7 +654,6 @@ mod tests {
         assert!(!hits.close.is_empty());
         assert!(!hits.expand.is_empty());
         assert!(!hits.split.is_empty());
-        // Corner pixel (0, 0) stays fully transparent for 12 px rounded compositing.
         assert_eq!(pixels[0], 0);
 
         let mut state = HeaderState::default();
@@ -816,8 +672,6 @@ mod tests {
         );
     }
 
-    /// A window root, the SDK header, and an app subtree containing a hostile
-    /// button that impersonates the window's close control.
     struct HostileTree {
         tree: A11yTree,
         controls: WindowHeaderA11yIds,

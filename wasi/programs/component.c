@@ -1,16 +1,3 @@
-/* wasi-component: packed by `wasmpack` into a real WebAssembly Component
-   Model binary (\0asm\x0d\x00\x01\x00) exporting `wasi:cli/run@0.2.0`.
-   Verifies end-to-end inside Silica QEMU (`wasicheck`):
-   1. `wasi:cli/environment::get-environment` exposes ONLY explicit
-      `env=APP_MODE=sandbox` and never leaks host options (`module=`,
-      `dirs=`, `pages=`, `tcp=`, `dns=`).
-   2. Default-deny `wasi:sockets`: ungranted `tcp-socket.start-connect`
-      and `ip-name-lookup.resolve-addresses` fail with `access-denied`.
-   3. `wasi:filesystem/types` (`create-directory-at`, `rename-at`,
-      `unlink-file-at`, `metadata-hash-at`) work inside `work/` while
-      `..` escapes and mutations on `:r` preopen `ro/` fail.
-   4. Live mid-run `CapRevoke` on `work/` causes subsequent operations
-      to fail with `access`. */
 #include "wasi.h"
 
 static int failed;
@@ -30,7 +17,6 @@ static r_handle open_(i32 dir, const char *path, i32 oflags, i32 flags) {
 }
 
 EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
-  /* 1. Environment isolation: ONLY explicit `env=APP_MODE=sandbox`. */
   env_list env;
   get_environment(&env);
   check(env.len == 1, "exactly one explicit environment entry");
@@ -47,7 +33,6 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
     }
   }
 
-  /* 2. Default-deny sockets when tcp=/dns= are not granted. */
   i32 net = instance_network();
   r_handle sock;
   create_tcp_socket(0, &sock);
@@ -63,7 +48,6 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
   check(dns.err && dns.v.code == NET_ACCESS_DENIED, "ungranted ip-name-lookup returns access-denied");
   drop_network(net);
 
-  /* 3. Preopens and filesystem operations + sandbox boundaries. */
   preopens pre;
   get_directories(&pre);
   i32 work = -1, ro = -1;
@@ -112,7 +96,6 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
   rmdir_at(work, "sub", 3, &u);
   check(!u.err, "remove-directory-at work/sub");
 
-  /* Sandbox attacks: `..` escape and writes on `:r` preopen `ro/`. */
   mkdir_at(work, "../escape_dir", 13, &u);
   check(u.err && u.code == E_NOT_PERMITTED, "mkdir .. escape blocked");
   rename_at(work, "given.txt", 9, work, "../escape.txt", 13, &u);
@@ -135,7 +118,6 @@ EXPORT("wasi:cli/run@0.2.0#run") int run(void) {
   if (failed) return 1;
   say("wasi-component: env, sockets, and filesystem sandbox hold\n");
 
-  /* 4. Live mid-run CapRevoke on `work/`. */
   f = open_(work, "ready", O_CREATE, D_READ | D_WRITE);
   check(!f.err, "work/ready created");
   if (!f.err) drop_descriptor((i32)f.v.handle);

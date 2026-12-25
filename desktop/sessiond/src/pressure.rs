@@ -1,25 +1,12 @@
-//! Pure `#![no_std]` memory pressure policy and revocable `Untyped` lease
-//! ledger for `silica.system.Pressure` (BM-4).
-//!
-//! Kept free of syscalls so scope gating, cross-caller lease isolation,
-//! threshold transitions, and reclamation ordering are verified directly on
-//! the host with `cargo test`.
-
 use alloc::vec::Vec;
 use silica_protocols::system::pressure::{Error, Level};
 
-/// Maximum active pressure subscribers.
 pub const MAX_SUBSCRIBERS: usize = 64;
-/// Maximum active revocable memory leases across all callers.
 pub const MAX_LEASES: usize = 64;
-/// Maximum concurrent leases one caller may hold.
 pub const MAX_LEASES_PER_CALLER: usize = 8;
-/// Smallest revocable lease (64 KiB).
 pub const MIN_LEASE_BITS: u8 = 16;
-/// Largest single revocable lease (32 MiB).
 pub const MAX_LEASE_BITS: u8 = 25;
 
-/// Pure lease record parameterized over the caller's notification/object handles.
 pub struct LeaseEntry<N, U> {
     pub id: u64,
     pub caller: u64,
@@ -28,7 +15,6 @@ pub struct LeaseEntry<N, U> {
     pub untyped: U,
 }
 
-/// Pure memory-pressure state machine.
 pub struct PressureLedger<N, U> {
     next_id: u64,
     override_level: Option<Level>,
@@ -48,7 +34,6 @@ impl<N, U> PressureLedger<N, U> {
         Self { next_id: 1, override_level: None, last_level: Level::Normal, subscribers: Vec::new(), leases: Vec::new() }
     }
 
-    /// Compute pressure level purely from `(free_bytes, total_bytes)`.
     pub fn compute_level(free_bytes: u64, total_bytes: u64) -> Level {
         let total = total_bytes.max(1);
         let pct_free = free_bytes.saturating_mul(100) / total;
@@ -70,7 +55,6 @@ impl<N, U> PressureLedger<N, U> {
         }
     }
 
-    /// Effective pressure level: max of observed headroom and any explicit floor.
     pub fn effective_level(&self, free_bytes: u64, total_bytes: u64) -> Level {
         let computed = Self::compute_level(free_bytes, total_bytes);
         match self.override_level {
@@ -79,7 +63,6 @@ impl<N, U> PressureLedger<N, U> {
         }
     }
 
-    /// Subscribe `note` to level changes, pruning dead notifications via `alive`.
     pub fn subscribe(&mut self, note: N, mut alive: impl FnMut(&N) -> bool) -> Result<(), Error> {
         if self.subscribers.len() >= MAX_SUBSCRIBERS {
             self.subscribers.retain(|n| alive(n));
@@ -92,7 +75,6 @@ impl<N, U> PressureLedger<N, U> {
         Ok(())
     }
 
-    /// Record a newly allocated revocable lease after validating caller bounds.
     pub fn validate_lease_request(&mut self, caller: u64, bits: u8) -> Result<(), Error> {
         if !(MIN_LEASE_BITS..=MAX_LEASE_BITS).contains(&bits) {
             return Err(Error::Invalid);
@@ -114,35 +96,26 @@ impl<N, U> PressureLedger<N, U> {
         id
     }
 
-    /// Release a lease owned by `caller`. Fails `Invalid` if unknown or owned
-    /// by another caller (prevents cross-app revocation).
     pub fn release_lease(&mut self, caller: u64, lease_id: u64) -> Result<LeaseEntry<N, U>, Error> {
         let pos = self.leases.iter().position(|l| l.id == lease_id && l.caller == caller).ok_or(Error::Invalid)?;
         Ok(self.leases.remove(pos))
     }
 
-    /// Remove all leases owned by `caller` (e.g. on app exit).
     pub fn drop_caller_leases(&mut self, caller: u64) {
         self.leases.retain(|l| l.caller != caller);
     }
 
-    /// Only an acquire can append a record during one dispatch. IPC drops
-    /// an undeliverable child before returning to the event loop.
     pub fn finish_reply(&mut self, before: usize, outstanding: impl FnOnce(&U) -> bool) {
         if self.leases.len() > before && self.leases.last().is_some_and(|l| !outstanding(&l.untyped)) {
             self.leases.pop();
         }
     }
 
-    /// Update the explicit floor and notify subscribers/reclaim notes if level
-    /// changed or escalated.
     pub fn set_override(&mut self, level: Level, free_bytes: u64, total_bytes: u64, signal: impl FnMut(&N) -> bool) -> Level {
         self.override_level = if level == Level::Normal { None } else { Some(level) };
         self.poll(free_bytes, total_bytes, signal)
     }
 
-    /// Re-evaluate pressure; notify subscribers on any level change and signal
-    /// lease `reclaim_note`s whenever entering `Moderate` or `Critical`.
     pub fn poll(&mut self, free_bytes: u64, total_bytes: u64, mut signal: impl FnMut(&N) -> bool) -> Level {
         let cur = self.effective_level(free_bytes, total_bytes);
         if cur != self.last_level {
@@ -157,13 +130,10 @@ impl<N, U> PressureLedger<N, U> {
         cur
     }
 
-    /// Reclaim the oldest lease under critical pressure so its `Untyped`
-    /// capability can be revoked and returned to the pool.
     pub fn pop_oldest_lease(&mut self) -> Option<LeaseEntry<N, U>> {
         if self.leases.is_empty() { None } else { Some(self.leases.remove(0)) }
     }
 
-    /// Recheck headroom at dispatch boundaries only while clients care.
     pub fn active(&self) -> bool {
         !self.leases.is_empty() || !self.subscribers.is_empty()
     }
@@ -222,7 +192,6 @@ mod tests {
         let mut req = [0u8; 64];
         let mut rep = [0u8; 64];
 
-        // Observe-only caller CANNOT acquire_lease.
         let mut caps = CapList::new();
         let n =
             pressure::AcquireLeaseRequest { bits: 20, reclaim_note: FakeCap("Notification") }.encode_message(&mut req, &mut caps).unwrap();
@@ -230,7 +199,6 @@ mod tests {
         let rn = pressure::dispatch_scoped(&mut srv, Caller(pressure::scope::OBSERVE), &req[..n], caps, &mut rep, &mut rc);
         assert_eq!(Header::decode(&rep[..rn]).unwrap().status, Status::PermissionDenied);
 
-        // Lease-only caller CANNOT call set_level (control).
         let mut caps = CapList::new();
         let n = pressure::SetLevelRequest { level: Level::Critical }.encode_message(&mut req, &mut caps).unwrap();
         let mut rc = CapList::new();
@@ -269,10 +237,8 @@ mod tests {
         ledger.validate_lease_request(100, 20).unwrap();
         let id = ledger.insert_lease(100, 20, lease_note.clone(), 0x1000);
 
-        // Another caller (200) cannot release caller 100's lease.
         assert_eq!(ledger.release_lease(200, id).err(), Some(Error::Invalid));
 
-        // Pressure escalates from Normal -> Critical (5 MiB free of 512 MiB).
         let lvl = ledger.poll(5 << 20, 512 << 20, |n| {
             n.0.set(n.0.get() + 1);
             true
@@ -281,7 +247,6 @@ mod tests {
         assert_eq!(sub.hits(), 1);
         assert_eq!(lease_note.hits(), 1);
 
-        // Oldest lease can be popped for reclamation under critical pressure.
         let reclaimed = ledger.pop_oldest_lease().unwrap();
         assert_eq!(reclaimed.id, id);
         assert_eq!(ledger.lease_count(), 0);

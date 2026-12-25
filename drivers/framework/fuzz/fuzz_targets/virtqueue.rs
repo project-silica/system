@@ -1,22 +1,3 @@
-//! A virtio device writes the used ring of every queue its driver offers it
-//! (virtio-blk, virtio-net and virtio-input all take completions through
-//! `silica_driver::virtio::Queue`), and may write anything there: any
-//! index, any descriptor ID, any length, at any time. The fuzzer plays that
-//! device against the queue a driver uses, mixing an honest device's moves
-//! (take a request from the available ring, complete it, in any order) with
-//! a hostile one's (write any used entry, any used index, any flags). Given
-//! any sequence:
-//!
-//! - the queue never panics and never reads or writes outside its memory;
-//! - a completion it returns names a request the driver offered and has not
-//!   had back, and its length is no more than that request's writable
-//!   buffers hold (a client reads that many bytes);
-//! - every descriptor is either free or in exactly one outstanding request;
-//! - an honest device never gets a protocol error;
-//! - after a protocol error the driver stops using the queue (as drivers do).
-//!
-//! The first input byte picks the queue's size (1 to 128) and whether event
-//! indices were agreed; then each byte is a move, followed by its operands.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -24,7 +5,6 @@ use silica_driver::virtio::{Buffer, Queue, queue_areas};
 use silica_rt::mmio::Mmio;
 use std::collections::BTreeMap;
 
-/// Memory a queue lives in, zeroed, 8-byte aligned.
 struct Area(Vec<u64>);
 
 impl Area {
@@ -32,9 +12,6 @@ impl Area {
         Area(vec![0; bytes.div_ceil(8)])
     }
     fn mmio(&self) -> Mmio {
-        // SAFETY: this value's own heap memory, holding no Rust object but
-        // the integers it was made of, alive for as long as the queue that
-        // uses it (the queue is dropped first, at the end of the input).
         unsafe { Mmio::new(self.0.as_ptr() as usize, self.0.len() * 8) }
     }
 }
@@ -70,19 +47,14 @@ fuzz_target!(|data: &[u8]| {
     let n = size as usize;
     let (avail_idx, avail_ring, used_ring, avail_event) = (16 * n + 2, 16 * n + 4, 4, 4 + 8 * n);
 
-    // The driver's side: each outstanding token, its descriptor count and
-    // its writable bytes.
     let mut outstanding: BTreeMap<u64, (u16, u64)> = BTreeMap::new();
     let mut token = 0u64;
-    // The honest device's side: the next available entry it reads, the
-    // heads it has taken and not completed, and its used index.
     let (mut taken_at, mut taken, mut used) = (0u16, Vec::<u16>::new(), 0u16);
     let mut hostile = false;
     let mut consumed = 0u16;
 
     while let Some(op) = input.u8() {
         match op % 10 {
-            // The driver offers a request of one to four buffers.
             0 => {
                 let Some(shape) = input.u8() else { break };
                 let count = 1 + (shape & 3) as usize;
@@ -104,7 +76,6 @@ fuzz_target!(|data: &[u8]| {
             }
             1 => q.notify(),
             2 => q.suppress_interrupts(input.u8().is_some_and(|b| b & 1 != 0)),
-            // The driver takes completions, as a driver's interrupt handler does.
             3 => loop {
                 match q.pop() {
                     Ok(Some((t, written))) => {
@@ -119,15 +90,12 @@ fuzz_target!(|data: &[u8]| {
                     }
                 }
             },
-            // The honest device takes the next request from the available ring.
             4 => {
                 if d.read16(avail_idx) != taken_at {
                     taken.push(d.read16(avail_ring + 2 * (taken_at % size) as usize));
                     taken_at = taken_at.wrapping_add(1);
                 }
             }
-            // The honest device completes one it has taken, in any order,
-            // writing no more than the chain's writable descriptors hold.
             5 => {
                 let (Some(pick), Some(claim)) = (input.u8(), input.u32()) else { break };
                 if taken.is_empty() {
@@ -154,13 +122,10 @@ fuzz_target!(|data: &[u8]| {
                 used = used.wrapping_add(1);
                 u.write16(2, used);
             }
-            // The device asks to be told of the request at an index, or for
-            // no notifications (honest or not, the driver must cope).
             6 => {
                 let Some(v) = input.u16() else { break };
                 if event_idx { u.write16(avail_event, v) } else { u.write16(0, v) }
             }
-            // A hostile device writes any used entry...
             7 => {
                 let (Some(slot), Some(id), Some(len)) = (input.u8(), input.u32(), input.u32()) else { break };
                 let o = used_ring + 8 * (slot as u16 % size) as usize;
@@ -168,13 +133,11 @@ fuzz_target!(|data: &[u8]| {
                 u.write32(o + 4, len);
                 hostile = true;
             }
-            // ...any used index...
             8 => {
                 let Some(v) = input.u16() else { break };
                 u.write16(2, v);
                 hostile = true;
             }
-            // ...or completes a request it was never given.
             _ => {
                 let Some(claim) = input.u32() else { break };
                 let o = used_ring + 8 * (used % size) as usize;

@@ -1,23 +1,3 @@
-//! Typed capability grant accessors matching the exact slot layout `sessiond`
-//! provides when launching a declarative `pkgstore` application.
-//!
-//! Zero ambient authority: every capability slot not declared in
-//! `silica-app.toml` is left empty (`Cap::NONE`) by `sessiond`, so the
-//! corresponding accessor returns `None`.
-//!
-//! # Canonical Grant Slot Order (`slots::FIRST_GRANT + n`)
-//!
-//! | Offset | Manifest cap | Protocol & scope |
-//! | --- | --- | --- |
-//! | `0` ([`SLOT_COMPOSITOR`]) | `ui` | `silica.ui.Compositor:surface` |
-//! | `1` ([`SLOT_SESSION`]) | `session:observe` | `silica.session.Manager:observe` |
-//! | `2` ([`SLOT_AUDIO`]) | `audio:play` | `silica.audio.Mixer:play` |
-//! | `3` ([`SLOT_DNS`]) | `net:dns` | `silica.net.Dns:lookup` |
-//! | `4` ([`SLOT_TCP`]) | `net:tcp` | `silica.net.Tcp:connect` |
-//! | `5` ([`SLOT_BUNDLE`]) | `bundle:ro` | `silica.fs.Directory` (immutable bundle root, RO) |
-//! | `21` ([`SLOT_PRESSURE`]) | `system:pressure` | `silica.system.Pressure` |
-//! | `23 + i` ([`SLOT_FIRST_DIR`]) | `dir:<name>:r\|rw` | `silica.fs.Directory` (in declaration order) |
-
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_idl_rt::{CallError, TransportError};
@@ -38,18 +18,8 @@ use silica_rt::ipc::{Channel, Handle};
 use silica_rt::sys::{self, Cap, ObjectType};
 use silica_rt::{ProcessInfo, slots};
 
-/// Maximum number of per-app directory grants scanned beyond [`SLOT_FIRST_DIR`].
 pub const MAX_DIR_GRANTS: usize = MAX_CAPS;
 
-/// Typed view over the capability grants an application received at startup.
-///
-/// Use [`Grants::current`] or [`Grants::from_process`] inside a Silica
-/// application, or [`Grants::from_manifest`] in host unit tests.
-///
-/// Every service behind these grants is more trusted than the application,
-/// so the typed clients carry no call time limit (invariant 3): a provider
-/// that restarts or is revoked ends the call with `peer_gone` / `revoked`
-/// from the kernel, never with a timeout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grants {
     compositor: Option<Cap>,
@@ -71,23 +41,15 @@ pub struct Grants {
 }
 
 impl Grants {
-    /// Discover live capability grants from the running process's CSpace
-    /// (`slots::FIRST_GRANT + n`) and startup options (`dirs=<a,b,...>`).
     pub fn current() -> Self {
         Self::discover(MAX_DIR_GRANTS, silica_rt::option("dirs"))
     }
 
-    /// Discover live capability grants bounded by `info.grants`.
     pub fn from_process(info: &ProcessInfo) -> Self {
         let max_dirs = (info.grants as usize).saturating_sub(SLOT_FIRST_DIR as usize).min(MAX_DIR_GRANTS);
         Self::discover(max_dirs, silica_rt::option("dirs"))
     }
 
-    /// Construct a deterministic [`Grants`] view directly from a validated
-    /// [`AppManifest`].
-    ///
-    /// Useful for host unit tests and tooling verifying exact slot assignments
-    /// without invoking kernel syscalls.
     pub fn from_manifest(manifest: &AppManifest) -> Self {
         let slot_cap = |offset: u64| Cap(slots::FIRST_GRANT + offset);
         let compositor = manifest.has_cap(&AppCap::Ui).then_some(slot_cap(SLOT_COMPOSITOR));
@@ -203,193 +165,151 @@ impl Grants {
         }
     }
 
-    /// Capability slot for `silica.ui.Compositor:surface` (`ui`), if granted.
     pub const fn compositor(&self) -> Option<Cap> {
         self.compositor
     }
 
-    /// Capability slot for `silica.session.Manager:observe` (`session:observe`), if granted.
     pub const fn session(&self) -> Option<Cap> {
         self.session
     }
 
-    /// Capability slot for `silica.audio.Mixer:play` (`audio:play`), if granted.
     pub const fn audio(&self) -> Option<Cap> {
         self.audio
     }
 
-    /// Capability slot for `silica.audio.Mixer:capture` (`audio:capture`), if granted.
     pub const fn audio_capture(&self) -> Option<Cap> {
         self.audio_capture
     }
 
-    /// Capability slot for `silica.camera.Device` (`camera:capture`), if granted.
     pub const fn camera(&self) -> Option<Cap> {
         self.camera
     }
 
-    /// Capability slot for `silica.gpu.Device` (`gpu:render`), if granted.
     pub const fn gpu(&self) -> Option<Cap> {
         self.gpu
     }
 
-    /// Capability slot for `silica.net.Dns:lookup` (`net:dns`), if granted.
     pub const fn dns(&self) -> Option<Cap> {
         self.dns
     }
 
-    /// Capability slot for `silica.net.Tcp:connect` (`net:tcp`), if granted.
     pub const fn tcp(&self) -> Option<Cap> {
         self.tcp
     }
 
-    /// Capability slot for `bundle:ro` (immutable `pkgstore` bundle root `Directory`), if granted.
     pub const fn bundle(&self) -> Option<Cap> {
         self.bundle
     }
 
-    /// The memory pressure broker for discardable caches.
     pub fn pressure_client(&self) -> Option<crate::lease::Broker> {
         self.pressure.map(|cap| crate::lease::Broker::from(Channel::new(cap)))
     }
 
-    /// Capability slot for `fonts:ro` (read-only signed OS `silica-fonts` `Directory`), if granted.
     pub const fn fonts(&self) -> Option<Cap> {
         self.fonts
     }
 
-    /// Capability slot for `certs:ro` (read-only signed OS `silica-certs` `Directory`), if granted.
     pub const fn certs(&self) -> Option<Cap> {
         self.certs
     }
 
-    /// Capability slot for `silica.ui.Notifications:notify` (`notify`), if granted.
     pub const fn notifications(&self) -> Option<Cap> {
         self.notify
     }
 
-    /// Capability slot for `silica.session.Picker:open+save` (`picker`), if granted.
     pub const fn picker(&self) -> Option<Cap> {
         self.picker
     }
 
-    /// Server endpoint slot for `silica.app.Activation` (`single_instance`), if provided.
     pub const fn activation(&self) -> Option<Cap> {
         self.activation
     }
 
-    /// Capability slot for the `index`-th sandboxed `dir:<name>:r|rw`
-    /// (`silica.fs.Directory`) grant, in manifest declaration order.
     pub fn dir(&self, index: usize) -> Option<Cap> {
         self.dirs.get(index).and_then(|(_, cap)| *cap)
     }
 
-    /// Capability slot for the sandboxed `dir:<name>:r|rw` grant named `name`.
     pub fn dir_by_name(&self, name: &str) -> Option<Cap> {
         self.dirs.iter().find(|(n, _)| n == name).and_then(|(_, cap)| *cap)
     }
 
-    /// Number of declared per-app directory grant slots.
     pub fn dir_count(&self) -> usize {
         self.dirs.len()
     }
 
-    /// Manifest name of the `index`-th directory grant, if known.
     pub fn dir_name(&self, index: usize) -> Option<&str> {
         self.dirs.get(index).map(|(name, _)| name.as_str()).filter(|n| !n.is_empty())
     }
 
-    /// Wrap the `ui` capability in a typed `silica.ui.Compositor` client.
     pub fn compositor_client(&self) -> Option<compositor::Client<Channel, Handle>> {
         self.compositor.map(|cap| compositor::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `session:observe` capability in a typed `silica.session.Manager` client.
     pub fn session_client(&self) -> Option<session_mgr::Client<Channel, Handle>> {
         self.session.map(|cap| session_mgr::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `audio:play` capability in a typed `silica.audio.Mixer` client.
     pub fn audio_client(&self) -> Option<mixer::Client<Channel, Handle>> {
         self.audio.map(|cap| mixer::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `audio:capture` capability in a typed `silica.audio.Mixer` client.
     pub fn audio_capture_client(&self) -> Option<mixer::Client<Channel, Handle>> {
         self.audio_capture.map(|cap| mixer::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `camera:capture` capability in a typed `silica.camera.Device` client.
     pub fn camera_client(&self) -> Option<camera_dev::Client<Channel, Handle>> {
         self.camera.map(|cap| camera_dev::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `gpu:render` capability in a typed `silica.gpu.Device` client.
     pub fn gpu_client(&self) -> Option<gpu_dev::Client<Channel, Handle>> {
         self.gpu.map(|cap| gpu_dev::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `net:dns` capability in a typed `silica.net.Dns` client.
     pub fn dns_client(&self) -> Option<dns::Client<Channel, Handle>> {
         self.dns.map(|cap| dns::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `net:tcp` capability in a typed `silica.net.Tcp` client.
     pub fn tcp_client(&self) -> Option<tcp::Client<Channel, Handle>> {
         self.tcp.map(|cap| tcp::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `bundle:ro` capability in a typed read-only `silica.fs.Directory` client.
     pub fn bundle_client(&self) -> Option<directory::Client<Channel, Handle>> {
         self.bundle.map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `fonts:ro` capability in a typed read-only `silica.fs.Directory` client.
     pub fn fonts_client(&self) -> Option<directory::Client<Channel, Handle>> {
         self.fonts.map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `certs:ro` capability in a typed read-only `silica.fs.Directory` client.
     pub fn certs_client(&self) -> Option<directory::Client<Channel, Handle>> {
         self.certs.map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `notify` capability in a typed `silica.ui.Notifications` client.
     pub fn notifications_client(&self) -> Option<notifications::Client<Channel, Handle>> {
         self.notify.map(|cap| notifications::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `picker` capability in a typed `silica.session.Picker` client.
     pub fn picker_client(&self) -> Option<picker::Client<Channel, Handle>> {
         self.picker.map(|cap| picker::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the `index`-th `dir:<name>` capability in a typed `silica.fs.Directory` client.
     pub fn dir_client(&self, index: usize) -> Option<directory::Client<Channel, Handle>> {
         self.dir(index).map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
-    /// Wrap the named `dir:<name>` capability in a typed `silica.fs.Directory` client.
     pub fn dir_client_by_name(&self, name: &str) -> Option<directory::Client<Channel, Handle>> {
         self.dir_by_name(name).map(|cap| directory::Client::from(Channel::new(cap)))
     }
 
-    /// Mint a write-only notification handle signalling bit `32 + app_bit` on
-    /// `slots::EVENTS` (`app_bit` in `0..32`), guaranteed not to collide with
-    /// parent restart or SDK surface signal bits (`0..32`).
     pub fn mint_signal(app_bit: u8) -> Option<Handle> {
         let badge = crate::surface::app_signal_bit(app_bit)?;
         crate::platform::rt::derive_handle(slots::EVENTS, sys::Rights::WRITE, badge)
     }
 
-    /// Return `true` if `cap` currently holds a live kernel `Endpoint` capability
-    /// (returns `false` immediately after O(1) revocation via Capability Shield).
     pub fn is_alive(cap: Cap) -> bool {
         matches!(sys::inspect_slot(slots::SPACE, cap.0), Ok(Some(info)) if info.ty == ObjectType::Endpoint)
     }
 
-    /// Return `true` when an IDL call failed because the capability was revoked
-    /// or lacked the required scope.
     pub fn is_revoked<E>(err: &CallError<E>) -> bool {
         matches!(err, CallError::Transport(TransportError::Revoked | TransportError::PermissionDenied))
     }
@@ -447,7 +367,6 @@ caps = ["ui", "system:pressure", "audio:play", "net:tcp", "bundle:ro", "fonts:ro
         assert_eq!(grants.dir(0), None);
     }
 
-    /// Invariant 3: no SDK client waits out a clock on an in-machine service.
     #[test]
     fn sdk_clients_carry_no_call_time_limit() {
         let needles = [concat!("Channel::", "within("), concat!("Channel::", "owned_within(")];

@@ -6,10 +6,6 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# How the service manager runs it (init documents the fields). It keeps the
-# bundles on the machine's volume, through the filesystem service, and is
-# given the keys bundles must be signed by: `pkg.keys`, a file of the boot
-# archive (which is signed and measured as a whole).
 [package.metadata.silica.service]
 provides = "silica.pkg.Store"
 needs = ["silica.fs.Directory:read+write+create+delete"]

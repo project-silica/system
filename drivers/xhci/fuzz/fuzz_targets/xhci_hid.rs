@@ -1,6 +1,3 @@
-//! Any bytes from a hostile USB device or xHCI controller: device/config/hub/string
-//! descriptors, HID report descriptor parser, HID report decoder, PORTSC/capability
-//! helpers, and xHCI Event TRB ring decoding never panic or violate bounds.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -10,7 +7,6 @@ use xhci::trb::{EventRing, EventTrb, Trb};
 use xhci::usb::{decode_string_descriptor, ConfigSummary, DeviceDescriptor, HubDescriptor};
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Untrusted USB Device, Configuration, Hub, and String descriptors.
     let _ = DeviceDescriptor::parse_ep0_mps(data);
     let _ = DeviceDescriptor::parse(data);
     let _ = ConfigSummary::parse_header(data);
@@ -27,7 +23,6 @@ fuzz_target!(|data: &[u8]| {
         assert!((0x20..=0x7E).contains(&b));
     }
 
-    // 2. Untrusted HID Report Descriptor + HID report decoding (parsed and boot fallback).
     if let Some((&split, rest)) = data.split_first() {
         let cut = (split as usize).min(rest.len());
         let (rdesc, report) = rest.split_at(cut);
@@ -45,7 +40,6 @@ fuzz_target!(|data: &[u8]| {
         mouse.release_all(|_| {});
     }
 
-    // 3. Untrusted xHCI Event TRB ring decoding + PORTSC RW1C invariants.
     let mut ring = EventRing::new(0x1000_0000, 16);
     for chunk in data.chunks_exact(16) {
         let trb = Trb::from_words([

@@ -1,6 +1,3 @@
-//! Arbitrary bytes as a bundle's manifest: refused, or a tree in which
-//! every file is found exactly once, by the walk and by name, and no
-//! made-up directory is one.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -34,7 +31,6 @@ fuzz_target!(|data: &[u8]| {
     let mut seen = Vec::new();
     walk(&m, Dir::ROOT, "", &mut seen, 0);
     assert_eq!(seen, (0..m.len()).collect::<Vec<_>>(), "the tree is not the manifest's files, each once, in order");
-    // Directories a badge could name without the store having made it.
     for k in 0..data.len().min(64) {
         let dir = Dir { first: u32::from(data[k]) % (m.len() as u32 + 2), depth: u16::from(data[data.len() - 1 - k] % 6) };
         if m.has(dir) {

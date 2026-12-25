@@ -1,53 +1,3 @@
-//! The network interface class (`silica.net.Device`): the data path's
-//! records, a client, and the service every network driver provides.
-//!
-//! # The data path
-//!
-//! After `connect`, requests and completions travel through the two rings
-//! every device class shares (`silica_queue` documents them). A request
-//! ([`Request`], little-endian):
-//!
-//! | offset | type | field |
-//! | --- | --- | --- |
-//! | 0 | u8 | operation: 0 transmit, 1 receive |
-//! | 1 | u8 | a transmit's offloads: 1 checksum, 2 TCP over IPv4 segmentation (0 for a receive) |
-//! | 4 | u32 | memory: the number of a registered frame (`add_memory`) |
-//! | 8 | u32 | offset in that frame, in bytes |
-//! | 12 | u32 | length: of the frame to send, or of the buffer to receive into |
-//! | 16 | u16 | checksum start: the first byte summed, from the frame's start |
-//! | 18 | u16 | checksum offset: where the sum goes, from the checksum start |
-//! | 20 | u16 | segment: the payload bytes of each frame cut from this one |
-//! | 22 | u16 | header bytes: Ethernet, IPv4 and TCP headers, repeated in each |
-//! | 24 | u64 | tag: the client's own, returned in the completion |
-//!
-//! A transmit sends the Ethernet frame at the offset (destination address
-//! first, no frame check sequence), from 14 bytes to the MTU plus 14. With
-//! the checksum offload (`Info::offloads` & 1, asked in the request's byte
-//! 1), the device takes the 16-bit ones' complement sum of the bytes
-//! from the checksum start to the frame's end, the 16 bits at the checksum
-//! offset holding the pseudo-header's sum, and puts its complement there:
-//! for TCP, start 34 and offset 16 (IPv4 without options). With
-//! segmentation (& 2, which needs the checksum too), the frame may be up to
-//! `Info::segment_bytes`: the device cuts what follows its first `header
-//! bytes` into payloads of `segment` bytes (the last shorter) and sends each
-//! behind those headers, with the IPv4 total length, identification and
-//! header checksum and the TCP sequence number, flags (FIN and PSH on the
-//! last only) and checksum made right for it; the pseudo-header sum in the
-//! request's TCP checksum is the one of the whole frame's TCP length. A
-//! request that asks what the interface did not offer, or whose positions
-//! fall outside the frame, is refused (`Status::Invalid`). A
-//! receive offers a buffer of at least the MTU plus 14 bytes in writable
-//! memory; it completes when a frame has arrived in it, with the frame's
-//! length as the completion's value. A completion's status is 0 or a
-//! [`Status`].
-//!
-//! The provider also adds records that answer no request: a tag of
-//! [`LINK`] says the link went up (value 1) or down (value 0).
-//!
-//! Frames are never copied between the client and the device: the device
-//! reads what it sends from the client's memory and writes what it
-//! receives into it. The client leaves a request's bytes alone until its
-//! completion arrives.
 #![no_std]
 #![deny(unsafe_code)]
 
@@ -61,66 +11,38 @@ include!(concat!(env!("OUT_DIR"), "/silica_net_device.rs"));
 
 pub use silica_queue::{COMPLETION_BYTES, MEMORIES, QUEUE, REQUEST_BYTES};
 
-/// The tag of a link record: the link went up (value 1) or down (value 0).
 pub const LINK: u64 = silica_queue::client::EVENTS | 1;
-/// An Ethernet header's bytes: two addresses and the type.
 pub const HEADER: u32 = 14;
 
-/// What a request asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Send the frame.
     Transmit = 0,
-    /// Fill the buffer with the next frame that arrives.
     Receive = 1,
 }
 
-/// One request, as it lies in the request ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
-    /// What to do.
     pub op: Op,
-    /// Which registered frame holds the bytes.
     pub memory: u32,
-    /// Where they start in the frame.
     pub offset: u32,
-    /// How many: the frame's length, or the buffer's.
     pub length: u32,
-    /// The client's tag (below 2^63).
     pub tag: u64,
-    /// What a transmit asks the device to do for it.
     pub offload: Offload,
 }
 
-/// Offloads (`Info::offloads` bits).
 pub const OFFLOAD_CHECKSUM: u32 = 1;
 pub const OFFLOAD_TCP4_SEGMENT: u32 = 2;
-/// Hardware validates RX IPv4/L4 checksums (or host virtio bridge elides L4
-/// checksums via `NEEDS_CSUM`/`DATA_VALID`) and reports flags in the upper
-/// bits of receive completion values.
 pub const OFFLOAD_RX_CHECKSUM: u32 = 4;
-/// Hardware cuts TCP over IPv6 frames longer than the MTU (requires
-/// [`OFFLOAD_CHECKSUM`]).
 pub const OFFLOAD_TCP6_SEGMENT: u32 = 8;
 
-/// Receive completion value mask: low 24 bits hold the frame length; upper
-/// bits carry hardware offload indications when [`OFFLOAD_RX_CHECKSUM`] is set.
 pub const RX_LEN_MASK: u32 = 0x00FF_FFFF;
-/// Receive completion flag: NIC verified the IPv4 header checksum as valid.
 pub const RX_FLAG_IP_CSUM_VALID: u32 = 1 << 24;
-/// Receive completion flag: NIC verified (or host bridge elided) the L4
-/// (TCP/UDP) checksum as valid.
 pub const RX_FLAG_L4_CSUM_VALID: u32 = 1 << 25;
 
-/// What a transmit asks of the device: a checksum and segmentation, or
-/// neither ([`Offload::NONE`]). The positions are from the frame's start.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Offload {
     pub checksum: bool,
     pub segmentation: bool,
-    /// Whether the offloaded frame carries IPv6 (selects
-    /// [`OFFLOAD_TCP6_SEGMENT`] when `segmentation` is set and clears IPv4
-    /// header checksum insertion in NIC descriptors).
     pub ipv6: bool,
     pub checksum_start: u16,
     pub checksum_offset: u16,
@@ -132,10 +54,6 @@ impl Offload {
     pub const NONE: Offload =
         Offload { checksum: false, segmentation: false, ipv6: false, checksum_start: 0, checksum_offset: 0, segment: 0, header_bytes: 0 };
 
-    /// Whether a transmit of `length` bytes may ask this of an interface
-    /// with `info`: only offloads it has, positions inside the frame,
-    /// segmentation of a frame with whole Ethernet, IPv4/IPv6 and TCP headers,
-    /// at most `segment_bytes` long, in pieces that fit the MTU.
     pub fn allowed(&self, length: u32, info: &device::Info) -> bool {
         if !self.checksum {
             return !self.segmentation && !self.ipv6 && length <= info.mtu.saturating_add(HEADER);
@@ -160,7 +78,6 @@ impl Offload {
 }
 
 impl Request {
-    /// The record for the ring.
     pub fn encode(&self) -> [u8; REQUEST_BYTES] {
         let mut r = [0u8; REQUEST_BYTES];
         r[0] = self.op as u8;
@@ -176,7 +93,6 @@ impl Request {
         r
     }
 
-    /// A record from the ring; `None` when its operation is none of [`Op`].
     pub fn decode(r: &[u8; REQUEST_BYTES]) -> Option<Request> {
         let word = |at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
         let half = |at: usize| u16::from_le_bytes([r[at], r[at + 1]]);
@@ -185,7 +101,6 @@ impl Request {
             1 => Op::Receive,
             _ => return None,
         };
-        // Bits beyond the three offload flags, or offloads on a receive: not a request.
         if r[1] > 7 || (op == Op::Receive && r[1] != 0) {
             return None;
         }
@@ -202,26 +117,16 @@ impl Request {
     }
 }
 
-/// How a request ended, when not with success.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
-    /// The device reported an error sending or receiving.
     Io = 1,
-    /// The request is malformed: an unknown operation, bytes outside their
-    /// frame, a frame shorter than a header or longer than the MTU allows,
-    /// a receive buffer that is not writable or too short for a frame.
     Invalid = 2,
-    /// The provider gave up on the request.
     Aborted = 3,
 }
 
-/// One completion, as it lies in the completion ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Completion {
-    /// The request's tag (or [`LINK`]).
     pub tag: u64,
-    /// For a receive, the frame's length; for a link record, whether the
-    /// link is up; or why the request failed.
     pub result: Result<u32, Status>,
 }
 
@@ -306,7 +211,6 @@ mod tests {
         assert!(!Offload { segment: 0, ..tso() }.allowed(65535, &all));
         assert!(!Offload { header_bytes: 53, ..tso() }.allowed(65535, &all), "no room for IPv4 and TCP headers");
         assert!(!Offload { header_bytes: 66, ..tso() }.allowed(66, &all), "headers and no payload");
-        // IPv6 checksum & TSO6 checks.
         let sum6 = Offload { segmentation: false, segment: 0, header_bytes: 0, ..tso6() };
         assert!(sum6.allowed(1514, &info(OFFLOAD_CHECKSUM)));
         assert!(!Offload { checksum: false, ..sum6 }.allowed(1514, &all), "ipv6 without checksum");

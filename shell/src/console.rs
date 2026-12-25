@@ -1,6 +1,3 @@
-//! A tab hosts one unprivileged shell. Dispatch the generated Terminal
-//! protocol locally. There is no console device or system-control service
-//! in the path, and no transferable handles on this channel.
 use super::Shell;
 use alloc::{boxed::Box, string::String};
 use silica_idl_rt::{CapList, MAX_MESSAGE, NoCap, Transport, TransportError};
@@ -42,7 +39,6 @@ impl Transport<NoCap> for Tab<'_> {
 }
 
 impl Shell {
-    /// Run one tab's edited line, retaining only its working directory.
     pub fn submit(&mut self, line: &str, columns: u32, rows: u32, home: u64, session: u64) -> String {
         let mut output = String::new();
         let console = Tab { input: Some(line), output: &mut output, columns, rows };

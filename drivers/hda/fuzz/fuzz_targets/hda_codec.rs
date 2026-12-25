@@ -1,7 +1,3 @@
-//! Any bytes from a hostile Intel HDA controller, codec, or audio client:
-//! codec graph walkers (playback + capture), connection list expansion,
-//! RIRB/UNSOL response decoding, BDL/format/DPLBASE parsing, and client ring
-//! pointer arithmetic never panic and always enforce bounded loops/copies.
 #![no_main]
 
 use hda::{
@@ -37,7 +33,6 @@ fn take_u64(cur: &mut &[u8]) -> u64 {
 fuzz_target!(|data: &[u8]| {
     let mut cur = data;
 
-    // 1. Controller register, format, BDL, and DPLBASE decoders.
     let gcap = take_u16(&mut cur);
     if let Some(g) = parse_gcap(gcap) {
         assert!(g.oss > 0);
@@ -73,7 +68,6 @@ fuzz_target!(|data: &[u8]| {
     let ctl = sd_ctl_dword(take_u8(&mut cur), take_u16(&mut cur));
     assert_eq!(ctl >> 24, 0);
 
-    // 2. RIRB unsolicited response & connection list parsing.
     let resp = take_u32(&mut cur);
     let resp_ex = take_u32(&mut cur);
     if let Some(ev) = parse_unsol_rirb(resp, resp_ex) {
@@ -89,7 +83,6 @@ fuzz_target!(|data: &[u8]| {
     parse_conn_list_word(word0, long_form, clen as usize, &mut conns);
     assert!(conns.len() <= MAX_WIDGET_CONNS);
 
-    // 3. Untrusted multi-codec widget graphs (cycles, dangling NIDs, huge lists).
     let codec_count = ((take_u8(&mut cur) & 3) as usize).min(3);
     let mut codecs = Vec::with_capacity(codec_count);
     for c in 0..codec_count {
@@ -159,7 +152,6 @@ fuzz_target!(|data: &[u8]| {
         let _ = select_best_codec_route(&codecs);
     }
 
-    // 4. Hostile client ring pointers & DMA positions in playback + capture state machines.
     let active_geom = if (take_u8(&mut cur) & 1) != 0 { StreamGeometry::s24le() } else { StreamGeometry::s16le() };
     let ring_bytes = 16_384usize;
     let cap_frames = ((ring_bytes - 64) / active_geom.frame_bytes) as u32;

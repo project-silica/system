@@ -1,27 +1,3 @@
-//! The TPM 2.0 driver: `silica.tpm.Device` over a TPM's command/response
-//! buffer interface (CRB; TCG PC Client Platform TPM Profile).
-//!
-//! What it offers is the TPM's own, not an imitation beside it:
-//! - `seal` makes an object in the TPM (under a storage key derived from
-//!   the TPM's owner seed) whose policy is "the chosen PCRs have the values
-//!   they have now"; `unseal` loads it and asks the TPM for its content
-//!   through a policy session. A machine whose measured boot differs gets
-//!   `policy_mismatch` from the TPM itself; no key that could open the
-//!   blob is ever in this driver's memory, on any disk, or in any other
-//!   machine's TPM.
-//! - `quote` is the TPM's signature (ECDSA P-256, a key derived from the
-//!   endorsement seed, usable for nothing but statements the TPM makes
-//!   itself) over the PCRs and the caller's nonce; `attestation_key` is
-//!   the key a verifier checks it with.
-//!
-//! The driver keeps nothing loaded in the TPM between calls: each call
-//! derives the key it needs (the same every time) and flushes it. A
-//! driver ended in the middle of a call leaves at most what its successor
-//! flushes when it starts.
-//!
-//! Not done here: the secret crosses the TPM's bus in the clear (no
-//! parameter encryption). On a firmware TPM there is no bus; on a discrete
-//! one, whoever taps the bus while the machine boots reads it.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -42,7 +18,6 @@ use silica_rt::{ProcessInfo, println};
 
 silica_rt::main!(main);
 
-/// CRB registers (locality 0; TCG PC Client PTP §6.5.2).
 const LOC_STATE: usize = 0x00;
 const LOC_CTRL: usize = 0x08;
 const LOC_STS: usize = 0x0C;
@@ -56,31 +31,20 @@ const CTRL_CMD_HADDR: usize = 0x60;
 const CTRL_RSP_SIZE: usize = 0x64;
 const CTRL_RSP_ADDR: usize = 0x68;
 const DATA: usize = 0x80;
-/// TPM 2.0 command/response header size (tag + size + code).
 const HEADER_SIZE: usize = 10;
 
-/// `LOC_STATE` bits: locality assigned, active locality (bits 4:2), and register validity.
 const LOC_STATE_ASSIGNED: u32 = 1 << 1;
 const LOC_STATE_ACTIVE_MASK: u32 = 0x7 << 2;
 const LOC_STATE_VALID: u32 = 1 << 7;
-/// `LOC_CTRL`: request locality 0.
 const LOC_CTRL_REQUEST: u32 = 1 << 0;
-/// `LOC_STS`: locality 0 granted.
 const LOC_STS_GRANTED: u32 = 1 << 0;
-/// `CTRL_REQ`: transition Idle -> Ready (`cmdReady`) or Ready -> Idle (`goIdle`).
 const CTRL_REQ_CMD_READY: u32 = 1 << 0;
 const CTRL_REQ_GO_IDLE: u32 = 1 << 1;
-/// `CTRL_STS`: unrecoverable TPM error (`tpmSts`).
 const CTRL_STS_ERROR: u32 = 1 << 0;
 
-/// How long the TPM has for a command: the specification's longest
-/// (TPM2_CreatePrimary may make a key), judged because the TPM is hardware.
 const TIMEOUT_NS: u64 = 10_000_000_000;
-/// How long control-register transitions (`cmdReady`, `goIdle`, cancel,
-/// locality request) may take (TCG PTP `TIMEOUT_B` = 2000 ms).
 const CTRL_TIMEOUT_NS: u64 = 2_000_000_000;
 
-/// Whether locality 0 is validly assigned according to `LOC_STATE` and `LOC_STS`.
 fn locality_ready(mmio: &Mmio) -> Result<bool, DeviceError> {
     let state = mmio.read32(LOC_STATE);
     let sts = mmio.read32(LOC_STS);
@@ -91,7 +55,6 @@ fn locality_ready(mmio: &Mmio) -> Result<bool, DeviceError> {
         && state & (LOC_STATE_VALID | LOC_STATE_ASSIGNED | LOC_STATE_ACTIVE_MASK) == LOC_STATE_VALID | LOC_STATE_ASSIGNED)
 }
 
-/// Ensure locality 0 is validly assigned, requesting it if needed.
 fn ensure_locality(mmio: &Mmio) -> Result<(), DeviceError> {
     if locality_ready(mmio)? {
         return Ok(());
@@ -100,8 +63,6 @@ fn ensure_locality(mmio: &Mmio) -> Result<(), DeviceError> {
     silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM's locality 0", || locality_ready(mmio))
 }
 
-/// If a command is in flight (`CTRL_START & 1 != 0`), cancel it cleanly and
-/// clear `CTRL_CANCEL` afterwards.
 fn cancel_inflight(mmio: &Mmio) -> Result<(), DeviceError> {
     let start = mmio.read32(CTRL_START);
     if start == u32::MAX {
@@ -122,7 +83,6 @@ fn cancel_inflight(mmio: &Mmio) -> Result<(), DeviceError> {
     settled
 }
 
-/// Bring the CRB interface out of Idle (`cmdReady`) and wait for readiness.
 fn cmd_ready(mmio: &Mmio) -> Result<(), DeviceError> {
     mmio.write32(CTRL_REQ, CTRL_REQ_CMD_READY);
     silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM to be ready", || {
@@ -138,7 +98,6 @@ fn cmd_ready(mmio: &Mmio) -> Result<(), DeviceError> {
     })
 }
 
-/// Return the CRB interface to Idle (`goIdle`) after a command completes.
 fn go_idle(mmio: &Mmio) {
     mmio.write32(CTRL_REQ, CTRL_REQ_GO_IDLE);
     let _ = silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM to go idle", || {
@@ -147,12 +106,6 @@ fn go_idle(mmio: &Mmio) {
     });
 }
 
-/// Read and validate the CRB command and response buffer addresses and sizes
-/// against the mapped MMIO window and its physical base page (`mapped_base`).
-/// Falls back to `(0x80, mmio.len() - 0x80)` ONLY when an emulator leaves all
-/// buffer registers zero; otherwise validates both addresses lie in the mapped
-/// control-area page past the control registers (`>= 0x80`) with sizes
-/// `>= HEADER_SIZE` and completely within `mmio`.
 fn crb_buffers(mmio: &Mmio, mapped_base: u64) -> Result<(Mmio, Mmio), DeviceError> {
     let cmd_size_raw = mmio.read32(CTRL_CMD_SIZE);
     let cmd_lo = mmio.read32(CTRL_CMD_LADDR);
@@ -207,12 +160,10 @@ fn crb_buffers(mmio: &Mmio, mapped_base: u64) -> Result<(Mmio, Mmio), DeviceErro
     Ok((cmd_buf, rsp_buf))
 }
 
-/// The TPM's registers and validated command/response buffers: how commands reach it.
 struct Crb {
     mmio: Mmio,
     cmd: Mmio,
     rsp: Mmio,
-    /// Why the last command did not come back, when it did not.
     failed: Option<Error>,
 }
 
@@ -222,14 +173,11 @@ impl Crb {
             return Err(Error::Hardware);
         }
         ensure_locality(&self.mmio).map_err(|_| Error::Hardware)?;
-        // Never overwrite the command buffer while a prior command is still running.
         match cancel_inflight(&self.mmio) {
             Ok(()) => {}
             Err(DeviceError::Protocol(_)) => return Err(Error::Hardware),
             Err(_) => return Err(Error::Busy),
         }
-        // Per TCG PC Client PTP §6.5.3, Intel PTT auto-returns to Idle between
-        // commands: always assert cmdReady before writing command bytes.
         cmd_ready(&self.mmio).map_err(|e| match e {
             DeviceError::Timeout(_) => Error::Busy,
             _ => Error::Hardware,
@@ -264,7 +212,6 @@ impl Crb {
         for (i, b) in answer.iter_mut().enumerate().take(HEADER_SIZE) {
             *b = self.rsp.read8(i);
         }
-        // The size is the TPM's word: nothing past the response buffer is read.
         let size = u32::from_be_bytes([answer[2], answer[3], answer[4], answer[5]]) as usize;
         if !(HEADER_SIZE..=cmd::MAX.min(self.rsp.len())).contains(&size) {
             go_idle(&self.mmio);
@@ -289,8 +236,6 @@ impl cmd::Transport for Crb {
 }
 
 struct Tpm {
-    /// Sealing and unsealing are `silica_formats`' own: the loader seals
-    /// the machine's secret with the same code.
     tpm: cmd::Tpm<Crb>,
     info: Info,
     out: Vec<u8>,
@@ -303,14 +248,10 @@ fn refused(e: cmd::Error) -> Error {
 }
 
 impl Tpm {
-    /// Why a command failed, for a client: the registers' reason when the
-    /// command did not come back, `or` when the TPM answered.
     fn why(&mut self, or: Error) -> Error {
         self.tpm.transport.failed.take().unwrap_or(or)
     }
 
-    /// Send a command and wait for its response, which is
-    /// `self.tpm.answer[..n]`.
     fn run(&mut self, command: Command) -> Result<usize, Error> {
         match self.tpm.run(command) {
             Ok(n) => Ok(n),
@@ -319,7 +260,6 @@ impl Tpm {
         }
     }
 
-    /// A command whose response has nothing to read but its success.
     fn done(&mut self, command: Command, tag: u16) -> Result<(), cmd::Error> {
         self.tpm.done(command, tag)
     }
@@ -328,8 +268,6 @@ impl Tpm {
         self.tpm.flush(handle);
     }
 
-    /// A key derived from a hierarchy's seed, loaded: its handle, and its
-    /// public point in `self.point`.
     fn primary(&mut self, hierarchy: u32, sign: bool) -> Result<u32, Error> {
         let n = self.run(cmd::create_primary(hierarchy, sign))?;
         let (handle, public) = cmd::parse_create_primary(&self.tpm.answer[..n]).map_err(refused)?;
@@ -361,7 +299,6 @@ impl tpm::Server<Handle> for Tpm {
             return Err(Error::Invalid);
         }
         self.out.clear();
-        // A TPM may give fewer bytes than asked.
         while self.out.len() < count as usize {
             let n = self.run(cmd::get_random((count as usize - self.out.len()) as u16))?;
             let bytes = cmd::parse_get_random(&self.tpm.answer[..n]).map_err(refused)?;
@@ -420,8 +357,6 @@ impl tpm::Server<Handle> for Tpm {
                 self.out.truncate(n);
                 Ok(UnsealReply { secret: &self.out })
             }
-            // A blob the TPM does not take as its own was not sealed by
-            // it; one it will not open is not for the machine as it is.
             Err(cmd::Error::Tpm(_)) => Err(Error::PolicyMismatch),
             Err(cmd::Error::TooLarge) => Err(Error::Invalid),
             Err(cmd::Error::Malformed) => Err(self.why(Error::Invalid)),
@@ -438,7 +373,6 @@ impl tpm::Server<Handle> for Tpm {
             if r.len() > 32 || s.len() > 32 {
                 return Err(Error::Hardware);
             }
-            // Fixed width: r and s, each 32 bytes, big-endian.
             self.sig = [0; 64];
             self.sig[32 - r.len()..32].copy_from_slice(r);
             self.sig[64 - s.len()..].copy_from_slice(s);
@@ -504,7 +438,6 @@ impl Events for Tpm {
     ) -> usize {
         let caller = silica_idl_rt::Caller(silica_protocols::scope::of(badge));
         let n = tpm::dispatch_scoped(self, caller, request, caps, reply, reply_caps);
-        // What was unsealed is in the reply now, and nowhere else here.
         silica_crypto::wipe(&mut self.out);
         self.out.clear();
         n
@@ -528,11 +461,8 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
     if mmio.len() < 0x1000 || !mmio.len().is_power_of_two() {
         return Err(DeviceError::Missing("4 KiB of TPM registers"));
     }
-    // Request locality 0 and verify LOC_STATE (valid + assigned to locality 0).
     mmio.write32(LOC_CTRL, LOC_CTRL_REQUEST);
     silica_driver::settle(CTRL_TIMEOUT_NS, "the TPM's locality 0", || locality_ready(&mmio))?;
-    // A driver ended in the middle of a command may have left CTRL_START set:
-    // cancel it cleanly before asserting cmdReady.
     cancel_inflight(&mmio)?;
     cmd_ready(&mmio)?;
     let mapped_base = info.args[1];
@@ -544,15 +474,10 @@ fn run(info: &ProcessInfo) -> Result<core::convert::Infallible, DeviceError> {
         sig: [0; 64],
         point: [0; 64],
     };
-    // The firmware has started the TPM on any machine that measures its
-    // boot; one it has not is started here.
     match tpm.done(cmd::startup(), cmd::ST_NO_SESSIONS) {
         Ok(()) | Err(cmd::Error::Tpm(cmd::RC_INITIALIZE)) => {}
         Err(_) => return Err(DeviceError::Protocol("the TPM does not start")),
     }
-    // What a driver before this one left loaded when it was ended.
-    // A TPM has room for a handful; one that names more each time it is
-    // asked is not waited on for ever.
     for kind in [cmd::HT_TRANSIENT, cmd::HT_LOADED_SESSION] {
         for _ in 0..8 {
             let Ok(n) = tpm.run(cmd::handles(kind)) else { break };

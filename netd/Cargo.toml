@@ -6,20 +6,14 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# How the service manager runs it (init documents the fields).
 [package.metadata.silica.service]
 provides = "silica.net.Tcp"
 needs = ["silica.device.Manager:network"]
 memory = 25
 start = "boot"
 restart = "always"
-# Its lease, kept across its restarts (slots::KEEP): a stack started again
-# answers on its address at once.
 keeps = true
-# Its time-server client sets the wall clock (slots::TIME, writable).
 sets_time = true
-# The owner's settings for this machine's network, if provisioned (address,
-# router, dns, ntp: silica_inet::config); without it, DHCP.
 files = ["net.config"]
 
 [[bin]]

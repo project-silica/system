@@ -1,5 +1,3 @@
-//! Comprehensive unit tests and Silica Glass widget goldens for `silica_ui::kit`.
-
 extern crate std;
 
 use alloc::format;
@@ -272,7 +270,6 @@ fn kit_virtualized_table_10000_rows_bounded_work() {
     assert!(tb.visible_rows.len() <= 12, "10k-row table must only materialize visible rows, got {:?}", tb.visible_rows);
     assert!(rt.a11y().nodes().len() <= 20, "a11y tree must stay bounded to visible rows, got {}", rt.a11y().nodes().len());
 
-    // Scroll deep into the table (row 5000) and verify visible slice shifts cleanly.
     rt.set_scroll_offset(NodeId::from_str("big_table"), 5000 * 36);
     rt.render(&mut canvas, &mut atlas, &th, false, "Table", true, &tree);
     let tb2 = rt.layout().find(NodeId::from_str("big_table")).unwrap();
@@ -306,16 +303,13 @@ fn kit_per_node_damage_diffing_only_repaints_changed_widget() {
     let mut buf = vec![0u32; 640 * 400];
     let mut canvas = Canvas::new(&mut buf, 640, 400, 640);
 
-    // Frame 1: full viewport damaged.
     let t0 = make_tree(0);
     let d1 = rt.render(&mut canvas, &mut atlas, &th, false, "Damage", true, &t0);
     assert_eq!(d1, vec![Rect::new(0, 0, 640, 400)]);
 
-    // Frame 2: identical tree -> zero damage!
     let d2 = rt.render(&mut canvas, &mut atlas, &th, false, "Damage", true, &t0);
     assert!(d2.is_empty(), "unchanged tree must emit zero damage, got {:?}", d2);
 
-    // Frame 3: only `btn_inc` label changes -> damage is strictly localized to `btn_inc`!
     let t1 = make_tree(1);
     let d3 = rt.render(&mut canvas, &mut atlas, &th, false, "Damage", true, &t1);
     assert!(!d3.is_empty());
@@ -372,22 +366,18 @@ fn kit_keyboard_focus_clipboard_a11y_and_regions() {
     let tree = make_tree(&text_val, false);
     rt.render(&mut canvas, &mut atlas, &th, false, "Test App", true, &tree);
 
-    // 1. Automatic compositor regions from TitleBar & Sidebar
     assert!(!rt.regions().drag.is_empty(), "TitleBar must emit drag region");
     assert_eq!(rt.regions().controls.len(), 4, "TitleBar must emit 4 window control regions");
     assert!(rt.regions().material.iter().any(|m| m.kind == MaterialKind::Toolbar));
     assert!(rt.regions().material.iter().any(|m| m.kind == MaterialKind::WindowSidebar));
 
-    // 2. A11y tree within viewport bounds
     verify_within_bounds(rt.a11y(), Rect::new(0, 0, 720, 460)).expect("kit a11y nodes within bounds");
 
     let key = |usage: u16, mods: u8| UiEvent::Key { usage, mods, pressed: true, repeat: false, ch: 0 };
 
-    // 3. Tab cycles focus and skips disabled button `b_dis`
     let mut clip = String::from("PASTE");
     let o1 = rt.handle_event(key(KEY_TAB, 0), &tree, 0, || Some(clip.clone()));
     assert!(o1.redraw);
-    // Focus starts on sidebar, then b1, then t1 (skipping b_dis!), then tf1, then sl1
     let mut visited = Vec::new();
     for _ in 0..5 {
         visited.push(rt.focused().unwrap());
@@ -398,17 +388,14 @@ fn kit_keyboard_focus_clipboard_a11y_and_regions() {
     assert!(visited.contains(&NodeId::from_str("t1")));
     assert!(visited.contains(&NodeId::from_str("tf1")));
 
-    // Shift+Tab moves backward
     let before = rt.focused();
     rt.handle_event(key(KEY_TAB, MOD_SHIFT), &tree, 0, || Some(clip.clone()));
     assert_ne!(rt.focused(), before);
 
-    // 4. Keyboard activation of focused Button via Space/Enter
     rt.set_focused(Some(NodeId::from_str("b1")));
     let act = rt.handle_event(key(KEY_SPACE, 0), &tree, 0, || Some(clip.clone()));
     assert_eq!(act.messages, vec![Msg::Btn("save")]);
 
-    // 5. TextField typing, Backspace, Ctrl+A, Ctrl+C, Ctrl+V clipboard integration
     rt.set_focused(Some(NodeId::from_str("tf1")));
     let k1 = rt.handle_event(key(KEY_H, 0), &tree, 0, || Some(clip.clone()));
     assert_eq!(k1.messages, vec![Msg::Text(String::from("abch"))]);
@@ -429,7 +416,6 @@ fn kit_keyboard_focus_clipboard_a11y_and_regions() {
     let k_sub = rt.handle_event(key(KEY_ENTER, 0), &tree, 0, || Some(clip.clone()));
     assert_eq!(k_sub.messages, vec![Msg::Submit(String::from("XYZ"))]);
 
-    // 6. Slider arrow key & UiEvent::A11yPerform dispatch
     rt.set_focused(Some(NodeId::from_str("sl1")));
     let k_sl = rt.handle_event(key(KEY_RIGHT, 0), &tree, 0, || None);
     assert_eq!(k_sl.messages, vec![Msg::Slide(55)]);
@@ -442,12 +428,10 @@ fn kit_keyboard_focus_clipboard_a11y_and_regions() {
     let close_res = rt.handle_event(UiEvent::A11yPerform { node_id: close_a11y_id, action: A11yAction::Activate.raw() }, &tree, 0, || None);
     assert_eq!(close_res.messages, vec![Msg::WinCtrl(WindowControl::Close)]);
 
-    // 7. Pointer hover sets Text cursor over TextField and Pointer cursor over Button
     let tf_rect = rt.layout().find(NodeId::from_str("tf1")).unwrap().rect;
     let mv_tf = rt.handle_event(UiEvent::PointerMove { x: tf_rect.x + 10, y: tf_rect.y + 10, mods: 0 }, &tree, 0, || None);
     assert_eq!(mv_tf.cursor, Cursor::Text);
 
-    // 8. Sheet Escape dismissal
     let sheet_tree = build_showcase_tree(true);
     let esc_res = rt.handle_event(key(KEY_ESC, 0), &sheet_tree, 0, || None);
     assert_eq!(esc_res.messages, vec![Msg::SheetCancel]);
@@ -458,7 +442,6 @@ fn kit_widget_goldens_light_dark_1x_2x_states_and_rtl() {
     let mut atlas = GlyphAtlas::new();
     let tree = build_showcase_tree(false);
 
-    // 1. Light & Dark 1x (960 x 720)
     for (name, kind, accent) in [
         ("kit-widgets-light-1x", ThemeKind::LIGHT, AccentColor::SilicaTeal),
         ("kit-widgets-dark-1x", ThemeKind::DARK, AccentColor::SilicaTeal),
@@ -475,7 +458,6 @@ fn kit_widget_goldens_light_dark_1x_2x_states_and_rtl() {
         silica_golden::assert_golden!(name, w, h, &buf);
     }
 
-    // 2. Light & Dark 2x HiDPI (logical 540 x 360 -> physical 1080 x 720)
     let hidpi_tree: Node<Msg> = column(
         "hidpi_root",
         vec![
@@ -535,7 +517,6 @@ fn kit_widget_goldens_light_dark_1x_2x_states_and_rtl() {
         silica_golden::assert_golden!(name, pw, ph, &buf);
     }
 
-    // 3. States + Modal Sheet (Light & Dark)
     let sheet_tree = build_showcase_tree(true);
     for (name, kind) in [("kit-states-light-1x", ThemeKind::LIGHT), ("kit-states-dark-1x", ThemeKind::DARK)] {
         let (w, h) = (960u32, 720u32);
@@ -550,7 +531,6 @@ fn kit_widget_goldens_light_dark_1x_2x_states_and_rtl() {
         silica_golden::assert_golden!(name, w, h, &buf);
     }
 
-    // 4. RTL Arabic + Latin Mirrored Layout Golden
     let rtl_tree: Node<Msg> = column(
         "rtl_root",
         vec![

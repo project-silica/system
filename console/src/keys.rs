@@ -1,26 +1,19 @@
-//! Keys to characters: USB HID keyboard usages, the US English layout.
-
-/// What a key press means to the line being typed.
 pub enum Key {
     Char(char),
     Backspace,
     Enter,
 }
 
-/// The modifier keys held, and caps lock.
 #[derive(Default)]
 pub struct Modifiers {
     shift: u8,
     caps: bool,
 }
 
-/// Unshifted and shifted characters of usages 0x1E to 0x38 (digits and
-/// punctuation; 0x28 to 0x2B and 0x32 are not characters).
 const ROW: &[u8; 27] = b"1234567890\0\0\0\0 -=[]\\\0;'`,./";
 const SHIFTED: &[u8; 27] = b"!@#$%^&*()\0\0\0\0 _+{}|\0:\"~<>?";
 
 impl Modifiers {
-    /// Key `usage` went down (or up): what it means, if anything.
     pub fn key(&mut self, usage: u16, down: bool) -> Option<Key> {
         match usage {
             0xE1 | 0xE5 => {

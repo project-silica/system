@@ -1,22 +1,13 @@
-//! Declarative retained-mode node tree, layout styles, stable [`NodeId`], and ergonomic
-//! widget builders for [`crate::kit`].
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::icons::SvgIcon;
 use crate::tokens::{Color, Elevation, MaterialKind, Metrics, Radii, TypeRamp, TypeStyle};
 
-/// Stable widget identity across declarative `view()` rebuilds.
-///
-/// Derived deterministically from a caller-provided string or numeric key via FNV-1a
-/// so retained widget state (focus, hover, scroll offset, text cursor/selection,
-/// slider drag, damage fingerprint) survives across frames without manual slot indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u64);
 
 impl NodeId {
-    /// Hash a static or dynamic string key into a non-zero stable [`NodeId`].
     pub const fn from_str(key: &str) -> Self {
         let bytes = key.as_bytes();
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -29,7 +20,6 @@ impl NodeId {
         Self(if h == 0 { 1 } else { h })
     }
 
-    /// Derive a child [`NodeId`] by mixing `self` with an index (for lists/tabs/radios).
     pub const fn child(self, index: u64) -> Self {
         let mut h = self.0 ^ 0x9e37_79b9_7f4a_7c15;
         h ^= index;
@@ -37,7 +27,6 @@ impl NodeId {
         Self(if h == 0 { 1 } else { h })
     }
 
-    /// Derive a child [`NodeId`] by mixing `self` with a string sub-key.
     pub const fn sub(self, key: &str) -> Self {
         let b = Self::from_str(key).0;
         let h = self.0.rotate_left(13) ^ b.wrapping_mul(0x0100_0000_01b3);
@@ -45,24 +34,18 @@ impl NodeId {
     }
 }
 
-/// Dimension sizing constraint along one axis (logical pixels).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Length {
-    /// Fit intrinsic content size (shaped text, icon, or children bounds).
     #[default]
     Fit,
-    /// Exact logical pixel extent.
     Fixed(u32),
-    /// Grow to fill available parent space proportionally to flex weight (default weight = 1).
     Fill(u16),
 }
 
 impl Length {
-    /// Convenience constant for `Length::Fill(1)`.
     pub const FILL: Self = Self::Fill(1);
 }
 
-/// Logical pixel padding around a container's interior.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Edges {
     pub top: u32,
@@ -97,17 +80,14 @@ impl Edges {
     }
 }
 
-/// Stack layout axis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Direction {
     #[default]
     Column,
     Row,
-    /// Overlapping children stacked in paint order (overlays, sheets, badges).
     Overlay,
 }
 
-/// Cross-axis alignment inside a `Row` or `Column`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Align {
     #[default]
@@ -117,7 +97,6 @@ pub enum Align {
     Stretch,
 }
 
-/// Main-axis distribution inside a `Row` or `Column`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Justify {
     #[default]
@@ -127,19 +106,14 @@ pub enum Justify {
     SpaceBetween,
 }
 
-/// Explicit text overflow policy (kit never silently clips text without an explicit policy).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextOverflow {
-    /// Wrap across multiple lines using UAX #14 line breaking.
     #[default]
     Wrap,
-    /// Single-line truncation with Unicode ellipsis (`…`).
     Ellipsis,
-    /// Single-line hard clip at bounds.
     Clip,
 }
 
-/// Semantic text foreground color resolved against the active [`crate::tokens::Theme`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextColor {
     #[default]
@@ -154,7 +128,6 @@ pub enum TextColor {
     Custom(Color),
 }
 
-/// Visual emphasis style for [`Widget::Button`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ButtonVariant {
     Primary,
@@ -162,20 +135,14 @@ pub enum ButtonVariant {
     Secondary,
     Plain,
     Destructive,
-    /// Translucent secondary action on a material surface.
     Soft,
-    /// Destructive action with a low-emphasis tint.
     Caution,
-    /// Circular accent sample. The label remains available to assistive technology.
     Swatch,
     SelectedSwatch,
-    /// Symbol-only launcher with a full accessible label.
     Emblem,
-    /// A single full-width command with a leading emblem and overlaid labels.
     CommandRow,
 }
 
-/// Standard Silica window control buttons rendered inside [`Widget::TitleBar`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowControl {
     Minimize,
@@ -184,7 +151,6 @@ pub enum WindowControl {
     Close,
 }
 
-/// Built-in menu item for [`Widget::Menu`].
 #[derive(Clone, Debug)]
 pub struct MenuItem<M> {
     pub id: NodeId,
@@ -237,7 +203,6 @@ impl<M> MenuItem<M> {
     }
 }
 
-/// Column definition for [`Widget::Table`].
 #[derive(Clone, Debug)]
 pub struct TableColumn {
     pub title: String,
@@ -256,7 +221,6 @@ impl TableColumn {
     }
 }
 
-/// Row data for [`Widget::Table`] or [`list`].
 #[derive(Clone, Debug)]
 pub struct TableRow<M> {
     pub id: NodeId,
@@ -287,7 +251,6 @@ impl<M> TableRow<M> {
     }
 }
 
-/// Navigation item inside [`Widget::Sidebar`].
 #[derive(Clone, Debug)]
 pub struct SidebarItem<M> {
     pub id: NodeId,
@@ -308,7 +271,6 @@ impl<M> SidebarItem<M> {
     }
 }
 
-/// Layout and visual box properties shared by every [`Node`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LayoutStyle {
     pub width: Length,
@@ -325,7 +287,6 @@ pub struct LayoutStyle {
     pub border: Option<Color>,
     pub radius: u32,
     pub elevation: Elevation,
-    /// Optional compositor glass material region declared automatically for this node.
     pub material: Option<MaterialKind>,
 }
 
@@ -351,30 +312,71 @@ impl Default for LayoutStyle {
     }
 }
 
-/// Semantic widget variant carried by a [`Node`].
 #[derive(Clone, Debug)]
 pub enum Widget<M> {
-    /// Flex container (`Row`, `Column`, or `Overlay`).
-    Container { direction: Direction, children: Vec<Node<M>> },
-    /// Vertically scrollable viewport backed by retained [`crate::widgets::ScrollbarState`].
-    Scroll { child: alloc::boxed::Box<Node<M>> },
-    /// Shaped text label with explicit [`TypeStyle`] and [`TextOverflow`].
-    Label { text: String, style: TypeStyle, color: TextColor, overflow: TextOverflow },
-    /// Push button (`Primary`, `Secondary`, `Plain`, `Destructive`) with optional leading icon.
-    Button { label: String, icon: Option<SvgIcon>, variant: ButtonVariant, disabled: bool, on_press: Option<M> },
-    /// Compact icon-only button (toolbar actions, circular glass window controls).
-    IconButton { icon: SvgIcon, a11y_label: String, circular: bool, destructive: bool, disabled: bool, on_press: Option<M> },
-    /// Boolean pill switch toggle (`ToggleState` semantics).
-    Toggle { label: String, checked: bool, disabled: bool, on_change: Option<fn(bool) -> M> },
-    /// Boolean checkbox + label.
-    Checkbox { label: String, checked: bool, disabled: bool, on_change: Option<fn(bool) -> M> },
-    /// Radio option button + label.
-    Radio { label: String, selected: bool, disabled: bool, on_select: Option<M> },
-    /// Continuous numeric slider (`min..=max`, drag + wheel + arrow keys).
-    Slider { a11y_label: String, min: u32, max: u32, value: u32, disabled: bool, on_change: Option<fn(u32) -> M> },
-    /// Discrete `-` / value / `+` numeric stepper.
-    Stepper { a11y_label: String, value: i32, min: i32, max: i32, step: i32, disabled: bool, on_change: Option<fn(i32) -> M> },
-    /// Single-line grapheme-aware text field (`TextInputState`, selection, clipboard).
+    Container {
+        direction: Direction,
+        children: Vec<Node<M>>,
+    },
+    Scroll {
+        child: alloc::boxed::Box<Node<M>>,
+    },
+    Label {
+        text: String,
+        style: TypeStyle,
+        color: TextColor,
+        overflow: TextOverflow,
+    },
+    Button {
+        label: String,
+        icon: Option<SvgIcon>,
+        variant: ButtonVariant,
+        disabled: bool,
+        on_press: Option<M>,
+    },
+    IconButton {
+        icon: SvgIcon,
+        a11y_label: String,
+        circular: bool,
+        destructive: bool,
+        disabled: bool,
+        on_press: Option<M>,
+    },
+    Toggle {
+        label: String,
+        checked: bool,
+        disabled: bool,
+        on_change: Option<fn(bool) -> M>,
+    },
+    Checkbox {
+        label: String,
+        checked: bool,
+        disabled: bool,
+        on_change: Option<fn(bool) -> M>,
+    },
+    Radio {
+        label: String,
+        selected: bool,
+        disabled: bool,
+        on_select: Option<M>,
+    },
+    Slider {
+        a11y_label: String,
+        min: u32,
+        max: u32,
+        value: u32,
+        disabled: bool,
+        on_change: Option<fn(u32) -> M>,
+    },
+    Stepper {
+        a11y_label: String,
+        value: i32,
+        min: i32,
+        max: i32,
+        step: i32,
+        disabled: bool,
+        on_change: Option<fn(i32) -> M>,
+    },
     TextField {
         placeholder: String,
         value: String,
@@ -384,19 +386,34 @@ pub enum Widget<M> {
         on_change: Option<fn(String) -> M>,
         on_submit: Option<fn(String) -> M>,
     },
-    /// Pill-track segmented control.
-    SegmentedControl { options: Vec<String>, selected: usize, disabled: bool, on_select: Option<fn(usize) -> M> },
-    /// Horizontal tab bar with active indicator and Left/Right arrow navigation.
-    Tabs { labels: Vec<String>, active: usize, on_select: Option<fn(usize) -> M> },
-    /// Virtualized table / list (only lays out & paints visible rows in scroll viewport).
-    Table { columns: Vec<TableColumn>, rows: Vec<TableRow<M>>, selected: Option<usize>, row_height: u32, show_header: bool },
-    /// Translucent `MaterialKind::WindowSidebar` navigation rail.
-    Sidebar { title: Option<String>, items: Vec<SidebarItem<M>>, selected: Option<NodeId> },
-    /// Rounded grouped card (`Radii::CARD`, optional section title, 1 px dividers between child rows).
-    Card { title: Option<String>, grouped_dividers: bool, children: Vec<Node<M>> },
-    /// Unified Silica Glass window titlebar / toolbar (`MaterialKind::Toolbar`).
-    /// Automatically declares compositor `drag` and `controls` regions and renders
-    /// glass circular `[min] [split] [expand] [close]` controls.
+    SegmentedControl {
+        options: Vec<String>,
+        selected: usize,
+        disabled: bool,
+        on_select: Option<fn(usize) -> M>,
+    },
+    Tabs {
+        labels: Vec<String>,
+        active: usize,
+        on_select: Option<fn(usize) -> M>,
+    },
+    Table {
+        columns: Vec<TableColumn>,
+        rows: Vec<TableRow<M>>,
+        selected: Option<usize>,
+        row_height: u32,
+        show_header: bool,
+    },
+    Sidebar {
+        title: Option<String>,
+        items: Vec<SidebarItem<M>>,
+        selected: Option<NodeId>,
+    },
+    Card {
+        title: Option<String>,
+        grouped_dividers: bool,
+        children: Vec<Node<M>>,
+    },
     TitleBar {
         title: String,
         subtitle: Option<String>,
@@ -405,9 +422,9 @@ pub enum Widget<M> {
         show_window_controls: bool,
         on_window_control: Option<fn(WindowControl) -> M>,
     },
-    /// Anchored popup/context menu surface content.
-    Menu { items: Vec<MenuItem<M>> },
-    /// Modal sheet / alert dialog rendered over a translucent dim scrim.
+    Menu {
+        items: Vec<MenuItem<M>>,
+    },
     Sheet {
         title: String,
         body: String,
@@ -418,27 +435,34 @@ pub enum Widget<M> {
         cancel_label: Option<String>,
         on_cancel: Option<M>,
     },
-    /// Determinate linear progress bar (`0..=1000` permille).
-    ProgressBar { permille: u32, a11y_label: String },
-    /// Animated / phase-driven arc spinner (`phase_deg: 0..360`).
-    Spinner { size: u32, phase_deg: u32, a11y_label: String },
-    /// Floating glass capsule tooltip pill.
-    Tooltip { text: String },
-    /// Centered empty-state panel (icon + title + message + optional action).
-    EmptyState { icon: SvgIcon, title: String, message: String, action_label: Option<String>, on_action: Option<M> },
-    /// Flexible empty spacer.
+    ProgressBar {
+        permille: u32,
+        a11y_label: String,
+    },
+    Spinner {
+        size: u32,
+        phase_deg: u32,
+        a11y_label: String,
+    },
+    Tooltip {
+        text: String,
+    },
+    EmptyState {
+        icon: SvgIcon,
+        title: String,
+        message: String,
+        action_label: Option<String>,
+        on_action: Option<M>,
+    },
     Spacer,
-    /// Crisp 1 px hairline divider (horizontal in Column, vertical in Row).
     Divider,
 }
 
-/// One node in a declarative retained widget tree.
 #[derive(Clone, Debug)]
 pub struct Node<M> {
     pub id: NodeId,
     pub style: LayoutStyle,
     pub widget: Widget<M>,
-    /// Optional explicit accessibility label override.
     pub a11y_name: Option<String>,
 }
 
@@ -535,10 +559,6 @@ impl<M> Node<M> {
         self
     }
 }
-
-// ============================================================================
-// Ergonomic widget constructor helpers
-// ============================================================================
 
 pub fn column<M>(id: impl Into<NodeId>, children: Vec<Node<M>>) -> Node<M> {
     Node::new(id.into(), Widget::Container { direction: Direction::Column, children })

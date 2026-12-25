@@ -1,45 +1,25 @@
-//! ISO 9660 (ECMA-119): install media and optical discs, read-only.
-//!
-//! Names are Rock Ridge's when the volume has them (what `xorriso` and
-//! every Unix writes: the names as they were), else Joliet's (UCS-2), else
-//! the plain ones without their `;1`. Symbolic links, device nodes and
-//! entries whose names cannot be a `silica.fs` name are not there.
-//!
-//! An object's number is where its directory record lies on the medium,
-//! so nothing is kept for an object and every number names the same
-//! record for as long as the medium is the same.
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::{Entry, Error, Kind, Media, ROOT, Stat, Usage, Volume, days, le32, read_at, valid_name};
 
-/// The largest directory followed. A directory is searched from its start
-/// for a name, so its size is the time a lookup may take.
 const DIR_MAX: u64 = 64 << 20;
-/// Most pieces a file may lie in (each up to 4 GiB).
 const EXTENTS: usize = 256;
-/// Most continuation areas one entry's name is followed through.
 const CONTINUES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Names {
     Plain,
-    /// UCS-2, big-endian.
     Joliet,
-    /// System use entries, after this many bytes of each record's area.
     RockRidge(usize),
 }
 
-/// One directory record.
 #[derive(Clone, Copy)]
 struct Record {
-    /// Where its data starts, in bytes.
     at: u64,
-    /// The data's length in bytes.
     len: u64,
     dir: bool,
-    /// The file goes on in the next record.
     more: bool,
     modified_ns: u64,
 }
@@ -51,13 +31,11 @@ pub struct Iso<M: Media> {
     names: Names,
 }
 
-/// What a record says, and the record's length.
 fn record(b: &[u8], block: u64) -> Result<(Record, usize), Error> {
     let len = usize::from(*b.first().ok_or(Error::Corrupt)?);
     if len < 34 || len > b.len() || 33 + usize::from(b[32]) > len {
         return Err(Error::Corrupt);
     }
-    // Both-endian fields: the little-endian half is read.
     let extent = u64::from(le32(b, 2)) + u64::from(b[1]);
     let stamp = &b[18..25];
     let day = days(1900 + i64::from(stamp[0]), i64::from(stamp[1]).clamp(1, 12), i64::from(stamp[2]).clamp(1, 31));
@@ -75,12 +53,9 @@ fn record(b: &[u8], block: u64) -> Result<(Record, usize), Error> {
 }
 
 impl<M: Media> Iso<M> {
-    /// The volume on `m`.
     pub fn mount(mut m: M) -> Result<Iso<M>, Error> {
         let mut d = [0u8; 2048];
         let (mut primary, mut joliet) = (None, None);
-        // The descriptors end with a terminator; a medium without one has
-        // sixteen read and no more.
         for sector in 16..32u64 {
             read_at(&mut m, sector * 2048, &mut d)?;
             if d[1..6] != *b"CD001" {
@@ -95,8 +70,6 @@ impl<M: Media> Iso<M> {
             };
             match d[0] {
                 1 if primary.is_none() => primary = Some(found()?),
-                // Joliet: a supplementary descriptor whose escape
-                // sequences say UCS-2 (levels 1 to 3).
                 2 if joliet.is_none() && d[88] == 0x25 && d[89] == 0x2F && matches!(d[90], 0x40 | 0x43 | 0x45) => {
                     joliet = Some(found()?);
                 }
@@ -109,8 +82,6 @@ impl<M: Media> Iso<M> {
             return Err(Error::Corrupt);
         }
         let mut iso = Iso { m, block, root, names: Names::Plain };
-        // Rock Ridge announces itself in the root's own record: `SP`,
-        // and how much of each system use area to skip.
         let mut first = [0u8; 255];
         let n = (root.len.min(255)) as usize;
         read_at(&mut iso.m, root.at, &mut first[..n])?;
@@ -126,20 +97,16 @@ impl<M: Media> Iso<M> {
         Ok(iso)
     }
 
-    /// The record numbered `id`.
     fn object(&mut self, id: u64) -> Result<Record, Error> {
         if id == ROOT {
             return Ok(self.root);
         }
         let mut b = [0u8; 255];
-        // A record does not cross a block.
         let n = (self.block - id % self.block).min(255) as usize;
         read_at(&mut self.m, id, &mut b[..n]).map_err(|e| if e == Error::Corrupt { Error::NotFound } else { e })?;
         Ok(record(&b[..n], self.block).map_err(|_| Error::NotFound)?.0)
     }
 
-    /// The name a record gives its entry, when it is one this system can
-    /// use; the record with what Rock Ridge says of it applied.
     fn name(&mut self, b: &[u8], mut r: Record) -> Result<Option<(String, Record)>, Error> {
         let raw = &b[33..33 + usize::from(b[32])];
         if raw == [0] || raw == [1] {
@@ -174,18 +141,13 @@ impl<M: Media> Iso<M> {
                 let e = &area[at..at + len];
                 match &e[..2] {
                     b"NM" if len >= 5 => {
-                        // `.` and `..` by another route.
                         if e[4] & 6 != 0 {
                             return Ok(None);
                         }
                         theirs.get_or_insert_with(Vec::new).extend_from_slice(&e[5..]);
                     }
-                    // A symbolic link, or a directory moved here from
-                    // deeper (listed again where it belongs, by `CL`).
                     b"SL" | b"RE" => return Ok(None),
                     b"CL" if len >= 8 => {
-                        // The directory this entry stands for: its own
-                        // first record says how long it is.
                         let at = u64::from(le32(e, 4)).checked_mul(self.block).ok_or(Error::Corrupt)?;
                         let mut own = [0u8; 34];
                         read_at(&mut self.m, at, &mut own)?;
@@ -217,10 +179,6 @@ impl<M: Media> Iso<M> {
         Ok(name.filter(|n| valid_name(n).is_ok()).map(|n| (n, r)))
     }
 
-    /// Walk directory `dir` from byte `from` of it: `each` is given every
-    /// entry with where its record lies in the directory and on the
-    /// medium, and says whether to stop there. Where the walk stopped, or
-    /// `None` at the directory's end.
     fn walk(&mut self, dir: Record, from: u64, mut each: impl FnMut(u64, u64, &str, &Record) -> bool) -> Result<Option<u64>, Error> {
         if !dir.dir {
             return Err(Error::NotADirectory);
@@ -239,7 +197,6 @@ impl<M: Media> Iso<M> {
                 let (r, len) = record(&b[p..n], self.block)?;
                 let own = &b[p..p + len];
                 let here = start + p as u64;
-                // The pieces of a file after its first are that file.
                 if !continued && here >= from {
                     let own = own.to_vec();
                     if let Some((name, r)) = self.name(&own, r)?
@@ -256,7 +213,6 @@ impl<M: Media> Iso<M> {
         Ok(None)
     }
 
-    /// The pieces of file `id`, and its length.
     fn extents(&mut self, id: u64) -> Result<(Vec<Record>, u64), Error> {
         let mut pieces = Vec::new();
         let mut at = id;
@@ -274,7 +230,6 @@ impl<M: Media> Iso<M> {
             if pieces.len() == EXTENTS {
                 return Err(Error::Corrupt);
             }
-            // The next record: after this one, or at the next block.
             let mut len = [0u8; 1];
             read_at(&mut self.m, at, &mut len)?;
             at += u64::from(len[0]);
@@ -331,7 +286,6 @@ impl<M: Media> Volume for Iso<M> {
             out.push(Entry { name: String::from(name), id, kind, size: if r.dir { 0 } else { r.len } });
             false
         })?;
-        // A file in pieces is as long as all of them.
         for e in out.iter_mut().filter(|e| e.kind == Kind::File) {
             if self.object(e.id)?.more {
                 e.size = self.extents(e.id)?.1;

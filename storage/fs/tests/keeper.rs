@@ -1,9 +1,3 @@
-//! A volume whose key is kept apart from the engine: the filesystem
-//! service's, whose key holder (`fskey`) is another process. The engine
-//! reaches the key only through `Keeper`; here the keeper works on its
-//! own copy of what it is handed, as the key holder works on a page it
-//! was lent, and the engine never sees the volume key.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -31,8 +25,6 @@ impl Disk for Ram {
 
 const MACHINE: [u8; 32] = [7; 32];
 
-/// The key holder: the volume key, opened with the machine's key, and a
-/// page of its own it copies what it is handed into and back from.
 struct Apart {
     local: Local,
     page: Vec<u8>,
@@ -76,7 +68,6 @@ impl Keeper for Apart {
 }
 
 fn small() -> Config {
-    // Few pages and nodes kept: most of what is read comes from the disk.
     Config { nodes: 8, pages: 4, dirty_pages: 2, dirty_nodes: 16 }
 }
 

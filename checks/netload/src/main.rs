@@ -1,20 +1,3 @@
-//! The network path under load while its driver is restarted (the M3 exit
-//! test's recovery item for networking, `spec/SPEC.md` section 7).
-//!
-//! On QEMU's user-mode network, it pings the gateway with [`DEPTH`] echo
-//! requests in flight for [`RUN_NS`], answering each reply with the next
-//! request, while asking the device manager to restart the interface's
-//! driver every [`KILL_EVERY_NS`] (an abrupt end). The client
-//! (`silica_net::client`) offers its receive buffers to the next driver and
-//! sends again the frames the last one had not sent. A frame lost while no
-//! driver runs is the network's to lose: a request unanswered for
-//! [`RETRY_NS`] is sent again. It fails if a transmit fails, if a recovery
-//! took longer than [`RECOVERY_NS`], or if, after the restarts stop, the
-//! last [`CLEAN`] pings are not all answered at once.
-//!
-//! Built a second time as `netfault` (the package beside this one), it
-//! restarts nothing: the load under which an injected device fault
-//! (`silica_driver::inject`) must cost no more than a delay.
 #![no_std]
 #![no_main]
 
@@ -34,15 +17,12 @@ const SECOND: u64 = 1_000_000_000;
 const DEPTH: usize = 8;
 const RUN_NS: u64 = 3 * SECOND;
 const KILL_EVERY_NS: u64 = 200_000_000;
-/// Whether this build restarts the driver (`netload`) or not (`netfault`).
 const KILL: bool = !matches!(env!("CARGO_BIN_NAME").as_bytes(), b"netfault");
 const RECOVERY_NS: u64 = 250_000_000;
 const RETRY_NS: u64 = 100_000_000;
-/// Pings after the restarts stop, every one of which must be answered.
 const CLEAN: u32 = 100;
 const BUFFERS: u64 = 32;
 const BUFFER: u32 = 2048;
-/// Frames to send are built from here, one 128-byte place per request in flight.
 const OUT: u32 = 64 * 1024;
 const SENT: u64 = 1 << 32;
 const ME: [u8; 4] = [10, 0, 2, 15];
@@ -99,7 +79,6 @@ impl Load {
         self.nic.submit(&r).map_err(|_| "cannot offer a receive buffer")
     }
 
-    /// Send echo request `seq` from place `slot`.
     fn ping(&mut self, slot: usize, seq: u16) -> Result<(), &'static str> {
         let o = OUT as usize + slot * 128;
         self.put(o, &self.gateway);
@@ -146,7 +125,6 @@ fn run() -> Result<(), &'static str> {
     for tag in 1..=BUFFERS {
         l.offer(tag)?;
     }
-    // The gateway's address, by ARP.
     let o = OUT as usize;
     l.put(o, &[0xFF; 6]);
     l.put(o + 6, &l.mac);
@@ -176,12 +154,10 @@ fn run() -> Result<(), &'static str> {
         }
     }
 
-    // The load: DEPTH pings in flight, each answered by the next.
     let mut flight: Vec<Option<(u16, u64)>> = (0..DEPTH).map(|_| None).collect();
     let (mut seq, mut answered, mut resent) = (0u16, 0u64, 0u64);
     let (start, mut next_kill, mut restarts, mut worst) = (clock.now(), clock.now() + KILL_EVERY_NS, 0u32, 0u64);
     let mut clean = 0u32;
-    // After the last restart, a recovery's time; then every ping counts.
     let settled = start + RUN_NS + RECOVERY_NS;
     while clock.now() < settled || clean < CLEAN {
         let now = clock.now();
@@ -216,9 +192,6 @@ fn run() -> Result<(), &'static str> {
         if let Some(r) = l.nic.take_recovery() {
             worst = worst.max(r.total);
             if r.total > RECOVERY_NS {
-                // Where it went: until the next driver took the connection
-                // (the device manager restarting it, and its start-up), and
-                // from there to the first answer.
                 println!(
                     "netload: a recovery took {} ms: {} ms until the next driver took the connection ({} tries), {} ms from there to the first completion",
                     r.total / 1_000_000,

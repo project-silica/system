@@ -1,7 +1,3 @@
-//! Any bytes as a module: read and validated, and if valid, instantiated
-//! with small limits and every exported function called with zeros. The
-//! interpreter must refuse, trap or return: never panic, never hold more
-//! than its limits.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -11,7 +7,6 @@ use std::sync::Arc;
 struct Echo;
 impl Host for Echo {
     fn call(&mut self, m: &mut Machine, import: u32, args: &[u64], results: &mut [u64]) -> Result<(), Trap> {
-        // Touch memory as a host would, at addresses the module chose.
         if let Some(&a) = args.first() {
             let _ = m.bytes(a as u32, args.get(1).copied().unwrap_or(0) as u32 & 0xffff);
         }

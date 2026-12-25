@@ -1,9 +1,3 @@
-//! ICMPv6 & Neighbor Discovery Protocol (RFC 4443, RFC 4861, RFC 8106 RDNSS).
-//!
-//! Zero-allocation parsers and builders for Echo Request/Reply, Router
-//! Solicitation, Router Advertisement (Prefix Info + RDNSS + MTU + SLLAO),
-//! Neighbor Solicitation, and Neighbor Advertisement.
-
 use crate::checksum::Sum;
 use crate::{Ipv6, Mac, Malformed, be16, be32, ipv6};
 
@@ -31,9 +25,7 @@ pub const RA_OTHER: u8 = 0x40;
 pub const PREFIX_ON_LINK: u8 = 0x80;
 pub const PREFIX_AUTONOMOUS: u8 = 0x40;
 
-/// Maximum prefixes extracted from one Router Advertisement.
 pub const MAX_RA_PREFIXES: usize = 4;
-/// Maximum RDNSS IPv6 DNS servers extracted from one Router Advertisement.
 pub const MAX_RA_DNS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,7 +86,6 @@ fn read_mac(p: &[u8], at: usize) -> Mac {
     Mac(b)
 }
 
-/// Parse an ICMPv6 packet, verifying the mandatory IPv6 pseudo-header checksum.
 pub fn parse(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Message<'_>, Malformed> {
     if p.len() < 4 {
         return Err(Malformed::Truncated);
@@ -323,8 +314,6 @@ pub fn build_neighbor_advertisement(
     Some(finalize(buf, src, dst))
 }
 
-/// Extract the quoted IPv6 TCP or UDP 4-tuple (plus TCP sequence number when
-/// `proto == ipv6::TCP`) from an ICMPv6 Type 2 Packet Too Big payload (RFC 4443 / RFC 8201).
 pub fn parse_quoted_v6(quoted: &[u8]) -> Option<QuotedV6> {
     if quoted.len() < ipv6::HEADER + 4 || (quoted[0] >> 4) != 6 {
         return None;
@@ -376,17 +365,14 @@ mod tests {
             }
         );
 
-        // Synthetic Router Advertisement with Prefix Info + RDNSS + SLLAO.
         let mut ra = [0u8; 16 + 8 + 32 + 24];
         ra[0] = ROUTER_ADVERTISEMENT;
         ra[4] = 64;
         ra[5] = RA_OTHER;
         ra[6..8].copy_from_slice(&1800u16.to_be_bytes());
-        // SLLAO (8 bytes at 16)
         ra[16] = OPT_SOURCE_LINK_ADDR;
         ra[17] = 1;
         ra[18..24].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
-        // Prefix Info (32 bytes at 24)
         ra[24] = OPT_PREFIX_INFO;
         ra[25] = 4;
         ra[26] = 64;
@@ -394,7 +380,6 @@ mod tests {
         ra[28..32].copy_from_slice(&86400u32.to_be_bytes());
         ra[32..36].copy_from_slice(&14400u32.to_be_bytes());
         ra[40..48].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1]);
-        // RDNSS (24 bytes at 56)
         ra[56] = OPT_RDNSS;
         ra[57] = 3;
         ra[60..64].copy_from_slice(&3600u32.to_be_bytes());
@@ -434,7 +419,6 @@ mod tests {
         let q = parse_quoted_v6(quoted).unwrap();
         assert_eq!(q, QuotedV6 { proto: ipv6::TCP, src, dst, src_port: 51234, dst_port: 443, tcp_seq: 0xDEAD_BEEF });
 
-        // UDP variant
         msg[2..4].fill(0);
         msg[8 + 6] = ipv6::UDP;
         let n2 = finalize(&mut msg, dst, src);

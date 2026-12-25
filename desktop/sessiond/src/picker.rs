@@ -1,13 +1,3 @@
-//! Asynchronous, non-blocking trusted powerbox picker (`silica.session.Picker`)
-//! rendered on a `SurfaceRole::Overlay` owned by `sessiond` (Six Moves #2 + #4:
-//! parked calls, scoped authority, zero blocking loops inside `sessiond`).
-//!
-//! Supports:
-//! - Single & unlimited multi-file Open (`open_file`, `open_files`, `open_files_session`)
-//! - Directory selection (`open_directory` / `<input webkitdirectory>`)
-//! - Save File with validated MIME extension handling (`save_file`)
-//! - User-consented screen & window sharing (`request_screencast` / `getDisplayMedia`)
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -29,7 +19,6 @@ use silica_ui::kit::{
 };
 use silica_ui::tokens::{AccentColor, Theme, ThemeKind, TypeRamp};
 
-/// Notification bit on `slots::EVENTS` for Picker surface events (non-colliding with `SIG_LOW_MEM = 1 << 21`).
 pub const SIG_PICKER_EVENTS: u64 = 1 << 22;
 
 const FILE_RO_RIGHTS: u32 = 1 << 0;
@@ -37,14 +26,10 @@ const FILE_RW_RIGHTS: u32 = (1 << 0) | (1 << 1);
 const DIR_RO_RIGHTS: u32 = 1 << 0;
 const DIR_RW_RIGHTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
 
-/// Safety ceiling on directory pagination pages (removes the cramped 16-page truncation).
 const MAX_DIR_PAGES: usize = 4096;
-/// Safety ceiling on displayed directory entries.
 const MAX_DIR_ENTRIES: usize = 65_536;
-/// Safety ceiling on unlimited multi-file selection session count.
 const MAX_MULTI_SELECT: usize = 1024;
 
-/// Selectable desktop output or application window for `PickerMode::Screencast`.
 #[derive(Clone, Debug)]
 pub struct ScreencastTarget {
     pub is_output: bool,
@@ -53,7 +38,6 @@ pub struct ScreencastTarget {
     pub detail: String,
 }
 
-/// Picker dialog mode.
 #[derive(Clone, Debug)]
 pub enum PickerMode {
     OpenSingle { mime_types: Vec<String> },
@@ -63,19 +47,12 @@ pub enum PickerMode {
     Screencast { requester_app: String, targets: Vec<ScreencastTarget> },
 }
 
-/// Terminal or in-progress result of [`ActivePicker::poll`].
 pub enum PickerOutcome {
-    /// Dialog remains open; wait for the next `SIG_PICKER_EVENTS` signal.
     Pending,
-    /// User confirmed file(s) (`open_file`, `open_files`, `open_files_session`, `save_file`).
     Files(Vec<(Handle, String)>),
-    /// User confirmed a directory (`open_directory`).
     Directory(Handle, String),
-    /// User consented to sharing a screen output or window (`request_screencast`).
     Screencast { is_output: bool, target_id: u32, label: String },
-    /// User cancelled or dismissed the overlay.
     Cancelled,
-    /// Underlying home directory or compositor became unavailable.
     Unavailable,
 }
 
@@ -155,10 +132,6 @@ fn picker_channel(handle: Handle) -> Channel {
     Channel::owned_within(handle, 1_500_000_000)
 }
 
-/// Non-blocking active Picker overlay state owned by `SessionService`.
-///
-/// Driven strictly by `SIG_PICKER_EVENTS` from `sessiond`'s main `Listener` loop
-/// so `sessiond` never blocks or drops signals while a picker dialog is open.
 pub struct ActivePicker {
     surface: Surface,
     home_handle: Option<Handle>,
@@ -185,8 +158,6 @@ impl Drop for ActivePicker {
 }
 
 impl ActivePicker {
-    /// Open the trusted overlay surface, populate its initial listing, and paint its first frame
-    /// without blocking the caller's event loop.
     pub fn open(
         compositor_cap: Cap,
         home_handle: Option<Handle>,
@@ -432,7 +403,6 @@ impl ActivePicker {
         self.dirty = false;
     }
 
-    /// Process all pending compositor surface events for this picker without blocking.
     pub fn poll(&mut self) -> PickerOutcome {
         self.pending_events.clear();
         self.surface.poll_events(&mut self.pending_events);
@@ -550,7 +520,6 @@ impl ActivePicker {
                 return PickerOutcome::Pending;
             }
 
-            // Navigate into selected directory.
             if let Some(folder) = self.selected.first().and_then(|&i| self.entries.get(i)).filter(|e| e.is_dir) {
                 self.path.push(folder.name.clone());
                 self.selected.clear();
@@ -589,7 +558,6 @@ impl ActivePicker {
                 return PickerOutcome::Files(vec![(file_h, final_name)]);
             }
 
-            // OpenSingle / OpenMulti / OpenMultiSession
             let Some(dir_h) = open_subdir(home.cap(), &self.path, false, self.call_limit) else {
                 return PickerOutcome::Unavailable;
             };

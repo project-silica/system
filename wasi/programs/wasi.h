@@ -1,8 +1,3 @@
-/* WASI 0.2's functions as the canonical ABI lowers them to core
-   WebAssembly, for C programs built with nothing else (clang
-   --target=wasm32 -nostdlib): what a component's adapter or wit-bindgen
-   would declare. A result that does not fit one value is written where
-   the last argument points, laid out as the structures below. */
 #ifndef WASI_H
 #define WASI_H
 
@@ -14,15 +9,12 @@ typedef unsigned long long u64;
 #define WASI(iface, name) __attribute__((import_module(iface "@0.2.0"), import_name(name)))
 #define EXPORT(name) __attribute__((export_name(name)))
 
-/* error-code */
 enum { E_ACCESS = 0, E_BAD_DESCRIPTOR = 3, E_EXIST = 7, E_INVALID = 12, E_IO = 13, E_IS_DIRECTORY = 14,
        E_NO_ENTRY = 20, E_NOT_DIRECTORY = 24, E_NOT_PERMITTED = 31, E_READ_ONLY = 33 };
-/* descriptor-flags, open-flags, descriptor-type */
 enum { D_READ = 1, D_WRITE = 2, D_MUTATE = 32 };
 enum { O_CREATE = 1, O_DIRECTORY = 2, O_EXCLUSIVE = 4, O_TRUNCATE = 8 };
 enum { T_DIRECTORY = 3, T_REGULAR = 6 };
 
-/* wasi:sockets/network error-code */
 enum { NET_ACCESS_DENIED = 1 };
 
 typedef struct { u8 err; union { u32 handle; u8 code; } v; } r_handle;
@@ -77,7 +69,6 @@ void tcp_start_connect(i32 self, i32 net, i32 fam, i32 port, i32 a0, i32 a1, i32
 WASI("wasi:sockets/tcp", "[resource-drop]tcp-socket") void drop_tcp_socket(i32 self);
 WASI("wasi:sockets/ip-name-lookup", "resolve-addresses") void resolve_addresses(i32 net, const char *name, u32 len, r_handle *ret);
 
-/* The memory the host returns lists in: a bump allocator. */
 static unsigned char wasi_heap[1 << 16];
 static u32 wasi_top;
 EXPORT("cabi_realloc") void *cabi_realloc(void *old, u32 old_size, u32 align, u32 size) {

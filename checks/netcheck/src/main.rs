@@ -1,21 +1,3 @@
-//! Checks every network interface the device manager has a driver for,
-//! against QEMU's user-mode network (the interface is 10.0.2.15 there and
-//! the gateway 10.0.2.2): an ARP request for the gateway must be answered,
-//! then ICMP echo requests to it. The frames are built by hand, with no
-//! network stack: this is the driver's and the data path's test, sending
-//! from and receiving into the program's own memory. Prints `TEST
-//! <driver>.<name> PASS` for each check and the round trip of a ping as a
-//! `BENCH` line (the user-mode network's, not a gate: it answers in the
-//! emulator's own time).
-//!
-//! Where the host's benchmark echo answers (`os/bench/net/echo.c`, on a tap
-//! interface: frames of EtherType 0x88B5 come back, 0x88B6 are dropped),
-//! it then measures what `tools/bench.sh` compares with Linux: the round
-//! trip of a 60-byte frame (`net_rtt`, median and p99 of 20,000 after 2,000
-//! to warm up), and how many 1514-byte frames a second the interface sends
-//! with 128 in flight (`net_tx`). On the user-mode network there is no echo,
-//! and no benchmark.
-
 #![no_std]
 #![no_main]
 
@@ -39,16 +21,12 @@ use silica_rt::{ProcessInfo, println, slots};
 silica_rt::main!(main);
 
 const SECOND: u64 = 1_000_000_000;
-/// Receive buffers kept offered, each `BUFFER` bytes, at the start of memory.
 const BUFFERS: u64 = 16;
 const BUFFER: u32 = 2048;
-/// Where frames to send are built.
 const OUT: u32 = 48 * 1024;
 const ME: [u8; 4] = [10, 0, 2, 15];
 const GATEWAY: [u8; 4] = [10, 0, 2, 2];
-/// Tags of transmits: from here up (receives are 1 to `BUFFERS`).
 const SENT: u64 = 1 << 32;
-/// The benchmark echo's EtherTypes: sent back, and dropped.
 const ECHO: [u8; 2] = [0x88, 0xB5];
 const SINK: [u8; 2] = [0x88, 0xB6];
 
@@ -105,12 +83,6 @@ fn run() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Grants for `netcheck.udp_dns=1` (when `netd` is running):
-/// 1: `silica.net.Tcp:observe` (no udp/dns/connect/listen)
-/// 2: `silica.net.Tcp:udp+dns+connect` (no listen)
-/// 3: `silica.net.Tcp:udp+connect=53` (peer port 53 only)
-/// 4: `silica.net.Tcp:udp+listen=55333` (bind 55333 only, no connect)
-/// 5: `silica.net.Tcp:loopback-listen+connect+udp+dns`
 const GRANT_OBSERVE: Cap = Cap(slots::FIRST_GRANT + 1);
 const GRANT_UDP_DNS: Cap = Cap(slots::FIRST_GRANT + 2);
 const GRANT_UDP_CONN53: Cap = Cap(slots::FIRST_GRANT + 3);
@@ -135,7 +107,6 @@ fn loopback_v6(port: u16) -> tcp_proto::SockAddr {
 
 fn verify_loopback_tcp_and_udp(cap: Cap) -> Result<(), &'static str> {
     let clock = silica_rt::clock();
-    // 1. IPv4 (127.0.0.1) and IPv6 (::1) TCP loopback listen/connect/conn_state/keepalive/data.
     let mut tcp = Tcp::new(cap, 20).map_err(|e| why(e, "Tcp::new failed"))?;
     for bind in [loopback_v4(0), loopback_v6(0)] {
         let (lid, bound) = tcp.listen_v2(bind).map_err(|e| why(e, "loopback listen_v2 failed"))?;
@@ -144,8 +115,6 @@ fn verify_loopback_tcp_and_udp(cap: Cap) -> Result<(), &'static str> {
         }
         let mut client = tcp.connect_v2(bound.clone()).map_err(|e| why(e, "loopback connect_v2 failed"))?;
         let deadline = clock.now() + 3 * SECOND;
-        // The stack says when the connection is made: its program waits for
-        // that without writing to it. (Bit 0 is the listener's.)
         while tcp.wait(Some(deadline)) & !1 == 0 {
             if clock.now() >= deadline {
                 return Err("a connection was made and its program was not told");
@@ -160,7 +129,6 @@ fn verify_loopback_tcp_and_udp(cap: Cap) -> Result<(), &'static str> {
             }
             tcp.wait(Some(clock.now() + 20_000_000));
         };
-        // Verify conn_state reports established + real addresses, and set_options (keepalive) succeeds.
         let (est, loc, rem, err_r) = tcp.conn_state(&client).map_err(|e| why(e, "conn_state failed"))?;
         if !est || err_r != 0 || loc.port == 0 || rem.port != bound.port {
             return Err("loopback conn_state mismatch");
@@ -199,7 +167,6 @@ fn verify_loopback_tcp_and_udp(cap: Cap) -> Result<(), &'static str> {
         tcp.unlisten(lid).map_err(|e| why(e, "unlisten loopback failed"))?;
     }
 
-    // 2. IPv4 (127.0.0.1) and IPv6 (::1) UDP holder-paid ring loopback.
     for bind in [loopback_v4(0), loopback_v6(0)] {
         let mut rx = UdpSocket::open_v2(cap, bind.clone(), DEFAULT_RING_BITS).map_err(|e| why(e, "loopback udp rx open failed"))?;
         let mut tx = UdpSocket::open_v2(cap, bind.clone(), DEFAULT_RING_BITS).map_err(|e| why(e, "loopback udp tx open failed"))?;
@@ -216,7 +183,6 @@ fn verify_loopback_tcp_and_udp(cap: Cap) -> Result<(), &'static str> {
         rx.close().map_err(|e| why(e, "close loopback udp rx failed"))?;
     }
 
-    // 3. Offline local `localhost` dual-stack DNS resolution (`127.0.0.1` + `::1`).
     let mut resolver = DnsResolver::open(cap).map_err(|e| why(e, "open_dns on loopback grant failed"))?;
     let res = resolver
         .resolve_v2("localhost", QueryKind::Both, Some(clock.now() + 2 * SECOND))
@@ -252,7 +218,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     let clock = silica_rt::clock();
     let note = Object::new(ObjectType::Notification, 0).map_err(|e| why(e, "no notification"))?;
 
-    // Wait for netd to acquire a DHCP lease (up to 20 s).
     let mut observer = tcp_proto::Client::<Channel, Handle>::from(Channel::new(GRANT_OBSERVE));
     let deadline = clock.now() + 20 * SECOND;
     let local_ip = loop {
@@ -267,7 +232,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     };
     println!("netcheck: udp_dns: netd lease {:#010x}", local_ip);
 
-    // 1. Attack: calling open_udp / open_dns without udp/dns scope must fail NotGranted.
     if UdpSocket::open(GRANT_OBSERVE, 0).err() != Some(net_udp::Failure::Open(tcp_proto::Error::NotGranted)) {
         return Err("open_udp without udp scope was not refused NotGranted");
     }
@@ -276,7 +240,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     }
     println!("TEST udp_dns.scope_denied PASS");
 
-    // 2. Attack: binding an ungranted UDP port must fail NotGranted; granted port succeeds once.
     if UdpSocket::open(GRANT_UDP_DNS, 8080).err() != Some(net_udp::Failure::Open(tcp_proto::Error::NotGranted)) {
         return Err("open_udp on ungranted port 8080 was not refused NotGranted");
     }
@@ -292,7 +255,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     }
     println!("TEST udp_dns.port_scope PASS");
 
-    // 3. Attack: UDP peer-port connect scope, payload limit, and bad argument checks.
     let target_local = net_udp::Endpoint { address: local_ip, port: 55333 };
     if rx_sock.send_to(target_local.clone(), b"no-connect") != Err(net_udp::Failure::Refused(net_udp::Error::NotGranted)) {
         return Err("UDP send_to without connect scope was not refused NotGranted");
@@ -314,7 +276,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     restricted.close().map_err(|e| why(e, "close restricted udp socket failed"))?;
     println!("TEST udp_dns.send_scope PASS");
 
-    // 4. Attack: minted DNS capability cannot invoke TCP methods (connect / open_udp).
     let mut resolver = DnsResolver::open(GRANT_UDP_DNS).map_err(|e| why(e, "open_dns failed"))?;
     let mut forged_tcp = tcp_proto::Client::<Channel, Handle>::from(Channel::new(resolver.cap()));
     let wake_slot = silica_rt::ipc::free_slot().ok_or("no free slot")?;
@@ -331,7 +292,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     }
     println!("TEST udp_dns.dns_isolation PASS");
 
-    // 5. Functional: UDP loopback round-trip + ready notification + clean close.
     let mut buf = [0u8; 64];
     if rx_sock.recv_from(&mut buf) != Err(net_udp::Failure::Refused(net_udp::Error::WouldBlock)) {
         return Err("empty UDP recv_from did not return WouldBlock");
@@ -355,13 +315,11 @@ fn check_udp_dns() -> Result<(), &'static str> {
     rx_sock.close().map_err(|e| why(e, "close rx_sock failed"))?;
     println!("TEST udp_dns.udp_roundtrip PASS");
 
-    // 6. Functional: DNS hostname validation, cancel, per-caller quota, and live query.
     for bad in ["", "bad..host", "-leading.example", "trailing-.example", "bad_char.example"] {
         if resolver.query(bad) != Err(net_dns::Failure::Refused(net_dns::Error::InvalidName)) {
             return Err("invalid DNS hostname was not refused InvalidName");
         }
     }
-    // Per-caller quota: 64 concurrent queries succeed, 65th returns NoRoom, cancel frees slots.
     let mut ids = [0u32; 64];
     for slot in &mut ids {
         *slot = resolver.query("quota.invalid").map_err(|e| why(e, "dns query within quota failed"))?;
@@ -375,13 +333,11 @@ fn check_udp_dns() -> Result<(), &'static str> {
             return Err("polling cancelled DNS query did not return NoSuch");
         }
     }
-    // Live query against QEMU user-net DNS server (10.0.2.3:53).
     match resolver.resolve("example.com", Some(clock.now() + 4 * SECOND)) {
         Ok(res) if !res.addrs().is_empty() => {
             println!("netcheck: udp_dns: resolved example.com -> {} addr(s), ttl={}s", res.addrs().len(), res.ttl_s);
         }
         Err(net_dns::Failure::Refused(net_dns::Error::NotFound | net_dns::Error::ServerFailure | net_dns::Error::TimedOut)) => {
-            // Acceptable in offline/airgapped QEMU sandboxes with no upstream DNS.
             println!("netcheck: udp_dns: DNS server unreachable/offline (bounded timeout/error handled cleanly)");
         }
         other => {
@@ -391,7 +347,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     }
     println!("TEST udp_dns.dns_resolver PASS");
 
-    // 7. Attack: UDP starvation / DoS (>16 sockets across callers & hostile RX ring flood).
     {
         let mut socks = Vec::new();
         for i in 0..20usize {
@@ -403,11 +358,9 @@ fn check_udp_dns() -> Result<(), &'static str> {
         let victim_addr = socks[0].bound_addr();
         let peer_addr = socks[19].bound_addr();
         let flood = [0x5Au8; 1024];
-        // Flood victim's holder-paid ring past capacity without reading it.
         for _ in 0..64 {
             let _ = socks[1].send_to_ring(victim_addr.clone(), &flood);
         }
-        // Unrelated socket pair must remain completely unaffected and unstarved.
         socks[18].send_to_ring(peer_addr.clone(), b"unstarved").map_err(|e| why(e, "unstarved send failed"))?;
         let _ = socks[19].wait(Some(clock.now() + 2 * SECOND));
         let mut rbuf = [0u8; 32];
@@ -421,7 +374,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     }
     println!("TEST udp_dns.udp_starvation PASS");
 
-    // 8. Attack: `net:loopback-listen` must refuse wildcard/LAN binds and allow IPv4+IPv6 loopback.
     {
         let mut lb_tcp = Tcp::new(GRANT_LOOPBACK, 20).map_err(|e| why(e, "lb Tcp::new failed"))?;
         for forbidden in [sock_v4(0, 9999), sock_v4(local_ip, 9999), sock_v6(0, 0, 9999)] {
@@ -441,7 +393,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     }
     println!("TEST udp_dns.loopback_scope PASS");
 
-    // 9. Attack: `Tcp::delegate` scope escalation refusal + live O(1) `CapRevoke` teardown.
     {
         let mut delegator = tcp_proto::Client::<Channel, Handle>::from(Channel::new(GRANT_LOOPBACK));
         let watch_gate = Object::new(ObjectType::Notification, 0).map_err(|e| why(e, "watch_gate alloc failed"))?;
@@ -454,11 +405,9 @@ fn check_udp_dns() -> Result<(), &'static str> {
             sys::cap_derive(slots::SPACE, slot, watch_parent.cap(), Rights::WRITE, 1).map_err(|_| "derive watch failed")?;
             Ok(Handle::new(Cap(slot)))
         };
-        // Escalation attempt: GRANT_LOOPBACK does not hold TCP_CONTROL.
         if !matches!(delegator.delegate(scope::TCP_CONTROL, mk_watch()?), Err(CallError::Error(tcp_proto::Error::NotGranted))) {
             return Err("delegate allowed scope escalation to TCP_CONTROL");
         }
-        // Legitimate attenuated delegation.
         let sub_scopes = scope::TCP_LOOPBACK_LISTEN | scope::TCP_UDP | scope::TCP_CONNECT;
         let sub = delegator.delegate(sub_scopes, mk_watch()?).map_err(|e| why(e, "delegate failed"))?.net;
         let mut sub_tcp = Tcp::new(sub.cap(), 20).map_err(|e| why(e, "delegated Tcp::new failed"))?;
@@ -470,7 +419,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
         if before.listeners == 0 || before.udp_sockets == 0 {
             return Err("delegated resources not visible in inspect_v2");
         }
-        // Live CapRevoke of watch_parent MUST tear down delegated TCP listener + UDP socket immediately!
         watch_parent.revoke().map_err(|_| "watch_parent.revoke failed")?;
         let wait_until = clock.now() + 2 * SECOND;
         loop {
@@ -483,7 +431,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
             }
             let _ = sys::recv(note.cap(), Wait::Until(clock.now() + 10_000_000));
         }
-        // Freed loopback ports must be immediately reusable by another caller!
         let reuse_udp = UdpSocket::open_v2(GRANT_LOOPBACK, loopback_v4(bound_udp_port), DEFAULT_RING_BITS)
             .map_err(|e| why(e, "revoked UDP port was not freed for reuse"))?;
         reuse_udp.close().map_err(|e| why(e, "close reuse_udp failed"))?;
@@ -496,9 +443,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     }
     println!("TEST udp_dns.live_revoke PASS");
 
-    // Attack: a delegated client, as an application is, delegates to another, as
-    // it does to a program it starts. When the first is taken away, so is the
-    // second, and neither may do anything more.
     {
         let watch = || {
             let object = OwnedObject::new(ObjectType::Notification, 0).map_err(|e| why(e, "watch alloc failed"))?;
@@ -535,7 +479,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     }
     println!("TEST udp_dns.delegates_go PASS");
 
-    // 10. IPv6 stack check: link-local `fe80::` configured automatically on NIC attach.
     {
         let st = observer.inspect_v2().map_err(|e| why(e, "inspect_v2 failed"))?.status;
         if (st.ipv6_ll_hi >> 54) != 0x3fa || st.ipv6_ll_lo == 0 {
@@ -546,7 +489,6 @@ fn check_udp_dns() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The internet checksum of `bytes` in `m` from `at`.
 fn checksum(m: &Mmio, at: usize, len: usize) -> u16 {
     let mut sum = 0u32;
     for i in (0..len).step_by(2) {
@@ -590,8 +532,6 @@ impl Check {
         self.nic.submit(&r).map_err(|e| why(e, "cannot offer a receive buffer"))
     }
 
-    /// Send the `len` bytes built at `OUT` (the driver is told as
-    /// `receive` waits).
     fn send(&mut self, len: u32) -> Result<(), &'static str> {
         self.sent += 1;
         let r = Request {
@@ -606,11 +546,8 @@ impl Check {
         Ok(())
     }
 
-    /// Wait for a received frame `wanted` accepts (it is given the frame's
-    /// offset and length), offering every buffer again; until `deadline`.
     fn receive(&mut self, deadline: u64, wanted: &mut dyn FnMut(&Check, usize, usize) -> bool) -> Result<(), &'static str> {
         loop {
-            // What was sent and offered goes to the driver as this waits.
             let c: Completion = self.nic.kick_wait(Some(deadline)).map_err(|e| why(e, "nothing arrived in time"))?;
             if c.tag == LINK || c.tag >= SENT {
                 if let Err(e) = c.result {
@@ -656,8 +593,6 @@ fn check(mut nic: Interface, driver: &str) -> Result<(), &'static str> {
     }
     let memory = Memory::new(16).map_err(|e| why(e, "no memory"))?;
     nic.add_memory(0, &memory, true).map_err(|e| why(e, "cannot register memory with the driver"))?;
-    // In the same boot as the checks below (they need the same image): a
-    // full queue while the link changes, then the interface goes on as ever.
     if silica_rt::option("crowd").is_some() {
         crowd(&mut nic, memory.shared(), mac)?;
     }
@@ -668,7 +603,6 @@ fn check(mut nic: Interface, driver: &str) -> Result<(), &'static str> {
     c.nic.kick();
     let o = OUT as usize;
 
-    // ARP: who has the gateway's address? The answer names its Ethernet address.
     c.put(o, &[0xFF; 6]);
     c.put(o + 6, &c.mac);
     c.put(o + 12, &[0x08, 0x06, 0, 1, 0x08, 0x00, 6, 4, 0, 1]);
@@ -688,7 +622,6 @@ fn check(mut nic: Interface, driver: &str) -> Result<(), &'static str> {
         reply
     });
     if answered.is_err() {
-        // Not the user-mode network (a tap): no gateway, no ARP or ping.
         println!("netcheck: no gateway answers on this network");
         return bench(&mut c, driver);
     }
@@ -698,15 +631,12 @@ fn check(mut nic: Interface, driver: &str) -> Result<(), &'static str> {
     );
     pass("arp");
 
-    // Ping the gateway: ICMP echo requests, each answered with its own
-    // sequence number.
     let clock = silica_rt::clock();
     let mut times = Vec::new();
     for seq in 0..200u16 {
         c.put(o, &gateway);
         c.put(o + 6, &c.mac);
         c.put(o + 12, &[0x08, 0x00]);
-        // IPv4: 20 bytes of header, then 8 of ICMP and 32 of payload.
         c.put(o + 14, &[0x45, 0, 0, 60, (seq >> 8) as u8, seq as u8, 0, 0, 64, 1, 0, 0]);
         c.put(o + 26, &ME);
         c.put(o + 30, &GATEWAY);
@@ -743,14 +673,6 @@ fn check(mut nic: Interface, driver: &str) -> Result<(), &'static str> {
     bench(&mut c, driver)
 }
 
-/// `netcheck.unplug`: the cable pulled during traffic. It says it is ready
-/// (the harness takes the link down), sends eight frames while the link is
-/// down, and waits longer than the driver's transmit limit: every one must
-/// be answered (sent or dropped) and the driver must carry on, not end as a
-/// device that died (the 2026-11-25 drivers review: an 82574 holds
-/// transmits while its link is down, and its driver timed them out and gave
-/// the device up, so every cable pull restarted it). Then it says so (the
-/// harness brings the link back) and the gateway must answer an ARP again.
 fn unplug(c: &mut Check, gateway: [u8; 6]) -> Result<(), &'static str> {
     let clock = silica_rt::clock();
     let o = OUT as usize;
@@ -774,8 +696,6 @@ fn unplug(c: &mut Check, gateway: [u8; 6]) -> Result<(), &'static str> {
         c.send(42)?;
     }
     c.nic.kick();
-    // Longer than the driver's transmit limit (1 s while a fault is armed,
-    // 5 s otherwise).
     let until = clock.now() + 6 * SECOND;
     let mut answered = 0;
     while clock.now() < until {
@@ -811,14 +731,10 @@ fn unplug(c: &mut Check, gateway: [u8; 6]) -> Result<(), &'static str> {
     })
 }
 
-/// The benchmarks, where the host's echo answers.
 fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
     let o = OUT as usize;
     let clock = silica_rt::clock();
-    // virtio-net's are the gated `net_*`; another driver's are named after it.
     let prefix = if driver == "virtio-net" { "net" } else { driver };
-    // Pre-fill the constant 14-byte Ethernet header once; only the 4-byte
-    // sequence number at offset 14 changes per probe.
     c.put(o, &[0xFF; 6]);
     c.put(o + 6, &c.mac);
     c.put(o + 12, &ECHO);
@@ -848,7 +764,6 @@ fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
         return Ok(());
     }
     let mut times = Vec::with_capacity(20_000);
-    // When each measured round trip started, for where the slow ones fall.
     let mut starts = Vec::with_capacity(20_000);
     for seq in 1..=22_000u32 {
         let t = clock.now();
@@ -864,9 +779,6 @@ fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
     let at = |q: usize| times[(times.len() * q / 1000).min(times.len() - 1)];
     println!("BENCH {prefix}_rtt {} ns", times[times.len() / 2]);
     println!("BENCH {prefix}_rtt_p99 {} ns", times[times.len() * 99 / 100]);
-    // The tail's shape (not gated): how many round trips were more than a
-    // microsecond slower than the median, and how far apart they started,
-    // which says whether something periodic makes them.
     let slow_at = times[times.len() / 2] + 1000;
     let slow: Vec<u64> = samples.iter().zip(&starts).filter(|(t, _)| **t > slow_at).map(|(_, s)| *s).collect();
     let mut gaps: Vec<u64> = slow.windows(2).map(|w| w[1] - w[0]).collect();
@@ -886,7 +798,6 @@ fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
         gap(90)
     );
 
-    // Transmit: the same 1514-byte frame, 128 in flight, for a second.
     c.put(o, &[0xFF; 6]);
     c.put(o + 6, &c.mac);
     c.put(o + 12, &SINK);
@@ -927,17 +838,7 @@ fn bench(c: &mut Check, driver: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `netcheck.crowd`: a client at full queue depth while the link changes.
-/// It says it is ready (the harness takes the link down: the driver tells
-/// the client), submits as many transmits as the queue holds, and does not
-/// look at its completions for a second (the harness brings the link back
-/// up meanwhile): every one of them must then be there. Before (the
-/// 2026-11-24 audit), the link's news was a record in the completion ring,
-/// which holds as many records as requests can be in flight: it took the
-/// place of the last transmit's completion, which was dropped, and the
-/// client waited for it for ever.
 fn crowd(nic: &mut Interface, m: Mmio, mac: [u8; 6]) -> Result<(), &'static str> {
-    // A broadcast frame of a type nobody answers.
     let o = OUT as usize;
     for (i, b) in [[0xFF; 6], mac].concat().iter().chain(SINK.iter()).enumerate() {
         m.write8(o + i, *b);
@@ -949,7 +850,6 @@ fn crowd(nic: &mut Interface, m: Mmio, mac: [u8; 6]) -> Result<(), &'static str>
             silica_rt::sys::yield_now();
         }
     };
-    // The link goes down meanwhile, with nothing in flight.
     pause(SECOND);
     let depth = silica_queue::QUEUE as u64;
     for n in 0..depth {
@@ -958,8 +858,6 @@ fn crowd(nic: &mut Interface, m: Mmio, mac: [u8; 6]) -> Result<(), &'static str>
     }
     nic.kick();
     println!("netcheck: crowd: {depth} transmits in flight");
-    // The device completes them, and the link comes back up, while the
-    // client does not look.
     pause(SECOND);
     let (mut sent, mut links) = (0u64, 0u64);
     let deadline = silica_rt::clock().now() + 5 * SECOND;
@@ -977,7 +875,6 @@ fn crowd(nic: &mut Interface, m: Mmio, mac: [u8; 6]) -> Result<(), &'static str>
             }
         }
     }
-    // The link's news, after its completions: its latest state, up.
     let deadline = silica_rt::clock().now() + 2 * SECOND;
     while nic.info().map_err(|e| why(e, "cannot read the link"))?.link_up && links == 0 {
         match nic.wait(Some(deadline)) {

@@ -1,9 +1,7 @@
-//! Total, panic-free USB 2.0/3.x Descriptor parser, UTF-16LE string decoder, and Setup builders.
 #![forbid(unsafe_code)]
 
 pub const MAX_HID_INTERFACES: usize = 4;
 
-// Standard & Class-Specific USB Descriptor Types.
 pub const DESC_DEVICE: u8 = 1;
 pub const DESC_CONFIG: u8 = 2;
 pub const DESC_STRING: u8 = 3;
@@ -15,7 +13,6 @@ pub const DESC_HUB_2: u8 = 0x29;
 pub const DESC_HUB_3: u8 = 0x2A;
 pub const DESC_SS_EP_COMPANION: u8 = 0x30;
 
-// USB Interface / Device Classes & Protocols.
 pub const CLASS_HID: u8 = 0x03;
 pub const CLASS_HUB: u8 = 0x09;
 pub const CLASS_VIDEO: u8 = 0x0E;
@@ -27,7 +24,6 @@ pub const HUB_PROTO_HS_MULTI_TT: u8 = 0x02;
 pub const EP_ATTR_ISOCH: u8 = 0x01;
 pub const EP_ATTR_INTERRUPT: u8 = 0x03;
 
-// Hub Class Port Feature Selectors (USB 2.0 §11.24.2 / USB 3.2 §10.16.2).
 pub const HUB_FEAT_PORT_RESET: u16 = 4;
 pub const HUB_FEAT_PORT_POWER: u16 = 8;
 pub const HUB_FEAT_C_PORT_CONNECTION: u16 = 16;
@@ -39,7 +35,6 @@ pub const HUB_FEAT_C_PORT_LINK_STATE: u16 = 25;
 pub const HUB_FEAT_C_PORT_CONFIG_ERROR: u16 = 26;
 pub const HUB_FEAT_C_BH_PORT_RESET: u16 = 29;
 
-// Hub Port Status (`wPortStatus`) bits.
 pub const HUB_PORT_STAT_CONNECTION: u16 = 1 << 0;
 pub const HUB_PORT_STAT_ENABLE: u16 = 1 << 1;
 pub const HUB_PORT_STAT_SUSPEND: u16 = 1 << 2;
@@ -48,7 +43,6 @@ pub const HUB_PORT_STAT_RESET: u16 = 1 << 4;
 pub const HUB_PORT_STAT_LOW_SPEED: u16 = 1 << 9;
 pub const HUB_PORT_STAT_HIGH_SPEED: u16 = 1 << 10;
 
-// Hub Port Change (`wPortChange`) bits.
 pub const HUB_PORT_CHG_CONNECTION: u16 = 1 << 0;
 pub const HUB_PORT_CHG_ENABLE: u16 = 1 << 1;
 pub const HUB_PORT_CHG_SUSPEND: u16 = 1 << 2;
@@ -57,10 +51,6 @@ pub const HUB_PORT_CHG_RESET: u16 = 1 << 4;
 pub const HUB_PORT_CHG_BH_RESET: u16 = 1 << 5;
 pub const HUB_PORT_CHG_LINK_STATE: u16 = 1 << 6;
 pub const HUB_PORT_CHG_CONFIG_ERROR: u16 = 1 << 7;
-
-// ---------------------------------------------------------------------------
-// Control Transfer Setup Packet Builders
-// ---------------------------------------------------------------------------
 
 pub const fn setup_packet(bm_req: u8, req: u8, val: u16, idx: u16, len: u16) -> [u8; 8] {
     let [v0, v1] = val.to_le_bytes();
@@ -81,7 +71,6 @@ pub const fn setup_set_interface(interface_num: u8, alt_setting: u8) -> [u8; 8] 
     setup_packet(0x01, 0x0B, alt_setting as u16, interface_num as u16, 0)
 }
 
-/// Standard `CLEAR_FEATURE(ENDPOINT_HALT)` for recovering a STALLed non-EP0 endpoint.
 pub const fn setup_clear_ep_halt(ep_addr: u8) -> [u8; 8] {
     setup_packet(0x02, 0x01, 0, ep_addr as u16, 0)
 }
@@ -102,7 +91,6 @@ pub const fn setup_hub_get_descriptor(desc_type: u8, len: u16) -> [u8; 8] {
     setup_packet(0xA0, 0x06, (desc_type as u16) << 8, 0, len)
 }
 
-/// SuperSpeed Hub `SET_HUB_DEPTH` request (USB 3.2 §10.16.2.9).
 pub const fn setup_hub_set_depth(hub_depth: u8) -> [u8; 8] {
     setup_packet(0x20, 0x0C, hub_depth as u16, 0, 0)
 }
@@ -115,10 +103,6 @@ pub const fn setup_hub_port_feature(port: u8, feat: u16, set: bool) -> [u8; 8] {
     let req = if set { 0x03 } else { 0x01 };
     setup_packet(0x23, req, feat, port as u16, 0)
 }
-
-// ---------------------------------------------------------------------------
-// USB Descriptor Parsers
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceDescriptor {
@@ -134,7 +118,6 @@ impl DeviceDescriptor {
         if buf.len() < 8 || buf[0] < 8 || buf[1] != DESC_DEVICE {
             return None;
         }
-        // USB 3.x encodes bMaxPacketSize0 as a power-of-two exponent (9 => 512 B).
         if buf[3] >= 3 { Some(1u16 << (buf[7] as u32).clamp(3, 9)) } else { matches!(buf[7], 8 | 16 | 32 | 64).then_some(buf[7] as u16) }
     }
 
@@ -336,7 +319,6 @@ impl ConfigSummary {
                             CurrentIface::HubMtt => {
                                 if out.hub_mtt_ep.is_none() {
                                     out.hub_mtt_ep = Some(ep);
-                                    // Also populate hub_ep if alt 0 itself is the MTT interface.
                                     out.hub_ep.get_or_insert(ep);
                                     last_ep = LastEndpoint::HubMtt;
                                 }
@@ -405,13 +387,11 @@ impl HubDescriptor {
         Some(Self { num_ports, pwr_on_2_pwr_good_2ms: buf[5], tt_think_time })
     }
 
-    /// Power-on to power-good settling time in nanoseconds (`bPwrOn2PwrGood * 2 ms`).
     pub const fn power_good_ns(&self) -> u64 {
         (self.pwr_on_2_pwr_good_2ms as u64) * 2_000_000
     }
 }
 
-/// Decode a USB UTF-16LE String Descriptor into printable ASCII bytes in `out`.
 pub fn decode_string_descriptor(buf: &[u8], out: &mut [u8]) -> usize {
     if buf.len() < 2 || buf[1] != DESC_STRING {
         return 0;

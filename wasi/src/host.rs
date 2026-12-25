@@ -1,14 +1,3 @@
-//! WASI 0.2's interfaces over this program's capabilities.
-//!
-//! Each import is one function of WASI 0.2's WIT as the canonical ABI
-//! lowers it to a core function: handles are `i32`s into this host's
-//! table of resources; strings and lists are a pointer and a length into
-//! the program's memory; a result that does not flatten to one value is
-//! written where the last argument points, laid out as the canonical ABI
-//! lays it out (its discriminant first, its payload at the payload's
-//! alignment). A list the host returns is put in memory the program
-//! allocates (its `cabi_realloc` export).
-
 use crate::http::{
     BodyBuf, Fields, FutureIncomingResponse, FutureTrailers, HttpError, HttpMethod, HttpScheme, IncomingBody, IncomingResponse,
     MAX_REQUEST_BODY_BYTES, OutgoingBody, OutgoingRequest, RequestOptions, is_valid_path_with_query, parse_authority, perform_outgoing,
@@ -34,16 +23,11 @@ use silica_wasm::{ComponentHost, FuncType, Machine, Module, Trap, ValType};
 
 type Dir = dir::Client<Channel, Handle>;
 type File = file::Client<Channel, Handle>;
-/// A directory, and a name in it.
 type Place = (Rc<RefCell<Dir>>, String);
-/// A directory, and the flags of the descriptor it is.
 type Held = (Rc<RefCell<Dir>>, u8);
-/// Shared in-memory stdin buffer `(bytes, read_offset)`.
 type StdinBuf = Rc<RefCell<(Vec<u8>, usize)>>;
-/// Shared in-memory stdout/stderr capture buffer.
 type OutBuf = Rc<RefCell<Vec<u8>>>;
 
-/// Stat metadata returned by [`Host::stat_of`] / [`Host::stat_at`].
 struct StatInfo {
     ty: u8,
     size: u64,
@@ -51,18 +35,13 @@ struct StatInfo {
     id: u64,
 }
 
-/// The most a message carries of a file's bytes.
 const CHUNK: usize = 4096;
-/// Maximum live resource handles a program may hold at once.
 const MAX_HANDLES: usize = 4096;
-/// Maximum pollables accepted by a single `poll` call.
 const MAX_POLL: usize = 1024;
-/// The directory service's scopes.
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const ALL: u32 = 0x1f;
 
-/// `wasi:filesystem/types`' `error-code`.
 mod code {
     pub const ACCESS: u8 = 0;
     pub const BAD_DESCRIPTOR: u8 = 3;
@@ -79,20 +58,16 @@ mod code {
     pub const READ_ONLY: u8 = 33;
 }
 
-/// `descriptor-type`.
 const TYPE_DIRECTORY: u8 = 3;
 const TYPE_REGULAR_FILE: u8 = 6;
-/// `descriptor-flags`.
 const FLAG_READ: u8 = 1;
 const FLAG_WRITE: u8 = 2;
 const FLAG_MUTATE_DIRECTORY: u8 = 32;
-/// `open-flags`.
 const OPEN_CREATE: u32 = 1;
 const OPEN_DIRECTORY: u32 = 2;
 const OPEN_EXCLUSIVE: u32 = 4;
 const OPEN_TRUNCATE: u32 = 8;
 
-/// Why the program is refused, for its log, and the trap that ends it.
 fn refuse(said: &mut String, why: &str) -> Trap {
     *said = String::from(why);
     Trap::Host(1)
@@ -130,8 +105,6 @@ fn file_code(e: CallError<FileError>) -> u8 {
     }
 }
 
-/// A capability revoked, or one that does not allow the call: no
-/// authority (`access`).
 fn transport_code(t: TransportError) -> u8 {
     match t {
         TransportError::Revoked | TransportError::PermissionDenied => code::ACCESS,
@@ -139,13 +112,11 @@ fn transport_code(t: TransportError) -> u8 {
     }
 }
 
-/// A granted shared-memory `silica_rt::ring` stdin pipe.
 struct RingIn {
     _lent: Lent,
     consumer: StreamConsumer,
 }
 
-/// A granted shared-memory `silica_rt::ring` stdout/stderr pipe.
 struct RingOut {
     _lent: Lent,
     producer: StreamProducer,
@@ -195,9 +166,6 @@ fn parse_option<'a>(options: &'a str, key: &str) -> Option<&'a str> {
     options.split_ascii_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
 }
 
-/// Extract ONLY explicit `env=<k>=<v>` entries from host options, never
-/// leaking internal options (`module=`, `dirs=`, `pages=`, `tcp=`, `dns=`,
-/// `stdin=`, `stdout=`, `stderr=`, `args=`, `name=`).
 fn parse_env(options: &str) -> Vec<(String, String)> {
     options
         .split_ascii_whitespace()
@@ -207,36 +175,20 @@ fn parse_env(options: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// What a handle names.
 enum Res {
-    Dir {
-        d: Rc<RefCell<Dir>>,
-        flags: u8,
-    },
-    File {
-        f: Rc<RefCell<File>>,
-        flags: u8,
-    },
-    DirStream {
-        d: Rc<RefCell<Dir>>,
-        cursor: u64,
-        done: bool,
-        pending: VecDeque<(u8, String)>,
-    },
+    Dir { d: Rc<RefCell<Dir>>, flags: u8 },
+    File { f: Rc<RefCell<File>>, flags: u8 },
+    DirStream { d: Rc<RefCell<Dir>>, cursor: u64, done: bool, pending: VecDeque<(u8, String)> },
     In(In),
     Out(Out),
-    /// `wasi:io/error`: what failed.
     Error(String),
-    /// Ready at this monotonic time (0: now).
     Pollable(u64),
-    /// `wasi:sockets/network`: capability-checked handle.
     Network,
     TcpSocket(TcpSocket),
     UdpSocket(UdpSocket),
     UdpIn(Rc<RefCell<UdpBound>>),
     UdpOut(Rc<RefCell<UdpBound>>),
     ResolveStream(ResolveStream),
-    // wasi:http/types@0.2.*
     HttpFields(Rc<RefCell<Fields>>),
     HttpRequest(OutgoingRequest),
     HttpOutBody(OutgoingBody),
@@ -248,37 +200,22 @@ enum Res {
 }
 
 enum In {
-    /// Standard input: nothing.
     Empty,
-    /// In-memory buffer (for tests / embedders).
     Buffer(StdinBuf),
-    /// Shared-memory ring frame granted via `stdin=<grant>`.
     Ring(Rc<RefCell<RingIn>>),
-    File {
-        f: Rc<RefCell<File>>,
-        at: u64,
-    },
+    File { f: Rc<RefCell<File>>, at: u64 },
     Tcp(Rc<RefCell<TcpConn>>),
 }
 
 enum Out {
-    /// Standard output and error: the log, a line at a time.
     Log,
-    /// In-memory capture buffer (for tests / embedders).
     Buffer(OutBuf),
-    /// Shared-memory ring frame granted via `stdout=<grant>` / `stderr=<grant>`.
     Ring(Rc<RefCell<RingOut>>),
-    File {
-        f: Rc<RefCell<File>>,
-        at: u64,
-        append: bool,
-    },
+    File { f: Rc<RefCell<File>>, at: u64, append: bool },
     Tcp(Rc<RefCell<TcpConn>>),
-    /// Bounded in-memory outgoing HTTP request body buffer.
     HttpBody(BodyBuf),
 }
 
-/// One of WASI 0.2's functions, as an import names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum F {
@@ -345,7 +282,6 @@ enum F {
     GetStderr,
     NoTerminal,
     DropTerminal,
-    // wasi:sockets/*
     InstanceNetwork,
     DropNetwork,
     CreateTcpSocket,
@@ -404,7 +340,6 @@ enum F {
     ResolveNextAddress,
     ResolveSubscribe,
     DropResolveStream,
-    // wasi:http/*
     HttpErrorCode,
     FieldsNew,
     FieldsFromList,
@@ -456,7 +391,6 @@ enum F {
     Missing,
 }
 
-/// The function `module`'s `name` is, for a WASI 0.2 interface.
 fn function(module: &str, name: &str) -> Result<F, &'static str> {
     let Some((interface, version)) = module.split_once('@') else { return Err("not a WASI 0.2 interface") };
     if !version.starts_with("0.2.") {
@@ -659,8 +593,6 @@ fn function(module: &str, name: &str) -> Result<F, &'static str> {
     })
 }
 
-/// The exact core WebAssembly signature `(params, results)` that the
-/// canonical ABI lowers each WASI 0.2 function to.
 fn signature(f: F) -> (&'static [ValType], &'static [ValType]) {
     use F::*;
     use ValType::{I32, I64};
@@ -777,8 +709,6 @@ fn signature(f: F) -> (&'static [ValType], &'static [ValType]) {
     }
 }
 
-/// A path's names, walked from a directory: never above it, never from
-/// anywhere else.
 fn names(path: &str) -> Result<Vec<&str>, u8> {
     if path.starts_with('/') {
         return Err(code::NOT_PERMITTED);
@@ -805,27 +735,20 @@ pub struct Host {
     env: Vec<(String, String)>,
     realloc: Option<u32>,
     active_mem: u32,
-    /// True while invoking the program's `cabi_realloc`: reentrant WASI
-    /// host calls are forbidden by the canonical ABI.
     in_alloc: bool,
-    /// What standard output and error hold of a line not yet ended.
     line: Vec<u8>,
-    /// Optional capability-scoped stdin/stdout/stderr rings or test buffers.
     stdin_ring: Option<Rc<RefCell<RingIn>>>,
     stdout_ring: Option<Rc<RefCell<RingOut>>>,
     stderr_ring: Option<Rc<RefCell<RingOut>>>,
     stdin_buf: Option<StdinBuf>,
     stdout_buf: Option<OutBuf>,
     stderr_buf: Option<OutBuf>,
-    /// Optional explicit network capabilities (`tcp=`, `dns=`, `http=1`, `ca=`).
     tcp_cap: Option<Cap>,
     dns_cap: Option<Cap>,
     http_enabled: bool,
     ca_cap: Option<Cap>,
     tcp_pool: Option<Rc<RefCell<TcpPool>>>,
-    /// What failed last, for a trap's message.
     why: String,
-    /// What a timer waits on.
     note: Option<silica_rt::mem::Object>,
 }
 
@@ -866,9 +789,6 @@ impl Host {
         h
     }
 
-    /// Create a WASI 0.2 host for executing a Component Model binary
-    /// ([`silica_wasm::ComponentInstance`]) using the same capability-scoped
-    /// grants and options as core modules.
     pub fn new_for_component(name: &str) -> Host {
         Self::new_for_component_with_options(name, silica_rt::options())
     }
@@ -925,34 +845,26 @@ impl Host {
         h
     }
 
-    /// Provide in-memory `stdin` bytes (used by host tests and embedders when
-    /// no shared-memory `stdin=` ring frame is granted).
     pub fn set_stdin_data(&mut self, data: Vec<u8>) {
         self.stdin_buf = Some(Rc::new(RefCell::new((data, 0))));
     }
 
-    /// Capture `stdout` into an in-memory buffer when no `stdout=` ring is granted.
     pub fn set_stdout_buffer(&mut self, buf: Rc<RefCell<Vec<u8>>>) {
         self.stdout_buf = Some(buf);
     }
 
-    /// Capture `stderr` into an in-memory buffer when no `stderr=` ring is granted.
     pub fn set_stderr_buffer(&mut self, buf: Rc<RefCell<Vec<u8>>>) {
         self.stderr_buf = Some(buf);
     }
 
-    /// The imports this host does not provide, and why.
     pub fn missing(&self) -> impl Iterator<Item = &(String, &'static str)> {
         self.missing.iter()
     }
 
-    /// Why the last trap the host made happened (empty: not the host's).
     pub fn why(&self) -> String {
         if self.why.is_empty() { String::new() } else { format!(" ({})", self.why) }
     }
 
-    /// Put out what standard output holds of a line, and close granted stdio
-    /// ring producers cleanly at program exit.
     pub fn flush(&mut self) {
         if !self.line.is_empty() {
             let mut line = core::mem::take(&mut self.line);
@@ -961,7 +873,6 @@ impl Host {
         }
     }
 
-    /// Flush logs and send EOF on any granted `stdout=`/`stderr=` ring frames.
     pub fn finish(&mut self) {
         self.flush();
         if let Some(r) = &self.stdout_ring {
@@ -1015,8 +926,6 @@ impl Host {
         refuse(&mut self.why, why)
     }
 
-    /// `n` bytes of the program's active linear memory, aligned to `align`
-    /// (via `cabi_realloc`).
     fn alloc(&mut self, m: &mut Machine, n: u32, align: u32) -> Result<u32, Trap> {
         if n == 0 {
             return Ok(align);
@@ -1035,7 +944,6 @@ impl Host {
         Ok(p)
     }
 
-    /// `bytes`, put in the program's active memory: where, and how many.
     fn list(&mut self, m: &mut Machine, bytes: &[u8]) -> Result<(u32, u32), Trap> {
         let p = self.alloc(m, bytes.len() as u32, 1)?;
         m.bytes_mut_in(self.active_mem, p, bytes.len() as u32)?.copy_from_slice(bytes);
@@ -1054,7 +962,6 @@ impl Host {
         self.dir_flags(h).map(|r| r.map(|(d, _)| d))
     }
 
-    /// Descriptor `h`'s directory and its flags.
     fn dir_flags(&mut self, h: u64) -> Result<Result<Held, u8>, Trap> {
         Ok(match self.get(h)? {
             Res::Dir { d, flags } => Ok((d.clone(), *flags)),
@@ -1072,7 +979,6 @@ impl Host {
         })
     }
 
-    /// Walk `names` but the last from `d`: the directory the last is in.
     fn walk(d: &Rc<RefCell<Dir>>, names: &[&str]) -> Result<Rc<RefCell<Dir>>, u8> {
         let mut cur = d.clone();
         for n in names {
@@ -1082,7 +988,6 @@ impl Host {
         Ok(cur)
     }
 
-    /// The directory `path` is in, from descriptor `h`, and its last name.
     fn at(&mut self, m: &Machine, h: u64, p: u64, n: u64) -> Result<Result<Place, u8>, Trap> {
         let path = self.string(m, p, n)?;
         let d = match self.dir(h)? {
@@ -1096,8 +1001,6 @@ impl Host {
         })())
     }
 
-    /// As [`Host::at`], for a change to the directory: refused where the
-    /// descriptor may not change it.
     fn mutable(&mut self, m: &Machine, h: u64, p: u64, n: u64) -> Result<Result<Place, u8>, Trap> {
         match self.dir_flags(h)? {
             Ok((_, flags)) if flags & FLAG_MUTATE_DIRECTORY == 0 => Ok(Err(code::NOT_PERMITTED)),
@@ -1163,7 +1066,6 @@ impl Host {
         }
     }
 
-    /// `descriptor-stat` for descriptor `r`.
     fn stat_of(r: &Res) -> Result<StatInfo, u8> {
         match r {
             Res::Dir { d, .. } => {
@@ -1194,7 +1096,6 @@ impl Host {
         })
     }
 
-    /// The next entry of a directory stream, `None` past the last.
     fn next_entry(&mut self, h: u64) -> Result<Result<Option<(u8, String)>, u8>, Trap> {
         let Res::DirStream { d, cursor, done, pending } = self.get(h)? else {
             return Err(self.refuse("a handle that is not a directory-entry-stream"));
@@ -1215,7 +1116,6 @@ impl Host {
         Ok(Ok(pending.pop_front()))
     }
 
-    /// Up to `len` bytes of input stream `h`; `None` at its end.
     fn read_in(&mut self, h: u64, len: u64, blocking: bool) -> Result<Result<Option<Vec<u8>>, String>, Trap> {
         let Res::In(i) = self.get(h)? else { return Err(self.refuse("a handle that is not an input-stream")) };
         let want = len.min(CHUNK as u64) as usize;
@@ -1266,7 +1166,6 @@ impl Host {
         })
     }
 
-    /// Write `bytes` to output stream `h`.
     fn write_out(&mut self, h: u64, bytes: &[u8], blocking: bool) -> Result<Result<(), String>, Trap> {
         let Res::Out(o) = self.get(h)? else { return Err(self.refuse("a handle that is not an output-stream")) };
         match o {
@@ -1345,8 +1244,6 @@ impl Host {
         }
     }
 
-    /// A list of `n` records of `size` bytes, aligned to `align`, made by
-    /// `put(i, at)`: where it is.
     fn records(
         &mut self,
         m: &mut Machine,
@@ -1837,7 +1734,6 @@ impl Host {
                 p.u64(8, silica_rt::random::u64());
             }
             GetEnvironment => {
-                // Only explicit `env=<k>=<v>` variables: never leak internal host options!
                 let env = self.env.clone();
                 let base = self.records(m, env.len(), 16, 4, |h, m, i, at| {
                     let (k, kn) = h.list(m, env[i].0.as_bytes())?;
@@ -1913,7 +1809,6 @@ impl Host {
                 p.u8(0, 0);
             }
 
-            // ---- Capability-scoped, default-deny `wasi:sockets/*` ----
             InstanceNetwork => out[0] = self.add(Res::Network)? as u64,
             CreateTcpSocket => {
                 let r = if arg(0) as u32 != 0 { Err(net_code::NOT_SUPPORTED) } else { Ok(self.add(Res::TcpSocket(TcpSocket::new()))?) };
@@ -1922,7 +1817,6 @@ impl Host {
             TcpStartBind => {
                 self.require_network(arg(1))?;
                 let r = if self.tcp_cap.is_none() {
-                    // Validate socket handle even on deny so forged handles trap.
                     if !matches!(self.get(arg(0))?, Res::TcpSocket(_)) {
                         return Err(self.refuse("a handle that is not a tcp-socket"));
                     }
@@ -2129,7 +2023,7 @@ impl Host {
                 let Res::TcpSocket(_) = self.get(arg(0))? else {
                     return Err(self.refuse("a handle that is not a tcp-socket"));
                 };
-                out[0] = 0; // IPv4
+                out[0] = 0;
             }
             TcpSetBacklog => {
                 let Res::TcpSocket(_) = self.get(arg(0))? else {
@@ -2245,7 +2139,7 @@ impl Host {
             }
             TcpShutdown => {
                 let Res::TcpSocket(s) = self.get(arg(0))? else { return Err(self.refuse("not a tcp-socket")) };
-                let kind = arg(1) as u8; // 0: receive, 1: send, 2: both
+                let kind = arg(1) as u8;
                 let r = match &s.state {
                     TcpSocketState::Connected(c) => {
                         c.borrow_mut().shutdown(kind == 1 || kind == 2);
@@ -2256,7 +2150,6 @@ impl Host {
                 put_unit(m, mem, ret, r)?;
             }
 
-            // ---- UDP sockets ----
             CreateUdpSocket => {
                 let r = if arg(0) as u32 != 0 { Err(net_code::NOT_SUPPORTED) } else { Ok(self.add(Res::UdpSocket(UdpSocket::new()))?) };
                 put_u32(m, mem, ret, r)?;
@@ -2458,7 +2351,6 @@ impl Host {
                             p.zero();
                             p.u32(0, ptr);
                             p.u32(4, len);
-                            // ip-socket-address at +8: tag=0 @8, port @12, ipv4 @14..18
                             p.u8(8, 0);
                             p.u16(12, ep.port);
                             let ip = ep.address.to_be_bytes();
@@ -2531,7 +2423,6 @@ impl Host {
                 put_u64(m, mem, ret, res)?;
             }
 
-            // ---- DNS (`wasi:sockets/ip-name-lookup`) ----
             ResolveAddresses => {
                 self.require_network(arg(0))?;
                 let hostname = String::from(self.string(m, arg(1), arg(2))?);
@@ -2553,17 +2444,17 @@ impl Host {
                 p.zero();
                 match r {
                     Ok(Some(ip)) => {
-                        p.u8(0, 0); // Result::Ok
-                        p.u8(2, 1); // Option::Some
-                        p.u8(4, 0); // IpAddress::Ipv4
+                        p.u8(0, 0);
+                        p.u8(2, 1);
+                        p.u8(4, 0);
                         p.0[6..10].copy_from_slice(&ip.to_be_bytes());
                     }
                     Ok(None) => {
-                        p.u8(0, 0); // Result::Ok
-                        p.u8(2, 0); // Option::None
+                        p.u8(0, 0);
+                        p.u8(2, 0);
                     }
                     Err(e) => {
-                        p.u8(0, 1); // Result::Err
+                        p.u8(0, 1);
                         p.u8(2, e);
                     }
                 }
@@ -2575,7 +2466,6 @@ impl Host {
                 out[0] = self.add(Res::Pollable(0))? as u64;
             }
 
-            // ---- Capability-scoped, default-deny `wasi:http/*` ----
             HttpErrorCode => {
                 let Res::Error(_) = self.get(arg(0))? else {
                     return Err(self.refuse("a handle that is not an error"));
@@ -2933,19 +2823,17 @@ impl Host {
                     RequestOptions::default()
                 };
 
-                // Default-deny capability isolation: without BOTH `http=1` AND `tcp=<grant>`,
-                // fail closed immediately with `HTTP-request-denied` — ZERO network access!
                 if !self.http_enabled || self.tcp_cap.is_none() {
                     let mut p = Put::at(m, mem, ret, 40)?;
                     p.zero();
-                    p.u8(0, 1); // Result::Err
+                    p.u8(0, 1);
                     write_http_error(&mut p, 8, &HttpError::HttpRequestDenied, None);
                 } else {
                     let result = perform_outgoing(self.http_enabled, self.tcp_cap, self.dns_cap, self.ca_cap, &req, &opts);
                     let fut_h = self.add(Res::HttpFuture(FutureIncomingResponse { result: Some(result) }))?;
                     let mut p = Put::at(m, mem, ret, 40)?;
                     p.zero();
-                    p.u8(0, 0); // Result::Ok
+                    p.u8(0, 0);
                     p.u32(8, fut_h);
                 }
             }
@@ -2962,19 +2850,18 @@ impl Host {
                 };
                 match taken {
                     None => {
-                        // Already consumed -> Some(Err(()))
                         let mut p = Put::at(m, mem, ret, 56)?;
                         p.zero();
-                        p.u8(0, 1); // Some
-                        p.u8(8, 1); // outer Err (already taken)
+                        p.u8(0, 1);
+                        p.u8(8, 1);
                     }
                     Some(Ok(resp)) => {
                         let resp_h = self.add(Res::HttpResponse(resp))?;
                         let mut p = Put::at(m, mem, ret, 56)?;
                         p.zero();
-                        p.u8(0, 1); // Some
-                        p.u8(8, 0); // outer Ok
-                        p.u8(16, 0); // inner Ok
+                        p.u8(0, 1);
+                        p.u8(8, 0);
+                        p.u8(16, 0);
                         p.u32(24, resp_h);
                     }
                     Some(Err(err)) => {
@@ -2984,9 +2871,9 @@ impl Host {
                         };
                         let mut p = Put::at(m, mem, ret, 56)?;
                         p.zero();
-                        p.u8(0, 1); // Some
-                        p.u8(8, 0); // outer Ok
-                        p.u8(16, 1); // inner Err
+                        p.u8(0, 1);
+                        p.u8(8, 0);
+                        p.u8(16, 1);
                         write_http_error(&mut p, 24, &err, msg);
                     }
                 }
@@ -3045,14 +2932,14 @@ impl Host {
                 };
                 let mut p = Put::at(m, mem, ret, 56)?;
                 p.zero();
-                p.u8(0, 1); // Some
+                p.u8(0, 1);
                 if ft.consumed {
-                    p.u8(8, 1); // outer Err (already taken)
+                    p.u8(8, 1);
                 } else {
                     ft.consumed = true;
-                    p.u8(8, 0); // outer Ok
-                    p.u8(16, 0); // inner Ok
-                    p.u8(24, 0); // option<trailers>::None
+                    p.u8(8, 0);
+                    p.u8(16, 0);
+                    p.u8(24, 0);
                 }
             }
         }
@@ -3069,8 +2956,6 @@ fn parse_ipv4_flat(a: &[u64], start: usize) -> TcpEndpoint {
     TcpEndpoint { address: u32::from_be_bytes([b0, b1, b2, b3]), port }
 }
 
-/// A bounds-checked slice of guest linear memory for writing a lowered ABI
-/// return or record struct without `u32` offset overflow.
 struct Put<'a>(&'a mut [u8]);
 
 impl<'a> Put<'a> {
@@ -3204,8 +3089,8 @@ fn put_socket_addr(m: &mut Machine, mem: u32, at: u32, r: Result<(u32, u16), u8>
     p.zero();
     match r {
         Ok((addr, port)) => {
-            p.u8(0, 0); // Result::Ok
-            p.u8(4, 0); // IpSocketAddress::Ipv4
+            p.u8(0, 0);
+            p.u8(4, 0);
             p.u16(8, port);
             p.0[10..14].copy_from_slice(&addr.to_be_bytes());
         }
@@ -3217,26 +3102,24 @@ fn put_socket_addr(m: &mut Machine, mem: u32, at: u32, r: Result<(u32, u16), u8>
     Ok(())
 }
 
-/// Write a 32-byte canonical ABI `wasi:http/types::error-code` at `off` inside
-/// a zero-initialized [`Put`] slice.
 fn write_http_error(p: &mut Put<'_>, off: usize, err: &HttpError, internal_msg: Option<(u32, u32)>) {
     p.u8(off, err.tag());
     match err {
         HttpError::TlsAlertReceived(id) => {
-            p.u8(off + 8, 1); // alert-id: Some
+            p.u8(off + 8, 1);
             p.u8(off + 9, *id);
         }
         HttpError::HttpResponseHeaderSectionSize(sz) => {
-            p.u8(off + 8, 1); // option<u32>::Some
+            p.u8(off + 8, 1);
             p.u32(off + 12, *sz);
         }
         HttpError::HttpResponseBodySize(sz) => {
-            p.u8(off + 8, 1); // option<u64>::Some
+            p.u8(off + 8, 1);
             p.u64(off + 16, *sz);
         }
         HttpError::InternalError(_) => {
             if let Some((ptr, len)) = internal_msg {
-                p.u8(off + 8, 1); // option<string>::Some
+                p.u8(off + 8, 1);
                 p.u32(off + 12, ptr);
                 p.u32(off + 16, len);
             }
@@ -3245,14 +3128,12 @@ fn write_http_error(p: &mut Put<'_>, off: usize, err: &HttpError, internal_msg: 
     }
 }
 
-/// A line, its end with it, to the log.
 fn print(line: &[u8]) {
     if !silica_rt::log::write(line) {
         silica_rt::print!("{}", String::from_utf8_lossy(line));
     }
 }
 
-/// Monotonic time.
 fn monotonic() -> u64 {
     silica_rt::clock().now()
 }
@@ -3632,20 +3513,18 @@ mod tests {
 
     #[test]
     fn attack_environment_never_leaks_host_options() {
-        // Build a module with a bump-allocating cabi_realloc and get-environment import.
         let mut w = b"\0asm\x01\0\0\0".to_vec();
         let mut tys = vec![2];
-        tys.extend([0x60, 1, 0x7f, 0]); // 0: get-environment (i32) -> ()
-        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]); // 1: cabi_realloc
+        tys.extend([0x60, 1, 0x7f, 0]);
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
         section(&mut w, 1, &tys);
         let mut imp = vec![1];
         name(&mut imp, "wasi:cli/environment@0.2.0");
         name(&mut imp, "get-environment");
         imp.extend([0, 0]);
         section(&mut w, 2, &imp);
-        section(&mut w, 3, &[1, 1]); // func 1: cabi_realloc
+        section(&mut w, 3, &[1, 1]);
         section(&mut w, 5, &[1, 0x00, 1]);
-        // Global 0 (mut i32) = 1024 bump pointer
         let mut gl = vec![1, 0x7f, 1, 0x41];
         leb_s32(&mut gl, 1024);
         gl.push(0x0b);
@@ -3656,14 +3535,9 @@ mod tests {
         name(&mut exp, "cabi_realloc");
         exp.extend([0, 1]);
         section(&mut w, 7, &exp);
-        // cabi_realloc(_, _, align, size): p = (g0 + align - 1) & ~(align - 1); g0 = p + size; return p
         let body = [
-            1, 1, 0x7f, // local 4: p
-            0x23, 0, 0x20, 2, 0x6a, 0x41, 1, 0x6b, // g0 + align - 1
-            0x20, 2, 0x41, 1, 0x6b, 0x41, 0x7f, 0x73, // ~(align - 1)
-            0x71, 0x22, 4, // local.tee 4
-            0x20, 3, 0x6a, 0x24, 0, // g0 = p + size
-            0x20, 4, 0x0b,
+            1, 1, 0x7f, 0x23, 0, 0x20, 2, 0x6a, 0x41, 1, 0x6b, 0x20, 2, 0x41, 1, 0x6b, 0x41, 0x7f, 0x73, 0x71, 0x22, 4, 0x20, 3, 0x6a,
+            0x24, 0, 0x20, 4, 0x0b,
         ];
         let mut code = vec![1];
         leb_u32(&mut code, body.len() as u32);
@@ -3698,13 +3572,13 @@ mod tests {
     fn attack_ungranted_sockets_must_return_access_denied() {
         let mut w = b"\0asm\x01\0\0\0".to_vec();
         let mut tys = vec![4];
-        tys.extend([0x60, 0, 1, 0x7f]); // 0: () -> (i32)
-        tys.extend([0x60, 2, 0x7f, 0x7f, 0]); // 1: (i32, i32) -> ()
+        tys.extend([0x60, 0, 1, 0x7f]);
+        tys.extend([0x60, 2, 0x7f, 0x7f, 0]);
         tys.push(0x60);
         tys.push(15);
         tys.extend([0x7f; 15]);
-        tys.push(0); // 2: 15 x i32 -> ()
-        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 3: resolve-addresses
+        tys.push(0);
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]);
         section(&mut w, 1, &tys);
 
         let mut imp = vec![9];
@@ -3756,7 +3630,6 @@ mod tests {
         assert_eq!(mach.bytes(8, 1).unwrap()[0], 0);
         let udp_h = mach.read_u32(12).unwrap() as u64;
 
-        // Every TCP/UDP/DNS operation without tcp=/dns= grants MUST return access-denied (1).
         mach.invoke(&mut host, module.export_func("connect").unwrap(), &[tcp_h, net_h, 0, 80, 10, 0, 2, 2, 0, 0, 0, 0, 0, 0, 16]).unwrap();
         assert_eq!(mach.bytes(16, 2).unwrap(), &[1, net_code::ACCESS_DENIED]);
 
@@ -3782,8 +3655,8 @@ mod tests {
     fn attack_rename_at_and_metadata_hash_at_block_escape_and_readonly() {
         let mut w = b"\0asm\x01\0\0\0".to_vec();
         let mut tys = vec![2];
-        tys.extend([0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 0: rename-at
-        tys.extend([0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 1: metadata-hash-at
+        tys.extend([0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0]);
+        tys.extend([0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0]);
         section(&mut w, 1, &tys);
         let mut imp = vec![2];
         name(&mut imp, "wasi:filesystem/types@0.2.0");
@@ -3815,7 +3688,6 @@ mod tests {
         let rename = module.export_func("rename_at").unwrap();
         let hash_at = module.export_func("hash_at").unwrap();
 
-        // 1. rename-at attempting `..` escape on rw preopen -> NOT_PERMITTED.
         for bad in [&b"../escape"[..], b"/abs", b"a/../../escape"] {
             mach.bytes_mut(0, bad.len() as u32).unwrap().copy_from_slice(bad);
             mach.bytes_mut(32, 3).unwrap().copy_from_slice(b"dst");
@@ -3825,7 +3697,6 @@ mod tests {
             assert_eq!(mach.bytes(64, 2).unwrap(), &[1, code::NOT_PERMITTED]);
         }
 
-        // 2. rename-at on `:r` read-only preopen (either source or destination) -> NOT_PERMITTED.
         mach.bytes_mut(0, 3).unwrap().copy_from_slice(b"src");
         mach.bytes_mut(32, 3).unwrap().copy_from_slice(b"dst");
         mach.invoke(&mut host, rename, &[ro_h, 0, 3, rw_h, 32, 3, 64]).unwrap();
@@ -3833,7 +3704,6 @@ mod tests {
         mach.invoke(&mut host, rename, &[rw_h, 0, 3, ro_h, 32, 3, 64]).unwrap();
         assert_eq!(mach.bytes(64, 2).unwrap(), &[1, code::NOT_PERMITTED]);
 
-        // 3. metadata-hash-at attempting `..` escape propagates NOT_PERMITTED (not IO).
         mach.bytes_mut(0, 9).unwrap().copy_from_slice(b"../secret");
         mach.invoke(&mut host, hash_at, &[ro_h, 0, 0, 9, 64]).unwrap();
         assert_eq!(mach.bytes(64, 1).unwrap()[0], 1);
@@ -3842,11 +3712,8 @@ mod tests {
 
     #[test]
     fn component_and_stdio_buffers_run_through_wasi_host() {
-        // Synthetic WASI 0.2 component that reads stdin_data and echoes it to stdout_buf!
         let mut comp = b"\0asm\x0d\x00\x01\x00".to_vec();
-        // types: 0 = instance {}, 1 = func () -> ()
         section(&mut comp, 7, &[2, 0x42, 0, 0x40, 0, 0x01, 0]);
-        // imports: 0=stdin, 1=stdout, 2=streams
         let mut imps = vec![3];
         for iface in ["wasi:cli/stdin@0.2.0", "wasi:cli/stdout@0.2.0", "wasi:io/streams@0.2.0"] {
             imps.push(0x00);
@@ -3854,7 +3721,6 @@ mod tests {
             imps.extend([0x05, 0]);
         }
         section(&mut comp, 10, &imps);
-        // aliases: func 0=get-stdin, 1=get-stdout, 2=in.read, 3=out.write
         let mut als = vec![4];
         als.extend([0x01, 0x00, 0]);
         name(&mut als, "get-stdin");
@@ -3865,16 +3731,14 @@ mod tests {
         als.extend([0x01, 0x00, 2]);
         name(&mut als, "[method]output-stream.write");
         section(&mut comp, 6, &als);
-        // canon lower all 4 without explicit memory (falls back to caller memory 0 + cabi_realloc export)
         section(&mut comp, 8, &[4, 0x01, 0x00, 0, 0, 0x01, 0x00, 1, 0, 0x01, 0x00, 2, 0, 0x01, 0x00, 3, 0]);
 
-        // core module 0: calls get_stdin, in.read(h, 32, ret=0), get_stdout, out.write(out_h, ptr, len, ret=32)
         let mut core = b"\0asm\x01\0\0\0".to_vec();
         let mut ctys = vec![4];
-        ctys.extend([0x60, 0, 1, 0x7f]); // 0: () -> (i32)
-        ctys.extend([0x60, 3, 0x7f, 0x7e, 0x7f, 0]); // 1: in.read (i32, i64, i32) -> ()
-        ctys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 2: out.write
-        ctys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]); // 3: cabi_realloc
+        ctys.extend([0x60, 0, 1, 0x7f]);
+        ctys.extend([0x60, 3, 0x7f, 0x7e, 0x7f, 0]);
+        ctys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]);
+        ctys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
         section(&mut core, 1, &ctys);
         let mut cimp = vec![4];
         for (n, ty) in [("in", 0u8), ("out", 0), ("read", 1), ("write", 2)] {
@@ -3883,7 +3747,7 @@ mod tests {
             cimp.extend([0, ty]);
         }
         section(&mut core, 2, &cimp);
-        section(&mut core, 3, &[2, 3, 0]); // func 4: cabi_realloc, func 5: run
+        section(&mut core, 3, &[2, 3, 0]);
         section(&mut core, 5, &[1, 0x00, 1]);
         let mut cexp = vec![2];
         name(&mut cexp, "cabi_realloc");
@@ -3891,11 +3755,7 @@ mod tests {
         name(&mut cexp, "run");
         cexp.extend([0, 5]);
         section(&mut core, 7, &cexp);
-        let b_realloc = [0, 0x41, 0x80, 0x02, 0x0b]; // returns 256
-        // run:
-        //   call 0 (get_stdin); i64.const 32; i32.const 0; call 2 (read -> ret @0: ok, ptr @4, len @8)
-        //   call 1 (get_stdout); i32.load 4; i32.load 8; i32.const 32; call 3 (write)
-        //   i32.const 0; end
+        let b_realloc = [0, 0x41, 0x80, 0x02, 0x0b];
         let b_run =
             [0, 0x10, 0, 0x42, 32, 0x41, 0, 0x10, 2, 0x10, 1, 0x41, 0, 0x28, 2, 4, 0x41, 0, 0x28, 2, 8, 0x41, 32, 0x10, 3, 0x41, 0, 0x0b];
         let mut ccode = vec![2];
@@ -3906,7 +3766,6 @@ mod tests {
         section(&mut core, 10, &ccode);
         section(&mut comp, 1, &core);
 
-        // core inst 0: from_exports env; core inst 1: instantiate core 0
         let mut ci = vec![2, 0x01, 4];
         for (i, n) in ["in", "out", "read", "write"].iter().enumerate() {
             name(&mut ci, n);
@@ -3916,18 +3775,14 @@ mod tests {
         name(&mut ci, "env");
         ci.extend([0x12, 0]);
         section(&mut comp, 2, &ci);
-        // alias core_export 1 "run" -> core func 4
         let mut al_run = vec![1, 0x00, 0x00, 0x01, 1];
         name(&mut al_run, "run");
         section(&mut comp, 6, &al_run);
-        // canon lift core func 4 -> comp func 4
         section(&mut comp, 8, &[1, 0x00, 0x00, 4, 0, 1]);
-        // comp inst 3: from_exports { "run": comp func 4 }
         let mut cinst = vec![1, 0x01, 1, 0x00];
         name(&mut cinst, "run");
         cinst.extend([0x01, 4]);
         section(&mut comp, 5, &cinst);
-        // export "wasi:cli/run@0.2.0" -> comp inst 3
         let mut cexp_sec = vec![1, 0x00];
         name(&mut cexp_sec, "wasi:cli/run@0.2.0");
         cexp_sec.extend([0x05, 3, 0x00]);
@@ -3951,12 +3806,12 @@ mod tests {
     fn attack_ungranted_http_outgoing_handler_and_crlf_headers_via_wasi_abi() {
         let mut w = b"\0asm\x01\0\0\0".to_vec();
         let mut tys = vec![6];
-        tys.extend([0x60, 0, 1, 0x7f]); // 0: () -> (i32)
-        tys.extend([0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 1: fields.append
-        tys.extend([0x60, 1, 0x7f, 1, 0x7f]); // 2: outgoing-request constructor
-        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]); // 3: set-authority / set-path
-        tys.extend([0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]); // 4: set-scheme
-        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]); // 5: outgoing-handler.handle
+        tys.extend([0x60, 0, 1, 0x7f]);
+        tys.extend([0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0]);
+        tys.extend([0x60, 1, 0x7f, 1, 0x7f]);
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
+        tys.extend([0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 0]);
         section(&mut w, 1, &tys);
 
         let mut imp = vec![7];
@@ -3987,38 +3842,31 @@ mod tests {
 
         let module = Arc::new(Module::parse(&w).expect("valid wasm"));
 
-        // Verify default-deny across all three ungranted combinations:
-        // neither granted, tcp-only, and http-only.
         for opts in ["pages=4", "pages=4 tcp=3 dns=4", "pages=4 http=1"] {
             let mut host = Host::new_with_options(&module, "httptest", opts);
             assert!(host.missing().next().is_none(), "missing: {:?}", host.missing().collect::<Vec<_>>());
             let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
 
             let fh = mach.invoke(&mut host, module.export_func("mk_fields").unwrap(), &[]).unwrap()[0];
-            // CRLF injection attempt MUST return Err(header_error::INVALID_SYNTAX = 0).
             mach.bytes_mut(0, 6).unwrap().copy_from_slice(b"x-evil");
             mach.bytes_mut(16, 11).unwrap().copy_from_slice(b"ok\r\nEvil: 1");
             mach.invoke(&mut host, module.export_func("append").unwrap(), &[fh, 0, 6, 16, 11, 64]).unwrap();
             assert_eq!(mach.bytes(64, 2).unwrap(), &[1, crate::http::header_error::INVALID_SYNTAX]);
 
-            // Valid header succeeds.
             mach.bytes_mut(32, 4).unwrap().copy_from_slice(b"good");
             mach.invoke(&mut host, module.export_func("append").unwrap(), &[fh, 0, 6, 32, 4, 64]).unwrap();
             assert_eq!(mach.bytes(64, 1).unwrap(), &[0]);
 
             let req_h = mach.invoke(&mut host, module.export_func("mk_req").unwrap(), &[fh]).unwrap()[0];
-            // CRLF injection in path rejected (returns 1 = Err).
             mach.bytes_mut(80, 12).unwrap().copy_from_slice(b"/bad\r\nX: 1\r\n");
             assert_eq!(mach.invoke(&mut host, module.export_func("set_path").unwrap(), &[req_h, 1, 80, 12]).unwrap(), vec![1]);
 
-            // Valid scheme, authority, and path succeed.
             assert_eq!(mach.invoke(&mut host, module.export_func("set_scheme").unwrap(), &[req_h, 1, 0, 0, 0]).unwrap(), vec![0]);
             mach.bytes_mut(100, 12).unwrap().copy_from_slice(b"127.0.0.1:80");
             assert_eq!(mach.invoke(&mut host, module.export_func("set_auth").unwrap(), &[req_h, 1, 100, 12]).unwrap(), vec![0]);
             mach.bytes_mut(120, 4).unwrap().copy_from_slice(b"/api");
             assert_eq!(mach.invoke(&mut host, module.export_func("set_path").unwrap(), &[req_h, 1, 120, 4]).unwrap(), vec![0]);
 
-            // outgoing-handler::handle MUST fail closed immediately with HTTP_REQUEST_DENIED (15).
             mach.invoke(&mut host, module.export_func("handle").unwrap(), &[req_h, 0, 0, 256]).unwrap();
             assert_eq!(mach.bytes(256, 1).unwrap()[0], 1, "opts={opts}");
             assert_eq!(mach.bytes(264, 1).unwrap()[0], crate::http::error_code::HTTP_REQUEST_DENIED, "opts={opts}");
@@ -4029,11 +3877,11 @@ mod tests {
     fn http_future_response_and_body_stream_canonical_abi() {
         let mut w = b"\0asm\x01\0\0\0".to_vec();
         let mut tys = vec![5];
-        tys.extend([0x60, 2, 0x7f, 0x7f, 0]); // 0: (i32, i32) -> ()
-        tys.extend([0x60, 1, 0x7f, 1, 0x7f]); // 1: (i32) -> (i32)
-        tys.extend([0x60, 3, 0x7f, 0x7e, 0x7f, 0]); // 2: input-stream.read
-        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]); // 3: cabi_realloc
-        tys.extend([0x60, 1, 0x7f, 0]); // 4: (i32) -> ()
+        tys.extend([0x60, 2, 0x7f, 0x7f, 0]);
+        tys.extend([0x60, 1, 0x7f, 1, 0x7f]);
+        tys.extend([0x60, 3, 0x7f, 0x7e, 0x7f, 0]);
+        tys.extend([0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f]);
+        tys.extend([0x60, 1, 0x7f, 0]);
         section(&mut w, 1, &tys);
 
         let mut imp = vec![6];
@@ -4050,7 +3898,7 @@ mod tests {
             imp.extend([0, ty]);
         }
         section(&mut w, 2, &imp);
-        section(&mut w, 3, &[1, 3]); // func 6: cabi_realloc
+        section(&mut w, 3, &[1, 3]);
         section(&mut w, 5, &[1, 0x00, 1]);
         let mut exp = vec![7];
         for (idx, ename) in
@@ -4060,7 +3908,7 @@ mod tests {
             exp.extend([0, idx]);
         }
         section(&mut w, 7, &exp);
-        let realloc_body = [0, 0x41, 0x80, 0x04, 0x0b]; // returns 512
+        let realloc_body = [0, 0x41, 0x80, 0x04, 0x0b];
         let mut code = vec![1];
         leb_u32(&mut code, realloc_body.len() as u32);
         code.extend(realloc_body);
@@ -4077,22 +3925,18 @@ mod tests {
             .unwrap() as u64;
 
         let mut mach = Machine::new(module.clone(), Limits::default()).unwrap();
-        // First future.get -> Some(Ok(Ok(resp_h)))
         mach.invoke(&mut host, module.export_func("fut_get").unwrap(), &[fut_h, 0]).unwrap();
-        assert_eq!(mach.bytes(0, 1).unwrap()[0], 1); // Some
-        assert_eq!(mach.bytes(8, 1).unwrap()[0], 0); // outer Ok
-        assert_eq!(mach.bytes(16, 1).unwrap()[0], 0); // inner Ok
+        assert_eq!(mach.bytes(0, 1).unwrap()[0], 1);
+        assert_eq!(mach.bytes(8, 1).unwrap()[0], 0);
+        assert_eq!(mach.bytes(16, 1).unwrap()[0], 0);
         let resp_h = mach.read_u32(24).unwrap() as u64;
 
-        // Second future.get -> Some(Err(())) (already consumed)
         mach.invoke(&mut host, module.export_func("fut_get").unwrap(), &[fut_h, 64]).unwrap();
         assert_eq!(mach.bytes(64, 1).unwrap()[0], 1);
         assert_eq!(mach.bytes(72, 1).unwrap()[0], 1);
 
-        // status == 200
         assert_eq!(mach.invoke(&mut host, module.export_func("status").unwrap(), &[resp_h]).unwrap(), vec![200]);
 
-        // consume -> incoming-body -> stream -> input-stream.read
         mach.invoke(&mut host, module.export_func("consume").unwrap(), &[resp_h, 128]).unwrap();
         assert_eq!(mach.bytes(128, 1).unwrap()[0], 0);
         let body_h = mach.read_u32(132).unwrap() as u64;

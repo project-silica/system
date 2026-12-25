@@ -1,4 +1,3 @@
-//! Files runtime. The browser retains directory authority and sends one file per activation.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -29,25 +28,18 @@ use silica_ui::tokens::{AccentColor, ThemeKind};
 
 silica_rt::main!(main);
 
-/// Canonical SDK capability grant slots provided by `sessiond` (`silica-app.toml`).
-/// `HOME_DIR` is strictly scoped to `/home/<user>` ("Your files"); `VOLUMES` is a
-/// separate capability for removable/external drives ("External drives").
 const COMPOSITOR: Cap = Cap(slots::FIRST_GRANT + SLOT_COMPOSITOR);
 const HOME_DIR: Cap = Cap(slots::FIRST_GRANT + SLOT_HOME);
 const VOLUMES: Cap = Cap(slots::FIRST_GRANT + SLOT_VOLUMES);
 
-/// Smallest size the Files layout supports.
 const MIN_WIDTH: u32 = 320;
 const MIN_HEIGHT: u32 = 240;
 
-/// Directory rights bitmasks (`silica.fs.Directory` scopes: read=0, write=1, create=2, delete=3).
 const DIR_RO_RIGHTS: u32 = 1 << 0;
 const DIR_RW_RIGHTS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3);
 
-/// File rights bitmasks (`silica.fs.File` scopes: read=0, write=1).
 const FILE_RO_RIGHTS: u32 = 1 << 0;
 
-/// Chunk size for inline `File::read` / `File::write` calls (`<= 4096` protocol limit).
 const FILE_CHUNK_BYTES: usize = 3584;
 
 type VolumesClient = volumes::Client<Channel, Handle>;
@@ -77,7 +69,6 @@ fn format_is_readonly(fmt: Format) -> bool {
     matches!(fmt, Format::Ext | Format::Iso9660)
 }
 
-/// Live Files desktop application runtime.
 struct FilesApp {
     transfer: Option<Transfer>,
     drives: Vec<(String, u32, bool, Format)>,
@@ -101,7 +92,6 @@ impl FilesApp {
             min_height: MIN_HEIGHT,
             glass_height: HEADER_HEIGHT,
         };
-        // The first configure carries the live theme; `initial_dark` covers the time before it.
         let mut surface = Surface::on(COMPOSITOR, spec, DEFAULT_WIDTH, DEFAULT_HEIGHT);
         surface.set_initial_dark_theme(initial_dark);
         Self {
@@ -119,7 +109,6 @@ impl FilesApp {
         }
     }
 
-    /// Handle mid-run capability revocation cleanly without panicking.
     fn on_revoked(&mut self) {
         self.dir_stack.clear();
         self.dir_read_only = true;
@@ -127,8 +116,6 @@ impl FilesApp {
         self.state.set_revoked(true);
     }
 
-    /// Create (or recreate after a compositor restart) the `"Files"` surface with its
-    /// `68 px` optical glass header region, and paint.
     fn connect_surface(&mut self) {
         if !self.surface.connect() {
             return;
@@ -138,14 +125,11 @@ impl FilesApp {
         self.render_and_present();
     }
 
-    /// Push cursor shape update to compositor only when it changed.
     fn sync_cursor(&mut self) {
         let desired = self.state.desired_cursor();
         self.surface.set_cursor(desired);
     }
 
-    /// Render the UI into the buffer the compositor is not showing and present it.
-    /// A lost compositor drops the surface; `SIG_COMPOSITOR_RESTART` reconnects.
     fn render_and_present(&mut self) {
         let theme = if self.surface.dark_theme() { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz };
         self.state.set_accent(AccentColor::from_u8(self.surface.accent()));
@@ -157,9 +141,6 @@ impl FilesApp {
         self.surface.present(&[]);
     }
 
-    /// Open the backing directory for `tab_idx`:
-    /// - Home and favorites are strictly scoped to HOME_DIR.
-    /// - `5` (External drives): strictly through `VOLUMES` (removable/foreign volumes).
     fn mount_tab_volume(&mut self, tab_idx: usize) {
         self.dir_stack.clear();
         self.state.clear_path();
@@ -233,8 +214,6 @@ impl FilesApp {
             return;
         }
 
-        // Volumes lists foreign filesystems. Keep the UI at the picker until
-        // the user chooses a specific disk or partition.
         self.dir_read_only = true;
         self.dir_volume_label = "External drives".into();
         let mut rows = Vec::new();
@@ -294,7 +273,6 @@ impl FilesApp {
         self.refresh_active_dir();
     }
 
-    /// Enumerate entries in the active `silica.fs.Directory` via paginated `Directory::entries()`.
     fn refresh_active_dir(&mut self) {
         if self.state.is_revoked() {
             return;
@@ -338,7 +316,6 @@ impl FilesApp {
         self.state.set_entries(entries, true, self.dir_read_only, self.dir_volume_label.clone());
     }
 
-    /// Descend into subdirectory `name` on the active volume.
     fn open_subdir(&mut self, name: &str) {
         if self.state.active_tab() == 5 && self.drive.is_none() && !self.state.is_revoked() {
             return self.open_drive(name);
@@ -365,7 +342,6 @@ impl FilesApp {
         }
     }
 
-    /// Return to the parent directory on the active volume.
     fn ancestor(&mut self, depth: usize) {
         let current = self.state.path_segments().len();
         if depth >= current {
@@ -382,7 +358,6 @@ impl FilesApp {
         self.refresh_active_dir();
     }
 
-    /// Create a new subdirectory `name` and durably sync the parent directory.
     fn create_subdir(&mut self, name: &str) {
         if self.state.is_revoked() {
             return;
@@ -428,7 +403,6 @@ impl FilesApp {
                 _ => "application/octet-stream",
             }
         };
-        // Edits are saved through Picker. Opening delegates read access only.
         let rights = FILE_RO_RIGHTS;
         if let Ok(rep) = dir.open_file(name, rights)
             && Self::session().open(rep.file, name, mime).is_ok()
@@ -487,7 +461,6 @@ impl FilesApp {
         Ok(())
     }
 
-    /// Read a bounded preview without giving the viewer write access.
     fn load_file(&mut self, name: &str) {
         if self.state.is_revoked() {
             return;
@@ -552,7 +525,6 @@ impl FilesApp {
             }
             return;
         }
-        // If `stat()` was unavailable and we filled MAX_DOC_BYTES, probe 1 extra byte to catch truncation.
         if !truncated
             && bytes.len() == MAX_DOC_BYTES
             && let Ok(probe) = f.read(MAX_DOC_BYTES as u64, 1)
@@ -612,7 +584,6 @@ impl FilesApp {
                 }
             }
             FilesCommand::ClipboardSet(text) => {
-                // Over the clipboard limit nothing is copied (never a cut copy).
                 self.surface.clipboard_set(&text);
             }
             FilesCommand::ClipboardGet => {
@@ -647,20 +618,16 @@ impl FilesApp {
         }
     }
 
-    /// Drain all queued input/configure events from the 4 KiB shared event ring.
     fn handle_surface_events(&mut self) {
         let mut events = Vec::new();
         self.surface.poll_events(&mut events);
-        // Every configure (size, focus, theme, tile, scale) is drawn and presented.
         let mut needs_redraw = self.surface.behind() | self.state.set_accent(AccentColor::from_u8(self.surface.accent()));
 
         let now_ns = silica_rt::clock().now();
         for ev in events {
             match ev {
                 UiEvent::Configure { .. } => {
-                    // The surface already re-lent its buffers for the configured size.
                     self.state.set_maximized_or_tiled(is_maximized_or_tiled(self.surface.tile()));
-                    // Losing focus closes menus and clears hover.
                     let _ = self.state.handle_event_at(ev, now_ns);
                     needs_redraw = true;
                 }
@@ -695,7 +662,6 @@ impl FilesApp {
         }
     }
 
-    /// Clean shutdown on `silica_rt::END` or window close.
     fn shutdown(&mut self) -> ! {
         self.dir_stack.clear();
         silica_rt::exit(0)
@@ -778,8 +744,6 @@ struct Transfer {
     drive: Option<(u32, bool)>,
 }
 
-// Walk a page at a time without recursive calls. Keep only the directories
-// on the current path and never traverse into the destination we just made.
 struct CopyLevel {
     src: DirClient,
     dest: DirClient,

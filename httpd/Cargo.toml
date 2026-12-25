@@ -6,12 +6,8 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# How the service manager runs it (init documents the fields): a check, for
-# now. A server the owner turns on is owed (M4: remote management).
 [package.metadata.silica.service]
 needs = ["silica.net.Tcp:listen=80"]
-# 8 MiB lent to the stack (128 connections), at most 1 MiB of request
-# heads, plus executable, stack, allocator and per-connection state.
 memory = 24
 prefer_contiguous = true
 start = "check:http"

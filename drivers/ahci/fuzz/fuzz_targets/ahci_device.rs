@@ -1,7 +1,3 @@
-//! Any bytes from a hostile SATA AHCI controller: `parse_identify`,
-//! `build_h2d_fis`, `build_ncq_h2d_fis`, `build_prdt`, `port_present`,
-//! `negotiate_mode`, and `PortQueue` never panic and enforce sector-size,
-//! PRDT, and SATA NCQ/Flush serialization bounds.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -61,7 +57,6 @@ fuzz_target!(|data: &[u8]| {
         match ahci::next_stop_port_step(cmd) {
             ahci::StopPortStep::ClearSt(next) => {
                 assert_eq!(next & ahci::PX_CMD_ST, 0);
-                // AHCI §10.1.2: FRE must never be cleared in the same write as ST.
                 assert_eq!(next & ahci::PX_CMD_FRE, cmd & ahci::PX_CMD_FRE);
             }
             ahci::StopPortStep::WaitCr => {

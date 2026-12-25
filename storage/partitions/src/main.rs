@@ -1,22 +1,3 @@
-//! The block server (component F01): it provides `silica.block.Partitions`,
-//! the partitions of every disk the device manager has a driver for, as
-//! each disk's GPT describes them.
-//!
-//! It reads each disk's table through an ordinary connection to the disk
-//! (checking both of the table's checksums: a table that does not add up
-//! is reported and its disk offered whole only), and reads them all again
-//! whenever the device manager says a disk gained or lost its driver
-//! (`watch`), before it next answers: a disk added later gets its
-//! partitions, and a disk swapped for another under the same identity is
-//! never narrowed with the old disk's ranges (one whose table cannot be
-//! read then is offered no partitions until it can). It answers `open`
-//! by asking the disk's driver for a capability that reaches the partition
-//! alone (`silica.block.Device`'s `narrow`): requests then go from the
-//! client to the driver directly. The client's death notice goes to the
-//! device manager with its `open`, so a client hears of its driver's end
-//! as one of a whole disk does.
-//!
-//! Grants: 0 its endpoint, 1 the device manager.
 #![no_std]
 #![no_main]
 
@@ -41,8 +22,6 @@ const SECOND: u64 = 1_000_000_000;
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 1);
 
-/// A partition. Its strings are made when its table is read and kept as
-/// long as the service runs (a table read again makes new ones).
 struct Part {
     id: u32,
     disk: u32,
@@ -56,22 +35,12 @@ struct Part {
 struct Server {
     devices: manager::Client<Channel, Handle>,
     parts: Vec<Part>,
-    /// Signalled when a disk gains or loses its driver (`None`: the device
-    /// manager could not be asked to): changed or new disks are refreshed.
     changed: Option<silica_rt::mem::Object>,
-    /// Per-disk `gone` notifications registered when each cached disk's GPT
-    /// was read: signalled by the device manager when that disk's driver ends,
-    /// restarts, or is swapped under the same ID.
     gone: Vec<(u32, OwnedObject)>,
-    /// Disks whose table could not be read.
     unread: Vec<u32>,
-    /// The badge of the call being answered: its scopes
-    /// (`silica_protocols::scope`).
     caller: u64,
 }
 
-/// The partitions of disk `id`, from its GPT, together with a fresh `gone`
-/// notification registered on the disk's current driver instance.
 fn table(devices: &mut manager::Client<Channel, Handle>, id: u32) -> Result<(Vec<Part>, OwnedObject), &'static str> {
     if id >> 24 != 0 {
         return Err("its PCI segment exceeds 255 and cannot be uniquely numbered in u32");
@@ -110,17 +79,12 @@ fn table(devices: &mut manager::Client<Channel, Handle>, id: u32) -> Result<(Vec
         }
         Ok(data)
     };
-    // The table from one copy of the header: `Ok(None)` when that copy is
-    // not there at all.
     let copy = |disk: &mut Disk, at: u64| -> Result<Option<(String, Vec<gpt::Entry>)>, &'static str> {
         let Some(header) = gpt::header_at(&read(disk, at, bs)?, disk_blocks, at)? else { return Ok(None) };
         let entries = read(disk, header.entries_at, header.entries_len())?;
         let parts = gpt::entries(&header, &entries, |i, why| println!("partitions: disk {id:#x}: entry {i} left out: {why}"))?;
         Ok(Some((gpt::guid(&header.disk), parts)))
     };
-    // The primary copy, else the backup at the disk's last block (a torn
-    // write or a damaged first block leaves the backup whole: the table is
-    // there twice for this).
     let (disk_guid, parts) = match copy(&mut disk, 1) {
         Ok(Some(p)) => p,
         primary => match copy(&mut disk, disk_blocks.saturating_sub(1).max(1)) {
@@ -133,7 +97,6 @@ fn table(devices: &mut manager::Client<Channel, Handle>, id: u32) -> Result<(Vec
             Err(_) => return primary.map(|_| (Vec::new(), gone)),
         },
     };
-    // A partition is named by its disk (segments 0..=255) and its index in a byte.
     for e in parts.iter().filter(|e| e.index > 0xFF) {
         println!("partitions: disk {id:#x}: entry {} left out: only the first 256 entries are numbered", e.index);
     }
@@ -156,9 +119,6 @@ fn table(devices: &mut manager::Client<Channel, Handle>, id: u32) -> Result<(Vec
 }
 
 impl Server {
-    /// Update cached tables when a disk gained or lost its driver: evict any
-    /// disk whose `gone` notification fired or that disappeared, and read GPTs
-    /// only for new or restarted disks while keeping live unchanged disks.
     fn refresh(&mut self) {
         let Some(n) = &self.changed else { return };
         if sys::recv(n.cap(), Wait::Poll).is_err() {
@@ -231,8 +191,6 @@ impl Server {
     }
 }
 
-/// Every block device that has a driver, part after part (`from` and
-/// `next`); none when the device manager does not answer.
 fn block_disks(devices: &mut manager::Client<Channel, Handle>) -> Vec<u32> {
     let (mut disks, mut from) = (Vec::new(), 0);
     while let Ok(r) = devices.list(manager::Class::Block, from) {
@@ -245,9 +203,6 @@ fn block_disks(devices: &mut manager::Client<Channel, Handle>) -> Vec<u32> {
     disks
 }
 
-/// The partitions of disks `disks`, each disk's table read now, the disks
-/// whose table could not be read, and the per-disk `gone` notifications for
-/// every successfully read disk.
 fn read_tables(devices: &mut manager::Client<Channel, Handle>, disks: &[u32]) -> (Vec<Part>, Vec<u32>, Vec<(u32, OwnedObject)>) {
     let mut parts = Vec::new();
     let mut unread = Vec::new();
@@ -278,9 +233,6 @@ impl partitions::Server<Handle> for Server {
             return Err(Error::Refused);
         }
         self.refresh();
-        // A disk whose table could not be read when it was last asked (its
-        // driver starting again, say) is read now: until it can be, its
-        // partitions are on their way, not missing.
         let disk = id >> 8;
         if !self.parts.iter().any(|p| p.id == id) && self.unread.contains(&disk) {
             let (t, g) = table(&mut self.devices, disk).map_err(|_| Error::Gone)?;
@@ -289,10 +241,6 @@ impl partitions::Server<Handle> for Server {
             self.gone.push((disk, g));
         }
         let p = self.parts.iter().find(|p| p.id == id).ok_or(Error::NoSuchPartition)?;
-        // Charged to the client at the driver, not to this service: what each
-        // client holds of a disk (its windows, its connections) is its own
-        // share, and no client of this service fills what another needs
-        // (`silica.device.Manager`'s `open_for`).
         let client = silica_protocols::driver_badge::consumer_of_caller(self.caller).ok_or(Error::Refused)? as u32;
         let driver = self.devices.open_for(p.disk, client, gone).map_err(|_| Error::Gone)?.driver;
         let mut control = device::Client::<Channel, Handle>::from(Channel::owned_within(driver, silica_rt::ipc::DRIVER_CALL_LIMIT));
@@ -303,12 +251,6 @@ impl partitions::Server<Handle> for Server {
 
 fn main(_info: &'static ProcessInfo) -> i64 {
     let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));
-    // Served at once with the disks that have drivers now: one still on its
-    // way is read when the device manager says it gained its driver
-    // (`watch`, looked at before each call: `refresh`). This service
-    // watches from its start, before any client can, and the device manager
-    // signals watchers in the order they asked, so a client woken by its own
-    // watch finds the new disk's table here.
     let changed = silica_rt::mem::Object::new(silica_rt::sys::ObjectType::Notification, 0).ok();
     if let Some(n) = &changed
         && let Some(slot) = silica_rt::ipc::free_slot()
@@ -336,12 +278,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     })
 }
 
-/// A test image's hostile block server (`partitions.hostile_delegate=1`):
-/// for clients it makes up, opens the first disk (`open_for`), connects and
-/// registers memory as long as it is let, and keeps it all, so the test can
-/// see that a holder of `delegate` divides its own share and takes nothing
-/// of another program's (once, each made-up client was a share of its own,
-/// and 40 of them filled the driver's capability space for everyone).
 #[cfg(feature = "harness")]
 fn hostile_delegate(disks: &[u32]) {
     use silica_block::client::Disk;

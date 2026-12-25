@@ -1,21 +1,9 @@
-//! TCP's wire format over IPv4 (RFC 9293): the segment header and the
-//! options this stack uses (MSS, window scale and timestamps from RFC 7323,
-//! SACK from RFC 2018). The connection's behaviour is [`crate::tcp_conn`].
-//!
-//! A segment is built in two steps so that its payload is written once,
-//! straight from wherever it lies: [`header`] writes the header and its
-//! options at the front of a buffer, the caller puts the payload after it,
-//! and [`seal`] puts the checksum in over both.
-
 use crate::checksum::Sum;
 use crate::{IpAddr, Ipv4, Ipv6, Malformed, be16, be32};
 
-/// The header without options.
 pub const HEADER: usize = 20;
-/// The longest header: 15 words.
 pub const MAX_HEADER: usize = 60;
 
-/// The flags this stack reads and writes.
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
 pub const RST: u8 = 0x04;
@@ -24,56 +12,44 @@ pub const ACK: u8 = 0x10;
 pub const ECE: u8 = 0x40;
 pub const CWR: u8 = 0x80;
 
-/// Most SACK blocks one segment carries: four fill the option space alone,
-/// three when timestamps are there too.
 pub const SACK_BLOCKS: usize = 4;
 
-/// The options a segment carries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Options {
-    /// The largest segment the sender takes (SYN only).
     pub mss: Option<u16>,
-    /// The sender's window scale shift, at most 14 (SYN only).
     pub window_scale: Option<u8>,
-    /// The sender understands SACK blocks (SYN only).
     pub sack_permitted: bool,
-    /// The sender's timestamp and the one it echoes.
     pub timestamps: Option<(u32, u32)>,
-    /// Ranges `[start, end)` of sequence numbers the sender holds beyond
-    /// its acknowledgement; the first `sack_len` are used.
     pub sack: [(u32, u32); SACK_BLOCKS],
     pub sack_len: u8,
 }
 
 impl Options {
-    /// The bytes these options take on the wire, padded to a word.
     pub fn len(&self) -> usize {
         let mut n = 0;
         if self.mss.is_some() {
             n += 4;
         }
         if self.window_scale.is_some() {
-            n += 4; // NOP and the three-byte option
+            n += 4;
         }
         if self.sack_permitted {
-            n += 4; // two NOPs and the two-byte option, or with timestamps
+            n += 4;
         }
         if self.timestamps.is_some() {
-            n += 12; // two NOPs and the ten-byte option
+            n += 12;
         }
         if self.sack_len > 0 {
-            n += 4 + 8 * self.sack_len as usize; // two NOPs, kind, length
+            n += 4 + 8 * self.sack_len as usize;
         }
         n
     }
 
-    /// Whether there are no options.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
-/// A segment's header fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Header {
     pub src_port: u16,
@@ -84,7 +60,6 @@ pub struct Header {
     pub window: u16,
 }
 
-/// A segment: its header, options and data.
 #[derive(Clone, Copy, Debug)]
 pub struct Segment<'a> {
     pub header: Header,
@@ -93,47 +68,35 @@ pub struct Segment<'a> {
 }
 
 impl Segment<'_> {
-    /// Whether the flag (or every flag) in `f` is set.
     pub fn has(&self, f: u8) -> bool {
         self.header.flags & f == f
     }
 
-    /// The sequence space it takes: its data, and one each for SYN and FIN.
     pub fn len(&self) -> u32 {
         self.data.len() as u32 + self.has(SYN) as u32 + self.has(FIN) as u32
     }
 
-    /// Whether it takes no sequence space.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
-/// Read a segment (an IPv4 payload) sent from `src` to `dst`. The
-/// checksum is required; options are checked for their lengths, and those
-/// this stack does not use are skipped.
 pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Segment<'_>, Malformed> {
     parse_ip_with(p, IpAddr::V4(src), IpAddr::V4(dst), true)
 }
 
-/// Read an IPv4 TCP segment whose L4 checksum was already verified (or elided
-/// on a local virtio bridge) by the NIC (`RX_FLAG_L4_CSUM_VALID`).
 pub fn parse_unchecked(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Segment<'_>, Malformed> {
     parse_ip_with(p, IpAddr::V4(src), IpAddr::V4(dst), false)
 }
 
-/// Read a TCP segment carried in an IPv6 packet.
 pub fn parse_v6(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Segment<'_>, Malformed> {
     parse_ip_with(p, IpAddr::V6(src), IpAddr::V6(dst), true)
 }
 
-/// Read an IPv6 TCP segment whose L4 checksum was already verified/elided by
-/// the NIC (`RX_FLAG_L4_CSUM_VALID`).
 pub fn parse_v6_unchecked(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Segment<'_>, Malformed> {
     parse_ip_with(p, IpAddr::V6(src), IpAddr::V6(dst), false)
 }
 
-/// Read a dual-stack TCP segment sent from `src` to `dst`.
 pub fn parse_ip(p: &[u8], src: IpAddr, dst: IpAddr) -> Result<Segment<'_>, Malformed> {
     parse_ip_with(p, src, dst, true)
 }
@@ -186,8 +149,6 @@ fn parse_options(mut o: &[u8]) -> Result<Options, Malformed> {
                     out.sack_len = i as u8 + 1;
                 }
             }
-            // A known option of the wrong length is not skipped: the
-            // sender means something this stack cannot read.
             (2..=5 | 8, _) => return Err(Malformed::BadOptions),
             _ => {}
         }
@@ -196,8 +157,6 @@ fn parse_options(mut o: &[u8]) -> Result<Options, Malformed> {
     Ok(out)
 }
 
-/// Write the header of a segment with `options` at the front of `out` and
-/// return its length; the payload goes right after it, then [`seal`].
 pub fn header(out: &mut [u8], h: &Header, options: &Options) -> Option<usize> {
     let len = HEADER + options.len();
     if len > MAX_HEADER {
@@ -242,23 +201,16 @@ pub fn header(out: &mut [u8], h: &Header, options: &Options) -> Option<usize> {
     Some(len)
 }
 
-/// Put the checksum into the segment `seg` (header and payload) sent from
-/// `src` to `dst`.
 pub fn seal(seg: &mut [u8], src: Ipv4, dst: Ipv4) {
     seal_ip(seg, IpAddr::V4(src), IpAddr::V4(dst));
 }
 
-/// Put the dual-stack TCP checksum into `seg`.
 pub fn seal_ip(seg: &mut [u8], src: IpAddr, dst: IpAddr) {
     seg[16..18].fill(0);
     let sum = Sum::new().pseudo_ip(src, dst, crate::ipv4::TCP, seg.len() as u32).bytes(seg).finish();
     seg[16..18].copy_from_slice(&sum.to_be_bytes());
 }
 
-/// For an interface that sums the checksum (`silica.net.Device`'s checksum
-/// offload): only the pseudo-header's folded sum goes in the field, not
-/// complemented, as the device adds the segment's bytes and complements.
-/// `len` is the whole segment's TCP length, also when the device cuts it.
 pub fn seal_partial(seg: &mut [u8], src: Ipv4, dst: Ipv4) {
     seal_partial_header_ip(seg, seg.len(), IpAddr::V4(src), IpAddr::V4(dst));
 }
@@ -267,8 +219,6 @@ pub fn seal_partial_ip(seg: &mut [u8], src: IpAddr, dst: IpAddr) {
     seal_partial_header_ip(seg, seg.len(), src, dst);
 }
 
-/// Write the pseudo-header checksum into `head[16..18]` for a TCP segment
-/// whose total length (header + payload) is `total_len` bytes.
 pub fn seal_partial_header(head: &mut [u8], total_len: usize, src: Ipv4, dst: Ipv4) {
     seal_partial_header_ip(head, total_len, IpAddr::V4(src), IpAddr::V4(dst));
 }
@@ -278,7 +228,6 @@ pub fn seal_partial_header_ip(head: &mut [u8], total_len: usize, src: IpAddr, ds
     head[16..18].copy_from_slice(&sum.to_be_bytes());
 }
 
-/// Write a whole segment carrying `data`; returns its length.
 pub fn build(out: &mut [u8], src: Ipv4, dst: Ipv4, h: &Header, options: &Options, data: &[u8]) -> Option<usize> {
     build_ip(out, IpAddr::V4(src), IpAddr::V4(dst), h, options, data)
 }
@@ -291,24 +240,10 @@ pub fn build_ip(out: &mut [u8], src: IpAddr, dst: IpAddr, h: &Header, options: &
     Some(end)
 }
 
-/// A question to the peer of a connection this stack no longer holds (the
-/// last stack's, kept as how far each side had sent): a bare ACK a
-/// quarter of the sequence space behind what was sent, which no window
-/// takes, so a peer that still holds the connection answers it with an
-/// ACK naming exactly the next byte it expects (RFC 9293 3.10.7.4), and
-/// one that does not, with a reset. That answer reaches no connection
-/// here, and [`reset_reply`] to it is the reset the peer takes: its own
-/// number, not the one the last stack wrote down, which may be behind
-/// what it sent or at the edge of the peer's window (where a reset is
-/// dropped without a word, RFC 5961).
 pub fn reset_probe(local_port: u16, remote_port: u16, sent_to: u32, received_to: u32) -> Header {
     Header { src_port: local_port, dst_port: remote_port, seq: sent_to.wrapping_sub(1 << 30), ack: received_to, flags: ACK, window: 0 }
 }
 
-/// Recover one connection from a replaced stack's record. The two
-/// segments of a round can leave in separate transmit buffers, even on
-/// separate turns. Keep progress per peer so a full transmit queue never
-/// starts an already served peer's round again.
 #[derive(Default)]
 pub struct ResetRecovery {
     probe_due: bool,
@@ -316,16 +251,10 @@ pub struct ResetRecovery {
 }
 
 impl ResetRecovery {
-    /// Earliest time (ns) to send again, subject to link and buffer availability.
     pub fn deadline(&self) -> u64 {
         self.next
     }
 
-    /// Call only with a transmit slot. A peer in SYN-SENT ignores a lone
-    /// ACK that acknowledges its SYN. It takes a reset with that ACK
-    /// (RFC 9293 3.10.7.3), regardless of whether our SYN-ACK was sent.
-    /// A synchronized peer may reject that reset, so follow it immediately
-    /// with [`reset_probe`]. Only a reset from the peer confirms it ended.
     pub fn poll(&mut self, now: u64, local_port: u16, remote_port: u16, sent_to: u32, received_to: u32) -> Option<Header> {
         if now < self.next {
             return None;
@@ -341,9 +270,6 @@ impl ResetRecovery {
     }
 }
 
-/// What answers a segment that reaches no connection (RFC 9293 3.10.7.1):
-/// a reset that the sender will take as meant for it, or nothing to a
-/// reset.
 pub fn reset_reply(s: &Segment<'_>) -> Option<Header> {
     if s.has(RST) {
         return None;
@@ -406,7 +332,6 @@ mod tests {
         c[12] = 6 << 4;
         reseal(&mut c, n);
         assert_eq!(parse(&c[..n], A, B).unwrap_err(), Malformed::Truncated, "an offset past the end");
-        // Options: an unknown one is skipped, a bad length refused.
         let with = |opts: &[u8]| {
             let mut c = [0u8; 64];
             c[..HEADER].copy_from_slice(&b[..HEADER]);
