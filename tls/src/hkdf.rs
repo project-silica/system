@@ -76,31 +76,14 @@ pub fn derive_secret(secret: &[u8; HASH_LEN], label: &[u8], transcript_hash: &[u
     out
 }
 
-#[derive(Clone)]
-pub struct TrafficKeys {
-    pub key: [u8; 32],
-    pub iv: [u8; 12],
-}
-
-impl Drop for TrafficKeys {
-    fn drop(&mut self) {
-        wipe(&mut self.key);
-        wipe(&mut self.iv);
-    }
-}
-
-pub fn derive_traffic_keys(traffic_secret: &[u8; HASH_LEN]) -> TrafficKeys {
-    let mut key = [0u8; 32];
-    let mut iv = [0u8; 12];
-    let _ = hkdf_expand_label(traffic_secret, b"key", b"", &mut key);
-    let _ = hkdf_expand_label(traffic_secret, b"iv", b"", &mut iv);
-    TrafficKeys { key, iv }
+pub fn expand<const N: usize>(secret: &[u8; HASH_LEN], label: &[u8]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let _ = hkdf_expand_label(secret, label, b"", &mut out);
+    out
 }
 
 pub fn derive_finished_key(base_secret: &[u8; HASH_LEN]) -> [u8; HASH_LEN] {
-    let mut fk = [0u8; HASH_LEN];
-    let _ = hkdf_expand_label(base_secret, b"finished", b"", &mut fk);
-    fk
+    expand(base_secret, b"finished")
 }
 
 pub fn compute_verify_data(finished_key: &[u8; HASH_LEN], transcript_hash: &[u8; HASH_LEN]) -> [u8; HASH_LEN] {
@@ -240,8 +223,8 @@ mod tests {
         let mut key16 = [0u8; 16];
         hkdf_expand_label(&c_hs, b"key", b"", &mut key16).unwrap();
         assert_eq!(key16[..], hex("dbfaa693d1762c5b666af5d950258d01"));
-        let tk = derive_traffic_keys(&c_hs);
-        assert_eq!(tk.iv[..], hex("5bd3c71b836e0b76bb73265f"));
+        let iv: [u8; 12] = expand(&c_hs, b"iv");
+        assert_eq!(iv[..], hex("5bd3c71b836e0b76bb73265f"));
     }
 
     #[test]

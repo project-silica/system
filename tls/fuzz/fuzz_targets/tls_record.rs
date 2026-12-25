@@ -1,8 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use silica_tls::hkdf::TrafficKeys;
-use silica_tls::record::{self, MAX_CIPHERTEXT, RECORD_HEADER_LEN, RecordCipher};
+use silica_tls::record::{self, MAX_CIPHERTEXT, RECORD_HEADER_LEN, RecordCipher, Suite};
 use silica_tls::{CertParams, Certificate, ClientConfig, ClientConn, ServerConfig, ServerConn, TrustAnchors, build_ed25519_cert};
 
 fuzz_target!(|data: &[u8]| {
@@ -11,9 +10,10 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(Some(hdr)) = record::parse_record_header(data, MAX_CIPHERTEXT) {
-        let mut cipher = RecordCipher::new(&TrafficKeys { key: [0x5a; 32], iv: [0x3c; 12] });
-        let body = &data[RECORD_HEADER_LEN..];
-        let _ = cipher.decrypt(hdr.raw, body);
+        for suite in Suite::by_preference() {
+            let mut cipher = RecordCipher::new(suite, &[0x5a; 32]);
+            let _ = cipher.decrypt(hdr.raw, &data[RECORD_HEADER_LEN..]);
+        }
     }
 
     let _ = Certificate::from_der(data);

@@ -723,6 +723,16 @@ fn the_processors_instructions_are_in_use_and_right() -> Outcome {
         return Err("a wrong SHA-256");
     }
     let (key, nonce) = ([7; 32], [9; 12]);
+    let sealer = silica_crypto::aes_gcm::Key::new(&[7; 16]);
+    let mut sealed = [b'a'; 1016];
+    sealer.seal(&nonce, b"systest", &mut sealed);
+    if sealed[1000..] != [0x65, 0xab, 0x88, 0xef, 0xd1, 0x6e, 0x3e, 0xe4, 0x90, 0x26, 0x55, 0x65, 0x70, 0x45, 0xe7, 0xc2] {
+        return Err("a wrong AES-128-GCM tag");
+    }
+    sealer.open(&nonce, b"systest", &mut sealed).map_err(|_| "a message sealed with AES did not open")?;
+    if sealed[..1000] != [b'a'; 1000] {
+        return Err("a message sealed with AES opened as another");
+    }
     let mut tag = silica_crypto::aead::seal_detached(&key, &nonce, b"systest", &mut a);
     if tag != [0xb5, 0x7e, 0x28, 0x90, 0xe4, 0x93, 0xb3, 0x5d, 0xd3, 0xdf, 0x56, 0x7e, 0x5b, 0x7e, 0x8b, 0x36] {
         return Err("a wrong ChaCha20-Poly1305 tag");

@@ -2,7 +2,7 @@ use crate::Error;
 use crate::hkdf::{self, HandshakeSecrets};
 use crate::record::{
     self, CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE, LEGACY_RECORD_VERSION, MAX_CIPHERTEXT,
-    MAX_PLAINTEXT, RECORD_HEADER_LEN, RecordCipher, TLS10_RECORD_VERSION,
+    MAX_PLAINTEXT, RECORD_HEADER_LEN, RecordCipher, Suite, TLS10_RECORD_VERSION,
 };
 use crate::signature::{OFFERED, PublicKey, SIG_ED25519};
 use crate::x509::{TrustAnchors, parse_ipv4};
@@ -14,7 +14,6 @@ use silica_formats::ed25519;
 
 pub const TLS_VERSION_1_3: u16 = 0x0304;
 pub const TLS_VERSION_1_2: u16 = 0x0303;
-pub const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub const GROUP_X25519: u16 = 0x001d;
 
 const HS_CLIENT_HELLO: u8 = 1;
@@ -24,6 +23,7 @@ const HS_ENCRYPTED_EXTENSIONS: u8 = 8;
 const HS_CERTIFICATE: u8 = 11;
 const HS_CERTIFICATE_VERIFY: u8 = 15;
 const HS_FINISHED: u8 = 20;
+const HS_KEY_UPDATE: u8 = 24;
 
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_SUPPORTED_GROUPS: u16 = 0x000a;
@@ -46,6 +46,8 @@ const MAX_HS_MSG: usize = 65_536;
 const MAX_RX_RAW: usize = 4 * MAX_CIPHERTEXT;
 const ALERT_CLOSE_NOTIFY: u8 = 0;
 const ALERT_WARNING: u8 = 1;
+const UPDATE_NOT_REQUESTED: u8 = 0;
+const UPDATE_REQUESTED: u8 = 1;
 
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -156,6 +158,30 @@ fn wrap_handshake(msg_type: u8, body: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(msg)
 }
 
+fn send_app_data(cipher: &mut RecordCipher, owes_key_update: &mut bool, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    for chunk in data.chunks(MAX_PLAINTEXT) {
+        if core::mem::take(owes_key_update) || cipher.is_spent() {
+            cipher.encrypt(CONTENT_HANDSHAKE, &wrap_handshake(HS_KEY_UPDATE, &[UPDATE_NOT_REQUESTED])?, out)?;
+            cipher.update();
+        }
+        cipher.encrypt(CONTENT_APPLICATION_DATA, chunk, out)?;
+    }
+    Ok(())
+}
+
+fn accept_key_update(cipher: &mut RecordCipher, owes_key_update: &mut bool, body: &[u8], more: bool) -> Result<(), Error> {
+    if more {
+        return Err(Error::UnexpectedMessage);
+    }
+    match body {
+        [UPDATE_NOT_REQUESTED] => {}
+        [UPDATE_REQUESTED] => *owes_key_update = true,
+        _ => return Err(Error::DecodeError),
+    }
+    cipher.update();
+    Ok(())
+}
+
 fn encode_encrypted_chunks(cipher: &mut RecordCipher, content_type: u8, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     if data.is_empty() {
         return Ok(());
@@ -219,6 +245,7 @@ pub struct ClientConn {
     tx_out: Vec<u8>,
     negotiated_alpn: Option<Vec<u8>>,
     peer_closed: bool,
+    owes_key_update: bool,
 }
 
 impl Drop for ClientConn {
@@ -251,6 +278,7 @@ impl ClientConn {
             tx_out,
             negotiated_alpn: None,
             peer_closed: false,
+            owes_key_update: false,
         })
     }
 
@@ -266,6 +294,10 @@ impl ClientConn {
         self.peer_closed
     }
 
+    pub fn negotiated_suite(&self) -> Option<Suite> {
+        self.rx_cipher.as_ref().map(RecordCipher::suite)
+    }
+
     pub fn negotiated_alpn(&self) -> Option<&[u8]> {
         self.negotiated_alpn.as_deref()
     }
@@ -275,7 +307,7 @@ impl ClientConn {
             return Err(Error::HandshakeIncomplete);
         }
         let cipher = self.tx_cipher.as_mut().ok_or(Error::HandshakeIncomplete)?;
-        encode_encrypted_chunks(cipher, CONTENT_APPLICATION_DATA, data, &mut self.tx_out)
+        send_app_data(cipher, &mut self.owes_key_update, data, &mut self.tx_out)
     }
 
     pub fn read_app_data(&mut self) -> Vec<u8> {
@@ -376,7 +408,7 @@ impl ClientConn {
                     if !self.hs_buf.is_empty() {
                         return Err(Error::UnexpectedMessage);
                     }
-                    let server_pub = parse_server_hello(body)?;
+                    let (suite, server_pub) = parse_server_hello(body)?;
                     let mut shared = x25519::exchange(&self.ephemeral_secret, &server_pub).map_err(|_| Error::KeyExchangeFailed)?;
                     wipe(&mut self.ephemeral_secret);
 
@@ -385,10 +417,8 @@ impl ClientConn {
                     let hs = hkdf::derive_handshake_secrets(&shared, &th_ch_sh);
                     wipe(&mut shared);
 
-                    let c_hs_keys = hkdf::derive_traffic_keys(&hs.client_handshake_traffic);
-                    let s_hs_keys = hkdf::derive_traffic_keys(&hs.server_handshake_traffic);
-                    self.tx_cipher = Some(RecordCipher::new(&c_hs_keys));
-                    self.rx_cipher = Some(RecordCipher::new(&s_hs_keys));
+                    self.tx_cipher = Some(RecordCipher::new(suite, &hs.client_handshake_traffic));
+                    self.rx_cipher = Some(RecordCipher::new(suite, &hs.server_handshake_traffic));
                     self.state = ClientState::ExpectEncryptedExtensions { hs };
                 }
                 ClientState::ExpectEncryptedExtensions { hs } => {
@@ -442,18 +472,21 @@ impl ClientConn {
                     encode_encrypted_chunks(tx, CONTENT_HANDSHAKE, &client_fin_msg, &mut self.tx_out)?;
 
                     let app = hkdf::derive_app_secrets(&hs.handshake_secret, &th_ch_sf);
-                    let c_ap_keys = hkdf::derive_traffic_keys(&app.client_app_traffic);
-                    let s_ap_keys = hkdf::derive_traffic_keys(&app.server_app_traffic);
-                    self.tx_cipher = Some(RecordCipher::new(&c_ap_keys));
-                    self.rx_cipher = Some(RecordCipher::new(&s_ap_keys));
+                    let suite = tx.suite();
+                    self.tx_cipher = Some(RecordCipher::new(suite, &app.client_app_traffic));
+                    self.rx_cipher = Some(RecordCipher::new(suite, &app.server_app_traffic));
                     self.state = ClientState::Connected;
                 }
                 ClientState::Connected => {
-                    if msg_type == HS_NEW_SESSION_TICKET {
-                        self.state = ClientState::Connected;
-                    } else {
-                        return Err(Error::UnexpectedMessage);
+                    match msg_type {
+                        HS_NEW_SESSION_TICKET => {}
+                        HS_KEY_UPDATE => {
+                            let rx = self.rx_cipher.as_mut().ok_or(Error::HandshakeIncomplete)?;
+                            accept_key_update(rx, &mut self.owes_key_update, body, !self.hs_buf.is_empty())?;
+                        }
+                        _ => return Err(Error::UnexpectedMessage),
                     }
+                    self.state = ClientState::Connected;
                 }
                 ClientState::Failed => return Err(Error::ConnectionFailed),
             }
@@ -484,6 +517,7 @@ pub struct ServerConn {
     client_sni: Option<String>,
     negotiated_alpn: Option<Vec<u8>>,
     peer_closed: bool,
+    owes_key_update: bool,
 }
 
 impl Drop for ServerConn {
@@ -512,6 +546,7 @@ impl ServerConn {
             client_sni: None,
             negotiated_alpn: None,
             peer_closed: false,
+            owes_key_update: false,
         })
     }
 
@@ -531,6 +566,10 @@ impl ServerConn {
         self.client_sni.as_deref()
     }
 
+    pub fn negotiated_suite(&self) -> Option<Suite> {
+        self.rx_cipher.as_ref().map(RecordCipher::suite)
+    }
+
     pub fn negotiated_alpn(&self) -> Option<&[u8]> {
         self.negotiated_alpn.as_deref()
     }
@@ -540,7 +579,7 @@ impl ServerConn {
             return Err(Error::HandshakeIncomplete);
         }
         let cipher = self.tx_cipher.as_mut().ok_or(Error::HandshakeIncomplete)?;
-        encode_encrypted_chunks(cipher, CONTENT_APPLICATION_DATA, data, &mut self.tx_out)
+        send_app_data(cipher, &mut self.owes_key_update, data, &mut self.tx_out)
     }
 
     pub fn read_app_data(&mut self) -> Vec<u8> {
@@ -648,7 +687,7 @@ impl ServerConn {
 
                     self.transcript.update(&raw_msg);
 
-                    let sh_msg = build_server_hello(&self.server_random, &ch.session_id, &server_pub)?;
+                    let sh_msg = build_server_hello(ch.suite, &self.server_random, &ch.session_id, &server_pub)?;
                     record::encode_plaintext_record(CONTENT_HANDSHAKE, LEGACY_RECORD_VERSION, &sh_msg, &mut self.tx_out)?;
                     self.transcript.update(&sh_msg);
 
@@ -656,10 +695,8 @@ impl ServerConn {
                     let hs = hkdf::derive_handshake_secrets(&shared, &th_ch_sh);
                     wipe(&mut shared);
 
-                    let c_hs_keys = hkdf::derive_traffic_keys(&hs.client_handshake_traffic);
-                    let s_hs_keys = hkdf::derive_traffic_keys(&hs.server_handshake_traffic);
-                    let mut tx_hs = RecordCipher::new(&s_hs_keys);
-                    self.rx_cipher = Some(RecordCipher::new(&c_hs_keys));
+                    let mut tx_hs = RecordCipher::new(ch.suite, &hs.server_handshake_traffic);
+                    self.rx_cipher = Some(RecordCipher::new(ch.suite, &hs.client_handshake_traffic));
 
                     let ee_msg = build_encrypted_extensions(self.negotiated_alpn.as_deref())?;
                     self.transcript.update(&ee_msg);
@@ -687,8 +724,7 @@ impl ServerConn {
                     encode_encrypted_chunks(&mut tx_hs, CONTENT_HANDSHAKE, &flight, &mut self.tx_out)?;
 
                     let app = hkdf::derive_app_secrets(&hs.handshake_secret, &th_ch_sf);
-                    let s_ap_keys = hkdf::derive_traffic_keys(&app.server_app_traffic);
-                    self.tx_cipher = Some(RecordCipher::new(&s_ap_keys));
+                    self.tx_cipher = Some(RecordCipher::new(ch.suite, &app.server_app_traffic));
                     self.state = ServerState::ExpectClientFinished { hs, transcript_ch_sf: th_ch_sf };
                 }
                 ServerState::ExpectClientFinished { hs, transcript_ch_sf } => {
@@ -700,11 +736,18 @@ impl ServerConn {
                         return Err(Error::BadFinished);
                     }
                     let app = hkdf::derive_app_secrets(&hs.handshake_secret, &transcript_ch_sf);
-                    let c_ap_keys = hkdf::derive_traffic_keys(&app.client_app_traffic);
-                    self.rx_cipher = Some(RecordCipher::new(&c_ap_keys));
+                    let rx = self.rx_cipher.as_mut().ok_or(Error::HandshakeIncomplete)?;
+                    *rx = RecordCipher::new(rx.suite(), &app.client_app_traffic);
                     self.state = ServerState::Connected;
                 }
-                ServerState::Connected => return Err(Error::UnexpectedMessage),
+                ServerState::Connected => {
+                    if msg_type != HS_KEY_UPDATE {
+                        return Err(Error::UnexpectedMessage);
+                    }
+                    let rx = self.rx_cipher.as_mut().ok_or(Error::HandshakeIncomplete)?;
+                    accept_key_update(rx, &mut self.owes_key_update, body, !self.hs_buf.is_empty())?;
+                    self.state = ServerState::Connected;
+                }
                 ServerState::Failed => return Err(Error::ConnectionFailed),
             }
         }
@@ -717,8 +760,11 @@ fn build_client_hello(config: &ClientConfig, random: &[u8; 32], client_pub: &[u8
     push_u16(&mut body, TLS_VERSION_1_2);
     body.extend_from_slice(random);
     body.push(0);
-    push_u16(&mut body, 2);
-    push_u16(&mut body, CIPHER_CHACHA20_POLY1305_SHA256);
+    let suites = Suite::by_preference();
+    push_u16(&mut body, suites.len() as u16 * 2);
+    for suite in suites {
+        push_u16(&mut body, suite.code());
+    }
     body.push(1);
     body.push(0);
 
@@ -778,10 +824,20 @@ fn build_client_hello(config: &ClientConfig, random: &[u8; 32], client_pub: &[u8
 }
 
 struct ParsedClientHello {
+    suite: Suite,
     session_id: Vec<u8>,
     client_x25519: [u8; 32],
     sni: Option<String>,
     alpn: Vec<Vec<u8>>,
+}
+
+fn choose_suite(ours: [Suite; 2], offered: &[u8]) -> Option<Suite> {
+    let codes = || offered.as_chunks::<2>().0.iter().map(|code| u16::from_be_bytes(*code));
+    let without_aes = Suite::ChaCha20Poly1305Sha256;
+    if codes().next() == Some(without_aes.code()) {
+        return Some(without_aes);
+    }
+    ours.into_iter().find(|suite| codes().any(|code| code == suite.code()))
 }
 
 fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, Error> {
@@ -799,16 +855,7 @@ fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, Error> {
     if suites_bytes.is_empty() || suites_bytes.len() % 2 != 0 {
         return Err(Error::DecodeError);
     }
-    let mut has_chacha = false;
-    let mut sr = WireReader::new(suites_bytes);
-    while !sr.is_empty() {
-        if sr.read_u16()? == CIPHER_CHACHA20_POLY1305_SHA256 {
-            has_chacha = true;
-        }
-    }
-    if !has_chacha {
-        return Err(Error::UnsupportedAlgorithm);
-    }
+    let suite = choose_suite(Suite::by_preference(), suites_bytes).ok_or(Error::UnsupportedAlgorithm)?;
     let comp = r.read_vec_u8()?;
     if !comp.contains(&0) {
         return Err(Error::DecodeError);
@@ -909,16 +956,16 @@ fn parse_client_hello(body: &[u8]) -> Result<ParsedClientHello, Error> {
         return Err(Error::UnsupportedAlgorithm);
     }
     let client_x25519 = client_x25519.ok_or(Error::KeyExchangeFailed)?;
-    Ok(ParsedClientHello { session_id, client_x25519, sni, alpn })
+    Ok(ParsedClientHello { suite, session_id, client_x25519, sni, alpn })
 }
 
-fn build_server_hello(random: &[u8; 32], session_id: &[u8], server_pub: &[u8; 32]) -> Result<Vec<u8>, Error> {
+fn build_server_hello(suite: Suite, random: &[u8; 32], session_id: &[u8], server_pub: &[u8; 32]) -> Result<Vec<u8>, Error> {
     let mut body = Vec::with_capacity(128);
     push_u16(&mut body, TLS_VERSION_1_2);
     body.extend_from_slice(random);
     body.push(session_id.len() as u8);
     body.extend_from_slice(session_id);
-    push_u16(&mut body, CIPHER_CHACHA20_POLY1305_SHA256);
+    push_u16(&mut body, suite.code());
     body.push(0);
 
     let mut exts = Vec::with_capacity(48);
@@ -934,7 +981,7 @@ fn build_server_hello(random: &[u8; 32], session_id: &[u8], server_pub: &[u8; 32
     wrap_handshake(HS_SERVER_HELLO, &body)
 }
 
-fn parse_server_hello(body: &[u8]) -> Result<[u8; 32], Error> {
+fn parse_server_hello(body: &[u8]) -> Result<(Suite, [u8; 32]), Error> {
     let mut r = WireReader::new(body);
     let legacy_version = r.read_u16()?;
     if legacy_version != TLS_VERSION_1_2 {
@@ -951,10 +998,7 @@ fn parse_server_hello(body: &[u8]) -> Result<[u8; 32], Error> {
     if !session_id.is_empty() {
         return Err(Error::DecodeError);
     }
-    let cipher = r.read_u16()?;
-    if cipher != CIPHER_CHACHA20_POLY1305_SHA256 {
-        return Err(Error::UnsupportedAlgorithm);
-    }
+    let suite = Suite::from_code(r.read_u16()?).ok_or(Error::UnsupportedAlgorithm)?;
     let compression = r.read_u8()?;
     if compression != 0 {
         return Err(Error::DecodeError);
@@ -998,7 +1042,7 @@ fn parse_server_hello(body: &[u8]) -> Result<[u8; 32], Error> {
     if !negotiated_tls13 {
         return Err(Error::UnsupportedVersion);
     }
-    server_pub.ok_or(Error::KeyExchangeFailed)
+    Ok((suite, server_pub.ok_or(Error::KeyExchangeFailed)?))
 }
 
 fn build_encrypted_extensions(alpn: Option<&[u8]>) -> Result<Vec<u8>, Error> {
@@ -1104,6 +1148,7 @@ mod tests {
     use alloc::vec;
 
     const NOW: i64 = 1_767_225_600;
+    const CHOSEN: Suite = Suite::ChaCha20Poly1305Sha256;
 
     fn fixture(san: &[&str], not_before: &str, not_after: &str) -> (TrustAnchors, Vec<Vec<u8>>, [u8; 32]) {
         let ca_seed = [0xa1u8; 32];
@@ -1199,7 +1244,7 @@ mod tests {
         rnd[24..32].copy_from_slice(&DOWNGRADE_TLS12);
         sh_body.extend_from_slice(&rnd);
         sh_body.push(0);
-        push_u16(&mut sh_body, CIPHER_CHACHA20_POLY1305_SHA256);
+        push_u16(&mut sh_body, Suite::ChaCha20Poly1305Sha256.code());
         sh_body.push(0);
         let sh_msg = wrap_handshake(HS_SERVER_HELLO, &sh_body).unwrap();
         let mut rec = Vec::new();
@@ -1218,7 +1263,7 @@ mod tests {
         push_u16(&mut sh_body2, TLS_VERSION_1_2);
         sh_body2.extend_from_slice(&[0x77u8; 32]);
         sh_body2.push(0);
-        push_u16(&mut sh_body2, CIPHER_CHACHA20_POLY1305_SHA256);
+        push_u16(&mut sh_body2, Suite::ChaCha20Poly1305Sha256.code());
         sh_body2.push(0);
         let sh_msg2 = wrap_handshake(HS_SERVER_HELLO, &sh_body2).unwrap();
         let mut rec2 = Vec::new();
@@ -1296,7 +1341,7 @@ mod tests {
         let forged_fin = wrap_handshake(HS_FINISHED, &[0xde; 32]).unwrap();
         let mut forged_rec = Vec::new();
         if let ServerState::ExpectClientFinished { ref hs, .. } = s3.state {
-            let mut fake_tx = RecordCipher::new(&hkdf::derive_traffic_keys(&hs.client_handshake_traffic));
+            let mut fake_tx = RecordCipher::new(CHOSEN, &hs.client_handshake_traffic);
             fake_tx.encrypt(CONTENT_HANDSHAKE, &forged_fin, &mut forged_rec).unwrap();
         }
         assert_eq!(s3.feed(&forged_rec), Err(Error::BadFinished));
@@ -1310,9 +1355,7 @@ mod tests {
         let sh_end = RECORD_HEADER_LEN + sh_hdr.length;
         c4.feed(&s4_out[..sh_end]).unwrap();
         let mut s_hs_tx = match c4.state {
-            ClientState::ExpectEncryptedExtensions { ref hs } => {
-                RecordCipher::new(&hkdf::derive_traffic_keys(&hs.server_handshake_traffic))
-            }
+            ClientState::ExpectEncryptedExtensions { ref hs } => RecordCipher::new(CHOSEN, &hs.server_handshake_traffic),
             _ => panic!("expected ExpectEncryptedExtensions"),
         };
         let mut tr = c4.transcript.clone();
@@ -1333,5 +1376,114 @@ mod tests {
         plain.extend_from_slice(&bad_sf);
         encode_encrypted_chunks(&mut s_hs_tx, CONTENT_HANDSHAKE, &plain, &mut evil_flight).unwrap();
         assert_eq!(c4.feed(&evil_flight), Err(Error::BadFinished));
+    }
+
+    fn connected(suites: &[u16]) -> (ClientConn, ServerConn) {
+        let (ta, chain, leaf_seed) = fixture(&["api.silica.test"], "250101000000Z", "280101000000Z");
+        let (mut c, mut s) = make_pair("api.silica.test", NOW, ta, chain, leaf_seed);
+        let mut hello = c.take_outgoing();
+        let offered: Vec<u8> = Suite::by_preference().iter().flat_map(|s| s.code().to_be_bytes()).collect();
+        let at = hello.windows(offered.len()).position(|w| w == offered).unwrap();
+        for (bytes, code) in hello[at..].chunks_mut(2).zip(suites) {
+            bytes.copy_from_slice(&code.to_be_bytes());
+        }
+        c.transcript = Sha256::new();
+        c.transcript.update(&hello[RECORD_HEADER_LEN..]);
+        s.feed(&hello).unwrap();
+        c.feed(&s.take_outgoing()).unwrap();
+        s.feed(&c.take_outgoing()).unwrap();
+        assert!(c.is_handshake_complete() && s.is_handshake_complete());
+        assert_eq!(c.negotiated_suite(), s.negotiated_suite());
+        (c, s)
+    }
+
+    #[test]
+    fn aes_is_chosen_when_both_sides_have_it_in_hardware() {
+        let (aes, chacha) = (Suite::Aes128GcmSha256, Suite::ChaCha20Poly1305Sha256);
+        let (with, without) = ([aes, chacha], [chacha, aes]);
+        let listed = [0x13, 0x02, 0x13, 0x03, 0x13, 0x01];
+        assert_eq!(choose_suite(with, &listed), Some(aes));
+        assert_eq!(choose_suite(without, &listed), Some(chacha));
+        assert_eq!(choose_suite(with, &listed[2..]), Some(chacha));
+        assert_eq!(choose_suite(without, &listed[4..]), Some(aes));
+        assert_eq!(choose_suite(with, &listed[..2]), None);
+    }
+    #[test]
+    fn both_suites_carry_a_connection() {
+        let (aes, chacha) = (Suite::Aes128GcmSha256, Suite::ChaCha20Poly1305Sha256);
+        for (offered, taken) in [([0x1301, 0x1302], aes), ([0x1302, 0x1301], aes), ([0x1303, 0x1301], chacha), ([0x1302, 0x1303], chacha)] {
+            let (mut c, mut s) = connected(&offered);
+            assert_eq!(c.negotiated_suite(), Some(taken));
+            let text = vec![0x5a; 40_000];
+            c.write_app_data(&text).unwrap();
+            s.feed(&c.take_outgoing()).unwrap();
+            assert_eq!(s.read_app_data(), text);
+            s.write_app_data(&text).unwrap();
+            c.feed(&s.take_outgoing()).unwrap();
+            assert_eq!(c.read_app_data(), text);
+        }
+    }
+
+    #[test]
+    fn a_key_is_replaced_before_it_is_worn_out_and_when_the_peer_asks() {
+        for suite in [0x1301, 0x1303] {
+            let (mut c, mut s) = connected(&[suite, 0x1302]);
+            s.tx_cipher.as_mut().unwrap().spend();
+            s.rx_cipher.as_mut().unwrap().spend();
+            c.rx_cipher.as_mut().unwrap().spend();
+            c.tx_cipher.as_mut().unwrap().spend();
+            for round in 0..3u8 {
+                c.write_app_data(&[round; 20_000]).unwrap();
+                s.feed(&c.take_outgoing()).unwrap();
+                assert_eq!(s.read_app_data(), [round; 20_000]);
+                s.write_app_data(&[round; 20_000]).unwrap();
+                c.feed(&s.take_outgoing()).unwrap();
+                assert_eq!(c.read_app_data(), [round; 20_000]);
+            }
+            assert!(c.tx_cipher.as_ref().unwrap().seq() < 10 && s.tx_cipher.as_ref().unwrap().seq() < 10);
+
+            let ask = wrap_handshake(HS_KEY_UPDATE, &[UPDATE_REQUESTED]).unwrap();
+            let mut wire = Vec::new();
+            for _ in 0..3 {
+                let tx = s.tx_cipher.as_mut().unwrap();
+                tx.encrypt(CONTENT_HANDSHAKE, &ask, &mut wire).unwrap();
+                tx.update();
+            }
+            c.feed(&wire).unwrap();
+            assert!(c.take_outgoing().is_empty());
+            c.write_app_data(b"after").unwrap();
+            assert_eq!(c.tx_cipher.as_ref().unwrap().seq(), 1);
+            s.feed(&c.take_outgoing()).unwrap();
+            assert_eq!(s.read_app_data(), b"after");
+            s.write_app_data(b"and back").unwrap();
+            c.feed(&s.take_outgoing()).unwrap();
+            assert_eq!(c.read_app_data(), b"and back");
+        }
+    }
+
+    #[test]
+    fn attack_key_updates_that_are_not_one_are_refused() {
+        let one = wrap_handshake(HS_KEY_UPDATE, &[UPDATE_NOT_REQUESTED]).unwrap();
+        let two = [one.clone(), one.clone()].concat();
+        let split = [one.clone(), one[..2].to_vec()].concat();
+        let unknown = wrap_handshake(HS_KEY_UPDATE, &[2]).unwrap();
+        let long = wrap_handshake(HS_KEY_UPDATE, &[0, 0]).unwrap();
+        for (wire, error) in
+            [(two, Error::UnexpectedMessage), (split, Error::UnexpectedMessage), (unknown, Error::DecodeError), (long, Error::DecodeError)]
+        {
+            let (mut c, mut s) = connected(&[0x1301, 0x1302]);
+            let mut record = Vec::new();
+            s.tx_cipher.as_mut().unwrap().encrypt(CONTENT_HANDSHAKE, &wire, &mut record).unwrap();
+            assert_eq!(c.feed(&record), Err(error));
+            let mut record = Vec::new();
+            c.tx_cipher.as_mut().unwrap().encrypt(CONTENT_HANDSHAKE, &wire, &mut record).unwrap();
+            assert_eq!(s.feed(&record), Err(error));
+        }
+        let (ta, chain, leaf_seed) = fixture(&["api.silica.test"], "250101000000Z", "280101000000Z");
+        let (mut c, mut s) = make_pair("api.silica.test", NOW, ta, chain, leaf_seed);
+        s.feed(&c.take_outgoing()).unwrap();
+        let mut early = Vec::new();
+        record::encode_plaintext_record(CONTENT_HANDSHAKE, LEGACY_RECORD_VERSION, &one, &mut early).unwrap();
+        assert_eq!(c.feed(&early), Err(Error::UnexpectedMessage));
     }
 }
