@@ -50,6 +50,7 @@ fn dir_at(cap: Cap) -> Dir {
 }
 
 const SECOND: u64 = 1_000_000_000;
+const DATE: u64 = 1_234_567_890_123_456_789;
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const ALL: u32 = 0x1f;
@@ -264,6 +265,13 @@ fn files(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     if s.size != 5 + text.len() as u64 {
         return Err(format!("a file of {} bytes says it has {}", 5 + text.len(), s.size));
     }
+    f.set_modified(DATE).map_err(|e| format!("set_modified: {e:?}"))?;
+    t.set_modified(DATE).map_err(|e| format!("set_modified of a directory: {e:?}"))?;
+    let dated = f.stat().map_err(|e| format!("stat: {e:?}"))?.stat;
+    let of_dir = t.stat().map_err(|e| format!("stat: {e:?}"))?.stat;
+    if (dated.modified_ns, dated.size, of_dir.modified_ns) != (DATE, s.size, DATE) {
+        return Err(format!("dated {DATE}, a file says {} and its directory {}", dated.modified_ns, of_dir.modified_ns));
+    }
     expect("creating a name twice", t.create_file("small"), DirError::AlreadyExists)?;
     expect("opening a name that is not there", t.open_file("absent", READ), DirError::NotFound)?;
     expect("opening a file as a directory", t.open_dir("small", ALL), DirError::NotADirectory)?;
@@ -385,6 +393,8 @@ fn attacks(root: &mut Dir, mover: &Mover) -> Result<(), String> {
     f.read(0, 4).map_err(|e| format!("read with read: {e:?}"))?;
     denied("write to a file opened through read", f.write(0, b"x"))?;
     denied("truncate of a file opened through read", f.truncate(0))?;
+    denied("dating a file opened through read", f.set_modified(1))?;
+    denied("dating a directory opened through read", sub.set_modified(1))?;
     let frame = lend(mover.memory.frame(), Rights::READ)?;
     denied("write_frame to a file opened through read", f.write_frame(0, frame, 0, 8))?;
     let mut wider = as_file(f.restrict(READ | WRITE).map_err(|e| format!("restrict: {e:?}"))?.file);

@@ -131,6 +131,9 @@ pub trait Volume {
     fn truncate(&mut self, _id: u64, _size: u64, _now: u64) -> Result<(), Error> {
         Err(Error::ReadOnly)
     }
+    fn set_modified(&mut self, _id: u64, _modified_ns: u64) -> Result<(), Error> {
+        Err(Error::ReadOnly)
+    }
     fn sync(&mut self) -> Result<(), Error> {
         Ok(())
     }

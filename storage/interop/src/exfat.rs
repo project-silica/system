@@ -923,6 +923,17 @@ impl<M: Media> Volume for Exfat<M> {
         self.resize_write(id, Some(size), size, &[], now)
     }
 
+    fn set_modified(&mut self, id: u64, modified_ns: u64) -> Result<(), Error> {
+        self.changing()?;
+        let parent = self.objects.at(id)?.0;
+        let parent = self.dirs.get(&parent).ok_or(Error::NotFound)?.chain;
+        let f = self.entry(id)?;
+        if f.attributes & ATTR_READ_ONLY != 0 {
+            return Err(Error::ReadOnly);
+        }
+        self.update(parent, &f, modified_ns)
+    }
+
     fn sync(&mut self) -> Result<(), Error> {
         if self.read_only || !self.dirty {
             return Ok(());

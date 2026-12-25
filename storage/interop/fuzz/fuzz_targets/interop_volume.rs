@@ -136,6 +136,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             2 => {
                 if let Some((_, id, _, _)) = pick(op[1], &seen) {
                     let _ = v.truncate(id, u64::from(op[2]) * 613, 0);
+                    let _ = v.set_modified(id, u64::from(op[3]) << 56);
                 }
             }
             3 => {

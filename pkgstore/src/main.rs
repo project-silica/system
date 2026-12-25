@@ -719,6 +719,10 @@ impl Store {
 }
 
 impl dir::Server<Handle> for Store {
+    fn set_modified(&mut self, _modified_ns: u64) -> Result<dir::SetModifiedReply, DirError> {
+        Err(DirError::ReadOnly)
+    }
+
     fn stat(&mut self) -> Result<dir::StatReply, DirError> {
         let (_, node) = self.at.ok_or(DirError::NotFound)?;
         let id = OWN >> 1 | u64::from(node.first) << 16 | u64::from(node.depth);
@@ -865,6 +869,10 @@ impl file::Server<Handle> for Store {
     }
 
     fn write_frame(&mut self, _offset: u64, _frame: Handle, _frame_offset: u32, _len: u32) -> Result<file::WriteFrameReply, FileError> {
+        Err(FileError::ReadOnly)
+    }
+
+    fn set_modified(&mut self, _modified_ns: u64) -> Result<file::SetModifiedReply, FileError> {
         Err(FileError::ReadOnly)
     }
 
