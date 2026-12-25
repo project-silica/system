@@ -4,12 +4,14 @@
 //! tree. A block is handed out whole when it has the size asked for, or
 //! split first: the kernel carves an Untyped's children upward from its
 //! start, so two children of half its size made one after the other are
-//! its two halves, and splitting is two `Retype`s. A block given back
-//! (emptied by the caller's `CapRevoke`) merges with its buddy when that
-//! is free too: both are deleted, which leaves their parent with no
-//! children, and the kernel makes a childless Untyped whole again. So
-//! memory freed at one size serves any other, and nothing is lost to
-//! fragmentation that the tree can mend.
+//! its two halves, and splitting is two `Retype`s. Two halves both given
+//! back (each emptied by the caller's `CapRevoke`) are merged by deleting
+//! them, which leaves their parent with no children, and the kernel makes a
+//! childless Untyped whole again. That is done when no free block is large
+//! enough for a request ([`Blocks::merge`]): the next one of the same size
+//! has the block as it is, without two deletions and a split. So memory
+//! freed at one size serves any other, and nothing is lost to fragmentation
+//! that the tree can mend.
 //!
 //! The tree's nodes are records in a table, a record per block that exists
 //! (handed out, free, or split). The first [`FIRST`] are part of the
@@ -267,10 +269,24 @@ impl Blocks {
     }
 
     /// An empty block of `2^bits` bytes: a free one of that size, or the
-    /// smallest larger free one split down to it. Its slot.
+    /// smallest larger free one split down to it, after merging what is free
+    /// if there is none. Its slot.
     pub(crate) fn alloc(&mut self, ops: &mut impl Ops, bits: u8) -> Result<u64, Error> {
+        let made = self.make(ops, bits);
+        if made.is_ok() || !self.merge(ops) {
+            return made;
+        }
+        let made = self.make(ops, bits);
+        if made.is_err() {
+            self.merge(ops); // what a split given up left
+        }
+        made
+    }
+
+    fn make(&mut self, ops: &mut impl Ops, bits: u8) -> Result<u64, Error> {
         let from = self.smallest(bits).ok_or(Error::NoMemory)?;
-        if self.room() < 2 * usize::from(self.get(from).bits - bits) + SPARE {
+        let records = 2 * usize::from(self.get(from).bits - bits) + SPARE;
+        if self.room() < records && (!self.merge(ops) || self.room() < records) {
             self.grow(ops);
         }
         self.take(ops, bits)
@@ -283,7 +299,7 @@ impl Blocks {
         let bits = (len * size_of::<Record>()).trailing_zeros() as u8;
         let Ok(block) = self.take(ops, bits) else { return };
         let Some(table) = ops.table(block, bits) else {
-            self.free(ops, block);
+            self.free(block);
             return;
         };
         let (old, len) = (self.len(), table.records.len());
@@ -300,7 +316,7 @@ impl Blocks {
         }
         if let Some(last) = self.grown.replace(table) {
             let block = ops.drop_table(last);
-            self.free(ops, block);
+            self.free(block);
         }
     }
 
@@ -318,7 +334,7 @@ impl Blocks {
             let (a, b) = match halves {
                 Ok(h) => h,
                 Err(e) => {
-                    self.give(ops, i);
+                    self.list(i);
                     return Err(e);
                 }
             };
@@ -346,35 +362,44 @@ impl Blocks {
         })
     }
 
-    /// Block `i`, empty and not listed, is free: merged with its buddy, and
-    /// theirs upward, as far as each buddy is also free.
-    fn give(&mut self, ops: &mut impl Ops, mut i: u32) {
-        loop {
-            let Record { slot, up, buddy, .. } = self.get(i);
-            if up == NONE || self.get(buddy).state != FREE {
-                self.list(i);
-                return;
+    /// Merge free blocks whose buddy is free too, and what that makes, from
+    /// the smallest up. Whether there were any.
+    fn merge(&mut self, ops: &mut impl Ops) -> bool {
+        let mut any = false;
+        for size in 0..self.lists.len() {
+            let mut i = self.lists[size];
+            while i != NONE {
+                let Record { slot, up, buddy, mut next, .. } = self.get(i);
+                if up != NONE && self.get(buddy).state == FREE {
+                    if next == buddy {
+                        next = self.get(buddy).next;
+                    }
+                    let other = self.get(buddy).slot;
+                    for half in [i, buddy] {
+                        self.unlist(half, USED);
+                        self.forget(half);
+                    }
+                    ops.delete(u64::from(slot));
+                    ops.delete(u64::from(other));
+                    self.list(up);
+                    any = true;
+                }
+                i = next;
             }
-            self.unlist(buddy, USED);
-            ops.delete(u64::from(slot));
-            ops.delete(u64::from(self.get(buddy).slot));
-            self.forget(i);
-            self.forget(buddy);
-            i = up;
         }
+        any
     }
 
-    /// The block in `slot`, emptied by the caller, is free again, merged
-    /// with its buddy and theirs as far as they are free. False when the
-    /// slot is no block this tree handed out.
-    pub(crate) fn free(&mut self, ops: &mut impl Ops, slot: u64) -> bool {
+    /// The block in `slot`, emptied by the caller, is free again. False when
+    /// the slot is no block this tree handed out.
+    pub(crate) fn free(&mut self, slot: u64) -> bool {
         let Ok(slot) = u32::try_from(slot) else { return false };
         let bucket = slot & (self.len() - 1) as u32;
         let mut i = self.get(bucket).bucket;
         while i != NONE {
             let r = self.get(i);
             if r.slot == slot && r.state == USED {
-                self.give(ops, i);
+                self.list(i);
                 return true;
             }
             i = r.chain;

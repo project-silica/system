@@ -190,14 +190,12 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     };
     // Options are the environment: std reads its threads' stack size there.
     let options = format!("dirs=work:0,ro:1{net_opts} mode={name} arg=phase1-arg RUST_MIN_STACK=262144");
-    let sched_extra: Vec<Cap> = (1..silica_rt::thread::sched_count()).filter_map(silica_rt::thread::sched_cap).collect();
     let prog = Program {
         mem_bits: 24,
         grants: &grants,
         options: options.as_bytes(),
         aspace_bits: 17,
         log: log.map(|(ring, wake)| (ring.cap(), wake.cap())),
-        sched_extra: &sched_extra,
         ..Program::new(&image, id)
     };
     let mut child = spawn(parent, &prog).map_err(|e| format!("hosted-{name} did not start: {e:?}"))?;

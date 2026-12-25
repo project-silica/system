@@ -1572,9 +1572,8 @@ impl SessionService {
         } else {
             Vec::new()
         };
-        // Mint an isolated per-app fair `SchedContext` from `slots::SCHED[GRANT]`
-        // (with extra per-CPU slots retained as fallback if `GRANT` is absent).
-        let sched_extra: Vec<Cap> = (1..silica_rt::thread::sched_count()).filter_map(silica_rt::thread::sched_cap).collect();
+        // Each application has a fair `SchedContext` of its own, minted from
+        // `slots::SCHED[GRANT]`.
         let mut plan = launch_memory_plan(manifest.memory_bits, has_ui, elf_bytes_for_plan, &displays, mem::available());
         let prep_ref = self.prepared_apps.get(&bundle_id).map(|(p, _, _)| p);
         let raw_slice: &[u8] = fallback_image.as_deref().unwrap_or(&[]);
@@ -1587,7 +1586,6 @@ impl SessionService {
                 grants: &child_grants,
                 events: Some(events.cap()),
                 sched: Some(silica_rt::slots::SCHED),
-                sched_extra: &sched_extra,
                 mint_sched: true,
                 args,
                 options: options.as_bytes(),

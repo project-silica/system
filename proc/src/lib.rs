@@ -12,7 +12,7 @@
 #![no_std]
 #![deny(unsafe_code)]
 
-use libsys::{self as sys, Cap, Error, ObjectType, Rights};
+use libsys::{self as sys, Cap, Error, ObjectType, Rights, sched_bits};
 use silica_formats::elf::{EM_NATIVE, Elf, ElfError, PF_W, PF_X, Segment};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{free_slot, release_slot};
@@ -786,7 +786,7 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     // TCP pool inside a 16 MiB budget). Other services keep `budget()` so they
     // consume smaller pieces first and preserve large contiguous blocks in the
     // parent; fragmented parents still fall back to `budget()` transparently.
-    let blocks = objects_bits(prog).and_then(|ob| {
+    let blocks = objects_bits(p, prog).and_then(|ob| {
         if prog.contiguous {
             match mem::alloc(mem_bits) {
                 Ok(root) => return Ok((mem_bits, (root, Vec::new()))),
@@ -845,7 +845,7 @@ const PIECE_MIN_BITS: u8 = 16;
 /// budget is the child's own memory. Before, the objects had half of every
 /// budget, which a 32 MiB program's tables and stack left almost all unused,
 /// and that half had to be one free block.
-fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
+fn objects_bits(p: &Parent, prog: &Program) -> Result<u8, SpawnError> {
     let size = |ty: ObjectType, bits: u8| ty.storage_bits(bits.into()).map(|b| 1u64 << b).map_err(SpawnError::Kernel);
     let mut image: u64 = match prog.prepared {
         Some(prep) => prep.writable.iter().map(|w| 1u64 << w.bits).sum(),
@@ -861,7 +861,7 @@ fn objects_bits(prog: &Program) -> Result<u8, SpawnError> {
     let need = size(ObjectType::AddressSpace, prog.aspace_bits)?
         + size(ObjectType::CapSpace, prog.space_bits)?
         + size(ObjectType::Thread, 0)?
-        + if prog.mint_sched { size(ObjectType::SchedContext, 0)? } else { 0 }
+        + if prog.mint_sched { size(ObjectType::SchedContext, sched_bits(p.cpus as usize))? } else { 0 }
         + (1 << prog.stack_bits)
         + (1 << 12)
         + (1 << sys::IPC_BUFFER_BITS)
@@ -1216,7 +1216,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     let thread_bits = storage(ObjectType::Thread, 0)?;
     let mut after_objs = carve(carve(carve(mark.get(), 12), thread_bits), sys::IPC_BUFFER_BITS);
     if prog.mint_sched {
-        after_objs = carve(after_objs, storage(ObjectType::SchedContext, 0)?);
+        after_objs = carve(after_objs, storage(ObjectType::SchedContext, sched_bits(p.cpus as usize))?);
     }
     let mut rest = leftover(after_objs, c.objects_bits);
     let more = sources.max(1) - 1;
@@ -1312,7 +1312,7 @@ fn build(p: &Parent, c: &Child, [tmp, own, own2]: [Cap; 3], image: &[u8], prog: 
     let parent_sched = prog.sched.unwrap_or(p.sched);
     let sched_rights = if prog.sched_grant { Rights(Rights::READ.0 | Rights::GRANT.0) } else { Rights::READ };
     let mut minted_child_sched = false;
-    if prog.mint_sched && sys::retype(c.objects, ObjectType::SchedContext, 0, p.space, own.0, 1).is_ok() {
+    if prog.mint_sched && sys::retype(c.objects, ObjectType::SchedContext, sched_bits(p.cpus as usize), p.space, own.0, 1).is_ok() {
         if sys::sched_fair_mask(own, libsys::SCHED_DEFAULT_WEIGHT, 0, parent_sched).is_ok() {
             // Duplicate (sibling under `c.objects`, not child of `own`) so
             // deleting our working slot `own` below does not revoke the child's

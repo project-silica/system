@@ -11,6 +11,7 @@ provides = "silica.audio.Mixer"
 needs = ["silica.device.Manager:audio+list"]
 memory = 22
 start = "desktop"
+deadline = "1000/5000"
 restart = "always"
 ends = true
 
