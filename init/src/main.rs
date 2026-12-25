@@ -1439,6 +1439,10 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
         }
         _ => false,
     };
+    #[cfg(feature = "harness")]
+    let idle = |s: &Service| matches!(s.start, Start::Check(name) if !checks.contains(&name.as_bytes()));
+    #[cfg(not(feature = "harness"))]
+    let idle = |_: &Service| false;
     let running = services
         .iter()
         .map(|s| Running {
@@ -1452,7 +1456,7 @@ extern "C" fn silica_main(info: &'static RootInfo, s0: u64, s1: u64, s2: u64, s3
             hash: None,
             last_crash: None,
             actual_memory: 0,
-            files: s.files.iter().map(|f| file_frame(root.archive, s.name, f)).collect(),
+            files: s.files.iter().map(|f| if idle(s) { None } else { file_frame(root.archive, s.name, f) }).collect(),
             key: if !s.key {
                 None
             } else if has_secret {
