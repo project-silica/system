@@ -108,16 +108,38 @@ impl Root {
     }
 }
 
-pub fn archive_of(entries: &[(&str, &[u8])]) -> Result<mem::Memory, &'static str> {
+fn frames_of(len: usize) -> impl Iterator<Item = u8> {
+    let bytes = len.max(1).next_multiple_of(1 << 12);
+    (12..usize::BITS as u8).rev().filter(move |bits| bytes & 1 << bits != 0)
+}
+
+pub fn archive_of(entries: &[(&str, &[u8])]) -> Result<Vec<mem::Object>, &'static str> {
     use silica_formats::ramdisk as f;
     let len = f::archive_len(entries).ok_or("these entries make no archive")?;
-    let bits = (len.next_power_of_two().trailing_zeros() as u8).max(12);
-    let m = mem::Memory::new(bits).map_err(|_| "no memory for an archive")?;
+    let frames: Result<Vec<_>, _> = frames_of(len).map(|bits| mem::Object::new(ObjectType::Frame, bits)).collect();
+    let frames = frames.map_err(|_| "no memory for an archive")?;
+    let (at, whole) = mem::map_in_a_row(frames.iter().map(|f| f.cap()), Rights(Rights::READ.0 | Rights::WRITE.0))
+        .map_err(|_| "cannot map the memory for an archive")?;
     #[allow(unsafe_code)]
-    let out = unsafe { core::slice::from_raw_parts_mut(m.addr() as *mut u8, len) };
-    let len = f::write(entries, out, f::crc32c_update).ok_or("these entries make no archive")?;
-    f::check(&out[..len], f::crc32c_update).map_err(|_| "the archive made does not pass its format's check")?;
-    Ok(m)
+    let out = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len) };
+    let made = match f::write(entries, out, f::crc32c_update) {
+        Some(len) => f::check(&out[..len], f::crc32c_update).map_err(|_| "the archive made does not pass its format's check"),
+        None => Err("these entries make no archive"),
+    };
+    #[allow(unsafe_code)]
+    unsafe {
+        if sys::unmap_range(Cap(SLOT_ASPACE), at, whole).is_ok() {
+            mem::unreserve(at, whole);
+        }
+    }
+    made.map(|()| frames)
+}
+
+#[test]
+fn an_archive_takes_the_pages_it_fills() {
+    for (len, frames) in [(0, &[12][..]), (4096, &[12]), (4097, &[13]), ((2 << 20) + 36764, &[21, 15, 12])] {
+        assert_eq!(frames_of(len).collect::<Vec<_>>(), frames, "{len}");
+    }
 }
 
 pub fn finish(ok: bool) -> ! {

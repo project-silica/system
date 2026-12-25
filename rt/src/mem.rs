@@ -424,6 +424,33 @@ fn map_somewhere(bits: u8, map: impl Fn(usize) -> Result<(), Error>) -> Result<u
     Ok(at)
 }
 
+pub fn map_in_a_row(frames: impl Iterator<Item = Cap> + Clone, rights: sys::Rights) -> Result<(usize, usize), Error> {
+    let size = |frame: Cap| match sys::inspect_slot(slots::SPACE, frame.0) {
+        Ok(Some(s)) if s.ty == ObjectType::Frame => Ok(1usize << s.bits),
+        Ok(_) => Err(Error::BadCap),
+        Err(e) => Err(e),
+    };
+    let whole = frames.clone().map(size).sum::<Result<usize, Error>>()?;
+    let at = reserve(whole, 1 << sys::LARGE_BITS).ok_or(Error::NoMemory)?;
+    let mut end = at;
+    for frame in frames {
+        let mapped = growing(|| sys::map(slots::ASPACE, frame, end, rights)).and_then(|()| size(frame));
+        match mapped {
+            Ok(size) => end += size,
+            Err(e) => {
+                #[allow(unsafe_code)]
+                unsafe {
+                    if end == at || sys::unmap_range(slots::ASPACE, at, end - at).is_ok() {
+                        unreserve(at, whole);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok((at, whole))
+}
+
 #[derive(Debug)]
 pub struct Memory {
     frame: Option<Object>,

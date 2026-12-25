@@ -113,7 +113,7 @@ struct Watchdog {
 
 struct Manager {
     root: Root,
-    drivers: Option<silica_rt::mem::Memory>,
+    drivers: Vec<Object>,
     info: &'static RootInfo,
     services: Vec<Service>,
     endpoints: Vec<Option<Object>>,
@@ -291,12 +291,12 @@ impl Manager {
             grants.push(if has_ports { Grant::lend(self.root.ports, Rights::ALL) } else { Grant::none() });
             grants.push(self.dog.note.as_ref().map_or(Grant::none(), |n| Grant::badged(n.cap(), Rights::WRITE, 1)));
             grants.push(Grant::lend(sys::Cap(libsys::root::SLOT_SCHED), Rights::WRITE));
-            grants.push(self.drivers.as_ref().map_or(Grant::none(), |d| Grant::lend(d.frame(), Rights::READ)));
+            grants.extend(self.drivers.iter().map(|d| Grant::lend(d.cap(), Rights::READ)));
             let untyped = &info.untyped[..info.untyped_count as usize];
             let device = untyped.iter().enumerate().filter(|(_, d)| d.kind == KIND_DEVICE || d.kind == KIND_FIRMWARE);
             let before = grants.len();
             grants.extend(device.map(|(n, _)| Grant::give(sys::Cap(SLOT_FIRST_UNTYPED + n as u64))));
-            args[0] = self.drivers.is_some() as u64;
+            args[0] = self.drivers.len() as u64;
             args[1] = (grants.len() - before) as u64;
         }
         if s.seed {
@@ -1876,8 +1876,8 @@ fn service_key(secret: &[u8; 32], name: &str) -> silica_rt::mem::Memory {
     m
 }
 
-fn drivers_archive(archive: &'static [u8]) -> Option<silica_rt::mem::Memory> {
-    let list = ramdisk::find(archive, "drivers")?;
+fn drivers_archive(archive: &'static [u8]) -> Vec<Object> {
+    let Some(list) = ramdisk::find(archive, "drivers") else { return Vec::new() };
     let mut entries: Vec<(&str, &[u8])> = Vec::new();
     entries.push(("drivers", list));
     let text = core::str::from_utf8(list).unwrap_or("");
@@ -1890,13 +1890,10 @@ fn drivers_archive(archive: &'static [u8]) -> Option<silica_rt::mem::Memory> {
             entries.push((program, image));
         }
     }
-    match root::archive_of(&entries) {
-        Ok(m) => Some(m),
-        Err(why) => {
-            println!("ERROR: init: the device manager's drivers cannot be copied for it: {why}");
-            None
-        }
-    }
+    root::archive_of(&entries).unwrap_or_else(|why| {
+        println!("ERROR: init: the device manager's drivers cannot be copied for it: {why}");
+        Vec::new()
+    })
 }
 
 fn file_frame(archive: &'static [u8], service: &str, name: &str) -> Option<silica_rt::mem::Memory> {
