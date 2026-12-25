@@ -12,7 +12,8 @@ Silica's userspace runtime, core services, modular drivers, storage/networking s
 - `wasi`: the WASI 0.2 host, a program that runs one module (`wasi:filesystem`, `io`, `clocks`, `random`, `cli`, canonical ABI). Every handle is something it holds: a descriptor is a directory capability its parent granted (`dirs=<name>:<grant>[:r]`) or one opened through it; paths never leave it; a revoked grant fails as `access`; a forged handle traps. Exit status 0, 1 (failed), 2 (not runnable), 3 (trapped).
 - `protocols`: compiled `silica.*` IDL bindings, capability scope/badge bitmasks, wire pagination helpers.
 - `queue`: zero-copy `silica_queue` shared-memory submission/completion ring client & provider.
-- `crypto`: audited `no_std` ChaCha20-Poly1305, X25519, BLAKE2s, SHA-256/HMAC, and Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`).
+- `crypto`: `no_std` ChaCha20-Poly1305, X25519, BLAKE2s, SHA-256/HMAC, Noise IK (`Noise_IK_25519_ChaChaPoly_BLAKE2s`), and the ECDSA (P-256, P-384) and RSA (2048 to 4096 bits) signatures of web certificates, which it verifies and never makes.
+- `tls`: TLS 1.3 and X.509. A chain is taken from a root in the list it was given, for a server, by Ed25519, ECDSA or RSA; a root that cannot be read is skipped and counted, and an issuer with name constraints is not used. `tls/vectors` are [Project Wycheproof](https://github.com/C2SP/wycheproof)'s, at commit `cb2308fa39a7451e03405ef4796d62dc9924d82d`, under the Apache License in that directory.
 - `inet`: zero-alloc Ethernet/ARP/IPv4/ICMP/UDP/DHCP/SNTP/TCP wire parsers, TCP state machine, and `net.config` settings parser (`inet/fuzz/`).
 - `audio` (`silica-audio`): `silica.audio.Device` shared PCM ring geometry & validation helpers.
 - `input` (`silica-input`): `silica.input.Device` v3 tagged 8-byte keyboard/pointer/tablet event codec.

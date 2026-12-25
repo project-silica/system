@@ -1,10 +1,11 @@
 use crate::Error;
+use crate::signature::{PublicKey, Scheme};
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_formats::ed25519;
 
 const TAG_BOOLEAN: u8 = 0x01;
-const TAG_INTEGER: u8 = 0x02;
+pub(crate) const TAG_INTEGER: u8 = 0x02;
 const TAG_BIT_STRING: u8 = 0x03;
 const TAG_OCTET_STRING: u8 = 0x04;
 const TAG_OID: u8 = 0x06;
@@ -20,16 +21,23 @@ const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 const OID_SAN: &[u8] = &[0x55, 0x1d, 0x11];
 const OID_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
+const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+const OID_NAME_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x1e];
+const OID_ANY_USE: &[u8] = &[0x55, 0x1d, 0x25, 0];
+const OID_SERVER_AUTH: &[u8] = &[0x2b, 6, 1, 5, 5, 7, 3, 1];
+const DIGITAL_SIGNATURE: u8 = 0x80;
+const CERTIFICATE_SIGN: u8 = 0x04;
 
 const MAX_CHAIN_LEN: usize = 8;
 
-struct DerReader<'a> {
+pub(crate) struct DerReader<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
 impl<'a> DerReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
 
@@ -37,7 +45,7 @@ impl<'a> DerReader<'a> {
         self.pos >= self.data.len()
     }
 
-    fn peek_tag(&self) -> Option<u8> {
+    pub(crate) fn peek_tag(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
     }
 
@@ -92,12 +100,12 @@ impl<'a> DerReader<'a> {
         Ok((raw, val))
     }
 
-    fn read_sequence(&mut self) -> Result<(&'a [u8], DerReader<'a>), Error> {
+    pub(crate) fn read_sequence(&mut self) -> Result<(&'a [u8], DerReader<'a>), Error> {
         let (raw, val) = self.expect_tag(TAG_SEQUENCE)?;
         Ok((raw, DerReader::new(val)))
     }
 
-    fn read_oid(&mut self) -> Result<&'a [u8], Error> {
+    pub(crate) fn read_oid(&mut self) -> Result<&'a [u8], Error> {
         let (_, val) = self.expect_tag(TAG_OID)?;
         if val.is_empty() {
             return Err(Error::InvalidCertificate);
@@ -105,7 +113,7 @@ impl<'a> DerReader<'a> {
         Ok(val)
     }
 
-    fn read_bit_string_bytes(&mut self) -> Result<&'a [u8], Error> {
+    pub(crate) fn read_bit_string_bytes(&mut self) -> Result<&'a [u8], Error> {
         let (_, val) = self.expect_tag(TAG_BIT_STRING)?;
         if val.is_empty() || val[0] != 0 {
             return Err(Error::InvalidCertificate);
@@ -113,7 +121,7 @@ impl<'a> DerReader<'a> {
         Ok(&val[1..])
     }
 
-    fn read_small_nonneg_int(&mut self) -> Result<u32, Error> {
+    pub(crate) fn read_small_nonneg_int(&mut self) -> Result<u32, Error> {
         let (_, val) = self.expect_tag(TAG_INTEGER)?;
         if val.is_empty() || val.len() > 5 {
             return Err(Error::InvalidCertificate);
@@ -131,7 +139,20 @@ impl<'a> DerReader<'a> {
         u32::try_from(out).map_err(|_| Error::InvalidCertificate)
     }
 
-    fn finish(self) -> Result<(), Error> {
+    pub(crate) fn rest(self) -> &'a [u8] {
+        &self.data[self.pos..]
+    }
+
+    pub(crate) fn read_positive(&mut self) -> Result<&'a [u8], Error> {
+        let (_, val) = self.expect_tag(TAG_INTEGER)?;
+        match val {
+            [0, rest @ ..] if rest.first().is_some_and(|b| b & 0x80 != 0) => Ok(rest),
+            [1..0x80, ..] => Ok(val),
+            _ => Err(Error::InvalidCertificate),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Result<(), Error> {
         if self.is_empty() { Ok(()) } else { Err(Error::InvalidCertificate) }
     }
 }
@@ -148,8 +169,12 @@ pub struct Certificate {
     pub not_after: i64,
     pub is_ca: bool,
     pub path_len: Option<u32>,
-    pub public_key: [u8; ed25519::PUBLIC_KEY],
-    pub signature: [u8; ed25519::SIGNATURE],
+    pub signs_handshakes: bool,
+    pub signs_certificates: bool,
+    pub for_servers: bool,
+    pub public_key: PublicKey,
+    pub scheme: Scheme,
+    pub signature: Vec<u8>,
 }
 
 impl Certificate {
@@ -159,15 +184,9 @@ impl Certificate {
         outer.finish()?;
 
         let (tbs_raw, mut tbs) = cert.read_sequence()?;
-        let outer_alg = parse_ed25519_alg_id(&mut cert)?;
-        let sig_bytes = cert.read_bit_string_bytes()?;
+        let (outer_alg, scheme) = Scheme::read(&mut cert)?;
+        let signature = cert.read_bit_string_bytes()?.to_vec();
         cert.finish()?;
-
-        if sig_bytes.len() != ed25519::SIGNATURE {
-            return Err(Error::InvalidCertificate);
-        }
-        let mut signature = [0u8; ed25519::SIGNATURE];
-        signature.copy_from_slice(sig_bytes);
 
         let mut version = 0u32;
         if tbs.peek_tag() == Some(0xa0) {
@@ -185,7 +204,7 @@ impl Certificate {
             return Err(Error::InvalidCertificate);
         }
 
-        let tbs_alg = parse_ed25519_alg_id(&mut tbs)?;
+        let (tbs_alg, _) = Scheme::read(&mut tbs)?;
         if tbs_alg != outer_alg {
             return Err(Error::InvalidCertificate);
         }
@@ -205,15 +224,7 @@ impl Certificate {
         let mut common_names = Vec::new();
         validate_name(&mut subject_seq, Some(&mut common_names))?;
 
-        let (_, mut spki) = tbs.read_sequence()?;
-        parse_ed25519_alg_id(&mut spki)?;
-        let pk_bytes = spki.read_bit_string_bytes()?;
-        spki.finish()?;
-        if pk_bytes.len() != ed25519::PUBLIC_KEY {
-            return Err(Error::InvalidCertificate);
-        }
-        let mut public_key = [0u8; ed25519::PUBLIC_KEY];
-        public_key.copy_from_slice(pk_bytes);
+        let public_key = PublicKey::read(&mut tbs)?;
 
         if tbs.peek_tag() == Some(0x81) {
             let _ = tbs.expect_tag(0x81)?;
@@ -226,6 +237,7 @@ impl Certificate {
         let mut san_ips = Vec::new();
         let mut is_ca = false;
         let mut path_len = None;
+        let (mut signs_handshakes, mut signs_certificates, mut for_servers) = (true, true, true);
         if tbs.peek_tag() == Some(0xa3) {
             if version < 2 {
                 return Err(Error::InvalidCertificate);
@@ -254,12 +266,16 @@ impl Certificate {
                     let (ca, plen) = parse_basic_constraints(ext_val)?;
                     is_ca = ca;
                     path_len = plen;
+                } else if oid == OID_KEY_USAGE {
+                    let first = parse_key_usage(ext_val)?;
+                    signs_handshakes &= first & DIGITAL_SIGNATURE != 0;
+                    signs_certificates &= first & CERTIFICATE_SIGN != 0;
+                } else if oid == OID_EXT_KEY_USAGE {
+                    for_servers = parse_extended_key_usage(ext_val)?;
+                } else if oid == OID_NAME_CONSTRAINTS {
+                    signs_certificates = false;
                 } else if critical {
-                    const OID_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
-                    const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
-                    if oid != OID_KEY_USAGE && oid != OID_EXT_KEY_USAGE {
-                        return Err(Error::InvalidCertificate);
-                    }
+                    return Err(Error::InvalidCertificate);
                 }
             }
         }
@@ -276,7 +292,11 @@ impl Certificate {
             not_after,
             is_ca,
             path_len,
+            signs_handshakes,
+            signs_certificates,
+            for_servers,
             public_key,
+            scheme,
             signature,
         })
     }
@@ -286,16 +306,13 @@ impl Certificate {
     }
 
     pub fn verify_issued_by(&self, issuer: &Certificate) -> Result<(), Error> {
-        if !issuer.is_ca {
+        if !issuer.is_ca || !issuer.signs_certificates || !issuer.for_servers {
             return Err(Error::UntrustedCertificate);
         }
         if self.issuer_der != issuer.subject_der {
             return Err(Error::UntrustedCertificate);
         }
-        if !ed25519::verify(&issuer.public_key, &[&self.tbs_der], &self.signature) {
-            return Err(Error::BadSignature);
-        }
-        Ok(())
+        issuer.public_key.verify(self.scheme, &[&self.tbs_der], &self.signature)
     }
 
     pub fn matches_hostname(&self, host: &str) -> bool {
@@ -310,6 +327,12 @@ impl Certificate {
         }
         self.common_names.iter().any(|cn| dns_pattern_matches(cn, host))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    pub added: usize,
+    pub skipped: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -345,8 +368,8 @@ impl TrustAnchors {
         Ok(ta)
     }
 
-    pub fn add_pem(&mut self, pem: &[u8]) -> Result<usize, Error> {
-        let mut count = 0usize;
+    pub fn add_pem(&mut self, pem: &[u8]) -> Result<Loaded, Error> {
+        let mut loaded = Loaded { added: 0, skipped: 0 };
         let begin = b"-----BEGIN CERTIFICATE-----";
         let end = b"-----END CERTIFICATE-----";
         let mut rest = pem;
@@ -355,20 +378,21 @@ impl TrustAnchors {
             let end_idx = find_subslice(rest, end).ok_or(Error::InvalidCertificate)?;
             let b64_block = &rest[..end_idx];
             rest = &rest[end_idx + end.len()..];
-            let der = decode_base64(b64_block)?;
-            self.add_der(&der)?;
-            count += 1;
+            match decode_base64(b64_block).and_then(|der| self.add_der(&der)) {
+                Ok(()) => loaded.added += 1,
+                Err(_) => loaded.skipped += 1,
+            }
         }
-        if count == 0 {
+        if loaded.added == 0 {
             return Err(Error::InvalidCertificate);
         }
-        Ok(count)
+        Ok(loaded)
     }
 
-    pub fn from_pem(pem: &[u8]) -> Result<Self, Error> {
+    pub fn from_pem(pem: &[u8]) -> Result<(Self, Loaded), Error> {
         let mut ta = Self::new();
-        ta.add_pem(pem)?;
-        Ok(ta)
+        let loaded = ta.add_pem(pem)?;
+        Ok((ta, loaded))
     }
 
     pub fn verify_chain(&self, chain_der: &[Vec<u8>], server_name: &str, now_secs: i64) -> Result<Certificate, Error> {
@@ -390,6 +414,9 @@ impl TrustAnchors {
         }
         if !leaf.is_valid_at(now_secs) {
             return Err(Error::CertificateExpired);
+        }
+        if !leaf.for_servers || !leaf.signs_handshakes {
+            return Err(Error::UntrustedCertificate);
         }
 
         for depth in 0..chain.len() {
@@ -425,14 +452,25 @@ impl TrustAnchors {
     }
 }
 
-fn parse_ed25519_alg_id<'a>(r: &mut DerReader<'a>) -> Result<&'a [u8], Error> {
-    let (_, mut seq) = r.read_sequence()?;
-    let oid = seq.read_oid()?;
-    seq.finish()?;
-    if oid != OID_ED25519 {
-        return Err(Error::UnsupportedAlgorithm);
+fn parse_key_usage(ext_val: &[u8]) -> Result<u8, Error> {
+    let mut r = DerReader::new(ext_val);
+    let (_, bits) = r.expect_tag(TAG_BIT_STRING)?;
+    r.finish()?;
+    match bits {
+        [0..=7, first, ..] => Ok(*first),
+        _ => Err(Error::InvalidCertificate),
     }
-    Ok(oid)
+}
+
+fn parse_extended_key_usage(ext_val: &[u8]) -> Result<bool, Error> {
+    let mut r = DerReader::new(ext_val);
+    let (_, mut uses) = r.read_sequence()?;
+    r.finish()?;
+    let mut for_servers = false;
+    while !uses.is_empty() {
+        for_servers |= matches!(uses.read_oid()?, OID_ANY_USE | OID_SERVER_AUTH);
+    }
+    Ok(for_servers)
 }
 
 fn validate_name(seq: &mut DerReader<'_>, mut cns: Option<&mut Vec<String>>) -> Result<(), Error> {
@@ -865,11 +903,12 @@ mod tests {
             make_ca_and_leaf(&ca_seed, &leaf_seed, &["api.silica.test", "*.sub.silica.test"], "250101000000Z", "280101000000Z");
 
         let pem = encode_pem(&ca_der);
-        let ta = TrustAnchors::from_pem(&pem).unwrap();
+        let (ta, loaded) = TrustAnchors::from_pem(&pem).unwrap();
+        assert_eq!(loaded, Loaded { added: 1, skipped: 0 });
         assert_eq!(ta.len(), 1);
 
         let verified = ta.verify_chain(from_ref(&leaf_der), "api.silica.test", TEST_NOW).unwrap();
-        assert_eq!(verified.public_key, ed25519::sign::public_key(&leaf_seed));
+        assert_eq!(verified.public_key, PublicKey::Ed25519(ed25519::sign::public_key(&leaf_seed)));
         assert!(ta.verify_chain(from_ref(&leaf_der), "API.SILICA.TEST", TEST_NOW).is_ok());
         assert!(ta.verify_chain(from_ref(&leaf_der), "foo.sub.silica.test", TEST_NOW).is_ok());
         assert!(ta.verify_chain(from_ref(&leaf_der), "127.0.0.1", TEST_NOW).is_ok());
@@ -919,5 +958,68 @@ mod tests {
         assert_eq!(Certificate::from_der(&[0x30, 0x80, 0x00, 0x00]), Err(Error::InvalidCertificate));
         assert_eq!(Certificate::from_der(&[0x30, 0x81, 0x05, 0, 0, 0, 0, 0]), Err(Error::InvalidCertificate));
         assert_eq!(Certificate::from_der(&[0x30, 0x84, 0xff, 0xff, 0xff, 0xff]), Err(Error::InvalidCertificate));
+    }
+
+    const ROOTS: &str = include_str!("../chains/roots.pem");
+    const WEB: &str = "web.silica.test";
+
+    fn chain(pem: &str) -> Vec<Vec<u8>> {
+        let blocks = pem.split("-----BEGIN CERTIFICATE-----").skip(1);
+        blocks.map(|b| decode_base64(b.split("-----END").next().unwrap().as_bytes()).unwrap()).collect()
+    }
+
+    fn presented(pem: &str) -> Result<Certificate, Error> {
+        TrustAnchors::from_pem(ROOTS.as_bytes()).unwrap().0.verify_chain(&chain(pem), WEB, TEST_NOW)
+    }
+
+    #[test]
+    fn chains_of_the_webs_algorithms_are_accepted() {
+        for pem in [
+            include_str!("../chains/rsa.pem"),
+            include_str!("../chains/ecdsa.pem"),
+            include_str!("../chains/mixed.pem"),
+            include_str!("../chains/with_root.pem"),
+            include_str!("../chains/ed25519.pem"),
+        ] {
+            presented(pem).unwrap();
+        }
+    }
+
+    #[test]
+    fn attack_a_certificate_for_another_use_is_refused() {
+        for (name, pem) in [
+            ("ed25519_client_only", include_str!("../chains/ed25519_client_only.pem")),
+            ("ed25519_no_signing_issuer", include_str!("../chains/ed25519_no_signing_issuer.pem")),
+            ("client_only", include_str!("../chains/client_only.pem")),
+            ("no_signing_leaf", include_str!("../chains/no_signing_leaf.pem")),
+            ("no_signing_issuer", include_str!("../chains/no_signing_issuer.pem")),
+            ("mail_issuer", include_str!("../chains/mail_issuer.pem")),
+            ("constrained", include_str!("../chains/constrained.pem")),
+            ("too_deep", include_str!("../chains/too_deep.pem")),
+        ] {
+            assert_eq!(presented(pem).map(|_| ()), Err(Error::UntrustedCertificate), "{name}");
+        }
+    }
+
+    #[test]
+    fn attack_every_changed_byte_of_a_chain_is_noticed() {
+        let trusted = TrustAnchors::from_pem(ROOTS.as_bytes()).unwrap().0;
+        for pem in [include_str!("../chains/ecdsa.pem"), include_str!("../chains/rsa.pem")] {
+            let good = chain(pem);
+            for at in 0..good[0].len() {
+                let mut bad = good.clone();
+                bad[0][at] ^= 1;
+                assert!(trusted.verify_chain(&bad, WEB, TEST_NOW).is_err(), "byte {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_read_costs_only_itself() {
+        let bad = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+        let (ta, loaded) = TrustAnchors::from_pem(format!("{bad}{ROOTS}{bad}").as_bytes()).unwrap();
+        assert_eq!((ta.len(), loaded), (3, Loaded { added: 3, skipped: 2 }));
+        assert!(TrustAnchors::from_pem(bad.as_bytes()).is_err());
+        assert_eq!(TrustAnchors::new().verify_chain(&chain(ROOTS), WEB, TEST_NOW), Err(Error::UntrustedCertificate));
     }
 }
