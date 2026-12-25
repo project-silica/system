@@ -1763,16 +1763,10 @@ fn spawn_bench(root: &Root) {
     for n in 0..SPAWNS + WARMUP {
         let id = 100;
         let start = clock.now();
-        let child = match spawn(
+        let child = match silica_proc::spawn_prepared(
             parent,
-            &Program {
-                args: [0, 1, 0, 0, 0, 0, 0, 0],
-                space_bits: 8,
-                aspace_bits: 15,
-                stack_bits: 14,
-                prepared: Some(&prepared),
-                ..Program::new(image, id)
-            },
+            &prepared,
+            &Program { args: [0, 1, 0, 0, 0, 0, 0, 0], space_bits: 8, aspace_bits: 15, stack_bits: 14, ..Program::new(image, id) },
         ) {
             Ok(c) => c,
             Err(e) => fail!("cannot start hello: {e:?}"),

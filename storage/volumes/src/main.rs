@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use silica_block::partitions;
 use silica_fs_serve::{MOUNT_LABEL, Who};
 use silica_idl_rt::{Array, CallError, Caller};
-use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Prepared, Program, spawn};
+use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Prepared, Program, spawn_prepared};
 use silica_protocols::device::manager;
 use silica_protocols::fs::volumes::{self, Error, Format, State};
 use silica_protocols::scope;
@@ -88,15 +88,8 @@ impl Service {
             Grant::lend(endpoint.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0)),
             Grant::badged(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), OPENER | id),
         ];
-        let program = Program {
-            mem_bits: MEM_BITS,
-            grants: &grants,
-            prepared: Some(&self.image),
-            more: true,
-            stack_bits: 17,
-            ..Program::new(&[], id)
-        };
-        let child = spawn(&self.parent, &program).map_err(|e| {
+        let program = Program { mem_bits: MEM_BITS, grants: &grants, more: true, stack_bits: 17, ..Program::new(&[], id) };
+        let child = spawn_prepared(&self.parent, &self.image, &program).map_err(|e| {
             let (what, n) = name(device, whole);
             println!("volumes: {what} {n:#x}: its volume's process could not be started: {e:?}");
             Error::NoRoom

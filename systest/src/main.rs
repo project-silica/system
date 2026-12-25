@@ -5,7 +5,7 @@ use libsys::root::RootInfo;
 use libsys::{self as sys, Cap, Error, MsgInfo, ObjectType, Rights, Wait};
 use silica_formats::ramdisk;
 use silica_proc::root::{self, Root, finish};
-use silica_proc::{Child, FAULT_BADGE, Grant, Prepared, Program, report, spawn};
+use silica_proc::{Child, FAULT_BADGE, Grant, Prepared, Program, report, spawn, spawn_prepared};
 use silica_rt::alloc::vec::Vec;
 use silica_rt::ipc::{free_slot, release_slot};
 use silica_rt::mem::{self, Object};
@@ -470,8 +470,8 @@ impl Tests {
         self.next_id += 1;
         let id = self.next_id;
         let args = [BLOCKS, 16, 16, 1 << 16, 0, 0, 0, 0];
-        let prog = Program { args, sched: Some(sched), prepared: Some(&shared), ..Program::new(&[], id) };
-        let child = spawn(&self.root.parent, &prog).map_err(|e| {
+        let prog = Program { args, sched: Some(sched), ..Program::new(&[], id) };
+        let child = spawn_prepared(&self.root.parent, &shared, &prog).map_err(|e| {
             println!("systest:   spawn failed: {e:?} ({} bytes free)", mem::available());
             "a large program was not started"
         })?;

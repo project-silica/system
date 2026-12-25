@@ -28,7 +28,7 @@ use silica_pkg::app::{
     SLOT_CAMERA, SLOT_CERTS, SLOT_COMPOSITOR, SLOT_DEVICES, SLOT_DNS, SLOT_DOWNLOADS, SLOT_FIRST_DIR, SLOT_FONTS, SLOT_GPU, SLOT_HOME,
     SLOT_LOADER, SLOT_NOTIFY, SLOT_PICKER, SLOT_POWER, SLOT_PRESSURE, SLOT_SESSION, SLOT_SLOTS, SLOT_SYSTEM, SLOT_TCP, SLOT_VOLUMES,
 };
-use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Prepared, Program, Restarts, spawn};
+use silica_proc::{Child, FAULT_BADGE, Grant, Parent, Prepared, Program, Restarts, spawn_linked};
 use silica_protocols::app::activation as app_act;
 use silica_protocols::audio::mixer as audio_mixer;
 use silica_protocols::camera::device as camera_dev;
@@ -1512,11 +1512,9 @@ impl SessionService {
                 mint_sched: true,
                 args,
                 options: options.as_bytes(),
-                prepared: prep_ref,
-                interp: interp_image.as_deref(),
                 ..Program::new(raw_slice, child_id)
             };
-            match spawn(&self.parent, &prog) {
+            match spawn_linked(&self.parent, prep_ref, interp_image.as_deref(), &prog) {
                 Ok(c) => break Ok(c),
                 Err(silica_proc::SpawnError::Kernel(sys::Error::NoMemory)) if plan.mem_bits > MIN_MEMORY_BITS => {
                     plan = LaunchMemoryPlan::for_bits(plan.mem_bits.saturating_sub(1).max(MIN_MEMORY_BITS));
