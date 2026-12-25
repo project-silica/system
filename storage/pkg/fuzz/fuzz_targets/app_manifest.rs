@@ -1,7 +1,3 @@
-//! Arbitrary bytes as an application manifest (`silica-app.toml`): must never
-//! panic, must enforce every security invariant (memory bounds, path hygiene,
-//! capability allowlist, reserved IDs), and any accepted manifest must
-//! round-trip identically through `to_toml()`.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

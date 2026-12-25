@@ -1,155 +1,62 @@
-//! Declarative third-party application manifest (`silica-app.toml`).
-//!
-//! Every third-party GUI or background application packaged in `pkgstore`
-//! carries a `silica-app.toml` file at the bundle root declaring its identity,
-//! entry binary, bounded memory budget, and least-privilege capability list.
-//!
-//! Manifests are untrusted input parsed inside `sessiond` and host tooling
-//! before any binary is loaded or capability is minted:
-//! - Hard size ceiling: [`MAX_MANIFEST_BYTES`] (4 KiB).
-//! - Memory budget strictly bounded to `20..=25` bits (1 MiB..=32 MiB; default
-//!   `24` = 16 MiB) so an untrusted manifest can never request unbounded RAM.
-//! - Capabilities drawn exclusively from an explicit safe allowlist ([`AppCap`]);
-//!   privileged or unknown capabilities (such as `machine`, `system:power`,
-//!   `device:block`, or `root`) are refused with [`AppManifestError::ForbiddenCap`].
-//! - Zero `unsafe`, `#![no_std]` + `alloc`, total parser with zero panics on
-//!   arbitrary bytes.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-/// Canonical filename of an application manifest inside a `pkgstore` bundle.
 pub const MANIFEST_FILE: &str = "silica-app.toml";
-/// Hard byte ceiling for a `silica-app.toml` file (4 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 4096;
-/// Maximum number of capabilities one application manifest may declare.
 pub const MAX_CAPS: usize = 16;
-/// Minimum allowed `memory_bits` (`2^20` = 1 MiB).
 pub const MIN_MEMORY_BITS: u8 = 20;
-/// Maximum allowed `memory_bits` (`2^36` = 64 GiB; dynamically clamped to available host RAM by `sessiond`).
 pub const MAX_MEMORY_BITS: u8 = 36;
-/// Default `memory_bits` when omitted (`2^24` = 16 MiB).
 pub const DEFAULT_MEMORY_BITS: u8 = 24;
-/// Maximum length of `id` in bytes.
 pub const MAX_ID_LEN: usize = silica_protocols::ui::MAX_APP_ID_LEN;
-/// Maximum length of `name` in bytes.
 pub const MAX_NAME_LEN: usize = 48;
-/// Maximum length of `version` in bytes.
 pub const MAX_VERSION_LEN: usize = 16;
-/// Maximum length of `bin` relative path in bytes.
 pub const MAX_BIN_LEN: usize = 256;
-/// Maximum length of a sandboxed directory grant name (`dir:<name>:r|rw`).
 pub const MAX_DIR_NAME_LEN: usize = 32;
 
-/// Maximum length of `description` in bytes.
 pub const MAX_DESCRIPTION_LEN: usize = 160;
-/// Maximum number of `categories` entries.
 pub const MAX_CATEGORIES: usize = 8;
-/// Maximum number of `handles` MIME patterns.
 pub const MAX_HANDLES: usize = 16;
-/// Maximum number of authorized signed library bundles (`libs`) one manifest may declare.
 pub const MAX_LIBS: usize = 16;
 
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `ui`
-/// (`silica.ui.Compositor`, app-badged identity grant).
 pub const SLOT_COMPOSITOR: u64 = 0;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `session:observe`,
-/// `session:launch`, or `session:control` (`silica.session.Manager`).
 pub const SLOT_SESSION: u64 = 1;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `audio:play`
-/// or `audio:control` (`silica.audio.Mixer`).
 pub const SLOT_AUDIO: u64 = 2;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `net:dns`
-/// (`silica.net.Dns:lookup`).
 pub const SLOT_DNS: u64 = 3;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `net:tcp`
-/// (`silica.net.Tcp:connect`) or `net:observe` / `net:control` (`silica.net.Tcp`).
 pub const SLOT_TCP: u64 = 4;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `bundle:ro`
-/// (read-only `silica.fs.Directory` rooted at this app's immutable `pkgstore` bundle).
 pub const SLOT_BUNDLE: u64 = 5;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `home:r` / `home:rw`
-/// (`silica.fs.Directory` rooted strictly at `/home/<user>`).
 pub const SLOT_HOME: u64 = 6;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `volumes`
-/// (`silica.fs.Volumes`, removable/external drives).
 pub const SLOT_VOLUMES: u64 = 7;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `device:list`
-/// (`silica.device.Manager:list`).
 pub const SLOT_DEVICES: u64 = 8;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `system:observe`
-/// (`silica.system.Manager:observe`).
 pub const SLOT_SYSTEM: u64 = 9;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `slots:read`
-/// (`silica.system.Slots:read`).
 pub const SLOT_SLOTS: u64 = 10;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `notify`
-/// (`silica.ui.Notifications:notify`).
 pub const SLOT_NOTIFY: u64 = 11;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `picker`
-/// (`silica.session.Picker:open+save`).
 pub const SLOT_PICKER: u64 = 12;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for single-instance
-/// `silica.app.Activation` receiver endpoint minted by `sessiond`.
 pub const SLOT_ACTIVATION: u64 = 13;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for capability-scoped
-/// dynamic library loading (`silica.pkg.Loader:load`, scoped strictly to signed
-/// library bundles authorized for this app).
 pub const SLOT_LOADER: u64 = 14;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `fonts:ro`
-/// (read-only `silica.fs.Directory` rooted at the signed OS `silica-fonts` bundle).
 pub const SLOT_FONTS: u64 = 15;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `certs:ro`
-/// (read-only `silica.fs.Directory` rooted at the signed OS `silica-certs` WebPKI CA bundle).
 pub const SLOT_CERTS: u64 = 16;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `audio:capture`
-/// (`silica.audio.Mixer:capture`, isolated microphone capture capability).
 pub const SLOT_AUDIO_CAPTURE: u64 = 17;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `camera:capture`
-/// (`silica.camera.Device`, isolated camera capture capability).
 pub const SLOT_CAMERA: u64 = 18;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `gpu:render`
-/// (`silica.gpu.Device`, isolated hardware 3D/compute GPU capability).
 pub const SLOT_GPU: u64 = 19;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `downloads:rw`
-/// (`silica.fs.Directory` rooted strictly at `/home/<user>/Downloads`).
 pub const SLOT_DOWNLOADS: u64 = 20;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `system:pressure`
-/// (`silica.system.Pressure`, memory pressure telemetry & revocable leases).
 pub const SLOT_PRESSURE: u64 = 21;
-/// Canonical grant slot offset (`slots::FIRST_GRANT + n`) for `power:observe`
-/// or `power:wakelock` (`silica.power.Manager`).
 pub const SLOT_POWER: u64 = 22;
-/// Canonical first grant slot offset (`slots::FIRST_GRANT + n`) for per-app
-/// sandboxed `dir:<name>:r|rw` (`silica.fs.Directory`) grants, in declaration order.
 pub const SLOT_FIRST_DIR: u64 = 23;
 
-/// Why a `silica-app.toml` manifest was rejected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppManifestError {
-    /// Input exceeds [`MAX_MANIFEST_BYTES`].
     TooLarge,
-    /// Input is not valid UTF-8.
     InvalidUtf8,
-    /// Malformed TOML syntax, unsupported section, unknown key, or duplicate key.
     Syntax,
-    /// A required field (`id`, `name`, `bin`, or `version`) is missing.
     MissingField(&'static str),
-    /// `id` is empty, too long, starts/ends with `-`, or contains invalid characters.
     InvalidId,
-    /// `name` is empty, too long, or contains non-printable ASCII.
     InvalidName,
-    /// `bin` is empty, too long, absolute, contains `..`/`.`, or fails `silica_fs::valid_name`.
     InvalidBin,
-    /// `version` is empty, too long, or contains non-graphic ASCII.
     InvalidVersion,
-    /// `memory_bits` is not an integer within `20..=25`.
     MemoryOutOfRange,
-    /// Capability is not in the explicit safe allowlist (or uses an invalid `dir:` name/mode).
     ForbiddenCap(String),
-    /// More than [`MAX_CAPS`] capabilities or duplicate capability declaration.
     TooManyCaps,
 }
 
@@ -171,84 +78,42 @@ impl fmt::Display for AppManifestError {
     }
 }
 
-/// One allowlisted capability an application manifest may request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppCap {
-    /// `ui` -> `silica.ui.Compositor:surface`.
     Ui,
-    /// `session:observe` -> `silica.session.Manager:observe`.
     SessionObserve,
-    /// `audio:play` -> `silica.audio.Mixer:play`.
     AudioPlay,
-    /// `audio:capture` -> `silica.audio.Mixer:capture` (microphone capture).
     AudioCapture,
-    /// `camera:capture` -> `silica.camera.Device` (USB/hardware camera video capture).
     Camera,
-    /// `gpu:render` -> `silica.gpu.Device` (hardware 3D/compute GPU rendering).
     GpuRender,
-    /// `dir:<name>:r` or `dir:<name>:rw` -> sandboxed `silica.fs.Directory`
-    /// rooted at `/apps/<id>/<name>` on the user data volume (never ambient root).
-    Dir {
-        /// Subdirectory name under `/apps/<id>/` (`[a-z0-9_-]`, 1..=32 bytes).
-        name: String,
-        /// `true` for `:rw` (read+write+create+delete), `false` for `:r` (read-only).
-        write: bool,
-    },
-    /// `net:dns` -> `silica.net.Dns:lookup` (granted only when `sessiond` holds DNS).
+    Dir { name: String, write: bool },
     NetDns,
-    /// `net:tcp` -> `silica.net.Tcp:connect` (outbound TCP client connections only; never `listen`).
     NetTcp,
-    /// `net:udp` -> `silica.net.Tcp:udp` (holder-paid dual-stack UDP datagram rings).
     NetUdp,
-    /// `net:loopback-listen` -> `silica.net.Tcp:loopback-listen` (bind strictly `127.0.0.1` / `::1`).
     NetLoopbackListen,
-    /// `bundle:ro` -> read-only `silica.fs.Directory` rooted at this app's own immutable `pkgstore` bundle.
     BundleRo,
-    /// `home:r` or `home:rw` -> user's home directory `/home/<user>` (system bundle policy only).
     Home { write: bool },
-    /// `volumes` -> `silica.fs.Volumes` for external/removable drives (system bundle policy only).
     Volumes,
-    /// `device:list` -> `silica.device.Manager:list` (system bundle policy only).
     DeviceList,
-    /// `audio:control` -> `silica.audio.Mixer:control` (system bundle policy only).
     AudioControl,
-    /// `net:observe` -> `silica.net.Tcp:observe` (system bundle policy only).
     NetObserve,
-    /// `system:observe` -> `silica.system.Manager:observe` (system bundle policy only).
     SystemObserve,
-    /// `slots:read` -> `silica.system.Slots:read` (system bundle policy only).
     SlotsRead,
-    /// `session:control` -> `silica.session.Manager:observe+control` (system bundle policy only).
     SessionControl,
-    /// `session:launch` -> `silica.session.Manager:launch` (open documents / launch apps without session control).
     SessionLaunch,
-    /// `notify` -> `silica.ui.Notifications:notify`.
     Notify,
-    /// `picker` -> `silica.session.Picker:open+save` (trusted powerbox file picker).
     Picker,
-    /// `screencast` -> `silica.session.Picker:screencast` (trusted user-consented screen/window share).
     Screencast,
-    /// `net:control` -> `silica.net.Tcp:observe+control` (system bundle policy only; Settings network config).
     NetControl,
-    /// `fonts:ro` -> read-only `silica.fs.Directory` rooted at the signed OS `silica-fonts` bundle.
     Fonts,
-    /// `certs:ro` -> read-only `silica.fs.Directory` rooted at the signed OS `silica-certs` bundle.
     Certs,
-    /// `downloads:rw` -> read-write `silica.fs.Directory` rooted strictly at `/home/<user>/Downloads`
-    /// (available to third-party browsers and download managers, visible & revocable in Capability Shield).
     Downloads,
-    /// `system:pressure` -> `silica.system.Pressure:observe+lease` (memory pressure + revocable leases).
     Pressure,
-    /// `power:observe` -> `silica.power.Manager:observe` (battery/AC/thermal status).
     PowerObserve,
-    /// `power:wakelock` -> `silica.power.Manager:observe+wakelock` (`CapNotice`-bound wake-locks).
     PowerWakelock,
 }
 
 impl AppCap {
-    /// Whether this capability requires a cryptographically verified system bundle
-    /// (`pkgstore.trust(id) == true`). Third-party manifests requesting any system
-    /// capability are refused with [`AppManifestError::ForbiddenCap`].
     pub const fn is_system(&self) -> bool {
         matches!(
             self,
@@ -264,16 +129,10 @@ impl AppCap {
         )
     }
 
-    /// Parse a capability string against the third-party safe allowlist.
-    ///
-    /// Privileged, system-only, or unknown names are refused with
-    /// [`AppManifestError::ForbiddenCap`].
     pub fn parse(spec: &str) -> Result<Self, AppManifestError> {
         Self::parse_with_policy(spec, false)
     }
 
-    /// Parse a capability string, permitting system-policy capabilities ONLY when
-    /// `allow_system` is `true` (bundle cryptographically verified under `system.keys`).
     pub fn parse_with_policy(spec: &str, allow_system: bool) -> Result<Self, AppManifestError> {
         let parsed = match spec {
             "ui" => Ok(Self::Ui),
@@ -329,7 +188,6 @@ impl AppCap {
         Ok(parsed)
     }
 
-    /// Format this capability back to its canonical `silica-app.toml` string.
     pub fn as_manifest_str(&self) -> String {
         match self {
             Self::Ui => String::from("ui"),
@@ -373,8 +231,6 @@ impl AppCap {
         }
     }
 
-    /// Human-readable label shown in the Capability Shield and `list_grants`,
-    /// derived strictly from the capability and its rights.
     pub fn scope_label(&self) -> String {
         match self {
             Self::Ui => String::from("Window"),
@@ -413,7 +269,6 @@ impl AppCap {
         }
     }
 
-    /// Whether two capabilities occupy the same slot or represent the same logical grant.
     fn conflicts_with(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Dir { name: a, .. }, Self::Dir { name: b, .. }) => a == b,
@@ -428,57 +283,36 @@ impl AppCap {
     }
 }
 
-/// Validated declarative application manifest parsed from `silica-app.toml` (v2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppManifest {
-    /// Canonical lowercase application identifier (`[a-z0-9-]`, 1..=32 chars).
     pub id: String,
-    /// Human-readable display title (printable ASCII, 1..=48 chars).
     pub name: String,
-    /// Relative path to the ELF executable inside the bundle.
     pub bin: String,
-    /// Application version string (ASCII graphic, 1..=16 chars).
     pub version: String,
-    /// Bounded memory budget exponent (`20..=30`, default `24` = 16 MiB).
     pub memory_bits: u8,
-    /// Explicit allowlisted capability grants requested by the application.
     pub caps: Vec<AppCap>,
-    /// Optional signed shared-library bundle IDs authorized for `silica.pkg.Loader`.
     pub libs: Vec<String>,
-    /// Optional relative path to a PNG icon asset inside the bundle (v2).
     pub icon: Option<String>,
-    /// Optional plain-language description shown in Command Prism & About (v2).
     pub description: String,
-    /// Optional categories (e.g. `["Utilities", "Productivity"]`) (v2).
     pub categories: Vec<String>,
-    /// MIME types or wildcards handled by this app (`text/plain`, `text/*`, `inode/directory`) (v2).
     pub handles: Vec<String>,
-    /// Whether re-launching activates the existing instance via `silica.app.Activation` (default `true`) (v2).
     pub single_instance: bool,
-    /// Optional default floating window `(width, height)` in logical pixels (v2).
     pub default_size: Option<(u32, u32)>,
 }
 
 impl AppManifest {
-    /// Parse and strictly validate a third-party `silica-app.toml` manifest from UTF-8 text.
-    ///
-    /// Refuses all system-policy capabilities.
     pub fn parse(input: &str) -> Result<Self, AppManifestError> {
         Self::parse_with_policy(input, false)
     }
 
-    /// Parse and validate a third-party `silica-app.toml` manifest from untrusted raw bytes.
     pub fn parse_bytes(bytes: &[u8]) -> Result<Self, AppManifestError> {
         Self::parse_bytes_with_policy(bytes, false)
     }
 
-    /// Parse and validate a `silica-app.toml` manifest from a cryptographically verified
-    /// system bundle (`pkgstore.trust(id) == true`), permitting system capabilities.
     pub fn parse_system_bytes(bytes: &[u8]) -> Result<Self, AppManifestError> {
         Self::parse_bytes_with_policy(bytes, true)
     }
 
-    /// Parse and validate a `silica-app.toml` manifest from raw bytes under `allow_system`.
     pub fn parse_bytes_with_policy(bytes: &[u8], allow_system: bool) -> Result<Self, AppManifestError> {
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(AppManifestError::TooLarge);
@@ -487,7 +321,6 @@ impl AppManifest {
         Self::parse_with_policy(text, allow_system)
     }
 
-    /// Parse and validate a `silica-app.toml` manifest under `allow_system`.
     pub fn parse_with_policy(input: &str, allow_system: bool) -> Result<Self, AppManifestError> {
         if input.len() > MAX_MANIFEST_BYTES {
             return Err(AppManifestError::TooLarge);
@@ -606,7 +439,6 @@ impl AppManifest {
                         return Err(AppManifestError::Syntax);
                     }
                     let mut combined = String::from(val);
-                    // Support multi-line TOML string arrays (`caps = [\n  "ui",\n]`).
                     while !array_has_closing_bracket(&combined)? {
                         if idx >= lines.len() {
                             return Err(AppManifestError::Syntax);
@@ -740,7 +572,6 @@ impl AppManifest {
         })
     }
 
-    /// Whether this application's `handles` list matches `mime` (exact or `prefix/*` wildcard).
     pub fn handles_mime(&self, mime: &str) -> bool {
         self.handles.iter().any(|pat| {
             if pat == "*" || pat == "*/*" || pat == mime {
@@ -753,10 +584,6 @@ impl AppManifest {
         })
     }
 
-    /// Serialize this manifest into canonical `silica-app.toml` text.
-    ///
-    /// For any validated [`AppManifest`], `AppManifest::parse(&m.to_toml())`
-    /// round-trips to an identical manifest.
     pub fn to_toml(&self) -> String {
         let mut out = String::new();
         out.push_str("[app]\n");
@@ -826,13 +653,10 @@ impl AppManifest {
         out
     }
 
-    /// Whether this manifest declares `cap`.
     pub fn has_cap(&self, cap: &AppCap) -> bool {
         self.caps.iter().any(|c| c == cap)
     }
 
-    /// Iterator over declared per-app sandboxed directory capabilities `(name, write)`
-    /// in declaration order (matching `SLOT_FIRST_DIR + index`).
     pub fn dir_caps(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
         self.caps.iter().filter_map(|c| match c {
             AppCap::Dir { name, write } => Some((name.as_str(), *write)),
@@ -840,8 +664,6 @@ impl AppManifest {
         })
     }
 
-    /// Canonical grant slot offset (`slots::FIRST_GRANT + offset`) for `cap`
-    /// if declared in this manifest.
     pub fn grant_slot(&self, cap: &AppCap) -> Option<u64> {
         match cap {
             AppCap::Ui => self.has_cap(&AppCap::Ui).then_some(SLOT_COMPOSITOR),
@@ -928,7 +750,6 @@ fn validate_bin(bin: &str) -> Result<(), AppManifestError> {
         if silica_fs::valid_name(comp).is_err() {
             return Err(AppManifestError::InvalidBin);
         }
-        // Reject whitespace or control characters in bundle binary paths.
         if !comp.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(AppManifestError::InvalidBin);
         }
@@ -957,7 +778,6 @@ fn parse_memory_bits(val: &str) -> Result<u8, AppManifestError> {
     Ok(bits)
 }
 
-/// Strip `# ...` comments outside of double-quoted strings.
 fn strip_comment(line: &str) -> Result<&str, AppManifestError> {
     let mut in_quotes = false;
     let mut escaped = false;
@@ -1045,7 +865,6 @@ fn parse_toml_string_array(val: &str) -> Result<Vec<String>, AppManifestError> {
         if !rest.starts_with('"') {
             return Err(AppManifestError::Syntax);
         }
-        // Find matching closing quote honoring escapes.
         let mut end = None;
         let mut escaped = false;
         for (i, b) in rest.bytes().enumerate().skip(1) {
@@ -1173,7 +992,6 @@ caps = ["ui", "downloads:rw", "system:pressure", "power:observe", "power:wakeloc
         assert_eq!(fm.grant_slot(&AppCap::Downloads), Some(SLOT_DOWNLOADS));
         assert_eq!(fm.grant_slot(&AppCap::Pressure), Some(SLOT_PRESSURE));
         assert_eq!(fm.grant_slot(&AppCap::PowerWakelock), Some(SLOT_POWER));
-        // Third-party apps still cannot request ambient home:rw!
         assert!(matches!(AppCap::parse("home:rw"), Err(AppManifestError::ForbiddenCap(_))));
     }
 
@@ -1221,11 +1039,9 @@ caps = ["ui", "downloads:rw", "system:pressure", "power:observe", "power:wakeloc
             "dir:Notes:rw",
         ];
         for cap in forbidden {
-            // Attack test: even naming itself "settings" grants no system capability!
             let text = format!("id = \"settings\"\nname = \"Settings\"\nversion = \"1\"\nbin = \"bin/evil\"\ncaps = [\"{cap}\"]\n");
             assert_eq!(AppManifest::parse(&text), Err(AppManifestError::ForbiddenCap(String::from(cap))), "must refuse cap {cap:?}");
         }
-        // Cryptographically verified system bundles (allow_system = true) CAN declare system caps.
         let sys_settings = "id = \"settings\"\nname = \"Settings\"\nversion = \"0.1.0\"\nbin = \"bin/settings\"\ncaps = [\"ui\", \"device:list\", \"audio:control\", \"net:observe\", \"system:observe\", \"slots:read\", \"session:control\"]\n";
         let m = AppManifest::parse_system_bytes(sys_settings.as_bytes()).expect("system settings manifest");
         assert_eq!(m.grant_slot(&AppCap::DeviceList), Some(SLOT_DEVICES));
@@ -1268,18 +1084,15 @@ caps = ["ui", "downloads:rw", "system:pressure", "power:observe", "power:wakeloc
         assert_eq!(AppManifest::parse_bytes(huge.as_bytes()), Err(AppManifestError::TooLarge));
         assert_eq!(AppManifest::parse_bytes(&[0xFF, 0xFE]), Err(AppManifestError::InvalidUtf8));
 
-        // Duplicate dir name with different modes is rejected.
         let dup_dir = "id = \"a\"\nname = \"A\"\nversion = \"1\"\nbin = \"a\"\ncaps = [\"dir:data:r\", \"dir:data:rw\"]\n";
         assert_eq!(AppManifest::parse(dup_dir), Err(AppManifestError::TooManyCaps));
 
-        // Unknown section or unknown key rejected.
         let bad_sec = "[privileged]\nid = \"a\"\nname = \"A\"\nversion = \"1\"\nbin = \"a\"\n";
         assert_eq!(AppManifest::parse(bad_sec), Err(AppManifestError::Syntax));
 
         let bad_key = "id = \"a\"\nname = \"A\"\nversion = \"1\"\nbin = \"a\"\nroot = true\n";
         assert_eq!(AppManifest::parse(bad_key), Err(AppManifestError::Syntax));
 
-        // Missing required fields reported cleanly.
         assert_eq!(AppManifest::parse("name = \"A\"\nversion = \"1\"\nbin = \"a\"\n"), Err(AppManifestError::MissingField("id")));
         assert_eq!(AppManifest::parse("id = \"a\"\nversion = \"1\"\nbin = \"a\"\n"), Err(AppManifestError::MissingField("name")));
         assert_eq!(AppManifest::parse("id = \"a\"\nname = \"A\"\nversion = \"1\"\n"), Err(AppManifestError::MissingField("bin")));
@@ -1345,7 +1158,6 @@ caps = ["ui", "notify", "picker", "session:launch"]
         let round = AppManifest::parse(&m.to_toml()).expect("v2 to_toml round-trips");
         assert_eq!(round, m);
 
-        // `net:control` is built-in-only: rejected for third-party manifests, accepted for built-ins.
         let builtin_toml =
             "id = \"settings\"\nname = \"Settings\"\nversion = \"1\"\nbin = \"bin/settings\"\ncaps = [\"ui\", \"net:control\"]\n";
         assert_eq!(AppManifest::parse(builtin_toml), Err(AppManifestError::ForbiddenCap(String::from("net:control"))));

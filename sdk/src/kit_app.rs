@@ -1,13 +1,3 @@
-//! Declarative retained-mode application runner ([`KitApp`], [`KitWindow`], [`run_kit_app`]).
-//!
-//! Bridges [`silica_ui::kit`] to [`Surface`] (`silica.ui.Surface` v7):
-//! - Automatic two-pass layout, RTL mirroring, and HiDPI scaling from the compositor state slot.
-//! - Live theme (`Light` / `Dark`) and system [`AccentColor`] synchronization.
-//! - Automatic `Surface::set_regions` (drag, controls, and live optical glass `MaterialRegion`s).
-//! - Exact per-node damaged-rectangle `Surface::present` (buffer-age-2 coherent).
-//! - Automatic push-model `Surface::push_a11y_tree` and `UiEvent::A11yPerform` dispatch.
-//! - Focus-gated clipboard Cut/Copy/Paste, cursor sync, and strictly zero idle wakeups.
-
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_protocols::ui::events::UiEvent;
@@ -24,29 +14,18 @@ use crate::grants::Grants;
 use crate::surface::{HeaderControl, SIG_COMPOSITOR_RESTART, SIG_SURFACE_EVENTS, SurfaceSpec};
 use crate::window::{MIN_SURFACE_HEIGHT, MIN_SURFACE_WIDTH, WindowConfig, WindowError};
 
-/// Immutable view context passed to [`KitApp::view`].
 pub struct ViewCtx<'a> {
-    /// Active semantic theme resolved for `(theme_kind, accent)`.
     pub theme: &'a Theme,
-    /// Active desktop appearance (`ThemeKind::LIGHT` or `ThemeKind::DARK`).
     pub theme_kind: ThemeKind,
-    /// Active system accent palette selected by the user.
     pub accent: AccentColor,
-    /// Current surface width in logical pixels.
     pub width: u32,
-    /// Current surface height in logical pixels.
     pub height: u32,
-    /// Current compositor HiDPI scale percent (`100` = 1x, `200` = 2x).
     pub scale_pct: u32,
-    /// Whether this window currently holds keyboard focus.
     pub focused: bool,
-    /// Current compositor window tile state.
     pub tile: Tile,
-    /// Whether right-to-left layout mirroring is active.
     pub rtl: bool,
 }
 
-/// Mutable update context passed to [`KitApp::update`] and [`KitApp::on_signal`].
 pub struct UpdateCtx<'a> {
     grants: &'a Grants,
     surface: &'a mut Surface,
@@ -56,59 +35,48 @@ pub struct UpdateCtx<'a> {
 }
 
 impl<'a> UpdateCtx<'a> {
-    /// Application's startup capability grants.
     pub const fn grants(&self) -> &Grants {
         self.grants
     }
 
-    /// Current surface width in logical pixels.
     pub const fn width(&self) -> u32 {
         let s = self.surface.scale_pct();
         if s <= 100 { self.surface.width() } else { ((self.surface.width() as u64 * 100) / s as u64) as u32 }
     }
 
-    /// Current surface height in logical pixels.
     pub const fn height(&self) -> u32 {
         let s = self.surface.scale_pct();
         if s <= 100 { self.surface.height() } else { ((self.surface.height() as u64 * 100) / s as u64) as u32 }
     }
 
-    /// Current HiDPI scale percentage (`100` = 1x, `200` = 2x).
     pub const fn scale_pct(&self) -> u32 {
         self.surface.scale_pct()
     }
 
-    /// Active desktop theme kind (`ThemeKind::LIGHT` or `ThemeKind::DARK`).
     pub const fn theme_kind(&self) -> ThemeKind {
         if self.surface.dark_theme() { ThemeKind::DARK } else { ThemeKind::LIGHT }
     }
 
-    /// Active system accent color.
     pub const fn accent(&self) -> AccentColor {
         AccentColor::from_u8(self.surface.accent())
     }
 
-    /// Whether the window currently holds keyboard focus.
     pub const fn focused(&self) -> bool {
         self.surface.focused()
     }
 
-    /// Current compositor tile state.
     pub const fn tile(&self) -> Tile {
         self.surface.tile()
     }
 
-    /// Request closing the window and exiting the event loop cleanly.
     pub fn request_close(&mut self) {
         self.close_requested = true;
     }
 
-    /// Request a window tile transition (`Floating`, `Left`, `Right`, `Maximized`, `Fullscreen`).
     pub fn request_tile(&mut self, tile: Tile) {
         self.surface.request_action(tile, false);
     }
 
-    /// Execute a standard [`WindowControl`] emitted by [`silica_ui::kit::title_bar`].
     pub fn handle_window_control(&mut self, ctrl: WindowControl) {
         let hc = match ctrl {
             WindowControl::Minimize => HeaderControl::Minimize,
@@ -122,51 +90,40 @@ impl<'a> UpdateCtx<'a> {
         }
     }
 
-    /// Update the window title reported to the compositor and Dock.
     pub fn set_title(&mut self, title: impl Into<String>) {
         self.title_update = Some(title.into());
     }
 
-    /// Enable or disable right-to-left layout mirroring.
     pub fn set_rtl(&mut self, rtl: bool) {
         *self.rtl = rtl;
     }
 
-    /// Store UTF-8 text in the focus-gated desktop clipboard.
     pub fn clipboard_set(&mut self, text: &str) -> bool {
         self.surface.clipboard_set(text)
     }
 
-    /// Read UTF-8 text from the focus-gated desktop clipboard.
     pub fn clipboard_get(&mut self) -> Option<String> {
         self.surface.clipboard_get()
     }
 }
 
-/// Declarative Silica Glass application trait driven by [`KitWindow`] and [`run_kit_app`].
 pub trait KitApp {
-    /// Application message type produced by widget interactions.
     type Msg: Clone;
 
-    /// Build the declarative widget tree for the current application state.
     fn view(&self, ctx: &ViewCtx<'_>) -> Node<Self::Msg>;
 
-    /// Apply one message emitted by user or accessibility interaction.
     fn update(&mut self, msg: Self::Msg, ctx: &mut UpdateCtx<'_>);
 
-    /// Handle an application-defined notification bit on `slots::EVENTS` (`bits >= 1 << 32`).
     fn on_signal(&mut self, bits: u64, ctx: &mut UpdateCtx<'_>) {
         let _ = (bits, ctx);
     }
 
-    /// Observe raw [`UiEvent`]s not consumed by the kit runtime (e.g. app-global shortcuts).
     fn on_event(&mut self, ev: UiEvent, ctx: &mut UpdateCtx<'_>) -> bool {
         let _ = (ev, ctx);
         false
     }
 }
 
-/// Managed declarative GUI window driving [`KitRuntime`] over [`Surface`].
 pub struct KitWindow {
     config: WindowConfig,
     grants: Grants,
@@ -195,12 +152,10 @@ const fn to_wire_rect(r: Rect) -> WireRect {
 }
 
 impl KitWindow {
-    /// Open a declarative [`KitWindow`] using the process's current capability [`Grants`].
     pub fn open(config: WindowConfig) -> Result<Self, WindowError> {
         Self::open_inner(config, Grants::current(), false)
     }
 
-    /// Open a declarative [`KitWindow`] using `info` (`ProcessInfo::args[0]` seeds dark theme).
     pub fn open_with_info(config: WindowConfig, info: &ProcessInfo) -> Result<Self, WindowError> {
         let grants = Grants::from_process(info);
         let initial_dark = info.args[0] != 0;
@@ -230,13 +185,10 @@ impl KitWindow {
         })
     }
 
-    /// Borrow the startup capability [`Grants`] held by this process.
     pub const fn grants(&self) -> &Grants {
         &self.grants
     }
 
-    /// Run the zero-idle-wakeup declarative event loop until the window closes or
-    /// `slots::EVENTS` receives `silica_rt::END`.
     pub fn run<A: KitApp>(mut self, app: &mut A) -> i64 {
         self.connect(app);
 
@@ -297,7 +249,6 @@ impl KitWindow {
             self.runtime.render(&mut canvas, &mut self.atlas, &th, self.rtl, &self.config.title, focused, &tree)
         };
 
-        // Sync automatic drag / control / optical material regions to the compositor.
         let regions = self.runtime.regions();
         let drag: Vec<WireRect> = regions.drag.iter().map(|r| to_wire_rect(r.scale_to_phys(scale_pct))).collect();
         let controls: Vec<WireRect> = regions.controls.iter().map(|r| to_wire_rect(r.scale_to_phys(scale_pct))).collect();
@@ -311,7 +262,6 @@ impl KitWindow {
             .collect();
         self.surface.set_regions(&drag, &controls, &material);
 
-        // Push automatic accessibility tree (Surface skips unchanged generations).
         let _ = self.surface.push_a11y_tree(self.runtime.a11y());
 
         if !damage.is_empty() || force_present {
@@ -415,8 +365,6 @@ impl KitWindow {
     }
 }
 
-/// Open a standard Silica Glass declarative GUI window and run `app` until closed
-/// (strictly zero idle wakeups).
 pub fn run_kit_app<A: KitApp>(title: &str, width: u32, height: u32, mut app: A) -> i64 {
     let config = WindowConfig::new(title, width, height);
     match KitWindow::open(config) {
@@ -425,7 +373,6 @@ pub fn run_kit_app<A: KitApp>(title: &str, width: u32, height: u32, mut app: A) 
     }
 }
 
-/// Open a configured Silica Glass declarative GUI window using `info` and run `app`.
 pub fn run_kit_app_with_config<A: KitApp>(config: WindowConfig, info: &ProcessInfo, mut app: A) -> i64 {
     match KitWindow::open_with_info(config, info) {
         Ok(win) => win.run(&mut app),

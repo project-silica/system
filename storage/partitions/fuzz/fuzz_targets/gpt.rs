@@ -1,19 +1,3 @@
-//! A disk's GPT is written by whoever wrote the disk: an image downloaded,
-//! a stick plugged in. The partitions service reads it (`partitions`'s
-//! library) and hands out each partition as a capability reaching its
-//! blocks alone. Given any header block and entries, and any disk size:
-//!
-//! - nothing panics;
-//! - every partition taken has at least one block, lies inside the
-//!   header's usable blocks and the disk, and overlaps no other;
-//! - a header or entries whose checksum is wrong are refused;
-//! - the same partitions written as the installer writes a table
-//!   (`silica_formats::gpt`) read back as they were, from both copies.
-//!
-//! The checksums are what a fuzzer cannot guess, so the harness writes
-//! them right unless the input's first byte says not to. Input: a byte of
-//! flags, the disk's size in blocks (8 bytes), the header block (512
-//! bytes), then the entries.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -29,7 +13,6 @@ fuzz_target!(|data: &[u8]| {
     let mut block = data[9..9 + 512].to_vec();
     let mut table = data[9 + 512..].to_vec();
     block[..8].copy_from_slice(b"EFI PART");
-    // Sizes a fuzzer would rarely hit by chance, unless it asks not to.
     if flags & 4 == 0 {
         block[12..16].copy_from_slice(&92u32.to_le_bytes());
         block[84..88].copy_from_slice(&(128u32 << (flags >> 4 & 3)).to_le_bytes());
@@ -69,13 +52,11 @@ fuzz_target!(|data: &[u8]| {
         assert!(p.name.chars().count() <= 36);
     }
 
-    // Those that lie where a table as the installer writes it lets them.
     let Some((first, last)) = gpt::usable(512, disk_blocks) else { return };
     let raw = gpt::entries(&h, &table, crc32_update).expect("read before");
     let (kept, written): (Vec<_>, Vec<_>) = raw
         .filter(|e| e.first >= first && e.last <= last)
         .filter_map(|e| Some((e, parts.iter().find(|p| p.index == e.index)?)))
-        // The writer's names end in a zero unit; a reader need not see one.
         .filter(|(_, p)| p.name.encode_utf16().count() <= 35)
         .take(gpt::ENTRIES)
         .map(|(e, p)| (p, Part { kind: *e.kind, id: *e.id, first: e.first, last: e.last, name: &p.name }))

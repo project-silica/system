@@ -1,32 +1,14 @@
-//! DEFLATE (RFC 1951) and zlib (RFC 1950) decoding.
-//!
-//! The input is untrusted (icons inside third-party bundles), so every read is
-//! bounds-checked, every code table is validated before use, and the output is
-//! capped by the caller: decoding never allocates more than `limit` bytes, the
-//! size the caller has already decided to pay for.
-
 use alloc::vec::Vec;
 
-/// Why a compressed stream was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InflateError {
-    /// The stream ended before its final block did.
     Truncated,
-    /// A zlib header that is not DEFLATE with a window of at most 32 KiB, has a
-    /// bad check value, or asks for a preset dictionary.
     BadHeader,
-    /// A block of the reserved type 3.
     BadBlockType,
-    /// A stored block whose length and its complement disagree.
     BadStoredLength,
-    /// Code lengths that describe no valid prefix code, or a symbol outside
-    /// the alphabet.
     BadCode,
-    /// A back-reference before the start of the output.
     BadDistance,
-    /// The output would exceed the caller's limit.
     TooLong,
-    /// The zlib Adler-32 of the output does not match the stream's.
     BadChecksum,
 }
 
@@ -40,7 +22,6 @@ pub(crate) const DIST_BASE: [u16; 30] = [
     24577,
 ];
 pub(crate) const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
-/// The order code-length code lengths are sent in (RFC 1951 §3.2.7).
 const CLEN_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 struct Bits<'a> {
@@ -55,7 +36,6 @@ impl<'a> Bits<'a> {
         Bits { data, pos: 0, buf: 0, count: 0 }
     }
 
-    /// The next `n` (at most 16) bits, least significant first.
     fn bits(&mut self, n: u32) -> Result<u32, InflateError> {
         while self.count < n {
             let byte = *self.data.get(self.pos).ok_or(InflateError::Truncated)?;
@@ -69,24 +49,18 @@ impl<'a> Bits<'a> {
         Ok(v)
     }
 
-    /// Drop the bits left in the current byte (`bits` never holds a whole one).
     fn align(&mut self) {
         self.buf = 0;
         self.count = 0;
     }
 }
 
-/// A canonical prefix code: how many codes of each length, and the symbols in
-/// code order.
 struct Huffman {
     count: [u16; MAX_BITS + 1],
     symbol: Vec<u16>,
 }
 
 impl Huffman {
-    /// Build the code from each symbol's code length; refuses over-subscribed
-    /// lengths. An incomplete code is allowed (RFC 1951 permits a single
-    /// distance code); a bit pattern outside it fails at decode time.
     fn new(lengths: &[u8]) -> Result<Self, InflateError> {
         let mut count = [0u16; MAX_BITS + 1];
         for &l in lengths {
@@ -221,8 +195,6 @@ fn codes(bits: &mut Bits<'_>, out: &mut Vec<u8>, limit: usize, lit: &Huffman, di
     }
 }
 
-/// Decode a raw DEFLATE stream; returns the output and the number of input
-/// bytes the stream used.
 pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), InflateError> {
     let mut bits = Bits::new(data);
     let mut out = Vec::new();
@@ -261,10 +233,8 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<(Vec<u8>, usize), InflateErr
     }
 }
 
-/// Adler-32 (RFC 1950 §8).
 pub fn adler32(data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
-    // 5552 is the most bytes that cannot overflow the sums before reducing.
     let (mut a, mut b) = (1u32, 0u32);
     for chunk in data.chunks(5552) {
         for &byte in chunk {
@@ -277,8 +247,6 @@ pub fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// Decode a zlib stream (header, DEFLATE data, Adler-32), refusing output
-/// longer than `limit` bytes.
 pub fn zlib_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, InflateError> {
     let [cmf, flg, ..] = *data else { return Err(InflateError::Truncated) };
     if cmf & 0x0F != 8 || cmf >> 4 > 7 || (u16::from(cmf) << 8 | u16::from(flg)) % 31 != 0 || flg & 0x20 != 0 {
@@ -292,7 +260,6 @@ pub fn zlib_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, InflateErro
     Ok(out)
 }
 
-/// A code from lengths known to be valid (the fixed tables).
 fn from_lengths(lengths: &[u8]) -> Huffman {
     let mut count = [0u16; MAX_BITS + 1];
     for &l in lengths {

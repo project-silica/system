@@ -1,7 +1,3 @@
-//! What the two targets share: a device in memory that can lose power, and
-//! an interpreter that turns the fuzzer's bytes into operations.
-
-// The engine's own tests build this file inside a `no_std` crate.
 #[allow(unused_imports)]
 use std::{boxed::Box, format, string::String, vec, vec::Vec};
 
@@ -14,7 +10,6 @@ use silica_fs::{Access, BLOCK, Config, Disk, Error, Fs, Kind, ROOT};
 #[derive(Default)]
 pub struct Shared {
     pub now: Vec<Box<[u8; BLOCK]>>,
-    /// Writes since the last flush: the block, and what it held before.
     pub pending: Vec<(u64, Box<[u8; BLOCK]>)>,
 }
 
@@ -26,8 +21,6 @@ impl Ram {
         Ram(Rc::new(RefCell::new(Shared { now: (0..blocks).map(|_| Box::new([0u8; BLOCK])).collect(), pending: Vec::new() })))
     }
 
-    /// Power is cut: of the writes since the last flush, those `keep` says
-    /// stay (by number), the others never happened.
     pub fn cut(&self, keep: u64) {
         let mut s = self.0.borrow_mut();
         let pending = core::mem::take(&mut s.pending);
@@ -71,11 +64,8 @@ pub fn mount(ram: &Ram) -> Result<Fs<Ram>, Error> {
     Fs::mount(ram.clone(), Access::Clear, config())
 }
 
-/// Everything in the volume, by path.
 pub type Contents = BTreeMap<String, Option<Vec<u8>>>;
 
-/// Walk the volume. On a volume made by this code, every step must work;
-/// on one the fuzzer made, any may fail (and none may loop: `budget`).
 pub fn contents(fs: &mut Fs<Ram>, budget: &mut u32) -> Result<Contents, Error> {
     fn walk(fs: &mut Fs<Ram>, dir: u64, path: &str, out: &mut Contents, budget: &mut u32, depth: u32) -> Result<(), Error> {
         let mut cursor = 0;
@@ -126,17 +116,13 @@ impl Input<'_> {
 
 const NAMES: [&str; 8] = ["a", "b", "c", "dir", "x.txt", "a-longer-name-that-takes-room-in-a-leaf-and-in-the-log", "ü", "z"];
 
-/// What one step did, for the caller that keeps a model.
 pub enum Step {
     Changed,
     Synced,
-    /// The input asked for a cut of power, keeping these writes.
     Cut(u64),
     End,
 }
 
-/// Objects the interpreter has seen: it names them by number, as programs
-/// that hold capabilities do, including ones long gone.
 pub struct Known {
     pub dirs: Vec<u64>,
     pub files: Vec<u64>,
@@ -148,8 +134,6 @@ impl Known {
     }
 }
 
-/// Run one operation from `input`. `strict`: the volume is one this code
-/// made, so the only errors are the ones the operation's arguments earn.
 pub fn step(fs: &mut Fs<Ram>, input: &mut Input, known: &mut Known, strict: bool) -> Step {
     let Some(op) = input.byte() else { return Step::End };
     let Some(arg) = input.byte() else { return Step::End };
@@ -221,7 +205,6 @@ pub fn step(fs: &mut Fs<Ram>, input: &mut Input, known: &mut Known, strict: bool
     Step::Changed
 }
 
-/// The `fs_ops` target: see `fs_ops.rs`.
 pub fn run_ops(data: &[u8]) {
     let mut input = Input(data);
     let blocks = 40 + usize::from(input.byte().unwrap_or(0));
@@ -229,7 +212,6 @@ pub fn run_ops(data: &[u8]) {
     let mut fs = Fs::format(ram.clone(), [1; 16], [2; 32], Access::Clear, config()).expect("a device of 40 blocks holds a volume");
     let mut known = Known::new();
     let all = |fs: &mut Fs<Ram>| contents(fs, &mut u32::MAX.clone()).expect("a sound volume reads");
-    // What the volume held at each moment since the last sync.
     let mut since_sync = vec![all(&mut fs)];
     loop {
         match step(&mut fs, &mut input, &mut known, true) {
@@ -258,7 +240,6 @@ pub fn run_ops(data: &[u8]) {
     again.audit(true).expect("a mounted volume passes its audit");
 }
 
-/// The `fs_image` target: see `fs_image.rs`.
 pub fn run_image(data: &[u8]) {
     if let Ok(s) = core::str::from_utf8(data) {
         let _ = silica_fs::valid_name(s);
@@ -278,7 +259,6 @@ pub fn run_image(data: &[u8]) {
         return;
     }
     drop(fs);
-    // The damage: (block, offset in it, byte), as many as the input has.
     let damage = usize::from(input.byte().unwrap_or(0) % 32);
     for _ in 0..damage {
         let (Some(block), Some(at), Some(byte)) = (input.byte(), input.word(), input.byte()) else { break };

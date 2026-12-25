@@ -1,6 +1,3 @@
-//! Total, panic-free USB HID Report Descriptor parser, stateful multi-Report-ID
-//! HID event decoder (6KRO, NKRO, pointer, wheel, tablet, composite), and per-device
-//! badge router.
 #![forbid(unsafe_code)]
 
 use crate::usb::{HID_PROTO_KEYBOARD, HID_PROTO_MOUSE, HID_SUBCLASS_BOOT};
@@ -10,18 +7,13 @@ pub const MAX_REPORT_LAYOUTS: usize = 16;
 pub const MAX_KEYS: usize = 12;
 pub const MAX_HID_ROUTES: usize = 32;
 
-/// Maximum NKRO key-bitmap width supported (240 keys = 30 bytes, usages `0x00..=0xEF`).
 const MAX_NKRO_BYTES: usize = 30;
 const MAX_NKRO_BITS: u32 = (MAX_NKRO_BYTES * 8) as u32;
 
-/// Scratch table capacity for distinct Report IDs during descriptor parsing so
-/// vendor/consumer/system Report IDs never crowd out active input layouts.
 const MAX_PARSE_REPORT_IDS: usize = 32;
 
-/// Maximum supported HID input report length in bits (64 bytes = 512 bits).
 const MAX_REPORT_BITS: u32 = 512;
 
-/// USB HID Usage Page 0x07 (Keyboard/Keypad) special error/phantom codes.
 pub const KEY_ERR_ROLLOVER: u8 = 0x01;
 pub const KEY_POST_FAIL: u8 = 0x02;
 pub const KEY_ERR_UNDEFINED: u8 = 0x03;
@@ -47,7 +39,6 @@ pub enum HidKind {
 }
 
 impl HidKind {
-    /// Returns `(devmgr_driver_name, fallback_display_label)`.
     pub const fn meta(self) -> (&'static str, &'static str) {
         match self {
             Self::Keyboard => ("usbkbd", "USB HID Keyboard"),
@@ -58,7 +49,6 @@ impl HidKind {
     }
 }
 
-/// Pure per-HID-interface pre-badged capability route entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HidRoute {
     pub badge: u64,
@@ -67,7 +57,6 @@ pub struct HidRoute {
     pub kind: HidKind,
 }
 
-/// Monotonic non-zero badge allocator and lookup table for per-device `Class::Input` routing.
 #[derive(Clone, Debug)]
 pub struct BadgeRouter {
     next_badge: u64,
@@ -131,15 +120,10 @@ pub struct BitField {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReportLayout {
     pub report_id: u8,
-    /// Bit offset of 8-bit modifier key bitmap (`0xE0..=0xE7`).
     pub kbd_mods: Option<u16>,
-    /// `(bit_offset, count)` of 8-bit keyboard usage array (e.g. 6KRO boot array).
     pub kbd_keys: Option<(u16, u8)>,
-    /// `(bit_offset, bit_count, first_usage)` of 1-bit NKRO keyboard bitmap.
     pub kbd_bitmap: Option<(u16, u8, u8)>,
-    /// `(bit_offset, count, first_button_usage)` of 1-bit button bitmap.
     pub buttons: Option<(u16, u8, u8)>,
-    /// `[RelX, RelY, AbsX, AbsY, WheelY, WheelX]`.
     pub axes: [Option<BitField>; 6],
 }
 
@@ -147,7 +131,6 @@ const EMPTY_LAYOUT: ReportLayout =
     ReportLayout { report_id: 0, kbd_mods: None, kbd_keys: None, kbd_bitmap: None, buttons: None, axes: [None; 6] };
 
 impl ReportLayout {
-    /// Returns `(has_kbd, has_rel_or_wheel, has_abs_xy, has_buttons)`.
     pub const fn flags(&self) -> (bool, bool, bool, bool) {
         let has_kbd = self.kbd_mods.is_some() || self.kbd_keys.is_some() || self.kbd_bitmap.is_some();
         let has_rel = self.axes[AX_REL_X].is_some()
@@ -303,7 +286,6 @@ fn record_input_item(layout: &mut ReportLayout, base: u16, uval: u32, g: &Global
     let lmax = if g.logical_min >= 0 && g.logical_max < 0 { g.logical_max_u.min(i32::MAX as u32) as i32 } else { g.logical_max };
 
     if !is_var {
-        // Array input: 8-bit keyboard usage array (e.g., standard 6KRO boot array).
         let is_kbd_page =
             g.usage_page == USAGE_PAGE_KEYBOARD || local.usage_for(0, g.usage_page).is_some_and(|(p, _)| p == USAGE_PAGE_KEYBOARD);
         if is_kbd_page && g.report_size == 8 && g.report_count > 0 {
@@ -363,12 +345,6 @@ fn record_input_item(layout: &mut ReportLayout, base: u16, uval: u32, g: &Global
     }
 }
 
-/// Total, panic-free USB HID Report Descriptor parser.
-///
-/// Tracks bit offsets independently for up to 32 distinct Report IDs during
-/// parsing and compacts recognized input layouts into `HidMap` (up to
-/// `MAX_REPORT_LAYOUTS = 16`), so vendor/consumer/system Report IDs on real
-/// wireless receivers and gaming peripherals never crowd out mouse/keyboard reports.
 pub fn parse_report_descriptor(desc: &[u8]) -> Option<HidMap> {
     let mut table = ParseTable::new();
     let mut uses_report_ids = false;
@@ -385,7 +361,6 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<HidMap> {
         let head = desc[pos];
         pos += 1;
 
-        // Long item (0xFE): skip data_size + tag byte + payload.
         if head == 0xFE {
             let Some(next) =
                 (pos + 2 <= desc.len()).then(|| pos.checked_add(2)?.checked_add(desc[pos] as usize)).flatten().filter(|&n| n <= desc.len())
@@ -406,7 +381,6 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<HidMap> {
         pos += size;
 
         match (item_type, tag) {
-            // Global items
             (1, 0) => global.usage_page = uval as u16,
             (1, 1) => global.logical_min = ival,
             (1, 2) => {
@@ -415,7 +389,6 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<HidMap> {
             }
             (1, 7) => global.report_size = uval,
             (1, 8) => {
-                // HID 1.11 §6.2.2.7: Report ID is 1..=255 (0 is reserved).
                 if (1..=255).contains(&uval) {
                     global.report_id = uval as u8;
                     uses_report_ids = true;
@@ -430,14 +403,12 @@ pub fn parse_report_descriptor(desc: &[u8]) -> Option<HidMap> {
                 depth -= 1;
                 global = stack[depth];
             }
-            // Local items
             (2, 0) if local.usage_len < local.usages.len() => {
                 local.usages[local.usage_len] = uval;
                 local.usage_len += 1;
             }
             (2, 1) => local.usage_min = Some(uval),
             (2, 2) => local.usage_max = Some(uval),
-            // Main items (Input = 8, Output = 9, Collection = 10, Feature = 11, End Collection = 12)
             (0, _) => {
                 if tag == 8
                     && (!uses_report_ids || global.report_id != 0)
@@ -504,8 +475,6 @@ fn emit_bit_diff(prev: &mut u16, cur: u16, count: u8, mut mk: impl FnMut(u8, boo
     *prev = cur;
 }
 
-/// Per-Report-ID state so multi-Report-ID composite devices never cross-contaminate
-/// held modifiers, keys, NKRO bitmaps, or mouse buttons across distinct Report IDs.
 #[derive(Clone, Copy, Debug)]
 struct LayoutState {
     prev_mods: u16,
@@ -562,16 +531,12 @@ impl HidDecoder {
         let layout = self.map.layouts[layout_idx];
         let state = &mut self.states[layout_idx];
 
-        // 1. Keyboard modifier bits (0xE0..=0xE7).
         if let Some(mbit) = layout.kbd_mods
             && let Some(mods) = extract_u32(payload, mbit, 8).map(|v| v as u16)
         {
             emit_bit_diff(&mut state.prev_mods, mods, 8, |i, down| Event::Key { usage: 0x00E0 + i as u16, down }, &mut emit);
         }
 
-        // 2. Keyboard usage array (6KRO / boot keyboard) with phantom/error protection.
-        //    Any ErrorRollOver (0x01), POSTFail (0x02), or ErrorUndefined (0x03) byte
-        //    causes the entire key array to be ignored while preserving currently held keys.
         if let Some((kbit, cnt)) = layout.kbd_keys {
             let n = (cnt as usize).min(MAX_KEYS);
             let mut cur = [0u8; MAX_KEYS];
@@ -590,8 +555,6 @@ impl HidDecoder {
                 }
             }
             if complete && !phantom {
-                // Deduplicate active keycodes so a malformed report containing the same
-                // usage twice never emits duplicate press or duplicate release events.
                 for i in 0..n {
                     let code = cur[i];
                     if code < 4 || cur[..i].contains(&code) {
@@ -612,7 +575,6 @@ impl HidDecoder {
             }
         }
 
-        // 3. NKRO keyboard 1-bit usage bitmap.
         if let Some((bbit, bit_count, first_usage)) = layout.kbd_bitmap {
             let total = (bit_count as usize).min(MAX_NKRO_BITS as usize);
             if total > 0 && (bbit as usize) + total <= payload.len().saturating_mul(8) {
@@ -638,7 +600,6 @@ impl HidDecoder {
             }
         }
 
-        // 4. Pointer / tablet buttons.
         if let Some((bbit, cnt, first)) = layout.buttons {
             let count = cnt.min(16);
             if let Some(btns) = extract_u32(payload, bbit, count).map(|v| v as u16) {
@@ -653,7 +614,6 @@ impl HidDecoder {
             }
         }
 
-        // 5. Relative X/Y motion.
         let clamp_rel = |ax: usize| -> i16 {
             layout.axes[ax]
                 .and_then(|b| extract_i32(payload, b.bit_offset, b.bit_size))
@@ -666,7 +626,6 @@ impl HidDecoder {
             emit(Event::RelMotion { dx, dy });
         }
 
-        // 6. Absolute X/Y motion (tablets / touchscreens).
         let read_abs = |f: BitField| -> Option<i32> {
             if f.logical_min < 0 {
                 extract_i32(payload, f.bit_offset, f.bit_size)
@@ -683,7 +642,6 @@ impl HidDecoder {
             });
         }
 
-        // 7. Vertical & horizontal scroll wheels.
         let wx = clamp_rel(AX_WHEEL_X);
         let wy = clamp_rel(AX_WHEEL_Y);
         if wx != 0 || wy != 0 {

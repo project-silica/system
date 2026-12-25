@@ -1,14 +1,8 @@
-//! Any bytes as a program sent to the service manager (`update`): the
-//! loader's checks (`silica_proc::check_image`) never panic, and what they
-//! accept is what `spawn` may load: at least one segment, each in whole
-//! pages below the start-up record, no two sharing a page.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|image: &[u8]| {
-    // Exercise per-spawn seed derivation and CPU placement invariants on the
-    // same untrusted input bytes alongside ELF image validation.
     if let Some((boot, rest)) = image.split_first_chunk::<32>() {
         let name = core::str::from_utf8(rest.get(..rest.len().min(32)).unwrap_or(&[])).unwrap_or("svc");
         let s0 = silica_proc::seed(boot, name, 0);
@@ -24,7 +18,6 @@ fuzz_target!(|image: &[u8]| {
                 _ => silica_proc::Placement::Fixed(u32::from(b >> 2)),
             })
             .collect();
-        // What a kernel says of its processors, and what none should.
         let words: Vec<u16> = boot[1..].iter().map(|&b| u16::from(b % 18).wrapping_sub(1)).collect();
         let processors =
             silica_proc::Processors { count: cpus, cache: &words, sibling: &words[8..], node: &boot[4..12], kind: &boot[20..] };
@@ -33,8 +26,6 @@ fuzz_target!(|image: &[u8]| {
         for &(cpu, _) in &placed {
             assert!(cpu < cpus, "placed CPU out of range");
         }
-        // Nothing is given a second service while a processor past the first
-        // has none.
         let on = |c: usize| placed.iter().filter(|p| p.0 == c).count();
         let chosen = |c: usize| wanted.iter().zip(&placed).any(|(w, p)| *w == silica_proc::Placement::Any && p.0 == c);
         assert!((1..cpus).all(|c| on(c) > 0) || (1..cpus).all(|c| !chosen(c) || on(c) == 1), "a processor was left idle");

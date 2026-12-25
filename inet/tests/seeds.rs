@@ -1,8 +1,3 @@
-//! The fuzzer's seed frames (fuzz/corpus/frames, built by a separate
-//! program from the RFCs' layouts) parse all the way down: the corpus stays
-//! one that reaches the deepest parsers, and the parsers agree with bytes
-//! they did not build.
-
 use silica_inet::{Ipv4, Mac, arp, dhcp, ether, icmp, ipv4, udp};
 
 const ME: Mac = Mac([0x52, 0x54, 0, 0x12, 0x34, 0x56]);

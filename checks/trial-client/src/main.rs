@@ -1,11 +1,3 @@
-//! trial-client: calls the protocol `sample.Echo` through the endpoint
-//! capability it is granted as grant number 0, checks three replies, prints
-//! one line on the debug console and exits.
-//!
-//! Exit status: 0 every check passed; 1 the 5-byte `echo` failed; 2 the
-//! 2000-byte `echo` failed; 3 `echo_records` with no record did not fail
-//! with `empty`; 4 no capability was granted.
-
 #![no_std]
 #![no_main]
 
@@ -13,14 +5,12 @@ use silica_idl_rt::{Array, CallError};
 use silica_rt::ipc::{Channel, Handle};
 use silica_rt::sys::Cap;
 
-include!(concat!(env!("OUT_DIR"), "/sample_echo.rs")); // defines `pub mod echo`
+include!(concat!(env!("OUT_DIR"), "/sample_echo.rs"));
 
 silica_rt::main!(main);
 
-/// Length of the large `echo` request's data.
 const BIG_LEN: usize = 2000;
 
-/// The large `echo` request's data: byte `i` is `i % 251`.
 static BIG: [u8; BIG_LEN] = big();
 
 const fn big() -> [u8; BIG_LEN] {
@@ -33,8 +23,6 @@ const fn big() -> [u8; BIG_LEN] {
     bytes
 }
 
-/// Calls `echo` with `data` and checks that the reply is the same bytes.
-/// On failure prints the line saying why and returns false.
 fn check_echo(client: &mut echo::Client<Channel, Handle>, what: &str, data: &[u8]) -> bool {
     match client.echo(data) {
         Ok(reply) => {
@@ -58,9 +46,6 @@ fn check_echo(client: &mut echo::Client<Channel, Handle>, what: &str, data: &[u8
     }
 }
 
-/// Calls `echo_records` with no record and checks that it fails with the
-/// protocol's own error `empty`. On failure prints the line saying why and
-/// returns false.
 fn check_empty(client: &mut echo::Client<Channel, Handle>) -> bool {
     match client.echo_records(Array::new(&[])) {
         Err(CallError::Error(echo::EchoError::Empty)) => true,

@@ -1,6 +1,3 @@
-//! Against volumes made by the tools of the systems these formats are
-//! from (`mkfs.fat` and mtools, `mkfs.exfat`, `mke2fs`, `xorriso`), and
-//! checked by their checkers after this code wrote to them.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,7 +7,6 @@ use std::{format, fs, vec};
 
 use crate::{Error, Format, Kind, Media, ROOT, Volume, mount};
 
-/// A medium in memory, which can be told to fail.
 struct Mem {
     bytes: Vec<u8>,
     path: PathBuf,
@@ -28,7 +24,6 @@ impl Media for Mem {
         self.bytes[at as usize..at as usize + data.len()].copy_from_slice(data);
         Ok(())
     }
-    /// What is durable is in the file, for the checkers.
     fn flush(&mut self) -> Result<(), Error> {
         fs::write(&self.path, &self.bytes).map_err(|_| Error::Io)
     }
@@ -41,7 +36,6 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
-/// Run a host tool that has to be there (tools/init.sh asks for it).
 fn tool(name: &str, args: &[&str]) -> std::process::Output {
     let out = Command::new(name).args(args).output().unwrap_or_else(|e| panic!("{name} cannot be run ({e}): tools/init.sh"));
     assert!(out.status.success(), "{name} {args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -53,13 +47,10 @@ fn open(path: &Path, read_only: bool) -> (Format, std::boxed::Box<dyn Volume>) {
         .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()))
 }
 
-/// Everything under a directory of a volume: path to content (`None`: a
-/// directory), read through the calls a service makes.
 fn tree(v: &mut dyn Volume, dir: u64, prefix: &str, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
     let mut cursor = 0;
     let mut seen = 0;
     loop {
-        // A small budget, so that paging is what is tested.
         let (entries, next) = v.list(dir, cursor, 40).unwrap();
         for e in entries {
             seen += 1;
@@ -71,7 +62,6 @@ fn tree(v: &mut dyn Volume, dir: u64, prefix: &str, out: &mut BTreeMap<String, O
                 Kind::File => {
                     assert_eq!(stat.size, e.size, "{path}");
                     let mut data = vec![0u8; e.size as usize];
-                    // In pieces of odd sizes, and past the end.
                     let mut at = 0;
                     while at < data.len() {
                         let n = (data.len() - at).min(70_001);
@@ -128,8 +118,6 @@ fn pattern(len: usize, seed: u32) -> Vec<u8> {
         .collect()
 }
 
-/// A tree of the things a volume has to get right: empty and large
-/// files, names long and short and not ASCII, directories deep and wide.
 fn sample(root: &Path, plain_names: bool) -> BTreeMap<String, Option<Vec<u8>>> {
     let mut files: Vec<(String, usize)> =
         vec![("EMPTY".into(), 0), ("README.TXT".into(), 300), ("BOOT/KERNEL.ELF".into(), 700_000), ("BOOT/A/B/C/D.BIN".into(), 5000)];
@@ -167,9 +155,6 @@ fn iso_with_rock_ridge_names_joliet_names_and_neither() {
     assert_eq!(v.create(ROOT, "new", Kind::File, 0), Err(Error::ReadOnly));
     assert_eq!(v.lookup(ROOT, "no such"), Err(Error::NotFound));
     assert_eq!(v.lookup(ROOT, ".."), Err(Error::InvalidName));
-    // Joliet alone: names of up to 64 units, so the sample's longest are
-    // cut by the tool that makes the volume; a tree that fits is read as
-    // it was written.
     let (src, img) = (d.join("short"), d.join("joliet.iso"));
     let mut want = sample(&src, true);
     for (name, len) in [("Mixed Case and spaces.txt", 100usize), ("größe-λ-文.dat", 5000)] {
@@ -178,7 +163,6 @@ fn iso_with_rock_ridge_names_joliet_names_and_neither() {
     }
     tool("xorriso", &["-as", "mkisofs", "-quiet", "-J", "-o", img.to_str().unwrap(), src.to_str().unwrap()]);
     assert_eq!(whole(&mut *open(&img, true).1), want);
-    // Neither: the plain names, without their version.
     let (src, img) = (d.join("plain"), d.join("plain.iso"));
     let want = sample(&src, true);
     tool("xorriso", &["-as", "mkisofs", "-quiet", "-o", img.to_str().unwrap(), src.to_str().unwrap()]);
@@ -207,7 +191,6 @@ fn ext_volumes_of_every_kind_mke2fs_makes() {
         let (format, mut v) = open(&img, true);
         assert_eq!(format, Format::Ext, "{name}");
         let mut got = whole(&mut *v);
-        // The one thing mke2fs adds.
         assert_eq!(got.remove("lost+found"), Some(None), "{name}");
         same(&got, &want, name);
         assert_eq!(v.write(ROOT, 0, b"x", 0), Err(Error::ReadOnly));
@@ -217,10 +200,8 @@ fn ext_volumes_of_every_kind_mke2fs_makes() {
     fs::remove_dir_all(d).unwrap();
 }
 
-/// The same changes made to a volume and to a map, compared as they go.
 struct Model<'a> {
     v: &'a mut dyn Volume,
-    /// Path to content; `None`: a directory.
     want: BTreeMap<String, Option<Vec<u8>>>,
     x: u64,
     now: u64,
@@ -242,7 +223,6 @@ impl Model<'_> {
         path.rsplit_once('/').unwrap_or(("", path))
     }
 
-    /// A directory there is (the root: "").
     fn some_dir(&mut self) -> String {
         let dirs: Vec<String> = self.want.iter().filter(|(_, c)| c.is_none()).map(|(p, _)| p.clone()).collect();
         let n = self.random(dirs.len() + 1);
@@ -258,7 +238,6 @@ impl Model<'_> {
         Some(all[n].clone())
     }
 
-    /// A name no entry of `dir` has, whatever the case.
     fn new_name(&mut self, dir: &str) -> String {
         const NAMES: [&str; 12] = [
             "a",
@@ -305,7 +284,6 @@ impl Model<'_> {
                 let Some(path) = self.some(true) else { return };
                 let id = self.id(&path);
                 let content = self.want.get_mut(&path).unwrap().as_mut().unwrap();
-                // Within, at the end, and beyond it (zeros between).
                 let offset = match self.x % 3 {
                     0 => content.len(),
                     1 => (self.x >> 8) as usize % (content.len() + 1),
@@ -339,7 +317,6 @@ impl Model<'_> {
                 let id = self.id(&path);
                 self.v.unlink(at, name, self.now).unwrap();
                 assert_eq!(self.v.lookup(at, name), Err(Error::NotFound));
-                // A capability to what was removed names nothing.
                 assert_eq!(self.v.stat(id).err(), Some(Error::NotFound));
                 self.want.remove(&path);
             }
@@ -349,7 +326,6 @@ impl Model<'_> {
                 let to_dir = self.some_dir();
                 let (dir, name) = Model::split(&path);
                 let (from, to) = (self.id(dir), self.id(&to_dir));
-                // A directory does not move into itself.
                 if !files && (to_dir == path || to_dir.starts_with(&format!("{path}/"))) {
                     assert_eq!(self.v.rename(from, name, to, "inside", self.now), Err(Error::InvalidName));
                     return;
@@ -357,7 +333,6 @@ impl Model<'_> {
                 let id = self.id(&path);
                 let new = self.new_name(&to_dir);
                 self.v.rename(from, name, to, Model::split(&new).1, self.now).unwrap();
-                // The object is the one it was, under its new name.
                 assert_eq!(self.v.lookup(to, Model::split(&new).1).unwrap().0, id);
                 let moved: Vec<(String, Option<Vec<u8>>)> = self
                     .want
@@ -374,8 +349,6 @@ impl Model<'_> {
     }
 }
 
-/// Change a volume a few hundred times, comparing it with what it should
-/// hold, a file at a time and then as a whole.
 fn exercise(img: &Path, steps: usize, seed: u64) -> BTreeMap<String, Option<Vec<u8>>> {
     let (_, mut v) = open(img, false);
     let want = whole(&mut *v);
@@ -389,7 +362,6 @@ fn exercise(img: &Path, steps: usize, seed: u64) -> BTreeMap<String, Option<Vec<
     let want = m.want;
     assert_eq!(whole(&mut *v), want);
     v.sync().unwrap();
-    // Mounted again, from what was made durable.
     assert_eq!(whole(&mut *open(img, true).1), want);
     want
 }
@@ -407,9 +379,6 @@ fn fat_of_each_width_read_written_and_checked_by_its_own_tools() {
         args.extend_from_slice(extra);
         args.extend_from_slice(&[img.to_str().unwrap(), kib]);
         tool("mkfs.fat", &args);
-        // What mtools put there is read as it was. The longest names go
-        // first: mcopy adds one cluster to a full directory, and here that
-        // is 16 entries where the longest name takes 17.
         let mut given: Vec<_> = fs::read_dir(&src).unwrap().map(|e| e.unwrap().path()).collect();
         given.sort_by_key(|p| (std::cmp::Reverse(p.as_os_str().len()), p.clone()));
         for p in given {
@@ -418,14 +387,11 @@ fn fat_of_each_width_read_written_and_checked_by_its_own_tools() {
         let (format, mut v) = open(&img, false);
         assert_eq!(format, Format::Fat, "FAT{bits}");
         same(&whole(&mut *v), &made, bits);
-        // Names are found whatever the case, and by their 8.3 alias.
         let id = v.lookup(ROOT, "readme.txt").unwrap().0;
         assert_eq!(v.lookup(ROOT, "README.TXT").unwrap().0, id);
         assert!(v.lookup(ROOT, "AFILEW~1.TEX").is_ok(), "the alias mtools gave the long name");
         drop(v);
         let want = exercise(&img, 700, 0x9E37_79B9 + bits.len() as u64);
-        // Their checker finds nothing wrong, and their reader reads what
-        // was written here.
         let check = tool("fsck.fat", &["-n", img.to_str().unwrap()]);
         assert!(!String::from_utf8_lossy(&check.stdout).contains("Free cluster summary wrong"), "FAT{bits}: FSInfo");
         let out = d.join(format!("out{bits}-{kib}"));
@@ -446,7 +412,6 @@ fn fat_volume_full_and_directory_full() {
     let img = d.join("small");
     tool("mkfs.fat", &["-F", "12", "-r", "16", "-C", img.to_str().unwrap(), "256"]);
     let (_, mut v) = open(&img, false);
-    // The fixed root has sixteen entries: a long name takes several.
     let mut made = 0;
     let full = loop {
         match v.create(ROOT, &format!("a long name, number {made}"), Kind::File, 0) {
@@ -455,7 +420,6 @@ fn fat_volume_full_and_directory_full() {
         }
     };
     assert_eq!((full, made), (Error::NoSpace, 5));
-    // The volume fills; the write that does not fit changes nothing.
     let id = v.create(ROOT, "FILL", Kind::File, 0).unwrap();
     let free = v.usage().free_blocks;
     let chunk = pattern(50_000, 3);
@@ -489,10 +453,7 @@ fn exfat_read_written_and_checked_by_its_own_tools() {
         let free = v.usage().free_blocks;
         drop(v);
         let want = exercise(&img, 700, 0xC2B2_AE35 + mib);
-        // Their checker finds nothing wrong: entry sets, name hashes
-        // (by the volume's own up-case table), the bitmap, the chains.
         tool("fsck.exfat", &["-n", img.to_str().unwrap()]);
-        // Everything removed: all the space is back.
         let (_, mut v) = open(&img, false);
         let mut paths: Vec<&String> = want.keys().collect();
         paths.sort_by_key(|p| core::cmp::Reverse(p.matches('/').count()));
@@ -502,20 +463,14 @@ fn exfat_read_written_and_checked_by_its_own_tools() {
             v.unlink(at, name, 0).unwrap();
         }
         v.sync().unwrap();
-        // Directories that grew keep their clusters until they go, and
-        // the root never gives its own back.
         assert!(v.usage().free_blocks <= free && v.usage().free_blocks + 64 >= free, "{name}: {} of {free}", v.usage().free_blocks);
         tool("fsck.exfat", &["-n", img.to_str().unwrap()]);
     }
     fs::remove_dir_all(d).unwrap();
 }
 
-/// What is asked of a volume, given two of its objects.
 type Ask<'a> = &'a dyn Fn(&mut dyn Volume, u64, u64) -> Result<(), Error>;
 
-/// Two entries for one directory: a medium can say that an entry's
-/// clusters are the root's, or those of the directory it lies in. Such an
-/// entry is refused, whatever is asked of it, and nothing else is harmed.
 #[test]
 fn exfat_entry_that_names_a_directory_which_has_one() {
     let d = dir("exfat-one-entry");
@@ -530,7 +485,6 @@ fn exfat_entry_that_names_a_directory_which_has_one() {
     v.sync().unwrap();
     drop(v);
     let base = fs::read(&img).unwrap();
-    // Where the entry set of a directory is, and its first cluster.
     let set_of = |name: &str| {
         let units: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let at = (0..base.len() - 96)
@@ -557,7 +511,6 @@ fn exfat_entry_that_names_a_directory_which_has_one() {
                 v.list(sub, 0, 10).unwrap();
                 let evil = v.lookup(sub, "evil").unwrap().0;
                 assert_eq!(ask(&mut *v, sub, evil), Err(Error::Corrupt), "{what}: {len} bytes, {whose}");
-                // The root and the directory are what they were.
                 assert_eq!(v.lookup(ROOT, "sub").unwrap().0, sub);
                 assert_eq!(v.stat(ROOT).unwrap().size, 1);
                 assert_eq!(v.stat(sub).unwrap().size, 2);
@@ -595,8 +548,6 @@ fn dates() {
     assert_eq!(from_dos_time(date, time, tenths), ns);
 }
 
-/// Two trees are the same; if not, which paths differ (not megabytes of
-/// content).
 #[track_caller]
 fn same(got: &BTreeMap<String, Option<Vec<u8>>>, want: &BTreeMap<String, Option<Vec<u8>>>, what: &str) {
     let mut wrong: Vec<String> = Vec::new();
@@ -617,10 +568,6 @@ fn same(got: &BTreeMap<String, Option<Vec<u8>>>, want: &BTreeMap<String, Option<
     assert!(wrong.is_empty(), "{what}: {wrong:#?}");
 }
 
-/// Make the volumes the fuzz target changes (`fuzz/bases`): small ones of
-/// each format with a few entries, kept as the sectors that are not
-/// zeros. Run when a format's support changes what is worth starting
-/// from: `cargo test -p silica-interop -- --ignored fuzz_bases`.
 #[test]
 #[ignore = "writes fuzz/bases"]
 fn fuzz_bases() {
@@ -644,8 +591,6 @@ fn fuzz_bases() {
     }
     fs::write(p("exfat"), vec![0u8; 4 << 20]).unwrap();
     tool("mkfs.exfat", &["-q", "-c", "512", &p("exfat")]);
-    // exFAT has no tool that copies files in: this code does, and the
-    // format's checker says whether it did.
     let (_, mut v) = open(&d.join("exfat"), false);
     let sub = v.create(ROOT, "sub", Kind::Directory, 0).unwrap();
     for (dir, name, len) in [(ROOT, "hello.txt", 14), (ROOT, "a long name for an entry.text", 700), (sub, "data.bin", 9000)] {
@@ -670,8 +615,6 @@ fn fuzz_bases() {
     fs::remove_dir_all(d).unwrap();
 }
 
-/// The table of numbers holds what was used last and no more; a number
-/// that went names nothing and is never given to another object.
 #[test]
 fn objects_are_numbered_once_and_the_table_is_bounded() {
     let mut o = crate::Objects::new();
@@ -680,14 +623,11 @@ fn objects_are_numbered_once_and_the_table_is_bounded() {
     let mut seen = std::collections::BTreeSet::from([held, idle]);
     for n in 0..5 * crate::Objects::MAX as u32 {
         assert!(seen.insert(o.of((100 + n / 1000, n)).unwrap()), "a number was given twice");
-        // One object is used all along, as a directory walked through is.
         assert_eq!(o.at(held), Ok((7, 7)));
     }
     assert_eq!(o.at(idle), Err(Error::NotFound));
     assert_eq!(o.of((7, 7)), Ok(held));
     assert!(seen.insert(o.of((7, 8)).unwrap()), "an object whose number went was given a number from before");
-    // Moves keep the number; what was at the target, and a directory's
-    // entries, go.
     let (a, b) = (o.of((1, 1)).unwrap(), o.of((1, 2)).unwrap());
     o.moved((1, 1), (2, 5));
     assert_eq!((o.at(a), o.of((2, 5))), (Ok((2, 5)), Ok(a)));

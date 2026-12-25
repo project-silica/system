@@ -1,17 +1,3 @@
-//! Checks the package store (`silica.pkg.Store`) with two bundles the
-//! test's harness made and signed on the host (`pkgmake`), over two boots
-//! of one data disk.
-//!
-//! `demo-1` holds `bin/tool` ([`TOOL`] bytes of [`tool`]), `empty`,
-//! `share/doc/readme.txt` and two files with the same bytes; `demo-2`
-//! holds the same `bin/tool` and `notes`. The first boot takes them in as
-//! a client and as an attacker would try to (`TEST pkg.<name> PASS` for
-//! each), removes `demo-1` and collects; the second (`pkgcheck.again`)
-//! finds `demo-2` whole and `demo-1` gone.
-//!
-//! Grants: 0 the store with every scope, 1 with `read` alone, then the
-//! files: the manifests and signatures of the two bundles, and a signature
-//! of the first by a signer the machine does not know.
 #![no_std]
 #![no_main]
 
@@ -55,7 +41,6 @@ fn tool(i: usize) -> u8 {
     (i.wrapping_mul(31) ^ (i >> 8)) as u8
 }
 
-/// What the bundles' files hold, by path.
 fn content(path: &str) -> Vec<u8> {
     match path {
         "bin/tool" => (0..TOOL).map(tool).collect(),
@@ -75,7 +60,6 @@ fn lend(cap: Cap, rights: Rights) -> Result<Handle, String> {
     Ok(Handle::new(Cap(slot)))
 }
 
-/// The file the harness provisioned as grant `n`: its frame's bytes.
 fn provisioned(n: u64) -> Result<Vec<u8>, String> {
     let info = sys::inspect_slot(slots::SPACE, grant(n).0).ok().flatten().ok_or(format!("grant {n} is empty: the image lacks a file"))?;
     let lent = Lent::map(grant(n), info.bits, Rights::READ).map_err(|e| format!("grant {n}: {e:?}"))?;
@@ -92,7 +76,6 @@ fn denied<T, E: core::fmt::Debug>(what: &str, r: Result<T, CallError<E>>) -> Res
     }
 }
 
-/// Begin an import of `manifest` with `signature`.
 fn begin(s: &mut Store, memory: &Memory, manifest: &[u8], signature: &[u8]) -> Result<Vec<u8>, CallError<Error>> {
     memory.shared().write_bytes(0, manifest);
     memory.shared().write_bytes(manifest.len(), signature);
@@ -100,7 +83,6 @@ fn begin(s: &mut Store, memory: &Memory, manifest: &[u8], signature: &[u8]) -> R
     Ok(s.begin(frame, manifest.len() as u32)?.id.to_vec())
 }
 
-/// Put `data` as file `index`, in pieces of at most `piece` bytes.
 fn put(s: &mut Store, memory: &Memory, index: u32, data: &[u8], piece: usize) -> Result<(), CallError<Error>> {
     let mut at = 0;
     loop {
@@ -145,8 +127,6 @@ fn sub(d: &mut Dir, name: &str) -> Result<Dir, String> {
     Ok(Dir::from(Channel::owned(d.open_dir(name, 0x1f).map_err(|e| format!("opening {name}: {e:?}"))?.dir)))
 }
 
-/// Every file of the bundle with manifest `m`, read through `root`, is
-/// what the bundle holds.
 fn whole(root: &mut Dir, m: &Manifest<&[u8]>) -> Result<(), String> {
     for f in m.files() {
         let (dirs, name) = f.path.rsplit_once('/').map_or(("", f.path), |(d, n)| (d, n));
@@ -192,8 +172,6 @@ fn run() -> Result<(), String> {
     let memory = Memory::new(21).map_err(|_| "no memory for a frame")?;
 
     if silica_rt::option("again").is_some() {
-        // The second boot: what was committed is there, whole; what was
-        // removed is not.
         let found = listed(&mut all)?;
         if found.len() != 1 || found[0] != (id2.clone(), String::from("demo-2"), 2) {
             return Err(format!("the second boot lists {:?}", found.iter().map(|b| &b.1).collect::<Vec<_>>()));
@@ -209,7 +187,6 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    // Nobody the machine knows signed it; and what was signed is not this.
     match begin(&mut all, &memory, &m1, sx) {
         Err(CallError::Error(Error::Unsigned)) => {}
         other => return Err(format!("a bundle signed by an unknown signer: {other:?}")),
@@ -234,7 +211,6 @@ fn run() -> Result<(), String> {
     }
     pass("unsigned_refused");
 
-    // Taken in: each file must be the one the manifest names.
     if begin(&mut all, &memory, &m1, s1).map_err(|e| format!("begin: {e:?}"))? != id1 {
         return Err("begin returned another identity".into());
     }
@@ -273,7 +249,6 @@ fn run() -> Result<(), String> {
         put_count += 1;
         from = need.index + 1;
     }
-    // Two files with the same bytes are one in the store.
     if put_count != p1.len() - 1 {
         return Err(format!("{put_count} files were put for a bundle of {} with two alike", p1.len()));
     }
@@ -299,8 +274,6 @@ fn run() -> Result<(), String> {
     all.verify(&id1).map_err(|e| format!("verify: {e:?}"))?;
     pass("read");
 
-    // A bundle never changes, whoever holds its directories and whatever
-    // rights they ask for.
     denied("create_file in a bundle", root.create_file("x"))?;
     denied("create_dir in a bundle", root.create_dir("x"))?;
     denied("unlink in a bundle", root.unlink("empty"))?;
@@ -319,7 +292,6 @@ fn run() -> Result<(), String> {
     }
     pass("immutable");
 
-    // The scopes of the store itself.
     denied("begin with read alone", begin(&mut reader, &memory, &m2, s2))?;
     denied("remove with read alone", reader.remove(&id1))?;
     denied("collect with read alone", reader.collect())?;
@@ -330,7 +302,6 @@ fn run() -> Result<(), String> {
     }
     pass("scopes");
 
-    // A second bundle shares a file: only what the store lacks is put.
     begin(&mut all, &memory, &m2, s2).map_err(|e| format!("begin demo-2: {e:?}"))?;
     let need = all.need(0).map_err(|e| format!("need: {e:?}"))?;
     let lacking = p2.file(need.index as usize).map(|f| f.path);
@@ -346,8 +317,6 @@ fn run() -> Result<(), String> {
     whole(&mut second, &p2)?;
     pass("shared_files");
 
-    // A bundle stays open for whoever was given it, whatever other bundles
-    // are opened after it: these three have manifests of a megabyte.
     let mut others = Vec::new();
     for n in 0..3 {
         let (m, s) = (provisioned(7 + 2 * n)?, provisioned(8 + 2 * n)?);
@@ -368,8 +337,6 @@ fn run() -> Result<(), String> {
     }
     pass("stays_open");
 
-    // Removal: the bundle's directories name nothing; collecting frees
-    // what only it named, and nothing another bundle names.
     let mut held =
         File::from(Channel::owned(sub(&mut share, "doc")?.open_file("readme.txt", 1).map_err(|e| format!("open_file: {e:?}"))?.file));
     all.remove(&id1).map_err(|e| format!("remove: {e:?}"))?;

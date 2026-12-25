@@ -1,7 +1,3 @@
-//! The interpreter against the processor: tests/programs/differential.c
-//! built by clang for the host and for wasm32; each export, run by the
-//! interpreter, must give the bits the host's build printed.
-
 use silica_wasm::{Host, Limits, Machine, Module, Trap};
 use std::path::PathBuf;
 use std::process::Command;

@@ -1,14 +1,8 @@
-//! Typed localization catalogs, CLDR plural rules, argument formatting, and RTL layout mirroring.
-//!
-//! All user-visible UI strings resolve through [`Catalog`] and typed [`TextKey`] variants
-//! (no ad-hoc string concatenation or runtime format-string panics).
-
 use alloc::format;
 use alloc::string::{String, ToString};
 
 use crate::gamma::Rect;
 
-/// Supported UI locales (English source catalog + Arabic RTL + Spanish).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Locale {
     #[default]
@@ -17,7 +11,6 @@ pub enum Locale {
     Es,
 }
 
-/// Horizontal UI layout direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LayoutDir {
     Ltr,
@@ -25,7 +18,6 @@ pub enum LayoutDir {
 }
 
 impl Locale {
-    /// Parse a BCP-47 language tag (e.g. `"en"`, `"en-US"`, `"ar"`, `"ar-EG"`, `"es-419"`).
     pub fn from_tag(tag: &str) -> Self {
         let primary = tag.split(['-', '_']).next().unwrap_or("");
         if primary.eq_ignore_ascii_case("ar") {
@@ -37,7 +29,6 @@ impl Locale {
         }
     }
 
-    /// Canonical BCP-47 language tag.
     #[inline]
     pub const fn tag(self) -> &'static str {
         match self {
@@ -47,7 +38,6 @@ impl Locale {
         }
     }
 
-    /// Native display name of the locale.
     #[inline]
     pub const fn native_name(self) -> &'static str {
         match self {
@@ -57,20 +47,17 @@ impl Locale {
         }
     }
 
-    /// Whether this locale uses right-to-left layout mirroring.
     #[inline]
     pub const fn is_rtl(self) -> bool {
         matches!(self, Self::Ar)
     }
 
-    /// Primary horizontal layout direction for this locale.
     #[inline]
     pub const fn layout_dir(self) -> LayoutDir {
         if self.is_rtl() { LayoutDir::Rtl } else { LayoutDir::Ltr }
     }
 }
 
-/// Mirror `child` horizontally inside `container` for RTL layout.
 #[inline]
 pub const fn mirror_rect(container: Rect, child: Rect) -> Rect {
     let offset_from_left = child.x.saturating_sub(container.x);
@@ -78,7 +65,6 @@ pub const fn mirror_rect(container: Rect, child: Rect) -> Rect {
     Rect::new(new_x, child.y, child.w, child.h)
 }
 
-/// Position `child` inside `container`, mirroring horizontally when `dir == LayoutDir::Rtl`.
 #[inline]
 pub const fn place_rect(container: Rect, child: Rect, dir: LayoutDir) -> Rect {
     match dir {
@@ -87,7 +73,6 @@ pub const fn place_rect(container: Rect, child: Rect, dir: LayoutDir) -> Rect {
     }
 }
 
-/// CLDR cardinal plural categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PluralCategory {
     Zero,
@@ -98,7 +83,6 @@ pub enum PluralCategory {
     Other,
 }
 
-/// Evaluate CLDR cardinal plural category for `count` in `locale`.
 pub const fn plural_category(locale: Locale, count: u64) -> PluralCategory {
     match locale {
         Locale::En | Locale::Es => {
@@ -129,7 +113,6 @@ pub const fn plural_category(locale: Locale, count: u64) -> PluralCategory {
     }
 }
 
-/// Typed desktop message keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextKey {
     ThemeLight,
@@ -155,42 +138,33 @@ pub enum TextKey {
     Privacy,
     Revoke,
     NoResults,
-    /// Pluralized: `{n} item(s)`
     ItemCount,
-    /// Pluralized: `{n} window(s)`
     WindowCount,
-    /// Pluralized: `{n} active permission(s)`
     PermissionCount,
-    /// Parameterized: `Welcome, {arg}`
     WelcomeUser,
 }
 
-/// Read-only typed string catalog bound to a [`Locale`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Catalog {
     locale: Locale,
 }
 
 impl Catalog {
-    /// Create a catalog for `locale`.
     #[inline]
     pub const fn new(locale: Locale) -> Self {
         Self { locale }
     }
 
-    /// Active locale of this catalog.
     #[inline]
     pub const fn locale(&self) -> Locale {
         self.locale
     }
 
-    /// Active layout direction of this catalog.
     #[inline]
     pub const fn layout_dir(&self) -> LayoutDir {
         self.locale.layout_dir()
     }
 
-    /// Look up a static localized string for `key`.
     pub const fn get(&self, key: TextKey) -> &'static str {
         match (self.locale, key) {
             (Locale::En, TextKey::ThemeLight) => "Light",
@@ -279,7 +253,6 @@ impl Catalog {
         }
     }
 
-    /// Format a count-pluralized key using CLDR plural rules for this catalog's locale.
     pub fn format_count(&self, key: TextKey, count: u64) -> String {
         let cat = plural_category(self.locale, count);
         match (self.locale, key, cat) {
@@ -319,7 +292,6 @@ impl Catalog {
         }
     }
 
-    /// Format a parameterized string with one substituted argument.
     pub fn format_arg(&self, key: TextKey, arg: &str) -> String {
         match (self.locale, key) {
             (Locale::En, TextKey::WelcomeUser) => format!("Welcome, {arg}"),

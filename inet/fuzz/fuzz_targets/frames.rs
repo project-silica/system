@@ -1,6 +1,3 @@
-//! A frame from the wire, through every parser the stack chains: Ethernet,
-//! then ARP or IPv4, then ICMP, UDP or TCP, then DHCP. Nothing may panic, and
-//! every view a parser returns must lie inside the bytes it was given.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -20,11 +17,6 @@ fn inside(outer: &[u8], inner: &[u8]) {
 fuzz_target!(|frame: &[u8]| {
     let Ok(f) = ether::parse(frame) else { return };
     inside(frame, f.payload);
-    // Each parser sees the payload whatever the EtherType says: a hostile
-    // peer chooses it.
-    // A hostile ARP packet through the neighbour table: whatever it says,
-    // the router's entry, never asked about again here, keeps its address,
-    // and a claim on our own address is a conflict, never a neighbour.
     if let Ok(a) = arp::parse(f.payload) {
         let mut t = Neighbours::<4>::new();
         t.asked(ROUTER);
@@ -42,8 +34,6 @@ fuzz_target!(|frame: &[u8]| {
     inside(f.payload, p.payload);
     if let Ok(m) = icmp::parse(p.payload) {
         inside(p.payload, m.data);
-        // A router's "fragmentation needed": what it quotes lies in what
-        // it carried.
         if let Some((_, q)) = icmp::too_big(&m) {
             assert!(m.data.len() >= 28 && q.src.0 == m.data[12..16]);
         }
@@ -58,14 +48,9 @@ fuzz_target!(|frame: &[u8]| {
         if let Ok(reply) = ntp::parse(d.data) {
             for stamp in [reply.receive, reply.transmit] {
                 if let Some(ns) = ntp::to_unix_ns(stamp) {
-                    // Truncation to a nanosecond loses less than five
-                    // binary fraction ticks, including at an era boundary.
                     assert!(stamp.wrapping_sub(ntp::from_unix_ns(ns)) <= 5);
                 }
             }
-            // Whatever times a hostile server sends, an answer believed has
-            // a round trip within the bound and moves the clock no more
-            // than the step allowed (the client's times from the frame too).
             if let (Some(t2), Some(t3), Some(t1)) =
                 (ntp::to_unix_ns(reply.receive), ntp::to_unix_ns(reply.transmit), ntp::to_unix_ns(reply.originate))
             {
@@ -76,7 +61,5 @@ fuzz_target!(|frame: &[u8]| {
             }
         }
     }
-    // A UDP payload taken straight as DHCP too: the option walk is the
-    // deepest parser and the checksum would hide it from most inputs.
     let _ = dhcp::parse(p.payload);
 });

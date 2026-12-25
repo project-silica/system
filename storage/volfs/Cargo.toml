@@ -13,8 +13,6 @@ test = false
 bench = false
 
 [features]
-# A test image's build: what a volume's names can ask of it (`harness.rs`).
-# No image a machine runs is built with it.
 harness = []
 
 [dependencies]

@@ -1,13 +1,3 @@
-//! Pure `#![no_std]` Silica OS desktop compositor engine.
-//!
-//! Manages multi-output virtual desktop geometry, per-rect damage accumulation
-//! and coalescing, z-ordered layered windows (`Normal`, `Dialog`, `Overlay`,
-//! `Login`) with 8-edge resizing, drag hysteresis, minimize/restore, and tiling,
-//! true pointer capture & `PointerLeave` semantics, multi-shape cursors,
-//! focus-gated system clipboard, interactive Dock popovers (`Audio`, `Clock`,
-//! `Network`, scrollable `Capability Shield`), Command Prism, cached
-//! Silica Glass wallpaper, reusable `BlurScratch`, and cached root
-//! `silica.ui.A11y` tree construction and dispatch.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -46,55 +36,31 @@ pub use window::{
     PopupConfig, TextInputState, WindowChromeRects, WindowPhase, WindowRegions, WindowState, scale_px, wire_to_material_kind,
 };
 
-/// Maximum concurrent client surfaces accepted globally across the desktop.
 pub const MAX_SURFACES: usize = 256;
-/// Maximum concurrent client surfaces accepted per application identity (holder-paid).
 pub const MAX_SURFACES_PER_APP: usize = 64;
-/// Maximum simultaneous display outputs tracked by the compositor.
 pub const MAX_OUTPUTS: usize = 4;
-/// Maximum glass backdrop regions accepted per surface.
 pub const MAX_GLASS_REGIONS: usize = MAX_CLIENT_REGIONS;
-/// Number of 16-byte `UiEvent` records per 4 KiB client event ring (`64 + 128 * 16 = 2112 <= 4096`).
 pub const EVENT_RING_CAPACITY: u32 = 128;
-/// Top window header strip height (in pixels) matching `silica_ui::chrome::WINDOW_HEADER_H`.
 pub const WINDOW_HEADER_H: i32 = CHROME_WINDOW_HEADER_H as i32;
-/// Minimum floating window width during interactive resize.
 pub const MIN_WIN_W: u32 = 280;
-/// Minimum floating window height during interactive resize.
 pub const MIN_WIN_H: u32 = 200;
-/// Maximum UTF-8 byte length stored in legacy `clipboard_set` / `clipboard_get`.
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
-/// Maximum byte length stored in a typed `clipboard_offer` or `start_drag` payload (1 MiB).
 pub const MAX_CLIPBOARD_OFFER_BYTES: usize = 1 << 20;
-/// Maximum total byte length across all MIME entries in `clipboard_offer_mime` (64 MiB).
 pub const MAX_CLIPBOARD_TOTAL_BYTES: usize = 64 << 20;
-/// Maximum distinct MIME types stored concurrently in the system clipboard.
 pub const MAX_CLIPBOARD_MIMES: usize = 16;
-/// Outer corner radius (in pixels) applied to Silica Glass windows.
 const WINDOW_CORNER_RADIUS: u32 = Radii::WINDOW;
-/// Magnetic edge alignment threshold (in pixels) when gliding a window near screen borders.
 const EDGE_MAGNET_PX: i32 = 8;
-/// Double-click interval (in nanoseconds) on a window header to toggle Maximize/Restore.
 const HEADER_DBLCLICK_NS: u64 = 350_000_000;
-/// Maximum spatial pointer drift (in pixels) between clicks of a header double-click.
 const HEADER_DBLCLICK_DIST_PX: i32 = 6;
-/// Drag hysteresis threshold (in pixels) for floating windows before movement begins.
 const DRAG_HYSTERESIS_PX: i32 = 4;
-/// Drag hysteresis threshold (in pixels) for tiled/maximized windows before unsnapping.
 const TILED_DRAG_HYSTERESIS_PX: i32 = 6;
-/// Duration of critically damped chrome/snap animations (140 ms).
 pub const ANIMATION_DURATION_NS: u64 = 140_000_000;
-/// Nominal 60 Hz frame pacing interval while an animation is in flight (~16.67 ms).
 pub const FRAME_INTERVAL_NS: u64 = 16_666_667;
-/// Maximum queued global shell hotkeys preserved in FIFO order.
 const MAX_PENDING_HOTKEYS: usize = 16;
-/// Maximum remembered floating window geometries cached per `app_id`.
 const MAX_REMEMBERED_GEOMETRY: usize = 32;
 
-/// USB HID keyboard usage codes (Page 7) re-exported from [`silica_ui::keys`].
 pub use silica_ui::keys as hid;
 
-/// Convert protocol wire [`WireTheme`] to [`ThemeKind`].
 #[inline]
 pub const fn wire_to_theme(t: WireTheme) -> ThemeKind {
     match t {
@@ -103,7 +69,6 @@ pub const fn wire_to_theme(t: WireTheme) -> ThemeKind {
     }
 }
 
-/// Convert [`ThemeKind`] to protocol wire [`WireTheme`].
 #[inline]
 pub const fn theme_to_wire(t: ThemeKind) -> WireTheme {
     match t {
@@ -112,7 +77,6 @@ pub const fn theme_to_wire(t: ThemeKind) -> WireTheme {
     }
 }
 
-/// Encode `UiEvent::Configure` flags from window state.
 #[inline]
 pub const fn encode_configure_flags(focused: bool, dark: bool, tile: Tile) -> u32 {
     silica_protocols::ui::events::configure_flags(focused, dark, tile.raw())
@@ -125,8 +89,6 @@ const fn button_bit(button: u16) -> u8 {
 
 #[inline]
 fn effective_layer(win: &WindowState) -> u8 {
-    // Fullscreen app/dialog windows sit strictly above anchored shell Panels (Dock)
-    // while staying below Overlays, Popups, and Login.
     if win.tile == Tile::Fullscreen
         && !matches!(win.role, SurfaceRole::Login | SurfaceRole::Popup | SurfaceRole::Overlay | SurfaceRole::Panel)
     {
@@ -142,7 +104,6 @@ fn effective_layer(win: &WindowState) -> u8 {
     }
 }
 
-/// Compositor performance and idle-wakeup counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompositorStats {
     pub frames_rendered: u64,
@@ -151,19 +112,15 @@ pub struct CompositorStats {
     pub damage_pixels: u64,
 }
 
-/// Active drag-and-drop offer created by `Surface::start_drag @20`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DragOffer {
     pub source_surface: u32,
     pub mime_types: Vec<String>,
     pub payload: Vec<u8>,
-    /// Surface currently hovered during the drag (may equal `source_surface` for intra-window drags).
     pub target_surface: Option<u32>,
-    /// Whether the current target surface accepted the drag via `Surface::drag_accept @25`.
     pub accepted: bool,
 }
 
-/// USB HID keyboard modifier state and US-ASCII translation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyboardState {
     left_ctrl: bool,
@@ -176,16 +133,12 @@ pub struct KeyboardState {
     right_super: bool,
     caps_lock: bool,
     super_tap_candidate: bool,
-    /// Pending dead-key accent waiting for its base character (`'`, `` ` ``, `^`, `~`, `"`).
     pending_dead: Option<u8>,
 }
 
-/// Initial hold delay before compositor key repeat starts (400 ms).
 pub const KEY_REPEAT_DELAY_NS: u64 = 400_000_000;
-/// Interval between repeated key events once repeating (40 ms = 25 Hz).
 pub const KEY_REPEAT_INTERVAL_NS: u64 = 40_000_000;
 
-/// Active held non-modifier key awaiting compositor repeat (`None` when idle -> 0 idle wakeups).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeldKey {
     usage: u16,
@@ -208,7 +161,6 @@ const fn is_modifier_usage(usage: u16) -> bool {
     )
 }
 
-/// Combine a pending dead accent with a base ASCII character into a composed Unicode scalar.
 const fn compose_dead_char(dead: u8, base: char) -> Option<char> {
     match (dead, base) {
         (b'\'', 'a') => Some('á'),
@@ -248,7 +200,6 @@ const fn compose_dead_char(dead: u8, base: char) -> Option<char> {
 }
 
 impl KeyboardState {
-    /// Current modifier bitmask (`MOD_SHIFT | MOD_CTRL | MOD_ALT | MOD_SUPER`).
     #[inline]
     pub const fn mods(&self) -> u8 {
         let mut m = 0u8;
@@ -267,8 +218,6 @@ impl KeyboardState {
         m
     }
 
-    /// Update modifier state for `(usage, down)`. Returns `true` when a standalone `Super`
-    /// key tap just completed on release.
     fn update_modifiers(&mut self, usage: u16, down: bool) -> bool {
         match usage {
             hid::KEY_LCTRL => {
@@ -342,19 +291,16 @@ impl KeyboardState {
         false
     }
 
-    /// Translate USB HID usage using `layout`, Shift, AltGr (Right-Alt), and Caps Lock.
     pub fn translate_char_with(&self, usage: u16, layout: KeymapId) -> Option<char> {
         let shift = self.left_shift || self.right_shift;
         layout.translate(usage, shift, self.right_alt, self.caps_lock)
     }
 
-    /// Translate USB HID usage under the default US layout (backward-compatible helper).
     pub fn translate_char(&self, usage: u16) -> Option<char> {
         self.translate_char_with(usage, KeymapId::Us)
     }
 }
 
-/// Which top-right window header control is currently hovered or pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowCtrl {
     Minimize,
@@ -363,7 +309,6 @@ enum WindowCtrl {
     Close,
 }
 
-/// Active Alt+Tab / Super+Tab MRU window switcher session.
 #[derive(Clone, Debug)]
 struct TabCycleState {
     order: Vec<u32>,
@@ -371,7 +316,6 @@ struct TabCycleState {
     mod_mask: u8,
 }
 
-/// Active critically damped cubic-out animation state (`None` when settled -> 0 idle wakeups).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AnimationState {
     start_ns: u64,
@@ -380,16 +324,12 @@ struct AnimationState {
     progress_milli: u32,
 }
 
-/// Target binding for a compositor-owned or client-pushed A11y node so `perform_a11y_action` dispatches semantically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum A11yTarget {
     Window(u32),
-    /// Non-blocking client-pushed a11y node `(window_id, client_node_id)` dispatched via `UiEvent::A11yPerform`.
     ClientNode(u32, u32),
 }
 
-/// Pure `#![no_std]` compositor core holding windows, cached wallpaper, damage trackers,
-/// unified `Grab` input state, keymap, typed clipboard/DnD, material service, and root A11y tree.
 pub struct CompositorCore {
     outputs: Vec<OutputGeometry>,
     damage: Vec<DamageTracker>,
@@ -405,18 +345,15 @@ pub struct CompositorCore {
     windows: Vec<WindowState>,
     remembered_geometry: Vec<(String, Rect)>,
     next_surface_id: u32,
-    // Window chrome interaction state
     hovered_win_ctrl: Option<(u32, WindowCtrl)>,
     pressed_win_ctrl: Option<(u32, WindowCtrl)>,
     hovered_resize_edge: Option<(u32, ResizeEdge)>,
     last_header_click: Option<(u32, u64, i32, i32)>,
-    // Unified grab & hover tracking
     grab: Grab,
     dismiss_swallow_buttons: u8,
     hovered_surface: Option<u32>,
     active_cursor: Cursor,
     custom_cursor_gen: u64,
-    // Pointer, keyboard, international layout, focus-gated typed clipboard & DnD
     cursor_x: i32,
     cursor_y: i32,
     cursor_visible: bool,
@@ -434,20 +371,15 @@ pub struct CompositorCore {
     privacy_screen: bool,
     drag_offer: Option<DragOffer>,
     dropped_offer: Option<(u32, DragOffer)>,
-    // Optional explicit animation state (0 idle wakeups when settled)
     animation: Option<AnimationState>,
     startup: bool,
     stats: CompositorStats,
     materials: MaterialService,
-    /// What a repaint puts back around its damage after recomposing out to
-    /// the glass halo (see `compose_output_rects`): at most one output.
     ring_scratch: Vec<u32>,
-    // Cached A11y tree (rebuilt only on structural state changes)
     a11y: A11yTree,
     a11y_dirty: bool,
     a11y_targets: Vec<(u32, A11yTarget)>,
     window_a11y_ids: Vec<(u32, u32)>,
-    // Shell hotkey queue, window-watch dirty bit, & client UI events
     pending_hotkeys: Vec<ShellHotkey>,
     windows_changed: bool,
     outgoing_events: Vec<(u32, UiEvent)>,
@@ -461,7 +393,6 @@ impl Default for CompositorCore {
 }
 
 impl CompositorCore {
-    /// Construct a new compositor core with default `DaylightQuartz` theme and no outputs yet.
     pub fn new() -> Self {
         Self {
             outputs: Vec::new(),
@@ -520,7 +451,6 @@ impl CompositorCore {
         }
     }
 
-    /// Replace active display outputs (clamped to [`MAX_OUTPUTS`]) and mark all outputs dirty.
     pub fn set_outputs(&mut self, mut outputs: Vec<OutputGeometry>) {
         if outputs.len() > MAX_OUTPUTS {
             outputs.truncate(MAX_OUTPUTS);
@@ -551,8 +481,6 @@ impl CompositorCore {
         }
         self.wallpaper_theme = None;
         if let Some(primary) = self.primary_output() {
-            // The client keeps its old buffer until it acknowledges this
-            // configure. Recompute geometry without remapping minimized tabs.
             let dark = self.theme.is_dark();
             for i in 0..self.windows.len() {
                 let w = &self.windows[i];
@@ -600,8 +528,6 @@ impl CompositorCore {
         }
     }
 
-    /// Update the HiDPI scale percentage (`100..=400`) for output `output_id` and
-    /// configure every window currently on that output with the new scale and serial.
     pub fn set_output_scale(&mut self, output_id: u32, scale_pct: u32) -> bool {
         let clamped = scale_pct.clamp(100, 400);
         let Some(out) = self.outputs.iter_mut().find(|o| o.id == output_id) else {
@@ -618,7 +544,6 @@ impl CompositorCore {
         true
     }
 
-    /// Effective HiDPI scale percentage for the output containing `rect`'s center.
     fn scale_for_rect(&self, rect: Rect) -> u32 {
         let cx = rect.x + (rect.w as i32) / 2;
         let cy = rect.y + (rect.h as i32) / 2;
@@ -630,7 +555,6 @@ impl CompositorCore {
             .map_or(100, |o| o.effective_scale_pct())
     }
 
-    /// Re-evaluate every window's output scale and push `UiEvent::Configure` when changed.
     fn sync_window_scales(&mut self) {
         let dark = self.theme.is_dark();
         let mut updates = Vec::new();
@@ -647,18 +571,15 @@ impl CompositorCore {
         }
     }
 
-    /// Active display outputs.
     #[inline]
     pub fn outputs(&self) -> &[OutputGeometry] {
         &self.outputs
     }
 
-    /// Primary output (first with `primary == true`, else index 0).
     pub fn primary_output(&self) -> Option<OutputGeometry> {
         self.outputs.iter().copied().find(|o| o.primary).or_else(|| self.outputs.first().copied())
     }
 
-    /// Bounding rectangle of the virtual desktop across all outputs.
     pub fn desktop_bounds(&self) -> Rect {
         let mut r = Rect::EMPTY;
         for o in &self.outputs {
@@ -667,12 +588,10 @@ impl CompositorCore {
         r
     }
 
-    /// Active panels currently registered across outputs.
     fn active_panels(&self) -> Vec<PanelConfig> {
         self.windows.iter().filter_map(|w| if !w.phase.is_dead() { w.panel } else { None }).collect()
     }
 
-    /// Usable tiling work area for a specific output (subtracts shell `Panel` exclusive zones).
     fn work_area_for_output(&self, o: OutputGeometry) -> Rect {
         let panels = self.active_panels();
         let w = layout::work_area_with_panels(o, &panels, 0);
@@ -680,7 +599,6 @@ impl CompositorCore {
         Rect::new(w.x, w.y, w.w, w.h.max(min_h).min(o.height.max(1)))
     }
 
-    /// Usable tiling work area on the primary output.
     pub fn work_area(&self) -> Rect {
         match self.primary_output() {
             Some(p) => self.work_area_for_output(p),
@@ -688,7 +606,6 @@ impl CompositorCore {
         }
     }
 
-    /// Usable work area for the output containing `(px, py)` (falling back to primary output).
     pub fn work_area_for_point(&self, px: i32, py: i32) -> Rect {
         if let Some(o) = self.outputs.iter().copied().find(|o| o.desktop_rect().contains(px, py)) {
             self.work_area_for_output(o)
@@ -697,7 +614,6 @@ impl CompositorCore {
         }
     }
 
-    /// Usable work area for the output containing the center of `rect`.
     pub fn work_area_for_rect(&self, rect: Rect) -> Rect {
         let cx = rect.x.saturating_add((rect.w / 2) as i32);
         let cy = rect.y.saturating_add((rect.h / 2) as i32);
@@ -712,14 +628,11 @@ impl CompositorCore {
         }
     }
 
-    /// Current visual theme (`DaylightQuartz` or `DarkPrism`).
     #[inline]
     pub const fn theme_kind(&self) -> ThemeKind {
         self.theme
     }
 
-    /// Switch the live visual theme, invalidate the cached wallpaper, mark all outputs dirty,
-    /// and send every open surface a new `Configure` carrying it.
     pub fn set_theme(&mut self, kind: ThemeKind) {
         if self.theme == kind {
             return;
@@ -737,18 +650,15 @@ impl CompositorCore {
         }
     }
 
-    /// Toggle between `DaylightQuartz` and `DarkPrism`.
     pub fn toggle_theme(&mut self) {
         self.set_theme(self.theme.toggled());
     }
 
-    /// Current system accent palette index (`0..=7`).
     #[inline]
     pub const fn accent(&self) -> u8 {
         self.accent
     }
 
-    /// Update the live system accent palette index (`0..=7`) and reconfigure all open surfaces.
     pub fn set_accent(&mut self, accent: u8) {
         let clamped = accent.min(7);
         if self.accent == clamped {
@@ -765,30 +675,25 @@ impl CompositorCore {
         }
     }
 
-    /// Current active input grab owned by the compositor.
     #[inline]
     pub fn active_grab(&self) -> &Grab {
         &self.grab
     }
 
-    /// Currently hovered client surface ID, if any.
     #[inline]
     pub const fn hovered_window_id(&self) -> Option<u32> {
         self.hovered_surface
     }
 
-    /// Latest level-triggered [`SurfaceState`] for surface `id` (published via the seqlock slot).
     pub fn latest_surface_state(&self, id: u32) -> Option<SurfaceState> {
         self.configure_for(id).map(Configure::to_surface_state)
     }
 
-    /// Whether accessibility "Reduce Transparency" is enabled (opaque glass fallback).
     #[inline]
     pub const fn reduce_transparency(&self) -> bool {
         self.reduce_transparency
     }
 
-    /// Toggle accessibility "Reduce Transparency" across all compositor glass regions.
     pub fn set_reduce_transparency(&mut self, enabled: bool) {
         if self.reduce_transparency != enabled {
             self.reduce_transparency = enabled;
@@ -796,13 +701,11 @@ impl CompositorCore {
         }
     }
 
-    /// Active international keyboard layout table.
     #[inline]
     pub const fn keyboard_layout(&self) -> KeymapId {
         self.keymap
     }
 
-    /// Switch the active international keyboard layout table by ID (`"us"`, `"uk"`, `"de"`, `"fr"`, `"es"`, `"jp"`, `"ar"`).
     pub fn set_keyboard_layout(&mut self, layout_id: &str) {
         let keymap = KeymapId::from_id(layout_id);
         self.keyboard.pending_dead = None;
@@ -818,22 +721,17 @@ impl CompositorCore {
         }
     }
 
-    /// Whether the session is currently locked (hides all non-Login user windows).
     #[inline]
     pub const fn is_locked(&self) -> bool {
         self.locked
     }
 
-    /// Set lock state; locking dismisses popups/drag/resize/capture, hides user windows,
-    /// and focuses Login surface.
     pub fn set_locked(&mut self, locked: bool) {
         if self.locked == locked {
             return;
         }
         self.locked = locked;
         self.held_key = None;
-        // Queued commands and partially entered chords belong to the
-        // previous input context. Preserve only the latched Caps Lock.
         self.pending_hotkeys.clear();
         self.keyboard = KeyboardState { caps_lock: self.keyboard.caps_lock, ..KeyboardState::default() };
         self.grab.clear();
@@ -858,36 +756,27 @@ impl CompositorCore {
         self.mark_all_outputs_dirty();
     }
 
-    /// Read current z-ordered windows (back-to-front, layered by [`SurfaceRole`]).
     #[inline]
     pub fn windows(&self) -> &[WindowState] {
         &self.windows
     }
 
-    /// Open application windows for the Dock and switcher, front to back.
     pub fn application_windows(&self) -> impl Iterator<Item = &WindowState> {
-        // show_surface establishes focus order on first presentation. A
-        // configured surface can still arrive behind a later launch. The
-        // visible flag survives minimization so the shell can restore it.
         self.windows.iter().rev().filter(|w| w.visible && matches!(w.role, SurfaceRole::Normal | SurfaceRole::Dialog))
     }
 
-    /// Look up a window by ID.
     pub fn window(&self, id: u32) -> Option<&WindowState> {
         self.windows.iter().find(|w| w.id == id)
     }
 
-    /// Currently focused window ID, if any.
     pub fn focused_window_id(&self) -> Option<u32> {
         self.windows.iter().find(|w| w.focused).map(|w| w.id)
     }
 
-    /// Return and clear whether the window list, focus, titles, tiles, theme, or lock state changed.
     pub fn take_windows_changed(&mut self) -> bool {
         core::mem::take(&mut self.windows_changed)
     }
 
-    /// Execute a shell-initiated window management action (`Compositor::control_window @22`).
     pub fn control_window(&mut self, surface_id: u32, action: WindowAction, now_ns: u64) -> Result<(), CompError> {
         let exists = self.windows.iter().any(|w| w.id == surface_id && !w.phase.is_dead());
         if !exists {
@@ -925,14 +814,11 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Current pointer coordinates in virtual desktop space and visibility flag.
     #[inline]
     pub const fn cursor(&self) -> (i32, i32, bool) {
         (self.cursor_x, self.cursor_y, self.cursor_visible)
     }
 
-    /// Effective pointer cursor shape considering resize edges, drags, chrome hover,
-    /// captured surface, and hovered client surface.
     pub fn effective_cursor(&self) -> Cursor {
         match &self.grab {
             Grab::Resize { edge, .. } => return edge.cursor(),
@@ -965,7 +851,6 @@ impl CompositorCore {
         Cursor::Default
     }
 
-    /// Active custom RGBA8888 cursor bitmap for the current cursor surface, if `effective_cursor() == Cursor::Custom`.
     pub fn effective_custom_cursor(&self) -> Option<&CustomCursor> {
         if self.effective_cursor() != Cursor::Custom {
             return None;
@@ -977,13 +862,11 @@ impl CompositorCore {
         self.window(wid).and_then(|w| w.custom_cursor.as_ref())
     }
 
-    /// Monotonic generation bumped whenever any client updates a custom cursor bitmap.
     #[inline]
     pub const fn custom_cursor_generation(&self) -> u64 {
         self.custom_cursor_gen
     }
 
-    /// HiDPI scale percentage (`100..=400`) of the output containing `(x, y)` (default `100`).
     pub fn cursor_scale_pct_at(&self, x: i32, y: i32) -> u32 {
         self.outputs
             .iter()
@@ -993,7 +876,6 @@ impl CompositorCore {
             .map_or(100, |o| o.effective_scale_pct())
     }
 
-    /// Update the pointer cursor shape requested by client surface `id`.
     pub fn set_surface_cursor(&mut self, id: u32, cursor: Cursor, hw_cursor: bool) -> bool {
         let old_rect = self.current_cursor_damage_rect();
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
@@ -1007,7 +889,6 @@ impl CompositorCore {
         true
     }
 
-    /// Upload a client-defined RGBA8888 cursor image (1..=64 px) and select `Cursor::Custom`.
     #[allow(clippy::too_many_arguments)]
     pub fn set_surface_custom_cursor(
         &mut self,
@@ -1037,9 +918,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Focus-gated clipboard write (`Surface::clipboard_set @10`): ONLY succeeds while
-    /// `surface_id` holds input focus (`Error::Denied` otherwise). Text over
-    /// [`MAX_CLIPBOARD_BYTES`] is refused whole (`Error::InvalidSize`), never cut.
     pub fn clipboard_set(&mut self, surface_id: u32, text: &str) -> Result<(), SurfaceError> {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
@@ -1057,8 +935,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Focus-gated clipboard read (`Surface::clipboard_get @11`): ONLY succeeds while
-    /// `surface_id` holds input focus (`Error::Denied` otherwise).
     pub fn clipboard_get(&self, surface_id: u32) -> Result<&str, SurfaceError> {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
@@ -1066,7 +942,6 @@ impl CompositorCore {
         Ok(&self.clipboard)
     }
 
-    /// Focus-gated typed clipboard offer (`Surface::clipboard_offer @17`).
     pub fn clipboard_offer(&mut self, surface_id: u32, mime_types: Vec<String>, payload: Vec<u8>) -> Result<(), SurfaceError> {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
@@ -1092,9 +967,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Focus-gated per-MIME clipboard offer (`Surface::clipboard_offer_mime @30`).
-    /// Preserves existing MIME representations unless `clear_others` is true, up
-    /// to [`MAX_CLIPBOARD_TOTAL_BYTES`] (64 MiB) across all active MIME types.
     pub fn clipboard_offer_mime(
         &mut self,
         surface_id: u32,
@@ -1132,9 +1004,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Focus-gated lazy multi-MIME clipboard offer (`Surface::clipboard_offer_lazy @32`):
-    /// records the advertised MIME list without eagerly copying payload bytes into
-    /// compositor memory.
     pub fn clipboard_offer_lazy(&mut self, surface_id: u32, mime_types: Vec<String>) -> Result<(), SurfaceError> {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
@@ -1149,12 +1018,10 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Surface currently owning a lazy clipboard offer, if any.
     pub fn clipboard_lazy_owner(&self) -> Option<u32> {
         self.clipboard_lazy_owner
     }
 
-    /// Focus-gated check whether `mime_type` is offered by the active clipboard.
     pub fn clipboard_has_mime(&self, surface_id: u32, mime_type: &str) -> Result<bool, SurfaceError> {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
@@ -1162,7 +1029,6 @@ impl CompositorCore {
         Ok(self.clipboard_types.iter().any(|t| t == mime_type))
     }
 
-    /// Query MIME types currently offered by the clipboard (`Surface::clipboard_types @18`).
     pub fn clipboard_types(&self, surface_id: u32) -> Result<&[String], SurfaceError> {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
@@ -1170,7 +1036,6 @@ impl CompositorCore {
         Ok(&self.clipboard_types)
     }
 
-    /// Focus-gated typed clipboard read (`Surface::clipboard_read @19`).
     pub fn clipboard_read(&self, surface_id: u32, mime_type: &str) -> Result<&[u8], SurfaceError> {
         if self.focused_window_id() != Some(surface_id) {
             return Err(SurfaceError::Denied);
@@ -1178,8 +1043,6 @@ impl CompositorCore {
         self.clipboard_mimes.get(mime_type).map(Vec::as_slice).ok_or(SurfaceError::Denied)
     }
 
-    /// Focus-gated pointer lock (`Surface::lock_pointer @29`).
-    /// Released unconditionally on Escape, focus change, or surface removal.
     pub fn lock_pointer(&mut self, surface_id: u32, locked: bool) -> Result<(), SurfaceError> {
         if locked {
             if self.focused_window_id() != Some(surface_id) {
@@ -1192,13 +1055,10 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Currently pointer-locked surface id, if any.
     pub fn pointer_locked_surface(&self) -> Option<u32> {
         self.pointer_locked_surface
     }
 
-    /// Route relative pointer motion when a surface holds pointer lock.
-    /// Returns `true` if consumed by a pointer-locked surface.
     pub fn handle_locked_pointer_rel(&mut self, dx: i32, dy: i32) -> bool {
         let Some(sid) = self.pointer_locked_surface else {
             return false;
@@ -1212,9 +1072,6 @@ impl CompositorCore {
         true
     }
 
-    /// Start a drag-and-drop session carrying typed payload (`Surface::start_drag @20`).
-    /// Requires an active implicit pointer grab on `surface_id`. Supports both inter-window
-    /// and intra-window drags without ever touching the system clipboard.
     pub fn start_drag(&mut self, surface_id: u32, mime_types: Vec<String>, payload: Vec<u8>) -> Result<(), SurfaceError> {
         let has_grab = matches!(self.grab, Grab::Implicit { window_id, buttons } if window_id == surface_id && buttons != 0);
         if !has_grab {
@@ -1234,13 +1091,11 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Active drag-and-drop offer, if any.
     #[inline]
     pub fn active_drag(&self) -> Option<&DragOffer> {
         self.drag_offer.as_ref()
     }
 
-    /// Query MIME types offered to `surface_id` by the active drag hover or latest drop (`Surface::drag_types @23`).
     pub fn drag_types(&self, surface_id: u32) -> Result<&[String], SurfaceError> {
         if let Some(ref offer) = self.drag_offer
             && offer.target_surface == Some(surface_id)
@@ -1255,8 +1110,6 @@ impl CompositorCore {
         Err(SurfaceError::Denied)
     }
 
-    /// Read drag-and-drop payload bytes for `mime_type` (`Surface::drag_read @24`).
-    /// Only readable by the hovered target during a drag or the receiving target after drop.
     pub fn drag_read(&self, surface_id: u32, mime_type: &str) -> Result<&[u8], SurfaceError> {
         if let Some(ref offer) = self.drag_offer
             && offer.target_surface == Some(surface_id)
@@ -1277,7 +1130,6 @@ impl CompositorCore {
         Err(SurfaceError::Denied)
     }
 
-    /// Accept or reject the active drag-and-drop offer hovering over `surface_id` (`Surface::drag_accept @25`).
     pub fn drag_accept(&mut self, surface_id: u32, accepted: bool) -> Result<(), SurfaceError> {
         let Some(ref mut offer) = self.drag_offer else {
             return Err(SurfaceError::Denied);
@@ -1289,7 +1141,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Update IME text-input cursor anchor and surrounding context (`Surface::set_text_input @21`).
     pub fn set_text_input(
         &mut self,
         surface_id: u32,
@@ -1307,9 +1158,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Inject a structured IME preedit, commit, cancel, or delete-surrounding event into
-    /// the focused surface (`Compositor::inject_ime @32`, `kind`: 1 preedit, 2 commit,
-    /// 3 cancel, 4 delete_surrounding).
     pub fn inject_ime(
         &mut self,
         kind: u32,
@@ -1364,44 +1212,36 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Read the latest IME composition/commit payload queued for `surface_id` (`Surface::ime_read @26`).
     pub fn ime_read(&self, surface_id: u32) -> Result<&ImePayload, SurfaceError> {
         let win = self.windows.iter().find(|w| w.id == surface_id).ok_or(SurfaceError::Closed)?;
         Ok(&win.ime_payload)
     }
 
-    /// Current compositor stats.
     #[inline]
     pub const fn stats(&self) -> CompositorStats {
         self.stats
     }
 
-    /// Record frame composition duration in microseconds.
     #[inline]
     pub fn record_frame_us(&mut self, us: u64) {
         self.stats.last_frame_us = us;
     }
 
-    /// Record an idle wakeup (should remain `0` when settled).
     #[inline]
     pub fn record_idle_wakeup(&mut self) {
         self.stats.idle_wakeups = self.stats.idle_wakeups.saturating_add(1);
     }
 
-    /// Number of times the static wallpaper buffer was built (only on resize or theme switch).
     #[inline]
     pub const fn wallpaper_builds(&self) -> u64 {
         self.wallpaper_builds
     }
 
-    /// Next animation timer deadline (`None` when settled -> strictly `0` idle wakeups).
     #[inline]
     pub fn animation_deadline(&self) -> Option<u64> {
         self.animation.map(|a| a.next_frame_ns)
     }
 
-    /// Earliest active compositor timer deadline across animations and held-key repeat.
-    /// Strictly `None` when idle -> `0` idle wakeups.
     #[inline]
     pub fn next_deadline(&self) -> Option<u64> {
         match (self.animation.map(|a| a.next_frame_ns), self.held_key.map(|k| k.next_repeat_ns)) {
@@ -1412,7 +1252,6 @@ impl CompositorCore {
         }
     }
 
-    /// Emit repeated key events if a held key's repeat deadline has arrived at `now_ns`.
     pub fn tick_key_repeat(&mut self, now_ns: u64) -> bool {
         let Some(mut held) = self.held_key else {
             return false;
@@ -1440,7 +1279,6 @@ impl CompositorCore {
         true
     }
 
-    /// Current eased animation progress in `[0.0, 1.0]` (`1.0` when settled).
     pub fn animation_progress(&self) -> f32 {
         match self.animation {
             Some(a) => (a.progress_milli as f32) / 1000.0,
@@ -1448,25 +1286,16 @@ impl CompositorCore {
         }
     }
 
-    /// The compositor a session manager is to take over: at the machine's
-    /// start (`fresh`), or in place of one that ended. Locked until the
-    /// session manager says somebody is logged in: until it has spoken, no
-    /// program's window is shown or takes the keyboard. (It began unlocked,
-    /// so programs could until the first lock came, and again whenever the
-    /// compositor ended behind a lock screen.)
     pub fn for_session(fresh: bool) -> Self {
         let mut core = if fresh { Self::starting() } else { Self::new() };
         core.set_locked(true);
         core
     }
 
-    /// Show the prism from the first scanout. Waiting for Login costs no timer wakes.
     fn starting() -> Self {
         Self { startup: true, ..Self::new() }
     }
 
-    /// Only the first mapped Login triggers a transition. A session restored
-    /// straight to the desktop should never be covered by a splash screen.
     pub fn update_startup(&mut self, now_ns: u64) {
         if !self.startup {
             return;
@@ -1483,15 +1312,12 @@ impl CompositorCore {
         }
     }
 
-    /// Start an explicit 140 ms critically damped cubic-out animation at `now_ns`.
     pub fn start_animation(&mut self, now_ns: u64) {
         let end_ns = now_ns.saturating_add(ANIMATION_DURATION_NS);
         let next_frame_ns = now_ns.saturating_add(FRAME_INTERVAL_NS).min(end_ns);
         self.animation = Some(AnimationState { start_ns: now_ns, end_ns, next_frame_ns, progress_milli: 0 });
     }
 
-    /// Advance active animation at monotonic `now_ns`. Returns `true` if a frame should render.
-    /// Clears the animation (so `animation_deadline() == None`) once `now_ns >= end_ns`.
     pub fn tick_animation(&mut self, now_ns: u64) -> bool {
         let Some(mut anim) = self.animation else {
             return false;
@@ -1515,14 +1341,11 @@ impl CompositorCore {
         true
     }
 
-    /// Read the most recently built root accessibility tree.
     #[inline]
     pub fn a11y_tree(&self) -> &A11yTree {
         &self.a11y
     }
 
-    /// Ensure the root accessibility tree reflects current structural state (including
-    /// client-pushed subtrees) and return it without performing any blocking IPC.
     pub fn ensure_a11y_tree(&mut self) -> &A11yTree {
         if self.a11y_dirty {
             self.rebuild_a11y();
@@ -1530,28 +1353,19 @@ impl CompositorCore {
         &self.a11y
     }
 
-    /// Map from `surface_id` to its `Role::Window` node ID in [`Self::a11y_tree`].
     #[inline]
     pub fn window_a11y_ids(&self) -> &[(u32, u32)] {
         &self.window_a11y_ids
     }
 
-    /// Whether any output currently has pending damage.
     pub fn any_dirty(&self) -> bool {
         self.damage.iter().any(DamageTracker::is_dirty)
     }
 
-    /// Whether a specific output has pending damage.
     pub fn output_dirty(&self, output_idx: usize) -> bool {
         self.damage.get(output_idx).is_some_and(DamageTracker::is_dirty)
     }
 
-    /// Return the surface ID eligible for zero-copy direct GPU scanout on
-    /// `output_idx` when no lock screen, startup splash, animation, glass blur,
-    /// drag preview, or software cursor overlays the output and the topmost
-    /// visible surface fills the exact output rectangle.
-    /// Update tamper-proof Capability Shield privacy HUD indicators drawn above
-    /// all windows whenever Camera, Microphone, or Screen Share is active.
     pub fn set_privacy_indicators(&mut self, camera: bool, mic: bool, screen: bool) {
         if self.privacy_camera == camera && self.privacy_mic == mic && self.privacy_screen == screen {
             return;
@@ -1565,7 +1379,6 @@ impl CompositorCore {
         }
     }
 
-    /// True when any tamper-proof Capability Shield privacy indicator must be visible.
     pub fn any_privacy_indicator(&self) -> bool {
         self.privacy_camera || self.privacy_mic || self.privacy_screen
     }
@@ -1592,8 +1405,6 @@ impl CompositorCore {
         Some(top.id)
     }
 
-    /// Consume and clamp pending dirty rectangles for `output_idx` after a
-    /// direct GPU scanout present bypassed CPU composition.
     pub fn consume_output_damage(&mut self, output_idx: usize) -> Vec<Rect> {
         let Some(&out) = self.outputs.get(output_idx) else {
             return Vec::new();
@@ -1605,14 +1416,12 @@ impl CompositorCore {
         dt.take_rects().into_iter().map(|r| r.intersect(bounds)).filter(|r| !r.is_empty()).collect()
     }
 
-    /// Mark all outputs completely dirty.
     pub fn mark_all_outputs_dirty(&mut self) {
         for dt in &mut self.damage {
             dt.mark_full();
         }
     }
 
-    /// Mark a rectangle in virtual desktop coordinates dirty across every intersecting output.
     pub fn mark_desktop_damage(&mut self, desktop_rect: Rect) {
         if desktop_rect.is_empty() {
             return;
@@ -1625,7 +1434,6 @@ impl CompositorCore {
         }
     }
 
-    /// Queue a global [`ShellHotkey`] in FIFO order for delivery via `Compositor::poll_hotkey @24`.
     fn queue_hotkey(&mut self, hk: ShellHotkey) {
         if hk == ShellHotkey::None {
             return;
@@ -1635,19 +1443,15 @@ impl CompositorCore {
         }
     }
 
-    /// Take and remove the next pending [`ShellHotkey`] in FIFO order (`poll_hotkey @24`).
     pub fn take_hotkey(&mut self) -> ShellHotkey {
         if self.pending_hotkeys.is_empty() { ShellHotkey::None } else { self.pending_hotkeys.remove(0) }
     }
 
-    /// Whether a global shell hotkey is waiting to be polled by the shell process.
     #[inline]
     pub fn has_pending_hotkey(&self) -> bool {
         !self.pending_hotkeys.is_empty()
     }
 
-    /// Push a [`UiEvent`] to `sid`, coalescing consecutive `PointerMove` or `Configure` records
-    /// for the same surface so bursts never flood the client's 128-slot ring.
     fn push_surface_event(&mut self, sid: u32, ev: UiEvent) {
         match ev {
             UiEvent::PointerMove { .. } => {
@@ -1673,16 +1477,11 @@ impl CompositorCore {
         self.outgoing_events.push((sid, ev));
     }
 
-    /// Drain queued per-surface [`UiEvent`]s to deliver over client event rings.
     pub fn drain_surface_events(&mut self) -> Vec<(u32, UiEvent)> {
         core::mem::take(&mut self.outgoing_events)
     }
 
-    /// Insert `win` at the top of its effective z-layer (keeping `Dialog` above `Normal`,
-    /// `Fullscreen` strictly above `Panel`, `Overlay`/`Popup` above `Fullscreen`, and `Login` topmost).
     fn insert_window_in_layer(&mut self, win: WindowState) {
-        // An unanchored, non-reserving shell panel is the user's desktop picture.
-        // It remains below normal windows, including newly focused ones.
         if win.panel.is_some_and(|p| p.anchor == Anchor::None && p.exclusive_zone == 0) {
             self.windows.insert(0, win);
             return;
@@ -1703,13 +1502,10 @@ impl CompositorCore {
         self.windows.iter().filter(|w| !w.phase.is_dead() && w.app_id.eq_ignore_ascii_case(app_id)).count()
     }
 
-    /// Allocate and register a new window surface; returns its assigned `surface_id`.
-    /// Does NOT steal keyboard focus until the surface's first `commit`.
     pub fn create_surface(&mut self, title: &str, app_id: &str, role: SurfaceRole, width: u32, height: u32) -> Option<u32> {
         self.create_surface_with_min(title, app_id, role, width, height, (0, 0))
     }
 
-    /// Convenience wrapper matching `Compositor::create_window`.
     #[allow(clippy::too_many_arguments)]
     pub fn create_window(
         &mut self,
@@ -1724,10 +1520,6 @@ impl CompositorCore {
         self.create_surface_with_min(title, app_id, role, width, height, (min_width, min_height))
     }
 
-    /// [`Self::create_surface`] for a client that lays out no smaller than `min`
-    /// (`create_surface` `min_width`, `min_height`; `0` for none): a floating
-    /// window starts centered (or at its remembered per-app geometry) and cascades
-    /// only on origin collision.
     pub fn create_surface_with_min(
         &mut self,
         title: &str,
@@ -1740,7 +1532,6 @@ impl CompositorCore {
         if self.windows.len() >= MAX_SURFACES || self.app_surface_count(app_id) >= MAX_SURFACES_PER_APP {
             return None;
         }
-        // Reject Panel/Popup via generic create_surface — they require create_panel/create_popup.
         let role = match role {
             SurfaceRole::Panel | SurfaceRole::Popup => SurfaceRole::Normal,
             other => other,
@@ -1789,7 +1580,6 @@ impl CompositorCore {
         Some(id)
     }
 
-    /// Create a shell-only anchored panel surface (`Compositor::create_panel @17`).
     pub fn create_panel(&mut self, anchor: Anchor, exclusive_zone: u32, width: u32, height: u32) -> Option<u32> {
         if self.windows.len() >= MAX_SURFACES {
             return None;
@@ -1831,14 +1621,10 @@ impl CompositorCore {
         Some(id)
     }
 
-    /// Create a parent-anchored popup surface (`Compositor::create_popup @18`).
-    /// Refused while the session is locked or if `parent_id` does not exist.
     pub fn create_popup(&mut self, parent_id: u32, anchor_x: i32, anchor_y: i32, width: u32, height: u32) -> Option<u32> {
         self.create_popup_v2(parent_id, anchor_x, anchor_y, 0, 0, width, height, true, true)
     }
 
-    /// Create a parent-anchored popup surface with anchor rectangle, automatic edge-flip positioning,
-    /// and explicit `grab`/`activate` semantics (`Compositor::create_popup_v2 @30`).
     #[allow(clippy::too_many_arguments)]
     pub fn create_popup_v2(
         &mut self,
@@ -1900,16 +1686,12 @@ impl CompositorCore {
         Some(id)
     }
 
-    /// Damage rectangle for a window including its compositor-owned elevation drop shadow.
     fn window_damage_rect(win: &WindowState) -> Rect {
         let drawn = win.drawn_rect();
         let elev = render::window_elevation(win.role, win.tile, win.focused, false);
         if !matches!(elev, Elevation::Level0) { drawn.inset(-render::window_shadow_outset_scaled(win.scale_pct)) } else { drawn }
     }
 
-    /// Output-local areas where this frame draws glass on `out`: window glass
-    /// regions (with the corner the glass is extended under) and the snap preview.
-    /// In compositing order, bottom first: the glass helpers rely on it.
     fn glass_areas(&self, out: &OutputGeometry, snap: Option<(u32, Rect)>) -> Vec<Rect> {
         let mut areas = Vec::new();
         for win in &self.windows {
@@ -1938,7 +1720,6 @@ impl CompositorCore {
         areas
     }
 
-    /// Target tile geometry for an active edge-snap preview on the output containing `(px, py)`.
     fn snap_preview_rect_at(&self, tile: Tile, px: i32, py: i32) -> Rect {
         let work = self.work_area_for_point(px, py);
         let target = match tile {
@@ -1953,7 +1734,6 @@ impl CompositorCore {
         target.inset(8)
     }
 
-    /// Hit-test which window header control (if any) contains `(px, py)` on the topmost window.
     fn win_ctrl_at(&self, px: i32, py: i32) -> Option<(u32, WindowCtrl)> {
         if self.locked {
             return None;
@@ -1979,8 +1759,6 @@ impl CompositorCore {
         }
     }
 
-    /// Hit-test a 6 px resize band around floating windows (2 px outside / 4 px inside edges,
-    /// 10 px at corners; excluding top-right titlebar buttons and occluded windows).
     fn resize_edge_at(&self, px: i32, py: i32) -> Option<(u32, ResizeEdge)> {
         if self.locked {
             return None;
@@ -1989,10 +1767,8 @@ impl CompositorCore {
             if !win.visible || win.tile == Tile::Minimized || win.width == 0 || win.height == 0 {
                 continue;
             }
-            // Only what the buffer draws has edges (or blocks the windows behind).
             let r = win.drawn_rect();
             if matches!(win.role, SurfaceRole::Login | SurfaceRole::Panel | SurfaceRole::Popup) || win.tile != Tile::Floating {
-                // An opaque non-floating window in front blocks resize bands behind it.
                 if r.contains(px, py) {
                     return None;
                 }
@@ -2006,7 +1782,6 @@ impl CompositorCore {
             if !outer.contains(px, py) {
                 continue;
             }
-            // Exclude top-right titlebar control buttons (and any client-declared controls).
             if win.in_client_controls(px - r.x, py - r.y) {
                 return None;
             }
@@ -2020,7 +1795,6 @@ impl CompositorCore {
             }
             let inner = r.inset(inner_pad);
             if inner.contains(px, py) {
-                // Inside window interior — stop search so occluded windows don't leak through.
                 return None;
             }
             let near_l = px < r.x + inner_pad;
@@ -2056,8 +1830,6 @@ impl CompositorCore {
         None
     }
 
-    /// Update hovered client surface, emitting `UiEvent::PointerLeave` to `old_wid` whenever
-    /// hover moves off it while it is not pointer-captured.
     fn set_hovered_surface(&mut self, next: Option<u32>) {
         if self.hovered_surface != next {
             let captured = matches!(self.grab, Grab::Implicit { window_id, .. } if Some(window_id) == self.hovered_surface);
@@ -2071,7 +1843,6 @@ impl CompositorCore {
         }
     }
 
-    /// Current software cursor bounding rectangle at `(cursor_x, cursor_y)` accounting for HiDPI & custom cursors.
     fn current_cursor_damage_rect(&self) -> Rect {
         let scale = self.cursor_scale_pct_at(self.cursor_x, self.cursor_y);
         if self.active_cursor == Cursor::Custom
@@ -2082,7 +1853,6 @@ impl CompositorCore {
         cursor_damage_rect_scaled(self.cursor_x, self.cursor_y, self.active_cursor, scale)
     }
 
-    /// Sync cached `active_cursor` with `effective_cursor()` and queue SW cursor damage when needed.
     fn sync_cursor_shape(&mut self, hw_cursor: bool, old_cursor_rect: Rect, pos_changed: bool) {
         let next = self.effective_cursor();
         let shape_changed = next != self.active_cursor;
@@ -2094,7 +1864,6 @@ impl CompositorCore {
         }
     }
 
-    /// Dismiss all currently active grabbing popups (sending `Close` and removing them from the window list).
     fn dismiss_all_popups(&mut self) {
         let popup_ids: Vec<u32> =
             self.windows.iter().filter(|w| w.role == SurfaceRole::Popup && w.popup.is_none_or(|p| p.grab)).map(|w| w.id).collect();
@@ -2104,7 +1873,6 @@ impl CompositorCore {
         }
     }
 
-    /// Save floating geometry for `app_id` so the next window of this app opens where the user left it.
     fn remember_app_geometry(&mut self, app_id: &str, rect: Rect) {
         if app_id.is_empty() || rect.w < MIN_WIN_W || rect.h < MIN_WIN_H {
             return;
@@ -2119,8 +1887,6 @@ impl CompositorCore {
         self.remembered_geometry.push((String::from(app_id), rect));
     }
 
-    /// Remove a closed or revoked surface, recursively remove any child popups,
-    /// clean up grabs/focus, and damage its former screen rectangle.
     pub fn remove_surface(&mut self, id: u32) -> bool {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return false;
@@ -2136,13 +1902,11 @@ impl CompositorCore {
             self.clipboard_types.clear();
         }
 
-        // Save last floating geometry for Normal apps.
         if removed.role == SurfaceRole::Normal && !removed.app_id.is_empty() {
             let geom = if removed.tile == Tile::Floating { removed.rect } else { removed.restore_rect };
             self.remember_app_geometry(&removed.app_id, geom);
         }
 
-        // Clean up any snap preview damage if this window was being moved.
         if let Grab::Move { window_id, snap_preview: Some(tile), .. } = self.grab
             && window_id == id
         {
@@ -2193,7 +1957,6 @@ impl CompositorCore {
             self.mark_all_outputs_dirty();
         }
 
-        // Recursively remove any popups parented to this window (no orphan popups!).
         let child_popups: Vec<u32> = self.windows.iter().filter(|w| w.popup.is_some_and(|p| p.parent_id == id)).map(|w| w.id).collect();
         for cid in child_popups {
             self.push_surface_event(cid, UiEvent::Close);
@@ -2207,8 +1970,6 @@ impl CompositorCore {
         true
     }
 
-    /// Record newly attached pixel buffer geometry on surface `id`, if
-    /// [`Self::check_attach`] accepts the size; the old geometry stays otherwise.
     pub fn attach_surface(&mut self, id: u32, width: u32, height: u32, stride: u32) -> Result<(), SurfaceError> {
         self.check_attach(id, width, height)?;
         let win = self.windows.iter_mut().find(|w| w.id == id).ok_or(SurfaceError::Closed)?;
@@ -2219,8 +1980,6 @@ impl CompositorCore {
         win.stride = stride;
         win.drawn_pos = (win.rect.x, win.rect.y);
         if moved_or_resized && win.visible {
-            // What the window draws (shown, hit by input, and described to
-            // assistive technology) changed with its buffer.
             let new_dmg = Self::window_damage_rect(win);
             self.a11y_dirty = true;
             self.mark_desktop_damage(old_dmg);
@@ -2229,10 +1988,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Surface `id` has no buffer to show any more (the client let it go, as
-    /// it does to lend a larger one): the window stays where it is, with its
-    /// place in the Dock and its acknowledged size, but nothing of it is
-    /// drawn or takes input until its next attach.
     pub fn detach_surface(&mut self, id: u32) {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else { return };
         if win.width == 0 && win.height == 0 {
@@ -2252,13 +2007,6 @@ impl CompositorCore {
         }
     }
 
-    /// Show what surface `id` presented: drawn for configure `drawn_for`,
-    /// with damaged surface-local rectangles `damage_rects`.
-    ///
-    /// Trust-boundary contract: `drawn_for` must be a configure serial sent to
-    /// this surface (non-zero, at most the latest) and never below the serial
-    /// of a previous `present`; else `Err(SurfaceError::Outside)` and nothing
-    /// changes. `Err(SurfaceError::Closed)` for unknown surfaces.
     pub fn present_surface(&mut self, id: u32, damage_rects: &[Rect], drawn_for: u64) -> Result<(), SurfaceError> {
         let win = self.windows.iter_mut().find(|w| w.id == id).ok_or(SurfaceError::Closed)?;
         if drawn_for == 0 || drawn_for > win.configure_serial || drawn_for < win.drawn_for {
@@ -2271,7 +2019,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Explicitly mark `pending_frame_done` for surface `id`.
     pub fn mark_frame_done_pending(&mut self, id: u32) -> bool {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
@@ -2280,8 +2027,6 @@ impl CompositorCore {
         true
     }
 
-    /// Drain every window ID that has a pending `frame_done` completion — including occluded
-    /// and minimized surfaces — so clients never stall on frame pacing.
     pub fn take_frame_done_windows(&mut self) -> Vec<u32> {
         let mut out = Vec::new();
         for w in &mut self.windows {
@@ -2293,22 +2038,16 @@ impl CompositorCore {
         out
     }
 
-    /// How much of the desktop is still changing: the windows on screen whose
-    /// shown frame does not yet reflect their latest state
-    /// ([`WindowState::is_settled`]), plus one while an animation runs.
     pub fn unsettled(&self) -> u32 {
         self.windows.iter().filter(|w| !w.is_settled()).count() as u32 + u32::from(self.startup || self.animation.is_some())
     }
 
-    /// Record that every presented frame has been composited onto its output.
     pub fn mark_composited(&mut self) {
         for w in &mut self.windows {
             w.composited = true;
         }
     }
 
-    /// Show damaged surface-local rectangles of what surface `id` lends and
-    /// make the surface visible (focusing on first show).
     pub fn show_surface(&mut self, id: u32, damage_rects: &[Rect]) -> bool {
         let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
             return false;
@@ -2354,8 +2093,6 @@ impl CompositorCore {
         true
     }
 
-    /// Update a surface's title. Its app identity is fixed when it is
-    /// created, from the capability it was created through.
     pub fn set_surface_title(&mut self, id: u32, title: &str) -> bool {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
@@ -2372,7 +2109,6 @@ impl CompositorCore {
         true
     }
 
-    /// Update client-declared `drag`, `controls`, and `material` regions (`Surface::set_regions @15`).
     pub fn set_regions(&mut self, id: u32, drag: Vec<Rect>, controls: Vec<Rect>, material: Vec<MaterialRegionSpec>) -> bool {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
@@ -2389,7 +2125,6 @@ impl CompositorCore {
         true
     }
 
-    /// Update bounded optical glass backdrop regions for surface `id` (convenience wrapper over `set_regions`).
     pub fn set_surface_glass_regions(&mut self, id: u32, regions: &[Rect]) -> bool {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
@@ -2410,7 +2145,6 @@ impl CompositorCore {
         true
     }
 
-    /// Store a client's pushed accessibility tree (`Surface::set_a11y_tree @16`, zero blocking pulls).
     pub fn set_pushed_a11y(&mut self, id: u32, nodes: Vec<A11yNode>, generation: u64) -> bool {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return false;
@@ -2424,9 +2158,6 @@ impl CompositorCore {
         true
     }
 
-    /// Apply an incremental accessibility tree delta (`Surface::patch_a11y_tree @31`).
-    /// Fails `Outside` if `base_generation` does not match the window's current
-    /// generation or `new_generation <= base_generation`.
     pub fn patch_pushed_a11y(
         &mut self,
         id: u32,
@@ -2456,7 +2187,6 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Enqueue a non-blocking `UiEvent::A11yPerform` record on surface `id`'s event ring.
     pub fn queue_a11y_perform(&mut self, id: u32, client_node_id: u32, action: A11yAction) -> bool {
         if !self.windows.iter().any(|w| w.id == id) {
             return false;
@@ -2465,21 +2195,12 @@ impl CompositorCore {
         true
     }
 
-    /// Return the current [`Configure`] state for surface `id`.
     pub fn configure_for(&self, id: u32) -> Option<Configure> {
         let dark = self.theme.is_dark();
         let accent = self.accent;
         self.windows.iter().find(|w| w.id == id).map(|w| w.configure(dark, accent, self.keymap))
     }
 
-    /// Acknowledge a configure serial: its size is the one the next `attach`
-    /// must use.
-    ///
-    /// Trust-boundary contract: `serial` must be a non-zero configure serial already
-    /// sent for surface `id`, still remembered (one of the last
-    /// [`CONFIGURE_HISTORY`]), and never below a previously acknowledged serial.
-    /// Returns `Err(SurfaceError::Closed)` for unknown surfaces and
-    /// `Err(SurfaceError::Outside)` for any other serial.
     pub fn ack_configure(&mut self, id: u32, serial: u64) -> Result<(), SurfaceError> {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return Err(SurfaceError::Closed);
@@ -2493,16 +2214,12 @@ impl CompositorCore {
         Ok(())
     }
 
-    /// Whether surface `id` may lend a `width x height` buffer: only at the
-    /// size of its last acknowledged configure. `InvalidSize` otherwise,
-    /// `Closed` if unknown.
     pub fn check_attach(&self, id: u32, width: u32, height: u32) -> Result<(), SurfaceError> {
         let win = self.windows.iter().find(|w| w.id == id).ok_or(SurfaceError::Closed)?;
         let size = (width, height);
         if win.acked_size == Some(size) { Ok(()) } else { Err(SurfaceError::InvalidSize) }
     }
 
-    /// Apply a client-initiated tile transition or close request.
     pub fn request_surface_action(&mut self, id: u32, tile: Tile, close: bool, now_ns: u64) -> bool {
         if close {
             return self.remove_surface(id);
@@ -2510,7 +2227,6 @@ impl CompositorCore {
         self.tile_window(id, tile, now_ns)
     }
 
-    /// Focus and raise window `id` to the top of its role layer (restoring it if minimized).
     pub fn focus_window(&mut self, id: u32) -> bool {
         let Some(pos) = self.windows.iter().position(|w| w.id == id) else {
             return false;
@@ -2539,19 +2255,14 @@ impl CompositorCore {
         true
     }
 
-    /// Whether a window of this role may have the keyboard: the login screen
-    /// while the session is locked and nothing else then, and never it after.
     fn may_focus(&self, role: SurfaceRole) -> bool {
         if self.locked { role == SurfaceRole::Login } else { !matches!(role, SurfaceRole::Login | SurfaceRole::Panel) }
     }
 
-    /// The uppermost window on the screen that may have the keyboard.
     fn next_focus(&self) -> Option<u32> {
         self.windows.iter().rev().find(|w| w.visible && w.tile != Tile::Minimized && self.may_focus(w.role)).map(|w| w.id)
     }
 
-    /// Apply focus flag changes and send each window whose focus changed a
-    /// new `Configure` carrying it.
     fn apply_focus(&mut self, target: Option<u32>) {
         if self.pointer_locked_surface.is_some() && self.pointer_locked_surface != target {
             self.pointer_locked_surface = None;
@@ -2577,7 +2288,6 @@ impl CompositorCore {
             });
             if let Some((ev, dmg)) = ev {
                 self.push_surface_event(wid, ev);
-                // The compositor draws focus too (the shadow outside the window).
                 if let Some(dmg) = dmg {
                     self.mark_desktop_damage(dmg);
                 }
@@ -2586,8 +2296,6 @@ impl CompositorCore {
         }
     }
 
-    /// Tile, minimize, fullscreen, or restore window `id`, respecting the work area of the output containing
-    /// the window's center.
     pub fn tile_window(&mut self, id: u32, tile: Tile, _now_ns: u64) -> bool {
         let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
             return false;
@@ -2700,8 +2408,6 @@ impl CompositorCore {
         true
     }
 
-    /// Cycle focus in MRU order across all visible, non-minimized, non-login/panel windows
-    /// (`Alt+Tab` / `Super+Tab`, and `Shift` for reverse).
     fn cycle_focus_mru(&mut self, reverse: bool, mod_mask: u8) {
         if let Some(ref mut tc) = self.tab_cycle {
             if tc.order.len() < 2 {
@@ -2734,13 +2440,10 @@ impl CompositorCore {
         self.focus_window(target_id);
     }
 
-    /// Handle a USB HID keyboard key event (`usage`, `down`) at monotonic `now_ns`.
-    /// Returns any immediate [`ShellHotkey`] produced (also queued for `poll_hotkey @24`).
     pub fn handle_key(&mut self, usage: u16, down: bool, now_ns: u64) -> ShellHotkey {
         let super_tapped = self.keyboard.update_modifiers(usage, down);
         let mods = self.keyboard.mods();
 
-        // Release Alt/Super terminates an active MRU Tab cycle session cleanly.
         if !down
             && let Some(ref tc) = self.tab_cycle
             && (mods & tc.mod_mask) == 0
@@ -2748,15 +2451,12 @@ impl CompositorCore {
             self.tab_cycle = None;
         }
 
-        // Standalone Super tap toggles Command Prism in the shell process (only when unlocked).
         if super_tapped && !self.locked {
             self.queue_hotkey(ShellHotkey::CommandPrism);
             return ShellHotkey::CommandPrism;
         }
 
-        // Global compositor & shell shortcuts (only when unlocked).
         if !self.locked && down {
-            // Alt+Space or Super+Space: toggle Command Prism in the shell process.
             if usage == hid::KEY_SPACE
                 && (((mods & MOD_ALT) != 0 && (mods & (MOD_CTRL | MOD_SUPER)) == 0)
                     || ((mods & MOD_SUPER) != 0 && (mods & (MOD_CTRL | MOD_ALT)) == 0))
@@ -2764,17 +2464,14 @@ impl CompositorCore {
                 self.queue_hotkey(ShellHotkey::CommandPrism);
                 return ShellHotkey::CommandPrism;
             }
-            // Super+L: request session lock via shell process.
             if usage == hid::KEY_L && (mods & MOD_SUPER) != 0 {
                 self.queue_hotkey(ShellHotkey::Lock);
                 return ShellHotkey::Lock;
             }
-            // Super+Shift+T: toggle Light/Dark theme via shell process.
             if usage == hid::KEY_T && (mods & MOD_SUPER) != 0 && (mods & MOD_SHIFT) != 0 {
                 self.queue_hotkey(ShellHotkey::ToggleTheme);
                 return ShellHotkey::ToggleTheme;
             }
-            // Super+Tab: notify shell App Switcher; Alt+Tab (+ Shift): direct MRU focus cycle.
             if usage == hid::KEY_TAB && (mods & (MOD_SUPER | MOD_ALT)) != 0 {
                 let mod_mask = if (mods & MOD_ALT) != 0 { MOD_ALT } else { MOD_SUPER };
                 self.cycle_focus_mru((mods & MOD_SHIFT) != 0, mod_mask);
@@ -2784,7 +2481,6 @@ impl CompositorCore {
                 }
                 return ShellHotkey::None;
             }
-            // Super+Left/Right/Up/Down: tile focused window.
             if (mods & MOD_SUPER) != 0 {
                 let tile_opt = match usage {
                     hid::KEY_LEFT => Some(Tile::Left),
@@ -2802,12 +2498,10 @@ impl CompositorCore {
             }
         }
 
-        // Esc unconditionally releases any active pointer lock first.
         if down && usage == hid::KEY_ESC && self.pointer_locked_surface.is_some() {
             self.pointer_locked_surface = None;
         }
 
-        // Esc dismisses active popup grab stack (topmost first).
         if !self.locked
             && down
             && usage == hid::KEY_ESC
@@ -2818,7 +2512,6 @@ impl CompositorCore {
             return ShellHotkey::None;
         }
 
-        // Forward key event to focused visible non-minimized surface (strictly Login-only when locked).
         let target_id = self
             .windows
             .iter()
@@ -2835,7 +2528,6 @@ impl CompositorCore {
         }
 
         if let Some(wid) = target_id {
-            // Right-Alt (AltGr) + accent key arms a dead-key compose sequence on US layout.
             if down && self.keymap == KeymapId::Us && self.keyboard.right_alt && (mods & (MOD_CTRL | MOD_SUPER)) == 0 {
                 let dead = match self.keyboard.translate_char_with(usage, self.keymap) {
                     Some('\'') => Some(b'\''),
@@ -2880,8 +2572,6 @@ impl CompositorCore {
         ShellHotkey::None
     }
 
-    /// Commit UTF-8 text (IME / compose / automation) as one or more `UiEvent::Text` records
-    /// to the focused visible surface.
     pub fn commit_text(&mut self, text: &str) {
         let target_id = self
             .windows
@@ -2907,7 +2597,6 @@ impl CompositorCore {
         }
     }
 
-    /// Move pointer to absolute logical desktop coordinate `(x, y)`.
     pub fn handle_pointer_move(&mut self, x: i32, y: i32, hw_cursor: bool) {
         let (nx, ny) = self.clamp_to_desktop(x, y);
         let old_cursor_rect = self.current_cursor_damage_rect();
@@ -2916,7 +2605,6 @@ impl CompositorCore {
         self.cursor_y = ny;
         self.cursor_visible = true;
 
-        // 1. Active 8-edge floating window resize.
         if let Grab::Resize { window_id, edge, start_px, start_py, orig_rect } = self.grab {
             let work = self.work_area_for_rect(orig_rect);
             if let Some(idx) = self.windows.iter().position(|w| w.id == window_id) {
@@ -2982,7 +2670,6 @@ impl CompositorCore {
             return;
         }
 
-        // 2. Active window drag with 4 px (floating) / 6 px (tiled) hysteresis.
         if let Grab::Move { window_id, mut offset_x, mut offset_y, start_px, start_py, mut started_tiled, mut moved, mut snap_preview } =
             self.grab
         {
@@ -3003,7 +2690,6 @@ impl CompositorCore {
                 let old_dmg = Self::window_damage_rect(&self.windows[idx]);
                 let old_win_rect = self.windows[idx].rect;
 
-                // Tearing a maximized/tiled window cleanly restores it to `restore_rect` right when drag starts.
                 if started_tiled {
                     let (min_w, min_h) = self.windows[idx].min_floating_size(work, MIN_WIN_W, MIN_WIN_H);
                     let mut r = self.windows[idx].restore_rect;
@@ -3096,7 +2782,6 @@ impl CompositorCore {
             return;
         }
 
-        // 2b. Active popup grab with a held button routes motion to the pressed popup.
         if let Grab::Popup { pressed_target: Some((pid, _)), .. } = self.grab
             && let Some(prect) = self.window(pid).filter(|w| w.phase.is_mapped()).map(WindowState::drawn_rect)
         {
@@ -3106,9 +2791,6 @@ impl CompositorCore {
             return;
         }
 
-        // 3. Active pointer capture on a client surface (routes ALL motion to `wid`, even outside `win.rect`!).
-        // When a drag-and-drop session is active, also drive real inter- and intra-window
-        // `DragEnter` / `DragMotion` / `DragLeave` events on the hovered target surface.
         if let Grab::Implicit { window_id: wid, .. } = self.grab {
             if let Some(rect) = self
                 .window(wid)
@@ -3146,7 +2828,6 @@ impl CompositorCore {
             }
         }
 
-        // 4. Armed chrome press capture (window header control or post-dismiss swallow).
         if self.dismiss_swallow_buttons != 0 {
             self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
             return;
@@ -3172,7 +2853,6 @@ impl CompositorCore {
             return;
         }
 
-        // 5. Window header controls & 8-edge resize band hover.
         let next_ctrl_hov = self.win_ctrl_at(nx, ny);
         if next_ctrl_hov != self.hovered_win_ctrl {
             if let Some((old_wid, _)) = self.hovered_win_ctrl
@@ -3198,7 +2878,6 @@ impl CompositorCore {
             return;
         }
 
-        // 9. Forward pointer motion to topmost visible window under cursor, updating hover/leave.
         if let Some((wid, rect)) = self.window_at(nx, ny).map(|w| (w.id, w.drawn_rect())) {
             self.set_hovered_surface(Some(wid));
             let mods = self.keyboard.mods();
@@ -3209,14 +2888,12 @@ impl CompositorCore {
         self.sync_cursor_shape(hw_cursor, old_cursor_rect, pos_changed);
     }
 
-    /// Apply relative pointer motion `(dx, dy)`.
     pub fn handle_pointer_rel(&mut self, dx: i32, dy: i32, hw_cursor: bool) {
         let nx = self.cursor_x.saturating_add(dx);
         let ny = self.cursor_y.saturating_add(dy);
         self.handle_pointer_move(nx, ny, hw_cursor);
     }
 
-    /// Apply normalized absolute pointer coordinates (`0..=32767`).
     pub fn handle_pointer_abs(&mut self, norm_x: u16, norm_y: u16, hw_cursor: bool) {
         let bounds = self.desktop_bounds();
         if bounds.is_empty() {
@@ -3227,19 +2904,16 @@ impl CompositorCore {
         self.handle_pointer_move(x, y, hw_cursor);
     }
 
-    /// Handle pointer button press or release (`button`: `BTN_LEFT = 1`, `BTN_RIGHT = 2`, ...).
     pub fn handle_pointer_button(&mut self, button: u16, pressed: bool, now_ns: u64) {
         let (px, py) = (self.cursor_x, self.cursor_y);
         let mods = self.keyboard.mods();
         let old_cursor_rect = self.current_cursor_damage_rect();
 
-        // 0. Swallow matching release for any button that dismissed a popup grab.
         if !pressed && (self.dismiss_swallow_buttons & button_bit(button)) != 0 {
             self.dismiss_swallow_buttons &= !button_bit(button);
             return;
         }
 
-        // 1. Active window resize release/consumption.
         if let Grab::Resize { window_id, .. } = self.grab {
             if button == BTN_LEFT && !pressed {
                 self.grab.clear();
@@ -3252,7 +2926,6 @@ impl CompositorCore {
             return;
         }
 
-        // 2. Active window drag release/consumption.
         if let Grab::Move { window_id, moved, snap_preview, .. } = self.grab {
             if button == BTN_LEFT && !pressed {
                 self.grab.clear();
@@ -3269,8 +2942,6 @@ impl CompositorCore {
             return;
         }
 
-        // 2b. Active popup grab stack: click outside every popup in the stack dismisses grabbing popups;
-        // button releases route back to the exact nested popup that received the press.
         if let Grab::Popup { ref stack, pressed_target } = self.grab {
             let bit = button_bit(button);
             if pressed {
@@ -3314,7 +2985,6 @@ impl CompositorCore {
             return;
         }
 
-        // 3. Active pointer capture on a client surface (delivers ALL presses/releases until all buttons up).
         if let Grab::Implicit { window_id: wid, mut buttons } = self.grab {
             if let Some(rect) = self
                 .window(wid)
@@ -3332,8 +3002,6 @@ impl CompositorCore {
                     if buttons == 0 {
                         self.grab.clear();
                         let under = self.window_at(px, py).map(|w| (w.id, w.drawn_rect()));
-                        // Complete active drag-and-drop cleanly via `UiEvent::Drop` + `dropped_offer`
-                        // (supporting both inter- and intra-window drags, NEVER overwriting the clipboard!).
                         if let Some(offer) = self.drag_offer.take() {
                             if let Some((dst_id, drect)) = under {
                                 if let Some(prev_tid) = offer.target_surface
@@ -3365,7 +3033,6 @@ impl CompositorCore {
             }
         }
 
-        // 4. Armed chrome press-capture-release-inside: Window header buttons.
         if let Some((wid, ctrl)) = self.pressed_win_ctrl {
             if button == BTN_LEFT && !pressed {
                 self.pressed_win_ctrl = None;
@@ -3404,7 +3071,6 @@ impl CompositorCore {
             return;
         }
 
-        // 5. Unlocked left-click: 8-edge resize, window header controls (press-capture), header drag, or body click.
         if !self.locked && button == BTN_LEFT && pressed {
             self.tab_cycle = None;
             if let Some((wid, edge)) = self.resize_edge_at(px, py) {
@@ -3489,7 +3155,6 @@ impl CompositorCore {
             return;
         }
 
-        // 6. Non-left buttons (right/middle) or locked-mode login clicks.
         if let Some((wid, role, rect)) = self.window_at(px, py).map(|w| (w.id, w.role, w.drawn_rect())) {
             if pressed {
                 if role != SurfaceRole::Panel {
@@ -3502,7 +3167,6 @@ impl CompositorCore {
         }
     }
 
-    /// Handle pointer scroll wheel deltas `(dx, dy)` in discrete detents (`1` detent = `120`).
     pub fn handle_pointer_wheel(&mut self, dx: i32, dy: i32) {
         self.handle_pointer_wheel_inner(
             dx,
@@ -3512,7 +3176,6 @@ impl CompositorCore {
         );
     }
 
-    /// Handle high-resolution pointer wheel deltas in `1/120` detent units.
     pub fn handle_pointer_wheel_120(&mut self, dx_120: i32, dy_120: i32) {
         self.handle_pointer_wheel_inner(
             dx_120 / 120,
@@ -3532,8 +3195,6 @@ impl CompositorCore {
         }
     }
 
-    /// Perform a semantic `silica.ui.A11y::perform_value @4` action on a client-pushed node,
-    /// delivering `Action::SetValue` plus the UTF-8 value payload without blocking.
     pub fn perform_a11y_value(&mut self, node_id: u32, value: &str, _now_ns: u64) -> Result<(), A11yError> {
         if self.a11y_dirty {
             self.rebuild_a11y();
@@ -3576,7 +3237,6 @@ impl CompositorCore {
         }
     }
 
-    /// Perform a semantic `silica.ui.A11y` action on a compositor-owned or client-pushed node ID.
     pub fn perform_a11y_action(&mut self, node_id: u32, action: A11yAction, _now_ns: u64) -> Result<(), A11yError> {
         if self.a11y_dirty {
             self.rebuild_a11y();
@@ -3600,9 +3260,6 @@ impl CompositorCore {
         }
     }
 
-    /// Composite each disjoint dirty rectangle of `output_idx` into BGRA8888 framebuffer `fb`
-    /// (with row stride `fb_stride` pixels), returning the list of output-local dirty [`Rect`]s
-    /// that were updated (empty if no damage).
     pub fn compose_output_rects<F>(
         &mut self,
         output_idx: usize,
@@ -3627,7 +3284,6 @@ impl CompositorCore {
             return Vec::new();
         }
 
-        // 1. Ensure cached wallpaper matches (width, height, theme); NEVER rebuild per frame.
         if !self.startup || self.animation.is_some() {
             self.ensure_wallpaper(out.width, out.height);
         }
@@ -3667,7 +3323,6 @@ impl CompositorCore {
             {
                 total_pixels = total_pixels.saturating_add(u64::from(dirty.w) * u64::from(dirty.h));
 
-                // 2. Copy ONLY this dirty rectangle from the cached wallpaper into `fb`.
                 if self.wallpaper.len() >= (out.width as usize).saturating_mul(out.height as usize)
                     && self.wallpaper_w == out.width
                     && self.wallpaper_h == out.height
@@ -3692,7 +3347,6 @@ impl CompositorCore {
                 let mut base_canvas = Canvas::new(fb, out.width, out.height, fb_stride);
                 let mut canvas = base_canvas.with_clip(dirty);
 
-                // 3. Composite visible non-minimized windows in back-to-front layered z-order.
                 for win in &self.windows {
                     if !win.visible || win.tile == Tile::Minimized {
                         continue;
@@ -3701,7 +3355,6 @@ impl CompositorCore {
                         continue;
                     }
 
-                    // Translucent frosted-glass edge-snap preview card directly beneath the dragged window.
                     if let Some((drag_wid, snap_local)) = drag_snap_rect
                         && drag_wid == win.id
                         && !snap_local.intersect(dirty).is_empty()
@@ -3735,7 +3388,6 @@ impl CompositorCore {
                         &mut read_surface_row,
                     );
 
-                    // Instant zero-IPC hover & press feedback on legacy window header controls `[min] [split] [expand] [x]`.
                     if !matches!(win.role, SurfaceRole::Login | SurfaceRole::Panel | SurfaceRole::Popup) && !win.has_declared_regions() {
                         let active_ctrl = self
                             .pressed_win_ctrl
@@ -3784,7 +3436,6 @@ impl CompositorCore {
                     brand::draw(&mut canvas.with_clip(dirty), out.width as i32 / 2, (out.height as i32 - brand::SIZE as i32) / 2, opacity);
                 }
 
-                // 3b. Tamper-proof Capability Shield privacy HUD indicators (Camera / Mic / Screen Share).
                 if out.primary && self.any_privacy_indicator() && out.width >= 96 && out.height >= 40 {
                     let count = u32::from(self.privacy_camera) + u32::from(self.privacy_mic) + u32::from(self.privacy_screen);
                     let pill_w = 14 + count * 16;
@@ -3804,7 +3455,6 @@ impl CompositorCore {
                     }
                 }
 
-                // 4. Software pointer cursor when hardware cursor plane is unavailable.
                 if !hw_cursor && self.cursor_visible && cursor_shape != Cursor::None {
                     let cx = self.cursor_x - out.x;
                     let cy = self.cursor_y - out.y;
@@ -3824,7 +3474,6 @@ impl CompositorCore {
         }
         self.ring_scratch = ring_scratch;
 
-        // Rebuild cached A11y tree ONLY when structural state changed (never on plain mouse moves!).
         if out.primary && self.a11y_dirty {
             self.rebuild_a11y();
         }
@@ -3834,8 +3483,6 @@ impl CompositorCore {
         dirty_rects
     }
 
-    /// Composite all damaged regions of `output_idx` into BGRA8888 framebuffer `fb`, returning
-    /// the bounding dirty [`Rect`] that was updated (or `None` if no damage).
     pub fn compose_output<F>(
         &mut self,
         output_idx: usize,
@@ -3858,8 +3505,6 @@ impl CompositorCore {
         (!u.is_empty()).then_some(u)
     }
 
-    /// Rebuild the cached root accessibility tree and semantic target map from structural state
-    /// across ALL connected display outputs (not just the primary output).
     fn rebuild_a11y(&mut self) {
         self.a11y.clear();
         self.a11y_targets.clear();
@@ -3872,7 +3517,6 @@ impl CompositorCore {
         let primary = self.primary_output().unwrap_or(self.outputs[0]);
         let single_output = self.outputs.len() == 1;
 
-        // 1. Visible non-minimized windows across every connected output.
         for win in &self.windows {
             if !win.visible || win.tile == Tile::Minimized {
                 continue;
@@ -3880,7 +3524,6 @@ impl CompositorCore {
             if self.locked && win.role != SurfaceRole::Login {
                 continue;
             }
-            // What the buffer draws (as for input), not the layout rect.
             let drawn = win.drawn_rect();
             let mut vis_bounds = Rect::EMPTY;
             for out in &self.outputs {
@@ -3892,8 +3535,6 @@ impl CompositorCore {
             if vis_bounds.is_empty() {
                 continue;
             }
-            // Preserve primary-output-local coordinates on single-output setups; use unified desktop
-            // coordinates when spanning multiple outputs (zero offset when primary is at (0,0)).
             let (ox, oy) = if single_output { (primary.x, primary.y) } else { (0, 0) };
             let win_origin = Rect::new(drawn.x - ox, drawn.y - oy, drawn.w, drawn.h);
             let vis_shifted = Rect::new(vis_bounds.x - ox, vis_bounds.y - oy, vis_bounds.w, vis_bounds.h);
@@ -3905,7 +3546,6 @@ impl CompositorCore {
             self.a11y_targets.push((node_id, A11yTarget::Window(win.id)));
             self.window_a11y_ids.push((win.id, node_id));
 
-            // Splice client-pushed accessibility subtree (zero blocking IPC pulls!).
             if !win.a11y_nodes.is_empty() {
                 let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(win.a11y_nodes.len());
                 for cn in &win.a11y_nodes {
@@ -3978,12 +3618,6 @@ impl CompositorCore {
 }
 
 #[inline]
-/// The rectangle a repaint of `damage` recomposes so that every glass pixel
-/// in `damage` samples only layers composed in the same pass. Going down
-/// from the top layer (`glass` is in compositing order, bottom first), glass
-/// that meets the region needed so far reads a `halo` beneath it, so the
-/// layers under it are needed one halo further out. Clamped to `bounds`;
-/// without glass in the way it is the damage itself.
 fn glass_reach(damage: Rect, glass: &[Rect], halo: i32, bounds: Rect) -> Rect {
     let mut need = damage;
     for g in glass.iter().rev() {
@@ -3994,10 +3628,6 @@ fn glass_reach(damage: Rect, glass: &[Rect], halo: i32, bounds: Rect) -> Rect {
     need
 }
 
-/// What a change in `damage` repaints. Going up from the bottom layer
-/// (`glass` is in compositing order), glass within a `halo` of what changed
-/// blurs it, so that part of the glass changes too, and glass above sees
-/// that change in turn. Clamped to `bounds`.
 fn glass_damage(damage: Rect, glass: &[Rect], halo: i32, bounds: Rect) -> Rect {
     let mut changed = damage;
     for g in glass {
@@ -4009,14 +3639,11 @@ fn glass_damage(damage: Rect, glass: &[Rect], halo: i32, bounds: Rect) -> Rect {
     changed
 }
 
-/// Copy `r` of `fb` (row stride `stride` pixels) into `out`, row by row.
 fn save_rect(fb: &[u32], stride: u32, r: Rect, out: &mut Vec<u32>) {
     out.clear();
     let (s, x0, w, h) = (stride as usize, r.x as usize, r.w as usize, r.h as usize);
     let need = w.saturating_mul(h);
     if out.capacity() < need {
-        // Release the smaller buffer before allocating the exact size so peak heap
-        // never holds both the old and doubled capacities simultaneously.
         out.shrink_to(0);
         if out.try_reserve_exact(need).is_err() {
             return;
@@ -4030,7 +3657,6 @@ fn save_rect(fb: &[u32], stride: u32, r: Rect, out: &mut Vec<u32>) {
     }
 }
 
-/// Put back the part of `area` outside `keep` from what [`save_rect`] saved of `area`.
 fn restore_ring(fb: &mut [u32], stride: u32, area: Rect, keep: Rect, saved: &[u32]) {
     let (s, w) = (stride as usize, area.w as usize);
     let keep = keep.intersect(area);
@@ -4048,10 +3674,6 @@ fn restore_ring(fb: &mut [u32], stride: u32, area: Rect, keep: Rect, saved: &[u3
         }
     }
 }
-
-// ============================================================================
-// Multi-Shape Crisp Software & Hardware Cursors (all 10 `Cursor` variants)
-// ============================================================================
 
 const CURSOR_DEFAULT: &[&[u8]] = &[
     b"#.............",
@@ -4627,14 +4249,12 @@ fn cursor_bitmap(shape: Cursor) -> (&'static [&'static [u8]], i32, i32) {
     }
 }
 
-/// Exact `(hot_x, hot_y)` hotspot offset for `shape` at 1x scale.
 #[inline]
 pub fn cursor_hotspot(shape: Cursor) -> (i32, i32) {
     let (_, hx, hy) = cursor_bitmap(shape);
     (hx, hy)
 }
 
-/// HiDPI-scaled `(hot_x, hot_y)` hotspot offset for `shape` at `scale_pct` (`100..=400`).
 #[inline]
 pub fn cursor_hotspot_scaled(shape: Cursor, scale_pct: u32) -> (i32, i32) {
     let (_, hx, hy) = cursor_bitmap(shape);
@@ -4661,7 +4281,6 @@ fn cursor_damage_rect_scaled(cx: i32, cy: i32, shape: Cursor, scale_pct: u32) ->
     Rect::new(cx - shx, cy - shy, w, h)
 }
 
-/// Draw a client-provided custom RGBA8888 software cursor onto `canvas` with hotspot at `(cx, cy)`.
 pub fn draw_software_custom_cursor(canvas: &mut Canvas<'_>, cx: i32, cy: i32, custom: &CustomCursor) {
     let ox = cx - custom.hot_x as i32;
     let oy = cy - custom.hot_y as i32;
@@ -4681,7 +4300,6 @@ pub fn draw_software_custom_cursor(canvas: &mut Canvas<'_>, cx: i32, cy: i32, cu
     }
 }
 
-/// Draw software cursor `shape` onto `canvas` with its hotspot at `(cx, cy)`, scaled by `scale_pct`.
 pub fn draw_software_cursor_shape_scaled(canvas: &mut Canvas<'_>, cx: i32, cy: i32, shape: Cursor, scale_pct: u32) {
     let (bmp, hx, hy) = cursor_bitmap(shape);
     if bmp.is_empty() {
@@ -4725,19 +4343,14 @@ pub fn draw_software_cursor_shape_scaled(canvas: &mut Canvas<'_>, cx: i32, cy: i
     }
 }
 
-/// Draw software cursor `shape` onto `canvas` with its hotspot at `(cx, cy)` (1x scale).
 pub fn draw_software_cursor_shape(canvas: &mut Canvas<'_>, cx: i32, cy: i32, shape: Cursor) {
     draw_software_cursor_shape_scaled(canvas, cx, cy, shape, 100);
 }
 
-/// Draw the default software pointer cursor onto `canvas` with hotspot at `(cx, cy)`.
 pub fn draw_software_cursor(canvas: &mut Canvas<'_>, cx: i32, cy: i32) {
     draw_software_cursor_shape(canvas, cx, cy, Cursor::Default);
 }
 
-/// Rasterize cursor `shape` (or `custom` when `shape == Cursor::Custom`) into a 64x64 RGBA8888
-/// hardware cursor buffer (`16384` bytes), scaled by `scale_pct` (`100..=400`), returning its
-/// exact `(hot_x, hot_y)` hotspot coordinates.
 pub fn render_hw_cursor_shape_rgba_scaled(shape: Cursor, custom: Option<&CustomCursor>, scale_pct: u32, out: &mut [u8]) -> (u32, u32) {
     if out.len() < 64 * 64 * 4 {
         return (0, 0);
@@ -4802,13 +4415,10 @@ pub fn render_hw_cursor_shape_rgba_scaled(shape: Cursor, custom: Option<&CustomC
     (shx, shy)
 }
 
-/// Rasterize cursor `shape` into a 64x64 RGBA8888 hardware cursor buffer (`16384` bytes),
-/// returning its exact `(hot_x, hot_y)` hotspot coordinates.
 pub fn render_hw_cursor_shape_rgba(shape: Cursor, out: &mut [u8]) -> (u32, u32) {
     render_hw_cursor_shape_rgba_scaled(shape, None, 100, out)
 }
 
-/// Rasterize the default pointer cursor into a 64x64 RGBA8888 hardware cursor buffer (`16384` bytes).
 pub fn render_hw_cursor_rgba(out: &mut [u8]) {
     let _ = render_hw_cursor_shape_rgba(Cursor::Default, out);
 }
@@ -4821,8 +4431,6 @@ mod tests {
     use alloc::vec;
     use silica_ui::png::fnv1a_bgra;
 
-    /// What a client does on each configure: acknowledge the latest one and
-    /// lend a buffer at the size it carried.
     fn attach_configured(c: &mut CompositorCore, id: u32) {
         let cfg = c.configure_for(id).expect("surface");
         c.ack_configure(id, cfg.serial).expect("ack the latest configure");
@@ -4918,31 +4526,25 @@ mod tests {
         c.show_surface(victim, &[]);
 
         let attacker = c.create_surface("Background", "files", SurfaceRole::Normal, 400, 300).unwrap();
-        // Uncommitted surface must NOT steal focus!
         assert_eq!(c.focused_window_id(), Some(victim));
         assert_eq!(c.clipboard_set(attacker, "poison"), Err(SurfaceError::Denied));
         assert_eq!(c.clipboard_get(attacker), Err(SurfaceError::Denied));
 
-        // Focused victim writes secret to clipboard and reads it back.
         assert_eq!(c.clipboard_set(victim, "silica-secret-token"), Ok(()));
         assert_eq!(c.clipboard_get(victim), Ok("silica-secret-token"));
 
-        // Once attacker commits it takes focus, now victim becomes unfocused and is denied.
         attach_configured(&mut c, attacker);
         c.show_surface(attacker, &[]);
         assert_eq!(c.focused_window_id(), Some(attacker));
         assert_eq!(c.clipboard_get(victim), Err(SurfaceError::Denied));
         assert_eq!(c.clipboard_set(victim, "overwrite"), Err(SurfaceError::Denied));
 
-        // Refocus victim; attacker is strictly denied both read and write.
         c.focus_window(victim);
         assert_eq!(c.clipboard_get(attacker), Err(SurfaceError::Denied));
         assert_eq!(c.clipboard_set(attacker, "pwned"), Err(SurfaceError::Denied));
         assert_eq!(c.clipboard_get(victim), Ok("silica-secret-token"));
 
-        // Oversized write from the focused surface is refused whole (a cut copy
-        // would paste text the user never selected); the clipboard keeps the old text.
-        let huge = "é".repeat(3000); // 6000 bytes
+        let huge = "é".repeat(3000);
         assert_eq!(c.clipboard_set(victim, &huge), Err(SurfaceError::InvalidSize));
         assert_eq!(c.clipboard_get(victim), Ok("silica-secret-token"));
         let exact = "a".repeat(MAX_CLIPBOARD_BYTES);
@@ -4961,29 +4563,24 @@ mod tests {
         c.show_surface(b, &[]);
         c.focus_window(a);
 
-        // Multi-MIME clipboard keeps distinct payloads for text/plain and text/html.
         assert_eq!(c.clipboard_offer_mime(a, String::from("text/plain"), b"hello".to_vec(), true), Ok(()));
         assert_eq!(c.clipboard_offer_mime(a, String::from("text/html"), b"<b>hello</b>".to_vec(), false), Ok(()));
         assert_eq!(c.clipboard_read(a, "text/plain"), Ok(&b"hello"[..]));
         assert_eq!(c.clipboard_read(a, "text/html"), Ok(&b"<b>hello</b>"[..]));
         assert_eq!(c.clipboard_get(a), Ok("hello"));
-        // Unfocused surface b is denied.
         assert_eq!(c.clipboard_read(b, "text/html"), Err(SurfaceError::Denied));
         assert_eq!(c.clipboard_offer_mime(b, String::from("text/plain"), b"steal".to_vec(), false), Err(SurfaceError::Denied));
 
-        // Pointer lock is focus-gated and Esc unlocks unconditionally.
         assert_eq!(c.lock_pointer(b, true), Err(SurfaceError::Denied));
         assert_eq!(c.lock_pointer(a, true), Ok(()));
         assert_eq!(c.pointer_locked_surface(), Some(a));
         assert!(c.handle_locked_pointer_rel(12, -7));
         c.handle_key(hid::KEY_ESC, true, 100);
         assert_eq!(c.pointer_locked_surface(), None);
-        // Focus switch also releases pointer lock.
         assert_eq!(c.lock_pointer(a, true), Ok(()));
         c.focus_window(b);
         assert_eq!(c.pointer_locked_surface(), None);
 
-        // Incremental A11y patch updates generation & nodes without full tree re-upload.
         let n1 = A11yNode {
             id: 1,
             parent: 0,
@@ -4995,9 +4592,7 @@ mod tests {
             value: String::new(),
         };
         assert!(c.set_pushed_a11y(a, alloc::vec![n1.clone()], 1));
-        // Stale base_generation rejected.
         assert_eq!(c.patch_pushed_a11y(a, 0, 2, Vec::new(), &[]), Err(SurfaceError::Outside));
-        // Valid delta updates node 1 and adds node 2.
         let n1_upd = A11yNode { name: String::from("Submit"), ..n1 };
         let n2 = A11yNode {
             id: 2,
@@ -5018,17 +4613,12 @@ mod tests {
         let mut c = test_core();
         let w = c.create_surface("Overlay", "files", SurfaceRole::Normal, 1000, 700).unwrap();
         let cfg = c.configure_for(w).unwrap();
-        // A 1x1 buffer for a 1000x700 window: everything but one pixel would show
-        // what lies behind while the window still owned that area.
         assert_eq!(c.attach_surface(w, 1, 1, 1), Err(SurfaceError::InvalidSize));
-        // Not even the configured size before the configure is acknowledged.
         assert_eq!(c.attach_surface(w, cfg.width, cfg.height, cfg.width), Err(SurfaceError::InvalidSize));
         c.ack_configure(w, cfg.serial).unwrap();
         assert_eq!(c.attach_surface(w, cfg.width + 1, cfg.height, cfg.width + 1), Err(SurfaceError::InvalidSize));
         assert_eq!(c.attach_surface(w, cfg.width, cfg.height, cfg.width), Ok(()));
 
-        // A newer configure the client has not acknowledged: the old size stays
-        // the one it may lend (for instance when it has no memory for the new one).
         assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
         let max = c.configure_for(w).unwrap();
         assert_ne!((max.width, max.height), (cfg.width, cfg.height));
@@ -5049,7 +4639,6 @@ mod tests {
         let sa = c.configure_for(a).unwrap().serial;
         assert_eq!(c.present_surface(a, &[], 0), Err(SurfaceError::Outside), "no serial");
         assert_eq!(c.present_surface(a, &[], sa + 1), Err(SurfaceError::Outside), "never sent");
-        // Showing `a` focuses it: a new configure it has not drawn yet.
         assert_eq!(c.present_surface(a, &[], sa), Ok(()));
         assert_eq!(c.unsettled(), 2, "a is behind, b not drawn");
         let sa = c.configure_for(a).unwrap().serial;
@@ -5060,7 +4649,6 @@ mod tests {
         assert_eq!(c.unsettled(), 1, "b not drawn");
         assert_eq!(c.present_surface(a, &[], sa - 1), Err(SurfaceError::Outside), "older than presented");
 
-        // Focus moving to `b` changes both windows' state.
         let sb = c.configure_for(b).unwrap().serial;
         assert_eq!(c.present_surface(b, &[], sb), Ok(()));
         c.mark_composited();
@@ -5072,16 +4660,13 @@ mod tests {
         c.mark_composited();
         assert_eq!(c.unsettled(), 0);
 
-        // A theme change reaches every window as a configure, never as a separate record.
         c.set_theme(c.theme_kind().toggled());
         assert_eq!(c.unsettled(), 2);
         let evs = c.drain_surface_events();
         assert!(evs.iter().all(|(_, e)| matches!(e, UiEvent::Configure { .. })));
-        // A stale frame never settles a window.
         assert_eq!(c.present_surface(a, &[], c.window(a).unwrap().drawn_for), Ok(()));
         c.mark_composited();
         assert_eq!(c.unsettled(), 2);
-        // A minimized window is not on screen.
         assert!(c.request_surface_action(b, Tile::Minimized, false, 0));
         let s = c.configure_for(a).unwrap().serial;
         assert_eq!(c.present_surface(a, &[], s), Ok(()));
@@ -5127,8 +4712,6 @@ mod tests {
         attach_configured(&mut c, attacker);
         c.show_surface(attacker, &[]);
         let a = c.window(attacker).unwrap().rect;
-        // Maximized, the attacker acknowledges but never lends a buffer at the new
-        // size: its old one covers only the top-left corner, the victim shows beside it.
         assert!(c.request_surface_action(attacker, Tile::Maximized, false, 0));
         let serial = c.configure_for(attacker).unwrap().serial;
         c.ack_configure(attacker, serial).unwrap();
@@ -5141,10 +4724,6 @@ mod tests {
         assert_eq!(c.focused_window_id(), Some(victim), "a click on the visible victim went to the window drawn elsewhere");
     }
 
-    /// A client that lets go of its buffers to lend a larger size (maximize,
-    /// a resize) keeps its window: losing the buffer is not losing the
-    /// window. Until it attaches again nothing of it is drawn or takes input,
-    /// and the size it acknowledged is still the one it may attach.
     #[test]
     fn a_window_whose_buffer_is_let_go_stays_until_the_next_attach() {
         let mut c = test_core();
@@ -5160,7 +4739,6 @@ mod tests {
 
         c.detach_surface(w);
         let r = c.window(w).expect("the window is still there").rect;
-        // Nothing of it takes input: a click on it reaches the window below.
         let b = c.window(below).unwrap().rect;
         let (px, py) = (b.x + 20, b.y + 40);
         assert!(r.contains(px, py));
@@ -5168,7 +4746,6 @@ mod tests {
         c.handle_pointer_button(1, true, 0);
         c.handle_pointer_button(1, false, 0);
         assert_eq!(c.focused_window_id(), Some(below));
-        // It is still in the Dock's running windows and attaches its new size.
         assert!(c.window(w).unwrap().visible);
         assert_eq!(c.attach_surface(w, max.width, max.height, max.width), Ok(()));
         assert_eq!(c.window(w).unwrap().width, max.width);
@@ -5187,7 +4764,6 @@ mod tests {
         };
         assert_eq!(window_width(&mut c, &mut fb), Some(640));
 
-        // Maximized: until the client lends the new size, the old one is what shows.
         assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
         let max = c.configure_for(w).unwrap();
         assert_eq!(window_width(&mut c, &mut fb), Some(640));
@@ -5205,13 +4781,9 @@ mod tests {
         let before = c.window(w).unwrap().drawn_rect();
         assert!(before.x > 0 && before.y > 0, "floating window starts centered, not at corner");
 
-        // Request maximize: before the client attaches the maximized buffer, the
-        // drawn window must stay in place rather than snapping to (0, 0).
         assert!(c.request_surface_action(w, Tile::Maximized, false, 0));
         assert_eq!(c.window(w).unwrap().drawn_rect(), before);
 
-        // Once the client acknowledges and attaches the maximized buffer, both
-        // origin and size move atomically.
         attach_configured(&mut c, w);
         c.show_surface(w, &[]);
         let after = c.window(w).unwrap().drawn_rect();
@@ -5250,14 +4822,12 @@ mod tests {
         let _ = c.drain_surface_events();
 
         let rect = c.window(w1).unwrap().rect;
-        // Hover inside window body, then move onto wallpaper -> PointerLeave emitted.
         c.handle_pointer_move(rect.x + 100, rect.y + 100, true);
         let _ = c.drain_surface_events();
         c.handle_pointer_move(rect.right() + 50, rect.y + 100, true);
         let evs = c.drain_surface_events();
         assert!(evs.iter().any(|(id, e)| *id == w1 && *e == UiEvent::PointerLeave));
 
-        // Press inside body -> pointer captured -> drag FAR outside window -> w1 still gets PointerMove and NO PointerLeave!
         c.handle_pointer_move(rect.x + 80, rect.y + 80, true);
         c.handle_pointer_button(BTN_LEFT, true, 1_000);
         let _ = c.drain_surface_events();
@@ -5269,7 +4839,6 @@ mod tests {
         );
         assert!(!drag_evs.iter().any(|(_, e)| *e == UiEvent::PointerLeave), "must not emit PointerLeave while captured");
 
-        // Release outside window -> release delivered to w1 AND PointerLeave emitted immediately!
         c.handle_pointer_button(BTN_LEFT, false, 2_000);
         let rel_evs = c.drain_surface_events();
         assert!(rel_evs.iter().any(|(id, e)| *id == w1 && matches!(e, UiEvent::PointerButton { button: 1, pressed: false, .. })));
@@ -5284,7 +4853,6 @@ mod tests {
         c.show_surface(w1, &[]);
         let _ = c.drain_surface_events();
 
-        // Hover SE corner -> ResizeNwse cursor; drag by (+60, +50) -> resizes cleanly.
         let r0 = c.window(w1).unwrap().rect;
         c.handle_pointer_move(r0.right() - 1, r0.bottom() - 1, true);
         assert_eq!(c.effective_cursor(), Cursor::ResizeNwse);
@@ -5294,7 +4862,6 @@ mod tests {
         let r1 = c.window(w1).unwrap().rect;
         assert_eq!((r1.w, r1.h), (r0.w + 60, r0.h + 50));
 
-        // Hover W edge -> ResizeEw cursor; shrink past MIN_WIN_W -> clamps to MIN_WIN_W.
         c.handle_pointer_move(r1.x, r1.y + 120, true);
         assert_eq!(c.effective_cursor(), Cursor::ResizeEw);
         c.handle_pointer_button(BTN_LEFT, true, 3_000);
@@ -5302,7 +4869,6 @@ mod tests {
         c.handle_pointer_button(BTN_LEFT, false, 4_000);
         assert_eq!(c.window(w1).unwrap().rect.w, MIN_WIN_W);
 
-        // Minimize via titlebar Minimize button (press + release inside!).
         let chrome = c.window(w1).unwrap().chrome_rects();
         assert_eq!(chrome.header.h, 36);
         assert_eq!(chrome.minimize.y, c.window(w1).unwrap().rect.y + 6);
@@ -5311,7 +4877,6 @@ mod tests {
         assert_eq!(c.focused_window_id(), None);
         assert!(c.window_at(r1.x + 50, r1.y + 50).is_none());
 
-        // Shell restores & focuses via `control_window(Restore)`, then minimizes via `control_window(Minimize)`.
         c.control_window(w1, WindowAction::Restore, 6_000).unwrap();
         assert_eq!(c.window(w1).unwrap().tile, Tile::Floating);
         assert_eq!(c.focused_window_id(), Some(w1));
@@ -5329,7 +4894,6 @@ mod tests {
         let _ = c.drain_surface_events();
 
         let orig = c.window(w1).unwrap().rect;
-        // Drag top 36 px header by (+40, +30).
         c.handle_pointer_move(orig.x + 20, orig.y + 12, true);
         c.handle_pointer_button(BTN_LEFT, true, 1_000);
         c.handle_pointer_move(orig.x + 60, orig.y + 42, true);
@@ -5337,7 +4901,6 @@ mod tests {
         let moved = c.window(w1).unwrap().rect;
         assert_eq!((moved.x, moved.y), (orig.x + 40, orig.y + 30));
 
-        // Clicking body forwards surface-local PointerButton + PointerWheel.
         let _ = c.drain_surface_events();
         c.handle_pointer_move(moved.x + 100, moved.y + 100, true);
         c.handle_pointer_button(BTN_LEFT, true, 3_000);
@@ -5349,7 +4912,6 @@ mod tests {
         );
         assert!(evs.iter().any(|(id, e)| *id == w1 && matches!(e, UiEvent::PointerWheel { dx: 0, dy: -3, .. })));
 
-        // Press-capture-release-outside on [split] cancels cleanly!
         let chrome = c.window(w1).unwrap().chrome_rects();
         c.handle_pointer_move(chrome.split.x + 4, chrome.split.y + 4, true);
         c.handle_pointer_button(BTN_LEFT, true, 3_500);
@@ -5357,7 +4919,6 @@ mod tests {
         c.handle_pointer_button(BTN_LEFT, false, 3_600);
         assert_eq!(c.window(w1).unwrap().tile, Tile::Floating);
 
-        // Clicking (press + release inside) top-right [split], [expand], and [x] triggers tile/maximize/close.
         click_left(&mut c, chrome.split.x + 4, chrome.split.y + 4, 4_000);
         assert_eq!(c.window(w1).unwrap().tile, Tile::Left);
 
@@ -5371,7 +4932,6 @@ mod tests {
         assert!(c.window(w1).unwrap().pending_close);
         assert!(c.drain_surface_events().iter().any(|(id, e)| *id == w1 && *e == UiEvent::Close));
 
-        // Standalone Super tap queues ShellHotkey::CommandPrism for the separate shell process.
         c.handle_key(hid::KEY_LSUPER, true, 7_000);
         assert_eq!(c.handle_key(hid::KEY_LSUPER, false, 7_100), ShellHotkey::CommandPrism);
         assert_eq!(c.take_hotkey(), ShellHotkey::CommandPrism);
@@ -5381,7 +4941,6 @@ mod tests {
     #[test]
     fn keyboard_shortcuts_tiling_hotkeys_and_mru_focus_cycle() {
         let mut c = test_core();
-        // Register a bottom panel reserving 80 px (matching the desktop Dock panel).
         let panel = c.create_panel(Anchor::Bottom, 80, 960, 76).unwrap();
         attach_configured(&mut c, panel);
         c.show_surface(panel, &[]);
@@ -5397,7 +4956,6 @@ mod tests {
         c.show_surface(w3, &[]);
         assert_eq!(c.focused_window_id(), Some(w3));
 
-        // Super+Left / Super+Right / Super+Up / Super+Down tile respecting panel exclusive zone (800 - 80 = 720).
         c.handle_key(hid::KEY_LSUPER, true, 1_000);
         c.handle_key(hid::KEY_LEFT, true, 1_000);
         assert_eq!(c.window(w3).unwrap().tile, Tile::Left);
@@ -5417,7 +4975,6 @@ mod tests {
         assert_eq!(c.window(w3).unwrap().rect.h, 400);
         c.handle_key(hid::KEY_LSUPER, false, 5_000);
 
-        // MRU Alt+Tab cycles across all 3 windows: w3 -> w2 -> w1 -> w3, and Shift+Tab reverses!
         c.handle_key(hid::KEY_LALT, true, 6_000);
         c.handle_key(hid::KEY_TAB, true, 6_000);
         assert_eq!(c.focused_window_id(), Some(w2));
@@ -5431,7 +4988,6 @@ mod tests {
         c.handle_key(hid::KEY_LSHIFT, false, 7_950);
         c.handle_key(hid::KEY_LALT, false, 8_000);
 
-        // Alt+Space -> CommandPrism, Super+L -> Lock, Super+Shift+T -> ToggleTheme, Super+Tab -> AppSwitcher.
         c.handle_key(hid::KEY_LALT, true, 9_000);
         assert_eq!(c.handle_key(hid::KEY_SPACE, true, 9_000), ShellHotkey::CommandPrism);
         c.handle_key(hid::KEY_LALT, false, 9_500);
@@ -5495,7 +5051,6 @@ mod tests {
     fn a_login_screen_has_the_keyboard_only_while_locked() {
         let mut c = test_core();
         c.set_locked(true);
-        // Its first frame comes after the session was unlocked another way.
         let login = c.create_surface("Login", "login", SurfaceRole::Login, 1280, 800).unwrap();
         attach_configured(&mut c, login);
         c.set_locked(false);
@@ -5509,7 +5064,6 @@ mod tests {
         c.show_surface(login, &[]);
         assert_eq!(c.focused_window_id(), Some(app), "a late login screen took the keyboard from an application");
         assert!(!c.focus_window(login));
-        // Nor is it next in line when the window before it goes.
         c.remove_surface(app);
         assert_eq!(c.focused_window_id(), Some(below));
         c.tile_window(below, Tile::Minimized, 0);
@@ -5629,10 +5183,6 @@ mod tests {
         assert_eq!(hash_a, hash_b, "compositor render must be bit-deterministic");
     }
 
-    /// Glass sees only the layers beneath it, so a partial repaint gives the
-    /// pixels a full one does. The CI shot that found this: Terminal's glass
-    /// header under the edge of Files, repainted on its own, blurred in Files
-    /// and its shadow left in the framebuffer by the frame before.
     #[test]
     fn a_partial_repaint_of_glass_matches_a_full_one() {
         let setup = || {
@@ -5674,7 +5224,6 @@ mod tests {
         let mut got = vec![0u32; 1280 * 800];
         assert!(partial.compose_output(0, &mut got, 1280, false, pixels(term, files)).is_some());
         assert!(got == want, "two full composes of one state agree");
-        // Terminal repaints a strip of its header that runs under Files' left edge.
         let t = partial.windows().iter().find(|w| w.id == term).unwrap().rect;
         let f = partial.windows().iter().find(|w| w.id == files).unwrap().rect;
         let strip_x = (f.x - t.x - 8).max(0);
@@ -5684,9 +5233,6 @@ mod tests {
         assert_eq!(differ, 0, "a partial repaint must equal a full one; {differ} pixels differ");
     }
 
-    /// The compositor draws a focused window's shadow larger than an
-    /// unfocused one's, outside the window: moving focus repaints both
-    /// shadows, not only what the clients present inside their windows.
     #[test]
     fn moving_focus_repaints_both_window_shadows() {
         let fill = |sid: u32, _y: u32, _x0: u32, dst: &mut [u32]| {
@@ -5724,7 +5270,6 @@ mod tests {
         assert_eq!(c.focused_window_id(), Some(w2));
         assert!(c.take_windows_changed());
 
-        // Keyboard layout switching (German QWERTZ swaps Y and Z).
         let before = c.latest_surface_state(w2).unwrap();
         c.set_keyboard_layout("de");
         let after = c.latest_surface_state(w2).unwrap();
@@ -5735,19 +5280,16 @@ mod tests {
         let evs = c.drain_surface_events();
         assert!(evs.iter().any(|(id, e)| *id == w2 && matches!(e, UiEvent::Key { ch, .. } if *ch == 'y' as u32)));
 
-        // Focus-gated typed clipboard offer & read.
         assert_eq!(c.clipboard_offer(w1, vec![String::from("text/plain")], b"hijack".to_vec()), Err(SurfaceError::Denied));
         c.clipboard_offer(w2, vec![String::from("text/uri-list"), String::from("text/plain")], b"file:///home/a".to_vec()).unwrap();
         assert_eq!(c.clipboard_types(w2).unwrap(), &["text/uri-list", "text/plain"]);
         assert_eq!(c.clipboard_read(w2, "text/uri-list").unwrap(), b"file:///home/a");
         assert_eq!(c.clipboard_read(w1, "text/uri-list"), Err(SurfaceError::Denied));
 
-        // IME text-input state stored per window.
         c.set_text_input(w2, true, 40, 80, 18, "hello").unwrap();
         assert!(c.window(w2).unwrap().text_input.enabled);
         assert_eq!(c.window(w2).unwrap().text_input.surrounding, "hello");
 
-        // Reduce transparency toggles and marks outputs dirty.
         c.set_reduce_transparency(true);
         assert!(c.reduce_transparency());
         assert!(c.any_dirty());
@@ -5934,7 +5476,6 @@ mod tests {
         let mut srv = DummyServer { called: 0 };
         let mut reply_buf = [0u8; 256];
 
-        // Attack: a `surface`-only client attempts `control_window` -> must fail closed.
         let mut reply_caps = CapList::<NoCap>::new();
         let n = comp_proto::dispatch_scoped(
             &mut srv,
@@ -5947,7 +5488,6 @@ mod tests {
         assert_eq!(Header::decode(&reply_buf[..n]).expect("reply header").status, Status::PermissionDenied);
         assert_eq!(srv.called, 0, "surface-only caller must never reach control_window");
 
-        // Authorized: a `shell`-scoped caller succeeds.
         let mut reply_caps = CapList::<NoCap>::new();
         let n = comp_proto::dispatch_scoped(
             &mut srv,
@@ -5973,7 +5513,6 @@ mod tests {
         assert_eq!(Header::decode(&reply_buf[..n]).expect("reply header").status, Status::PermissionDenied);
         assert_eq!(srv.called, 1);
 
-        // Attack: a `surface`-only caller attempts `open_screencast` or `inject_ime` -> must fail closed!
         let mut sc_buf = [0u8; 64];
         let sc_hdr = Header {
             ordinal: comp_proto::OpenScreencastRequest::<NoCap>::ORDINAL,
@@ -6018,13 +5557,11 @@ mod tests {
         let w = c.create_surface("App", "app", SurfaceRole::Normal, 480, 320).unwrap();
         attach_configured(&mut c, w);
 
-        // Trust boundary: zero and future serials are refused with Error::Outside.
         assert_eq!(c.ack_configure(w, 0), Err(SurfaceError::Outside));
         assert_eq!(c.ack_configure(w, 2), Err(SurfaceError::Outside));
         assert_eq!(c.ack_configure(w, 1), Ok(()));
         assert_eq!(c.window(w).unwrap().acked_configure_serial, 1);
 
-        // Tile change bumps serial to 2; acking 2 works, regressing back to 1 is refused.
         assert!(c.tile_window(w, Tile::Maximized, 1_000));
         let evs = c.drain_surface_events();
         let cfg_serial = evs
@@ -6067,14 +5604,13 @@ mod tests {
             height: 2160,
             refresh_mhz: 60_000,
             primary: true,
-            scale_pct: 0, // auto-derive 200% for 4K
+            scale_pct: 0,
         }]);
         let w = c.create_surface("HiDPI", "hidpi", SurfaceRole::Normal, 800, 600).unwrap();
         let init = c.configure_for(w).unwrap();
         assert_eq!(init.scale_pct, 200);
         assert_eq!(init.serial, 1);
 
-        // Dynamic scale change pushes Configure with updated scale_pct and serial 2.
         assert!(c.set_output_scale(0, 150));
         let evs = c.drain_surface_events();
         assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::Configure { serial: 2, scale_pct: 150, .. })));
@@ -6089,10 +5625,8 @@ mod tests {
         c.show_surface(w, &[]);
         let _ = c.drain_surface_events();
 
-        // Idle: no deadline (0 idle wakeups).
         assert_eq!(c.next_deadline(), None);
 
-        // Holding 'a' schedules repeat at t + 400 ms, then every 40 ms with repeat=true.
         c.handle_key(hid::KEY_A, true, 1_000_000);
         let evs = c.drain_surface_events();
         assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::Key { usage: hid::KEY_A, pressed: true, repeat: false, .. })));
@@ -6102,21 +5636,18 @@ mod tests {
         let rep = c.drain_surface_events();
         assert!(rep.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::Key { usage: hid::KEY_A, pressed: true, repeat: true, .. })));
 
-        // Releasing clears repeat -> back to None (0 idle wakeups).
         c.handle_key(hid::KEY_A, false, d1 + 10_000);
         assert_eq!(c.next_deadline(), None);
         let _ = c.drain_surface_events();
 
-        // AltGr + ' then e emits composed UTF-8 UiEvent::Text("é").
         c.handle_key(hid::KEY_RALT, true, 2_000_000);
-        c.handle_key(0x34, true, 2_001_000); // '\''
+        c.handle_key(0x34, true, 2_001_000);
         c.handle_key(0x34, false, 2_002_000);
         c.handle_key(hid::KEY_RALT, false, 2_003_000);
-        c.handle_key(0x08, true, 2_004_000); // 'e'
+        c.handle_key(0x08, true, 2_004_000);
         let composed = c.drain_surface_events();
         assert!(composed.iter().any(|&(id, e)| id == w && e.text_str() == Some("é")));
 
-        // High-res wheel (quarter detent = 30/120) and Back/Forward buttons reach the window.
         let r = c.window(w).unwrap().rect;
         c.handle_pointer_move(r.x + 120, r.y + 120, false);
         c.handle_pointer_wheel_120(0, -30);
@@ -6129,7 +5660,6 @@ mod tests {
 
     #[test]
     fn dst_compositor_sequence_invariants() {
-        // 32 deterministic seeds x 200 steps = 6,400 randomized state-machine transitions.
         for seed in 0..32u64 {
             crate::dst::run_seeded_sequence(seed, 200);
         }
@@ -6152,14 +5682,12 @@ mod tests {
     fn phase3_regions_panel_popup_pushed_a11y_and_fullscreen() {
         let mut c = test_core();
 
-        // 1. Panel exclusive zone shrinks work area.
         let base_work = c.work_area();
         let panel = c.create_panel(Anchor::Top, 40, 1280, 40).unwrap();
         let work_with_top = c.work_area();
         assert_eq!(work_with_top.y, base_work.y + 40);
         assert_eq!(work_with_top.h, base_work.h - 40);
 
-        // 2. Normal window declares regions: controls route to client, drag moves window.
         let w = c.create_window("App", "files", SurfaceRole::Normal, 500, 340, 0, 0).unwrap();
         attach_configured(&mut c, w);
         c.show_surface(w, &[]);
@@ -6171,18 +5699,15 @@ mod tests {
         );
         let r = c.window(w).unwrap().rect;
         let _ = c.drain_surface_events();
-        // Clicking inside declared control delivers button to client (Grab::Implicit, NOT Move).
         c.handle_pointer_move(r.x + 460, r.y + 16, true);
         c.handle_pointer_button(BTN_LEFT, true, 100);
         assert!(matches!(c.active_grab(), Grab::Implicit { window_id, .. } if *window_id == w));
         c.handle_pointer_button(BTN_LEFT, false, 110);
-        // Clicking inside declared drag outside control starts Grab::Move.
         c.handle_pointer_move(r.x + 120, r.y + 16, true);
         c.handle_pointer_button(BTN_LEFT, true, 200);
         assert!(matches!(c.active_grab(), Grab::Move { window_id, .. } if *window_id == w));
         c.handle_pointer_button(BTN_LEFT, false, 210);
 
-        // 3. Popup grab: Escape dismisses popup cleanly.
         let pop = c.create_popup(w, 20, 40, 180, 120).unwrap();
         attach_configured(&mut c, pop);
         c.show_surface(pop, &[]);
@@ -6191,7 +5716,6 @@ mod tests {
         assert!(c.window(pop).is_none());
         assert!(c.active_grab().is_none());
 
-        // 4. Pushed a11y tree splices into root tree and dispatches non-blocking UiEvent::A11yPerform.
         let mut client_node = A11yNode::new(0, Role::Button, "Open", "", Rect::new(12, 48, 80, 28)).with_actions(ACTION_ACTIVATE);
         client_node.id = 42;
         assert!(c.set_pushed_a11y(w, vec![client_node], 1));
@@ -6202,11 +5726,9 @@ mod tests {
         let evs = c.drain_surface_events();
         assert!(evs.iter().any(|&(id, e)| id == w && matches!(e, UiEvent::A11yPerform { node_id: 42, .. })));
 
-        // 5. Fullscreen covers entire output (ignores panel/dock reserve).
         assert!(c.tile_window(w, Tile::Fullscreen, 500));
         assert_eq!(c.window(w).unwrap().rect, Rect::new(0, 0, 1280, 800));
 
-        // 6. Removing panel restores work area.
         assert!(c.remove_surface(panel));
         assert_eq!(c.work_area(), base_work);
     }
@@ -6214,7 +5736,6 @@ mod tests {
     #[test]
     fn phase4_dynamic_surfaces_beyond_16_and_per_app_isolation() {
         let mut c = test_core();
-        // Create 40 surfaces across two apps (well past the old 16-surface global cap).
         let mut ids_a = Vec::new();
         let mut ids_b = Vec::new();
         for i in 0..20 {
@@ -6223,7 +5744,6 @@ mod tests {
         }
         assert_eq!(c.windows().len(), 40);
 
-        // Filling app-a to MAX_SURFACES_PER_APP must refuse app-a's 65th surface WITHOUT starving app-b.
         for i in 20..MAX_SURFACES_PER_APP {
             assert!(c.create_surface(&alloc::format!("A-{i}"), "app-a", SurfaceRole::Normal, 320, 220).is_some());
         }
@@ -6241,15 +5761,12 @@ mod tests {
         attach_configured(&mut c, w);
         c.show_surface(w, &[]);
 
-        // Normally, Panel (Dock) sits above Normal windows.
         let pos_of = |c: &CompositorCore, id: u32| c.windows().iter().position(|x| x.id == id).unwrap();
         assert!(pos_of(&c, dock) > pos_of(&c, w), "Dock must sit above floating windows");
 
-        // Entering Tile::Fullscreen raises the window strictly above Panel (Dock).
         assert!(c.tile_window(w, Tile::Fullscreen, 100));
         assert!(pos_of(&c, w) > pos_of(&c, dock), "Fullscreen window must sit strictly above Panel");
 
-        // Restoring to Floating returns the window below Panel (Dock).
         assert!(c.tile_window(w, Tile::Floating, 200));
         assert!(pos_of(&c, dock) > pos_of(&c, w), "Restored floating window must return below Panel");
     }
@@ -6263,20 +5780,17 @@ mod tests {
         c.show_surface(parent, &[]);
         assert_eq!(c.focused_window_id(), Some(parent));
 
-        // 1. Anchor near bottom-right edge flips popup above and left of anchor rect.
         let flipped = c.create_popup_v2(parent, 1180, 740, 80, 30, 200, 140, false, false).unwrap();
         let fr = c.window(flipped).unwrap().rect;
         assert!(fr.bottom() <= 740, "popup near bottom edge must flip above anchor_y=740, got {fr:?}");
         assert!(fr.right() <= 1280 && fr.x < 1180, "popup near right edge must flip left, got {fr:?}");
 
-        // 2. Non-grabbing, non-activating popup does NOT grab input or steal keyboard focus.
         attach_configured(&mut c, flipped);
         c.show_surface(flipped, &[]);
         assert!(c.active_grab().is_none(), "non-grabbing popup must not enter Grab::Popup");
         assert_eq!(c.focused_window_id(), Some(parent), "non-activating popup must not steal focus");
         assert!(c.remove_surface(flipped));
 
-        // 3. Nested grabbing popups: pressing in p1 and releasing over p2 routes release back to p1.
         let p1 = c.create_popup_v2(parent, 100, 100, 40, 24, 200, 200, true, true).unwrap();
         attach_configured(&mut c, p1);
         c.show_surface(p1, &[]);
@@ -6287,7 +5801,6 @@ mod tests {
         let r2 = c.window(p2).unwrap().drawn_rect();
         let _ = c.drain_surface_events();
 
-        // Press inside p1 (non-overlapping area), move into p2, release -> p1 MUST get release!
         c.handle_pointer_move(r1.x + 20, r1.y + 20, true);
         c.handle_pointer_button(BTN_LEFT, true, 1000);
         c.handle_pointer_move(r2.x + 20, r2.y + 20, true);
@@ -6318,11 +5831,9 @@ mod tests {
         let r2 = c.window(w2).unwrap().drawn_rect();
         let _ = c.drain_surface_events();
 
-        // Press inside w1 body, start drag, drag into w2, accept, move, drop.
         c.handle_pointer_move(r1.x + 100, r1.y + 100, true);
         c.handle_pointer_button(BTN_LEFT, true, 100);
         assert_eq!(c.start_drag(w1, vec![String::from("text/uri-list")], b"file:///doc.txt".to_vec()), Ok(()));
-        // Unrelated observer w3 cannot inspect or read drag payload.
         assert_eq!(c.drag_types(w3), Err(SurfaceError::Denied));
         assert_eq!(c.drag_read(w3, "text/uri-list"), Err(SurfaceError::Denied));
 
@@ -6339,11 +5850,9 @@ mod tests {
         assert!(evs.iter().any(|&(id, e)| id == w2 && matches!(e, UiEvent::Drop { .. })));
         assert_eq!(c.drag_read(w2, "text/uri-list"), Ok(b"file:///doc.txt".as_slice()));
 
-        // Clipboard MUST remain completely untouched!
         c.focus_window(w1);
         assert_eq!(c.clipboard_get(w1), Ok("preserved-clipboard-secret"));
 
-        // Intra-window drag (e.g. tab/bookmark reorder inside w1):
         let _ = c.drain_surface_events();
         c.handle_pointer_move(r1.x + 80, r1.y + 80, true);
         c.handle_pointer_button(BTN_LEFT, true, 300);
@@ -6363,7 +5872,6 @@ mod tests {
         c.show_surface(w, &[]);
         let _ = c.drain_surface_events();
 
-        // German QWERTZ layout: HID KEY_Z (0x1D) maps to 'y', KEY_Y (0x1C) maps to 'z'.
         c.set_keyboard_layout("de");
         c.handle_key(hid::KEY_Z, true, 1_000_000);
         let initial = c.drain_surface_events();
@@ -6379,7 +5887,6 @@ mod tests {
         c.handle_key(hid::KEY_Z, false, d1 + 1000);
         let _ = c.drain_surface_events();
 
-        // Real IME preedit (1), commit (2), cancel (3), delete_surrounding (4).
         assert_eq!(c.inject_ime(1, "にほん", 0, 9, 0, 0), Ok(()));
         let p = c.ime_read(w).unwrap();
         assert_eq!((p.kind, p.text.as_str(), p.cursor_start, p.cursor_end), (1, "にほん", 0, 9));
@@ -6400,18 +5907,15 @@ mod tests {
     #[test]
     fn phase4_all_36_cursors_custom_cursor_and_hidpi_scaling() {
         let mut buf = vec![0u8; 64 * 64 * 4];
-        // Cursor::None must render 0 opaque pixels.
         let _ = render_hw_cursor_shape_rgba_scaled(Cursor::None, None, 100, &mut buf);
         assert!(buf.iter().all(|&b| b == 0), "Cursor::None must be completely transparent");
 
-        // All named CSS cursors (1..=34) must render non-empty crisp bitmaps.
         for raw in 1..=34u32 {
             let cur = Cursor::from_raw(raw);
             let _ = render_hw_cursor_shape_rgba_scaled(cur, None, 100, &mut buf);
             assert!(buf.iter().any(|&b| b != 0), "Cursor {cur:?} rendered empty bitmap");
         }
 
-        // HiDPI 200% scaling must cover strictly more opaque pixels than 100%.
         let mut buf1 = vec![0u8; 64 * 64 * 4];
         let mut buf2 = vec![0u8; 64 * 64 * 4];
         let _ = render_hw_cursor_shape_rgba_scaled(Cursor::Crosshair, None, 100, &mut buf1);
@@ -6420,7 +5924,6 @@ mod tests {
         let opaque2 = buf2.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
         assert!(opaque2 > opaque1 * 2, "200% HiDPI cursor must scale visibly ({opaque1} -> {opaque2})");
 
-        // Custom cursor upload & bounds validation.
         let mut c = test_core();
         let w = c.create_surface("Canvas", "servo", SurfaceRole::Normal, 640, 480).unwrap();
         attach_configured(&mut c, w);
@@ -6446,12 +5949,10 @@ mod tests {
         let w = c.create_surface("Secondary", "servo", SurfaceRole::Normal, 640, 480).unwrap();
         attach_configured(&mut c, w);
         c.show_surface(w, &[]);
-        // Move window onto the secondary monitor (x = 1400).
         if let Some(win) = c.windows.iter_mut().find(|x| x.id == w) {
             win.rect.x = 1400;
             win.drawn_pos = (1400, 100);
         }
-        // Push 320 ARIA web nodes (> old 256 limit).
         let mut pushed = Vec::new();
         for i in 1..=320u32 {
             let mut n = A11yNode::new(0, Role::TextInput, alloc::format!("Field {i}"), "", Rect::new(10, 10, 100, 24));
@@ -6480,7 +5981,6 @@ mod app_identity_tests {
     use alloc::format;
     use alloc::vec;
 
-    /// A kept page: 4 KiB.
     const PAGE: usize = 4096;
 
     #[test]
@@ -6504,13 +6004,11 @@ mod app_identity_tests {
         t.grant("files").unwrap();
         t.grant("servo").unwrap();
         let mut page = t.encode();
-        // A second entry that is not an identifier: only the first is believed.
         let second = 4 + 2 + 1 + "files".len() + 1;
         page[second] = b'S';
         let back = AppIdentities::decode(&page);
         assert_eq!(back.name(0), Some("files"));
         assert_eq!(back.name(1), None);
-        // A count beyond the page ends where the page does.
         page[4] = 0xFF;
         page[5] = 0xFF;
         assert!(AppIdentities::decode(&page).name(1).is_none());
@@ -6558,22 +6056,17 @@ mod app_identity_tests {
         c.ack_configure(sid, cfg.serial).unwrap();
         c.attach_surface(sid, cfg.width, cfg.height, cfg.width).unwrap();
         c.present_surface(sid, &[], cfg.serial).unwrap();
-        // Windowed surface is not eligible for direct scanout.
         assert_eq!(c.direct_scanout_candidate(0, true), None);
-        // Make it fullscreen covering the exact output rect.
         if let Some(w) = c.windows.iter_mut().find(|w| w.id == sid) {
             w.tile = Tile::Fullscreen;
             w.rect = Rect::new(0, 0, 1280, 800);
         }
         assert_eq!(c.direct_scanout_candidate(0, true), Some(sid));
-        // Without hardware cursor (and without pointer lock), CPU cursor overlay disqualifies direct scanout.
         assert_eq!(c.direct_scanout_candidate(0, false), None);
-        // Active camera/mic/screen-share privacy HUD must never be bypassed by fullscreen direct scanout.
         c.set_privacy_indicators(true, false, false);
         assert_eq!(c.direct_scanout_candidate(0, true), None);
         c.set_privacy_indicators(false, false, false);
         assert_eq!(c.direct_scanout_candidate(0, true), Some(sid));
-        // Locking screen immediately disqualifies direct scanout.
         c.locked = true;
         assert_eq!(c.direct_scanout_candidate(0, true), None);
     }
@@ -6596,9 +6089,7 @@ mod app_identity_tests {
         c.startup = false;
         let w1 = c.create_surface("src", "src", SurfaceRole::Normal, 640, 480).unwrap();
         let w2 = c.create_surface("dst", "dst", SurfaceRole::Normal, 640, 480).unwrap();
-        // w2 is focused now; w1 cannot offer lazily.
         assert_eq!(c.clipboard_offer_lazy(w1, vec![String::from("text/html")]), Err(SurfaceError::Denied));
-        // Focus w1 and offer multi-MIME lazily.
         c.focus_window(w1);
         c.clipboard_offer_lazy(w1, vec![String::from("text/html"), String::from("image/png")]).unwrap();
         assert_eq!(c.clipboard_lazy_owner(), Some(w1));
@@ -6606,7 +6097,6 @@ mod app_identity_tests {
         assert_eq!(c.clipboard_types(w2).unwrap(), &["text/html", "image/png"]);
         assert_eq!(c.clipboard_has_mime(w2, "image/png"), Ok(true));
         assert_eq!(c.clipboard_has_mime(w2, "application/pdf"), Ok(false));
-        // Removing the lazy source clears the offer immediately.
         assert!(c.remove_surface(w1));
         assert_eq!(c.clipboard_lazy_owner(), None);
         assert!(c.clipboard_types(w2).unwrap().is_empty());

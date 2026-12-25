@@ -1,8 +1,3 @@
-//! A medium is whatever whoever held it last wrote. Real volumes of every
-//! format (`bases/`: made by the formats' own tools, `tests::fuzz_bases`)
-//! with bytes of the input's choosing anywhere in them are mounted,
-//! walked, read, and (FAT, exFAT) changed: nothing panics, nothing reads
-//! or writes off the medium, and every call returns.
 #![no_main]
 
 use std::collections::BTreeMap;
@@ -20,7 +15,6 @@ const BASES: [&[u8]; 8] = [
     include_bytes!("../bases/iso-joliet"),
 ];
 
-/// A medium kept as its sectors that are not zeros.
 #[derive(Clone)]
 struct Sparse {
     len: u64,
@@ -60,14 +54,11 @@ impl Media for Sparse {
 
     fn write(&mut self, at: u64, data: &[u8]) -> Result<(), Error> {
         assert!(at + data.len() as u64 <= self.len, "a write off the medium");
-        // A volume this small has room for what one input writes; one
-        // that says otherwise is growing without bound.
         assert!(self.sectors.len() < 1 << 16, "more written than the medium holds");
         let mut done = 0;
         while done < data.len() {
             let (sector, within) = ((at + done as u64) / 512, ((at + done as u64) % 512) as usize);
             let n = (512 - within).min(data.len() - done);
-            // Zeros written where zeros are need no sector.
             if self.sectors.contains_key(&sector) || data[done..done + n].iter().any(|b| *b != 0) {
                 self.sectors.entry(sector).or_insert([0; 512])[within..within + n].copy_from_slice(&data[done..done + n]);
             }
@@ -81,8 +72,6 @@ impl Media for Sparse {
     }
 }
 
-/// Walk what can be reached, a bounded number of entries, reading some of
-/// each file; the objects seen.
 fn walk(v: &mut dyn Volume, dir: u64, depth: usize, seen: &mut Vec<(u64, u64, String, Kind)>) {
     let mut cursor = 0;
     for _ in 0..8 {
@@ -116,8 +105,6 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     static PARSED: std::sync::OnceLock<Vec<Sparse>> = std::sync::OnceLock::new();
     let bases = PARSED.get_or_init(|| BASES.iter().map(|b| Sparse::of(b)).collect());
     let mut m = bases[usize::from(which) % bases.len()].clone();
-    // The first half of the input: bytes changed in the sectors that hold
-    // something (where the structures are). The second: what is done.
     let (changes, ops) = data.split_at(data.len() / 2);
     let held: Vec<u64> = m.sectors.keys().copied().collect();
     for c in changes.chunks_exact(4).take(48) {
@@ -166,7 +153,6 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             }
         }
     }
-    // What is there after is still walked without harm.
     let mut after = Vec::new();
     walk(v, ROOT, 0, &mut after);
 });

@@ -1,23 +1,12 @@
-//! IPv4 headers (RFC 791). A packet is taken whole: options are skipped
-//! (their length is checked, their content is not used), a fragment is
-//! refused until the stack reassembles, and the payload ends where the
-//! total length says, not where the frame does (Ethernet pads short ones).
-
 use crate::checksum;
 use crate::{Ipv4, Malformed, be16};
 
-/// The header's length without options.
 pub const HEADER: usize = 20;
-/// ICMP.
 pub const ICMP: u8 = 1;
-/// TCP.
 pub const TCP: u8 = 6;
-/// UDP.
 pub const UDP: u8 = 17;
-/// The time to live a packet starts with.
 pub const TTL: u8 = 64;
 
-/// A packet's header fields the stack uses, and its payload.
 #[derive(Clone, Copy, Debug)]
 pub struct Packet<'a> {
     pub src: Ipv4,
@@ -28,14 +17,10 @@ pub struct Packet<'a> {
     pub payload: &'a [u8],
 }
 
-/// Read a packet from an Ethernet payload.
 pub fn parse(p: &[u8]) -> Result<Packet<'_>, Malformed> {
     parse_with(p, true)
 }
 
-/// Read a packet whose IPv4 header checksum was already verified by NIC
-/// hardware (`RX_FLAG_IP_CSUM_VALID`). All structural, version, length, and
-/// fragmentation checks remain enforced.
 pub fn parse_unchecked(p: &[u8]) -> Result<Packet<'_>, Malformed> {
     parse_with(p, false)
 }
@@ -59,8 +44,6 @@ fn parse_with(p: &[u8], verify_checksum: bool) -> Result<Packet<'_>, Malformed> 
         return Err(Malformed::BadChecksum);
     }
     let flags_fragment = be16(p, 6);
-    // More fragments, or an offset: part of a larger packet. The reserved
-    // bit set is a malformed header (RFC 791).
     if flags_fragment & 0x8000 != 0 {
         return Err(Malformed::BadHeader);
     }
@@ -77,9 +60,6 @@ fn parse_with(p: &[u8], verify_checksum: bool) -> Result<Packet<'_>, Malformed> 
     })
 }
 
-/// Write a header without options for a payload of `payload_len` bytes
-/// (don't-fragment set: the stack does not fragment what it sends); returns
-/// the payload's place after it.
 pub fn header(out: &mut [u8], src: Ipv4, dst: Ipv4, protocol: u8, id: u16, payload_len: usize) -> Option<&mut [u8]> {
     if out.len() < HEADER + payload_len {
         return None;
@@ -88,9 +68,6 @@ pub fn header(out: &mut [u8], src: Ipv4, dst: Ipv4, protocol: u8, id: u16, paylo
     Some(&mut out[HEADER..HEADER + payload_len])
 }
 
-/// The header alone, into the first 20 bytes of `out`, for a payload of
-/// `payload_len` bytes written elsewhere; `None` when `out` is shorter or
-/// the packet would be longer than IPv4 allows.
 pub fn header_only(out: &mut [u8], src: Ipv4, dst: Ipv4, protocol: u8, id: u16, payload_len: usize) -> Option<()> {
     let total = u16::try_from(HEADER + payload_len).ok()?;
     let h = out.get_mut(..HEADER)?;
@@ -164,11 +141,11 @@ mod tests {
     #[test]
     fn options_are_skipped() {
         let mut b = [0u8; 40];
-        b[0] = 0x46; // 24-byte header
+        b[0] = 0x46;
         b[2..4].copy_from_slice(&28u16.to_be_bytes());
         b[8] = 64;
         b[9] = ICMP;
-        b[20..24].copy_from_slice(&[1, 1, 1, 0]); // NOPs, end of list
+        b[20..24].copy_from_slice(&[1, 1, 1, 0]);
         b[24..28].copy_from_slice(&[9, 9, 9, 9]);
         let s = checksum::of(&b[..24]);
         b[10..12].copy_from_slice(&s.to_be_bytes());

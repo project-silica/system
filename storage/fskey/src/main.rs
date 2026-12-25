@@ -1,24 +1,3 @@
-//! The key of the machine's volume, in a process of its own
-//! (`silica.fs.Seal`, for the filesystem service alone).
-//!
-//! The volume key opens every block the volume ever wrote. The
-//! filesystem service is the address space every program's calls enter:
-//! isolated, it paid two predictor flushes a call; holding the key, it put
-//! the key where attacks land most. So the key is here, in a process
-//! that holds it and the machine's key it is wrapped under and nothing
-//! else, isolated (`secrets`), and the filesystem service, not isolated,
-//! asks it to seal and open the blocks it writes and reads, in a frame it
-//! lends. A cached read or a lookup reaches no key at all.
-//!
-//! Which keys open the volume is decided here, not by the service: this
-//! machine's (`key`, made from the machine's secret), a recovery key a
-//! caller gives, or none when the image says the volume is to be in the
-//! clear (`clear=1`). The service learns the key entries are placed by,
-//! derived from the volume key for that alone.
-//!
-//! Started again, the process holds no key: the service's next call is
-//! refused (`locked`) and the service starts again too, mounting the
-//! volume afresh.
 #![no_std]
 #![no_main]
 
@@ -35,13 +14,10 @@ use silica_rt::{ProcessInfo, slots};
 
 silica_rt::main!(main);
 
-/// Grants: the service's endpoint, then its key.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const KEY: u64 = slots::FIRST_GRANT + 1;
-/// The most transactions and blocks a volume has (`silica-fs`'s nonces).
 const LIMIT: u64 = 1 << 48;
 
-/// A key, wiped when dropped.
 struct Secret([u8; 32]);
 
 impl Drop for Secret {
@@ -51,26 +27,15 @@ impl Drop for Secret {
 }
 
 struct Service {
-    /// This machine's key, made from its secret (none on a machine
-    /// without one).
     machine: Option<Secret>,
-    /// The image says the volume is in the clear.
     clear: bool,
-    /// The volume's key, once a slot was opened or a volume made.
     volume: Option<Local>,
-    /// The frame the filesystem service lent, mapped; the capability it
-    /// came in (deleted, the mapping would read zeros); its length.
     frame: Option<(Lent, Handle, usize)>,
-    /// Where a block is sealed or opened: the frame is the service's, and
-    /// changes under a reader.
     block: Box<[u8; BLOCK]>,
-    /// The bytes of the last reply.
     out: [u8; Slot::LEN + 32],
 }
 
 impl Service {
-    /// What opens this machine's slot, or makes one (with a nonce never
-    /// used before).
     fn machine(&self, uuid: &[u8; 16], volume: &mut Local) -> Result<Slot, Error> {
         let mut nonce = [0u8; 12];
         silica_rt::random::fill(&mut nonce);
@@ -90,7 +55,6 @@ impl Service {
         }
     }
 
-    /// The frame's first `ad + len` bytes, copied into `block`.
     fn take(&mut self, ad: u32, len: u32) -> Result<(usize, usize), Error> {
         let (ad, len) = (ad as usize, len as usize);
         let (frame, _, size) = self.frame.as_ref().ok_or(Error::Invalid)?;
@@ -226,7 +190,6 @@ impl seal::Server<Handle> for Service {
     }
 }
 
-/// This machine's key, when it has a secret to make it from.
 fn machine_key() -> Option<Secret> {
     let info = sys::inspect_slot(slots::SPACE, KEY).ok()??;
     let lent = Lent::map(Cap(KEY), info.bits, Rights::READ).ok()?;
@@ -247,8 +210,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         block: Box::new([0; BLOCK]),
         out: [0; Slot::LEN + 32],
     };
-    // A reply may carry a recovery key: once it is sent, no copy of it
-    // stays here (`serve_secret` wipes the loop's).
     silica_rt::ipc::serve_secret(ENDPOINT, |badge, request, caps: CapList<Handle>, reply, reply_caps| {
         let n = seal::dispatch_scoped(&mut service, Caller::new(badge), request, caps, reply, reply_caps);
         service.out.fill(0);

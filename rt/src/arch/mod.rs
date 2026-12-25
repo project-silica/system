@@ -1,6 +1,3 @@
-//! What the runtime does differently on each processor architecture.
-
-/// Silica port name used by applications and the SDK.
 #[cfg(target_arch = "x86_64")]
 pub const ARCH: &str = "amd64";
 #[cfg(target_arch = "aarch64")]

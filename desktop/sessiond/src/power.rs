@@ -1,15 +1,9 @@
-//! Pure `#![no_std]` ledger of `CapNotice`-bound wake-locks and their
-//! watchers for `silica.power.Manager` (BR-3).
-
 use alloc::vec::Vec;
 use silica_protocols::power::manager::{Error, PowerSource, PowerStatus, WakeKind};
 
-/// `PowerStatus::battery_pct` where the charge is not known.
 const UNKNOWN_CHARGE: u8 = 255;
 
-/// Maximum concurrent power status watchers.
 pub const MAX_WATCHERS: usize = 32;
-/// Maximum concurrent wake-locks across all callers.
 pub const MAX_WAKELOCKS: usize = 64;
 
 pub struct WakeLock<H> {
@@ -18,7 +12,6 @@ pub struct WakeLock<H> {
     pub holder: H,
 }
 
-/// Pure power-management and wake-lock ledger.
 pub struct PowerLedger<N, H> {
     next_id: u64,
     watchers: Vec<N>,
@@ -36,16 +29,12 @@ impl<N, H> PowerLedger<N, H> {
         Self { next_id: 1, watchers: Vec::new(), locks: Vec::new() }
     }
 
-    /// Reap wake-locks whose `holder` capability has been deleted or revoked.
     pub fn settle(&mut self, mut alive: impl FnMut(&H) -> bool) -> bool {
         let before = self.locks.len();
         self.locks.retain(|l| alive(&l.holder));
         self.locks.len() != before
     }
 
-    /// What is known of the machine's power: the wake-locks. The supply, the
-    /// charge and the temperature are behind ACPI methods nothing here can
-    /// run yet, so they are reported as not known, never guessed.
     pub fn status(&mut self, alive: impl FnMut(&H) -> bool) -> PowerStatus {
         let _ = self.settle(alive);
         let active_wakelocks = self.locks.len() as u32;
@@ -187,7 +176,6 @@ mod tests {
         let st = ledger.status(MockHolder::alive);
         assert_eq!((st.active_wakelocks, st.display_wakelocks), (2, 1));
 
-        // Simulated process kill drops h1: display wake-lock auto-releases.
         h1.kill();
         let st2 = ledger.status(MockHolder::alive);
         assert_eq!((st2.active_wakelocks, st2.display_wakelocks), (1, 0));

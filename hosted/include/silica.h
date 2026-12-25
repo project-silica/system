@@ -1,20 +1,3 @@
-/*
- * silica.h: the hosted ABI for C programs (silica.o).
- *
- * A program links silica.o and defines
- *     int main(int argc, char **argv, char **envp);
- * argv holds its name; envp its options ("key=value"). What main returns is
- * its exit status.
- *
- * A program reaches only what its parent gave it. Paths name things in the
- * directories it was granted: "/<name>/a/b" in the directory granted as
- * <name>, "a/b" in the first one, "/" the list of names. ".." never leaves a
- * granted directory. Standard output and error (descriptors 1 and 2) are the
- * program's log; standard input (0) has nothing to read.
- *
- * Functions that can fail return the error negated (SILICA_E*). A call
- * through a capability the parent revoked fails with -SILICA_EACCES.
- */
 #ifndef SILICA_H
 #define SILICA_H
 
@@ -25,7 +8,6 @@
 extern "C" {
 #endif
 
-/* Errors (Linux's numbers). */
 #define SILICA_EPERM 1
 #define SILICA_ENOENT 2
 #define SILICA_EIO 5
@@ -47,7 +29,6 @@ extern "C" {
 #define SILICA_ENOTEMPTY 39
 #define SILICA_ETIMEDOUT 110
 
-/* silica_open flags. */
 #define SILICA_O_READ 0
 #define SILICA_O_WRITE 1
 #define SILICA_O_READ_WRITE 2
@@ -57,7 +38,6 @@ extern "C" {
 #define SILICA_O_APPEND 02000
 #define SILICA_O_DIRECTORY 0200000
 
-/* silica_seek whence. */
 #define SILICA_SEEK_SET 0
 #define SILICA_SEEK_CUR 1
 #define SILICA_SEEK_END 2
@@ -75,7 +55,6 @@ struct silica_entry {
     char name[256];
 };
 
-/* Files and directories. */
 int silica_open(const char *path, int flags);
 intptr_t silica_read(int fd, void *buf, size_t len);
 intptr_t silica_write(int fd, const void *buf, size_t len);
@@ -84,32 +63,20 @@ int silica_sync(int fd);
 int silica_truncate(int fd, uint64_t size);
 int silica_close(int fd);
 int silica_mkdir(const char *path);
-/* A file, or an empty directory. */
 int silica_remove(const char *path);
-/* Move an entry within a granted directory capability. */
 int silica_rename(const char *old_path, const char *new_path);
 int silica_stat(const char *path, struct silica_stat *out);
-/* The next entry of a directory opened with SILICA_O_DIRECTORY: 1, or 0
- * at its end. */
 int silica_next_entry(int fd, struct silica_entry *out);
-/* An in-process capability-scoped byte pipe: fds[0] reads, fds[1] writes. */
 int silica_pipe(int fds[2]);
 
-/* Threads: they share the program's one scheduling context. A thread's
- * function must return for silica_thread_join to come back. */
 uint32_t silica_thread_start(void (*f)(uintptr_t), uintptr_t arg, size_t stack);
 int silica_thread_join(uint32_t tid);
-/* Wait while *word == expected: 0 when woken, -SILICA_EAGAIN if it was
- * not, -SILICA_ETIMEDOUT after timeout_ns (negative: no limit). */
 int silica_futex_wait(uint32_t *word, uint32_t expected, int64_t timeout_ns);
-/* Wake up to count waiters: how many were woken. */
 int silica_futex_wake(uint32_t *word, int count);
 
-/* Time: the monotonic clock (nanoseconds since boot), and sleeping. */
 uint64_t silica_clock_ns(void);
 void silica_sleep_ns(uint64_t ns);
 
-/* Memory, randomness, options, the end. */
 void *silica_alloc(size_t size, size_t align);
 void silica_free(void *ptr, size_t size, size_t align);
 void silica_random(void *buf, size_t len);

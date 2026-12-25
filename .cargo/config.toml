@@ -1,4 +1,3 @@
-# External crates come only from vendor/ (cargo vendor), never the network.
 [source.crates-io]
 replace-with = "vendored-sources"
 

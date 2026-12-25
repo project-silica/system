@@ -6,16 +6,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# How the service manager runs it (init documents the fields). The service
-# manager gives it every other service's log ring and starts it first.
 [package.metadata.silica.service]
 provides = "silica.log.Reader"
 memory = 22
 start = "boot"
 restart = "always"
 keeps = true
-# Asked to end as the machine turns off, it puts what the rings still hold on
-# the console and exits.
 ends = true
 
 [[bin]]

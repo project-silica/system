@@ -1,14 +1,3 @@
-//! WebAssembly Component Model binary parser and runtime instantiator.
-//!
-//! Supports WASI 0.2 (`wasm32-wasip2` / `wasm-tools component new`) components:
-//! - Total, zero-panic binary decoder covering sections 0..=11 with bounded
-//!   section counts, item counts, type recursion depth, and component nesting
-//!   depth (`<= 4`).
-//! - Component instantiator that links embedded core modules (main module,
-//!   `wit-component` shim/fixups modules, and optional adapters) with
-//!   host-resolved WASI imports, shared memory limits, `canon lower`,
-//!   `canon lift`, `canon resource.drop`, and `cabi_realloc`.
-
 use crate::exec::EXTERN_FUNC_BIT;
 use crate::module::{Const, ExternKind, MOST, Mode, Module};
 use crate::read::Reader;
@@ -19,22 +8,15 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-/// Maximum nested component depth (section 4).
 pub const MAX_NESTING_DEPTH: usize = 4;
-/// Maximum sections allowed in a single component binary.
 const MAX_SECTIONS: usize = 4096;
-/// Maximum recursive type nesting depth inside section 7.
 const MAX_TYPE_DEPTH: usize = 32;
-/// Maximum nested cross-instance calls inside a component.
 const MAX_CALL_DEPTH: usize = 32;
 
-/// Returns `true` if `bytes` begins with the WebAssembly Component Model
-/// header (`\0asm` + version `0x0d 0x00` + layer `0x01 0x00`).
 pub fn is_component(bytes: &[u8]) -> bool {
     bytes.len() >= 8 && &bytes[..8] == b"\0asm\x0d\x00\x01\x00"
 }
 
-/// Core sort tags used in component sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreSort {
     Func,
@@ -46,7 +28,6 @@ pub enum CoreSort {
     Instance,
 }
 
-/// Component sort tags used in alias, instance, and export sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sort {
     Core(CoreSort),
@@ -57,21 +38,18 @@ pub enum Sort {
     Instance,
 }
 
-/// A core instance expression (section 2).
 #[derive(Clone, Debug)]
 pub enum CoreInstanceExpr {
     Instantiate { module: u32, args: Vec<(String, u32)> },
     FromExports(Vec<(String, CoreSort, u32)>),
 }
 
-/// A component instance expression (section 5).
 #[derive(Clone, Debug)]
 pub enum ComponentInstanceExpr {
     Instantiate { component: u32, args: Vec<(String, Sort, u32)> },
     FromExports(Vec<(String, Sort, u32)>),
 }
 
-/// An alias declaration (section 6).
 #[derive(Clone, Debug)]
 pub struct Alias {
     pub sort: Sort,
@@ -85,7 +63,6 @@ pub enum AliasTarget {
     Outer { count: u32, index: u32 },
 }
 
-/// Canonical ABI options on `canon lift` / `canon lower`.
 #[derive(Clone, Debug, Default)]
 pub struct CanonOpts {
     pub memory: Option<u32>,
@@ -102,7 +79,6 @@ pub enum StringEncoding {
     Latin1Utf16,
 }
 
-/// A canonical definition (section 8).
 #[derive(Clone, Debug)]
 pub enum Canon {
     Lift { core_func: u32, opts: CanonOpts, ty: u32 },
@@ -112,7 +88,6 @@ pub enum Canon {
     ResourceRep(u32),
 }
 
-/// A component start section (section 9).
 #[derive(Clone, Debug)]
 pub struct ComponentStart {
     pub func: u32,
@@ -120,7 +95,6 @@ pub struct ComponentStart {
     pub results: u32,
 }
 
-/// Kind of a component import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternDesc {
     CoreModule(u32),
@@ -131,14 +105,12 @@ pub enum ExternDesc {
     Instance(u32),
 }
 
-/// A component import (section 10).
 #[derive(Clone, Debug)]
 pub struct ComponentImport {
     pub name: String,
     pub desc: ExternDesc,
 }
 
-/// A component export (section 11).
 #[derive(Clone, Debug)]
 pub struct ComponentExport {
     pub name: String,
@@ -146,8 +118,6 @@ pub struct ComponentExport {
     pub index: u32,
 }
 
-/// Ordered items recorded during parsing so instantiation replays sections
-/// in exact declaration order.
 #[derive(Clone, Debug)]
 enum Item {
     CoreModule(usize),
@@ -162,7 +132,6 @@ enum Item {
     Export(usize),
 }
 
-/// A parsed WebAssembly Component Model binary.
 #[derive(Clone, Debug, Default)]
 pub struct Component {
     pub core_modules: Vec<Arc<Module>>,
@@ -173,7 +142,6 @@ pub struct Component {
 }
 
 impl Component {
-    /// Parse and structurally validate a Component Model binary.
     pub fn parse(bytes: &[u8]) -> Result<Component, Error> {
         parse_component(bytes, 0)
     }
@@ -199,19 +167,16 @@ fn parse_component(bytes: &[u8], depth: usize) -> Result<Component, Error> {
         let body = r.take(len)?;
         match id {
             0 => {
-                // Custom section: validate its UTF-8 name, skip payload.
                 let mut s = Reader::new(body);
                 s.name()?;
             }
             1 => {
-                // Core module: embedded core `.wasm`.
                 let m = Arc::new(Module::parse(body)?);
                 let idx = c.core_modules.len();
                 c.core_modules.push(m);
                 c.items.push(Item::CoreModule(idx));
             }
             2 => {
-                // Core instance section.
                 let mut s = Reader::new(body);
                 for _ in 0..count(&mut s)? {
                     let expr = match s.byte()? {
@@ -248,18 +213,14 @@ fn parse_component(bytes: &[u8], depth: usize) -> Result<Component, Error> {
                     return Err(Error::Malformed("component section size mismatch"));
                 }
             }
-            3 => {
-                // Core type section: skipped safely (bounds already checked by r.take).
-            }
+            3 => {}
             4 => {
-                // Nested component (bounded depth <= MAX_NESTING_DEPTH).
                 let nested = Arc::new(parse_component(body, depth + 1)?);
                 let idx = c.components.len();
                 c.components.push(nested);
                 c.items.push(Item::Component(idx));
             }
             5 => {
-                // Component instance section.
                 let mut s = Reader::new(body);
                 for _ in 0..count(&mut s)? {
                     let expr = match s.byte()? {
@@ -295,7 +256,6 @@ fn parse_component(bytes: &[u8], depth: usize) -> Result<Component, Error> {
                 }
             }
             6 => {
-                // Alias section.
                 let mut s = Reader::new(body);
                 for _ in 0..count(&mut s)? {
                     let alias = read_alias(&mut s)?;
@@ -306,7 +266,6 @@ fn parse_component(bytes: &[u8], depth: usize) -> Result<Component, Error> {
                 }
             }
             7 => {
-                // Component type section.
                 let mut s = Reader::new(body);
                 for _ in 0..count(&mut s)? {
                     skip_deftype(&mut s, 0)?;
@@ -317,7 +276,6 @@ fn parse_component(bytes: &[u8], depth: usize) -> Result<Component, Error> {
                 }
             }
             8 => {
-                // Canon section.
                 let mut s = Reader::new(body);
                 for _ in 0..count(&mut s)? {
                     let canon = match s.byte()? {
@@ -350,7 +308,6 @@ fn parse_component(bytes: &[u8], depth: usize) -> Result<Component, Error> {
                 }
             }
             9 => {
-                // Start section.
                 let mut s = Reader::new(body);
                 let func = s.u32()?;
                 let n = count(&mut s)?;
@@ -368,7 +325,6 @@ fn parse_component(bytes: &[u8], depth: usize) -> Result<Component, Error> {
                 c.items.push(Item::Start(ComponentStart { func, args, results }));
             }
             10 => {
-                // Import section.
                 let mut s = Reader::new(body);
                 for _ in 0..count(&mut s)? {
                     let name = read_extern_name(&mut s)?;
@@ -382,7 +338,6 @@ fn parse_component(bytes: &[u8], depth: usize) -> Result<Component, Error> {
                 }
             }
             11 => {
-                // Export section.
                 let mut s = Reader::new(body);
                 for _ in 0..count(&mut s)? {
                     let name = read_extern_name(&mut s)?;
@@ -470,9 +425,9 @@ fn read_canon_opts(s: &mut Reader) -> Result<CanonOpts, Error> {
             0x03 => opts.memory = Some(s.u32()?),
             0x04 => opts.realloc = Some(s.u32()?),
             0x05 => opts.post_return = Some(s.u32()?),
-            0x06 => {} // async flag
+            0x06 => {}
             0x07 => {
-                let _ = s.u32()?; // callback func
+                let _ = s.u32()?;
             }
             _ => return Err(Error::Malformed("canon option")),
         }
@@ -505,7 +460,7 @@ fn read_extern_desc(s: &mut Reader, depth: usize) -> Result<ExternDesc, Error> {
                 0x00 => {
                     let _ = s.u32()?;
                 }
-                0x01 => {} // sub resource
+                0x01 => {}
                 _ => return Err(Error::Malformed("type bound")),
             }
             ExternDesc::Type
@@ -519,9 +474,8 @@ fn read_extern_desc(s: &mut Reader, depth: usize) -> Result<ExternDesc, Error> {
 fn skip_valtype(s: &mut Reader) -> Result<(), Error> {
     let v = s.s33()?;
     if v >= 0 {
-        return Ok(()); // type index
+        return Ok(());
     }
-    // Primitive component valtypes: -1 (0x7f bool) .. -13 (0x73 string), -28 (0x64 error-context).
     let b = (v & 0x7f) as u8;
     match b {
         0x73..=0x7f | 0x64 => Ok(()),
@@ -608,16 +562,13 @@ fn skip_deftype(s: &mut Reader, depth: usize) -> Result<(), Error> {
         return Err(Error::TooBig("type nesting depth"));
     }
     match s.byte()? {
-        // Primitive valtypes.
         0x73..=0x7f | 0x64 => {}
-        // Record: vec((label, valtype))
         0x72 => {
             for _ in 0..count(s)? {
                 let _ = s.name()?;
                 skip_valtype(s)?;
             }
         }
-        // Variant: vec((label, opt(valtype), opt(u32)))
         0x71 => {
             for _ in 0..count(s)? {
                 let _ = s.name()?;
@@ -635,23 +586,18 @@ fn skip_deftype(s: &mut Reader, depth: usize) -> Result<(), Error> {
                 }
             }
         }
-        // List(valtype)
         0x70 => skip_valtype(s)?,
-        // Tuple: vec(valtype)
         0x6f => {
             for _ in 0..count(s)? {
                 skip_valtype(s)?;
             }
         }
-        // Flags / Enum: vec(label)
         0x6e | 0x6d => {
             for _ in 0..count(s)? {
                 let _ = s.name()?;
             }
         }
-        // Option(valtype)
         0x6b => skip_valtype(s)?,
-        // Result(opt(valtype), opt(valtype))
         0x6a => {
             for _ in 0..2 {
                 match s.byte()? {
@@ -661,11 +607,9 @@ fn skip_deftype(s: &mut Reader, depth: usize) -> Result<(), Error> {
                 }
             }
         }
-        // Own / Borrow (typeidx)
         0x69 | 0x68 => {
             let _ = s.u32()?;
         }
-        // Fixed-size list / future / stream (draft extensions)
         0x67 => {
             skip_valtype(s)?;
             let _ = s.u32()?;
@@ -675,7 +619,6 @@ fn skip_deftype(s: &mut Reader, depth: usize) -> Result<(), Error> {
             0x01 => skip_valtype(s)?,
             _ => return Err(Error::Malformed("stream/future type")),
         },
-        // Func type
         0x40 => {
             for _ in 0..count(s)? {
                 let _ = s.name()?;
@@ -692,7 +635,6 @@ fn skip_deftype(s: &mut Reader, depth: usize) -> Result<(), Error> {
                 _ => return Err(Error::Malformed("func result list")),
             }
         }
-        // Component type
         0x41 => {
             for _ in 0..count(s)? {
                 match s.byte()? {
@@ -713,7 +655,6 @@ fn skip_deftype(s: &mut Reader, depth: usize) -> Result<(), Error> {
                 }
             }
         }
-        // Instance type
         0x42 => {
             for _ in 0..count(s)? {
                 match s.byte()? {
@@ -730,7 +671,6 @@ fn skip_deftype(s: &mut Reader, depth: usize) -> Result<(), Error> {
                 }
             }
         }
-        // Resource type
         0x3f => {
             if s.byte()? != 0x7f {
                 return Err(Error::Malformed("resource rep"));
@@ -748,15 +688,9 @@ fn skip_deftype(s: &mut Reader, depth: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// Host interface for resolving and invoking WASI 0.2 component imports.
 pub trait ComponentHost {
-    /// Resolve an imported function `(interface, name)` whose lowered core
-    /// WebAssembly signature is `ty` into a host function ID, or return why
-    /// it is unsupported.
     fn resolve(&mut self, interface: &str, name: &str, ty: &FuncType) -> Result<u32, &'static str>;
 
-    /// Invoke host function `id` against `m` (the core `Machine` owning the
-    /// canonical ABI linear memory `memory_idx` and `realloc` export).
     fn call(
         &mut self,
         m: &mut Machine,
@@ -767,7 +701,6 @@ pub trait ComponentHost {
         results: &mut [u64],
     ) -> Result<(), Trap>;
 
-    /// Called when the component invokes an unresolved import.
     fn missing_call(&mut self, _interface: &str, _name: &str) -> Trap {
         Trap::Host(1)
     }
@@ -775,19 +708,9 @@ pub trait ComponentHost {
 
 #[derive(Clone, Debug)]
 enum CoreFuncRef {
-    Defined {
-        inst: usize,
-        func: u32,
-    },
-    Host {
-        interface: String,
-        name: String,
-        memory: Option<(usize, u32)>,
-        realloc: Option<(usize, u32)>,
-    },
-    /// Guest resource.new / resource.rep (identity i32 -> i32).
+    Defined { inst: usize, func: u32 },
+    Host { interface: String, name: String, memory: Option<(usize, u32)>, realloc: Option<(usize, u32)> },
     Identity,
-    /// Guest resource.drop on a local resource (no-op i32 -> ()).
     NoopDrop,
 }
 
@@ -853,7 +776,6 @@ struct ExternTableEntry {
     ty: FuncType,
 }
 
-/// An instantiated WebAssembly Component ready to run.
 pub struct ComponentInstance {
     machines: Vec<Option<CoreMachine>>,
     extern_table_funcs: Vec<ExternTableEntry>,
@@ -863,8 +785,6 @@ pub struct ComponentInstance {
     start_func: Option<u32>,
 }
 
-/// Active caller machines currently borrowed on the Rust stack during a
-/// cross-instance call (`main -> shim -> host(mem=main)`).
 trait ActiveLookup {
     fn get_mut(&mut self, target: usize) -> Option<&mut Machine>;
 }
@@ -948,7 +868,6 @@ impl Bridge<'_> {
                 let Some(mut target_cm) = self.machines.get_mut(target_inst).and_then(Option::take) else {
                     return Err(Trap::StackExhausted);
                 };
-                // Temporarily swap imported memories into the callee if needed.
                 let mut swapped_mems: Vec<(usize, usize, u32)> = Vec::new();
                 for (slot_i, &(owner_inst, owner_mem)) in target_cm.mem_links.iter().enumerate() {
                     if owner_inst == self.inst_idx {
@@ -972,7 +891,6 @@ impl Bridge<'_> {
                     };
                     target_cm.machine.invoke(&mut nested, *func, args)
                 };
-                // Restore swapped memories.
                 for (slot_i, owner_inst, owner_mem) in swapped_mems.into_iter().rev() {
                     if owner_inst == self.inst_idx {
                         core::mem::swap(&mut target_cm.machine.memories[slot_i], &mut caller_m.memories[owner_mem as usize]);
@@ -1013,9 +931,6 @@ impl Host for Bridge<'_> {
 }
 
 impl ComponentInstance {
-    /// Instantiate a parsed [`Component`] within `limits`, resolving WASI
-    /// imports against `host`. Memory limits apply across the sum of all
-    /// embedded core instances.
     pub fn new(component: &Component, limits: Limits, host: &mut dyn ComponentHost) -> Result<ComponentInstance, Error> {
         let mut core_modules: Vec<Arc<Module>> = Vec::new();
         let mut core_instances: Vec<CoreInstVal> = Vec::new();
@@ -1092,7 +1007,6 @@ impl ComponentInstance {
                             arg_map.insert(arg_name.as_str(), inst_val);
                         }
 
-                        // Enforce summed memory limit across all core instances in the component.
                         let remaining_pages = limits.memory_pages.saturating_sub(pages_used);
                         let sub_limits = Limits { memory_pages: remaining_pages, ..limits };
                         let mut machine = Machine::new_for_component(m.clone(), sub_limits)?;
@@ -1317,7 +1231,6 @@ impl ComponentInstance {
                 Item::Export(idx) => {
                     let exp = &component.exports[*idx];
                     let val = lookup_comp_extern(exp.sort, exp.index, &funcs, &instances, &types)?;
-                    // Exports also append to their corresponding index space!
                     match &val {
                         CompExtern::Func(f) => funcs.push(f.clone()),
                         CompExtern::Instance(i) => instances.push(i.clone()),
@@ -1330,8 +1243,6 @@ impl ComponentInstance {
         }
 
         let _ = values;
-        // Enforce summed memory ceiling across all memory-bearing core instances
-        // even under subsequent `memory.grow` calls.
         let mem_bearing = machines.iter().filter(|m| m.as_ref().is_some_and(|c| !c.machine.module.memories.is_empty())).count();
         if mem_bearing > 1 {
             let headroom = limits.memory_pages.saturating_sub(pages_used);
@@ -1349,7 +1260,6 @@ impl ComponentInstance {
                 }
             }
         }
-        // Collect lifted functions for indexing by ComponentInstance::export_func / invoke.
         let mut lifted_funcs = Vec::new();
         let mut export_map = BTreeMap::new();
         for (name, ext) in exports {
@@ -1375,14 +1285,10 @@ impl ComponentInstance {
         })
     }
 
-    /// Imports that the host did not provide (calling them traps cleanly).
     pub fn missing(&self) -> impl Iterator<Item = &(String, &'static str)> {
         self.missing.iter()
     }
 
-    /// Initialize active element/data segments across all core instances
-    /// (including cross-instance `wit-component:fixups` table initializations)
-    /// and run core/component start functions.
     pub fn start(&mut self, host: &mut dyn ComponentHost) -> Result<(), Trap> {
         for inst_id in 0..self.machines.len() {
             let Some(mut cm) = self.machines[inst_id].take() else { continue };
@@ -1395,7 +1301,6 @@ impl ComponentInstance {
             let imported_mems = cm.mem_links.len();
             let imported_funcs = module.imports.len() as u32;
 
-            // 1. Apply active elem segments (handling imported tables!).
             for (ei, e) in module.elems.iter().enumerate() {
                 match &e.mode {
                     Mode::Active { index, offset } => {
@@ -1451,7 +1356,6 @@ impl ComponentInstance {
                 }
             }
 
-            // 2. Apply active data segments (handling imported memories!).
             for (di, d) in module.datas.iter().enumerate() {
                 if let Mode::Active { index, offset } = &d.mode {
                     let at = cm.machine.constant(*offset) as u32;
@@ -1483,7 +1387,6 @@ impl ComponentInstance {
                 }
             }
 
-            // 3. Run core start function if present.
             if let Some(start_fn) = module.start {
                 let mut no_active = NoActive;
                 let mut bridge = Bridge {
@@ -1511,8 +1414,6 @@ impl ComponentInstance {
         Ok(())
     }
 
-    /// Find an exported lifted function, either top-level (`interface == None`)
-    /// or inside an exported interface instance (`interface == Some(...)`).
     pub fn export_func(&self, interface: Option<&str>, name: &str) -> Option<u32> {
         match interface {
             None => match self.exports.get(name)? {
@@ -1529,8 +1430,6 @@ impl ComponentInstance {
         }
     }
 
-    /// Find the `wasi:cli/run@0.2.*` entry point (`run` inside an exported
-    /// `wasi:cli/run@0.2.*` instance, or top-level `wasi:cli/run@0.2.*#run` / `run`).
     pub fn find_wasi_run(&self) -> Option<u32> {
         for (name, ext) in &self.exports {
             if name.starts_with("wasi:cli/run@0.2") {
@@ -1552,8 +1451,6 @@ impl ComponentInstance {
         self.export_func(None, "run")
     }
 
-    /// Invoke lifted exported function `id` (returned by [`ComponentInstance::export_func`] or
-    /// [`ComponentInstance::find_wasi_run`]).
     pub fn invoke(&mut self, host: &mut dyn ComponentHost, id: u32, args: &[u64]) -> Result<Vec<u64>, Trap> {
         let Some((core_func, post_return)) = self.lifted_funcs.get(id as usize).cloned() else {
             return Err(Trap::Host(0));

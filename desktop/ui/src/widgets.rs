@@ -1,10 +1,3 @@
-//! Pure-state, zero-unsafe reusable desktop UI widgets with full pointer-capture,
-//! hover, pressed, focused, disabled, and keyboard interaction semantics.
-//!
-//! Includes [`SliderState`], [`ScrollbarState`], [`TextInputState`], [`ButtonState`],
-//! [`ToggleState`], and [`ContextMenuState`], along with their corresponding `draw_*`
-//! renderers built over [`crate::draw`] and [`crate::font`].
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,7 +11,6 @@ use crate::font::{FontFamily, GlyphAtlas, Weight, char_index_at_x, draw_text, dr
 use crate::gamma::{Canvas, Rect};
 use crate::tokens::{Color, Theme};
 
-/// Standard USB HID Keyboard/Keypad (Page 0x07) usage codes used by widgets.
 pub mod key {
     pub const A: u16 = 0x04;
     pub const C: u16 = 0x06;
@@ -41,11 +33,6 @@ pub mod key {
     pub const KP_ENTER: u16 = 0x58;
 }
 
-// ============================================================================
-// 1. Slider
-// ============================================================================
-
-/// Outcome emitted by [`SliderState`] input handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SliderEvent {
     None,
@@ -53,7 +40,6 @@ pub enum SliderEvent {
     Committed(u32),
 }
 
-/// Interactive horizontal slider with exact track-end geometry and pointer capture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SliderState {
     pub min: u32,
@@ -71,10 +57,8 @@ impl Default for SliderState {
 }
 
 impl SliderState {
-    /// Horizontal inset from the bounding `rect` edges to the track start (`min`) and end (`max`).
     pub const TRACK_INSET: i32 = 8;
 
-    /// Create an enabled slider with `value` clamped to `min..=max`.
     #[inline]
     pub const fn new(min: u32, max: u32, value: u32) -> Self {
         let hi = if max < min { min } else { max };
@@ -88,7 +72,6 @@ impl SliderState {
         Self { min, max: hi, value: v, hovered: false, dragging: false, enabled: true }
     }
 
-    /// Enable or disable the slider; disabling releases any active hover/drag capture.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
@@ -97,13 +80,11 @@ impl SliderState {
         }
     }
 
-    /// Set the slider value clamped to `min..=max`.
     #[inline]
     pub fn set_value(&mut self, value: u32) {
         self.value = value.clamp(self.min, self.max);
     }
 
-    /// Map an `x` coordinate onto `min..=max` using the exact inset track ends.
     pub fn value_for_x(&self, x: i32, rect: Rect) -> u32 {
         if self.max <= self.min || rect.is_empty() {
             return self.min;
@@ -119,7 +100,6 @@ impl SliderState {
         self.min + ((dx * range + span / 2) / span) as u32
     }
 
-    /// Compute the pixel `x` coordinate of the thumb center within `rect`.
     pub fn thumb_x(&self, rect: Rect) -> i32 {
         let left = rect.x.saturating_add(Self::TRACK_INSET);
         let right = rect.right().saturating_sub(Self::TRACK_INSET);
@@ -132,7 +112,6 @@ impl SliderState {
         left + ((val * span + range / 2) / range) as i32
     }
 
-    /// Begin pointer drag capture if `(x, y)` hits `rect` and the slider is enabled.
     pub fn pointer_down(&mut self, x: i32, y: i32, rect: Rect) -> SliderEvent {
         if !self.enabled || !rect.contains(x, y) {
             return SliderEvent::None;
@@ -144,7 +123,6 @@ impl SliderState {
         SliderEvent::Changed(v)
     }
 
-    /// Update hover state and, while dragging, smoothly track pointer `x` even outside `rect`.
     pub fn pointer_move(&mut self, x: i32, y: i32, rect: Rect) -> SliderEvent {
         if !self.enabled {
             self.hovered = false;
@@ -162,7 +140,6 @@ impl SliderState {
         SliderEvent::None
     }
 
-    /// Release drag capture and emit [`SliderEvent::Committed`] if a drag was active.
     pub fn pointer_up(&mut self, x: i32, y: i32, rect: Rect) -> SliderEvent {
         self.hovered = self.enabled && rect.contains(x, y);
         if self.dragging {
@@ -176,13 +153,11 @@ impl SliderState {
         SliderEvent::None
     }
 
-    /// Clear hover highlight when the pointer exits the surface (preserves active drag).
     #[inline]
     pub fn pointer_leave(&mut self) {
         self.hovered = false;
     }
 
-    /// Nudge value with scroll wheel (`dy > 0` increases, `dy < 0` decreases).
     pub fn wheel(&mut self, dy: i32) -> SliderEvent {
         if !self.enabled || dy == 0 || self.max <= self.min {
             return SliderEvent::None;
@@ -198,7 +173,6 @@ impl SliderState {
         }
     }
 
-    /// Nudge value with keyboard (`Left`/`Down`/`Right`/`Up`/`Home`/`End`/`PageUp`/`PageDown`).
     pub fn key(&mut self, usage: u16, step: u32) -> SliderEvent {
         if !self.enabled || self.max <= self.min {
             return SliderEvent::None;
@@ -222,7 +196,6 @@ impl SliderState {
     }
 }
 
-/// Draw a horizontal slider inside `rect` with exact `TRACK_INSET` track ends, thumb, and focus ring.
 pub fn draw_slider(canvas: &mut Canvas<'_>, rect: Rect, state: &SliderState, th: &Theme, enabled: bool, focused: bool) {
     if rect.is_empty() {
         return;
@@ -239,11 +212,9 @@ pub fn draw_slider(canvas: &mut Canvas<'_>, rect: Rect, state: &SliderState, th:
     let track_rect = Rect::new(track_x0, track_y, track_w, track_h);
     let cy = (rect.y as f32) + (rect.h as f32) * 0.5;
 
-    // Unfilled rail
     let rail_col = if active_enabled { th.slider_track } else { th.disabled_fill };
     fill_rounded_rect(canvas, track_rect, 3.0, rail_col);
 
-    // Filled progress segment
     let thumb_x = state.thumb_x(rect);
     let fill_w = (thumb_x - track_x0).clamp(0, track_w as i32) as u32;
     let accent = if !active_enabled {
@@ -259,7 +230,6 @@ pub fn draw_slider(canvas: &mut Canvas<'_>, rect: Rect, state: &SliderState, th:
         fill_rounded_rect(canvas, Rect::new(track_x0, track_y, fill_w, track_h), 3.0, accent);
     }
 
-    // Focus ring around thumb
     let thumb_r = if active_enabled && state.dragging {
         8.0
     } else if active_enabled && state.hovered {
@@ -271,24 +241,17 @@ pub fn draw_slider(canvas: &mut Canvas<'_>, rect: Rect, state: &SliderState, th:
         stroke_circle(canvas, thumb_x as f32, cy, thumb_r + 2.5, 2.0, th.focus_ring);
     }
 
-    // Thumb knob
     let knob_fill = if active_enabled { th.surface_primary } else { th.disabled_fill };
     fill_circle(canvas, thumb_x as f32, cy, thumb_r, knob_fill);
     stroke_circle(canvas, thumb_x as f32, cy, thumb_r - 0.5, 2.0, accent);
 }
 
-// ============================================================================
-// 2. Scrollbar
-// ============================================================================
-
-/// Outcome emitted by [`ScrollbarState`] input handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollbarEvent {
     None,
     Scrolled(u32),
 }
 
-/// Vertical scrollbar state with proportional thumb, grab-offset dragging, track paging, and auto-hide.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScrollbarState {
     pub content_len: u32,
@@ -300,28 +263,23 @@ pub struct ScrollbarState {
 }
 
 impl ScrollbarState {
-    /// Minimum vertical thumb length in pixels.
     pub const MIN_THUMB_PX: u32 = 28;
 
-    /// Construct a new scrollbar state at `offset = 0`.
     #[inline]
     pub const fn new(content_len: u32, viewport_len: u32) -> Self {
         Self { content_len, viewport_len, offset: 0, hovered: false, dragging: false, grab_offset_px: 0 }
     }
 
-    /// Maximum valid scroll offset (`0` when content fits inside viewport).
     #[inline]
     pub const fn max_offset(&self) -> u32 {
         self.content_len.saturating_sub(self.viewport_len)
     }
 
-    /// Whether the scrollbar should be visible (`content_len > viewport_len`).
     #[inline]
     pub const fn is_visible(&self) -> bool {
         self.viewport_len > 0 && self.content_len > self.viewport_len
     }
 
-    /// Update content/viewport lengths and clamp `offset` within bounds.
     pub fn set_metrics(&mut self, content_len: u32, viewport_len: u32) {
         self.content_len = content_len;
         self.viewport_len = viewport_len;
@@ -332,13 +290,11 @@ impl ScrollbarState {
         }
     }
 
-    /// Set scroll offset clamped to `0..=max_offset()`.
     #[inline]
     pub fn set_offset(&mut self, offset: u32) {
         self.offset = offset.min(self.max_offset());
     }
 
-    /// Compute the proportional thumb rectangle inside `track_rect` (or `Rect::EMPTY` when hidden).
     pub fn thumb_rect(&self, track_rect: Rect) -> Rect {
         if !self.is_visible() || track_rect.is_empty() {
             return Rect::EMPTY;
@@ -357,8 +313,6 @@ impl ScrollbarState {
         Rect::new(track_rect.x, thumb_y, track_rect.w, thumb_h)
     }
 
-    /// Handle pointer press on `track_rect`: grabs thumb with exact `grab_offset_px` (no jump!)
-    /// or pages up/down when clicking on the track outside the thumb.
     pub fn pointer_down(&mut self, x: i32, y: i32, track_rect: Rect) -> ScrollbarEvent {
         if !self.is_visible() || !track_rect.contains(x, y) {
             return ScrollbarEvent::None;
@@ -380,7 +334,6 @@ impl ScrollbarState {
         }
     }
 
-    /// Update hover state and, while dragging, map `y - grab_offset_px` smoothly onto `0..=max_offset()`.
     pub fn pointer_move(&mut self, x: i32, y: i32, track_rect: Rect) -> ScrollbarEvent {
         if !self.is_visible() {
             self.hovered = false;
@@ -405,19 +358,16 @@ impl ScrollbarState {
         ScrollbarEvent::None
     }
 
-    /// Release thumb drag capture.
     pub fn pointer_up(&mut self, x: i32, y: i32, track_rect: Rect) {
         self.dragging = false;
         self.hovered = self.is_visible() && track_rect.contains(x, y);
     }
 
-    /// Clear hover highlight when pointer leaves the surface (preserves active drag).
     #[inline]
     pub fn pointer_leave(&mut self) {
         self.hovered = false;
     }
 
-    /// Scroll by wheel delta (`dy > 0` scrolls up, `dy < 0` scrolls down).
     pub fn wheel(&mut self, dy: i32, step_px: u32) -> ScrollbarEvent {
         if !self.is_visible() || dy == 0 {
             return ScrollbarEvent::None;
@@ -433,7 +383,6 @@ impl ScrollbarState {
     }
 }
 
-/// Draw a vertical scrollbar inside `track_rect` (auto-hides when `content_len <= viewport_len`).
 pub fn draw_scrollbar(canvas: &mut Canvas<'_>, track_rect: Rect, state: &ScrollbarState, th: &Theme) {
     if !state.is_visible() || track_rect.is_empty() {
         return;
@@ -455,11 +404,6 @@ pub fn draw_scrollbar(canvas: &mut Canvas<'_>, track_rect: Rect, state: &Scrollb
     fill_rounded_rect(canvas, draw_r, (draw_r.w as f32) * 0.5, color);
 }
 
-// ============================================================================
-// 3. TextInput
-// ============================================================================
-
-/// Action returned by [`TextInputState::handle_key`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextInputAction {
     None,
@@ -470,16 +414,11 @@ pub enum TextInputAction {
     RequestPaste,
 }
 
-/// Single-line UTF-8 safe text input with caret, selection, word-navigation,
-/// multi-click selection, horizontal scroll tracking, and clipboard actions.
 #[derive(Clone, Debug)]
 pub struct TextInputState {
     pub text: String,
-    /// Caret byte offset (guaranteed valid UTF-8 char boundary `<= text.len()`).
     pub cursor: usize,
-    /// Selection anchor byte offset (selection range is `min(cursor, anchor)..max(cursor, anchor)`).
     pub anchor: usize,
-    /// Horizontal pixel scroll offset (`>= 0`).
     pub scroll_x: i32,
     pub focused: bool,
     pub hovered: bool,
@@ -502,14 +441,10 @@ impl Default for TextInputState {
 }
 
 impl TextInputState {
-    /// Horizontal text padding inside the input box.
     pub const TEXT_PAD_X: i32 = 10;
-    /// Maximum inter-click interval for double/triple-click detection (400 ms).
     pub const MULTI_CLICK_NS: u64 = 400_000_000;
-    /// Maximum pointer drift in pixels for double/triple-click detection.
     pub const MULTI_CLICK_DIST_PX: i32 = 6;
 
-    /// Create an empty text input bounded to `max_bytes`.
     pub fn new(max_bytes: usize) -> Self {
         Self {
             text: String::new(),
@@ -531,7 +466,6 @@ impl TextInputState {
         }
     }
 
-    /// Configure the typography used for hit-testing and drawing this text input.
     pub fn with_font(mut self, family: FontFamily, size_px: u16, weight: Weight) -> Self {
         self.font_family = family;
         self.font_size = size_px.max(8);
@@ -554,7 +488,6 @@ impl TextInputState {
         self.anchor = self.clamp_boundary(self.anchor);
     }
 
-    /// Return ordered selection byte range `(start, end)`.
     #[inline]
     pub fn selection_range(&self) -> (usize, usize) {
         let c = self.clamp_boundary(self.cursor);
@@ -562,27 +495,23 @@ impl TextInputState {
         if c <= a { (c, a) } else { (a, c) }
     }
 
-    /// Whether a non-empty text selection is active.
     #[inline]
     pub fn has_selection(&self) -> bool {
         let (s, e) = self.selection_range();
         s != e
     }
 
-    /// Borrow the currently selected text slice.
     #[inline]
     pub fn selected_text(&self) -> &str {
         let (s, e) = self.selection_range();
         &self.text[s..e]
     }
 
-    /// Select all text in the input.
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();
     }
 
-    /// Replace the entire text buffer safely (truncated on a UTF-8 char boundary to `max_bytes`).
     pub fn set_text(&mut self, s: &str) {
         self.text.clear();
         for ch in s.chars() {
@@ -600,7 +529,6 @@ impl TextInputState {
         self.error = false;
     }
 
-    /// Delete the current selection (if any) and return `true` if text was removed.
     pub fn delete_selection(&mut self) -> bool {
         self.sanitize_indices();
         let (s, e) = self.selection_range();
@@ -614,8 +542,6 @@ impl TextInputState {
         true
     }
 
-    /// Insert `s` at the caret (replacing any active selection), enforcing `max_bytes` on UTF-8 boundaries.
-    /// Ideal for both typing and pasting clipboard contents.
     pub fn insert_text(&mut self, s: &str) -> bool {
         self.sanitize_indices();
         let had_sel = self.delete_selection();
@@ -666,7 +592,6 @@ impl TextInputState {
         if i == 0 {
             return 0;
         }
-        // Skip trailing whitespace before word
         while i > 0 {
             let p = self.prev_char_boundary(i);
             let ch = self.text[p..i].chars().next().unwrap_or(' ');
@@ -697,7 +622,6 @@ impl TextInputState {
         if i >= len {
             return len;
         }
-        // Skip leading whitespace
         while i < len {
             let n = self.next_char_boundary(i);
             let ch = self.text[i..n].chars().next().unwrap_or(' ');
@@ -769,15 +693,10 @@ impl TextInputState {
         self.text.char_indices().nth(char_idx).map_or(self.text.len(), |(b, _)| b)
     }
 
-    /// Handle left mouse press at `(x, y)` with monotonic timestamp `now_ns` and modifier mask `mods`.
-    ///
-    /// Supports single-click caret placement, Shift+click selection, double-click word select,
-    /// triple-click select-all, and drag selection. Returns `true` if visual state changed.
     pub fn pointer_down(&mut self, x: i32, y: i32, rect: Rect, now_ns: u64, mods: u8) -> bool {
         self.pointer_down_masked(x, y, rect, now_ns, mods, false)
     }
 
-    /// Masked-aware variant of [`pointer_down`](Self::pointer_down) for password fields.
     pub fn pointer_down_masked(&mut self, x: i32, y: i32, rect: Rect, now_ns: u64, mods: u8, masked: bool) -> bool {
         self.sanitize_indices();
         if !rect.contains(x, y) {
@@ -830,12 +749,10 @@ impl TextInputState {
         true
     }
 
-    /// Update hover state and, while dragging, extend selection smoothly (even outside `rect`).
     pub fn pointer_move(&mut self, x: i32, y: i32, rect: Rect) -> bool {
         self.pointer_move_masked(x, y, rect, false)
     }
 
-    /// Masked-aware variant of [`pointer_move`](Self::pointer_move).
     pub fn pointer_move_masked(&mut self, x: i32, y: i32, rect: Rect, masked: bool) -> bool {
         self.sanitize_indices();
         let prev_hov = self.hovered;
@@ -847,19 +764,16 @@ impl TextInputState {
         self.hovered != prev_hov || self.cursor != prev_cur
     }
 
-    /// End pointer drag selection.
     #[inline]
     pub fn pointer_up(&mut self) {
         self.dragging = false;
     }
 
-    /// Clear hover highlight when pointer leaves the surface (preserves active drag).
     #[inline]
     pub fn pointer_leave(&mut self) {
         self.hovered = false;
     }
 
-    /// Handle a key press (`usage`, `mods`, decoded scalar `ch` or `'\0'`).
     pub fn handle_key(&mut self, usage: u16, mods: u8, ch: char) -> TextInputAction {
         self.sanitize_indices();
         let ctrl = (mods & MOD_CTRL) != 0;
@@ -977,9 +891,6 @@ impl TextInputState {
     }
 }
 
-/// Draw a single-line [`TextInputState`] strictly clipped inside `rect`, keeping the caret visible
-/// via `state.scroll_x`, rendering selection highlight, crisp 1.5 px caret, placeholder, focus ring,
-/// and `status_danger` error border.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_input(
     canvas: &mut Canvas<'_>,
@@ -1011,8 +922,6 @@ pub fn draw_text_input(
     draw_text_input_content(canvas, atlas, inner, state, placeholder, masked, th);
 }
 
-/// Draw the clipped text, selection highlight, placeholder, and caret of a [`TextInputState`]
-/// inside `inner` without drawing an outer box border (used by pill-shaped `SearchField`s).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_input_content(
     canvas: &mut Canvas<'_>,
@@ -1032,7 +941,6 @@ pub fn draw_text_input_content(
     let size_px = state.font_size;
     let weight = state.font_weight;
 
-    // Build masked display string if needed and map byte offsets into display byte offsets.
     let masked_buf: String;
     let (display, cur_disp, sel_start_disp, sel_end_disp) = if masked {
         let total_chars = state.text.chars().count();
@@ -1056,7 +964,6 @@ pub fn draw_text_input_content(
     let caret_x_rel = x_for_char_index(family, size_px, weight, display, cur_disp);
     let view_w = inner.w as i32;
 
-    // Keep caret strictly visible inside `[0, view_w - 2]` via horizontal `scroll_x`.
     if (total_w as i32) <= view_w - 2 || display.is_empty() {
         state.scroll_x = 0;
     } else {
@@ -1078,7 +985,6 @@ pub fn draw_text_input_content(
             draw_text_truncated(&mut clipped, atlas, inner.x, text_y, inner.w, family, size_px, weight, th.text_muted, placeholder);
         }
     } else {
-        // Selection highlight
         if state.focused && sel_start_disp < sel_end_disp {
             let sx0 = inner.x + x_for_char_index(family, size_px, weight, display, sel_start_disp) - state.scroll_x;
             let sx1 = inner.x + x_for_char_index(family, size_px, weight, display, sel_end_disp) - state.scroll_x;
@@ -1090,7 +996,6 @@ pub fn draw_text_input_content(
         draw_text(&mut clipped, atlas, inner.x - state.scroll_x, text_y, family, size_px, weight, th.text_primary, display);
     }
 
-    // Crisp 1.5 px caret when focused
     if state.focused {
         let cx = (inner.x + caret_x_rel - state.scroll_x).clamp(inner.x + 1, inner.right() - 2) as f32 + 0.5;
         let cy0 = (text_y + 1).max(inner.y + 1) as f32;
@@ -1101,11 +1006,6 @@ pub fn draw_text_input_content(
     }
 }
 
-// ============================================================================
-// 4. Button
-// ============================================================================
-
-/// Visual semantic style for [`draw_button`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonStyle {
     Primary,
@@ -1114,7 +1014,6 @@ pub enum ButtonStyle {
     Danger,
 }
 
-/// Press-capture-release-inside interactive button state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ButtonState {
     pub hovered: bool,
@@ -1122,13 +1021,11 @@ pub struct ButtonState {
 }
 
 impl ButtonState {
-    /// Construct an idle button state.
     #[inline]
     pub const fn new() -> Self {
         Self { hovered: false, pressed: false }
     }
 
-    /// Arm the button if `(x, y)` hits `rect`. Returns `true` if armed.
     pub fn pointer_down(&mut self, x: i32, y: i32, rect: Rect) -> bool {
         if rect.contains(x, y) {
             self.pressed = true;
@@ -1140,7 +1037,6 @@ impl ButtonState {
         }
     }
 
-    /// Update hover state. Returns `true` if visual state changed.
     pub fn pointer_move(&mut self, x: i32, y: i32, rect: Rect) -> bool {
         let next = rect.contains(x, y);
         let changed = next != self.hovered;
@@ -1148,7 +1044,6 @@ impl ButtonState {
         changed
     }
 
-    /// Release pointer capture. Returns `true` (activate!) ONLY if armed AND released inside `rect`.
     pub fn pointer_up(&mut self, x: i32, y: i32, rect: Rect) -> bool {
         let was_pressed = self.pressed;
         self.pressed = false;
@@ -1156,21 +1051,18 @@ impl ButtonState {
         was_pressed && self.hovered
     }
 
-    /// Clear hover highlight when pointer leaves the surface. Returns `true` if visual state changed.
     pub fn pointer_leave(&mut self) -> bool {
         let changed = self.hovered;
         self.hovered = false;
         changed
     }
 
-    /// Cancel an armed press without activating.
     #[inline]
     pub fn cancel(&mut self) {
         self.pressed = false;
     }
 }
 
-/// Draw a semantic button using WCAG AA verified tokens (`th.text_on_accent` for primary/danger).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_button(
     canvas: &mut Canvas<'_>,
@@ -1284,11 +1176,6 @@ pub fn draw_button(
     }
 }
 
-// ============================================================================
-// 5. Toggle
-// ============================================================================
-
-/// Press-capture-release-inside boolean toggle switch state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToggleState {
     pub on: bool,
@@ -1297,13 +1184,11 @@ pub struct ToggleState {
 }
 
 impl ToggleState {
-    /// Construct a toggle state with initial value `on`.
     #[inline]
     pub const fn new(on: bool) -> Self {
         Self { on, hovered: false, pressed: false }
     }
 
-    /// Arm toggle on pointer press inside `hit_rect` (may be the full setting row or just the switch).
     pub fn pointer_down(&mut self, x: i32, y: i32, hit_rect: Rect) -> bool {
         if hit_rect.contains(x, y) {
             self.pressed = true;
@@ -1315,7 +1200,6 @@ impl ToggleState {
         }
     }
 
-    /// Update hover state. Returns `true` if visual state changed.
     pub fn pointer_move(&mut self, x: i32, y: i32, hit_rect: Rect) -> bool {
         let next = hit_rect.contains(x, y);
         let changed = next != self.hovered;
@@ -1323,7 +1207,6 @@ impl ToggleState {
         changed
     }
 
-    /// Release pointer capture. Flips `on` and returns `true` ONLY if armed AND released inside `hit_rect`.
     pub fn pointer_up(&mut self, x: i32, y: i32, hit_rect: Rect) -> bool {
         let was_pressed = self.pressed;
         self.pressed = false;
@@ -1336,21 +1219,18 @@ impl ToggleState {
         }
     }
 
-    /// Clear hover highlight when pointer leaves the surface.
     pub fn pointer_leave(&mut self) -> bool {
         let changed = self.hovered;
         self.hovered = false;
         changed
     }
 
-    /// Toggle directly (e.g. keyboard `Space`/`Enter`) and return the new state.
     pub fn toggle(&mut self) -> bool {
         self.on = !self.on;
         self.on
     }
 }
 
-/// Draw a pill toggle switch centered inside `rect`.
 pub fn draw_toggle(canvas: &mut Canvas<'_>, rect: Rect, state: &ToggleState, enabled: bool, focused: bool, th: &Theme) {
     if rect.is_empty() {
         return;
@@ -1409,11 +1289,6 @@ pub fn draw_toggle(canvas: &mut Canvas<'_>, rect: Rect, state: &ToggleState, ena
     fill_circle(canvas, knob_cx, cy, knob_r, knob_col);
 }
 
-// ============================================================================
-// 6. Context Menu
-// ============================================================================
-
-/// One item in a popup context menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContextMenuItem<'a> {
     pub id: u32,
@@ -1423,7 +1298,6 @@ pub struct ContextMenuItem<'a> {
     pub separator_after: bool,
 }
 
-/// Outcome emitted by [`ContextMenuState`] pointer or keyboard handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextMenuEvent {
     None,
@@ -1431,15 +1305,12 @@ pub enum ContextMenuEvent {
     Dismissed,
 }
 
-/// Computed viewport-clamped geometry for a context menu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContextMenuLayout {
     pub panel: Rect,
     pub items: Vec<Rect>,
 }
 
-/// Popup context menu state with viewport clamping, hover tracking, keyboard navigation,
-/// disabled items, and click-outside dismissal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ContextMenuState {
     pub open: bool,
@@ -1456,13 +1327,11 @@ impl ContextMenuState {
     const MIN_W: u32 = 176;
     const MAX_W: u32 = 320;
 
-    /// Construct a closed context menu state.
     #[inline]
     pub const fn new() -> Self {
         Self { open: false, anchor_x: 0, anchor_y: 0, hovered: None, focused: None }
     }
 
-    /// Open the menu anchored at `(x, y)`.
     pub fn open_at(&mut self, x: i32, y: i32) {
         self.open = true;
         self.anchor_x = x;
@@ -1471,14 +1340,12 @@ impl ContextMenuState {
         self.focused = None;
     }
 
-    /// Close the menu and clear hover/focus state.
     pub fn close(&mut self) {
         self.open = false;
         self.hovered = None;
         self.focused = None;
     }
 
-    /// Compute viewport-clamped panel and item rectangles for `items` inside `viewport`.
     pub fn layout(&self, items: &[ContextMenuItem<'_>], viewport: Rect) -> ContextMenuLayout {
         if !self.open || items.is_empty() || viewport.is_empty() {
             return ContextMenuLayout::default();
@@ -1505,7 +1372,6 @@ impl ContextMenuState {
         let w = max_row_w.clamp(Self::MIN_W.min(avail_w), Self::MAX_W.min(avail_w));
         let h = total_h.min(avail_h);
 
-        // Prefer opening down-right from anchor; flip left/up when overflowing viewport, then clamp strictly inside.
         let mut px = self.anchor_x;
         if px + (w as i32) > viewport.right() - margin {
             px = self.anchor_x - (w as i32);
@@ -1540,7 +1406,6 @@ impl ContextMenuState {
         ContextMenuLayout { panel, items: item_rects }
     }
 
-    /// Update hover highlight (disabled items cannot be hovered). Returns `true` if state changed.
     pub fn pointer_move(&mut self, x: i32, y: i32, layout: &ContextMenuLayout, items: &[ContextMenuItem<'_>]) -> bool {
         if !self.open {
             return false;
@@ -1560,7 +1425,6 @@ impl ContextMenuState {
         changed
     }
 
-    /// Handle pointer press: activates enabled item, ignores disabled item, or dismisses on outside click.
     pub fn pointer_down(&mut self, x: i32, y: i32, layout: &ContextMenuLayout, items: &[ContextMenuItem<'_>]) -> ContextMenuEvent {
         if !self.open {
             return ContextMenuEvent::None;
@@ -1583,7 +1447,6 @@ impl ContextMenuState {
         ContextMenuEvent::None
     }
 
-    /// Handle keyboard navigation (`Up`/`Down`/`Enter`/`Esc`), skipping disabled items.
     pub fn handle_key(&mut self, usage: u16, items: &[ContextMenuItem<'_>]) -> ContextMenuEvent {
         if !self.open {
             return ContextMenuEvent::None;
@@ -1649,7 +1512,6 @@ impl ContextMenuState {
     }
 }
 
-/// Render a glass popup context menu using a precomputed [`ContextMenuLayout`].
 pub fn draw_context_menu(
     canvas: &mut Canvas<'_>,
     atlas: &mut GlyphAtlas,
@@ -1726,40 +1588,33 @@ mod tests {
 
     #[test]
     fn slider_drag_inside_outside_edges_and_disabled() {
-        let rect = Rect::new(20, 10, 216, 24); // track ends at x = 28..228 (span 200)
+        let rect = Rect::new(20, 10, 216, 24);
         let mut s = SliderState::new(0, 100, 50);
 
-        // Exact left track edge -> 0%
         assert_eq!(s.pointer_down(28, 20, rect), SliderEvent::Changed(0));
         assert!(s.dragging);
         assert_eq!(s.value, 0);
 
-        // Drag outside rect vertically & past right edge -> clamps cleanly to 100%
         assert_eq!(s.pointer_move(400, 200, rect), SliderEvent::Changed(100));
         assert_eq!(s.value, 100);
         assert!(!s.hovered);
         assert!(s.dragging);
 
-        // Pointer leave preserves drag capture
         s.pointer_leave();
         assert!(s.dragging);
 
-        // Drag past left edge -> exact 0%
         assert_eq!(s.pointer_move(-50, 200, rect), SliderEvent::Changed(0));
         assert_eq!(s.value, 0);
 
-        // Exact midpoint (x = 128) -> 50%, release commits
         assert_eq!(s.pointer_move(128, 20, rect), SliderEvent::Changed(50));
         assert_eq!(s.pointer_up(128, 20, rect), SliderEvent::Committed(50));
         assert!(!s.dragging);
 
-        // Wheel & keyboard nudge
         assert_eq!(s.wheel(1), SliderEvent::Changed(55));
         assert_eq!(s.key(key::LEFT, 5), SliderEvent::Changed(50));
         assert_eq!(s.key(key::END, 1), SliderEvent::Changed(100));
         assert_eq!(s.key(key::HOME, 1), SliderEvent::Changed(0));
 
-        // Disabled slider ignores all input
         s.set_enabled(false);
         assert_eq!(s.pointer_down(128, 20, rect), SliderEvent::None);
         assert!(!s.dragging);
@@ -1767,7 +1622,6 @@ mod tests {
         assert_eq!(s.key(key::RIGHT, 10), SliderEvent::None);
         assert_eq!(s.value, 0);
 
-        // Draw smoke test in both themes
         let mut buf = vec![0xFF20_2020u32; 260 * 50];
         let mut canvas = Canvas::new(&mut buf, 260, 50, 260);
         draw_slider(&mut canvas, rect, &s, &DAYLIGHT_QUARTZ, false, false);
@@ -1784,31 +1638,25 @@ mod tests {
         assert_eq!(sb.thumb_rect(track), Rect::EMPTY);
         assert_eq!(sb.pointer_down(104, 50, track), ScrollbarEvent::None);
 
-        // Scrollable: content 1000, viewport 200 -> max_offset = 800, thumb_h = 40, travel = 160
         sb.set_metrics(1000, 200);
         assert!(sb.is_visible());
         let thumb = sb.thumb_rect(track);
         assert_eq!(thumb.y, 10);
         assert_eq!(thumb.h, 40);
 
-        // Grab thumb near bottom (y = 42 -> grab_offset = 32): MUST NOT jump!
         assert_eq!(sb.pointer_down(104, 42, track), ScrollbarEvent::None);
         assert!(sb.dragging);
         assert_eq!(sb.grab_offset_px, 32);
         assert_eq!(sb.offset, 0);
 
-        // Move down by 80px (y = 122) -> desired_y = 80 = half travel -> offset = 400
         assert_eq!(sb.pointer_move(104, 122, track), ScrollbarEvent::Scrolled(400));
         assert_eq!(sb.offset, 400);
 
         sb.pointer_up(104, 122, track);
         assert!(!sb.dragging);
 
-        // Track click below thumb (y = 195) -> page down by viewport_len (200) -> 600
         assert_eq!(sb.pointer_down(104, 195, track), ScrollbarEvent::Scrolled(600));
-        // Track click above thumb (y = 15) -> page up by 200 -> 400
         assert_eq!(sb.pointer_down(104, 15, track), ScrollbarEvent::Scrolled(400));
-        // Wheel up/down
         assert_eq!(sb.wheel(1, 50), ScrollbarEvent::Scrolled(350));
         assert_eq!(sb.wheel(-2, 50), ScrollbarEvent::Scrolled(450));
     }
@@ -1820,41 +1668,33 @@ mod tests {
         ti.set_text("café world hello");
         assert_eq!(ti.cursor, ti.text.len());
 
-        // UTF-8 backspace removes entire 'é' safely when cursor is after "café"
         ti.cursor = "café".len();
         ti.anchor = ti.cursor;
         assert_eq!(ti.handle_key(key::BACKSPACE, 0, '\0'), TextInputAction::Changed);
         assert_eq!(ti.text, "caf world hello");
         assert!(ti.text.is_char_boundary(ti.cursor));
 
-        // Re-insert multibyte UTF-8
         assert!(ti.insert_text("é"));
         assert_eq!(ti.text, "café world hello");
 
-        // Double-click on "world" selects word
         let world_x =
             rect.x + TextInputState::TEXT_PAD_X + x_for_char_index(FontFamily::Sans, 13, Weight::Regular, &ti.text, "café wo".len());
         assert!(ti.pointer_down(world_x, 22, rect, 1_000_000_000, 0));
         assert!(ti.pointer_down(world_x, 22, rect, 1_100_000_000, 0));
         assert_eq!(ti.selected_text(), "world");
 
-        // Ctrl+C returns Copy("world")
         assert_eq!(ti.handle_key(key::C, MOD_CTRL, 'c'), TextInputAction::Copy(String::from("world")));
 
-        // Ctrl+X returns Cut("world") and removes it
         assert_eq!(ti.handle_key(key::X, MOD_CTRL, 'x'), TextInputAction::Cut(String::from("world")));
         assert_eq!(ti.text, "café  hello");
 
-        // Ctrl+V requests paste; insert_text pastes cleanly
         assert_eq!(ti.handle_key(key::V, MOD_CTRL, 'v'), TextInputAction::RequestPaste);
         assert!(ti.insert_text("silica"));
         assert_eq!(ti.text, "café silica hello");
 
-        // Ctrl+A selects all
         assert_eq!(ti.handle_key(key::A, MOD_CTRL, 'a'), TextInputAction::None);
         assert_eq!(ti.selected_text(), "café silica hello");
 
-        // Click + drag selection
         let start_x = rect.x + TextInputState::TEXT_PAD_X;
         let mid_x = start_x + x_for_char_index(FontFamily::Sans, 13, Weight::Regular, &ti.text, "café".len());
         assert!(ti.pointer_down(start_x, 22, rect, 3_000_000_000, 0));
@@ -1862,7 +1702,6 @@ mod tests {
         ti.pointer_up();
         assert_eq!(ti.selected_text(), "café");
 
-        // Horizontal scroll & strict clip on long text
         ti.set_text("this_is_a_very_long_url_or_path_that_must_scroll_and_clip_strictly_inside_bounds");
         ti.focused = true;
         let sentinel = Color::rgb(0xFE, 0x01, 0xAB).to_bgra_u32();
@@ -1871,7 +1710,6 @@ mod tests {
         let mut atlas = GlyphAtlas::new();
         draw_text_input(&mut canvas, &mut atlas, rect, &mut ti, "Placeholder", false, &DAYLIGHT_QUARTZ);
         assert!(ti.scroll_x > 0, "long text must scroll horizontally to keep caret visible");
-        // Pixels strictly outside rect must remain completely untouched
         for y in 0..60i32 {
             for x in 0..200i32 {
                 if !rect.contains(x, y) {
@@ -1886,7 +1724,6 @@ mod tests {
         let rect = Rect::new(10, 10, 100, 32);
         let mut btn = ButtonState::new();
 
-        // Press inside, drag outside, release outside -> cancelled (returns false)
         assert!(btn.pointer_down(20, 20, rect));
         assert!(btn.pressed && btn.hovered);
         assert!(btn.pointer_move(150, 20, rect));
@@ -1894,14 +1731,12 @@ mod tests {
         assert!(!btn.pointer_up(150, 20, rect));
         assert!(!btn.pressed && !btn.hovered);
 
-        // Press inside, drag off, drag back inside, release inside -> activates!
         assert!(btn.pointer_down(20, 20, rect));
         btn.pointer_move(150, 20, rect);
         btn.pointer_move(50, 25, rect);
         assert!(btn.pointer_up(50, 25, rect));
         assert!(!btn.pressed);
 
-        // Press outside, move inside, release inside -> does NOT activate
         assert!(!btn.pointer_down(5, 5, rect));
         btn.pointer_move(50, 25, rect);
         assert!(!btn.pointer_up(50, 25, rect));
@@ -1912,11 +1747,11 @@ mod tests {
         let row = Rect::new(0, 0, 240, 36);
         let mut t = ToggleState::new(false);
         assert!(t.pointer_down(12, 18, row));
-        assert!(!t.pointer_up(300, 18, row)); // released outside -> unchanged
+        assert!(!t.pointer_up(300, 18, row));
         assert!(!t.on);
 
         assert!(t.pointer_down(12, 18, row));
-        assert!(t.pointer_up(220, 18, row)); // released inside row -> flips
+        assert!(t.pointer_up(220, 18, row));
         assert!(t.on);
         assert!(!t.toggle());
     }
@@ -1930,7 +1765,6 @@ mod tests {
         ];
         let viewport = Rect::new(0, 0, 400, 300);
         let mut menu = ContextMenuState::new();
-        // Open near bottom-right corner -> must clamp strictly inside viewport
         menu.open_at(390, 290);
         let layout = menu.layout(&items, viewport);
         assert!(layout.panel.x >= 8);
@@ -1938,12 +1772,10 @@ mod tests {
         assert!(layout.panel.right() <= viewport.right() - 8);
         assert!(layout.panel.bottom() <= viewport.bottom() - 8);
 
-        // Clicking disabled item (index 1) must NOT trigger or close menu
         let dis = layout.items[1];
         assert_eq!(menu.pointer_down(dis.x + 10, dis.y + 10, &layout, &items), ContextMenuEvent::None);
         assert!(menu.open);
 
-        // Keyboard Down skips disabled index 1: None -> 0 -> 2 -> 0
         assert_eq!(menu.handle_key(key::DOWN, &items), ContextMenuEvent::None);
         assert_eq!(menu.focused, Some(0));
         assert_eq!(menu.handle_key(key::DOWN, &items), ContextMenuEvent::None);
@@ -1951,7 +1783,6 @@ mod tests {
         assert_eq!(menu.handle_key(key::ENTER, &items), ContextMenuEvent::Triggered(3));
         assert!(!menu.open);
 
-        // Click outside dismisses cleanly
         menu.open_at(20, 20);
         let layout2 = menu.layout(&items, viewport);
         assert_eq!(menu.pointer_down(390, 290, &layout2, &items), ContextMenuEvent::Dismissed);

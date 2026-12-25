@@ -52,8 +52,6 @@ fn a_bundle_is_its_tree() {
     for absent in ["", "b", "bin\0editor", "bin-", "share/", "zzz"] {
         assert_eq!(m.lookup(Dir::ROOT, absent), None, "{absent:?}");
     }
-    // Only the directories the bundle has are directories: a made-up one
-    // names nothing.
     assert!(m.has(Dir::ROOT) && m.has(bin) && m.has(share) && m.has(icons));
     for made_up in [
         Dir { first: 1, depth: 1 },
@@ -96,7 +94,6 @@ fn what_is_not_a_manifest_is_refused() {
     ] {
         assert_eq!(build(name, &files).err(), Some(why), "{name:?} {files:?}");
     }
-    // Out of order as written (a tool that does not sort).
     let a = build("x", &[("a", 1, d(1))]).unwrap();
     let b = build("x", &[("b", 1, d(1))]).unwrap();
     let mut swapped = a[..16].to_vec();

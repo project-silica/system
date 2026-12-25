@@ -1,12 +1,3 @@
-//! Capability-scoped `wasi:http/types@0.2.*` and
-//! `wasi:http/outgoing-handler@0.2.*` over `silica-net` (`http://`) and
-//! `silica-tls` (`https://`).
-//!
-//! Default-deny: unless BOTH `http=1` AND `tcp=<grant>` are explicitly granted,
-//! every outgoing HTTP request fails closed immediately (`HTTP-request-denied`)
-//! without touching DNS, TCP, or any ambient authority. HTTPS trusts ONLY root
-//! CAs loaded from an explicit `ca=<grant>` read-only frame/file capability.
-
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -22,25 +13,18 @@ use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_tls::{ClientConfig, ClientConn, Error as TlsError, TrustAnchors};
 
-/// Maximum HTTP response header section size (16 KiB).
 pub const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
-/// Maximum HTTP response body size buffered in a single response (16 MiB).
 pub const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum HTTP request body size buffered (4 MiB).
 pub const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum number of headers allowed in a [`Fields`] map.
 pub const MAX_HEADERS: usize = 128;
-/// Maximum size of a `ca=<grant>` trust-anchor file/frame (256 KiB).
 const MAX_CA_BYTES: usize = 256 * 1024;
 
-/// `wasi:http/types::header-error` discriminants.
 pub mod header_error {
     pub const INVALID_SYNTAX: u8 = 0;
     pub const FORBIDDEN: u8 = 1;
     pub const IMMUTABLE: u8 = 2;
 }
 
-/// `wasi:http/types::error-code` discriminants (WASI 0.2.0).
 #[allow(dead_code)]
 pub mod error_code {
     pub const DNS_TIMEOUT: u8 = 0;
@@ -79,7 +63,6 @@ pub mod error_code {
     pub const INTERNAL_ERROR: u8 = 33;
 }
 
-/// Structured WASI HTTP error mapped onto canonical ABI `error-code`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpError {
     DnsTimeout,
@@ -105,7 +88,6 @@ pub enum HttpError {
 }
 
 impl HttpError {
-    /// Canonical ABI discriminant in `wasi:http/types::error-code`.
     pub fn tag(&self) -> u8 {
         match self {
             HttpError::DnsTimeout => error_code::DNS_TIMEOUT,
@@ -132,7 +114,6 @@ impl HttpError {
     }
 }
 
-/// WASI HTTP method (`wasi:http/types::method`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
@@ -201,7 +182,6 @@ impl HttpMethod {
     }
 }
 
-/// WASI HTTP scheme (`wasi:http/types::scheme`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpScheme {
     Http,
@@ -234,7 +214,6 @@ impl HttpScheme {
     }
 }
 
-/// RFC 9110 HTTP token byte (`tchar`).
 pub fn is_valid_token(b: &[u8]) -> bool {
     !b.is_empty()
         && b.len() <= 256
@@ -244,8 +223,6 @@ pub fn is_valid_token(b: &[u8]) -> bool {
         })
 }
 
-/// Validate an HTTP header value: strictly forbids `\r`, `\n`, and `\0`
-/// (prevents CRLF header injection / request splitting).
 pub fn is_valid_header_value(v: &[u8]) -> bool {
     if v.len() > 8192 {
         return false;
@@ -253,8 +230,6 @@ pub fn is_valid_header_value(v: &[u8]) -> bool {
     v.iter().all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7f))
 }
 
-/// Validate a request `path-with-query` (must start with `/` or be `*`, no
-/// whitespace, CTL, `\r`, `\n`, or `\0`).
 pub fn is_valid_path_with_query(p: &str) -> bool {
     if p.is_empty() || p.len() > 8192 {
         return false;
@@ -265,7 +240,6 @@ pub fn is_valid_path_with_query(p: &str) -> bool {
     p.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
-/// Validate an HTTP `authority` (`host` or `host:port`) and return `(host, port)`.
 pub fn parse_authority(authority: &str, default_port: u16) -> Result<(&str, u16), HttpError> {
     if authority.is_empty() || authority.len() > 512 {
         return Err(HttpError::HttpProtocolError);
@@ -294,7 +268,6 @@ pub fn parse_authority(authority: &str, default_port: u16) -> Result<(&str, u16)
     }
 }
 
-/// Check forbidden request/response header names per WASI HTTP 0.2.
 fn is_forbidden_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("connection")
         || name.eq_ignore_ascii_case("keep-alive")
@@ -306,7 +279,6 @@ fn is_forbidden_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("upgrade")
 }
 
-/// WASI HTTP `fields` resource (`headers` / `trailers`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fields {
     entries: Vec<(String, Vec<u8>)>,
@@ -388,8 +360,6 @@ impl Fields {
         Ok(())
     }
 
-    /// Insert a response header parsed from the wire (allows hop-by-hop headers
-    /// returned by the peer while still enforcing syntax & bounds).
     fn push_response_header(&mut self, name: &str, value: Vec<u8>) -> Result<(), HttpError> {
         if !is_valid_token(name.as_bytes()) || !is_valid_header_value(&value) || self.entries.len() >= MAX_HEADERS {
             return Err(HttpError::HttpProtocolError);
@@ -407,10 +377,8 @@ impl Fields {
     }
 }
 
-/// Shared request body buffer written through `wasi:io/streams::output-stream`.
 pub type BodyBuf = Rc<RefCell<Vec<u8>>>;
 
-/// WASI HTTP `outgoing-request` resource.
 pub struct OutgoingRequest {
     pub method: HttpMethod,
     pub path_with_query: Option<String>,
@@ -435,13 +403,11 @@ impl OutgoingRequest {
     }
 }
 
-/// WASI HTTP `outgoing-body` resource.
 pub struct OutgoingBody {
     pub buf: BodyBuf,
     pub stream_taken: bool,
 }
 
-/// WASI HTTP `request-options` resource (durations in nanoseconds).
 #[derive(Clone, Debug, Default)]
 pub struct RequestOptions {
     pub connect_timeout: Option<u64>,
@@ -449,7 +415,6 @@ pub struct RequestOptions {
     pub between_bytes_timeout: Option<u64>,
 }
 
-/// WASI HTTP `incoming-response` resource.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IncomingResponse {
     pub status: u16,
@@ -457,29 +422,18 @@ pub struct IncomingResponse {
     pub body: Option<Vec<u8>>,
 }
 
-/// WASI HTTP `incoming-body` resource.
 pub struct IncomingBody {
     pub body: Option<Vec<u8>>,
 }
 
-/// WASI HTTP `future-incoming-response` resource.
 pub struct FutureIncomingResponse {
     pub result: Option<Result<IncomingResponse, HttpError>>,
 }
 
-/// WASI HTTP `future-trailers` resource.
 pub struct FutureTrailers {
     pub consumed: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Strict HTTP/1.1 request serializer & bounded response parser
-// ---------------------------------------------------------------------------
-
-/// Serialize an [`OutgoingRequest`] into strict HTTP/1.1 wire bytes.
-///
-/// Re-validates method, path-with-query, authority, and every header name/value
-/// to guarantee CRLF injection and request smuggling are impossible.
 pub fn serialize_http1_request(req: &OutgoingRequest) -> Result<(String, u16, bool, Vec<u8>), HttpError> {
     let is_https = match &req.scheme {
         Some(HttpScheme::Http) => false,
@@ -551,7 +505,6 @@ pub fn serialize_http1_request(req: &OutgoingRequest) -> Result<(String, u16, bo
     Ok((String::from(host), port, is_https, wire))
 }
 
-/// Parsed HTTP/1.1 response head.
 struct ParsedHead {
     status: u16,
     headers: Fields,
@@ -584,7 +537,6 @@ fn parse_response_head(buf: &[u8]) -> Result<Option<ParsedHead>, HttpError> {
         return Err(HttpError::HttpProtocolError);
     }
 
-    // Status-line: HTTP/1.x SP 3DIGIT [SP reason-phrase]
     let mut parts = status_line.splitn(3, ' ');
     let version = parts.next().ok_or(HttpError::HttpProtocolError)?;
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
@@ -608,7 +560,6 @@ fn parse_response_head(buf: &[u8]) -> Result<Option<ParsedHead>, HttpError> {
             return Err(HttpError::HttpProtocolError);
         }
         let (name, val_raw) = line.split_once(':').ok_or(HttpError::HttpProtocolError)?;
-        // Reject obs-fold or whitespace in header name (RFC 9112 §5.1).
         if !is_valid_token(name.as_bytes()) {
             return Err(HttpError::HttpProtocolError);
         }
@@ -621,7 +572,6 @@ fn parse_response_head(buf: &[u8]) -> Result<Option<ParsedHead>, HttpError> {
             if let Some(prev) = content_length
                 && prev != parsed
             {
-                // Conflicting Content-Length headers -> reject (smuggling).
                 return Err(HttpError::HttpProtocolError);
             }
             content_length = Some(parsed);
@@ -632,16 +582,12 @@ fn parse_response_head(buf: &[u8]) -> Result<Option<ParsedHead>, HttpError> {
     }
 
     if chunked && content_length.is_some() {
-        // RFC 9112 §6.3: reject ambiguous Transfer-Encoding + Content-Length.
         return Err(HttpError::HttpProtocolError);
     }
     headers.immutable = true;
     Ok(Some(ParsedHead { status, headers, content_length, chunked, body_start: head_len }))
 }
 
-/// Decode a complete RFC 9112 §7.1 `Transfer-Encoding: chunked` body.
-/// Returns `Ok(Some(decoded))` when the terminating `0\r\n` chunk is complete,
-/// `Ok(None)` if more bytes are needed, or `Err` on syntax/size errors.
 fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, HttpError> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -650,7 +596,6 @@ fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, HttpError> {
             return Ok(None);
         };
         let size_line = core::str::from_utf8(&raw[pos..pos + crlf_rel]).map_err(|_| HttpError::HttpProtocolError)?;
-        // Strip optional chunk extension (`;ext=val`).
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
         if size_hex.is_empty() || size_hex.len() > 16 || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(HttpError::HttpProtocolError);
@@ -659,7 +604,6 @@ fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, HttpError> {
         pos += crlf_rel + 2;
 
         if chunk_len == 0 {
-            // Expect empty trailer (`\r\n`) or trailers ending with `\r\n\r\n`.
             if raw[pos..].starts_with(b"\r\n") {
                 return Ok(Some(out));
             }
@@ -685,10 +629,8 @@ fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, HttpError> {
     }
 }
 
-/// Byte stream transport used by [`execute_http`] and [`execute_https`].
 pub trait HttpTransport {
     fn write_all(&mut self, data: &[u8]) -> Result<(), HttpError>;
-    /// Read up to `max` bytes; `Ok(None)` means clean EOF.
     fn read_some(&mut self, max: usize) -> Result<Option<Vec<u8>>, HttpError>;
 }
 
@@ -742,7 +684,6 @@ fn read_http_response<T: HttpTransport>(transport: &mut T, method_is_head: bool)
         return Ok(IncomingResponse { status: head.status, headers: head.headers, body: Some(body_raw) });
     }
 
-    // Close-delimited response body.
     loop {
         match transport.read_some(8192)? {
             Some(chunk) if !chunk.is_empty() => {
@@ -770,15 +711,12 @@ fn map_tls_error(e: TlsError) -> HttpError {
     }
 }
 
-/// Execute a plaintext `http://` request/response over `transport`.
 pub fn execute_http<T: HttpTransport>(req: &OutgoingRequest, transport: &mut T) -> Result<IncomingResponse, HttpError> {
     let (_, _, _, wire) = serialize_http1_request(req)?;
     transport.write_all(&wire)?;
     read_http_response(transport, req.method == HttpMethod::Head)
 }
 
-/// Transport adapter running `silica_tls::ClientConn` over an underlying
-/// byte-stream [`HttpTransport`].
 struct TlsTransport<'a, T: HttpTransport> {
     inner: &'a mut T,
     tls: ClientConn,
@@ -852,8 +790,6 @@ impl<T: HttpTransport> HttpTransport for TlsTransport<'_, T> {
     }
 }
 
-/// Execute a TLS 1.3 `https://` request/response over `transport` verified
-/// against explicit capability-scoped `trust_anchors`.
 pub fn execute_https<T: HttpTransport>(
     req: &OutgoingRequest,
     transport: &mut T,
@@ -874,13 +810,6 @@ pub fn execute_https<T: HttpTransport>(
     Ok(resp)
 }
 
-// ---------------------------------------------------------------------------
-// Silica capability-scoped TCP / DNS / CA transport
-// ---------------------------------------------------------------------------
-
-/// Load capability-scoped [`TrustAnchors`] from a `ca=<grant>` read-only frame
-/// or `silica.fs.File` capability. Returns an empty (default-deny) store on any
-/// missing or unreadable capability.
 pub fn load_trust_anchors(ca_cap: Option<Cap>) -> TrustAnchors {
     let Some(cap) = ca_cap else {
         return TrustAnchors::new();
@@ -1040,11 +969,6 @@ fn resolve_ipv4(dns_cap: Option<Cap>, host: &str, timeout_ns: Option<u64>) -> Re
     resolved.addrs().first().copied().ok_or(HttpError::DestinationNotFound)
 }
 
-/// Execute an outgoing WASI HTTP request over capability-scoped Silica
-/// `tcp=`, `dns=`, and optional `ca=` grants.
-///
-/// Fails closed with [`HttpError::HttpRequestDenied`] if `http_enabled` is
-/// `false` or `tcp_cap` is `None`.
 pub fn perform_outgoing(
     http_enabled: bool,
     tcp_cap: Option<Cap>,
@@ -1115,7 +1039,6 @@ mod tests {
 
     #[test]
     fn attack_crlf_injection_and_oversized_or_smuggled_responses_rejected() {
-        // 1. Header CRLF injection rejected in Fields::append and Fields::set.
         let mut f = Fields::new();
         assert_eq!(f.append("x-test", b"ok\r\nEvil: 1".to_vec()), Err(header_error::INVALID_SYNTAX));
         assert_eq!(f.append("x-test", b"ok\nEvil: 1".to_vec()), Err(header_error::INVALID_SYNTAX));
@@ -1124,12 +1047,10 @@ mod tests {
         assert_eq!(f.set("x-test", vec![b"good".to_vec(), b"bad\r\ninject".to_vec()]), Err(header_error::INVALID_SYNTAX));
         assert_eq!(f.append("transfer-encoding", b"chunked".to_vec()), Err(header_error::FORBIDDEN));
 
-        // 2. Method / path / authority CRLF injection rejected.
         assert!(HttpMethod::from_abi(9, Some("GET\r\n")).is_none());
         assert!(!is_valid_path_with_query("/ok\r\nHost: evil.com"));
         assert!(parse_authority("good.test\r\nX: 1", 80).is_err());
 
-        // 3. Oversized response headers (> 16 KiB) rejected cleanly.
         let mut huge = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
         huge.resize(MAX_RESPONSE_HEADER_BYTES + 128, b'A');
         huge.extend_from_slice(b"\r\n\r\n");
@@ -1139,7 +1060,6 @@ mod tests {
         let mut tr = ScriptedTransport::new(&huge);
         assert!(matches!(execute_http(&req, &mut tr), Err(HttpError::HttpResponseHeaderSectionSize(_))));
 
-        // 4. Conflicting duplicate Content-Length rejected (response smuggling).
         let smuggled = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello";
         let mut tr2 = ScriptedTransport::new(smuggled);
         assert_eq!(execute_http(&req, &mut tr2), Err(HttpError::HttpProtocolError));
@@ -1183,8 +1103,6 @@ mod tests {
         assert!(sent.ends_with("\r\n\r\nping"));
     }
 
-    /// Loopback transport wired directly to a real `silica_tls::ServerConn`
-    /// serving an HTTP/1.1 response over encrypted RFC 8446 TLS 1.3!
     struct TlsLoopbackServer {
         server: ServerConn,
         server_to_client: Vec<u8>,
@@ -1266,7 +1184,6 @@ mod tests {
         req.authority = Some(String::from("secure.silica.test"));
         req.path_with_query = Some(String::from("/secret"));
 
-        // 1. Valid HTTPS request with explicit TrustAnchors succeeds end-to-end!
         let ta = TrustAnchors::from_der(&ca_der).unwrap();
         let s_cfg = ServerConfig { cert_chain_der: vec![leaf_der.clone()], ed25519_seed: leaf_seed, alpn: vec![b"http/1.1".to_vec()] };
         let server = ServerConn::new(s_cfg, [0x33; 32], [0x44; 32]).unwrap();
@@ -1277,7 +1194,6 @@ mod tests {
         assert_eq!(resp.body.as_deref(), Some(&b"encrypted-ok-body!"[..]));
         assert!(core::str::from_utf8(&loop_tr.received_http).unwrap().starts_with("GET /secret HTTP/1.1\r\n"));
 
-        // 2. Same HTTPS request with empty TrustAnchors (no `ca=` grant) fails closed!
         let s_cfg2 = ServerConfig { cert_chain_der: vec![leaf_der], ed25519_seed: leaf_seed, alpn: vec![b"http/1.1".to_vec()] };
         let server2 = ServerConn::new(s_cfg2, [0x33; 32], [0x44; 32]).unwrap();
         let mut loop_tr2 = TlsLoopbackServer::new(server2);

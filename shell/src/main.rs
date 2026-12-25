@@ -1,24 +1,3 @@
-//! The shell (component D20): reads a command a line at a time from the
-//! console and runs it. Its commands look at and steer the system through
-//! the service manager and the device manager:
-//!
-//! - `services`: every service, what it does, how often it failed;
-//! - `stop <service>`, `start <service>`, `restart <service>` (ended at once
-//!   and started again, its clients carrying on);
-//! - `devices`: the devices with a running driver, by class;
-//! - `restart-driver <device>`: end a device's driver and start it again;
-//! - `caps <service>` or `caps <device>`: what a running service, or a
-//!   device's driver, holds and what its threads do;
-//! - `log <service>`: what a service printed (the last 32 KiB);
-//! - `trace`: one read of the first partition's block 0, traced through the
-//!   block server, the client and the driver;
-//! - `system`: the system as it is installed, its two slots;
-//! - `install <disk> [erase]`: make another disk an installed disk of this
-//!   system, which boots on its own (`install` alone lists the disks);
-//! - `shutdown`, `reboot`;
-//! - `echo <text>`, `help`.
-//!
-//! Typed pipelines between programs (component D20's other half) come later.
 #![no_std]
 #![no_main]
 
@@ -352,7 +331,6 @@ impl Shell {
                 }
             },
             "services" => {
-                // Part after part, as the service manager gives them.
                 let mut from = 0;
                 let mut first = true;
                 if json {
@@ -415,11 +393,6 @@ impl Shell {
                 }
             }
             "caps" if !arg.is_empty() => {
-                // A device (its address, or its driver's log name,
-                // devmgr/<driver>@<address>) is the device manager's to
-                // describe; any other name is a service's. The report comes
-                // part by part; each part is written out before the next is
-                // asked for.
                 let device = arg.rsplit_once('@').map_or(arg, |(_, a)| a).parse::<PciAddress>().ok();
                 let mut from = 0;
                 loop {
@@ -444,8 +417,6 @@ impl Shell {
                 }
             }
             "log" if !arg.is_empty() => {
-                // Stop at the writer's current position. In particular,
-                // displaying the console's own log writes more of that log.
                 let mut part = 0;
                 let end = loop {
                     match self.log.sources(part) {
@@ -470,7 +441,6 @@ impl Shell {
                 while from < end {
                     match self.log.read(arg, from) {
                         Ok(r) if !r.text.is_empty() => {
-                            // read can start later than requested after eviction.
                             let start = r.next.saturating_sub(r.text.len() as u64);
                             let len = end.saturating_sub(start).min(r.text.len() as u64) as usize;
                             for c in r.text[..r.text.floor_char_boundary(len)].chars() {
@@ -565,9 +535,6 @@ impl Shell {
 }
 
 impl Shell {
-    /// Read block 0 of the first partition with a traced request (its tag's
-    /// bit 62 set), and say where it went: opened through the block server,
-    /// taken, accepted and finished by the disk's driver, seen by this client.
     fn trace(&mut self) -> Result<(), &'static str> {
         let server = Cap(slots::FIRST_GRANT + 4);
         let mut parts = silica_block::partitions::Client::<Channel, Handle>::from(Channel::new(server));
@@ -612,21 +579,14 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         out: String::new(),
     };
     let _ = shell.term.write("Silica. Type help for the commands.\n");
-    // No request loop of the runtime's: it serves from here.
     silica_rt::serving();
     'prompt: loop {
-        // The console restarted under a call (`peer_gone`): its endpoint is
-        // the service manager's, so calling again reaches the new one, and
-        // the prompt is shown again on its fresh screen.
         match shell.term.write("silica> ") {
             Ok(_) | Err(CallError::Transport(TransportError::PeerGone)) => {}
             Err(_) => return 1,
         }
         let line = match shell.term.read_line() {
             Ok(r) if !r.busy => String::from(r.line),
-            // The console keeps one waiting read a holder and answers
-            // them in turn, so busy means it had no place to keep this
-            // one: said, and the shell ends to be started again.
             Ok(_) => {
                 silica_rt::println!("shell: the console could not keep a read waiting");
                 return 1;

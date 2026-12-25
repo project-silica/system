@@ -1,31 +1,12 @@
-//! The network stack's settings, as the owner provisions them for a machine
-//! (the boot archive's `net.config`) or a test image's command line gives
-//! them (`netd.<key>=<value>`): words `<key>=<value>`, separated by spaces
-//! or line ends, `#` to the end of a line a comment.
-//!
-//! - `address=<address>/<prefix>`: the interface's address, held for ever
-//!   (no DHCP), with `router=<address>` and `dns=<address>,...` (at most
-//!   three) if the network has them;
-//! - `ntp=<address>[:<port>]`: the time server to ask, in place of those a
-//!   lease names.
-//!
-//! A word that is none of these, a key given twice, or a value that does not
-//! parse is an error naming it: the stack stops rather than guess (a
-//! mistyped address is never silently DHCP).
-
 use crate::Ipv4;
 use crate::dhcp_client::Lease;
 
-/// What the settings say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Settings {
-    /// The address to hold, as a lease that never ends; `None`: DHCP.
     pub lease: Option<Lease>,
-    /// The time server; `None`: those the lease names.
     pub ntp: Option<(Ipv4, u16)>,
 }
 
-/// Read `text` (see the module).
 pub fn parse(text: &str) -> Result<Settings, &'static str> {
     let (mut address, mut router, mut dns, mut ntp) = (None, None, None, None);
     for word in text.lines().flat_map(|l| l.split('#').next().unwrap_or("").split_ascii_whitespace()) {
@@ -93,8 +74,6 @@ mod tests {
         s.parse().unwrap()
     }
 
-    /// A server's file: an address held for ever, its router, two name
-    /// servers and a time server, laid out as a person writes it.
     #[test]
     fn a_provisioned_file_gives_a_lease_that_never_ends() {
         let s = parse(
@@ -109,7 +88,6 @@ mod tests {
         assert_eq!(parse("ntp=192.0.2.123").unwrap().ntp, Some((ip("192.0.2.123"), 123)));
     }
 
-    /// Nothing, or comments alone: DHCP and the lease's time servers.
     #[test]
     fn an_empty_file_is_dhcp() {
         for t in ["", "\n\n", "# nothing here\n   # nor here"] {
@@ -117,7 +95,6 @@ mod tests {
         }
     }
 
-    /// A mistake is said, never taken for DHCP or for another server.
     #[test]
     fn a_mistake_is_an_error_not_a_guess() {
         for (t, why) in [

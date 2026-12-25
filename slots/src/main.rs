@@ -1,33 +1,3 @@
-//! The slots service (M5-05): `silica.system.Slots`, the system as it is
-//! installed on a disk (`silica_formats::slots`).
-//!
-//! The loader says which slot it booted, whether on trial, and from which
-//! disk (the boot archive's `boot.slot`, by the disk's GPT GUID), and the
-//! keys it boots by (`boot.keys`). This service finds that disk among the
-//! block devices the device manager has drivers for (two disks that carry
-//! its GUID are none: nothing is written), and reads the disk's partition
-//! table itself, as the loader does: the boot state and the two slots.
-//!
-//! - **A trial's end.** When the system comes up (init's `silica_rt::UP`:
-//!   every service started at boot that provides a protocol served), a slot
-//!   booted on trial becomes the active one: written over the older copy
-//!   of the state, and flushed. Nothing else ends a trial but the loader
-//!   giving up on it, boots later; no clock is read.
-//! - **An update** is written into the slot that does not run (`begin`,
-//!   `write`, in order), then read back from the disk and checked as the
-//!   loader will check it (`commit`): its boot signature by the loader's
-//!   keys, of what the slot holds byte for byte, at an epoch no lower than
-//!   the running system's. Only then is it put on trial. The running slot is
-//!   never written, and neither is the slot before a running trial.
-//! - **Installing** another disk copies this disk's firmware partition (the
-//!   loader) and the running slot to it as they are, writes a boot state
-//!   that boots that slot and a data partition with nothing on it (the
-//!   machine's volume is made there at the disk's first boot), then the
-//!   partition table last: an install that is cut leaves a disk with no
-//!   table, never one whose table names what was not written.
-//!
-//! Grants: 0 its endpoint, 1 the device manager (block), 2 `boot.slot`,
-//! 3 `boot.keys`.
 #![no_std]
 #![no_main]
 
@@ -57,33 +27,19 @@ const BOOTED: u64 = grants::FIRST_GRANT + 2;
 const KEYS: u64 = grants::FIRST_GRANT + 3;
 
 const SECOND: u64 = 1_000_000_000;
-/// How long the disk has for one request: a device that takes longer has
-/// failed (the hardware's time, not the machine's).
 const REQUEST_NS: u64 = 30 * SECOND;
-/// The memory blocks move through: 1 MiB.
 const BITS: u8 = 20;
 const MOVE: u64 = 1 << BITS;
-/// What passes through the program's own memory at a time on its way into
-/// or out of that block (hashed, or copied from a peer's frame): the
-/// service runs in 4 MiB, a quarter of what a block needs.
 const PIECE: u64 = 64 << 10;
-/// The bit of the events notification the device manager signals when a
-/// block device gains or loses its driver (below the need bits'
-/// `silica_rt::UP` and `silica_rt::END`).
 const CHANGED: u64 = 1 << 16;
-/// A disk is written by `install` without `erase` only when its first
-/// bytes, this many, are zeros.
 const LOOKED_AT: u64 = 64 << 10;
-/// Updates are written in pieces of whole pages.
 const PAGE: u64 = 4096;
 
-/// A disk, whole, with the service's memory registered as memory 0.
 struct Io {
     disk: Disk,
     id: u32,
     block: u64,
     blocks: u64,
-    /// The most blocks one request moves.
     most: u64,
     tag: u64,
 }
@@ -103,8 +59,6 @@ impl Io {
         Some(Io { disk, id, block, blocks, most, tag: 0 })
     }
 
-    /// `n` blocks at `lba`, to (`Op::Read`) or from (`Op::Write`) the
-    /// memory's start; `n` blocks fit it.
     fn go(&mut self, op: Op, lba: u64, n: u64) -> Result<(), Error> {
         if n * self.block > MOVE || lba.checked_add(n).is_none_or(|end| end > self.blocks) {
             return Err(Error::Io);
@@ -135,17 +89,14 @@ impl Io {
     }
 }
 
-/// The disk the system booted from, as its table says.
 struct Installed {
     io: Io,
     esp: (u64, u64),
     state: (u64, u64),
     slots: [(u64, u64); 2],
-    /// The epoch of the running slot's signature.
     epoch: u64,
 }
 
-/// An update being written.
 struct Update {
     bytes: u64,
     written: u64,
@@ -157,16 +108,11 @@ struct Slots {
     buf: Memory,
     disk: Option<Installed>,
     update: Option<Update>,
-    /// The system came up (`silica_rt::UP`), and whether what follows from
-    /// it was done.
     up: bool,
     settled: bool,
-    /// The slots `status` answers with.
     page: Vec<proto::Slot>,
 }
 
-/// A file of the boot archive the service was given (`files=`): its bytes,
-/// as many as `len`, or none.
 fn file(slot: u64, len: usize) -> Option<Vec<u8>> {
     let info = sys::inspect_slot(grants::SPACE, slot).ok().flatten().filter(|s| s.ty == ObjectType::Frame)?;
     let lent = Lent::map(Cap(slot), info.bits, Rights::READ).ok()?;
@@ -175,7 +121,6 @@ fn file(slot: u64, len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The block devices that have a driver.
 fn disks() -> Vec<u32> {
     let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));
     let (mut out, mut from) = (Vec::new(), 0);
@@ -189,7 +134,6 @@ fn disks() -> Vec<u32> {
     out
 }
 
-/// A random GUID (version 4).
 fn guid() -> [u8; 16] {
     let mut g = [0u8; 16];
     silica_rt::random::fill(&mut g);
@@ -214,9 +158,6 @@ impl Slots {
         }
     }
 
-    /// The disk the system booted from, taken out to be used and put back
-    /// (`self.disk`): found the first time, `not_installed` when the machine
-    /// did not boot from an installed disk or it is not here.
     fn take_disk(&mut self) -> Result<Installed, Error> {
         match self.disk.take() {
             Some(d) => Ok(d),
@@ -278,7 +219,6 @@ impl Slots {
         Ok(disk)
     }
 
-    /// The layout in slot `slot`'s header, if it holds one.
     fn layout(&self, d: &mut Installed, slot: u8) -> Result<Option<Layout>, Error> {
         d.io.read(d.slots[slot as usize].0, 1)?;
         let mut h = [0u8; slots::HEADER];
@@ -286,7 +226,6 @@ impl Slots {
         Ok(Layout::parse(&h))
     }
 
-    /// What slot `slot`'s signature states, when it is by the keys.
     fn statement(&self, d: &mut Installed, slot: u8, l: &Layout) -> Result<bootsig::Statement, Error> {
         let keys = self.keys.as_ref().ok_or(Error::Unsigned)?;
         let (at, n) = l.signature;
@@ -302,7 +241,6 @@ impl Slots {
         self.statement(d, slot, &l).ok().map(|s| s.epoch)
     }
 
-    /// The state, and the copy a change is written over.
     fn state(&self, d: &mut Installed) -> Result<(State, usize), Error> {
         let mut copies = [None; 2];
         for (i, at) in slots::COPIES.iter().enumerate() {
@@ -315,7 +253,6 @@ impl Slots {
         Ok((s.unwrap_or(State::FIRST), copy))
     }
 
-    /// Write `s` over copy `copy` of the state, durably.
     fn write_state(&self, d: &mut Installed, copy: usize, s: State) -> Result<(), Error> {
         let at = slots::COPIES[copy];
         let lba = d.state.0 + at / d.io.block;
@@ -325,8 +262,6 @@ impl Slots {
         d.io.flush()
     }
 
-    /// The state, when the slot that does not run may be written: the
-    /// running slot is the active one and not on trial.
     fn writable(&mut self) -> Result<(State, usize), Error> {
         let running = self.booted.ok_or(Error::NotInstalled)?.slot;
         let mut d = self.take_disk()?;
@@ -339,7 +274,6 @@ impl Slots {
         Ok((s, copy))
     }
 
-    /// With the system up: a slot booted on trial is the system from now on.
     fn settle(&mut self) {
         if !self.up || self.settled {
             return;
@@ -348,8 +282,6 @@ impl Slots {
             self.settled = true;
             return;
         };
-        // The disk is found now if it was not before: a disk it cannot be
-        // found on is said once it is here, when a driver comes.
         let Some(mut d) = self.take_disk().ok() else { return };
         if !booted.trial {
             self.disk = Some(d);
@@ -380,8 +312,6 @@ impl Slots {
         self.settled = true;
     }
 
-    /// Verify slot `slot`'s signature, epoch (at least the running slot's),
-    /// and the hashes of its kernel, archive and command line.
     fn verify_slot(&self, d: &mut Installed, slot: u8, l: &Layout) -> Result<u64, Error> {
         let size = (d.slots[slot as usize].1 - d.slots[slot as usize].0 + 1) * d.io.block;
         if l.total > size || l.cmdline.0 + l.cmdline.1 > size {
@@ -401,7 +331,6 @@ impl Slots {
         Ok(st.epoch)
     }
 
-    /// Hash `n` bytes of `d` from block `first`.
     fn hash(&self, d: &mut Installed, first: u64, n: u64) -> Result<[u8; 32], Error> {
         let mut h = Blake2s::new();
         let mut piece = vec![0u8; PIECE as usize];
@@ -421,7 +350,6 @@ impl Slots {
         Ok(h.finish())
     }
 
-    /// Copy `n` blocks from `from` on the boot disk to `to` on `target`.
     fn copy(&self, d: &mut Installed, from: u64, target: &mut Io, to: u64, n: u64) -> Result<(), Error> {
         let step = MOVE / d.io.block;
         let mut done = 0;
@@ -458,7 +386,6 @@ impl Slots {
             return Err(Error::TooSmall);
         }
         println!("slots: installing this system on disk {disk:#x}");
-        // Whatever table it had goes first: a cut install leaves no table.
         self.zero(MOVE);
         t.write(0, (gpt::table_blocks(b as usize) + 2).min(t.blocks))?;
         let backup = gpt::table_blocks(b as usize) + 1;
@@ -466,8 +393,6 @@ impl Slots {
         t.flush()?;
         self.copy(d, d.esp.0, &mut t, plan.esp.0, size(d.esp))?;
         self.copy(d, d.slots[running as usize].0, &mut t, plan.slots[0].0, layout.total.div_ceil(b))?;
-        // An empty second slot, a state that boots the first, a data
-        // partition that never held a volume.
         self.zero(MOVE);
         t.write(plan.slots[1].0, 1)?;
         t.write(plan.state.0, size(plan.state).min(MOVE / b))?;
@@ -476,7 +401,6 @@ impl Slots {
         self.put(slots::COPIES[0] % b, &State::FIRST.encode());
         t.write(plan.state.0 + slots::COPIES[0] / b, 1)?;
         t.flush()?;
-        // The table last.
         let part = |kind: [u8; 16], (first, last): (u64, u64), name| gpt::Part { kind, id: guid(), first, last, name };
         let parts = [
             part(gpt::ESP, plan.esp, "EFI System"),
@@ -540,8 +464,6 @@ impl proto::Server<Handle> for Slots {
         } else if bytes < PAGE {
             Err(Error::Invalid)
         } else {
-            // An update of it on trial is taken off first; then its header
-            // goes, so that it holds no system until it is committed.
             let off = State { generation: s.generation.wrapping_add(1), active: s.active, trial: None, tries: 0 };
             (if s.trial == Some(other) { self.write_state(&mut d, copy, off) } else { Ok(()) })
                 .and_then(|()| {
@@ -668,8 +590,6 @@ impl Events for Slots {
         proto::dispatch_scoped(self, Caller(scope::of(badge)), request, caps, reply, reply_caps)
     }
 
-    /// The system came up, or a disk gained or lost its driver (the disk
-    /// booted from may be here now: `CHANGED`).
     fn signals(&mut self, signals: u64) {
         if signals & silica_rt::UP != 0 {
             self.up = true;
@@ -690,8 +610,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         Some(b) => println!("slots: the loader booted slot {}{}", b.slot, if b.trial { ", on trial" } else { "" }),
         None => println!("slots: the system was not booted from an installed disk"),
     }
-    // Told when a disk gains or loses its driver, on the events
-    // notification, so the disk booted from is found when it comes.
     if let Some(slot) = free_slot() {
         if sys::cap_derive(grants::SPACE, slot, grants::EVENTS, Rights::WRITE, CHANGED).is_ok() {
             let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));

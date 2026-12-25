@@ -1,13 +1,5 @@
-//! Typed international keyboard layout tables (`#![no_std]`, zero `unsafe`).
-//!
-//! Translates USB HID Usage Page 7 codes with `Shift`, `AltGr` (Right Alt), and
-//! `CapsLock` modifiers across US QWERTY, UK ISO, German QWERTZ, French AZERTY,
-//! Spanish QWERTY, Japanese JIS, and Arabic 101 layouts.
-
 use crate::keys::*;
 
-/// Supported international keyboard layouts selectable from Settings and propagated
-/// to the compositor via `Compositor::set_keyboard_layout`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum KeymapId {
     #[default]
@@ -23,17 +15,14 @@ pub enum KeymapId {
 impl KeymapId {
     pub const ALL: [Self; 7] = [Self::Us, Self::Uk, Self::De, Self::Fr, Self::Es, Self::Jp, Self::Ar];
 
-    /// The layout with wire value `index` (its place in [`Self::ALL`]; US when unknown).
     pub const fn from_index(index: u8) -> Self {
         if (index as usize) < Self::ALL.len() { Self::ALL[index as usize] } else { Self::Us }
     }
 
-    /// Place in [`Self::ALL`], the value published in `SurfaceState::keymap`.
     pub const fn index(self) -> u8 {
         self as u8
     }
 
-    /// Parse a canonical layout identifier (falls back to `KeymapId::Us`).
     pub fn from_id(id: &str) -> Self {
         match id {
             "uk" | "gb" => Self::Uk,
@@ -46,7 +35,6 @@ impl KeymapId {
         }
     }
 
-    /// Canonical wire/preference identifier.
     #[inline]
     pub const fn id(self) -> &'static str {
         match self {
@@ -60,7 +48,6 @@ impl KeymapId {
         }
     }
 
-    /// Plain-language user-facing layout label.
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
@@ -74,9 +61,7 @@ impl KeymapId {
         }
     }
 
-    /// Translate USB HID Page 7 `usage` with `shift`, `altgr`, and `caps_lock` into a Unicode scalar.
     pub const fn translate(self, usage: u16, shift: bool, altgr: bool, caps_lock: bool) -> Option<char> {
-        // Space and keypad digits/operators are layout-independent.
         match usage {
             KEY_SPACE => return Some(' '),
             0x54 => return Some('/'),
@@ -129,7 +114,7 @@ const fn translate_uk(usage: u16, shift: bool, altgr: bool, upper: bool) -> Opti
         KEY_APOSTROPHE => Some(if shift { '@' } else { '\'' }),
         KEY_BACKSLASH => Some(if shift { '~' } else { '#' }),
         KEY_GRAVE => Some(if shift { '¬' } else { '`' }),
-        0x64 => Some(if shift { '|' } else { '\\' }), // ISO Non-US backslash
+        0x64 => Some(if shift { '|' } else { '\\' }),
         _ => translate_us(usage, shift, upper),
     }
 }

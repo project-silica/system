@@ -1,7 +1,3 @@
-/* The differential oracle (tests/differential.rs): one program built for
-   the host by clang and run there, and for wasm32 and run by the
-   interpreter; every export must give the same bits on both. It works
-   the integer, float, memory and control instructions compilers emit. */
 typedef unsigned long long u64; typedef long long i64; typedef unsigned u32; typedef int i32;
 static u64 mix(u64 h, u64 v) { h ^= v; h *= 0x100000001b3ULL; return h ^ (h >> 29); }
 __attribute__((export_name("fib"))) i32 fib(i32 n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }

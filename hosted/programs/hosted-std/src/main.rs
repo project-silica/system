@@ -1,13 +1,3 @@
-//! A Rust program that uses `std` alone, as it would anywhere: files, a
-//! directory listing, threads, locks, channels, thread-local data, sleeping,
-//! the clock, the environment and TCP. Run by `hostedcheck` with the
-//! directory it works in (`work`, the working directory), one it may only
-//! read (`ro`), and the network stack to listen on one port (`tcp`); it
-//! serves one connection there (the test's host connects, sends a line and
-//! reads it back in capitals). Once it has said so (the file `ready`), the
-//! parent takes `work` away, and every later use of it is an error the
-//! program sees.
-
 mod arch;
 
 use std::cell::Cell;
@@ -49,9 +39,6 @@ thread_local! {
     static MINE: Cell<u64> = const { Cell::new(0) };
 }
 
-/// A thread waits for a pipe and many sockets, and another writes a byte into
-/// the pipe at some moment around the start of each wait, also while the
-/// sockets are being looked at. Whether every wait ended by the byte.
 fn polls_meet_writers(listener: &TcpListener) -> bool {
     const ROUNDS: usize = 5_000;
     let pair = || {
@@ -72,7 +59,6 @@ fn polls_meet_writers(listener: &TcpListener) -> bool {
             (0..ROUNDS).all(|round| {
                 let mut fds = [listener.as_raw_fd(); 64].map(|fd| arch::PollFd { fd, events: arch::POLLIN, revents: 0 });
                 fds[0].fd = hears.as_raw_fd();
-                // At its end it looks again, and then finds the byte too.
                 let began = Instant::now();
                 let woken = arch::posix_poll(&mut fds, 2000) == 1 && began.elapsed() < Duration::from_secs(1);
                 if !woken {
@@ -86,23 +72,18 @@ fn polls_meet_writers(listener: &TcpListener) -> bool {
             })
         })
     };
-    // One pair at a time, as any other that waits hides what this looks for,
-    // and each new thread on the next processor.
     (0..4).all(|_| pair())
 }
 
 fn run_phase3_net_mode() {
     println!("hosted-net: started");
-    // 1. Attack: `net:loopback-listen` refuses LAN / wildcard binds.
     check("loopback-listen refuses wildcard IPv4 bind", kind(TcpListener::bind("0.0.0.0:9999")) == Some(ErrorKind::PermissionDenied));
     check("loopback-listen refuses wildcard IPv6 bind", kind(TcpListener::bind("[::]:9999")) == Some(ErrorKind::PermissionDenied));
 
-    // 2. Empty poll() sleeps cleanly without spinning.
     let t0 = Instant::now();
     check("poll(&[], 30ms) returns 0", arch::posix_poll(&mut [], 30) == 0);
     check("poll(&[], 30ms) slept >= 25ms", t0.elapsed() >= Duration::from_millis(25));
 
-    // 3. Per-fd simultaneous dual-stack TCP listeners (IPv4 127.0.0.1 + IPv6 [::1]).
     let l4 = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
     let l6 = TcpListener::bind("[::1]:0").expect("bind [::1]:0");
     let a4 = l4.local_addr().expect("l4 local_addr");
@@ -110,16 +91,13 @@ fn run_phase3_net_mode() {
     check("per-fd IPv4 & IPv6 listeners get distinct non-zero ports", a4.port() != 0 && a6.port() != 0);
     check("IPv6 listener set_only_v6 round-trips", l6.set_only_v6(true).is_ok() && l6.only_v6().ok() == Some(true));
 
-    // 4. Listening fd poll(POLLIN, 30ms) sleeps cleanly when idle and wakes on connect.
     let t1 = Instant::now();
     let mut lpfd = [arch::PollFd { fd: l4.as_raw_fd(), events: arch::POLLIN, revents: 0 }];
     check("idle listening poll returns 0", arch::posix_poll(&mut lpfd, 30) == 0);
     check("idle listening poll slept >= 25ms", t1.elapsed() >= Duration::from_millis(25));
 
-    // What is written while another thread begins to wait for it wakes that.
     check("poll hears every byte written to a pipe", polls_meet_writers(&l4));
 
-    // 5. IPv4 & IPv6 TCP connect + poll(POLLIN) accept + getsockname/getpeername + setsockopt/getsockopt.
     for (listener, addr, tag) in [(&l4, a4, b"v4-ok" as &[u8]), (&l6, a6, b"v6-ok" as &[u8])] {
         let mut client = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect_timeout");
         let mut pfd = [arch::PollFd { fd: listener.as_raw_fd(), events: arch::POLLIN, revents: 0 }];
@@ -147,14 +125,12 @@ fn run_phase3_net_mode() {
     drop(l4);
     drop(l6);
 
-    // 6. Connect to closed loopback port fails cleanly with ConnectionRefused.
     let closed_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
     check(
         "connect_timeout to closed loopback port returns ConnectionRefused",
         kind(TcpStream::connect_timeout(&closed_addr, Duration::from_secs(2))) == Some(ErrorKind::ConnectionRefused),
     );
 
-    // 7. Dual-stack std::net::UdpSocket (IPv4 127.0.0.1 & IPv6 [::1]) + peek_from + connect/send/recv.
     for bind_str in ["127.0.0.1:0", "[::1]:0"] {
         let u1 = UdpSocket::bind(bind_str).expect("udp bind 1");
         let u2 = UdpSocket::bind(bind_str).expect("udp bind 2");
@@ -188,13 +164,11 @@ fn run_phase3_net_mode() {
         check("a read with nothing there returns at once", kind(u1.recv(&mut cbuf)) == Some(ErrorKind::WouldBlock));
     }
 
-    // 8. Dual-stack DNS ToSocketAddrs for "localhost:8080" returns both 127.0.0.1 and ::1.
     let resolved: Vec<SocketAddr> = "localhost:8080".to_socket_addrs().expect("resolve localhost").collect();
     let has_v4 = resolved.iter().any(|a| a.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST) && a.port() == 8080);
     let has_v6 = resolved.iter().any(|a| a.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST) && a.port() == 8080);
     check("ToSocketAddrs(localhost:8080) returns both IPv4 and IPv6", has_v4 && has_v6);
 
-    // Signal hostedcheck to revoke `work` and exit cleanly.
     fs::write("ready", "").unwrap();
     let err = loop {
         match fs::metadata("given.txt") {
@@ -206,7 +180,6 @@ fn run_phase3_net_mode() {
     println!("hosted-net: all passed");
 }
 
-/// What a thread leaves behind: counted when its thread-local data goes.
 static LEFT: AtomicUsize = AtomicUsize::new(0);
 
 struct Leaves;
@@ -226,8 +199,6 @@ fn environment_and_seed() {
     check("a variable it sets is in its environment", std::env::vars().any(|(k, v)| k == "HOSTED_STD" && v == "set here"));
     arch::set_var("HOSTED_STD", None);
     check("a variable it removes is gone", std::env::var("HOSTED_STD").is_err());
-    // A thread draws its seed once: one thread's hashers differ even when
-    // the seed is a constant, two threads' first ones only when it is not.
     let first = || thread::spawn(|| RandomState::new().hash_one("seed")).join().unwrap();
     check("two threads' hash maps are seeded differently", first() != first());
 }
@@ -341,9 +312,6 @@ fn threads_meet_and_end() {
     );
 }
 
-/// A thread's memory is the program's again once it has ended, and a thread
-/// there is no memory for is refused: whoever started it would wait for
-/// ever for what it was to do.
 fn threads_and_memory() {
     let round = |n| (0..n).for_each(|_| thread::spawn(|| ()).join().unwrap());
     round(50);
@@ -375,9 +343,6 @@ fn threads_and_memory() {
     check("and it can start others then", thread::Builder::new().spawn(|| 7).is_ok_and(|t| t.join().is_ok_and(|v| v == 7)));
 }
 
-/// A thread gets the stack it asks for, whatever the size. 2 MiB, the size the
-/// C library's thread attributes start out with, was taken for "no size asked"
-/// and given the 512 KiB of a thread that names none.
 fn asked_for_stack() {
     fn down(n: usize) -> usize {
         let mut frame = [0u8; 16 << 10];
@@ -385,7 +350,6 @@ fn asked_for_stack() {
         let frame = std::hint::black_box(&mut frame);
         if n == 0 { frame[0] as usize } else { down(n - 1) + frame[n % frame.len()] as usize }
     }
-    // 96 frames of 16 KiB: 1.5 MiB of the 2 MiB.
     let t = thread::Builder::new().stack_size(2 << 20).spawn(|| down(96));
     check("a thread that asks for 2 MiB of stack has it", t.is_ok_and(|t| t.join().is_ok()));
 }
@@ -417,7 +381,6 @@ fn main() {
     let _raw_cap: RawCap = 0;
     check("std::os::silica::ffi::OsStrExt round-trips bytes", os_bytes.as_bytes() == b"silica-native");
 
-    // Files.
     check("it reads a file it was given", fs::read_to_string("given.txt").ok().as_deref() == Some("given by the parent\n"));
     fs::write("out.txt", "written by std").unwrap();
     check("it writes a file and reads it back", fs::read("out.txt").unwrap() == b"written by std");
@@ -492,7 +455,6 @@ fn main() {
     files_moved_and_cut();
     files_locked();
 
-    // Nothing beyond what it was given.
     check("no path leads above its directory", kind(fs::read("../given.txt")) == Some(ErrorKind::PermissionDenied));
     check("no path leads above it through a directory in it", kind(fs::read("a/../../given.txt")) == Some(ErrorKind::PermissionDenied));
     check("no absolute path escapes its grant", kind(fs::read("/work/../ro/readme.txt")) == Some(ErrorKind::PermissionDenied));
@@ -502,7 +464,6 @@ fn main() {
     check("it cannot write the directory it may only read", kind(fs::write("/ro/new.txt", "no")) == Some(ErrorKind::PermissionDenied));
     check("an absolute path to its own directory", fs::read_to_string("/work/given.txt").ok().as_deref() == Some("given by the parent\n"));
 
-    // Threads.
     let total = Arc::new(Mutex::new(0u64));
     let workers: Vec<_> = (0..4)
         .map(|n| {
@@ -562,13 +523,9 @@ fn main() {
     threads_and_memory();
     asked_for_stack();
 
-    // Phase 2: Real Frame-backed VMA, W^X enforcement, JIT RW->RX, PROT_NONE,
-    // MAP_FIXED, partial munmap, MADV_DONTNEED, VA recycling, stack guard reclamation,
-    // multi-CPU SchedContext pool, and live CapNotice revocation.
     {
         let shf = fs::OpenOptions::new().read(true).write(true).open("out.txt").unwrap();
         arch::run_vma_jit_and_native_checks(check, shf.as_raw_fd());
-        // Thread stack guard & reclamation churn (16 threads spawn+join with PROT_NONE guards).
         for i in 0..16u32 {
             let h = thread::spawn(move || i * 3 + 1);
             check("thread stack churn join succeeds", h.join().unwrap() == i * 3 + 1);
@@ -577,8 +534,6 @@ fn main() {
     arch::run_fault_checks(check);
     arch::run_child_checks(check);
 
-    // TCP, as far as its capability goes: one port to listen on, which is
-    // its owner's choice, and no connecting out.
     if std::env::var("tcp").is_ok() {
         check(
             "a port its capability does not carry is refused",
@@ -614,12 +569,10 @@ fn main() {
         check("it serves a connection: read a line, wrote it back", line.as_deref() == Some("hello from the host\n"));
     }
 
-    // Locked by this program until it ends, which its parent looks for.
     let locked = fs::OpenOptions::new().write(true).open("given.txt").unwrap();
     locked.lock().unwrap();
     std::mem::forget(locked);
 
-    // The parent takes its directory away.
     fs::write("ready", "").unwrap();
     println!("hosted-std: waiting for its directory to be taken away");
     let err = loop {

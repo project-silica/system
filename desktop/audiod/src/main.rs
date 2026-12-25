@@ -1,16 +1,3 @@
-//! Capability-scoped PCM audio mixer service (`audiod`, `silica.audio.Mixer`).
-//!
-//! Discovers `Class::Audio` playback outputs and capture inputs via
-//! `silica.device.Manager`, owns single hardware playback & capture rings
-//! (`SharedMemory`) on the active `silica.audio.Device` (`hda` / `virtio-sound`),
-//! maps client-lent PCM rings via `mem::Lent` (Move #3: revoking a client frame
-//! never faults `audiod`), resamples & remixes arbitrary client rates/channels/
-//! formats, wakes hardware DMA immediately on `SIG_CLIENT_DATA` after idle
-//! silence (0 idle wakeups when silent), and tears down all playback & capture
-//! streams of a revoked delegated grant within one hardware period via kernel
-//! `CapNotice` (`SIG_GRANT_REVOKED`).
-//!
-//! Grants: 0 its `silica.audio.Mixer` endpoint, 1 `silica.device.Manager:audio+list`.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -42,11 +29,9 @@ use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// Grants: 0 its service endpoint, 1 the device manager (`audio+list`).
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 1);
 
-/// Notification bitmasks on `slots::EVENTS` (below `UP = 1 << 30`, `END = 1 << 31`).
 const SIG_DEVMGR_RESTART: u64 = 1 << 0;
 const SIG_DEVICES_CHANGED: u64 = 1 << 16;
 const SIG_DEVICE_GONE: u64 = 1 << 17;
@@ -56,7 +41,6 @@ const SIG_CLIENT_DATA: u64 = 1 << 20;
 const SIG_GRANT_REVOKED: u64 = 1 << 21;
 const SIG_CAPTURE_DEVICE_GONE: u64 = 1 << 22;
 
-/// Maximum accepted hardware period length in frames.
 const MAX_HW_PERIOD_FRAMES: u32 = 4096;
 
 const _: () = {
@@ -65,7 +49,6 @@ const _: () = {
     assert!(mixer::scope::CONTROL == scope::MIXER_CONTROL);
 };
 
-/// Derive a capability from `cap` with `rights` and `badge` in a free slot.
 fn lend(cap: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     let slot = free_slot()?;
     if sys::cap_derive(slots::SPACE, slot, cap, rights, badge).is_err() {
@@ -75,8 +58,6 @@ fn lend(cap: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
-/// Register a kernel `CapNotice` on `watched` signalling `sig` on `slots::EVENTS`
-/// the instant `watched` is revoked or its last peer disappears.
 fn watch_gone(watched: Cap, sig: u64) -> Option<Handle> {
     let slot = free_slot()?;
     let notice = Handle::new(Cap(slot));
@@ -86,7 +67,6 @@ fn watch_gone(watched: Cap, sig: u64) -> Option<Handle> {
     Some(notice)
 }
 
-/// Active hardware audio output connection and its single playback ring.
 struct HwOutput {
     id: u32,
     name: String,
@@ -102,7 +82,6 @@ struct HwOutput {
     last_hw_underruns: u64,
 }
 
-/// Active hardware audio capture input connection and its single capture ring.
 struct HwInput {
     id: u32,
     name: String,
@@ -117,7 +96,6 @@ struct HwInput {
     read_pos: u32,
 }
 
-/// Active delegated mixer grant watched via kernel `CapNotice`.
 struct DelegationWatch {
     id: u32,
     watch: Handle,
@@ -130,7 +108,6 @@ impl DelegationWatch {
     }
 }
 
-/// Client-lent playback or capture stream ring mapping and wakeup notification.
 struct ClientStream {
     id: u32,
     is_capture: bool,
@@ -143,20 +120,16 @@ struct ClientStream {
     channels: u32,
     format: SampleFormat,
     frame_bytes: usize,
-    /// Playback: consumer read cursor. Capture: producer write cursor.
     cursor: u32,
     resampler: StreamResampler,
 }
 
 impl ClientStream {
-    /// Whether the client's lent `Frame` capability is still live in our CapSpace.
     fn is_alive(&self) -> bool {
         matches!(sys::inspect_slot(slots::SPACE, self.ring.cap().0), Ok(Some(s)) if s.ty == ObjectType::Frame)
     }
 }
 
-/// Reusable scratch buffers sized to the active hardware period geometry
-/// (zero per-period heap allocations on the audio mixing/capture paths).
 struct MixScratch {
     client_raw: Vec<u8>,
     client_decoded: Vec<i16>,
@@ -190,7 +163,6 @@ impl MixScratch {
 
     fn ensure_playback_geometry(&mut self, period_frames: u32, channels: u32, hw_fb: usize) {
         let samples = period_frames as usize * channels as usize;
-        // Up to 4x period for 192 kHz -> 48 kHz downsampling, 8 channels, 4 bytes/sample.
         let max_in_frames = (period_frames as usize).saturating_mul(5).max(512);
         let client_bytes = max_in_frames * MAX_CHANNELS * 4;
         let client_samples = max_in_frames * MAX_CHANNELS;
@@ -241,7 +213,6 @@ impl MixScratch {
     }
 }
 
-/// Runtime state of the `audiod` service.
 struct AudioService {
     devices: manager::Client<Channel, Handle>,
     core: MixerCore,
@@ -252,11 +223,8 @@ struct AudioService {
     device_watchers: Vec<Handle>,
     requested_period_frames: u32,
     scratch: MixScratch,
-    /// True after a `gone` death notice until the restarted driver reopens.
     pending_recovery: bool,
-    /// Full kernel badge of the IPC caller currently being dispatched.
     caller_badge: u64,
-    /// Decoded protocol scope bits (`scope::of(caller_badge)`) of current caller.
     caller_scopes: u64,
 }
 
@@ -278,15 +246,12 @@ impl AudioService {
         }
     }
 
-    /// Register `devmgr.watch(Class::Audio, ...)` on `slots::EVENTS`.
     fn register_watch(&mut self) {
         if let Some(changed) = lend(slots::EVENTS, Rights::WRITE, SIG_DEVICES_CHANGED) {
             let _ = self.devices.watch(manager::Class::Audio, changed);
         }
     }
 
-    /// Reap any delegated grant whose `watch` notification was revoked (O(1) live
-    /// `CapRevoke`), plus any client stream whose lent `Frame` was revoked.
     fn reap_revoked(&mut self) {
         let mut revoked_ids = Vec::new();
         let mut d_idx = 0;
@@ -328,8 +293,6 @@ impl AudioService {
         }
     }
 
-    /// Query `devmgr` for all running `Class::Audio` devices and update playback
-    /// outputs and capture inputs in `MixerCore`.
     fn refresh_devices(&mut self) {
         let mut raw: Vec<(u32, String)> = Vec::new();
         let mut from = 0u32;
@@ -390,7 +353,6 @@ impl AudioService {
             if handled_out && handled_in {
                 continue;
             }
-            // Probe newly seen device capabilities via a short-lived open without `gone`.
             if let Ok(opened) = self.devices.open(id, None) {
                 let mut dev = audio_dev::Client::<Channel, Handle>::from(Channel::owned_within(opened.driver, DRIVER_CALL_LIMIT));
                 if let Ok(rep) = dev.info() {
@@ -422,8 +384,6 @@ impl AudioService {
         self.core.set_inputs(in_slots);
     }
 
-    /// Open a hardware `silica.audio.Device` for playback, allocate its single
-    /// playback ring, and attach the playback stream.
     fn open_hw_device(&mut self, id: u32, fallback_name: &str) -> Result<HwOutput, ()> {
         let gone = lend(slots::EVENTS, Rights::WRITE, SIG_DEVICE_GONE).ok_or(())?;
         let opened = self.devices.open(id, Some(gone)).map_err(|_| ())?;
@@ -488,8 +448,6 @@ impl AudioService {
         })
     }
 
-    /// Open a hardware `silica.audio.Device` for capture, allocate its single
-    /// capture ring, and attach the capture stream.
     fn open_hw_capture_device(&mut self, id: u32, fallback_name: &str) -> Result<HwInput, ()> {
         let gone = lend(slots::EVENTS, Rights::WRITE, SIG_CAPTURE_DEVICE_GONE).ok_or(())?;
         let opened = self.devices.open(id, Some(gone)).map_err(|_| ())?;
@@ -548,8 +506,6 @@ impl AudioService {
         })
     }
 
-    /// Attach to the selected (or first available) hardware playback output and
-    /// capture input.
     fn refresh_and_attach_devices(&mut self) {
         self.refresh_devices();
         if self.hw.is_none() {
@@ -618,7 +574,6 @@ impl AudioService {
         }
     }
 
-    /// Handle death of the active hardware playback driver.
     fn handle_device_gone(&mut self) {
         if let Some(hw) = self.hw.take() {
             println!("audiod: audio output {:#x} ({}) gone; waiting for restart", hw.id, hw.name);
@@ -628,7 +583,6 @@ impl AudioService {
         self.refresh_and_attach_devices();
     }
 
-    /// Handle death of the active hardware capture driver.
     fn handle_capture_device_gone(&mut self) {
         if let Some(hc) = self.hw_cap.take() {
             println!("audiod: audio capture input {:#x} ({}) gone; waiting for restart", hc.id, hc.name);
@@ -637,7 +591,6 @@ impl AudioService {
         self.refresh_and_attach_devices();
     }
 
-    /// Prime playback and replenish any periods the driver took during start.
     fn start_hw(&mut self) {
         if self.core.is_hw_running() || !self.core.should_run_hw() || self.hw.is_none() {
             return;
@@ -659,9 +612,6 @@ impl AudioService {
         match res {
             Ok(_) => {
                 self.core.set_hw_running(true);
-                // The start reply publishes the driver’s new read position. The
-                // first interrupt may cover several descriptors, so refill now
-                // without counting startup silence toward the idle threshold.
                 self.mix_periods_into_hw(true);
             }
             Err(CallError::Transport(_)) => self.handle_device_gone(),
@@ -669,7 +619,6 @@ impl AudioService {
         }
     }
 
-    /// Stop hardware playback DMA cleanly (0 idle wakeups when silent).
     fn stop_hw(&mut self) {
         if !self.core.is_hw_running() {
             return;
@@ -687,7 +636,6 @@ impl AudioService {
         }
     }
 
-    /// Start hardware capture DMA streaming.
     fn start_hw_capture(&mut self) {
         if self.core.is_hw_capture_running() || !self.core.should_run_hw_capture() || self.hw_cap.is_none() {
             return;
@@ -709,7 +657,6 @@ impl AudioService {
         }
     }
 
-    /// Stop hardware capture DMA cleanly when no capture streams remain.
     fn stop_hw_capture(&mut self) {
         if !self.core.is_hw_capture_running() {
             return;
@@ -727,7 +674,6 @@ impl AudioService {
         }
     }
 
-    /// Sync hardware underrun telemetry from the active driver into `MixerCore`.
     fn sync_hw_underruns(&mut self) {
         let Some(hw) = &mut self.hw else { return };
         match hw.device.stats(Direction::Playback) {
@@ -743,8 +689,6 @@ impl AudioService {
         }
     }
 
-    /// Check if any live idle playback client has newly queued PCM frames in its
-    /// ring (e.g. signalled via `SIG_CLIENT_DATA`) and start/stop hardware DMA.
     fn sync_playback_state(&mut self) {
         self.reap_revoked();
         for c in &self.clients {
@@ -766,10 +710,6 @@ impl AudioService {
         }
     }
 
-    /// Pull available PCM frames from each live playback client ring (decoding
-    /// `S16LE`/`S24LE`/`F32LE`, remixing channels, and resampling to HW rate),
-    /// mix with `mix_s16le`, write into the hardware playback ring, signal
-    /// clients with free ring space, and stop HW DMA after 2 empty periods.
     fn mix_periods_into_hw(&mut self, priming: bool) {
         self.reap_revoked();
         if !priming && !self.core.has_playback_streams() {
@@ -937,8 +877,6 @@ impl AudioService {
         }
     }
 
-    /// Drain newly captured hardware PCM periods from `self.hw_cap`, convert &
-    /// resample into every live capture client ring, and signal client `events`.
     fn drain_capture_from_hw(&mut self) {
         self.reap_revoked();
         if !self.core.has_capture_streams() {
@@ -1040,8 +978,6 @@ impl AudioService {
         }
     }
 
-    /// Answer `list_outputs` directly so `OutputInfo<'_>` can borrow dynamic
-    /// output names from `self.core.outputs()`.
     fn answer_list_outputs(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
         if let Err(e) = ListOutputsRequest::decode_message(request, caps) {
             return status_reply(reply, reply_caps, ListOutputsRequest::ORDINAL, mixer::VERSION, refusal(e));
@@ -1069,8 +1005,6 @@ impl AudioService {
         }
     }
 
-    /// Answer `list_inputs` directly so `InputInfo<'_>` can borrow dynamic
-    /// capture input names from `self.core.inputs()`.
     fn answer_list_inputs(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
         if let Err(e) = ListInputsRequest::decode_message(request, caps) {
             return status_reply(reply, reply_caps, ListInputsRequest::ORDINAL, mixer::VERSION, refusal(e));
@@ -1096,7 +1030,6 @@ impl AudioService {
         }
     }
 
-    /// Validate a client-lent ring and notification capability pair and map the ring.
     fn map_client_ring(
         ring: &Handle,
         events: &Handle,
@@ -1125,7 +1058,6 @@ impl AudioService {
         Ok((mapped, cap_frames, fb))
     }
 
-    /// Clean shutdown on `silica_rt::END`: stop hardware DMA and exit 0.
     fn shutdown(&mut self) -> ! {
         self.stop_hw();
         self.stop_hw_capture();

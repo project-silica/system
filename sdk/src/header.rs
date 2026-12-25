@@ -1,11 +1,3 @@
-//! The window header every Silica application wears, for programs that lay
-//! out and present their own frames.
-//!
-//! [`AppWindow`](crate::AppWindow) draws it into its canvas. A port's window
-//! backend keeps a [`Header`]: it holds the hover and press state of the four
-//! controls, draws the strip into a plain pixel buffer at the output's scale,
-//! and says in surface pixels where its controls are.
-
 use alloc::vec::Vec;
 use silica_protocols::ui::events::UiEvent;
 use silica_protocols::ui::surface::Tile;
@@ -17,37 +9,25 @@ use silica_ui::tokens::{ThemeKind, theme};
 
 use crate::surface::HeaderControl;
 
-/// Default single-row frosted-glass window header height in pixels.
 pub const DEFAULT_HEADER_HEIGHT: u32 = WINDOW_HEADER_H;
 
-/// High-level action produced by interacting with the window header chrome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderAction {
-    /// Event was not consumed by header chrome.
     None,
-    /// Visual hover or press state changed; repaint header.
     Redraw,
-    /// User activated the Minimize window control.
     Minimize,
-    /// User activated the Split window control.
     Split,
-    /// User activated the Expand window control.
     Expand,
-    /// User activated the Close window control.
     Close,
 }
 
-/// Tracks hover and press state of the four Silica window header controls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HeaderState {
-    /// Control currently under the pointer, if any.
     pub hovered: Option<HeaderControl>,
-    /// Control currently pressed by the primary pointer button, if any.
     pub pressed: Option<HeaderControl>,
 }
 
 impl HeaderState {
-    /// Hit-test `(x, y)` against `hits` to find which window control is targeted.
     pub fn hit_test(hits: &WindowHeaderHits, x: i32, y: i32) -> Option<HeaderControl> {
         if hits.close.contains(x, y) {
             Some(HeaderControl::Close)
@@ -71,7 +51,6 @@ impl HeaderState {
         })
     }
 
-    /// Update hover/press state from a [`UiEvent`] and return any resulting [`HeaderAction`].
     pub fn handle_event(&mut self, ev: UiEvent, hits: &WindowHeaderHits) -> HeaderAction {
         match ev {
             UiEvent::PointerMove { x, y, .. } => {
@@ -123,24 +102,16 @@ impl HeaderState {
     }
 }
 
-/// What the strip shows; a change of any of it is a new picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeaderLook<'a> {
-    /// Title on the left.
     pub title: &'a str,
-    /// Surface width in pixels.
     pub width: u32,
-    /// Output scale in percent.
     pub scale_pct: u32,
-    /// Whether the window holds keyboard focus.
     pub focused: bool,
-    /// Whether the desktop is dark.
     pub dark: bool,
-    /// Tile state: anything but floating shows Restore instead of Expand.
     pub tile: Tile,
 }
 
-/// The header of one window that presents its own frames.
 #[derive(Default)]
 pub struct Header {
     state: HeaderState,
@@ -151,19 +122,14 @@ pub struct Header {
 }
 
 impl Header {
-    /// A header not drawn yet.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Height of the strip in pixels of an output at `scale_pct`, rounded as
-    /// the compositor rounds it for the regions it hit-tests itself.
     pub const fn height(scale_pct: u32) -> u32 {
         scaled(DEFAULT_HEADER_HEIGHT as i32, scale_pct) as u32
     }
 
-    /// Draw the strip: `width * height(scale_pct)` premultiplied BGRA words,
-    /// transparent where the compositor's glass shows through.
     pub fn draw(&mut self, look: &HeaderLook<'_>) -> &[u32] {
         let height = Self::height(look.scale_pct);
         self.pixels.clear();
@@ -190,29 +156,23 @@ impl Header {
         &self.pixels
     }
 
-    /// Which control the pointer is on and holds down: with the [`HeaderLook`],
-    /// all that the strip's picture depends on.
     pub const fn state(&self) -> HeaderState {
         self.state
     }
 
-    /// Where the strip and its controls are, in surface pixels, as last drawn.
     pub const fn hits(&self) -> &WindowHeaderHits {
         &self.hits
     }
 
-    /// The strip's accessibility nodes, as last drawn, in logical pixels.
     pub const fn a11y(&self) -> &A11yTree {
         &self.a11y
     }
 
-    /// Follow a pointer event in surface pixels.
     pub fn handle_event(&mut self, ev: UiEvent) -> HeaderAction {
         self.state.handle_event(ev, &self.hits)
     }
 }
 
-/// `px` logical pixels at `scale_pct`, rounded to the nearest pixel.
 const fn scaled(px: i32, scale_pct: u32) -> i32 {
     let s = if scale_pct < 100 {
         100

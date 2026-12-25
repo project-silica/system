@@ -1,6 +1,3 @@
-//! Pure-Rust `#![no_std]` floating-point helpers (no `std` or `libm` dependency).
-
-/// Natural logarithm approximation for positive finite `x` (accurate to < 1e-6).
 pub(crate) const fn ln_f64(mut x: f64) -> f64 {
     if x <= 0.0 {
         return f64::NEG_INFINITY;
@@ -15,7 +12,6 @@ pub(crate) const fn ln_f64(mut x: f64) -> f64 {
         x *= 2.0;
         k -= 1;
     }
-    // Further reduce into [sqrt(0.5), sqrt(2)] for rapid convergence of atanh series.
     const SQRT_HALF: f64 = core::f64::consts::FRAC_1_SQRT_2;
     const SQRT_TWO: f64 = core::f64::consts::SQRT_2;
     if x > SQRT_TWO {
@@ -38,7 +34,6 @@ pub(crate) const fn ln_f64(mut x: f64) -> f64 {
     2.0 * sum + (k as f64) * LN2
 }
 
-/// Exponential function `e^x` for moderate `x` (accurate to < 1e-10).
 pub(crate) const fn exp_f64(x: f64) -> f64 {
     const LN2: f64 = core::f64::consts::LN_2;
     let k_f = (x / LN2) + if x >= 0.0 { 0.5 } else { -0.5 };
@@ -69,7 +64,6 @@ pub(crate) const fn exp_f64(x: f64) -> f64 {
     sum * scale
 }
 
-/// `base^exp` for `base >= 0.0` in `const fn` / `#![no_std]`.
 pub(crate) const fn pow_f64(base: f64, exp: f64) -> f64 {
     if base <= 0.0 {
         return 0.0;
@@ -80,13 +74,11 @@ pub(crate) const fn pow_f64(base: f64, exp: f64) -> f64 {
     exp_f64(exp * ln_f64(base))
 }
 
-/// Square root for non-negative `f32` using Newton-Raphson iterations.
 #[inline]
 pub(crate) fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
-    // Fast bit-level initial guess, then 4 Newton steps for full f32 precision.
     let i = x.to_bits();
     let guess_bits = (i >> 1) + 0x1fc0_0000;
     let mut y = f32::from_bits(guess_bits);
@@ -97,11 +89,6 @@ pub(crate) fn sqrt_f32(x: f32) -> f32 {
     y
 }
 
-/// `n / d` to the nearest integer, given `1.0 / d`, for an odd `d` up to 255
-/// and a quotient up to 4095. No vector unit divides integers; every one does
-/// this, where adding 2^23 leaves the rounded quotient in the low bits. It is
-/// exact: an odd `d` has no quotient halfway between two integers, and these
-/// roundings move none across the middle (`nearest_is_exact`).
 #[inline(always)]
 pub(crate) fn nearest(n: u32, reciprocal: f32) -> u16 {
     (n as i32 as f32 * reciprocal + 8_388_608.0).to_bits() as u16
@@ -126,7 +113,6 @@ pub(crate) fn round_f32(x: f32) -> f32 {
     if x >= 0.0 { floor_f32(x + 0.5) } else { ceil_f32(x - 0.5) }
 }
 
-/// Fast sine approximation in radians (accurate to < 5e-4 across full circle).
 #[inline]
 pub(crate) fn sin_f32(x: f32) -> f32 {
     const PI: f32 = core::f32::consts::PI;
@@ -137,7 +123,6 @@ pub(crate) fn sin_f32(x: f32) -> f32 {
     } else if a < -PI {
         a += TWO_PI;
     }
-    // Parabolic + cubic refinement (Bhaskara-style).
     const B: f32 = 4.0 / PI;
     const C: f32 = -4.0 / (PI * PI);
     const P: f32 = 0.225;
@@ -145,7 +130,6 @@ pub(crate) fn sin_f32(x: f32) -> f32 {
     P * (y * y.abs() - y) + y
 }
 
-/// Fast cosine approximation in radians.
 #[inline]
 pub(crate) fn cos_f32(x: f32) -> f32 {
     sin_f32(x + core::f32::consts::FRAC_PI_2)

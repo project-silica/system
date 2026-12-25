@@ -1,5 +1,3 @@
-//! The numeric instructions' semantics.
-
 use crate::Trap;
 use alloc::vec::Vec;
 use silica_accel::float::{double, single};
@@ -29,7 +27,6 @@ fn min32(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
         f32::NAN
     } else if a == b {
-        // -0 and +0: the negative one.
         f32::from_bits(a.to_bits() | b.to_bits())
     } else if a < b {
         a
@@ -71,7 +68,6 @@ fn max64(a: f64, b: f64) -> f64 {
     }
 }
 
-/// A float truncated toward zero, if it is a number in `[lo, hi)`.
 fn trunc_in(x: f64, lo: f64, hi: f64) -> Result<f64, Trap> {
     if x.is_nan() {
         return Err(Trap::InvalidConversion);
@@ -88,10 +84,8 @@ const P32: f64 = 4294967296.0;
 const P63: f64 = 9223372036854775808.0;
 const P64: f64 = 18446744073709551616.0;
 
-/// Run numeric instruction `op` ([`crate::code::Op::Num`]) on the stack.
 #[inline(always)]
 pub fn run(op: u8, s: &mut Vec<u64>) -> Result<(), Trap> {
-    // Unary and binary: the operands, the second on top.
     let unary = !matches!(op, 0x46..=0x4f | 0x51..=0x66 | 0x6a..=0x78 | 0x7c..=0x8a | 0x92..=0x98 | 0xa0..=0xa6);
     let y = s.pop().unwrap_or(0);
     let x = if unary { y } else { s.pop().unwrap_or(0) };
@@ -244,14 +238,12 @@ pub fn run(op: u8, s: &mut Vec<u64>) -> Result<(), Trap> {
         0xb9 => of_f64(ai64 as f64),
         0xba => of_f64(x as f64),
         0xbb => of_f64(f32_of(x) as f64),
-        // Reinterpretations: the bits as they are.
         0xbc..=0xbf => x,
         0xc0 => a32 as i8 as i32 as u32 as u64,
         0xc1 => a32 as i16 as i32 as u32 as u64,
         0xc2 => x as i8 as i64 as u64,
         0xc3 => x as i16 as i64 as u64,
         0xc4 => x as i32 as i64 as u64,
-        // Saturating: Rust's casts are (NaN to 0).
         0xc5 => f32_of(x) as i32 as u32 as u64,
         0xc6 => f32_of(x) as u32 as u64,
         0xc7 => f64_of(x) as i32 as u32 as u64,

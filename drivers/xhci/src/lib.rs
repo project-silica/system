@@ -1,4 +1,3 @@
-//! Clean-room, `#![no_std]`, `#![forbid(unsafe_code)]` xHCI 1.2 + USB HID core.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -29,16 +28,12 @@ mod tests {
 
     #[test]
     fn hcsparams2_scratchpad_count_extraction() {
-        // Zero scratchpads, with non-scratchpad bits (IST, ERST Max, SPR=bit 26) set.
         assert_eq!(hcsparams2_max_scratchpads((1 << 26) | 0x0000_00FF), 0);
-        // Low 5-bit field only (bits 31:27).
         assert_eq!(hcsparams2_max_scratchpads(16 << 27), 16);
         assert_eq!(hcsparams2_max_scratchpads(31 << 27), 31);
-        // High 5-bit field only (bits 25:21).
         assert_eq!(hcsparams2_max_scratchpads(1 << 21), 32);
         assert_eq!(hcsparams2_max_scratchpads(2 << 21), 64);
         assert_eq!(hcsparams2_max_scratchpads(0x1F << 21), 992);
-        // Split Hi + Lo fields (Tiger Lake realistic 34 and maximum 1023).
         assert_eq!(hcsparams2_max_scratchpads((1 << 21) | (2 << 27)), 34);
         assert_eq!(hcsparams2_max_scratchpads((0x1F << 21) | (0x1F << 27) | (1 << 26)), 1023);
     }
@@ -72,7 +67,6 @@ mod tests {
 
     #[test]
     fn usb2_hub_tt_slot_context_and_route_string() {
-        // Route String extension across tiers 1..=5 and port > 15 saturation.
         assert_eq!(extend_route_string(0, 0, 1), None);
         assert_eq!(extend_route_string(0, 6, 1), None);
         assert_eq!(extend_route_string(0, 1, 0), None);
@@ -80,29 +74,26 @@ mod tests {
         assert_eq!(r1, 0x00003);
         let r2 = extend_route_string(r1, 2, 7).unwrap();
         assert_eq!(r2, 0x00073);
-        let r3 = extend_route_string(r2, 3, 18).unwrap(); // port > 15 saturates to 15 (0xF)
+        let r3 = extend_route_string(r2, 3, 18).unwrap();
         assert_eq!(r3, 0x00F73);
         let r5 = extend_route_string(0x0_4321, 5, 9).unwrap();
         assert_eq!(r5, 0x9_4321);
 
-        // Low-Speed keyboard behind Single-TT High-Speed hub (slot 2, port 4).
         let ls_stt = encode_slot_ctx(0x00004, UsbSpeed::Low, 5, 2, 4, false);
         assert_eq!(ls_stt[0] & 0xF_FFFF, 0x00004);
         assert_eq!((ls_stt[0] >> 20) & 0xF, UsbSpeed::Low as u32);
         assert_eq!(ls_stt[0] & SLOT_DW0_MTT, 0);
         assert_eq!((ls_stt[0] >> 27) & 0x1F, 1);
         assert_eq!((ls_stt[1] >> 16) & 0xFF, 5);
-        assert_eq!(ls_stt[2] & 0xFF, 2); // TT Hub Slot ID
-        assert_eq!((ls_stt[2] >> 8) & 0xFF, 4); // TT Port Number
+        assert_eq!(ls_stt[2] & 0xFF, 2);
+        assert_eq!((ls_stt[2] >> 8) & 0xFF, 4);
 
-        // Full-Speed mouse behind Multi-TT High-Speed hub (slot 3, port 2).
         let fs_mtt = encode_slot_ctx(0x00002, UsbSpeed::Full, 1, 3, 2, true);
         assert_eq!((fs_mtt[0] >> 20) & 0xF, UsbSpeed::Full as u32);
         assert_ne!(fs_mtt[0] & SLOT_DW0_MTT, 0);
         assert_eq!(fs_mtt[2] & 0xFF, 3);
         assert_eq!((fs_mtt[2] >> 8) & 0xFF, 2);
 
-        // High-Speed and SuperSpeed devices behind a hub MUST NOT populate TT fields or MTT.
         let hs = encode_slot_ctx(0x00002, UsbSpeed::High, 1, 3, 2, true);
         assert_eq!(hs[0] & SLOT_DW0_MTT, 0);
         assert_eq!(hs[2], 0);
@@ -110,26 +101,24 @@ mod tests {
         assert_eq!(ss[0] & SLOT_DW0_MTT, 0);
         assert_eq!(ss[2], 0);
 
-        // Root-port Low-Speed device (tt_hub_slot == 0) MUST NOT populate TT fields or MTT.
         let ls_root = encode_slot_ctx(0, UsbSpeed::Low, 2, 0, 0, true);
         assert_eq!(ls_root[0] & SLOT_DW0_MTT, 0);
         assert_eq!(ls_root[2], 0);
 
-        // Hub Slot Context updates: High-Speed Multi-TT vs SuperSpeed Hub.
         let mut hs_hub = encode_slot_ctx(0, UsbSpeed::High, 2, 0, 0, false);
         apply_hub_slot_ctx(&mut hs_hub, UsbSpeed::High, 4, 2, true, 3);
         assert_ne!(hs_hub[0] & SLOT_DW0_HUB, 0);
         assert_ne!(hs_hub[0] & SLOT_DW0_MTT, 0);
         assert_eq!((hs_hub[0] >> 27) & 0x1F, 3);
         assert_eq!((hs_hub[1] >> 24) & 0xFF, 4);
-        assert_eq!((hs_hub[2] >> 16) & 0x3, 2); // TTT set for HS hub
+        assert_eq!((hs_hub[2] >> 16) & 0x3, 2);
 
         let mut ss_hub = encode_slot_ctx(0, UsbSpeed::Super, 13, 0, 0, false);
         apply_hub_slot_ctx(&mut ss_hub, UsbSpeed::Super, 4, 3, true, 3);
         assert_ne!(ss_hub[0] & SLOT_DW0_HUB, 0);
-        assert_eq!(ss_hub[0] & SLOT_DW0_MTT, 0); // MTT not set on SS hub
+        assert_eq!(ss_hub[0] & SLOT_DW0_MTT, 0);
         assert_eq!((ss_hub[1] >> 24) & 0xFF, 4);
-        assert_eq!((ss_hub[2] >> 16) & 0x3, 0); // TTT MUST be 0 on SS hub
+        assert_eq!((ss_hub[2] >> 16) & 0x3, 0);
     }
 
     #[test]
@@ -219,11 +208,10 @@ mod tests {
         assert_eq!(ep[2], 0x1000_0C01);
         assert_eq!(ep[4], (8 << 16) | 8);
 
-        // SuperSpeed endpoint with explicit wBytesPerInterval override.
         let ss_ep = encode_ep_ctx(EP_TYPE_INTERRUPT_IN, 64, 2, 3, 0x2000_1000, false, 192);
-        assert_eq!(ss_ep[2], 0x2000_1000); // DCS = 0
-        assert_eq!((ss_ep[1] >> 8) & 0xFF, 2); // Max Burst = 2
-        assert_eq!(ss_ep[4] >> 16, 192); // Max ESIT Payload Lo = wBytesPerInterval
+        assert_eq!(ss_ep[2], 0x2000_1000);
+        assert_eq!((ss_ep[1] >> 8) & 0xFF, 2);
+        assert_eq!(ss_ep[4] >> 16, 192);
     }
 
     #[test]
@@ -231,14 +219,12 @@ mod tests {
         let mut ring = ProducerRing::new(0x4000_0800, 4);
         assert!(ring.cycle);
 
-        // Before wrap: DCS must be 1.
         let dq1 = Trb::set_tr_dequeue(ring.enqueue_addr(), ring.cycle, 5, 3);
         assert_eq!(dq1.trb_type(), TRB_SET_TR_DEQUEUE);
         assert_eq!(dq1.param, 0x4000_0800 | TRB_DEQUEUE_DCS);
         assert_eq!((dq1.control >> 24) & 0xFF, 5);
         assert_eq!((dq1.control >> 16) & 0x1F, 3);
 
-        // Push 3 TRBs to wrap across Link TRB -> cycle flips to false.
         let _ = ring.push(Trb::normal(0x1000, 8, true, true));
         let _ = ring.push(Trb::normal(0x1010, 8, true, true));
         let last = ring.push(Trb::normal(0x1020, 8, true, true));
@@ -246,12 +232,10 @@ mod tests {
         assert!(!ring.cycle);
         assert_eq!(ring.enqueue_addr(), 0x4000_0800);
 
-        // After wrap: DCS MUST be 0, and unaligned low bits are masked out cleanly.
         let dq0 = Trb::set_tr_dequeue(ring.enqueue_addr() | 0xE, ring.cycle, 5, 3);
         assert_eq!(dq0.param, 0x4000_0800);
         assert_eq!(dq0.param & TRB_DEQUEUE_DCS, 0);
 
-        // After Reset, ring returns to base with cycle = true -> DCS = 1.
         ring.reset();
         let dq_reset = Trb::set_tr_dequeue(ring.enqueue_addr(), ring.cycle, 5, 1);
         assert_eq!(dq_reset.param, 0x4000_0800 | TRB_DEQUEUE_DCS);
@@ -320,7 +304,6 @@ mod tests {
 
     #[test]
     fn usb_descriptor_parser_mtt_hub_ss_companion_and_hostile_inputs() {
-        // Composite keyboard + mouse config descriptor.
         let cfg: [u8; 59] = [
             9, 2, 59, 0, 2, 1, 0, 0xA0, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0, 7, 5, 0x81, 3, 8, 0, 10, 9, 4,
             1, 0, 1, 3, 1, 2, 0, 9, 0x21, 0x11, 1, 0, 1, 0x22, 52, 0, 7, 5, 0x82, 3, 4, 0, 8,
@@ -331,7 +314,6 @@ mod tests {
         assert_eq!(p.hids[0].unwrap().ep_in.ep_addr, 0x81);
         assert_eq!(p.hids[1].unwrap().ep_in.ep_addr, 0x82);
 
-        // High-Speed Multi-TT Hub with Alt 0 (Single-TT) and Alt 1 (Multi-TT).
         let mtt_hub_cfg: [u8; 41] = [
             9,
             2,
@@ -342,7 +324,6 @@ mod tests {
             0,
             0xE0,
             0,
-            // Interface 0, Alt 0, Hub, Single-TT (protocol = 1)
             9,
             4,
             0,
@@ -359,7 +340,6 @@ mod tests {
             1,
             0,
             12,
-            // Interface 0, Alt 1, Hub, Multi-TT (protocol = 2)
             9,
             4,
             0,
@@ -384,7 +364,6 @@ mod tests {
         assert_eq!(mh.hub_ep.unwrap().max_packet_size, 1);
         assert_eq!(mh.hub_mtt_ep.unwrap().max_packet_size, 2);
 
-        // SuperSpeed Hub config with SuperSpeed Endpoint Companion Descriptor (0x30).
         let ss_hub_cfg: [u8; 31] = [
             9,
             2,
@@ -423,7 +402,6 @@ mod tests {
         assert_eq!(ep.max_burst, 3);
         assert_eq!(ep.bytes_per_interval, 16);
 
-        // USB 2.0 and USB 3.x Hub Descriptors.
         let hd2 = HubDescriptor::parse(&[9, DESC_HUB_2, 4, 0x29, 0x00, 50, 0, 0, 0xFF]).expect("hub2");
         assert_eq!(hd2.num_ports, 4);
         assert_eq!(hd2.tt_think_time, 1);
@@ -432,15 +410,13 @@ mod tests {
 
         let hd3 = HubDescriptor::parse(&[12, DESC_HUB_3, 4, 0x69, 0x00, 25, 0, 0, 0, 0, 0, 0]).expect("hub3");
         assert_eq!(hd3.num_ports, 4);
-        assert_eq!(hd3.tt_think_time, 0); // Always 0 for USB 3.x hubs
+        assert_eq!(hd3.tt_think_time, 0);
         assert_eq!(hd3.power_good_ns(), 50_000_000);
 
-        // UTF-16LE string descriptor decoding.
         let mut out = [0u8; 16];
         let n = decode_string_descriptor(&[12, DESC_STRING, b'U', 0, b'S', 0, b'B', 0, 1, 0, b' ', 0], &mut out);
         assert_eq!(&out[..n], b"USB");
 
-        // Hostile / random descriptors never panic.
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         let mut buf = [0u8; 96];
         for len in 0..=96 {
@@ -461,42 +437,26 @@ mod tests {
     fn hid_multi_report_id_vendor_starvation_isolation_and_nkro() {
         let b = |code, down| Event::Button { code, down };
 
-        // Build a Logitech/Keychron-style descriptor with 10 vendor Report IDs (0x10..=0x19)
-        // BEFORE Report ID 1 (Keyboard), Report ID 2 (Mouse), Report ID 3 (Consumer),
-        // and Report ID 4 (Secondary Tablet/Stylus with its own buttons).
         let mut desc = Vec::new();
         for vid in 0x10u8..=0x19 {
             desc.extend_from_slice(&[
-                0x06, 0x00, 0xFF, // Usage Page (Vendor Defined 0xFF00)
-                0x09, 0x01, // Usage (Vendor 1)
-                0xA1, 0x01, // Collection (Application)
-                0x85, vid, //   Report ID (vid)
-                0x09, 0x01, //   Usage (Vendor 1)
-                0x15, 0x00, //   Logical Minimum (0)
-                0x26, 0xFF, 0x00, //   Logical Maximum (255)
-                0x75, 0x08, //   Report Size (8)
-                0x95, 0x06, //   Report Count (6)
-                0x81, 0x02, //   Input (Data, Var, Abs)
-                0xC0, // End Collection
+                0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, vid, 0x09, 0x01, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x06,
+                0x81, 0x02, 0xC0,
             ]);
         }
-        // Report ID 1: Keyboard
         desc.extend_from_slice(&[
             0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95,
             0x08, 0x81, 0x02, 0x75, 0x08, 0x95, 0x06, 0x15, 0x00, 0x25, 0x65, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
         ]);
-        // Report ID 2: Mouse (5 buttons + 12-bit rel X/Y + 8-bit wheel)
         desc.extend_from_slice(&[
             0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95,
             0x05, 0x81, 0x02, 0x75, 0x03, 0x95, 0x01, 0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0xF8, 0x26, 0xFF, 0x07,
             0x75, 0x0C, 0x95, 0x02, 0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0,
         ]);
-        // Report ID 3: Consumer Control (media keys — ignored, must NOT interfere)
         desc.extend_from_slice(&[
             0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0x19, 0x00, 0x2A, 0x3C, 0x02, 0x15, 0x00, 0x26, 0x3C, 0x02, 0x75, 0x10, 0x95,
             0x01, 0x81, 0x00, 0xC0,
         ]);
-        // Report ID 4: Secondary Pointer/Buttons (verifies per-Report-ID button isolation!)
         desc.extend_from_slice(&[
             0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x04, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95,
             0x03, 0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x01, 0xC0,
@@ -505,31 +465,25 @@ mod tests {
         let cmap = parse_report_descriptor(&desc).expect("composite multi-report-id");
         assert!(cmap.uses_report_ids);
         assert_eq!(cmap.kind(), Some(HidKind::Composite));
-        assert_eq!(cmap.count, 3); // IDs 1, 2, 4 (all 10 vendor IDs + consumer ID compacted away)
+        assert_eq!(cmap.count, 3);
 
         let mut cdec = HidDecoder::new(cmap);
-        // Report ID 1: press LCtrl + 'A' (duplicate 'A' deduped).
         assert_eq!(
             decode(&mut cdec, &[0x01, 0x01, 0x04, 0x04, 0, 0, 0, 0]),
             vec![Event::Key { usage: 0xE0, down: true }, Event::Key { usage: 0x04, down: true }]
         );
-        // Report ID 2: press BTN_BACK + rel(-1, 10) + wheel(-3).
         assert_eq!(
             decode(&mut cdec, &[0x02, 0x08, 0xFF, 0xAF, 0x00, (-3i8) as u8]),
             vec![b(BTN_BACK, true), Event::RelMotion { dx: -1, dy: 10 }, Event::Wheel { dx: 0, dy: -3 }]
         );
-        // Report ID 3 (consumer) and unknown ID 0x99: ignored, zero events, held state intact!
         assert!(decode(&mut cdec, &[0x03, 0xE9, 0x00]).is_empty());
         assert!(decode(&mut cdec, &[0x10, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x00]).is_empty());
         assert!(decode(&mut cdec, &[0x99, 0x01, 0x02]).is_empty());
-        // Report ID 4 (all buttons up): MUST NOT release Report ID 2's held BTN_BACK!
         assert!(decode(&mut cdec, &[0x04, 0x00]).is_empty());
-        // Release all emits held keys from Report ID 1 and held BTN_BACK from Report ID 2.
         let mut rel = Vec::new();
         cdec.release_all(|e| rel.push(e));
         assert_eq!(rel, vec![Event::Key { usage: 0xE0, down: false }, Event::Key { usage: 0x04, down: false }, b(BTN_BACK, false),]);
 
-        // NKRO 1-bit keyboard bitmap descriptor (Report ID 1: 8-bit mods + 104-bit key bitmap).
         let nkro_desc: &[u8] = &[
             0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95,
             0x08, 0x81, 0x02, 0x05, 0x07, 0x19, 0x00, 0x29, 0x67, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x68, 0x81, 0x02, 0xC0,
@@ -537,11 +491,11 @@ mod tests {
         let nmap = parse_report_descriptor(nkro_desc).expect("nkro");
         assert_eq!(nmap.kind(), Some(HidKind::Keyboard));
         let mut ndec = HidDecoder::new(nmap);
-        let mut rep = [0u8; 15]; // 1B report ID + 1B mods + 13B (104 bits)
+        let mut rep = [0u8; 15];
         rep[0] = 0x01;
-        rep[1] = 0x02; // LShift
-        rep[2] = (1 << 4) | (1 << 5); // usages 0x04 ('a') and 0x05 ('b')
-        rep[3] = 1 << 0; // usage 0x08 ('e')
+        rep[1] = 0x02;
+        rep[2] = (1 << 4) | (1 << 5);
+        rep[3] = 1 << 0;
         assert_eq!(
             decode(&mut ndec, &rep),
             vec![
@@ -617,8 +571,6 @@ mod tests {
 
         let mut dec = HidDecoder::new(HidMap::boot_keyboard());
         assert_eq!(decode(&mut dec, &[0x02, 0, 0x04, 0x05, 0, 0, 0, 0]), vec![k(0xE1, true), k(0x04, true), k(0x05, true)]);
-        // ErrorRollOver (0x01), POSTFail (0x02), ErrorUndefined (0x03), and truncated reports
-        // MUST preserve all currently held keys without emitting bogus releases or presses.
         assert!(
             decode(
                 &mut dec,
@@ -649,8 +601,6 @@ mod tests {
         assert!(decode(&mut dec, &[0x02, 0, 0x04, KEY_ERR_ROLLOVER, 0, 0, 0, 0]).is_empty());
         assert!(decode(&mut dec, &[0x02, 0, 0x04]).is_empty());
 
-        // Returning to a normal report releases only keys actually released (0xE1 & 0x04),
-        // keeps 0x05 held, and presses 0x06.
         assert_eq!(decode(&mut dec, &[0x00, 0, 0x05, 0x06, 0, 0, 0, 0]), vec![k(0xE1, false), k(0x04, false), k(0x06, true)]);
         let mut rel = Vec::new();
         dec.release_all(|e| rel.push(e));
@@ -679,7 +629,6 @@ mod tests {
 
     #[test]
     fn isoch_trb_endpoint_context_and_periodic_bandwidth_scheduling() {
-        // Isoch TRB encoding with SIA=true and explicit frame_id.
         let t_sia = Trb::isoch(0x8000_0000, 3072, 2, 0, true, true, None);
         assert_eq!(t_sia.trb_type(), TRB_ISOCH);
         assert_eq!(t_sia.status & 0x1_FFFF, 3072);
@@ -692,7 +641,6 @@ mod tests {
         assert_eq!(t_fid.control & TRB_FLAG_SIA, 0);
         assert_eq!((t_fid.control >> 20) & 0x7FF, 0x3A5);
 
-        // Isochronous Endpoint Context MUST have CErr == 0 per xHCI 1.2 §6.2.3.1.
         let ep = encode_ep_ctx(EP_TYPE_ISOCH_IN, 1024, 2, xhci_isoch_interval(UsbSpeed::High, 1), 0x4000_0000, true, 3072);
         assert_eq!((ep[0] >> 16) & 0xFF, 0);
         assert_eq!((ep[1] >> 1) & 3, 0, "CErr must be 0 for Isochronous endpoints");
@@ -706,7 +654,6 @@ mod tests {
         assert_eq!(xhci_isoch_interval(UsbSpeed::High, 1), 0);
         assert_eq!(xhci_isoch_interval(UsbSpeed::Super, 4), 3);
 
-        // Periodic bandwidth tracker enforces USB 2.0 HS microframe ceiling and releases cleanly.
         let mut bw = PeriodicBandwidthTracker::new();
         let c1 = bw.try_reserve(UsbSpeed::High, 3072, 0).expect("3072 B/uframe fits HS cap");
         assert_eq!(c1, 3072);

@@ -1,8 +1,3 @@
-//! Top-right Silica Glass notification banner built on `silica_ui::kit`.
-//!
-//! Displays the newest unread notification when Do Not Disturb is off.
-//! Action buttons send `silica.ui.Notifications::respond` back to the posting app.
-
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -14,10 +9,8 @@ use silica_ui::tokens::{MaterialKind, Radii, TypeRamp};
 
 use crate::model::{ShellCommand, ShellNotif};
 
-/// Logical `(width, height)` of the notification toast banner.
 pub const BANNER_SIZE: (u32, u32) = (360, 144);
 
-/// Build the declarative `Node<ShellCommand>` tree for one toast banner.
 pub fn build_banner_view(notif: &ShellNotif) -> Node<ShellCommand> {
     let header = row(
         "bn_hdr",

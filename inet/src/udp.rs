@@ -1,13 +1,8 @@
-//! UDP over IPv4 (RFC 768). The checksum covers a pseudo-header of the IP
-//! addresses; a sender may leave it zero over IPv4, which is accepted.
-
 use crate::checksum::Sum;
 use crate::{IpAddr, Ipv4, Ipv6, Malformed, be16};
 
-/// The header: ports, length, checksum.
 pub const HEADER: usize = 8;
 
-/// A datagram: its ports and data.
 #[derive(Clone, Copy, Debug)]
 pub struct Datagram<'a> {
     pub src_port: u16,
@@ -15,13 +10,10 @@ pub struct Datagram<'a> {
     pub data: &'a [u8],
 }
 
-/// Read a datagram (an IPv4 payload) sent from `src` to `dst`.
 pub fn parse(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Datagram<'_>, Malformed> {
     parse_with(p, src, dst, true)
 }
 
-/// Read an IPv4 UDP datagram whose L4 checksum was verified/elided by NIC
-/// hardware (`RX_FLAG_L4_CSUM_VALID`).
 pub fn parse_unchecked(p: &[u8], src: Ipv4, dst: Ipv4) -> Result<Datagram<'_>, Malformed> {
     parse_with(p, src, dst, false)
 }
@@ -44,13 +36,10 @@ fn parse_with(p: &[u8], src: Ipv4, dst: Ipv4, verify_checksum: bool) -> Result<D
     Ok(Datagram { src_port: be16(p, 0), dst_port: be16(p, 2), data: &p[HEADER..] })
 }
 
-/// Read a UDP datagram carried in an IPv6 packet (RFC 8200 §8.1: zero checksum is forbidden).
 pub fn parse_v6(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Datagram<'_>, Malformed> {
     parse_v6_with(p, src, dst, true)
 }
 
-/// Read an IPv6 UDP datagram whose L4 checksum was verified/elided by NIC
-/// hardware (`RX_FLAG_L4_CSUM_VALID`).
 pub fn parse_v6_unchecked(p: &[u8], src: Ipv6, dst: Ipv6) -> Result<Datagram<'_>, Malformed> {
     parse_v6_with(p, src, dst, false)
 }
@@ -73,7 +62,6 @@ fn parse_v6_with(p: &[u8], src: Ipv6, dst: Ipv6, verify_checksum: bool) -> Resul
     Ok(Datagram { src_port: be16(p, 0), dst_port: be16(p, 2), data: &p[HEADER..] })
 }
 
-/// Write a UDP datagram carried in an IPv6 packet, with mandatory non-zero checksum.
 pub fn build_v6(out: &mut [u8], src: Ipv6, src_port: u16, dst: Ipv6, dst_port: u16, data: &[u8]) -> Option<usize> {
     let len = HEADER + data.len();
     let len16 = u16::try_from(len).ok()?;
@@ -105,8 +93,6 @@ pub fn build_ip(out: &mut [u8], src: IpAddr, src_port: u16, dst: IpAddr, dst_por
     }
 }
 
-/// Write a datagram carrying `data` from `src`:`src_port` to
-/// `dst`:`dst_port`, with its checksum; returns its length.
 pub fn build(out: &mut [u8], src: Ipv4, src_port: u16, dst: Ipv4, dst_port: u16, data: &[u8]) -> Option<usize> {
     let len = HEADER + data.len();
     let len16 = u16::try_from(len).ok()?;
@@ -117,7 +103,6 @@ pub fn build(out: &mut [u8], src: Ipv4, src_port: u16, dst: Ipv4, dst_port: u16,
     d[6..8].fill(0);
     d[HEADER..].copy_from_slice(data);
     let sum = Sum::new().pseudo(src, dst, crate::ipv4::UDP, len16).bytes(d).finish();
-    // A computed zero is sent as all ones: zero means "no checksum".
     let sum = if sum == 0 { 0xFFFF } else { sum };
     d[6..8].copy_from_slice(&sum.to_be_bytes());
     Some(len)

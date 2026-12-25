@@ -1,5 +1,3 @@
-//! Shared desktop surfaces. The compositor supplies the optical backdrop, while
-//! the view supplies the tint, foreground, and exact hit geometry.
 use crate::a11y::{A11yNode, A11yTree, ACTION_ACTIVATE, ACTION_FOCUS, Role, STATE_SELECTED};
 use crate::chrome::{WindowHeaderButton as Control, WindowHeaderHits, WindowHeaderOpts};
 use crate::draw::{Icon, draw_icon, fill_circle, fill_rounded_rect, stroke_circle, stroke_rounded_rect};
@@ -9,7 +7,6 @@ use crate::icons::{SvgIcon, draw_svg_icon};
 use crate::tokens::{Color, Theme};
 use crate::widgets::{ButtonState, ButtonStyle, SliderState};
 
-/// Neutral porcelain and graphite surfaces with the caller's semantic inks and accent.
 pub fn palette(base: &Theme) -> Theme {
     if base.kind.is_dark() {
         Theme {
@@ -35,7 +32,6 @@ pub fn palette(base: &Theme) -> Theme {
     }
 }
 
-/// Draw a BGRA image, preserving aspect ratio. Cover is for wallpaper, contain for icons.
 pub fn bitmap(c: &mut Canvas<'_>, rect: Rect, pixels: &[u32], width: u32, height: u32, cover: bool) {
     use crate::gamma::blend_pixel_linear;
     let r = c.to_phys_rect(rect);
@@ -64,7 +60,6 @@ pub fn bitmap(c: &mut Canvas<'_>, rect: Rect, pixels: &[u32], width: u32, height
     }
 }
 
-/// A vertical wash clipped to a rounded silhouette. Sample at physical resolution.
 pub fn gradient(c: &mut Canvas<'_>, r: Rect, radius: f32, top: Color, bottom: Color) {
     let phys = c.to_phys_rect(r);
     let clip = phys.intersect(c.clip).intersect(c.bounds());
@@ -87,8 +82,6 @@ pub fn centered(c: &mut Canvas<'_>, atlas: &mut GlyphAtlas, r: Rect, size: u16, 
     draw_text_truncated(&mut c.with_clip(r), atlas, x, y, r.w, FontFamily::Sans, size, weight, ink, text);
 }
 
-/// Window controls remain in the title row. Tabs share the available width so
-/// even the last tab keeps a visible hit target on narrow windows.
 pub fn header(
     c: &mut Canvas<'_>,
     atlas: &mut GlyphAtlas,
@@ -294,8 +287,6 @@ pub fn action(
     centered(c, atlas, text.inset(2), 13, Weight::Medium, ink, label);
 }
 
-/// Iridescent folds for the cached lock backdrop and miniature display previews.
-/// The curves are evaluated once per column. Keep the middle quiet for text.
 pub fn silk(c: &mut Canvas<'_>, rect: Rect, dark: bool) {
     use crate::gamma::dither_bgra;
     let r = c.to_phys_rect(rect);
@@ -332,8 +323,6 @@ pub fn silk(c: &mut Canvas<'_>, rect: Rect, dark: bool) {
             let mut col = base;
             for (curve, face, shine, depth) in [(far, hue, 0.48, 0.4), (crest, water, 0.84, 0.28), (front, hue, 0.65, 0.36)] {
                 let d = v - curve;
-                // Integrate the edge over a physical pixel to keep diagonal
-                // highlights smooth on both full screens and small previews.
                 let coverage = (d * r.h as f32 + 0.5).clamp(0., 1.);
                 let bloom = (1. + d.min(0.) * 6.).max(0.);
                 if coverage < 1. {
@@ -353,7 +342,6 @@ pub fn silk(c: &mut Canvas<'_>, rect: Rect, dark: bool) {
     }
 }
 
-/// Master volume on a soft track. Use the widget's own value-to-pixel mapping.
 pub fn volume_slider(c: &mut Canvas<'_>, r: Rect, state: &SliderState, th: &Theme, enabled: bool, focused: bool) {
     let x = state.thumb_x(r);
     let y = r.y + r.h as i32 / 2;

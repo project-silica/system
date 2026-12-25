@@ -1,8 +1,3 @@
-//! The volume's key, as the engine reaches it: in `fskey`, a process of
-//! its own whose address space is isolated (`silica.fs.Seal`). Blocks are
-//! sealed and opened in a page this service lends it; nothing here ever
-//! holds the key.
-
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use silica_fs::{BLOCK, Error, FETCH_MOST, Keeper, Ptr, SLOTS, Slot};
@@ -14,13 +9,10 @@ use silica_rt::mem::Memory;
 use silica_rt::sys::{self, Cap, Rights};
 use silica_rt::{println, slots};
 
-/// The key holder's endpoint.
 pub const SEAL: Cap = Cap(slots::FIRST_GRANT + 3);
 
-/// Room for the most blocks a file is read in at once.
 const PAGES_BITS: u8 = (FETCH_MOST as usize * BLOCK).trailing_zeros() as u8;
 
-/// The key holder said the machine has no key to seal a volume to.
 pub static NO_KEY: AtomicBool = AtomicBool::new(false);
 
 pub type Client = seal::Client<Channel, Handle>;
@@ -29,9 +21,6 @@ pub fn client() -> Client {
     seal::Client::from(Channel::new(SEAL))
 }
 
-/// The key holder failed in a way no block explains (it was started
-/// again, holding no key): this service starts again too, and mounts the
-/// volume afresh. Nothing that `sync` returned for is lost.
 fn lost(why: CallError<SealError>) -> ! {
     println!("ERROR: fsd: the volume's key holder failed ({why:?}); starting again");
     silica_rt::exit(1)
@@ -39,11 +28,8 @@ fn lost(why: CallError<SealError>) -> ! {
 
 pub struct Remote {
     client: Client,
-    /// Where blocks are sealed and opened, lent to the key holder: room for
-    /// as many as are opened at once.
     page: Memory,
     names: [u8; 32],
-    /// A recovery key to open the volume with, instead of the machine's.
     recovery: Option<[u8; 32]>,
 }
 
@@ -60,8 +46,6 @@ impl Remote {
         Ok(Remote { client, page, names: [0; 32], recovery: recovery.copied() })
     }
 
-    /// A new volume key for the new volume `uuid`: the slot that opens it
-    /// on this machine.
     pub fn create(&mut self, uuid: &[u8; 16]) -> Result<Slot, SealError> {
         let r = self.client.create(uuid).map_err(|e| match e {
             CallError::Error(e) => e,
@@ -71,7 +55,6 @@ impl Remote {
         Slot::decode(r.slot).ok_or(SealError::Invalid)
     }
 
-    /// Copy `ad` and `text` into the page: their lengths.
     fn lend(&self, ad: &[u8], text: &[u8]) -> (u32, u32) {
         let page = self.page.shared();
         page.write_bytes(0, ad);
@@ -115,10 +98,6 @@ impl Keeper for Remote {
             Ok(r) => r.tag.try_into().map_err(|_| Error::Io)?,
             Err(e) => lost(e),
         };
-        // What goes to the disk is what came back sealed, or nothing: a
-        // page the holder did not seal (one it reads as zeros, its
-        // mapping gone) still holds the clear bytes, and they would be
-        // written as they are.
         let mut clear = [0u8; 32];
         let n = text.len().min(clear.len());
         clear[..n].copy_from_slice(&text[..n]);

@@ -1,11 +1,6 @@
-//! xHCI 1.2 TRB encoding/decoding and pure ring state machines (Command, Transfer, Event).
 #![forbid(unsafe_code)]
 
 use crate::regs::ERDP_EHB;
-
-// ---------------------------------------------------------------------------
-// TRB Types (xHCI 1.2 §6.4.6 Table 6-91)
-// ---------------------------------------------------------------------------
 
 pub const TRB_NORMAL: u8 = 1;
 pub const TRB_SETUP: u8 = 2;
@@ -25,10 +20,6 @@ pub const TRB_TRANSFER_EVENT: u8 = 32;
 pub const TRB_CMD_COMPLETION: u8 = 33;
 pub const TRB_PORT_STATUS_CHANGE: u8 = 34;
 
-// ---------------------------------------------------------------------------
-// TRB Control Flags & Transfer Types
-// ---------------------------------------------------------------------------
-
 pub const TRB_FLAG_CYCLE: u32 = 1 << 0;
 pub const TRB_FLAG_TC: u32 = 1 << 1;
 pub const TRB_FLAG_ISP: u32 = 1 << 2;
@@ -36,20 +27,13 @@ pub const TRB_FLAG_IOC: u32 = 1 << 5;
 pub const TRB_FLAG_IDT: u32 = 1 << 6;
 pub const TRB_FLAG_BEI: u32 = 1 << 9;
 pub const TRB_FLAG_DIR_IN: u32 = 1 << 16;
-/// Isoch TRB `SIA` (Start Isoch ASAP, xHCI 1.2 §6.4.1.3 bit 31).
 pub const TRB_FLAG_SIA: u32 = 1 << 31;
 
-/// `Set TR Dequeue Pointer` parameter bit 0: Dequeue Cycle State (DCS).
 pub const TRB_DEQUEUE_DCS: u64 = 1 << 0;
 
-/// Setup Stage TRB Transfer Type (TRT, bits 17:16).
 pub const TRT_NO_DATA: u32 = 0;
 pub const TRT_OUT_DATA: u32 = 2;
 pub const TRT_IN_DATA: u32 = 3;
-
-// ---------------------------------------------------------------------------
-// Completion Codes (xHCI 1.2 §6.4.5 Table 6-90)
-// ---------------------------------------------------------------------------
 
 pub const CC_SUCCESS: u8 = 1;
 pub const CC_BABBLE: u8 = 3;
@@ -100,15 +84,10 @@ impl Trb {
         Self::new(param, 0, control)
     }
 
-    /// Encode a `Reset Endpoint` Command TRB (`TSP = 0`, xHCI 1.2 §6.4.3.7).
     pub const fn reset_ep(slot_id: u8, dci: u8) -> Self {
         Self::cmd(TRB_RESET_EP, 0, slot_id, dci, 0)
     }
 
-    /// Encode a `Set TR Dequeue Pointer` Command TRB (xHCI 1.2 §6.4.3.9).
-    ///
-    /// Bit 0 (`DCS` = Dequeue Cycle State) MUST match the ring's current producer
-    /// cycle bit; omitting `DCS` causes real xHCI silicon to ignore subsequent TRBs.
     pub const fn set_tr_dequeue(dq_addr: u64, dcs: bool, slot_id: u8, dci: u8) -> Self {
         let param = (dq_addr & !0xF) | if dcs { TRB_DEQUEUE_DCS } else { 0 };
         Self::cmd(TRB_SET_TR_DEQUEUE, param, slot_id, dci, 0)
@@ -119,12 +98,6 @@ impl Trb {
         Self::new(buf_addr, len & 0x1_FFFF, flags)
     }
 
-    /// Encode an Isochronous Transfer TRB (xHCI 1.2 §6.4.1.3 Table 6-12).
-    ///
-    /// - `tbc`: Transfer Burst Count (`0..=3`, bursts minus 1) in bits 8:7.
-    /// - `tlbpc`: Transfer Last Burst Packet Count (`0..=15`) in bits 19:16.
-    /// - `frame_id`: `None` schedules on the next available service interval
-    ///   (`SIA = 1`); `Some(fid)` schedules at explicit `frame_id` (`bits 30:20`).
     pub const fn isoch(buf_addr: u64, len: u32, tbc: u8, tlbpc: u8, ioc: bool, isp: bool, frame_id: Option<u16>) -> Self {
         let sched = match frame_id {
             None => TRB_FLAG_SIA,
@@ -188,7 +161,6 @@ impl EventTrb {
     }
 }
 
-/// Pure producer ring state machine (Command Ring / Transfer Ring) with Link TRB wrap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProducerRing {
     pub base_addr: u64,
@@ -240,7 +212,6 @@ impl ProducerRing {
     }
 }
 
-/// Pure consumer ring state machine for a single-segment Event Ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventRing {
     base_addr: u64,

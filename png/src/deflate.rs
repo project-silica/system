@@ -1,7 +1,3 @@
-//! DEFLATE (RFC 1951) and zlib (RFC 1950) encoding: LZ77 over a 32 KiB window
-//! with hash chains and one-step lazy matching, coded with per-block dynamic
-//! Huffman codes. Deterministic: the same input always gives the same bytes.
-
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -11,13 +7,8 @@ const WINDOW: usize = 1 << 15;
 const MIN_MATCH: usize = 3;
 const MAX_MATCH: usize = 258;
 const HASH_BITS: u32 = 15;
-/// How many earlier positions with the same 3-byte hash are tried per match:
-/// the encoder's time bound per input byte.
 const MAX_CHAIN: usize = 128;
-/// Matches at least this long are taken without looking one byte further.
 const GOOD_ENOUGH: usize = 64;
-/// Symbols per block: long enough to amortize a dynamic header, short enough
-/// for the codes to follow changes in the data.
 const BLOCK_SYMBOLS: usize = 1 << 16;
 const END_OF_BLOCK: usize = 256;
 
@@ -44,7 +35,6 @@ impl BitWriter {
         }
     }
 
-    /// A prefix code is sent most significant bit first.
     fn put_code(&mut self, code: u16, len: u8) {
         let reversed = code.reverse_bits() >> (16 - u32::from(len));
         self.put(u32::from(reversed), u32::from(len));
@@ -81,7 +71,6 @@ impl Matcher {
         }
     }
 
-    /// The longest earlier match for position `i`: (length, distance).
     fn longest(&self, data: &[u8], i: usize) -> (usize, usize) {
         if i + MIN_MATCH > data.len() {
             return (0, 0);
@@ -115,8 +104,6 @@ impl Matcher {
     }
 }
 
-/// Find matches across the whole input, handing tokens to `emit` a block at a
-/// time (at most `BLOCK_SYMBOLS` held at once).
 fn tokenize(data: &[u8], mut emit: impl FnMut(&[Token], bool)) {
     let mut tokens = Vec::with_capacity(BLOCK_SYMBOLS);
     let mut m = Matcher::new();
@@ -128,7 +115,6 @@ fn tokenize(data: &[u8], mut emit: impl FnMut(&[Token], bool)) {
         }
         let (len, dist) = m.longest(data, i);
         if len >= MIN_MATCH {
-            // Lazy step: a longer match one byte on wins over this one.
             if len < GOOD_ENOUGH && i + 1 < data.len() {
                 m.insert(data, i);
                 let (next_len, _) = m.longest(data, i + 1);
@@ -156,21 +142,17 @@ fn tokenize(data: &[u8], mut emit: impl FnMut(&[Token], bool)) {
     emit(&tokens, true);
 }
 
-/// Index of the last base not above `v`.
 fn bucket(bases: &[u16], v: u16) -> usize {
     bases.iter().rposition(|&b| b <= v).unwrap_or(0)
 }
 
-/// Code lengths (at most `max_len` bits) for the given symbol frequencies.
 fn code_lengths(freq: &[u32], max_len: u8) -> Vec<u8> {
     let mut lengths = vec![0u8; freq.len()];
     let mut used: Vec<usize> = (0..freq.len()).filter(|&s| freq[s] > 0).collect();
-    // A prefix code needs two symbols; a lone one gets a partner of length 1.
     while used.len() < 2 {
         let extra = (0..freq.len()).find(|s| !used.contains(s)).unwrap_or(0);
         used.push(extra);
     }
-    // Huffman's construction over (weight, member symbols); n <= 286.
     let mut nodes: Vec<(u64, Vec<usize>)> = used.iter().map(|&s| (u64::from(freq[s]).max(1), vec![s])).collect();
     while nodes.len() > 1 {
         nodes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1[0].cmp(&a.1[0])));
@@ -184,8 +166,6 @@ fn code_lengths(freq: &[u32], max_len: u8) -> Vec<u8> {
         members.sort_unstable();
         nodes.push((wa + wb, members));
     }
-    // Limit the depth, then lengthen the deepest short codes until the Kraft
-    // sum fits again (the code stays decodable, at a small cost in size).
     let limit = u32::from(max_len);
     let mut kraft: u64 = 0;
     for l in lengths.iter_mut().filter(|l| **l > 0) {
@@ -200,9 +180,6 @@ fn code_lengths(freq: &[u32], max_len: u8) -> Vec<u8> {
         kraft -= 1u64 << (limit - u32::from(lengths[deepest]) - 1);
         lengths[deepest] += 1;
     }
-    // Restore exact Kraft completeness (`kraft == 1 << limit`): RFC 1951 §3.2.7
-    // and standard decoders (zlib, Go `compress/flate`) reject under-subscribed
-    // dynamic code-length Huffman trees.
     let target = 1u64 << limit;
     while kraft < target {
         let deficit = target - kraft;
@@ -218,7 +195,6 @@ fn code_lengths(freq: &[u32], max_len: u8) -> Vec<u8> {
     lengths
 }
 
-/// Canonical codes (RFC 1951 §3.2.2) for the given lengths.
 fn canonical_codes(lengths: &[u8]) -> Vec<u16> {
     let mut bl_count = [0u16; 16];
     for &l in lengths {
@@ -245,8 +221,6 @@ fn canonical_codes(lengths: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-/// The code-length sequence run-length coded with symbols 16, 17 and 18:
-/// (symbol, extra bits value).
 fn rle_lengths(lengths: &[u8]) -> Vec<(u8, u8)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -336,17 +310,13 @@ fn write_block(w: &mut BitWriter, tokens: &[Token], last: bool) {
     w.put_code(lit_code[END_OF_BLOCK], lit_len[END_OF_BLOCK]);
 }
 
-/// Compress `data` into a raw DEFLATE stream.
 pub fn deflate(data: &[u8]) -> Vec<u8> {
     let mut w = BitWriter { out: Vec::with_capacity(data.len() / 8 + 64), buf: 0, count: 0 };
     tokenize(data, |tokens, last| write_block(&mut w, tokens, last));
     w.finish()
 }
 
-/// Compress `data` into a zlib stream.
 pub fn zlib_compress(data: &[u8]) -> Vec<u8> {
-    // CMF: DEFLATE with a 32 KiB window; FLG: default level, no dictionary,
-    // check bits making the pair a multiple of 31.
     let mut out = vec![0x78, 0x9C];
     out.extend(deflate(data));
     out.extend_from_slice(&adler32(data).to_be_bytes());

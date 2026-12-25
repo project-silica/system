@@ -1,44 +1,3 @@
-//! The other end of `systest`'s tests: one program whose first argument
-//! picks its role.
-//!
-//! - [`SERVER`]: answers calls on its first grant for ever. Label
-//!   [`PING`] is answered with word 0 plus one; label [`COUNT`] with how
-//!   many pings it has answered.
-//! - [`CLIENT`]: makes `args[1]` successful pings through its first grant
-//!   slot, checking every answer. With `args[2]` set it expects its
-//!   capability to be taken away and given back while it runs: a call that
-//!   fails with `Gone` or `BadCap` is made again. It then asks the server
-//!   for its count and exits 0 if nothing was lost: every ping the client
-//!   saw answered was answered once, and the server answered no more than
-//!   the client sent. With `args[3]` set, the grant `args[3]` slots after
-//!   its first is a notification it signals every [`TOLD_EVERY`] answers:
-//!   its progress, by which systest tells a slow run from a stuck one.
-//! - [`REVOKER`]: grants a capability derived from its first grant into
-//!   slot `FIRST_GRANT` of the CapSpace that is its second grant, leaves it
-//!   there for `args[1]` nanoseconds, revokes it, and starts again.
-//! - [`HOG`]: retypes its memory into frames until the kernel refuses, and
-//!   exits 0 if the refusal was `NoMemory` and it could still work after.
-//! - [`ONE_CALL`]: makes one call through its first grant and exits with
-//!   the kernel's status of that call (0: answered).
-//! - `BORROWER`: maps `args[1]` frames of `2^args[2]` bytes one after
-//!   another as lent memory (`silica_rt::mem::Lent`), each taken away while
-//!   mapped, every page then touched (its supervisor answers with zeros),
-//!   and let go of; exits 0 if every page read zeros and every frame after
-//!   the first was mapped where the first was.
-//! - `BLOCKS`: takes blocks of `2^args[1]` bytes from its memory (`silica_rt::mem`) until
-//!   refused, gives them all back, then takes blocks of `2^args[2]` bytes until refused; exits 0
-//!   if the large blocks hold what the small ones did (memory given back at one size serves another);
-//!   4 if it started with less than `args[3]` bytes free.
-//! - `CHURN`: `args[1]` rounds of `args[2]` bytes (0: 45% of its free memory) of the heap at a time,
-//!   as 2 KiB pieces, then 32 KiB blocks, then 256 KiB blocks, each
-//!   written and checked and given back; exits 0 if every request was
-//!   served and the program's free memory after the last round is what
-//!   it was after the first (the heap reuses what it freed at one size for
-//!   another), else the round and size that failed (its line says how).
-//! - `CACHE`: serves `args[1]` requests, each needing 256 KiB for its duration, and caches
-//!   64 KiB after each, without limit; with `args[2]` 1 it watches its memory
-//!   (`silica_rt::mem::watch_low`) and lets the cache go, and trims its heap, when told it is low.
-//!   Exits 0 if every request was served, else 100 + the request that found no memory.
 #![no_std]
 #![no_main]
 
@@ -59,7 +18,6 @@ const CACHE: u64 = 10;
 
 const PING: u64 = 1;
 const COUNT: u64 = 2;
-/// How many answers a client gets between signals of its progress.
 pub const TOLD_EVERY: u64 = 4096;
 
 silica_rt::main!(main);
@@ -117,7 +75,6 @@ fn server(endpoint: Cap) -> i64 {
 
 fn client(endpoint: Cap, count: u64, expect_revocation: bool, progress: Option<Cap>) -> i64 {
     let (mut answered, mut failed) = (0u64, 0u64);
-    // A call that fails because the capability was away is made again.
     let call = |label: u64, word: u64, failed: &mut u64| loop {
         match sys::call(endpoint, MsgInfo::new(label, 1), [word, 0, 0, 0]) {
             Ok(m) => return Ok(m.words[0]),
@@ -157,8 +114,6 @@ fn client(endpoint: Cap, count: u64, expect_revocation: bool, progress: Option<C
             return 3;
         }
     };
-    // Every answered ping was served once; a ping served but not seen
-    // answered is one whose call was failed by a revocation.
     if served < answered || served > answered + failed {
         println!("stress client: {answered} pings answered, {failed} calls failed, but the server answered {served}");
         return 4;
@@ -181,10 +136,7 @@ fn revoker(source: Cap, space: Cap, hold: u64) -> i64 {
             println!("stress revoker: cannot grant: {e:?}");
             return 2;
         }
-        // Nobody signals the notification: this is a sleep.
         let _ = sys::recv(Cap(timer), Wait::Until(silica_rt::clock().now() + hold));
-        // SAFETY: the only capabilities derived from `source` are the ones
-        // this loop granted, which the client expects to lose.
         #[allow(unsafe_code)]
         if let Err(e) = unsafe { sys::cap_revoke(source) } {
             println!("stress revoker: cannot revoke: {e:?}");
@@ -202,12 +154,10 @@ fn hog() -> i64 {
             Err(e) => break Some(e),
         }
     };
-    // Out of memory is an error to this program and nothing else: it still runs.
     println!("stress hog: {frames} frames, then {refusal:?}");
     if refusal == Some(Error::NoMemory) && frames > 0 { 0 } else { 1 }
 }
 
-/// See [`BORROWER`] in the module's documentation.
 fn borrower(cycles: u64, bits: u8) -> i64 {
     use silica_rt::mem::{Lent, Object};
     let mut first = None;
@@ -223,8 +173,6 @@ fn borrower(cycles: u64, bits: u8) -> i64 {
         if region.read64(8) != cycle + 1 {
             return 13;
         }
-        // The lender takes it back: the mapping goes with the frame.
-        // SAFETY: nothing but `region` refers to it, and that reads zeros now.
         #[allow(unsafe_code)]
         unsafe {
             frame.destroy()
@@ -240,11 +188,8 @@ fn borrower(cycles: u64, bits: u8) -> i64 {
     0
 }
 
-/// See `CHURN` in the module's documentation.
 fn churn(rounds: u64, bytes: usize) -> i64 {
     use silica_rt::alloc::vec::Vec;
-    // 0: 45% of what the program has free, so that three sizes each
-    // keeping their own would need more than it has.
     let bytes = if bytes == 0 { (silica_rt::mem::available() as usize / 100 * 45) & !0xFFFF } else { bytes };
     let mut first = 0;
     for round in 0..rounds {
@@ -283,7 +228,6 @@ fn churn(rounds: u64, bytes: usize) -> i64 {
     0
 }
 
-/// See `BLOCKS` in the module's documentation.
 fn blocks(info: &ProcessInfo, small: u8, large: u8, least: u64) -> i64 {
     use silica_rt::mem;
     let mut held: [Option<sys::Cap>; 512] = [None; 512];
@@ -302,19 +246,13 @@ fn blocks(info: &ProcessInfo, small: u8, large: u8, least: u64) -> i64 {
     };
     let give_back = |bits: u8, held: &mut [Option<sys::Cap>; 512]| {
         for b in held.iter_mut().filter_map(Option::take) {
-            // SAFETY: nothing was made from these blocks.
             #[allow(unsafe_code)]
             unsafe {
                 mem::free(b, bits)
             };
         }
     };
-    // The heap first: 45% of the program's memory in 256 KiB blocks, then
-    // dropped. Its chunks go back to the program's memory but for one
-    // spare chunk and its records (512 KiB, here): before, the heap kept
-    // every chunk it made.
     let start = mem::available();
-    // As much as the parent says the program holds, at the least.
     if start < least {
         println!("stress blocks: {start} bytes free, {least} expected");
         return 4;
@@ -342,10 +280,6 @@ fn blocks(info: &ProcessInfo, small: u8, large: u8, least: u64) -> i64 {
     give_back(large, &mut held);
     let (small_bytes, large_bytes) = ((n as u64) << small, (m as u64) << large);
     println!("stress blocks: {n} of 2^{small} bytes taken and given back, then {m} of 2^{large}");
-    // The large blocks hold what the small did, but for what the program's
-    // own heap and the alignment of the large ones take, and the pieces of
-    // its memory smaller than a large block (what its objects left of
-    // theirs), which serve small ones only.
     let pieces: u64 = (info.untyped_more..info.untyped_more + info.untyped_extra)
         .filter(|_| info.untyped_more != 0)
         .filter_map(|slot| sys::inspect_slot(slots::SPACE, slot).ok().flatten())
@@ -355,7 +289,6 @@ fn blocks(info: &ProcessInfo, small: u8, large: u8, least: u64) -> i64 {
     if n == 0 || m == 0 || large_bytes + (1u64 << large) + pieces < small_bytes { 1 } else { 0 }
 }
 
-/// See `CACHE` in the module's documentation.
 fn cache(requests: u64, watching: bool) -> i64 {
     use silica_rt::alloc::vec::Vec;
     use silica_rt::mem::{OwnedObject, trim, watch_low};
@@ -363,13 +296,11 @@ fn cache(requests: u64, watching: bool) -> i64 {
     const ENTRY: usize = 64 << 10;
     let Ok(note) = OwnedObject::new(ObjectType::Notification, 0) else { return 10 };
     if watching {
-        // Told when less than two requests' worth is left.
         watch_low(2 * REQUEST as u64, note.cap());
     }
     let mut cache: Vec<Vec<u8>> = Vec::new();
     let mut let_go = 0u64;
     for r in 0..requests {
-        // Before each request, as a server looks at its events: was it told?
         if sys::recv(note.cap(), Wait::Poll).is_ok() {
             cache.clear();
             cache.shrink_to_fit();
@@ -386,7 +317,6 @@ fn cache(requests: u64, watching: bool) -> i64 {
             return 11;
         }
         drop(request);
-        // The cache is a convenience: an entry that cannot be had is skipped.
         let mut entry: Vec<u8> = Vec::new();
         if cache.try_reserve(1).is_ok() && entry.try_reserve_exact(ENTRY).is_ok() {
             entry.resize(ENTRY, 1);

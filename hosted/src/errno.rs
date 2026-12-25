@@ -1,5 +1,3 @@
-//! The error numbers the C interface returns, negated (Linux's numbers).
-
 pub const EPERM: i32 = 1;
 pub const ENOENT: i32 = 2;
 pub const EIO: i32 = 5;

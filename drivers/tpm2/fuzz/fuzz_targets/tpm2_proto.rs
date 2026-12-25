@@ -1,5 +1,3 @@
-//! Any bytes a hostile TPM returns: no response parser panics or reads
-//! past them, and no command outgrows its buffer whatever a client asks.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -38,9 +36,6 @@ fuzz_target!(|data: &[u8]| {
         let _ = cmd::create_sealed(u32::from(b), &[b; 32], rest).finish();
         let _ = cmd::load(u32::from(b), rest, rest).finish();
     }
-    // Sealing and unsealing against a TPM that answers whatever the input
-    // says (each answer after its length), and a blob that is the input:
-    // the loader does this with a secret at stake, before any kernel.
     let mut tpm = cmd::Tpm::new(Replay(data));
     let mut blob = [0u8; cmd::MAX];
     if let Ok(n) = tpm.seal(1 << 7, b"a secret", &[0; 16], &mut blob) {
@@ -54,7 +49,6 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
-/// A TPM whose answers are the input's.
 struct Replay<'a>(&'a [u8]);
 
 impl cmd::Transport for Replay<'_> {

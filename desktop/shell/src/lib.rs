@@ -1,9 +1,3 @@
-//! Silica Glass Desktop Shell (`shelld`) — pure `#![no_std]` library modules.
-//!
-//! Renders the floating Dock (`SurfaceRole::Panel`), Dock popovers (`SurfaceRole::Popup`),
-//! Command Prism & `Super+Tab` Switcher (`SurfaceRole::Overlay`), Notification banners,
-//! and the Lock / Login screen (`SurfaceRole::Login`) completely outside the compositor.
-
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 
@@ -50,7 +44,7 @@ mod tests {
         m.prefs.dark_theme = dark;
         m.prefs.accent = 0;
         m.prefs.timezone = String::from("America/New_York");
-        m.wall_secs = Some(1_776_264_000); // 2026-04-15 14:40:00 UTC -> 10:40 EDT
+        m.wall_secs = Some(1_776_264_000);
         m.apps = vec![
             ShellApp {
                 app_id: String::from("files"),
@@ -297,14 +291,12 @@ mod tests {
     #[test]
     fn prism_deduplicates_apps_and_groups() {
         let mut m = sample_model(false);
-        // Inject a duplicate app entry to verify strict deduplication.
         let dup = m.apps[0].clone();
         m.apps.push(dup);
         let results = m.prism_results();
         let files_count = results.iter().filter(|r| r.group == "Applications" && r.title == "Files").count();
         assert_eq!(files_count, 1, "duplicate apps must never appear twice in Command Prism");
 
-        // Verify query matches across Settings and Files.
         m.prism_query = String::from("notes");
         let file_results = m.prism_results();
         assert!(file_results.iter().any(|r| r.group == "Files" && r.title == "Notes.txt"));
@@ -345,7 +337,6 @@ mod tests {
             let th = theme_for(dark);
             let bg = if dark { 0xFF14_1922 } else { 0xFFE6_ECF4 };
 
-            // 1. Floating Dock Panel
             let mut dock = DockView::default();
             let mut dock_buf = vec![bg; (1280 * DOCK_SURFACE_H) as usize];
             {
@@ -355,7 +346,6 @@ mod tests {
             assert!(dock.a11y.nodes().iter().any(|n| n.name == "Telemetry Rail"));
             write_or_verify_golden(&format!("shell-dock-{suffix}"), 1280, DOCK_SURFACE_H, &dock_buf);
 
-            // 2. Command Prism Overlay
             let mut m_prism = m.clone();
             m_prism.overlay = OverlayKind::Prism;
             let results = m_prism.prism_results();
@@ -370,7 +360,6 @@ mod tests {
             }
             write_or_verify_golden(&format!("shell-prism-{suffix}"), pw, ph, &pbuf);
 
-            // 3. Control Center Popover
             let (cw, ch) = popover_size(&PopoverKind::ControlCenter, &m);
             let cc_tree = build_popover_view(&PopoverKind::ControlCenter, &m);
             let mut cc_rt = KitRuntime::new();
@@ -382,7 +371,6 @@ mod tests {
             }
             write_or_verify_golden(&format!("shell-control-center-{suffix}"), cw, ch, &cbuf);
 
-            // 4. Capability Shield Popover
             let (sw, sh) = popover_size(&PopoverKind::Shield, &m);
             let sh_tree = build_popover_view(&PopoverKind::Shield, &m);
             let mut sh_rt = KitRuntime::new();
@@ -409,7 +397,6 @@ mod tests {
                 write_or_verify_golden(&format!("shell-{name}-{suffix}"), w, h, &buf);
             }
 
-            // Switcher, notification and lock surfaces.
             let (ww, wh) = switcher_size(&m);
             let sw_tree = build_switcher_view(&m);
             let mut sw_rt = KitRuntime::new();
@@ -482,7 +469,6 @@ mod tests {
             "Dock A11y must announce active screen sharing"
         );
 
-        // Microphone and Camera grants also activate the live indicator and A11y announcement.
         m.grants.pop();
         m.grants.push(ShellGrant {
             grant_id: 100,

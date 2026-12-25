@@ -1,5 +1,3 @@
-//! Reading the binary format: bytes, LEB128 numbers, names.
-
 use crate::{Error, ValType};
 
 pub struct Reader<'a> {
@@ -46,8 +44,6 @@ impl<'a> Reader<'a> {
         loop {
             let b = self.byte()?;
             if shift + 7 >= bits {
-                // The last byte there may be: no continuation, and its
-                // value (seven bits, signed) must fit the bits left.
                 if b & 0x80 != 0 {
                     return Err(Error::Malformed("integer too large"));
                 }
@@ -77,7 +73,6 @@ impl<'a> Reader<'a> {
     pub fn s64(&mut self) -> Result<i64, Error> {
         self.sleb(64)
     }
-    /// The signed 33-bit block type index.
     pub fn s33(&mut self) -> Result<i64, Error> {
         self.sleb(33)
     }

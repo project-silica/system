@@ -48,7 +48,6 @@ test = false
 doc = false
 bench = false
 
-# Not part of the system workspace: cargo-fuzz builds it on its own.
 [workspace]
 
 [profile.release]

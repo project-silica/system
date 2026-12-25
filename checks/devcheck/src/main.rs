@@ -1,20 +1,3 @@
-//! Live QEMU hardware-class & kill-under-load checks (`checks=dev`).
-//!
-//! Automatically detects whichever hardware class is present in the VM and
-//! exercises enumeration, protocol I/O, and live `devmgr::restart()` recovery:
-//! - `xhci`: `qemu-xhci` + `usb-kbd` + `usb-mouse` (per-device pre-badged
-//!   `Class::Input` publication, independent `describe`/`connect`, restart).
-//! - `hda`: `ich9-intel-hda` + `hda-duplex` (duplex info, simultaneous
-//!   playback + capture streaming with zero underruns, restart while streaming).
-//! - `virtio_sound`: `virtio-sound-pci` (info, start/stream/stop/start/stream/stop
-//!   reuse cycle with zero underruns, restart while streaming).
-//! - `virtio_gpu`: `virtio-gpu-pci,max_outputs=2` (dual outputs, per-output
-//!   `attach_output` + async `present_output` `done` notifications, hardware
-//!   cursor upload/move/hide, restart).
-//! - `input_pointer`: `virtio-mouse-pci` + `virtio-tablet-pci` (independent
-//!   `Kind::Pointer` + `Kind::Tablet` enumeration & ring connect, restart).
-//!
-//! Prints `TEST <suite>.<check> PASS` per check and `DEVCHECK OK` on exit 0.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -166,10 +149,6 @@ fn run() -> Result<(), String> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Input ring helper (shared by xhci & input_pointer)
-// ---------------------------------------------------------------------------
-
 struct InputConn {
     _driver: Handle,
     _ring: Memory,
@@ -260,10 +239,6 @@ fn connect_input(
     Ok((kind, name, InputConn { _driver: driver, _ring: ring, consumer, events: owned_events }))
 }
 
-// ---------------------------------------------------------------------------
-// Suite 1: xHCI (qemu-xhci + usb-kbd + usb-mouse)
-// ---------------------------------------------------------------------------
-
 fn wait_usb_hids(devices: &mut Devices, watch: &OwnedObject, timeout_ns: u64) -> Result<(u32, u32), String> {
     let deadline = silica_rt::clock().now().saturating_add(timeout_ns);
     loop {
@@ -300,8 +275,6 @@ fn check_xhci(devices: &mut Devices, usb_id: u32) -> Result<(), String> {
     println!("devcheck: xhci received key={key_ev:?}, pointer={ptr_ev:?}");
     println!("TEST xhci.connect PASS");
 
-    // Watch Input with a fresh notification before restarting xhci so no
-    // child publication event can be missed.
     let re_watch = new_note()?;
     watch_class(devices, Class::Input, &re_watch, 1)?;
     let t0 = silica_rt::clock().now();
@@ -326,11 +299,7 @@ fn check_xhci(devices: &mut Devices, usb_id: u32) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Audio ring helpers (shared by hda & virtio_sound)
-// ---------------------------------------------------------------------------
-
-const AUDIO_RING_BITS: u8 = 16; // 64 KiB (>= 16 periods @ 48 kHz stereo s16/s24)
+const AUDIO_RING_BITS: u8 = 16;
 
 fn write_pattern(mem: &Mmio, mut off: usize, mut len: usize, seed: u8) {
     let mut pat = [0u8; 256];
@@ -431,10 +400,6 @@ fn stream_playback_periods(
     Ok(st)
 }
 
-// ---------------------------------------------------------------------------
-// Suite 2: Intel HDA (ich9-intel-hda + hda-duplex)
-// ---------------------------------------------------------------------------
-
 fn check_hda(devices: &mut Devices, hda_id: u32) -> Result<(), String> {
     println!("devcheck: running hda suite on device {hda_id:#x}");
     let gone = new_note()?;
@@ -455,7 +420,6 @@ fn check_hda(devices: &mut Devices, hda_id: u32) -> Result<(), String> {
     let fb = frame_bytes(ch, format).ok_or_else(|| format!("hda invalid format {format:?}"))?;
     println!("TEST hda.info PASS");
 
-    // Open both playback and capture streams, pre-fill playback, start both.
     let ev = new_note()?;
     let mut pb = open_audio_stream(&mut client, audio::Direction::Playback, fb, &ev, 1)?;
     let mut cap = open_audio_stream(&mut client, audio::Direction::Capture, fb, &ev, 2)?;
@@ -501,7 +465,6 @@ fn check_hda(devices: &mut Devices, hda_id: u32) -> Result<(), String> {
     client.stop(audio::Direction::Capture).map_err(|e| format!("hda.stop(Capture): {e:?}"))?;
     println!("TEST hda.stream PASS");
 
-    // Restart while actively streaming playback DMA.
     top_up_playback(&pb_mem, &mut pb.pos, pb.cap_frames, pb.fb, 0x22);
     client.start(audio::Direction::Playback).map_err(|e| format!("hda.start before restart: {e:?}"))?;
     if wait_note(&ev, 5 * SECOND).is_none() {
@@ -515,7 +478,6 @@ fn check_hda(devices: &mut Devices, hda_id: u32) -> Result<(), String> {
     drop(client);
     drop(drv);
 
-    // Re-open restarted hda and verify clean playback streaming.
     let gone2 = new_note()?;
     let drv2 = open_device(devices, hda_id, Some((&gone2, 1)))?;
     let mut client2 = AudioClient::from(Channel::within(drv2.cap(), RPC_LIMIT));
@@ -535,10 +497,6 @@ fn check_hda(devices: &mut Devices, hda_id: u32) -> Result<(), String> {
     println!("TEST hda.restart PASS");
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Suite 3: Virtio-Sound (virtio-sound-pci)
-// ---------------------------------------------------------------------------
 
 fn check_virtio_sound(devices: &mut Devices, snd_id: u32) -> Result<(), String> {
     println!("devcheck: running virtio_sound suite on device {snd_id:#x}");
@@ -560,8 +518,6 @@ fn check_virtio_sound(devices: &mut Devices, snd_id: u32) -> Result<(), String> 
     let fb = frame_bytes(ch, format).ok_or_else(|| format!("virtio-sound invalid format {format:?}"))?;
     println!("TEST virtio_sound.info PASS");
 
-    // Start -> stream >= 4 periods (underruns == 0) -> stop -> start -> stream >= 2 periods -> stop
-    // (explicitly exercises Virtio 1.2 HwPcmState RELEASE -> SET_PARAMS -> PREPARE -> START reuse).
     let ev = new_note()?;
     let mut pb = open_audio_stream(&mut client, audio::Direction::Playback, fb, &ev, 1)?;
     let pb_mem = pb.ring.shared();
@@ -575,7 +531,6 @@ fn check_virtio_sound(devices: &mut Devices, snd_id: u32) -> Result<(), String> 
     }
     client.stop(audio::Direction::Playback).map_err(|e| format!("virtio-sound.stop #1: {e:?}"))?;
 
-    // Drain any buffered notification bit before starting cycle #2.
     let _ = sys::recv(ev.cap(), Wait::Poll);
     top_up_playback(&pb_mem, &mut pb.pos, pb.cap_frames, pb.fb, 0x42);
 
@@ -588,7 +543,6 @@ fn check_virtio_sound(devices: &mut Devices, snd_id: u32) -> Result<(), String> 
     client.stop(audio::Direction::Playback).map_err(|e| format!("virtio-sound.stop #2: {e:?}"))?;
     println!("TEST virtio_sound.stream PASS");
 
-    // Restart while streaming.
     let _ = sys::recv(ev.cap(), Wait::Poll);
     top_up_playback(&pb_mem, &mut pb.pos, pb.cap_frames, pb.fb, 0x43);
     client.start(audio::Direction::Playback).map_err(|e| format!("virtio-sound.start before restart: {e:?}"))?;
@@ -602,7 +556,6 @@ fn check_virtio_sound(devices: &mut Devices, snd_id: u32) -> Result<(), String> 
     drop(client);
     drop(drv);
 
-    // Re-open restarted virtio-sound and verify clean streaming.
     let gone2 = new_note()?;
     let drv2 = open_device(devices, snd_id, Some((&gone2, 1)))?;
     let mut client2 = AudioClient::from(Channel::within(drv2.cap(), RPC_LIMIT));
@@ -622,10 +575,6 @@ fn check_virtio_sound(devices: &mut Devices, snd_id: u32) -> Result<(), String> 
     println!("TEST virtio_sound.restart PASS");
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Suite 4: Virtio-GPU (virtio-gpu-pci,max_outputs=2)
-// ---------------------------------------------------------------------------
 
 fn scanout_bits(width: u32, height: u32) -> Result<u8, String> {
     let bytes = (width as usize)
@@ -657,8 +606,6 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
     }
     println!("TEST virtio_gpu.outputs PASS");
 
-    // Allocate full scanout-sized frames for every enabled output so attach_output
-    // enters OutputBacking::ZeroCopy (direct IOMMU fast path).
     let bits0 = scanout_bits(outs[0].1, outs[0].2)?;
     let mut fbs: Vec<SharedMemory> = Vec::with_capacity(outs.len());
     for (idx, &(id, w, h)) in outs.iter().enumerate() {
@@ -672,9 +619,6 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
 
     let r0 = display::Rect { x: 0, y: 0, width: outs[0].1.min(64), height: outs[0].2.min(64) };
 
-    // Present #1: pipeline two simultaneous linear full-scanout presents to exercise
-    // OutputBacking::ZeroCopy + multi-slot PresentPool (dual-output when 2+ outputs
-    // are enabled, or two pipelined tiles on output 0 under headless `-display none`).
     let done = new_note()?;
     client
         .present_output(outs[0].0, r0.clone(), 0, outs[0].1, Some(lend(done.cap(), Rights::WRITE, 1)?))
@@ -693,7 +637,6 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
     }
     wait_bits(&done, 1 | 2, 5 * SECOND).map_err(|e| format!("virtio-gpu zero-copy present done notifications: {e}"))?;
 
-    // Present #2: non-scanout stride (stride != mode_w, height > 1) exercises demote_to_copied.
     let demote_stride = if r0.width != outs[0].1 { r0.width } else { outs[0].1 + 1 };
     let done_demote = new_note()?;
     client
@@ -701,7 +644,6 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
         .map_err(|e| format!("present_output(0, demote): {e:?}"))?;
     wait_bits(&done_demote, 1, 5 * SECOND).map_err(|e| format!("virtio-gpu demote present done notification: {e}"))?;
 
-    // Exercise 64x64 RGBA hardware cursor: upload+show, move, hide.
     let cursor = SharedMemory::new(14).map_err(|e| format!("gpu cursor alloc: {e:?}"))?;
     write_pattern(&cursor.shared(), 0, 64 * 64 * 4, 0xFF);
     client
@@ -737,15 +679,11 @@ fn check_virtio_gpu(devices: &mut Devices, gpu_id: u32) -> Result<(), String> {
     println!("devcheck: live mode {w}x{h} attached and presented");
     println!("TEST virtio_gpu.present PASS");
 
-    // If hardware offers 3D/Venus/Blob (`Class::Gpu` published by `virtio-gpu`), exercise
-    // real hardware contexts, IOMMU-backed blobs, export/attach, hostile OOM/malformed submit
-    // refusal, and live `CapRevoke` teardown without disturbing the root context.
     let gpus = list_all(devices, Class::Gpu)?;
     if let Some((gpu3d_id, _)) = gpus.iter().find(|(_, drv)| drv == "virtio-gpu") {
         check_virtio_gpu_3d(devices, *gpu3d_id)?;
     }
 
-    // Restart virtio-gpu, verify gone fires, re-open, re-attach full scanout frame and present.
     let t0 = silica_rt::clock().now();
     devices.restart(gpu_id).map_err(|e| format!("restart virtio-gpu({gpu_id:#x}): {e:?}"))?;
     wait_bits(&gone, 1, 5 * SECOND).map_err(|e| format!("virtio-gpu gone notification: {e}"))?;
@@ -804,17 +742,14 @@ fn check_virtio_gpu_3d(devices: &mut Devices, gpu3d_id: u32) -> Result<(), Strin
     }
     let chosen_capset = if supports_venus { 4 } else { 0 };
     if supports_3d {
-        // Root (compositor-equivalent) context must survive hostile client attacks & CapRevoke.
         let root_ctx_ep =
             root_dev.create_context(chosen_capset, 0, "devcheck-root").map_err(|e| format!("root create_context: {e:?}"))?.context;
         let mut root_ctx = gpu_ctx::Client::<Channel, Handle>::from(Channel::owned_within(root_ctx_ep, RPC_LIMIT));
 
-        // Mint an isolated, CapNotice-watched 8 MiB delegated GPU endpoint for a hostile client.
         let watch_root = new_note()?;
         let watch_child = lend(watch_root.cap(), Rights::READ, 0)?;
         let del_ep = root_dev.delegate(watch_child, 8 * 1024 * 1024).map_err(|e| format!("gpu.delegate: {e:?}"))?.device;
         let mut app_dev = gpu_dev::Client::<Channel, Handle>::from(Channel::owned_within(del_ep, RPC_LIMIT));
-        // Attack 1: delegated client cannot re-delegate.
         let dummy_watch = new_note()?;
         if app_dev.delegate(lend(dummy_watch.cap(), Rights::READ, 0)?, 4096).is_ok() {
             return Err(String::from("delegated GPU client was allowed to re-delegate"));
@@ -824,8 +759,7 @@ fn check_virtio_gpu_3d(devices: &mut Devices, gpu3d_id: u32) -> Result<(), Strin
         let mut app_ctx = gpu_ctx::Client::<Channel, Handle>::from(Channel::owned_within(app_ctx_ep, RPC_LIMIT));
 
         if supports_blob {
-            // Allocate a real IOMMU-backed Guest blob, export it, and attach zero-copy to root_ctx.
-            let blob_mem = SharedMemory::new(14).map_err(|e| format!("blob frame alloc: {e:?}"))?; // 16 KiB
+            let blob_mem = SharedMemory::new(14).map_err(|e| format!("blob frame alloc: {e:?}"))?;
             write_pattern(&blob_mem.shared(), 0, 4096, 0xA5);
             let created = app_ctx
                 .create_blob(16384, 0, gpu_ctx::BlobMem::Guest, 3, Some(lend(blob_mem.frame(), RW, 0)?))
@@ -842,12 +776,10 @@ fn check_virtio_gpu_3d(devices: &mut Devices, gpu3d_id: u32) -> Result<(), Strin
             if attached.res_id != created.res_id {
                 return Err(format!("attach_buffer res_id mismatch: {} != {}", attached.res_id, created.res_id));
             }
-            // Attack 2: hostile OOM (exceeding 8 MiB budget) must fail cleanly before touching hardware.
             let big = SharedMemory::new(12).map_err(|e| format!("oom frame alloc: {e:?}"))?;
             if app_ctx.create_blob(16 * 1024 * 1024, 99, gpu_ctx::BlobMem::Host3d, 0, None).is_ok() {
                 return Err(String::from("hostile client exceeded 8 MiB GPU budget"));
             }
-            // Attack 3: malformed SUBMIT_3D (zero len / unaligned / OOB) must fail cleanly.
             if app_ctx.submit_3d(lend(big.frame(), Rights::READ, 0)?, 0, 0, 0, false, None).is_ok() {
                 return Err(String::from("zero-length submit_3d was accepted"));
             }
@@ -859,9 +791,7 @@ fn check_virtio_gpu_3d(devices: &mut Devices, gpu3d_id: u32) -> Result<(), Strin
             }
         }
 
-        // Attack 4: live CapRevoke of watch_root immediately tears down app_dev & app_ctx via CapNotice!
         drop(watch_root);
-        // Wait briefly for CapNotice delivery into virtio-gpu.
         let mut revoked_ok = false;
         for _ in 0..20 {
             if app_dev.create_context(chosen_capset, 0, "post-revoke").is_err() {
@@ -873,17 +803,12 @@ fn check_virtio_gpu_3d(devices: &mut Devices, gpu3d_id: u32) -> Result<(), Strin
         if !revoked_ok {
             return Err(String::from("revoked GPU delegation still allowed create_context"));
         }
-        // Root context must still be 100% alive & responsive!
         let _ = root_ctx.completed_fence(0).map_err(|e| format!("root_ctx unhealthy after peer CapRevoke: {e:?}"))?;
         let _ = root_ctx.destroy();
     }
     println!("TEST virtio_gpu.gpu3d PASS");
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Suite 5: Virtio-Input Pointer + Tablet (virtio-mouse-pci + virtio-tablet-pci)
-// ---------------------------------------------------------------------------
 
 fn wait_either_pointer(
     conn0: &mut InputConn,
@@ -925,8 +850,6 @@ fn check_input_pointer(devices: &mut Devices, id0: u32, id1: u32) -> Result<(), 
     println!("devcheck: input_pointer received {ev1:?} from device {active_id:#x} ({active_kind:?})");
     println!("TEST input_pointer.enumerate PASS");
 
-    // Restart the active virtio-input device, verify gone fires, re-connect, and
-    // verify live pointer events still arrive post-restart.
     let t0 = silica_rt::clock().now();
     devices.restart(active_id).map_err(|e| format!("restart virtio-input({active_id:#x}): {e:?}"))?;
     wait_bits(&gone, active_badge, 5 * SECOND).map_err(|e| format!("virtio-input gone notification: {e}"))?;

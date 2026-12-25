@@ -1,17 +1,3 @@
-//! PNG (ISO/IEC 15948) encoding and decoding, `no_std`, no unsafe code.
-//!
-//! Decoding reads every valid PNG: all bit depths and colour types, `tRNS`
-//! transparency and Adam7 interlacing. The input is untrusted (icons inside
-//! third-party bundles): chunk CRCs and the zlib checksum are verified, a
-//! critical chunk Silica does not know is refused (as the standard requires),
-//! and the caller bounds the pixel count before any image memory is taken.
-//! Colour-management chunks (`gAMA`, `cHRM`, `iCCP`, `sRGB`) are not applied:
-//! pixels are taken to be sRGB, which is what the renderer composes in.
-//!
-//! Encoding writes 8-bit RGB (opaque images) or RGBA with per-row adaptive
-//! filters and real DEFLATE compression, so committed golden images stay
-//! small; it is deterministic, byte for byte.
-
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -25,7 +11,6 @@ pub mod inflate;
 
 pub use inflate::InflateError;
 
-/// Compute a deterministic 64-bit FNV-1a hash over a `BGRA8888` pixel buffer.
 pub fn fnv1a_bgra(bgra: &[u32]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -40,7 +25,6 @@ pub fn fnv1a_bgra(bgra: &[u32]) -> u64 {
 
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// The CRC-32 PNG chunks carry.
 pub use silica_accel::crc32::crc32;
 
 fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
@@ -64,7 +48,6 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Filter one row with filter `kind` into `out` (without the filter byte).
 fn filter_row(kind: u8, row: &[u8], prior: &[u8], bpp: usize, out: &mut [u8]) {
     for i in 0..row.len() {
         let a = if i >= bpp { row[i - bpp] } else { 0 };
@@ -80,8 +63,6 @@ fn filter_row(kind: u8, row: &[u8], prior: &[u8], bpp: usize, out: &mut [u8]) {
     }
 }
 
-/// Encode a `BGRA8888` (`0xAARRGGBB`, straight alpha) image as PNG. Pixels
-/// past the end of `bgra` are opaque black.
 pub fn encode_bgra_png(width: u32, height: u32, bgra: &[u32]) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let px = |i: usize| bgra.get(i).copied().unwrap_or(0xFF00_0000);
@@ -100,8 +81,6 @@ pub fn encode_bgra_png(width: u32, height: u32, bgra: &[u32]) -> Vec<u8> {
             let rgba = [(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8];
             row[x * channels..x * channels + channels].copy_from_slice(&rgba[..channels]);
         }
-        // The filter whose output has the smallest sum of absolute values
-        // (the standard's recommended heuristic).
         let mut best_kind = 0;
         let mut best_cost = u64::MAX;
         for kind in 0..5u8 {
@@ -131,8 +110,6 @@ pub fn encode_bgra_png(width: u32, height: u32, bgra: &[u32]) -> Vec<u8> {
     png
 }
 
-/// A decoded image: `BGRA8888` pixels (`0xAARRGGBB`, straight alpha), row by
-/// row with no padding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
     pub width: u32,
@@ -140,31 +117,17 @@ pub struct Image {
     pub pixels: Vec<u32>,
 }
 
-/// Why a PNG was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PngError {
-    /// Not a PNG: the 8-byte signature is wrong.
     Signature,
-    /// A chunk runs past the end of the data.
     Truncated,
-    /// A chunk's CRC does not match its contents.
     Crc,
-    /// The header is missing, malformed, or names an invalid combination of
-    /// bit depth, colour type, compression, filter or interlace method.
     Header,
-    /// Chunks out of the order the standard requires (`IHDR` first, `PLTE`
-    /// before `IDAT`, `IDAT`s together, `IEND` last), or a required one missing.
     Order,
-    /// A critical chunk this decoder does not know.
     UnknownCritical([u8; 4]),
-    /// A palette that is empty, too long, not a multiple of 3, or a pixel
-    /// index past its end; or a `tRNS` chunk that does not fit the image.
     Palette,
-    /// The image has more pixels than the caller allowed.
     TooLarge,
-    /// The image data is not a valid zlib stream.
     Compressed(InflateError),
-    /// The decompressed data has the wrong length or an unknown row filter.
     Data,
 }
 
@@ -194,7 +157,6 @@ impl Header {
         (width * self.bits_per_pixel()).div_ceil(8)
     }
 
-    /// Bytes to the corresponding byte of the previous pixel (at least 1).
     fn filter_bpp(&self) -> usize {
         self.bits_per_pixel().div_ceil(8)
     }
@@ -213,7 +175,6 @@ fn parse_header(d: &[u8]) -> Result<Header, PngError> {
         2 | 4 | 6 => matches!(depth, 8 | 16),
         _ => false,
     };
-    // The standard limits each dimension to 2^31 - 1.
     if width == 0
         || height == 0
         || width > i32::MAX as u32
@@ -228,8 +189,6 @@ fn parse_header(d: &[u8]) -> Result<Header, PngError> {
     Ok(Header { width: width as usize, height: height as usize, depth, color, interlaced: interlace == 1 })
 }
 
-/// Undo the row filters of one (sub-)image in place; `data` holds `height`
-/// rows of a filter byte and `row_bytes` bytes. Returns the unfiltered rows.
 fn unfilter(data: &[u8], row_bytes: usize, height: usize, bpp: usize) -> Result<Vec<u8>, PngError> {
     let mut out = vec![0u8; row_bytes * height];
     for y in 0..height {
@@ -282,11 +241,9 @@ fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
 struct Colors<'a> {
     palette: &'a [u8],
     palette_alpha: &'a [u8],
-    /// The `tRNS` key colour of a grey or truecolour image, in raw samples.
     key: Option<[u16; 3]>,
 }
 
-/// Convert row `y` of a (sub-)image into pixels.
 fn row_pixels(h: &Header, colors: &Colors<'_>, row: &[u8], width: usize, mut put: impl FnMut(usize, u32)) -> Result<(), PngError> {
     let d = h.depth;
     for x in 0..width {
@@ -324,7 +281,6 @@ fn row_pixels(h: &Header, colors: &Colors<'_>, row: &[u8], width: usize, mut put
     Ok(())
 }
 
-/// Adam7 passes: (x start, y start, x step, y step).
 const ADAM7: [(usize, usize, usize, usize); 7] =
     [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
 
@@ -332,7 +288,6 @@ fn pass_size(total: usize, start: usize, step: usize) -> usize {
     if total > start { (total - start).div_ceil(step) } else { 0 }
 }
 
-/// Decode a PNG of at most `max_pixels` pixels.
 pub fn decode(data: &[u8], max_pixels: usize) -> Result<Image, PngError> {
     if data.get(..8) != Some(&SIGNATURE[..]) {
         return Err(PngError::Signature);
@@ -342,7 +297,6 @@ pub fn decode(data: &[u8], max_pixels: usize) -> Result<Image, PngError> {
     let mut palette: &[u8] = &[];
     let mut trns: Option<&[u8]> = None;
     let mut idat = Vec::new();
-    // 0: before IDAT, 1: in the IDAT run, 2: after it.
     let mut idat_state = 0;
     let mut ended = false;
     while !ended {
@@ -354,8 +308,6 @@ pub fn decode(data: &[u8], max_pixels: usize) -> Result<Image, PngError> {
         let end = pos.checked_add(12 + len).ok_or(PngError::Truncated)?;
         let chunk = data.get(pos + 4..end).ok_or(PngError::Truncated)?;
         let (kind_body, crc) = chunk.split_at(4 + len);
-        // Under the fuzzer the checksums are not checked, so mutations reach
-        // the parsers behind them instead of stopping here.
         if !cfg!(fuzzing) && crc32(kind_body) != u32::from_be_bytes([crc[0], crc[1], crc[2], crc[3]]) {
             return Err(PngError::Crc);
         }
@@ -504,7 +456,6 @@ mod tests {
 
     #[test]
     fn round_trips_streams_of_many_blocks() {
-        // Pseudo-random bytes with some repeats: well over one block of symbols.
         let mut x = 0x1234_5678u32;
         let data: Vec<u8> = (0..400_000)
             .map(|i| {
@@ -534,8 +485,6 @@ mod tests {
         let last_idat_byte = bad.len() - 12 - 5;
         bad[last_idat_byte] ^= 0x40;
         assert_eq!(decode(&bad, usize::MAX), Err(PngError::Crc));
-        // Every truncation and every single-byte corruption is refused or
-        // decoded, never a panic.
         for cut in 0..png.len() {
             let _ = decode(&png[..cut], usize::MAX);
         }
@@ -546,7 +495,6 @@ mod tests {
         }
     }
 
-    /// Build a PNG from raw (already filtered) scanlines with the given header.
     fn handmade(w: u32, h: u32, depth: u8, color: u8, interlace: u8, extra: &[(&[u8; 4], &[u8])], raw: &[u8]) -> Vec<u8> {
         let mut png = Vec::new();
         png.extend_from_slice(SIGNATURE);
@@ -567,21 +515,16 @@ mod tests {
 
     #[test]
     fn decodes_palette_grey_and_sixteen_bit_images() {
-        // 2-bit palette, 4 pixels in one byte, with tRNS on index 1.
         let png =
             handmade(4, 1, 2, 3, 0, &[(b"PLTE", &[255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9]), (b"tRNS", &[255, 0])], &[0, 0b00_01_10_11]);
         let img = decode(&png, 16).expect("palette");
         assert_eq!(img.pixels, vec![argb(255, 0, 0, 255), argb(0, 255, 0, 0), argb(0, 0, 255, 255), argb(9, 9, 9, 255)]);
-        // 1-bit grey: black, white.
         let img = decode(&handmade(2, 1, 1, 0, 0, &[], &[0, 0b0100_0000]), 4).expect("grey1");
         assert_eq!(img.pixels, vec![argb(0, 0, 0, 255), argb(255, 255, 255, 255)]);
-        // 16-bit grey + alpha.
         let img = decode(&handmade(1, 1, 16, 4, 0, &[], &[0, 0x80, 0x00, 0xFF, 0xFF]), 1).expect("ga16");
         assert_eq!(img.pixels, vec![argb(128, 128, 128, 255)]);
-        // An index past the palette is refused.
         let bad = handmade(1, 1, 8, 3, 0, &[(b"PLTE", &[1, 2, 3])], &[0, 5]);
         assert_eq!(decode(&bad, 1), Err(PngError::Palette));
-        // An unknown critical chunk is refused; an unknown ancillary one is not.
         let crit = handmade(1, 1, 8, 0, 0, &[(b"ABCD", &[])], &[0, 7]);
         assert_eq!(decode(&crit, 1), Err(PngError::UnknownCritical(*b"ABCD")));
         let anc = handmade(1, 1, 8, 0, 0, &[(b"tEXt", b"k\0v")], &[0, 7]);
@@ -590,8 +533,6 @@ mod tests {
 
     #[test]
     fn decodes_adam7_interlaced_images() {
-        // A 3x3 8-bit grey image whose pixel values are their index; Adam7
-        // passes of a 3x3 image: 1 (0,0); 4 none; 3 none... compute generally.
         let (w, h) = (3usize, 3usize);
         let mut raw = Vec::new();
         for &(xs, ys, dx, dy) in &ADAM7 {
@@ -614,21 +555,15 @@ mod tests {
     #[test]
     fn inflate_refuses_hostile_streams() {
         use inflate::{InflateError, inflate, zlib_decompress};
-        // Reserved block type.
         assert_eq!(inflate(&[0b111], 10).map(|_| ()), Err(InflateError::BadBlockType));
-        // Stored block with mismatched complement.
         assert_eq!(inflate(&[1, 2, 0, 0, 0], 10).map(|_| ()), Err(InflateError::BadStoredLength));
-        // Output bound.
         let z = deflate::zlib_compress(&[7u8; 1000]);
         assert_eq!(zlib_decompress(&z, 999), Err(InflateError::TooLong));
         assert_eq!(zlib_decompress(&z, 1000).map(|v| v.len()), Ok(1000));
-        // Checksum.
         let mut bad = z.clone();
         let n = bad.len();
         bad[n - 1] ^= 1;
         assert_eq!(zlib_decompress(&bad, 1000), Err(InflateError::BadChecksum));
-        // Distance before the start: fixed block, match len 3 dist 1 at output 0.
-        // bits: BFINAL=1, BTYPE=01, then length code 257 (7 bits 0000001), dist code 0 (5 bits).
         let mut w = 0u32;
         let mut n = 0;
         let mut put = |v: u32, bits: u32| {
@@ -637,16 +572,13 @@ mod tests {
         };
         put(1, 1);
         put(1, 2);
-        put(0b1000000, 7); // 257 = code 0000001, sent MSB first
+        put(0b1000000, 7);
         put(0, 5);
         assert_eq!(inflate(&w.to_le_bytes(), 10).map(|_| ()), Err(InflateError::BadDistance));
     }
 
     #[test]
     fn deflate_clamped_huffman_trees_are_kraft_complete() {
-        // Fibonacci-like skewed frequencies force Huffman depths > 7 (code-length table
-        // limit) and > 15 (lit/len table limit). RFC 1951 §3.2.7 requires complete trees
-        // (`sum(2^(max_len - l)) == 2^max_len`) so zlib/flate decoders accept every block.
         let mut fib = [0u32; 19];
         fib[0] = 1;
         fib[1] = 1;

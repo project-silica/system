@@ -6,10 +6,6 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# A static library, never a program of its own: os/tools/lib/build.sh links
-# it into one object (`silica.o`) whose only global symbols are `silica_*`
-# (include/silica.h), so it carries its own copy of Rust's core beside the
-# program's without a clash.
 [lib]
 crate-type = ["staticlib"]
 bench = false

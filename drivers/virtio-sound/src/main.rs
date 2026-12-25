@@ -1,15 +1,3 @@
-//! Virtio 1.2 §5.14 Sound device driver (`pci 1af4:1059`).
-//!
-//! Provides `silica.audio.Device` v1 over Virtio-Sound `controlq` (0),
-//! `eventq` (1), `txq` (2), and `rxq` (3) with IOMMU-confined DMA and
-//! zero `unsafe` code.
-//!
-//! - One client holds each stream direction at a time (`Error::InUse`).
-//! - Client-lent rings are mapped via `mem::Lent` and bounce-copied into
-//!   driver-owned DMA period buffers (`PERIOD_COUNT = 4`), so revoking the
-//!   ring frame never faults the driver or the IOMMU, and stops DMA cleanly.
-//! - While stopped, no TX/RX buffers are queued and `Events::deadline()` is
-//!   `None` (0 idle wakeups).
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -36,26 +24,19 @@ use virtio_sound::{
 
 silica_rt::main!(main);
 
-/// Notification bit masks on [`Signals`].
 const IRQ_CTRL: u64 = 1 << 1;
 const IRQ_EVENT: u64 = 1 << 2;
 const IRQ_TX: u64 = 1 << 3;
 const IRQ_RX: u64 = 1 << 4;
 const IRQ_CONFIG: u64 = 1 << 5;
 
-/// Requested descriptor count per virtqueue.
 const QUEUE_SIZE: u16 = 32;
-/// Number of asynchronous event buffers posted on `eventq`.
 const EVENT_BUFS: u16 = 16;
-/// Stride in bytes between per-slot headers and status entries in DMA pages.
 const SLOT_META_STRIDE: usize = 16;
 
-/// Control command timeout (2 seconds; shortened to 1 s under `harness` faults).
 const CTRL_TIMEOUT_NS: u64 = 2_000_000_000;
-/// Active PCM stream stall timeout (5 seconds; shortened to 1 s under `harness` faults).
 const IO_TIMEOUT_NS: u64 = 5_000_000_000;
 
-/// Verify the Virtio-Sound device has neither reset itself nor set `DEVICE_NEEDS_RESET`.
 fn check_device_alive(transport: &Transport) -> Result<(), DeviceError> {
     if transport.status() == 0 {
         return Err(DeviceError::Protocol("the device reset itself"));
@@ -66,13 +47,10 @@ fn check_device_alive(transport: &Transport) -> Result<(), DeviceError> {
     Ok(())
 }
 
-/// Synchronous `controlq` command channel.
 struct ControlChannel {
     queue: Queue,
     req: DmaMemory,
     resp: DmaMemory,
-    /// Dedicated private interrupt when the device offers >= 5 MSI-X vectors;
-    /// `None` when `controlq` shares `Signals` (`IRQ_CTRL`).
     dedicated_irq: Option<Interrupt>,
     seq: u64,
 }
@@ -115,7 +93,6 @@ impl ControlChannel {
             }
             check_device_alive(transport)?;
             if silica_rt::clock().now() >= deadline {
-                // One final check after timeout recovers from a missed control interrupt.
                 if let Some((got_tok, written)) = self.queue.pop()? {
                     if got_tok != token {
                         return Err(DeviceError::Protocol("controlq completed an unexpected token"));
@@ -171,12 +148,10 @@ impl ControlChannel {
     }
 }
 
-/// Active client attachment for one PCM stream direction.
 struct ClientRing {
     ring: Handle,
     events: Handle,
     mapped: mem::Lent,
-    /// Endpoint badge of the client that opened this stream direction.
     owner: u64,
 }
 
@@ -186,7 +161,6 @@ impl ClientRing {
     }
 }
 
-/// Per-direction virtqueue, DMA buffers, scheduler, and optional client ring.
 struct StreamRuntime {
     queue: Queue,
     hdrs: DmaMemory,
@@ -208,7 +182,6 @@ impl StreamRuntime {
         let data = dma.memory(PERIOD_DMA_BITS, device_writes_data)?;
         let status = dma.memory(12, true)?;
 
-        // Pre-populate immutable PcmXfer headers (`stream_id` LE) per slot.
         let xfer = PcmXfer::new(stream_id).encode();
         for slot in 0..max_periods {
             hdrs.shared().write_bytes(slot * SLOT_META_STRIDE, &xfer);
@@ -221,7 +194,6 @@ impl StreamRuntime {
     fn submit_slot(&mut self, slot: usize, token: u64) -> Result<(), DeviceError> {
         let meta_off = (slot * SLOT_META_STRIDE) as u64;
         let data_off = (slot * PERIOD_STRIDE_BYTES) as u64;
-        // Clear previous status bytes before handing buffer back to the device.
         self.status.shared().write64(slot * SLOT_META_STRIDE, 0);
 
         let hdr_buf = Buffer { address: self.hdrs.device_address() + meta_off, len: PCM_XFER_SIZE as u32, device_writes: false };
@@ -239,7 +211,6 @@ impl StreamRuntime {
         Ok(())
     }
 
-    /// Submit up to `max_periods` buffers on stream start.
     fn prime_buffers(&mut self) -> Result<(), DeviceError> {
         let mut submitted = 0usize;
         while let Some((slot, token)) = self.sched.take_free_slot() {
@@ -258,7 +229,6 @@ impl StreamRuntime {
         Ok(())
     }
 
-    /// Drain any already-completed buffers after stopping a stream without resubmitting.
     fn drain_stopped(&mut self) -> Result<(), DeviceError> {
         while let Some((token, written)) = self.queue.pop()? {
             let (_, slot) = decode_token(token);
@@ -282,7 +252,6 @@ impl StreamRuntime {
     }
 }
 
-/// Top-level `virtio-sound` driver state.
 struct SoundDriver {
     transport: Transport,
     signals: Signals,
@@ -296,7 +265,6 @@ struct SoundDriver {
     _interrupts: Vec<Interrupt>,
     config_shared: bool,
     deferred_signals: u64,
-    /// Badge of the RPC caller currently being dispatched.
     caller: u64,
 }
 
@@ -309,7 +277,6 @@ impl SoundDriver {
     }
 
     fn shutdown(&mut self) -> ! {
-        // Best-effort stop & release both directions before resetting device.
         self.stop_direction_best_effort(Direction::Playback);
         self.stop_direction_best_effort(Direction::Capture);
         if let Some(p) = &mut self.playback {
@@ -341,11 +308,6 @@ impl SoundDriver {
         }
     }
 
-    /// Transition a hardware PCM stream cleanly back to `HwPcmState::Idle` (or `ParamsSet`),
-    /// strictly obeying Virtio 1.2 §5.14.6.6:
-    /// - `Running` -> `R_PCM_STOP` -> `Stopped` -> `R_PCM_RELEASE` -> `Idle`
-    /// - `Stopped` | `Prepared` -> `R_PCM_RELEASE` -> `Idle`
-    /// - `Idle` | `ParamsSet` -> no-op (never sends `STOP` twice or `RELEASE` from `Idle`/`ParamsSet`).
     fn release_hardware_to_idle(&mut self, direction: Direction, best_effort: bool) -> Result<(), Error> {
         let Some(stream_id) = self.geom.stream_id(direction) else {
             return Err(Error::Unsupported);
@@ -361,7 +323,6 @@ impl SoundDriver {
                     }
                 }
                 Err(DeviceError::Refused(_, _)) => {
-                    // Stream was not stopped; do not issue R_PCM_RELEASE from Running.
                     if let Some(rt) = self.stream_mut(direction) {
                         rt.last_progress_ns = 0;
                     }
@@ -392,8 +353,6 @@ impl SoundDriver {
                 {
                     self.give_up(e);
                 }
-                // Per Virtio 1.2 §5.14.6.6.2.5, the device MUST complete all pending
-                // I/O buffers for the stream before completing R_PCM_RELEASE.
                 if rel_ok && !best_effort && rt.sched.in_flight_count() > 0 {
                     self.give_up(DeviceError::Protocol("device completed R_PCM_RELEASE with pending PCM buffers"));
                 }
@@ -428,8 +387,6 @@ impl SoundDriver {
         }
     }
 
-    /// Detect if the client holding `direction` revoked its ring frame or exited;
-    /// if so, stop DMA cleanly and release the direction (`in_use` cleared).
     fn reap_gone_client(&mut self, direction: Direction) -> bool {
         let gone = self.stream_mut(direction).is_some_and(|rt| rt.client.as_ref().is_some_and(|c| !c.is_alive()));
         if !gone {
@@ -537,7 +494,6 @@ impl SoundDriver {
                                     if StreamScheduler::client_wants_wake(&client.mapped.region()) {
                                         wake_cap = Some(client.events.cap());
                                     }
-                                    // Re-check liveness before resubmitting so revoked rings stop immediately.
                                     if client.is_alive()
                                         && !stop_on_device_err
                                         && let Some(new_tok) = rt.sched.take_slot(slot)
@@ -573,8 +529,6 @@ impl SoundDriver {
         if stop_on_device_err {
             self.stop_direction_best_effort(direction);
         }
-        // Re-check client liveness after processing in case ring was revoked mid-batch.
-        // Only signal `wake_cap` if the client was NOT reaped (reaping drops `client.events`).
         if !self.reap_gone_client(direction)
             && let Some(cap) = wake_cap
         {
@@ -697,8 +651,6 @@ impl protocol::Server<Handle> for SoundDriver {
             return Ok(StartReply {});
         }
 
-        // Guarantee hardware is in `Idle` or `ParamsSet` before `R_PCM_SET_PARAMS`
-        // (QEMU rejects `SET_PARAMS` with `S_BAD_MSG` if left in `Stopped` or `Running`).
         if need_pre_release {
             self.release_hardware_to_idle(direction, false)?;
         }
@@ -735,7 +687,6 @@ impl protocol::Server<Handle> for SoundDriver {
                     }
                 }
                 Err(DeviceError::Refused(_, _)) => {
-                    // Roll back Prepared -> Idle cleanly; fatal transport errors still give_up.
                     let _ = self.release_hardware_to_idle(direction, false);
                     if let Some(rt) = self.stream_mut(direction) {
                         rt.sched.abort_start();
@@ -819,7 +770,6 @@ impl Events for SoundDriver {
     }
 
     fn deadline(&self) -> Option<u64> {
-        // Zero idle wakeups when stopped: returns `None` whenever no direction is actively streaming.
         let limit = silica_driver::io_limit(IO_TIMEOUT_NS);
         let tx = self.playback.as_ref().and_then(|rt| rt.deadline(limit));
         let rx = self.capture.as_ref().and_then(|rt| rt.deadline(limit));
@@ -833,7 +783,6 @@ impl Events for SoundDriver {
         if let Err(e) = check_device_alive(&self.transport) {
             self.give_up(e);
         }
-        // Poll queues once to recover from any missed interrupt (Fault::Missed).
         let _ = self.drain_events();
         let _ = self.process_stream_completions(Direction::Playback);
         let _ = self.process_stream_completions(Direction::Capture);
@@ -926,7 +875,6 @@ fn run(info: &ProcessInfo) -> Result<i64, DeviceError> {
         ControlChannel { queue: controlq, req: dma.memory(12, false)?, resp: dma.memory(12, true)?, dedicated_irq: dedicated_ctrl, seq: 0 };
     let event_bufs = dma.memory(12, true)?;
 
-    // DRIVER_OK before issuing R_PCM_INFO on controlq (Virtio 1.2 §3.1.1).
     transport.start();
 
     let mut deferred_signals = 0u64;
@@ -943,13 +891,6 @@ fn run(info: &ProcessInfo) -> Result<i64, DeviceError> {
         _ => DeviceError::Protocol("malformed or truncated R_PCM_INFO response"),
     })?;
 
-    // Quiesce any PCM streams left active across DEVICE_STATUS=0 reset (e.g. after a
-    // mid-stream kill/restart on QEMU virtio-sound-pci, whose virtio_snd_reset() clears
-    // cmdq without stopping active audio voices or flushing pending VirtIOSoundPCMBuffers).
-    // Issuing R_PCM_STOP + R_PCM_RELEASE stops the audio backend and synchronously flushes
-    // any stale VirtQueueElements into our temporary Phase 1 queues; if any stream was
-    // active/prepared, we immediately reset and re-initialize pristine virtqueues before
-    // serving clients.
     let mut had_stale_stream = false;
     for id in 0..stream_count as u32 {
         match ctrl.exec_status(&transport, &signals, &mut deferred_signals, "R_PCM_STOP", &PcmHdr::stop(id).encode()) {
@@ -966,9 +907,6 @@ fn run(info: &ProcessInfo) -> Result<i64, DeviceError> {
 
     let features = if had_stale_stream {
         println!("virtio-sound: released active stream(s) left across reset; re-initializing virtqueues");
-        // Reset the device (via `negotiate`) before dropping live virtqueues so
-        // `DmaMemory::drop` never unmaps active queue rings from the IOMMU while
-        // the device is still in DRIVER_OK.
         let re_features = transport.negotiate(&dma, F_RING_EVENT_IDX, 0)?;
         let ControlChannel { queue: old_ctrlq, req, resp, dedicated_irq, .. } = ctrl;
         drop(old_ctrlq);
@@ -988,8 +926,6 @@ fn run(info: &ProcessInfo) -> Result<i64, DeviceError> {
         features
     };
 
-    // A processor idling for a control completion sees the device write it
-    // without waiting for MSI-X injection when controlq owns its vector.
     if let Some(ctrl_irq) = &ctrl.dedicated_irq
         && let Err(e) = ctrl.queue.watch(ctrl_irq)
     {
@@ -1004,9 +940,6 @@ fn run(info: &ProcessInfo) -> Result<i64, DeviceError> {
         return Ok(0);
     };
 
-    // Watch dedicated TX/RX queue interrupts before any PCM buffer is submitted
-    // so an idling CPU observes used.idx writes without MSI-X injection latency.
-    // Stopped streams submit zero buffers and return deadline() == None (0 idle wakeups).
     let playback = match geom.playback_stream {
         Some(id) => {
             if let Some(idx) = tx_irq_idx

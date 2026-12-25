@@ -1,24 +1,3 @@
-//! The superblock, and the log it carries.
-//!
-//! Blocks 0 and 1 each hold a superblock; a commit writes the one its
-//! transaction number's parity names, so the newest is always beside the
-//! one before. A superblock is 512 bytes in the clear (what the volume is,
-//! and the volume key wrapped for whoever may open it), then the tag and
-//! the sealed rest: the roots of the last checkpoint, and the log of what
-//! changed since.
-//!
-//! | offset | field |
-//! | --- | --- |
-//! | 0 | `SILICAFS` |
-//! | 8 | u32 version (3; 2 is read and kept, see [`crate::name_hash`]) |
-//! | 12 | u32 block size (4096) |
-//! | 16 | uuid (16) |
-//! | 32 | u64 transaction |
-//! | 40 | u64 blocks |
-//! | 48 | 4 key slots of 64: u8 kind, 3 zero, nonce (12), wrapped key (48) |
-//! | 512 | tag (16) over the header and the rest |
-//! | 528 | sealed: tree root (28), bitmap root (28), u64 next object, u64 free blocks at the checkpoint, u32 flags, log chain head (28), u32 chain length, u32 log length, log |
-
 use alloc::vec::Vec;
 
 use crate::crypt::{self, Keeper, Ptr};
@@ -26,38 +5,26 @@ use crate::node::{Key, MAX_VAL};
 use crate::{BLOCK, Error};
 
 const MAGIC: &[u8; 8] = b"SILICAFS";
-/// The version a new volume has. One of version 2 is mounted as it is and
-/// stays version 2: the two differ only in how names are placed.
 pub const VERSION: u32 = 3;
 const VERSIONS: core::ops::RangeInclusive<u32> = 2..=VERSION;
 const HEADER: usize = 512;
 const BODY: usize = HEADER + 16;
 const FIXED: usize = 112;
-/// Bytes of log a superblock holds.
 pub const LOG_ROOM: usize = BLOCK - BODY - FIXED;
-/// Bytes of log a block of the chain holds, after the pointer to the block
-/// before it and its length.
 pub const CHAIN_ROOM: usize = BLOCK - Ptr::LEN - 4;
 
-/// Key slots in a superblock.
 pub const SLOTS: usize = 4;
 
-/// How a slot gives the volume key.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
     Empty,
-    /// The key itself: a volume anyone may read (its blocks are still
-    /// checked, against accident rather than intent).
     Clear([u8; 32]),
-    /// The key sealed under a key-encryption key, with the nonce used.
     Wrapped([u8; 12], [u8; 48]),
 }
 
 impl Slot {
-    /// Bytes of a slot as a superblock holds it.
     pub const LEN: usize = 64;
 
-    /// The slot as a superblock holds it, into `s` ([`Slot::LEN`] bytes).
     pub fn encode(&self, s: &mut [u8]) {
         s[..Slot::LEN].fill(0);
         match self {
@@ -74,7 +41,6 @@ impl Slot {
         }
     }
 
-    /// The slot `s` holds ([`Slot::LEN`] bytes); an unknown kind is empty.
     pub fn decode(s: &[u8]) -> Option<Slot> {
         let s = s.get(..Slot::LEN)?;
         Some(match s[0] {
@@ -85,9 +51,6 @@ impl Slot {
     }
 }
 
-/// The flag of a superblock written after everything it points at was
-/// flushed. Without it, what the superblock's own transaction wrote went
-/// to the device together with it and is checked when mounting.
 pub const FLUSHED: u32 = 1;
 
 #[derive(Clone)]
@@ -116,7 +79,6 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 impl Super {
-    /// The block for slot `txg & 1`.
     pub fn encode(&self, keeper: &mut dyn Keeper) -> Result<alloc::boxed::Box<[u8; BLOCK]>, Error> {
         assert!(self.log.len() <= LOG_ROOM);
         let mut b = crate::zeroed();
@@ -145,8 +107,6 @@ impl Super {
         Ok(b)
     }
 
-    /// The clear part of the block in slot `at`: enough to find the key.
-    /// `None`: not a superblock of this format.
     pub fn header(b: &[u8; BLOCK]) -> Option<Super> {
         if &b[..8] != MAGIC || !VERSIONS.contains(&u32_at(b, 8)) || u32_at(b, 12) != BLOCK as u32 {
             return None;
@@ -172,7 +132,6 @@ impl Super {
         })
     }
 
-    /// Open the rest of the block in slot `at` whose header is `self`.
     pub fn open(mut self, keeper: &mut dyn Keeper, at: u64, b: &[u8; BLOCK]) -> Result<Super, Error> {
         if self.txg & 1 != at || self.txg >= crypt::LIMIT {
             return Err(Error::Corrupt);
@@ -198,11 +157,6 @@ impl Super {
     }
 }
 
-/// An item's value as an operation carries it: in place up to
-/// [`Val::INLINE`] bytes (an inode, an extent's pointer, a directory item
-/// of a name or two), on the heap past that. Every change to the tree is
-/// an operation the log keeps until the next commit, so values that fit in
-/// place spare a metadata change most of its allocations.
 #[derive(Clone)]
 pub enum Val {
     Inline(u8, [u8; Val::INLINE]),
@@ -218,7 +172,6 @@ impl Val {
         v
     }
 
-    /// Append `bytes`, moving to the heap when they no longer fit in place.
     pub fn extend(&mut self, bytes: &[u8]) {
         match self {
             Val::Inline(n, b) if *n as usize + bytes.len() <= Val::INLINE => {
@@ -235,7 +188,6 @@ impl Val {
         }
     }
 
-    /// Remove the bytes of `range`.
     pub fn remove(&mut self, range: core::ops::Range<usize>) {
         match self {
             Val::Inline(n, b) => {
@@ -277,12 +229,10 @@ impl core::fmt::Debug for Val {
     }
 }
 
-/// One change to the tree, as the log records it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
     Put(Key, Val),
     Del(Key),
-    /// Every item from the first key up to, not including, the second.
     DelRange(Key, Key),
 }
 
@@ -315,7 +265,6 @@ impl Op {
         }
     }
 
-    /// The operations `log` holds, in order.
     pub fn decode_all(mut log: &[u8]) -> Result<Vec<Op>, Error> {
         let mut ops = Vec::new();
         fn take<'a>(log: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
@@ -344,8 +293,6 @@ impl Op {
     }
 }
 
-/// A block of the log's chain: the pointer to the block before it, then
-/// the log bytes it holds.
 pub fn chain_block(prev: &Ptr, log: &[u8]) -> alloc::boxed::Box<[u8; BLOCK]> {
     assert!(log.len() <= CHAIN_ROOM);
     let mut b = crate::zeroed();
@@ -355,7 +302,6 @@ pub fn chain_block(prev: &Ptr, log: &[u8]) -> alloc::boxed::Box<[u8; BLOCK]> {
     b
 }
 
-/// What [`chain_block`] made.
 pub fn chain_parse(b: &[u8; BLOCK]) -> Result<(Ptr, &[u8]), Error> {
     let len = u32_at(b, 28) as usize;
     if len > CHAIN_ROOM {

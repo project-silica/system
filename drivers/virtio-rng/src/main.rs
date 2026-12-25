@@ -1,16 +1,3 @@
-//! The virtio entropy device driver (virtio 1.2, section 5.4): one queue,
-//! whose buffers the device fills with random bytes.
-//!
-//! It provides `silica.entropy.Device` to the entropy service. Each `read`
-//! offers the device one buffer of the size asked (at most 256 bytes) and
-//! answers with what the device wrote into it, which may be less; the
-//! queue never believes a length past the buffer (`silica_driver::virtio`).
-//! The bytes are not tested or conditioned here: the entropy service mixes
-//! them into what it has, so a device that lies weakens nothing.
-//!
-//! A device that does not answer within [`WAIT_NS`], or breaks the queue's
-//! protocol, ends the driver: the device manager starts another, which
-//! resets the device, and the caller's `read` fails (`peer_gone`).
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -26,24 +13,18 @@ use silica_rt::{ProcessInfo, println};
 
 silica_rt::main!(main);
 
-/// The most bytes one read gives.
 const MOST: u32 = 256;
-/// How long the device has to fill a buffer.
 const WAIT_NS: u64 = 1_000_000_000;
 
 struct Rng {
     queue: Queue,
-    /// The buffer the device writes (one page; the first [`MOST`] bytes).
     buffer: DmaMemory,
     interrupt: Interrupt,
     transport: Transport,
-    /// The bytes answered, copied out of the device's buffer.
     out: [u8; MOST as usize],
 }
 
 impl Rng {
-    /// The device cannot be relied on: end, so that the device manager starts
-    /// a driver again, which resets it.
     fn give_up(&self, why: DeviceError) -> ! {
         println!("ERROR: virtio-rng: {why:?}; giving up on the device");
         self.transport.fail();
@@ -58,7 +39,6 @@ impl device::Server<Handle> for Rng {
             return Ok(ReadReply { data: &[] });
         }
         let b = Buffer { address: self.buffer.device_address(), len: n, device_writes: true };
-        // One request at a time: the queue is empty when a read starts.
         if self.queue.add(&[b], 0).is_err() {
             self.give_up(DeviceError::Protocol("the queue is full with nothing in it"));
         }
@@ -75,14 +55,9 @@ impl device::Server<Handle> for Rng {
                     return Ok(ReadReply { data: &self.out[..written as usize] });
                 }
                 Ok(None) => {
-                    // A device that gave up asks to be reset (its configuration
-                    // interrupt is the queue's): it fills nothing now.
                     if self.transport.needs_reset() {
                         self.give_up(DeviceError::Protocol("the device asks to be reset"));
                     }
-                    // After `wait` times out, check the used ring one final
-                    // time (via the next iteration) so a completion arriving
-                    // at the deadline or with a missed IRQ still succeeds.
                     if timed_out {
                         self.give_up(DeviceError::Timeout("the device filled no buffer"));
                     }

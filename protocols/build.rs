@@ -1,5 +1,3 @@
-//! Generates the Rust modules of the system's protocols into OUT_DIR.
-
 fn main() {
     idlc::build(&silica_interfaces::sources(&[
         "silica/audio/device.idl",

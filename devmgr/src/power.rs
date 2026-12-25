@@ -1,19 +1,11 @@
-//! The machine's ACPI fixed power button: the PM1 event registers and the
-//! SCI, as the FADT names them. The other ACPI events (general-purpose
-//! events, the embedded controller) need the AML interpreter (E03): they
-//! are switched off here, so the shared interrupt line stays quiet.
-
 use crate::Manager;
 use libsys::{self as sys, Cap, Rights};
 use silica_formats::acpi;
 
-/// PM1 status and enable bit of the fixed power button.
 const PWRBTN: u16 = 1 << 8;
 
-/// The bit of the device manager's notification the button sets.
 pub const BUTTON: u64 = 1 << 32;
 
-/// The power button, its interrupt bound to a notification.
 pub struct Button {
     ports: Cap,
     lines: Cap,
@@ -22,9 +14,6 @@ pub struct Button {
 }
 
 impl Button {
-    /// Find the button in the FADT, quiet every other ACPI event, and let
-    /// the button interrupt.
-    /// Its interrupt signals `sender` (the bit [`BUTTON`]).
     pub fn new(m: &mut Manager, ports: Cap, lines: Cap, sender: Cap) -> Result<Button, &'static str> {
         if !matches!(sys::inspect_slot(silica_rt::slots::SPACE, ports.0), Ok(Some(_))) {
             return Err("this machine has no I/O ports");
@@ -44,16 +33,13 @@ impl Button {
         }
         let out16 = |port: u16, v: u16| sys::port_out(ports, port, 2, v as u32);
         let out8 = |port: u16, v: u8| sys::port_out(ports, port, 1, v as u32);
-        // General-purpose events off, and their status cleared.
         let (gpe, gpe_len) = (p.gpe0.0, p.gpe0.1 as u16 / 2);
         for i in 0..gpe_len {
             let _ = out8(gpe + gpe_len + i, 0);
             let _ = out8(gpe + i, 0xFF);
         }
-        // Only the power button among the fixed events; its old status gone.
         out16(status + half, PWRBTN).map_err(|_| "the PM1 enable register cannot be written")?;
         out16(status, 0xFFFF).map_err(|_| "the PM1 status register cannot be written")?;
-        // The SCI: level-triggered, active low, unless the MADT says otherwise.
         let sci = p.sci as u32;
         let flags = interrupt_flags(m, sci).unwrap_or(sys::IRQ_LEVEL | sys::IRQ_ACTIVE_LOW);
         sys::irq_bind(lines, sci, sender, flags).map_err(|_| "the SCI cannot be bound")?;
@@ -61,9 +47,6 @@ impl Button {
         Ok(Button { ports, lines, status, sci })
     }
 
-    /// The notification the button's interrupt signals.
-    /// The interrupt came: whether it was the button (its status is
-    /// cleared, and the line let go either way).
     pub fn pressed(&self) -> bool {
         let pressed = sys::port_in(self.ports, self.status, 2).is_ok_and(|v| v as u16 & PWRBTN != 0);
         if pressed {
@@ -74,8 +57,6 @@ impl Button {
     }
 }
 
-/// The trigger and polarity the MADT's interrupt source overrides give
-/// global interrupt `gsi`, as `IrqBind` flags.
 fn interrupt_flags(m: &mut Manager, gsi: u32) -> Option<u64> {
     let rsdp = m.info.rsdp;
     let mut read = |a: u64, b: &mut [u8]| m.read(a, b);

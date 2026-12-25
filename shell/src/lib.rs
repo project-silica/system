@@ -1,5 +1,3 @@
-//! Interactive home shell. The boot console's machine-control grants never
-//! enter this library. A tab supplies its own terminal and session endpoints.
 #![no_std]
 #![forbid(unsafe_code)]
 extern crate alloc;

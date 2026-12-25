@@ -1,29 +1,3 @@
-//! The filesystem service: a `silica-fs` volume on the machine's data
-//! partition, served as `silica.fs.Directory` and `silica.fs.File`.
-//!
-//! The server is `silica-fs-serve`'s, which every volume is served by: a
-//! capability to a directory or a file is a capability to this service's
-//! endpoint whose badge says which object and which rights.
-//!
-//! # The volume
-//!
-//! It lies on the partition whose GPT type is [`DATA`], opened through the
-//! block server. Its key is wrapped under a key made from the machine's
-//! secret (on no disk), so the partition read on another machine, or by a
-//! program that reaches the disk's blocks, is noise. Neither key is ever
-//! here: both are in `fskey`, whose address space is isolated (`secrets`),
-//! which seals and opens the blocks this service writes and reads
-//! (`keeper`). This address space, which every program's calls enter, is
-//! not isolated, and a call answered from memory reaches no key. A partition of that
-//! type whose first two blocks are zeros has never held a volume and is
-//! given one. A partition that holds anything else is left alone: the
-//! service says why and answers every call `no_volume`.
-//!
-//! # When the device fails
-//!
-//! The engine stops writing at the first write that fails and the service
-//! ends; the service manager starts it again and the volume is mounted as
-//! its last commit left it. Nothing that `sync` returned for is lost.
 #![no_std]
 #![no_main]
 
@@ -56,9 +30,6 @@ use store::Store;
 
 silica_rt::main!(main);
 
-/// Grants: the service's endpoint, the block server, the device manager
-/// (to hear of disks), the volume's key holder (`keeper::SEAL`), and
-/// `boot.slot` (when booted from an installed disk).
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const PARTITIONS: Cap = Cap(slots::FIRST_GRANT + 1);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -67,14 +38,11 @@ const BOOTED: u64 = slots::FIRST_GRANT + 4;
 const NO_PARTITION: &str = "no disk has a Silica data partition";
 const LOCKED: &str = "the volume on the data partition is sealed to another key; it is left as it is";
 const NO_SECRET: &str = "the machine has no secret to seal a volume with (fskey clear=1 makes one anyone can read)";
-/// The key slots of a volume: the machine's, and its recovery key's.
 const MACHINE_SLOT: usize = 0;
 const RECOVERY_SLOT: usize = 1;
 
-/// The GPT type of a Silica data partition.
 const DATA: &str = "53494c49-4341-4653-8000-646174615f31";
 
-/// The machine's volume, when it is mounted.
 struct Machine {
     fs: Option<Fs<Store>>,
     booted: Option<Booted>,
@@ -94,15 +62,11 @@ impl Host for Machine {
 
     fn recovery_key(&mut self, out: &mut Vec<u8>) -> Result<(), DirError> {
         let fs = self.fs.as_mut().ok_or(DirError::NoVolume)?;
-        // The key holder makes the key and the slot it opens; the key
-        // passes through here on its way to the caller, and is wiped.
         let mut holder = keeper::client();
         let made = holder.slot(&fs.uuid(), true).map_err(|_| DirError::Io)?;
         let slot = Slot::decode(made.slot).ok_or(DirError::Io)?;
         let mut key = [0u8; 32];
         key.copy_from_slice(made.key.get(..32).ok_or(DirError::Io)?);
-        // Both superblocks carry the new slot before the key leaves: a
-        // key returned always opens, and the one before it no longer does.
         let set = fs.put_slot(RECOVERY_SLOT, slot);
         out.extend_from_slice(&key);
         silica_crypto::wipe(&mut key);
@@ -131,7 +95,6 @@ impl Host for Machine {
     }
 }
 
-/// Read a fixed-length file lent read-only by `init` (`files = [...]`).
 #[cold]
 #[inline(never)]
 fn boot_slot() -> Option<Booted> {
@@ -142,7 +105,6 @@ fn boot_slot() -> Option<Booted> {
     Booted::decode(&out)
 }
 
-/// Format a 16-byte GPT GUID in the same lowercase text form as `partitions`.
 #[cold]
 #[inline(never)]
 fn format_guid(g: &[u8; 16]) -> String {
@@ -155,12 +117,6 @@ fn format_guid(g: &[u8; 16]) -> String {
     )
 }
 
-/// The data partition, if the machine has one.
-///
-/// When booted from an installed disk (`boot.slot` carries that disk's GPT
-/// GUID), only the `DATA` partition on that disk is accepted; if two disks
-/// carry the same GUID, neither is mounted (fail closed). When booted from a
-/// live image without `boot.slot`, the first `DATA` partition is used.
 #[cold]
 #[inline(never)]
 fn data_partition(booted: Option<Booted>) -> Result<u32, &'static str> {
@@ -197,28 +153,12 @@ fn data_partition(booted: Option<Booted>) -> Result<u32, &'static str> {
     }
 }
 
-/// Mount the machine's volume, making it first on a partition that never
-/// held one. With `recovery`: the volume there, which the machine's key
-/// does not open, opened with its recovery key and sealed to the
-/// machine's key from now on (the key it was sealed to before no longer
-/// opens it).
-///
-/// Which keys open it is the key holder's to say (`fskey`): the volume is
-/// sealed to this machine's key, or, on an image that says so (`clear`),
-/// to none; a sealed machine never takes a volume in the clear for its
-/// own, or whoever can write the disk could give it one.
 #[cold]
 #[inline(never)]
 fn volume(recovery: Option<&[u8; 32]>, booted: Option<Booted>) -> Result<Fs<Store>, &'static str> {
     let id = data_partition(booted)?;
     let disk = Disk::open_partition(PARTITIONS, id).map_err(|_| "the data partition cannot be opened")?;
     let mut store = Store::new(disk)?;
-    // The engine's share of the memory the service was started with
-    // (`memory` in its declaration, the one number to change): nine
-    // sixteenths of half of what is left beside the device's buffers, which with
-    // what the engine keeps around each block is some seven tenths. The
-    // engine holds no more whatever its clients do (its
-    // `tests/memory.rs`); the rest is the service's own.
     let sixteenth = (silica_rt::mem::available() / 2 / silica_fs::BLOCK as u64 / 16) as usize;
     if sixteenth < 32 {
         return Err("the service has too little memory for a volume");
@@ -264,9 +204,6 @@ fn volume(recovery: Option<&[u8; 32]>, booted: Option<Booted>) -> Result<Fs<Stor
     Ok(fs)
 }
 
-/// What the service's notification is signalled with: the device manager's
-/// word that a disk gained or lost its driver, the kernel's that a lock's
-/// holder is gone, and `silica_rt::mem::watch_low` for live cache trimming.
 const DISKS: u64 = 1;
 const UNLOCKED: u64 = 2;
 const LOW_MEM: u64 = 4;
@@ -295,8 +232,6 @@ impl Events for Service {
         if signals & UNLOCKED != 0 {
             self.0.unlocked();
         }
-        // Live elastic memory-pressure trimming (M5-09): shed clean cached
-        // pages, tree nodes, and lent files without losing dirty data.
         if signals & LOW_MEM != 0 {
             if let Some(fs) = self.0.host.fs.as_mut() {
                 fs.trim_clean(1);
@@ -304,7 +239,6 @@ impl Events for Service {
             self.0.shrink();
             let _ = silica_rt::mem::trim();
         }
-        // The data partition may be there now.
         if signals & DISKS != 0 && self.0.host.fs.is_none() {
             self.mount(false);
         }
@@ -312,9 +246,6 @@ impl Events for Service {
 }
 
 impl Service {
-    /// Mount the volume if its partition is there. A machine whose disks
-    /// are still on their way has none yet, which is said only when
-    /// `first`; whoever watches the root hears when it comes.
     #[cold]
     #[inline(never)]
     fn mount(&mut self, first: bool) {
@@ -330,8 +261,6 @@ impl Service {
 }
 
 fn main(_info: &'static ProcessInfo) -> i64 {
-    // Told of disks from before the first look for the partition, so none
-    // arrives between the look and the wait.
     let Ok(changed) = Object::new(ObjectType::Notification, 0) else {
         println!("ERROR: fsd: no memory for a notification");
         return 1;
@@ -345,13 +274,9 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     }
     let booted = boot_slot();
-    // Half of the memory is for files lent to those who map them (`volume`
-    // says what the other half is for).
     let windows = silica_rt::mem::available() / 2;
     let mut service = Service(Server::new(Machine { fs: None, booted }, ENDPOINT, changed.cap(), UNLOCKED, windows));
     service.mount(true);
-    // Arm low-memory watch at 1/16 of remaining available memory so `fsd` trims
-    // clean page/tree caches proactively under pressure instead of failing.
     if let Some(slot) = free_slot() {
         if sys::cap_derive(slots::SPACE, slot, changed.cap(), Rights::WRITE, LOW_MEM).is_ok() {
             let mark = (silica_rt::mem::available() / 16).max(512 * 1024);

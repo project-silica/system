@@ -1,14 +1,3 @@
-//! Checks the block server (`silica.block.Partitions`) on the first
-//! partition of the first disk, opened as a disk of its own
-//! (`silica_block::client::Disk::open_partition`): its block 0 is the disk's
-//! block where the partition starts (read through the whole disk too), it
-//! says it has the partition's blocks, a request past its end is refused
-//! (the driver enforces the capability's range), and a write to its last
-//! block reads back through the whole disk at the right place (and is put
-//! back). Prints `TEST partitions.<name> PASS` for each.
-//!
-//! Grants: 0 the device manager, 1 the block server, 2 the block server
-//! (list only), 3 the device manager (list only).
 #![no_std]
 #![no_main]
 
@@ -36,13 +25,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     }
 }
 
-/// Wait until the block server lists partitions (as many as
-/// `partcheck.partitions=<n>` says, when it says), woken by the device
-/// manager each time a disk gains or loses its driver (`watch` first, then
-/// `list`, so no change between them is missed). The block server serves
-/// from its start with the disks it has; a disk still on its way is the
-/// client's to wait for, on the device manager's word. The bound is a
-/// backstop: past it no disk came, which is this test's failure.
 fn wait_for_partitions(devices: Cap, list: &mut partitions::Client<Channel, Handle>) -> Result<(), &'static str> {
     use silica_rt::sys::{self, ObjectType, Rights, Wait};
     let changed = silica_rt::mem::Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
@@ -78,9 +60,6 @@ fn run() -> Result<(), &'static str> {
     let server = Cap(slots::FIRST_GRANT + 1);
     let mut list = partitions::Client::<Channel, Handle>::from(Channel::new(server));
     wait_for_partitions(devices, &mut list)?;
-    // Asked to (`partcheck.direct=1`, beside a block server that abuses
-    // `delegate`): the disk through the device manager alone, this
-    // program's own share at the driver, connected, with memory, read.
     if silica_rt::option("direct").is_some() {
         let disk_id = list.list(0).ok().and_then(|r| r.partitions.iter().next().map(|p| p.disk)).ok_or("no disk")?;
         let mut whole =
@@ -92,10 +71,6 @@ fn run() -> Result<(), &'static str> {
         pass("direct");
         return Ok(());
     }
-    // Every partition of every disk, part after part: as many as the
-    // machine's disks have (`partcheck.partitions=<n>` says how many to
-    // expect: a disk with a full table of 128 is one before which the list
-    // was refused to every caller, too long for one message).
     let (mut all, mut ids, mut from, mut parts) = (0u32, silica_rt::alloc::vec::Vec::new(), 0, 0);
     loop {
         let part = list.list(from).map_err(|_| "the block server does not answer")?;
@@ -143,14 +118,12 @@ fn run() -> Result<(), &'static str> {
     let m = memory.shared();
     let deadline = || Some(silica_rt::clock().now() + 5 * SECOND);
     let req = |op, block, offset, n, tag| Request { op, memory: 0, block, offset, blocks: n, tag };
-    // Block 0 of the partition is the disk's block `first`.
     part.run(&req(Op::Read, 0, 0, 1, 1), deadline()).map_err(|_| "reading the partition's block 0 failed")?;
     whole.run(&req(Op::Read, first, bs as u32, 1, 2), deadline()).map_err(|_| "reading the disk failed")?;
     if (0..bs).step_by(8).any(|i| m.read64(i) != m.read64(bs + i)) {
         return Err("the partition's block 0 is not the disk's block where it starts");
     }
     pass("offset");
-    // Past its end, nothing.
     for (r, what) in [
         (req(Op::Read, blocks, 0, 1, 3), "its first block past the end"),
         (req(Op::Read, blocks - 1, 0, 2, 4), "a read running past the end"),
@@ -164,7 +137,6 @@ fn run() -> Result<(), &'static str> {
         }
     }
     pass("confined");
-    // A write to its last block lands on the disk's block first + blocks - 1.
     let last = blocks - 1;
     part.run(&req(Op::Read, last, 0, 1, 5), deadline()).map_err(|_| "reading the last block failed")?;
     for i in (0..bs).step_by(8) {
@@ -179,8 +151,6 @@ fn run() -> Result<(), &'static str> {
     }
     pass("write");
 
-    // What a capability's scopes allow (`silica_protocols::scope`): the
-    // third grant may list partitions and not open them.
     let mut listing = partitions::Client::<Channel, Handle>::from(Channel::new(Cap(slots::FIRST_GRANT + 2)));
     match listing.open(id, None) {
         Err(silica_idl_rt::CallError::Error(partitions::Error::Refused)) => {}
@@ -195,9 +165,6 @@ fn run() -> Result<(), &'static str> {
     }
     pass("scopes");
 
-    // The fourth grant may see the devices and not open them: it lists the
-    // disk, and its open of the disk's driver is refused (a program that
-    // only shows devices was given `open` of every class with `list`).
     let mut seeing = manager::Client::<Channel, Handle>::from(Channel::new(Cap(slots::FIRST_GRANT + 3)));
     let seen = seeing.list(manager::Class::Block, 0).map_err(|_| "the device manager does not answer a list-only capability")?;
     if !seen.devices.iter().any(|d| d.id == disk_id) {
@@ -213,10 +180,6 @@ fn run() -> Result<(), &'static str> {
     }
     pass("device_list");
 
-    // Opening a partition again and again, each open let go of (each asks
-    // the driver to narrow the disk's capability, a window of its own):
-    // what was let go of is given back, so the windows are not used up
-    // (they were, at 256 opens).
     for n in 0..300 {
         if let Err(e) = list.open(id, None) {
             println!("partcheck: open {n} of the same partition: {e:?}");
@@ -225,12 +188,6 @@ fn run() -> Result<(), &'static str> {
     }
     pass("opens_bounded");
 
-    // A partition's client narrowing its capability as often as it likes,
-    // holding every window it is given: it gets a few under its own, and
-    // the disk's holders can still narrow theirs (a client once used up
-    // every window there was, and no partition could be opened after it).
-    // Windows it lets go of are its own to have again, so it holds them.
-    // The capability is kept while it is used: dropping it deletes it.
     let opened = list.open(id, None).map_err(|_| "the partition cannot be opened")?.device;
     let mut inside = device::Client::<Channel, Handle>::from(Channel::new(opened.cap()));
     let mut kept = silica_rt::alloc::vec::Vec::new();
@@ -254,11 +211,6 @@ fn run() -> Result<(), &'static str> {
     }
     pass("narrowing_bounded");
 
-    // A flush through a partition reaches the device only when a write
-    // needs it: one with nothing written since the last makes the device
-    // do nothing (any partition's client could make the whole disk flush
-    // at any rate). Traced (bit 62 of the tag), so the driver says whether
-    // the device was given it.
     let flush = |tag| Request { op: Op::Flush, memory: 0, block: 0, offset: 0, blocks: 0, tag: TRACED | tag };
     if part.info().write_cache {
         part.run(&flush(20), deadline()).map_err(|_| "a flush failed")?;
@@ -269,7 +221,6 @@ fn run() -> Result<(), &'static str> {
                 return Err("a flush with nothing written since the last made the device flush the whole disk");
             }
         }
-        // And one after a write does reach it.
         part.run(&req(Op::Write, last, 0, 1, 31), deadline()).map_err(|_| "a write failed")?;
         part.run(&flush(32), deadline()).map_err(|_| "a flush after a write failed")?;
         let (_, started, _) = part.trace(TRACED | 32).map_err(|_| "the driver lost a traced flush")?;
@@ -279,10 +230,6 @@ fn run() -> Result<(), &'static str> {
     }
     pass("flush_bounded");
 
-    // Two openers of one partition are two holders: the second cannot
-    // touch the first's connection, its memory or its traces (every holder
-    // of a partition once shared one badge, so a second opener removed the
-    // first's memory and read its traces, and could not connect at all).
     part.run(&req(Op::Read, 0, 0, 1, TRACED | 40), deadline()).map_err(|_| "a traced read failed")?;
     let second = list.open(id, None).map_err(|_| "the partition cannot be opened a second time")?.device;
     let mut other = device::Client::<Channel, Handle>::from(Channel::new(second.cap()));
@@ -302,9 +249,6 @@ fn run() -> Result<(), &'static str> {
     drop(again);
     pass("holders_apart");
 
-    // A holder of the whole disk narrowing as many windows as it likes
-    // takes none of anyone else's: the partition's holder reads on (the
-    // oldest of 128 windows went for each new one, the partitions' first).
     let driver = devices_client.open(disk_id, None).map_err(|_| "the disk's driver cannot be opened")?.driver;
     let mut narrower = device::Client::<Channel, Handle>::from(Channel::new(driver.cap()));
     let mut held = silica_rt::alloc::vec::Vec::new();
@@ -320,11 +264,6 @@ fn run() -> Result<(), &'static str> {
     drop(driver);
     pass("windows_kept");
 
-    // A client opening the disk again and again (each open a capability of
-    // its own, each connected) is refused past its own share, and what it
-    // lets go of is its own again: its partition then connects. (The
-    // other programs' side of this is `run_partitions_peers`: the shell
-    // traces while this program holds all it may.)
     let mut opened_disks = silica_rt::alloc::vec::Vec::new();
     for _ in 0..40 {
         match Disk::open(devices, disk_id) {
@@ -343,11 +282,6 @@ fn run() -> Result<(), &'static str> {
     drop(late);
     pass("connections_bounded");
 
-    // A partition opened and narrowed once, both let go of, again and again:
-    // what was let go of comes back each time, the window under it with
-    // the partition's (before, a window that ever had one under it was
-    // never given back, and after 128 such opens no partition of the disk
-    // could be opened until its driver started again).
     for n in 0..200 {
         let opened = list.open(id, None).map_err(|_| "opening a partition failed after others were opened, narrowed and let go of")?.device;
         let mut c = device::Client::<Channel, Handle>::from(Channel::new(opened.cap()));
@@ -363,25 +297,14 @@ fn run() -> Result<(), &'static str> {
     drop(after);
     pass("reclaimed_with_inner");
 
-    // Asked to (`partcheck.hold=1`): hold all this program may of the disk
-    // (partitions opened, connected, with memory, and windows) and wait to
-    // be asked to end, while another program (the shell's `trace`, typed at
-    // the console port) opens a partition of the same disk.
     if silica_rt::option("hold").is_some() {
         hold(server, devices, id, disk_id)?;
     }
     Ok(())
 }
 
-/// Hold all of the disk this program's share allows, say so, and wait to be
-/// asked to end (`silica_rt::END`).
 fn hold(server: Cap, devices: Cap, id: u32, disk_id: u32) -> Result<(), &'static str> {
     use silica_rt::sys::{self, Wait};
-    // One more partition of the disk, whose driver's end is told on this
-    // program's own events (`HEARD`): another program then opens one too
-    // (the harness's `trace`) and the driver is started again (its
-    // `restart-driver`); this program must still hear of it (each client
-    // of the block server's notice was replaced by the next one's open).
     const HEARD: u64 = 1 << 20;
     let mut list = partitions::Client::<Channel, Handle>::from(Channel::new(server));
     let slot = silica_rt::ipc::free_slot().ok_or("no free slot")?;

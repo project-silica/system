@@ -1,13 +1,8 @@
-//! SHA-256 (FIPS 180-4) and HMAC-SHA-256 (RFC 2104): what a TPM 2.0 and
-//! UEFI's measurements speak. Silica's own structures use BLAKE2s; this is
-//! here for the peers that do not.
-
 use silica_accel::sha256::blocks;
 
 pub const LEN: usize = 32;
 const BLOCK: usize = 64;
 
-/// A hash under way.
 #[derive(Clone)]
 pub struct Sha256 {
     h: [u32; 8],
@@ -63,7 +58,6 @@ impl Sha256 {
         let bits = self.bytes.wrapping_mul(8);
         let mut pad = [0u8; BLOCK + 8];
         pad[0] = 0x80;
-        // To 56 bytes into a block, then the length.
         let zeros = (BLOCK + 56 - 1 - self.filled) % BLOCK;
         self.update_raw(&pad[..1 + zeros]);
         self.update_raw(&bits.to_be_bytes());
@@ -81,7 +75,6 @@ impl Sha256 {
     }
 }
 
-/// The hash of `parts`, one after another.
 pub fn hash(parts: &[&[u8]]) -> [u8; LEN] {
     let mut h = Sha256::new();
     for p in parts {
@@ -90,7 +83,6 @@ pub fn hash(parts: &[&[u8]]) -> [u8; LEN] {
     h.finish()
 }
 
-/// HMAC-SHA-256 of `parts` under `key` (any length).
 pub fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; LEN] {
     let mut k = [0u8; BLOCK];
     if key.len() > BLOCK {
@@ -128,7 +120,6 @@ mod tests {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
     }
 
-    /// FIPS 180-4's examples and the lengths around a block's padding.
     #[test]
     fn fips_180_4_vectors() {
         assert_eq!(hash(&[b""])[..], hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
@@ -141,7 +132,6 @@ mod tests {
         assert_eq!(hash(&[&million])[..], hex("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
     }
 
-    /// However the input is cut into updates, the hash is the same.
     #[test]
     fn updates_in_any_pieces() {
         let data: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
@@ -153,7 +143,6 @@ mod tests {
         }
     }
 
-    /// RFC 4231, test cases 1, 2, 3, 6 and 7.
     #[test]
     fn rfc_4231_hmac_vectors() {
         assert_eq!(hmac(&[0x0b; 20], &[b"Hi There"])[..], hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"));

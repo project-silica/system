@@ -1,9 +1,3 @@
-//! Capability-scoped `wasi:sockets` backend over `silica.net.{Tcp,Udp,Dns}`.
-//!
-//! Default-deny: when `tcp=` or `dns=` is not explicitly granted, every
-//! connect/bind/listen/resolve call returns `net_code::ACCESS_DENIED` without
-//! touching any ambient authority.
-
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -17,7 +11,6 @@ use silica_rt::mem::{OwnedObject, SharedMemory};
 use silica_rt::ring::{Read, STREAM_HEADER, StreamConsumer, StreamProducer};
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 
-/// `wasi:sockets/network` `error-code`.
 #[allow(dead_code)]
 pub mod net_code {
     pub const UNKNOWN: u8 = 0;
@@ -43,7 +36,6 @@ pub mod net_code {
     pub const PERMANENT_RESOLVER_FAILURE: u8 = 20;
 }
 
-/// 64 KiB shared TCP ring frame split into four 16 KiB connection blocks.
 const TCP_MEM_BITS: u8 = 16;
 const TCP_BLOCK_BITS: u8 = 14;
 const TCP_BLOCKS: usize = 1 << (TCP_MEM_BITS - TCP_BLOCK_BITS);
@@ -106,7 +98,6 @@ pub fn dns_code(e: CallError<DnsError>) -> u8 {
     }
 }
 
-/// Derive a capability into a fresh slot, optionally badged.
 fn lend(cap: Cap, rights: Rights, badge: u64) -> Result<Handle, u8> {
     let slot = free_slot().ok_or(net_code::OUT_OF_MEMORY)?;
     if sys::cap_derive(silica_rt::slots::SPACE, slot, cap, rights, badge).is_err() {
@@ -116,7 +107,6 @@ fn lend(cap: Cap, rights: Rights, badge: u64) -> Result<Handle, u8> {
     Ok(Handle::new(Cap(slot)))
 }
 
-/// Shared per-Host TCP pool backing active `wasi:sockets/tcp` connections.
 pub struct TcpPool {
     client: tcp::Client<Channel, Handle>,
     memory: SharedMemory,
@@ -140,7 +130,6 @@ impl TcpPool {
                 self.free_mask &= !(1 << b);
                 let off = b << TCP_BLOCK_BITS;
                 let region = self.memory.shared();
-                // Zero both 64-byte stream headers before handing the block to the stack.
                 for w in (0..128).step_by(8) {
                     region.write64(off + w, 0);
                 }
@@ -245,7 +234,6 @@ impl TcpPool {
     }
 }
 
-/// An active TCP connection backed by a shared-memory block in [`TcpPool`].
 pub struct TcpConn {
     pool: Rc<RefCell<TcpPool>>,
     id: u32,
@@ -349,7 +337,6 @@ impl Drop for TcpConn {
     }
 }
 
-/// Lifecycle state of a WASI 0.2 `tcp-socket`.
 pub enum TcpSocketState {
     Unbound,
     Binding(TcpEndpoint),
@@ -393,7 +380,6 @@ impl Drop for TcpSocket {
     }
 }
 
-/// A bound capability-scoped holder-paid UDP socket (`silica.net.Udp`).
 pub struct UdpBound {
     pub socket: silica_net::udp::UdpSocket,
     pub local: UdpEndpoint,
@@ -445,7 +431,6 @@ impl UdpSocket {
     }
 }
 
-/// An in-flight or completed `wasi:sockets/ip-name-lookup` resolve stream.
 pub struct ResolveStream {
     client: dns::Client<Channel, Handle>,
     query_id: Option<u32>,

@@ -1,6 +1,3 @@
-//! Running a module: its instance (memories, tables, globals) and the
-//! interpreter.
-
 use crate::code::Op;
 use crate::module::{Const, Mode, Module};
 use crate::{Error, FuncType, NULL, Trap, num};
@@ -9,25 +6,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 pub const PAGE: usize = 65_536;
-/// Maximum nested host-call depth (bounds native Rust stack recursion when
-/// a host function re-enters the module, e.g. `cabi_realloc`).
 const MAX_HOST_DEPTH: usize = 16;
-/// High bit on a table slot marking a cross-instance external function handle
-/// (used by component `call_indirect` tables populated across core instances).
 pub(crate) const EXTERN_FUNC_BIT: u64 = 1 << 31;
 
-/// How much a module may make its embedder hold: what the embedder pays
-/// for (its memory), so it says how much.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Total linear memory across all memories, in 64 KiB pages.
     pub memory_pages: u32,
-    /// Total elements across all tables.
     pub table_elems: u32,
-    /// Values on the stack (locals and operands of every frame), 8 bytes
-    /// each.
     pub values: usize,
-    /// Calls in progress.
     pub frames: usize,
 }
 
@@ -37,15 +23,9 @@ impl Default for Limits {
     }
 }
 
-/// What a module's imported functions are, to the embedder.
 pub trait Host {
-    /// Call import `import` (an index into [`Module::imports`]) with
-    /// `args`, writing its results to `results`. `m` is the module's
-    /// machine: its memory to read and write, its functions to call back
-    /// (an allocator, say).
     fn call(&mut self, m: &mut Machine, import: u32, args: &[u64], results: &mut [u64]) -> Result<(), Trap>;
 
-    /// Call an external table entry (`EXTERN_FUNC_BIT` set) from `call_indirect`.
     fn call_extern(&mut self, _m: &mut Machine, _extern_id: u32, _ty: &FuncType, _args: &[u64], _results: &mut [u64]) -> Result<(), Trap> {
         Err(Trap::IndirectCallType)
     }
@@ -58,10 +38,8 @@ struct Frame {
     base: u32,
 }
 
-/// A module's instance.
 pub struct Machine {
     pub module: Arc<Module>,
-    /// Its linear memories (memory 0 is the default memory).
     pub memories: Vec<Vec<u8>>,
     max_pages: Vec<u32>,
     total_memory_pages: u32,
@@ -73,14 +51,10 @@ pub struct Machine {
     stack: Vec<u64>,
     frames: Vec<Frame>,
     pub(crate) limits: Limits,
-    /// Nested host calls in progress.
     host_depth: usize,
 }
 
 impl Machine {
-    /// Instantiate `module` within `limits`: its memories, tables and
-    /// globals, its active segments in place. The start function is not
-    /// run ([`Machine::start`]).
     pub fn new(module: Arc<Module>, limits: Limits) -> Result<Machine, Error> {
         if module.has_non_func_imports() {
             return Err(Error::Unsupported("importing a table, memory or global"));
@@ -88,8 +62,6 @@ impl Machine {
         Self::build(module, limits, false)
     }
 
-    /// Instantiate a core module inside a component, leaving imported tables,
-    /// memories and globals as empty placeholders for the component linker.
     pub(crate) fn new_for_component(module: Arc<Module>, limits: Limits) -> Result<Machine, Error> {
         Self::build(module, limits, true)
     }
@@ -161,13 +133,10 @@ impl Machine {
         Ok(m)
     }
 
-    /// Total linear memory pages currently allocated across all memories.
     pub fn total_memory_pages(&self) -> u32 {
         self.total_memory_pages
     }
 
-    /// Put the active segments in place and run the start function, as
-    /// instantiation does; a segment out of bounds traps.
     pub fn start(&mut self, host: &mut dyn Host) -> Result<(), Trap> {
         let module = self.module.clone();
         for (i, e) in module.elems.iter().enumerate() {
@@ -202,7 +171,6 @@ impl Machine {
         }
     }
 
-    /// Call function `f` with `args`; its results.
     pub fn invoke(&mut self, host: &mut dyn Host, f: u32, args: &[u64]) -> Result<Vec<u64>, Trap> {
         let module = self.module.clone();
         let ty = module.func_type(f);
@@ -222,21 +190,18 @@ impl Machine {
         Ok(self.stack.split_off(self.stack.len() - n))
     }
 
-    /// Bytes `at..at+len` of memory `mem`.
     pub fn bytes_in(&self, mem: u32, at: u32, len: u32) -> Result<&[u8], Trap> {
         let m = self.memories.get(mem as usize).ok_or(Trap::MemoryOutOfBounds)?;
         let end = (at as usize).checked_add(len as usize).ok_or(Trap::MemoryOutOfBounds)?;
         m.get(at as usize..end).ok_or(Trap::MemoryOutOfBounds)
     }
 
-    /// Mutable bytes `at..at+len` of memory `mem`.
     pub fn bytes_mut_in(&mut self, mem: u32, at: u32, len: u32) -> Result<&mut [u8], Trap> {
         let m = self.memories.get_mut(mem as usize).ok_or(Trap::MemoryOutOfBounds)?;
         let end = (at as usize).checked_add(len as usize).ok_or(Trap::MemoryOutOfBounds)?;
         m.get_mut(at as usize..end).ok_or(Trap::MemoryOutOfBounds)
     }
 
-    /// Bytes `at..at+len` of memory 0.
     pub fn bytes(&self, at: u32, len: u32) -> Result<&[u8], Trap> {
         self.bytes_in(0, at, len)
     }
@@ -304,7 +269,6 @@ impl Machine {
         self.stack.pop().unwrap_or(0)
     }
 
-    /// The effective address of an access of `size` bytes in memory `mem`.
     #[inline(always)]
     fn addr(&mut self, mem: u32, offset: u32, size: usize) -> Result<usize, Trap> {
         let a = self.pop() as u32 as usize + offset as usize;
@@ -314,8 +278,6 @@ impl Machine {
         Ok(a)
     }
 
-    /// Enter function `f` (defined, its arguments on the stack): its frame
-    /// pointer and the stack height its operands start at.
     #[inline(always)]
     fn enter(&mut self, module: &Module, f: u32) -> Result<(usize, usize), Trap> {
         let body = &module.bodies[f as usize - module.imports.len()];
@@ -403,8 +365,6 @@ impl Machine {
         let mut body = &module.bodies[(f - imported) as usize];
         let mut code = body.code.as_slice();
         let mut pc = 0usize;
-        // Fuzzing only: a module that loops for ever ends (a production
-        // build has no budget: its holder ends it).
         #[cfg(fuzzing)]
         let mut steps = 0u32;
         loop {
@@ -710,7 +670,6 @@ impl Machine {
         }
     }
 
-    /// Keep the top `keep` values at `height` above `base`.
     #[inline(always)]
     fn branch(&mut self, base: usize, keep: u32, height: u32) {
         let to = base + height as usize;

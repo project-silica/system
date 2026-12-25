@@ -1,4 +1,3 @@
-//! Read only the selected home picture and icon assets declared in installed manifests.
 use super::*;
 use silica_pkg::app::{AppManifest, MANIFEST_FILE, MAX_MANIFEST_BYTES};
 use silica_protocols::{fs::file, pkg::store};

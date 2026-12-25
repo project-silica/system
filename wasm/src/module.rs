@@ -1,5 +1,3 @@
-//! A module, read and validated whole.
-
 use crate::code::{self, Body};
 use crate::read::Reader;
 use crate::{Error, FuncType, NULL, ValType};
@@ -7,20 +5,14 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// The most functions, globals, tables, segments, exports or imports a
-/// module may declare of each, and the most locals a function may have:
-/// each item read takes a byte or more, but a count of locals takes five
-/// for four billion.
 pub const MOST: usize = 1 << 20;
 pub const MOST_LOCALS: usize = 50_000;
-/// The most pages (64 KiB) a memory may have (the specification's).
 pub const MOST_PAGES: u32 = 65_536;
 
 #[derive(Clone, Debug)]
 pub struct Import {
     pub module: String,
     pub name: String,
-    /// Its type, an index into [`Module::types`].
     pub ty: u32,
 }
 
@@ -69,8 +61,6 @@ pub struct Table {
     pub max: Option<u32>,
 }
 
-/// A constant expression's value: one known, a global's, a function's
-/// reference.
 #[derive(Clone, Copy, Debug)]
 pub enum Const {
     Value(u64),
@@ -105,7 +95,6 @@ pub struct Data {
     pub bytes: Vec<u8>,
 }
 
-/// A module: what it declares, and its functions' code.
 #[derive(Debug, Default)]
 pub struct Module {
     pub types: Vec<FuncType>,
@@ -113,27 +102,19 @@ pub struct Module {
     pub table_imports: Vec<TableImport>,
     pub memory_imports: Vec<MemoryImport>,
     pub global_imports: Vec<GlobalImport>,
-    /// Every function's type (an index into `types`): the imported ones
-    /// first.
     pub funcs: Vec<u32>,
-    /// The code of the functions the module defines (`funcs` past the
-    /// imports).
     pub bodies: Vec<Body>,
     pub tables: Vec<Table>,
-    /// Each memory's least and most pages (imported ones first).
     pub memories: Vec<(u32, Option<u32>)>,
     pub globals: Vec<Global>,
     pub exports: Vec<Export>,
     pub start: Option<u32>,
     pub elems: Vec<Elem>,
     pub datas: Vec<Data>,
-    /// Functions a `ref.func` may name: those in an element segment, an
-    /// export or a global's initializer.
     pub refs: Vec<bool>,
 }
 
 impl Module {
-    /// Read and validate a module.
     pub fn parse(bytes: &[u8]) -> Result<Module, Error> {
         let mut r = Reader::new(bytes);
         if r.take(4).map_err(|_| Error::NotWasm)? != b"\0asm" || r.take(4).map_err(|_| Error::NotWasm)? != [1, 0, 0, 0] {
@@ -149,7 +130,6 @@ impl Module {
             let len = r.u32()? as usize;
             let body = r.take(len)?;
             let mut s = Reader::new(body);
-            // The order sections must come in (custom ones anywhere).
             let rank = match id {
                 0 => {
                     s.name()?;
@@ -343,7 +323,6 @@ impl Module {
         if data_count.is_some_and(|c| c as usize != m.datas.len()) {
             return Err(Error::Malformed("data count and data section differ"));
         }
-        // What ref.func may name.
         m.refs = vec![false; m.funcs.len()];
         for e in &m.exports {
             if e.kind == ExternKind::Func {
@@ -363,22 +342,18 @@ impl Module {
         Ok(m)
     }
 
-    /// The function exported as `name`.
     pub fn export_func(&self, name: &str) -> Option<u32> {
         self.exports.iter().find(|e| e.kind == ExternKind::Func && e.name == name).map(|e| e.index)
     }
 
-    /// The first memory's least and most pages, if any.
     pub fn memory(&self) -> Option<(u32, Option<u32>)> {
         self.memories.first().copied()
     }
 
-    /// Whether this module imports any table, memory, or global.
     pub fn has_non_func_imports(&self) -> bool {
         !self.table_imports.is_empty() || !self.memory_imports.is_empty() || !self.global_imports.is_empty()
     }
 
-    /// Function `f`'s type.
     pub fn func_type(&self, f: u32) -> &FuncType {
         &self.types[self.funcs[f as usize] as usize]
     }
@@ -386,7 +361,6 @@ impl Module {
 
 fn count(s: &mut Reader) -> Result<usize, Error> {
     let n = s.u32()? as usize;
-    // Every item takes a byte or more: a count past the bytes left is a lie.
     if n > s.bytes.len() - s.at || n > MOST {
         return Err(if n > MOST { Error::TooBig("count") } else { Error::Truncated });
     }
@@ -415,7 +389,6 @@ fn limits(s: &mut Reader, most: u32) -> Result<(u32, Option<u32>), Error> {
     Ok((min, max))
 }
 
-/// A constant expression of type `ty`.
 fn constant(s: &mut Reader, ty: ValType, m: &Module) -> Result<Const, Error> {
     let (c, t) = match s.byte()? {
         0x41 => (Const::Value(s.s32()? as u32 as u64), ValType::I32),
@@ -469,7 +442,6 @@ fn elem(s: &mut Reader, m: &Module) -> Result<Elem, Error> {
         Mode::Declarative
     };
     let exprs = flags & 4 != 0;
-    // The element kind (0: funcref) or type, where the form has one.
     let ty = if flags & 3 != 0 {
         if exprs {
             s.valtype()?
@@ -507,10 +479,6 @@ fn elem(s: &mut Reader, m: &Module) -> Result<Elem, Error> {
     Ok(Elem { mode, ty, items })
 }
 
-/// The length of the module at the start of `bytes`, which may run on in
-/// zeros (a file of a boot archive comes so, in a frame of its own): its
-/// sections up to the first that is two zero bytes, which no module holds
-/// (a custom section has a name), or all of `bytes`.
 pub fn module_len(bytes: &[u8]) -> usize {
     let mut at = 8;
     while at + 1 < bytes.len() {

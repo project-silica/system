@@ -1,34 +1,10 @@
-//! Random numbers: every program's own generator.
-//!
-//! A program's generator is ChaCha20 (RFC 8439) used with fast key erasure:
-//! it makes four blocks at a time under its key, the first 32 bytes of them
-//! become the next key, and every byte it hands out is overwritten in its
-//! buffer as it goes. So reading the program's memory later recovers neither
-//! the key it had nor anything it gave out before.
-//!
-//! The seed comes from the program's parent, which takes 32 bytes from its
-//! own generator for each program it starts (`silica_proc::spawn` does it,
-//! and puts them at [`SEED_OFFSET`] of the start-up page, which the runtime
-//! overwrites with zeros once it has them). The root task's generator is
-//! seeded from what the boot loader gathered (the boot secret the root thread starts with in its registers, `libsys::root::secret`). No two
-//! programs share a generator, no call to the kernel or to a service is
-//! made for a random number, and there is no `fork` to duplicate one.
-//!
-//! Asking for random numbers before the generator is seeded ends the
-//! program: an unseeded generator has nothing to give.
-
 use crate::lock::Lock;
 
-/// Where in the start-up page (after the `ProcessInfo`) the parent puts the
-/// child's 32-byte seed.
 pub const SEED_OFFSET: usize = 2048;
 const _: () = assert!(core::mem::size_of::<crate::ProcessInfo>() <= SEED_OFFSET && SEED_OFFSET + 32 <= 4096);
 
-/// Bytes made per refill: four ChaCha20 blocks.
 const BUF: usize = 256;
 
-/// The ChaCha20 block function (RFC 8439 section 2.3): 64 bytes of key
-/// stream for `key`, block `counter` and `nonce`.
 pub fn chacha20_block(key: &[u32; 8], counter: u32, nonce: &[u32; 3]) -> [u8; 64] {
     let mut s = [0u32; 16];
     s[..4].copy_from_slice(&[0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574]);
@@ -71,17 +47,14 @@ fn words(bytes: &[u8]) -> [u32; 8] {
     k
 }
 
-/// The generator's state: its key, and what it has made and not yet given.
 pub(crate) struct State {
     key: [u32; 8],
     buf: [u8; BUF],
-    /// The first byte of `buf` not yet given out (`BUF`: none left).
     at: usize,
     seeded: bool,
 }
 
 impl State {
-    /// Four blocks under the key; the first 32 bytes are the next key.
     fn refill(&mut self) {
         for (i, chunk) in self.buf.as_chunks_mut::<64>().0.iter_mut().enumerate() {
             chunk.copy_from_slice(&chacha20_block(&self.key, i as u32, &[0; 3]));
@@ -106,14 +79,12 @@ impl State {
     }
 }
 
-/// The program's generator (its threads share it).
 pub(crate) static GENERATOR: Lock<State> = Lock::new(State { key: [0; 8], buf: [0; BUF], at: BUF, seeded: false });
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     GENERATOR.with(f)
 }
 
-/// Key the generator with `seed` (the runtime does it before `main`).
 pub(crate) fn seed(seed: &[u8; 32]) {
     with(|s| {
         s.key = words(seed);
@@ -123,7 +94,6 @@ pub(crate) fn seed(seed: &[u8; 32]) {
     })
 }
 
-/// Fill `out` with random bytes.
 pub fn fill(out: &mut [u8]) {
     if !with(|s| {
         if s.seeded {
@@ -136,7 +106,6 @@ pub fn fill(out: &mut [u8]) {
     }
 }
 
-/// A random 64-bit number.
 pub fn u64() -> u64 {
     let mut b = [0u8; 8];
     fill(&mut b);
@@ -149,7 +118,6 @@ mod tests {
 
     #[test]
     fn the_block_function_is_rfc_8439s() {
-        // RFC 8439 section 2.3.2.
         let key = words(&core::array::from_fn::<u8, 32, _>(|i| i as u8));
         let out = chacha20_block(&key, 1, &[0x0900_0000, 0x4a00_0000, 0]);
         assert_eq!(&out[..16], &[0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15, 0x50, 0x0f, 0xdd, 0x1f, 0xa3, 0x20, 0x71, 0xc4]);
@@ -164,7 +132,6 @@ mod tests {
         s.fill(&mut a);
         assert_ne!(s.key, first_key, "the key is replaced at each refill");
         assert!(s.buf[..s.at].iter().all(|b| *b == 0), "nothing given out stays in the buffer");
-        // The same seed gives the same stream; another gives another.
         let mut t = State { key: words(&[7; 32]), buf: [0; BUF], at: BUF, seeded: true };
         let mut b = [0u8; 300];
         t.fill(&mut b[..100]);

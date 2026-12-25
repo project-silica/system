@@ -1,6 +1,3 @@
-//! Silica Glass retained-tree painter, automatic `silica.ui.A11y` tree builder,
-//! compositor `set_regions` collector, and per-node visual fingerprint computer.
-
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
@@ -24,7 +21,6 @@ use crate::widgets::{ScrollbarState, SliderState, TextInputState, draw_scrollbar
 use super::layout::LayoutTree;
 use super::node::{ButtonVariant, Node, NodeId, TextColor, TextOverflow, Widget};
 
-/// One surface-local glass material region collected automatically from the widget tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CollectedMaterial {
     pub rect: Rect,
@@ -32,7 +28,6 @@ pub struct CollectedMaterial {
     pub kind: MaterialKind,
 }
 
-/// Compositor regions collected automatically during a kit pass (`Surface::set_regions`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CollectedRegions {
     pub drag: Vec<Rect>,
@@ -40,14 +35,12 @@ pub struct CollectedRegions {
     pub material: Vec<CollectedMaterial>,
 }
 
-/// Target inside the kit tree referenced by a published `A11yNode::id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum A11yTarget {
     Node(NodeId),
     Sub(NodeId, usize),
 }
 
-/// Per-node visual state hash used for exact damaged-rectangle diffing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NodeFingerprint {
     pub id: NodeId,
@@ -55,17 +48,12 @@ pub struct NodeFingerprint {
     pub hash: u64,
 }
 
-/// Retained widget state borrowed during a paint & metadata pass.
 pub struct PaintState<'a> {
     pub hovered: Option<NodeId>,
     pub hovered_sub: Option<(NodeId, usize)>,
     pub pressed: Option<NodeId>,
     pub pressed_sub: Option<(NodeId, usize)>,
     pub focused: Option<NodeId>,
-    /// When `true` (default in live compositor surfaces), nodes declaring a `MaterialKind`
-    /// clear their backdrop to transparent so the compositor's linear-light `MaterialService`
-    /// renders live glass behind them. When `false` (standalone offscreen widget canvases),
-    /// kit paints a translucent themed glass fallback.
     pub compositor_glass: bool,
     pub rtl: bool,
     pub text_inputs: &'a mut BTreeMap<NodeId, TextInputState>,
@@ -73,7 +61,6 @@ pub struct PaintState<'a> {
     pub scrollbars: &'a mut BTreeMap<NodeId, ScrollbarState>,
 }
 
-/// Metadata collected alongside painting in a single tree traversal.
 #[derive(Clone, Debug, Default)]
 pub struct PaintOutput {
     pub a11y: A11yTree,
@@ -141,11 +128,6 @@ pub(super) fn clear_transparent(canvas: &mut Canvas<'_>, rect: Rect) {
     }
 }
 
-/// Synchronize retained widget states, compute visual fingerprints, build the complete
-/// `A11yTree`, collect `CollectedRegions`, and gather `focus_order` WITHOUT touching pixels.
-///
-/// This allows `KitRuntime` to diff per-node fingerprints BEFORE painting and clip the
-/// paint pass strictly to the damaged rectangles.
 pub fn collect_metadata<M>(
     root: &Node<M>,
     layout: &LayoutTree,
@@ -182,7 +164,6 @@ fn collect_node_meta<M>(
         return;
     };
 
-    // Collect automatic material regions from any node that declares `style.material`.
     if let Some(kind) = node.style.material
         && !lb.rect.is_empty()
     {
@@ -636,8 +617,6 @@ fn collect_node_meta<M>(
     }
 }
 
-/// Paint the declarative widget tree into `canvas` using the precomputed [`LayoutTree`] and
-/// active [`Theme`]. Nodes completely outside `canvas.clip` are skipped automatically.
 pub fn paint_tree<M>(
     canvas: &mut Canvas<'_>,
     atlas: &mut GlyphAtlas,
@@ -679,7 +658,6 @@ fn paint_node<M>(
     let is_press = state.pressed == Some(node.id);
     let is_foc = state.focused == Some(node.id);
 
-    // Paint box-level elevation, material, background, and border when present.
     if visible && !lb.rect.is_empty() {
         let rad = (node.style.radius as f32).min((lb.rect.w.min(lb.rect.h) as f32) * 0.5);
         if node.style.elevation != Elevation::Level0 {
@@ -1249,7 +1227,6 @@ fn paint_node<M>(
             let rh = (*row_height).max(24);
             let mut clipped = canvas.with_clip(body_r);
 
-            // Virtualized: ONLY paint rows in `lb.visible_rows`!
             for ri in lb.visible_rows.clone() {
                 let Some(row) = rows.get(ri) else { continue };
                 let ry = body_r.y + (ri as i32 * rh as i32) - offset as i32;
@@ -1303,7 +1280,6 @@ fn paint_node<M>(
             if !visible || lb.rect.is_empty() {
                 return;
             }
-            // Hairline divider separating sidebar from main content pane.
             let edge_x = if state.rtl { lb.rect.x } else { lb.rect.right() - 1 };
             canvas.blend_rect(Rect::new(edge_x, lb.rect.y, 1, lb.rect.h), th.divider_hairline);
             if let Some(t) = title {
@@ -1558,7 +1534,6 @@ fn paint_node<M>(
         }
         Widget::Sheet { title, content, primary_label, primary_destructive, cancel_label, .. } => {
             if visible {
-                // Dim modal scrim
                 canvas.blend_rect(lb.rect, Color::rgba(0, 0, 0, if th.kind.is_dark() { 132 } else { 88 }));
                 let dlg = lb.sub_rects.first().copied().unwrap_or(lb.rect);
                 draw_elevation_shadow_outside(canvas, dlg, Radii::WINDOW as f32, Elevation::Level3, th.kind.is_dark());
@@ -1653,10 +1628,9 @@ fn paint_node<M>(
             let cx = (lb.rect.x as f32) + (lb.rect.w as f32) * 0.5;
             let cy = (lb.rect.y as f32) + (lb.rect.h as f32) * 0.5;
             stroke_circle(canvas, cx, cy, r, 2.0, th.slider_track);
-            // Draw a smooth 110-degree arc rotated by `phase_deg`.
             let steps = 16;
             let start_rad = (*phase_deg as f32) * (core::f32::consts::PI / 180.0);
-            let sweep = 1.92f32; // ~110 degrees
+            let sweep = 1.92f32;
             for i in 0..steps {
                 let a0 = start_rad + (i as f32 / steps as f32) * sweep;
                 let a1 = start_rad + ((i + 1) as f32 / steps as f32) * sweep;

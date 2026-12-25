@@ -1,20 +1,11 @@
-//! Shared input device class codec (`silica.input.Device` v3).
-//!
-//! Encodes and decodes the 8-byte tagged event records carried through a
-//! `silica.input.Device` shared-memory ring (`RING_RECORDS = 256` in one
-//! 4 KiB frame). Byte 7 is the record tag; tag `0` is identical to the v1/v2
-//! keyboard record layout so existing keyboard-only clients decode unchanged.
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub use silica_protocols::input::device as protocol;
 
-/// Number of 8-byte records in a standard 4 KiB `silica.input.Device` ring.
 pub const RING_RECORDS: u32 = 256;
-/// Number of 8-byte records in a v4 16 KiB high-rate `silica.input.Device` ring.
 pub const RING_RECORDS_LARGE: u32 = 1024;
 
-/// Record tag values in byte 7 of each 8-byte ring slot.
 pub const TAG_KEY: u8 = 0;
 pub const TAG_REL_MOTION: u8 = 1;
 pub const TAG_ABS_MOTION: u8 = 2;
@@ -24,36 +15,25 @@ pub const TAG_TOUCH: u8 = 5;
 pub const TAG_GESTURE: u8 = 6;
 pub const TAG_GAMEPAD: u8 = 7;
 
-/// Standard pointer button indices carried in [`Event::Button`].
 pub const BTN_LEFT: u16 = 1;
 pub const BTN_RIGHT: u16 = 2;
 pub const BTN_MIDDLE: u16 = 3;
 pub const BTN_BACK: u16 = 4;
 pub const BTN_FORWARD: u16 = 5;
 
-/// A single decoded input event from a `silica.input.Device` ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// USB HID keyboard usage (page 7: 0x04 = A, 0x28 = Enter, 0xE0..=0xE7 modifiers).
     Key { usage: u16, down: bool },
-    /// Relative pointer motion in device counts.
     RelMotion { dx: i16, dy: i16 },
-    /// Absolute pointer position normalized to `0..=32767` along each axis.
     AbsMotion { x: u16, y: u16 },
-    /// Pointer button press or release (`BTN_LEFT`, `BTN_RIGHT`, ...).
     Button { code: u16, down: bool },
-    /// Scroll wheel delta (`dy > 0` scrolls up, `dx > 0` scrolls right).
     Wheel { dx: i16, dy: i16 },
-    /// Multi-touch contact event (`phase`: 0 down, 1 move, 2 up, 3 cancel) (v4).
     Touch { slot: u8, phase: u8, x: u16, y: u16 },
-    /// Multi-finger trackpad gesture (`kind`: 1 pinch, 2 pan, 3 rotate) (v4).
     Gesture { kind: u8, fingers: u8, dx: i16, dy: i16 },
-    /// Gamepad button or axis report (v4).
     Gamepad { code: u16, value: i16 },
 }
 
 impl Event {
-    /// Encode this event into an 8-byte ring record.
     pub const fn encode(self) -> [u8; 8] {
         match self {
             Event::Key { usage, down } => {
@@ -97,7 +77,6 @@ impl Event {
         }
     }
 
-    /// Decode an 8-byte ring record totally (returns `None` for unknown tags).
     pub const fn decode(raw: [u8; 8]) -> Option<Event> {
         let a = u16::from_le_bytes([raw[0], raw[1]]);
         let b = u16::from_le_bytes([raw[2], raw[3]]);
@@ -121,7 +100,6 @@ impl Event {
     }
 }
 
-/// Normalize a raw absolute coordinate in `[min, max]` into `0..=32767`.
 pub fn normalize_abs(value: i32, min: i32, max: i32) -> u16 {
     if max <= min {
         return 0;
@@ -158,7 +136,6 @@ mod tests {
             assert_eq!(Event::decode(ev.encode()), Some(ev));
         }
         assert_eq!(Event::decode([0, 0, 0, 0, 0, 0, 0, 0xFF]), None);
-        // Out-of-range absolute coordinate clamps cleanly to 32767.
         assert_eq!(Event::decode([0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, TAG_ABS_MOTION]), Some(Event::AbsMotion { x: 32767, y: 32767 }));
     }
 

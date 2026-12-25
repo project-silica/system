@@ -1,55 +1,30 @@
-//! A DHCPv4 client's state machine (RFC 2131 section 4.4): obtaining a
-//! lease, keeping it, and giving it up when it ends. It sends nothing and
-//! reads no clock itself: the stack gives it the time and what arrived,
-//! and sends what it asks for, so every path (a lost offer, a renewal, a
-//! server that went away, a lease that ran out) is tested without waiting
-//! for one.
-//!
-//! Times are monotonic nanoseconds. Retransmissions follow the RFC:
-//! 4 s, doubling to 64 s, each a second earlier or later at random; a
-//! request goes unanswered four times before the client starts over.
-
 use crate::dhcp::{Ask, Kind, Reply};
 use crate::{Ipv4, Mac};
 
 const SECOND: u64 = 1_000_000_000;
-/// How often a request to take an offer is sent before starting over.
 const SELECT_TRIES: u32 = 4;
-/// The shortest wait between renewal (and rebinding) messages.
 const MIN_RETRY: u64 = 60 * SECOND;
 
-/// An address held, and until when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Lease {
     pub address: Ipv4,
     pub prefix: u8,
     pub router: Option<Ipv4>,
     pub dns: [Ipv4; 3],
-    /// The network's time servers, up to three (option 42), unused ones
-    /// unspecified.
     pub ntp: [Ipv4; 3],
-    /// The server that gave it, which renewals go to.
     pub server: Ipv4,
-    /// How long it was given for, in seconds (`u32::MAX`: for ever).
     pub seconds: u32,
-    /// When to renew with the server, rebind with any, and let it go
-    /// (`u64::MAX`: never).
     pub renew_at: u64,
     pub rebind_at: u64,
     pub expires_at: u64,
 }
 
-/// Where a message goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum To {
-    /// Every host on the link (from the unspecified address while the
-    /// client has none).
     Broadcast,
-    /// The server, from the leased address.
     Server(Ipv4),
 }
 
-/// A message for the stack to send (`dhcp::build` makes it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Send {
     pub ask: Ask,
@@ -58,18 +33,13 @@ pub struct Send {
     pub secs: u16,
 }
 
-/// What changed for the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// An address to use, from now.
     Bound(Lease),
-    /// The same address, for longer.
     Renewed(Lease),
-    /// The address must no longer be used.
     Lost,
 }
 
-/// What one step of the client asks of the stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Step {
     pub send: Option<Send>,
@@ -78,49 +48,29 @@ pub struct Step {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
-    /// Asking for offers.
     Selecting,
-    /// Taking `offer` from its server.
-    Requesting {
-        address: Ipv4,
-        server: Ipv4,
-    },
+    Requesting { address: Ipv4, server: Ipv4 },
     Bound,
-    /// Asking the lease's server for more time.
     Renewing,
-    /// Asking any server for more time.
     Rebinding,
 }
 
-/// The client of one interface.
 #[derive(Clone, Debug)]
 pub struct Client {
     mac: Mac,
     state: State,
     xid: u32,
-    /// Messages sent in this state, and when the first of them was.
     tries: u32,
     since: u64,
-    /// When to act next without being asked (`u64::MAX`: never).
     deadline: u64,
     lease: Option<Lease>,
 }
 
 impl Client {
-    /// A client for the interface `mac` that has no address. Call
-    /// [`Client::step`] at once: its deadline is now.
     pub fn new(mac: Mac, now: u64) -> Client {
         Client { mac, state: State::Selecting, xid: 0, tries: 0, since: now, deadline: now, lease: None }
     }
 
-    /// When [`Client::step`] must be called next if nothing arrives.
-    /// A client for `mac` that holds `lease`, given to an earlier instance
-    /// of the stack on this boot (its times are this boot's clock): bound
-    /// at once, renewing when the lease says, as if it had never stopped. A
-    /// lease that has expired is not held: the client starts with none.
-    /// What a network stack started again does, so that it answers on its
-    /// address at once instead of after a new exchange, while peers back
-    /// off their retransmissions.
     pub fn resume(mac: Mac, lease: Lease, now: u64) -> Client {
         if now >= lease.expires_at {
             return Client::new(mac, now);
@@ -132,19 +82,14 @@ impl Client {
         self.deadline
     }
 
-    /// The lease held, if any.
     pub fn lease(&self) -> Option<&Lease> {
         self.lease.as_ref()
     }
 
-    /// The transaction a server's answer must carry to be heard.
     pub fn xid(&self) -> u32 {
         self.xid
     }
 
-    /// Act on `reply` (a server's answer, already parsed), or on the time
-    /// if there is none: called with `None` at or after the deadline.
-    /// `random` is 64 fresh random bits for transaction numbers and timing.
     pub fn step(&mut self, now: u64, reply: Option<&Reply>, random: u64) -> Step {
         match reply {
             Some(r) => self.answer(now, r, random),
@@ -154,7 +99,6 @@ impl Client {
     }
 
     fn answer(&mut self, now: u64, r: &Reply, random: u64) -> Step {
-        // Another client's, or another transaction's: not for us.
         if r.chaddr != self.mac || r.xid != self.xid {
             return Step::default();
         }
@@ -169,8 +113,6 @@ impl Client {
                 self.since = now;
                 self.request(now, random)
             }
-            // Only the server chosen answers: an ACK or NAK from another (anyone
-            // on the link can send one) is not ours.
             (State::Requesting { server, .. }, Kind::Ack | Kind::Nak) if r.server != Some(server) => Step::default(),
             (State::Renewing, Kind::Ack | Kind::Nak) if r.server != self.lease.map(|l| l.server) => Step::default(),
             (State::Requesting { address, server }, Kind::Ack) if r.address == address => match lease_of(now, r, server) {
@@ -182,8 +124,6 @@ impl Client {
                 if r.address != held.address {
                     return Step::default();
                 }
-                // Renewing: from its server (checked above). Rebinding: any
-                // server may extend it (RFC 2131 4.4.5), and is its server then.
                 match lease_of(now, r, r.server.unwrap_or(held.server)) {
                     Some(l) => self.bind(l, Event::Renewed(l)),
                     None => Step::default(),
@@ -231,20 +171,16 @@ impl Client {
                     self.xid = (random >> 32) as u32;
                 }
                 self.tries += 1;
-                // Half the time left before the next stage, no less often
-                // than a minute (RFC 2131 4.4.5), never past that stage.
                 self.deadline = (now + ((until - now) / 2).max(MIN_RETRY)).min(until);
                 Step { send: Some(self.message(Ask::Renew { address: l.address }, to, now)), event: None }
             }
         }
     }
 
-    /// Ask to take the offer, once more.
     fn request(&mut self, now: u64, random: u64) -> Step {
         let State::Requesting { address, server } = self.state else { return Step::default() };
         self.tries += 1;
         self.deadline = now + backoff(self.tries, random);
-        // Taking an offer is broadcast: the other servers learn theirs was not.
         Step { send: Some(self.message(Ask::Select { address, server }, To::Broadcast, now)), event: None }
     }
 
@@ -256,7 +192,6 @@ impl Client {
         Step { send: None, event: Some(event) }
     }
 
-    /// From the beginning: ask for offers at once.
     fn restart(&mut self, now: u64, random: u64) -> Step {
         self.state = State::Selecting;
         self.tries = 0;
@@ -270,26 +205,16 @@ impl Client {
     }
 }
 
-/// The wait after the `tries`th message of a stage: 4 s doubling to 64 s,
-/// a second either way at random.
 fn backoff(tries: u32, random: u64) -> u64 {
     let base = (4 * SECOND) << (tries.saturating_sub(1)).min(4);
     base - SECOND + (random & 0xFFFF_FFFF) % (2 * SECOND)
 }
 
-/// Whether `a` can be a host's unicast address on a network a DHCP server
-/// serves: not unspecified, loopback, link-local (RFC 3927 says no server
-/// gives those), multicast, reserved or broadcast.
 fn unicast(a: Ipv4) -> bool {
     let [x, y, ..] = a.0;
     !(a == Ipv4::UNSPECIFIED || a == Ipv4::BROADCAST || x == 0 || x == 127 || (x, y) == (169, 254) || x >= 224)
 }
 
-/// The lease `r` gives, or `None` for one that cannot be used: no lease
-/// time (RFC 2131 requires one in an answer to a request), an address that
-/// is not a host's, a prefix of 0 (every address on-link), a router that is
-/// not a host or is the address itself. Servers of names and time that are
-/// not hosts are dropped.
 fn lease_of(now: u64, r: &Reply, server: Ipv4) -> Option<Lease> {
     let seconds = r.lease?;
     if seconds == 0 || !unicast(r.address) || !unicast(server) || r.prefix == Some(0) || r.prefix.is_some_and(|p| p > 32) {
@@ -313,7 +238,6 @@ fn lease_of(now: u64, r: &Reply, server: Ipv4) -> Option<Lease> {
         let default_rebind = l - l / 8;
         let mut renew = r.renew.map_or(l / 2, |t| u64::from(t) * SECOND);
         let mut rebind = r.rebind.map_or(default_rebind, |t| u64::from(t) * SECOND);
-        // Times out of order are a server's mistake: use the RFC's.
         if !(0 < renew && renew < rebind && rebind < l) {
             renew = l / 2;
             rebind = default_rebind;
@@ -353,7 +277,6 @@ mod tests {
         }
     }
 
-    /// A client bound at time 0 to a lease of `seconds`.
     fn bound(seconds: u32) -> Client {
         let mut c = Client::new(MAC, 0);
         let s = c.step(0, None, 7 << 32);
@@ -428,7 +351,6 @@ mod tests {
             *w = c.deadline() - now;
             now = c.deadline();
         }
-        // Random part: SECOND % (2 * SECOND) = one second, so exactly the base.
         assert_eq!(waits.map(|w| w / SECOND), [4, 8, 16, 32, 64, 64, 64]);
     }
 
@@ -462,12 +384,10 @@ mod tests {
     fn renewal_goes_to_the_server_then_rebinding_to_anyone_then_the_lease_ends() {
         let mut c = bound(1000);
         let l = *c.lease().unwrap();
-        // Renewal at half the lease, to the server, with the address held.
         let s = c.step(l.renew_at, None, 21 << 32);
         let m = s.send.unwrap();
         assert_eq!((m.ask, m.to, m.xid), (Ask::Renew { address: ADDRESS }, To::Server(SERVER), 21));
         assert!(c.deadline() <= l.rebind_at);
-        // Unanswered until rebinding: broadcast, a new transaction.
         let mut now = c.deadline();
         while now < l.rebind_at {
             assert_eq!(c.step(now, None, 21 << 32).send.unwrap().to, To::Server(SERVER));
@@ -475,7 +395,6 @@ mod tests {
         }
         let s = c.step(now, None, 33 << 32);
         assert_eq!((s.send.unwrap().to, s.send.unwrap().xid), (To::Broadcast, 33));
-        // Unanswered until the end: the address is lost, discovery starts.
         let mut now = c.deadline();
         let mut last = Step::default();
         while last.event.is_none() {
@@ -516,16 +435,10 @@ mod tests {
         assert_eq!(lease_of(0, &r, SERVER).unwrap().prefix, 8, "10/8 when the server gives no netmask");
     }
 
-    /// Anyone on the link can answer: an ACK or NAK that is not from the
-    /// server chosen (while requesting) or the lease's (while renewing) is
-    /// not believed. Before, only the hardware address and transaction were
-    /// matched, so a host on the link could hand out its own router, names
-    /// and time server, or deny the address for ever with NAKs.
     #[test]
     fn only_the_chosen_server_acknowledges_or_refuses() {
         const OTHER: Ipv4 = Ipv4([10, 0, 2, 99]);
         let from = |kind, xid, server| Reply { server: Some(server), router: Some(OTHER), ..reply(kind, xid, Some(600)) };
-        // Requesting.
         let mut c = Client::new(MAC, 0);
         c.step(0, None, 7 << 32);
         c.step(1, Some(&reply(Kind::Offer, 7, Some(600))), 0);
@@ -534,7 +447,6 @@ mod tests {
         assert!(c.lease().is_none());
         let s = c.step(3, Some(&reply(Kind::Ack, 7, Some(600))), 0);
         assert!(matches!(s.event, Some(Event::Bound(l)) if l.router == Some(SERVER)));
-        // Renewing.
         let held = *c.lease().unwrap();
         let xid = c.step(held.renew_at, None, 9 << 32).send.unwrap().xid;
         let s = c.step(held.renew_at + 1, Some(&from(Kind::Nak, xid, OTHER)), 0);
@@ -545,10 +457,6 @@ mod tests {
         assert!(matches!(c.step(held.renew_at + 3, Some(&reply(Kind::Ack, xid, Some(600))), 0).event, Some(Event::Renewed(_))));
     }
 
-    /// A lease that cannot be used is not taken: an address that is not a
-    /// host's, every address on-link, a router that is not a host or is
-    /// the address itself. Name and time servers that are not hosts are
-    /// dropped from one that is.
     #[test]
     fn leases_that_cannot_be_used_are_not_taken() {
         let with = |f: &dyn Fn(&mut Reply)| {
@@ -581,9 +489,6 @@ mod tests {
         assert_eq!(l.ntp, [Ipv4::UNSPECIFIED, Ipv4([10, 0, 2, 4]), Ipv4::UNSPECIFIED]);
     }
 
-    /// A server's answer as it arrives on port 68: BOOTP's fixed part, the
-    /// magic cookie, and options 53 (kind), 54 (server), 51 (lease), 1
-    /// (netmask), 3 (router) and 6 (name server).
     fn wire(kind: u8, xid: u32, yiaddr: Ipv4, server: Ipv4, router: Ipv4) -> [u8; 300] {
         let mut p = [0u8; 300];
         p[..4].copy_from_slice(&[2, 1, 6, 0]);
@@ -601,13 +506,6 @@ mod tests {
         p
     }
 
-    /// A second DHCP server on the link (any host can be one) answers the
-    /// client's broadcasts with its own acknowledgements and refusals, in
-    /// raw packets through the parser: while requesting, while bound and
-    /// renewing, and while rebinding the lease it got from the real one.
-    /// It never takes the lease over (its router and name server would
-    /// carry all traffic) nor makes the client drop it with a NAK. Before,
-    /// any server's ACK or NAK with the right transaction was taken.
     #[test]
     fn a_second_server_on_the_link_neither_takes_over_nor_denies_the_lease() {
         const ROGUE: Ipv4 = Ipv4([10, 0, 2, 66]);
@@ -616,15 +514,12 @@ mod tests {
         };
         let mut c = Client::new(MAC, 0);
         let xid = c.step(0, None, 7 << 32).send.expect("a discover").xid;
-        // Both servers offer; the client takes the first offer (the real one's).
         assert!(c.step(1, Some(&pkt(2, xid, ADDRESS, SERVER)), 0).send.is_some(), "a request for the real offer");
         assert!(c.step(1, Some(&pkt(2, xid, Ipv4([10, 0, 2, 99]), ROGUE)), 0).send.is_none(), "a second offer while requesting");
-        // The rogue acknowledges the request first, then refuses it.
         assert_eq!(c.step(2, Some(&pkt(5, xid, ADDRESS, ROGUE)), 0).event, None, "the rogue's ACK bound the client");
         assert_eq!(c.step(2, Some(&pkt(6, xid, Ipv4::UNSPECIFIED, ROGUE)), 0).event, None, "the rogue's NAK sent it back");
         assert!(matches!(c.step(3, Some(&pkt(5, xid, ADDRESS, SERVER)), 0).event, Some(Event::Bound(l)) if l.router == Some(SERVER)));
         let held = *c.lease().unwrap();
-        // Renewing (unicast to its server): the rogue's NAKs and ACKs change nothing.
         let xid = c.step(held.renew_at, None, 9 << 32).send.unwrap().xid;
         for _ in 0..10 {
             assert_eq!(c.step(held.renew_at + 1, Some(&pkt(6, xid, Ipv4::UNSPECIFIED, ROGUE)), 0).event, None, "NAK while renewing");
@@ -647,7 +542,6 @@ mod tests {
             assert_eq!(c.step(held.rebind_at + 1, Some(&r), 0), Step::default(), "rebinding accepted non-unicast server {bad_server}");
             assert_eq!(c.lease(), Some(&held));
         }
-        // A valid unicast server extends the lease during rebinding.
         const OTHER_SERVER: Ipv4 = Ipv4([10, 0, 2, 9]);
         let mut ok = reply(Kind::Ack, xid, Some(1000));
         ok.server = Some(OTHER_SERVER);

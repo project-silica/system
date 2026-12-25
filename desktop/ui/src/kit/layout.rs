@@ -1,6 +1,3 @@
-//! Two-pass flexbox/stack layout engine with UAX #14 text wrapping, virtualized
-//! table row slicing, and RTL mirroring (`crate::l10n::mirror_rect`).
-
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,30 +12,20 @@ use crate::tokens::{Metrics, TypeRamp, TypeStyle};
 
 use super::node::{Align, Direction, Justify, Length, Node, NodeId, TableColumn, TextOverflow, Widget};
 
-/// Minimum vertical scrollbar width reserved inside scrollable viewports.
 pub const SCROLLBAR_W: u32 = 8;
 
-/// Computed layout geometry for one [`Node`] in preorder traversal.
 #[derive(Clone, Debug)]
 pub struct LayoutBox {
     pub id: NodeId,
     pub rect: Rect,
     pub content_rect: Rect,
     pub clip_rect: Rect,
-    /// Wrapped lines for `Widget::Label` with `TextOverflow::Wrap` (or `Sheet`/`EmptyState` body).
     pub wrapped_lines: Vec<String>,
-    /// Total scrollable content height (for `Scroll`, `Table`, `Sidebar`).
     pub scroll_content_h: u32,
-    /// Visible row index range for virtualized `Widget::Table`.
     pub visible_rows: Range<usize>,
-    /// Resolved pixel widths for `Widget::Table` columns.
     pub column_widths: Vec<u32>,
-    /// Sub-control hit rectangles (e.g., segments, tabs, stepper +/-, titlebar controls,
-    /// sidebar items, menu items, sheet buttons, empty-state action).
     pub sub_rects: Vec<Rect>,
-    /// Scrollbar track rect for `Scroll` / `Table` when content exceeds viewport.
     pub scrollbar_rect: Rect,
-    /// Explicit drag region for `TitleBar` (excluding leading/trailing/window controls).
     pub drag_rect: Rect,
 }
 
@@ -60,19 +47,16 @@ impl LayoutBox {
     }
 }
 
-/// Flattened preorder layout tree paired 1:1 with the declarative [`Node`] tree.
 #[derive(Clone, Debug, Default)]
 pub struct LayoutTree {
     pub boxes: Vec<LayoutBox>,
 }
 
 impl LayoutTree {
-    /// Look up the first laid-out box with `id`.
     pub fn find(&self, id: NodeId) -> Option<&LayoutBox> {
         self.boxes.iter().find(|b| b.id == id)
     }
 
-    /// Compute the complete two-pass layout of `root` inside `viewport`.
     pub fn compute<M, F>(root: &Node<M>, viewport: Rect, rtl: bool, mut scroll_offset: F) -> Self
     where
         F: FnMut(NodeId) -> u32,
@@ -95,8 +79,6 @@ impl LayoutTree {
     }
 }
 
-/// Wrap `text` into lines fitting within `max_width` logical pixels using UAX #14
-/// line break opportunities and grapheme-cluster fallback for overlong tokens.
 pub fn wrap_text_lines(text: &str, style: TypeStyle, max_width: u32) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
@@ -127,7 +109,6 @@ pub fn wrap_text_lines(text: &str, style: TypeStyle, max_width: u32) -> Vec<Stri
             continue;
         }
 
-        // Candidate exceeded `max_width`. Flush previous fitting opportunity if any.
         if last_fit_end > line_start {
             let prev = text[line_start..last_fit_end].trim_end_matches(['\r', '\n', ' ']);
             lines.push(String::from(prev));
@@ -138,8 +119,6 @@ pub fn wrap_text_lines(text: &str, style: TypeStyle, max_width: u32) -> Vec<Stri
             last_fit_end = line_start;
         }
 
-        // Re-check remaining token [line_start..cand_end]; if a single token exceeds
-        // `max_width`, split cleanly on grapheme cluster boundaries.
         let rem = text[line_start..cand_end].trim_end_matches(['\r', '\n']);
         let (rem_w, _) = measure_text(style.family, style.size_px, style.weight, rem.trim_end_matches(' '));
         if rem_w <= max_width {
@@ -206,7 +185,6 @@ fn clamp_size<M>(node: &Node<M>, mut w: u32, mut h: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Measure intrinsic `(width, height)` of `node` given maximum available space `(avail_w, avail_h)`.
 pub fn measure_node<M>(node: &Node<M>, avail_w: u32, avail_h: u32) -> (u32, u32) {
     let eff_avail_w = match node.style.width {
         Length::Fixed(w) => w,
@@ -734,7 +712,6 @@ where
             let mut rx = rect.right() - pad_x;
             let mut ctrl_rects = Vec::new();
             if *show_window_controls {
-                // Arrange right-to-left: Close, Expand, Split, Minimize, then reverse into [Min, Split, Expand, Close].
                 let mut rev = Vec::with_capacity(4);
                 for _ in 0..4 {
                     rx -= ctrl_sz as i32;

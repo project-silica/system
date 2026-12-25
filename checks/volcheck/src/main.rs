@@ -1,24 +1,3 @@
-//! Checks the volumes service (`silica.fs.Volumes`) on a disk the test's
-//! harness made with other systems' tools (`mkfs.fat`, `mkfs.exfat`,
-//! `mke2fs`, `xorriso`): partitions named `fat`, `exfat`, `ext`, `torn` (a
-//! FAT volume whose tables lie), `noise` (no volume), `fault` and `rogue`
-//! (FAT volumes whose names tell the harness build of `volfs` to fault, and
-//! to try what a reader taken over would), and an NVMe disk that is an ISO
-//! 9660 image from its first block.
-//!
-//! Each of `fat`, `ext` and the disc holds `hello.txt`, a file with a long
-//! name, and `dir/inner/pattern.bin` ([`PATTERN`] bytes of [`pattern`]);
-//! the exFAT volume is as `mkfs.exfat` left it (nothing but that system
-//! itself puts files on one), and this program writes the same there
-//! first. On the two that take changes this program writes
-//! `silica/written by silica.bin` ([`WRITTEN`] bytes of [`written`]),
-//! renames `hello.txt` and removes the long name; the harness then checks
-//! the partitions with the other systems' own tools.
-//!
-//! `TEST volumes.<name> PASS` for each; `VOLCHECK OK` at the end.
-//!
-//! Grants: 0 the volumes service with every scope, 1 with `read` alone,
-//! 2 the block server (to list), 3 the device manager (to list).
 #![no_std]
 #![no_main]
 
@@ -60,12 +39,10 @@ fn pass(name: &str) {
     println!("TEST volumes.{name} PASS");
 }
 
-/// Byte `i` of the file the harness wrote.
 fn pattern(i: usize) -> u8 {
     (i.wrapping_mul(31) ^ (i >> 8)) as u8
 }
 
-/// Byte `i` of the file this program writes.
 fn written(i: usize) -> u8 {
     (i.wrapping_mul(13) ^ (i >> 7)) as u8
 }
@@ -87,7 +64,6 @@ fn lend(cap: Cap, rights: Rights) -> Result<Handle, String> {
     Ok(Handle::new(Cap(slot)))
 }
 
-/// The whole of file `name` of `d`.
 fn read_all(d: &mut Dir, name: &str) -> Result<Vec<u8>, String> {
     let mut f = file_of(d.open_file(name, READ).map_err(|e| format!("opening {name}: {e:?}"))?.file);
     let size = f.stat().map_err(|e| format!("stat of {name}: {e:?}"))?.stat.size as usize;
@@ -115,7 +91,6 @@ fn names(d: &mut Dir) -> Result<Vec<String>, String> {
     }
 }
 
-/// The directory `path` (names with `/` between) under `d`.
 fn walk(d: &mut Dir, path: &str, rights: u32) -> Result<Dir, String> {
     let mut parts = path.split('/');
     let first = parts.next().unwrap_or("");
@@ -126,8 +101,6 @@ fn walk(d: &mut Dir, path: &str, rights: u32) -> Result<Dir, String> {
     Ok(at)
 }
 
-/// What the harness put on every volume another system made is read as
-/// it was written.
 fn reads(root: &mut Dir, what: &str) -> Result<(), String> {
     if read_all(root, "hello.txt")? != HELLO {
         return Err(format!("{what}: hello.txt is not what was written"));
@@ -146,7 +119,6 @@ fn reads(root: &mut Dir, what: &str) -> Result<(), String> {
     if data.len() != PATTERN || data.iter().enumerate().any(|(i, b)| *b != pattern(i)) {
         return Err(format!("{what}: dir/inner/pattern.bin ({} bytes) is not what was written", data.len()));
     }
-    // The same through a frame lent for it, from the middle.
     let memory = Memory::new(18).map_err(|_| "no memory for a frame")?;
     let mut f = file_of(inner.open_file("pattern.bin", READ).map_err(|e| format!("opening pattern.bin: {e:?}"))?.file);
     let frame = lend(memory.frame(), Rights(Rights::READ.0 | Rights::WRITE.0))?;
@@ -162,8 +134,6 @@ fn reads(root: &mut Dir, what: &str) -> Result<(), String> {
     }
 }
 
-/// What the harness put on the other volumes, written through the
-/// service on a volume that came empty.
 fn seed(root: &mut Dir, what: &str) -> Result<(), String> {
     let put = |d: &mut Dir, name: &str, data: &[u8]| -> Result<(), String> {
         let mut f = file_of(d.create_file(name).map_err(|e| format!("{what}: creating {name}: {e:?}"))?.file);
@@ -180,8 +150,6 @@ fn seed(root: &mut Dir, what: &str) -> Result<(), String> {
     put(&mut inner, "pattern.bin", &data)
 }
 
-/// A volume that takes changes: a directory, a file written in pieces and
-/// through a frame, a rename, a removal, and all of it read back.
 fn changes(root: &mut Dir, what: &str) -> Result<(), String> {
     let mut made = dir_of(root.create_dir("silica").map_err(|e| format!("{what}: create_dir: {e:?}"))?.dir);
     let mut f = file_of(made.create_file("written by silica.bin").map_err(|e| format!("{what}: create_file: {e:?}"))?.file);
@@ -219,7 +187,6 @@ fn changes(root: &mut Dir, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Where the harness's volumes are: partitions by name, and the disc.
 struct Found {
     parts: Vec<(String, u32)>,
     disc: Option<u32>,
@@ -246,8 +213,6 @@ fn look() -> Found {
     Found { parts, disc }
 }
 
-/// The harness's disks, once their drivers are there: the device manager
-/// says when a disk arrives.
 fn disks() -> Result<Found, String> {
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(grant(3)));
@@ -270,7 +235,6 @@ fn listed(v: &mut Volumes, device: u32, whole: bool) -> Result<Option<(State, Fo
     Ok(r.volumes.iter().find(|x| x.device == device && x.whole == whole).map(|x| (x.state, x.format)))
 }
 
-/// A call through a capability to a volume that is closed reaches nobody.
 fn gone<T, E: core::fmt::Debug>(what: &str, r: Result<T, CallError<E>>) -> Result<(), String> {
     match r {
         Err(CallError::Transport(_)) => Ok(()),
@@ -286,7 +250,6 @@ fn run() -> Result<(), String> {
     let (fat, exfat, ext) = (found.part("fat")?, found.part("exfat")?, found.part("ext")?);
     let disc = found.disc.ok_or("no disc")?;
 
-    // What another system wrote, in each format.
     let mut fat_root = open(&mut all, fat, false, ALL)?;
     reads(&mut fat_root, "fat")?;
     if listed(&mut all, fat, false)? != Some((State::Mounted, Format::Fat)) {
@@ -312,8 +275,6 @@ fn run() -> Result<(), String> {
     }
     pass("ext_read");
 
-    // The service has memory for so many processes and says so of the
-    // next; closing one makes room.
     match all.open(disc, true, READ) {
         Err(CallError::Error(VolError::NoRoom)) => {}
         other => return Err(format!("a fourth volume beside three: {:?}", other.map(|_| ()))),
@@ -321,8 +282,6 @@ fn run() -> Result<(), String> {
     reads(&mut ext_root, "ext, after a volume was refused for want of room")?;
     pass("no_room");
 
-    // Closing is revocation: the root, a directory under it and a file,
-    // held by whoever, reach nobody; what was synced is there again.
     let mut inner = walk(&mut ext_root, "dir/inner", READ)?;
     let mut held = file_of(inner.open_file("pattern.bin", READ).map_err(|e| format!("opening a file to hold: {e:?}"))?.file);
     all.close(ext, false).map_err(|e| format!("closing the ext4 volume: {e:?}"))?;
@@ -346,7 +305,6 @@ fn run() -> Result<(), String> {
     pass("close_revokes");
     all.close(exfat, false).map_err(|e| format!("closing the exFAT volume: {e:?}"))?;
 
-    // The disc: a whole disk, ISO 9660.
     let mut disc_root = open(&mut all, disc, true, ALL)?;
     reads(&mut disc_root, "iso")?;
     if listed(&mut all, disc, true)? != Some((State::Mounted, Format::Iso9660)) {
@@ -355,8 +313,6 @@ fn run() -> Result<(), String> {
     all.close(disc, true).map_err(|e| format!("closing the disc: {e:?}"))?;
     pass("iso_read");
 
-    // Scopes: `read` of the service gives roots that read, whatever is
-    // asked for, and neither lists nor closes.
     let mut ro = open(&mut reader, fat, false, ALL)?;
     if read_all(&mut ro, "renamed.txt")? != HELLO {
         return Err("a root opened with read does not read".into());
@@ -387,14 +343,10 @@ fn run() -> Result<(), String> {
     }
     pass("scopes");
 
-    // Volumes made to break their reader: tables that lie, and no volume
-    // at all. Their directories say so; the volume beside them is served.
     let mut torn = open(&mut all, found.part("torn")?, false, ALL)?;
     match torn.stat() {
         Err(CallError::Error(DirError::Corrupt)) => {}
         Ok(_) => {
-            // Mounted: then what its tables lead to must end in an error
-            // or an end, not in this program waiting.
             let _ = names(&mut torn).map(|n| n.len());
             let _ = read_all(&mut torn, "hello.txt");
         }
@@ -409,8 +361,6 @@ fn run() -> Result<(), String> {
     if listed(&mut all, noise, false)? != Some((State::Failed, Format::None)) {
         return Err(format!("a partition of noise is listed as {:?}", listed(&mut all, noise, false)?));
     }
-    // Opened again, it is tried again, and the capability from before is
-    // to the process that is gone.
     let mut again = open(&mut all, noise, false, ALL)?;
     gone("the stat of a volume that failed and was opened again", none.stat())?;
     match again.stat() {
@@ -424,9 +374,6 @@ fn run() -> Result<(), String> {
     pass("hostile_media");
     all.close(found.part("torn")?, false).map_err(|e| format!("closing the torn volume: {e:?}"))?;
 
-    // A reader that faults (the harness build of volfs, told by a name on
-    // the volume): its volume is closed, the call is failed, nothing else
-    // is disturbed and the partition can be opened again.
     let fault = found.part("fault")?;
     let mut faulty = open(&mut all, fault, false, ALL)?;
     if read_all(&mut faulty, "hello.txt")? != HELLO {
@@ -447,8 +394,6 @@ fn run() -> Result<(), String> {
     all.close(fault, false).map_err(|e| format!("closing: {e:?}"))?;
     pass("fault_contained");
 
-    // A reader taken over (the same build, told by another name): it says
-    // what it reached, which the harness reads.
     let rogue = found.part("rogue")?;
     let mut taken = open(&mut all, rogue, false, ALL)?;
     taken.stat().map_err(|e| format!("the rogue's volume: {e:?}"))?;

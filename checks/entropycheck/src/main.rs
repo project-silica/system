@@ -1,10 +1,3 @@
-//! The entropy service, checked (`checks=entropy`; the machine has a virtio
-//! entropy device): it says a device was mixed in; its answers are never
-//! all zeros, never repeat, and over 64 KiB have a share of one bits within
-//! six standard deviations of a half; a request for more than 256 bytes
-//! gets 256; and after the service is restarted (a new start, a new seed)
-//! nothing it answers repeats anything from before. Prints `TEST
-//! entropy.<name> PASS` per check and `ENTROPY OK`.
 #![no_std]
 #![no_main]
 
@@ -34,7 +27,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
 
 type Source = source::Client<Channel, Handle>;
 
-/// 32 bytes from the service.
 fn block(s: &mut Source) -> Result<[u8; 32], String> {
     let r = s.fill(32).map_err(|e| format!("fill: {e:?}"))?;
     r.data.try_into().map_err(|_| format!("asked for 32 bytes, got {}", r.data.len()))
@@ -46,10 +38,6 @@ fn run() -> Result<(), String> {
     let mut system = system::Client::<Channel, Handle>::from(grant(1));
 
     let st = s.status().map_err(|e| format!("status: {e:?}"))?.status;
-    // On a machine with no trusted boot source whose randomness device is
-    // broken (constant bytes: `entropycheck.expect=unseeded`), the service
-    // must refuse to answer: what it would give is guessable. It said it
-    // was seeded after any 32 bytes of the device.
     if silica_rt::option("expect") == Some("unseeded") {
         if st.boot || st.mixes == 0 {
             return Err(format!("not the machine this check is for (boot sources trusted: {}, {} mixes)", st.boot, st.mixes));
@@ -84,7 +72,6 @@ fn run() -> Result<(), String> {
         }
         ones += b.iter().map(|x| x.count_ones() as u64).sum::<u64>();
     }
-    // 2048 blocks of 256 bits: a half is 262144, a standard deviation 362.
     let bits = 2048 * 256u64;
     if ones.abs_diff(bits / 2) > 6 * 362 {
         return Err(format!("{ones} one bits in {bits}"));
@@ -105,19 +92,12 @@ fn run() -> Result<(), String> {
     }
     println!("TEST entropy.a_restarted_service_repeats_nothing PASS");
 
-    // Its `control` reaches the service its declaration names (`controls=`)
-    // and no other: before, any service by name (the audit's M1).
     match system.restart("netd") {
         Err(silica_idl_rt::CallError::Error(system::Error::Refused)) => {}
         other => return Err(format!("restarting netd, which this check's declaration does not name, was not refused: {other:?}")),
     }
     println!("TEST entropy.control_reaches_only_the_services_declared PASS");
 
-    // The machine's service is never updated or reverted, though this
-    // check's declaration names it (`controls=`): no program a caller sends
-    // is given the machine. The update is refused before its bytes are
-    // looked at (one byte, no program: before, `NotAProgram`; a revert of a
-    // program never updated was `Ok`).
     system.program(1).map_err(|e| format!("asking for memory for a program: {e:?}"))?;
     match system.update("devmgr", 1) {
         Err(silica_idl_rt::CallError::Error(system::Error::Refused)) => {}

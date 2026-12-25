@@ -1,21 +1,3 @@
-//! Descriptors, and the directories the program was given.
-//!
-//! A program has no file system of its own to name things in: only the
-//! directories its parent granted, each under a name (the option
-//! `dirs=<name>:<grant>,...`, the grant being the number of a capability
-//! the parent gave, from `slots::FIRST_GRANT`). `/<name>/a/b` is `a/b` in
-//! the directory granted as `<name>`; a relative path is in the first one
-//! (the option `cwd=<name>` names another); `/` lists the names. A path is
-//! walked one name at a time through the directory service, which refuses
-//! `..` itself; here `..` is taken back lexically and refused where it
-//! would leave the granted directory. So a program reaches exactly what it
-//! was given, as the capabilities allow (a grant narrowed to reading
-//! refuses writes), and nothing more once its parent revokes them: every
-//! call through a revoked capability fails (`EACCES`).
-//!
-//! A descriptor is a number for one of: nothing to read (standard input),
-//! the program's log (standard output and error), a file, a directory, `/`.
-
 use crate::errno::*;
 use crate::pipe::{self, ReadEnd, WriteEnd};
 use crate::sync::Lock;
@@ -34,13 +16,10 @@ use silica_rt::sys::{self, Cap, Rights};
 pub type Dir = dir::Client<Channel, Handle>;
 pub type File = file::Client<Channel, Handle>;
 
-/// Rights bits, as the directory service's scopes.
 const READ: u32 = 1;
 const WRITE: u32 = 2;
 const ALL: u32 = 0x1f;
-/// The most a message carries of a file's bytes.
 pub const CHUNK: usize = 4096;
-/// Size of the per-file lent frame for bulk `read_frame` / `write_frame` I/O (64 KiB).
 const BULK_BITS: u8 = 16;
 
 pub const O_ACCMODE: i32 = 3;
@@ -57,44 +36,22 @@ const SEEK_CUR: i32 = 1;
 const SEEK_END: i32 = 2;
 
 pub enum Obj {
-    /// Standard input: nothing to read.
     Empty,
-    /// Standard output and error: the program's log.
     Log,
-    File {
-        f: File,
-        pos: u64,
-        append: bool,
-        bulk: Option<Memory>,
-    },
-    Dir {
-        d: Dir,
-        cursor: u64,
-        done: bool,
-        pending: VecDeque<Entry>,
-    },
-    /// `/`: the names of the granted directories.
-    Names {
-        next: usize,
-        pending: VecDeque<Entry>,
-    },
-    /// Read end of an in-process byte pipe (`pipe`).
+    File { f: File, pos: u64, append: bool, bulk: Option<Memory> },
+    Dir { d: Dir, cursor: u64, done: bool, pending: VecDeque<Entry> },
+    Names { next: usize, pending: VecDeque<Entry> },
     PipeRead(ReadEnd),
-    /// Write end of an in-process byte pipe (`pipe`).
     PipeWrite(WriteEnd),
 }
 
 pub type Fd = Arc<Lock<Obj>>;
 
-/// The descriptor table.
 static FDS: Lock<Vec<Option<Fd>>> = Lock::new(Vec::new());
 
-/// The granted directories: name and capability.
 static DIRS: Lock<Vec<(String, Cap)>> = Lock::new(Vec::new());
-/// The one relative paths start in.
 static CWD: Lock<Option<Cap>> = Lock::new(None);
 
-/// At start: standard input, output and error, and the granted directories.
 pub fn start() {
     {
         let mut fds = FDS.lock();
@@ -116,13 +73,11 @@ pub fn start() {
     *CWD.lock() = cwd;
 }
 
-/// The descriptor `fd`.
 pub fn get(fd: i32) -> Result<Fd, i32> {
     let fds = FDS.lock();
     usize::try_from(fd).ok().and_then(|i| fds.get(i)).and_then(|f| f.clone()).ok_or(EBADF)
 }
 
-/// A new descriptor for `obj`: the lowest free number.
 pub fn add(obj: Obj) -> i32 {
     let fd = Arc::new(Lock::new(obj));
     let mut fds = FDS.lock();
@@ -144,7 +99,6 @@ pub fn close(fd: i32) -> Result<(), i32> {
     Ok(())
 }
 
-/// Create an in-process capability-scoped byte pipe: `(read_fd, write_fd)`.
 pub fn pipe() -> (i32, i32) {
     let (r, w) = pipe::pair();
     let rfd = add(Obj::PipeRead(r));
@@ -152,7 +106,6 @@ pub fn pipe() -> (i32, i32) {
     (rfd, wfd)
 }
 
-/// Derive a temporary capability copy with `rights`, owned by a `Handle`.
 fn lend_cap(cap: Cap, rights: Rights) -> Option<Handle> {
     let slot = free_slot()?;
     if sys::cap_derive(slots::SPACE, slot, cap, rights, 0).is_err() {
@@ -162,9 +115,6 @@ fn lend_cap(cap: Cap, rights: Rights) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
-/// Read from an open file into `out`, using a reused 64 KiB lent `Frame`
-/// (`silica.fs.File::read_frame`) when `out.len() > CHUNK` and falling back
-/// cleanly to 4 KiB IPC `read` for small reads or if frame allocation fails.
 pub fn read_file(f: &mut File, pos: &mut u64, bulk: &mut Option<Memory>, out: &mut [u8]) -> Result<usize, i32> {
     if out.is_empty() {
         return Ok(0);
@@ -208,9 +158,6 @@ pub fn read_file(f: &mut File, pos: &mut u64, bulk: &mut Option<Memory>, out: &m
     Ok(done)
 }
 
-/// Write `bytes` to an open file, using a reused 64 KiB lent `Frame`
-/// (`silica.fs.File::write_frame`) when `bytes.len() > CHUNK` and falling back
-/// cleanly to 4 KiB IPC `write` for small writes or if frame allocation fails.
 pub fn write_file(f: &mut File, pos: &mut u64, append: bool, bulk: &mut Option<Memory>, bytes: &[u8]) -> Result<usize, i32> {
     if append {
         *pos = stat_file(f)?.size;
@@ -256,13 +203,11 @@ fn write_log(bytes: &[u8]) {
     }
 }
 
-/// Read from descriptor `fd`.
 pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
     let f = get(fd)?;
     let mut o = f.lock();
     match &mut *o {
         Obj::PipeRead(p) => {
-            // A pipe waits for its other end, so not under the lock.
             let p = p.pipe();
             drop(o);
             p.read(out)
@@ -274,7 +219,6 @@ pub fn read(fd: i32, out: &mut [u8]) -> Result<usize, i32> {
     }
 }
 
-/// Write to descriptor `fd`.
 pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
     let f = get(fd)?;
     let mut o = f.lock();
@@ -294,7 +238,6 @@ pub fn write(fd: i32, bytes: &[u8]) -> Result<usize, i32> {
     }
 }
 
-/// Move file `fd`'s position: where it is now.
 pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<i64, i32> {
     let f = get(fd)?;
     let mut o = f.lock();
@@ -310,7 +253,6 @@ pub fn seek(fd: i32, offset: i64, whence: i32) -> Result<i64, i32> {
     Ok(at)
 }
 
-/// Make what was written to file `fd` durable.
 pub fn sync(fd: i32) -> Result<(), i32> {
     match &mut *get(fd)?.lock() {
         Obj::File { f, .. } => f.sync().map(drop).map_err(file_error),
@@ -318,7 +260,6 @@ pub fn sync(fd: i32) -> Result<(), i32> {
     }
 }
 
-/// Resize an open file descriptor via `silica.fs.File::truncate`.
 pub fn truncate(fd: i32, size: u64) -> Result<(), i32> {
     let f = get(fd)?;
     let mut o = f.lock();
@@ -361,8 +302,6 @@ pub fn file_error(e: CallError<FileError>) -> i32 {
     }
 }
 
-/// A capability that was revoked, or that does not allow the call: the
-/// program has no authority for it (`EACCES`).
 fn transport_error(t: TransportError) -> i32 {
     match t {
         TransportError::Revoked | TransportError::PermissionDenied => EACCES,
@@ -370,13 +309,9 @@ fn transport_error(t: TransportError) -> i32 {
     }
 }
 
-/// A directory a path is walked from or ends at.
 pub enum Base {
-    /// `/`.
     Names,
-    /// A granted directory (the program's capability).
     Granted(Cap),
-    /// One opened on the way.
     Opened(Handle),
 }
 
@@ -389,7 +324,6 @@ impl Base {
         }
     }
 
-    /// The directory as a descriptor's object.
     pub fn into_obj(self) -> Obj {
         match self {
             Base::Names => Obj::Names { next: 0, pending: VecDeque::new() },
@@ -399,19 +333,13 @@ impl Base {
     }
 }
 
-/// Result of lexically normalizing a path against the granted-directory model.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Normalized<'a> {
-    /// `/` itself: lists the granted directory names.
     RootList,
-    /// Relative to the default granted directory (`cwd`), with components under it.
     Relative(Vec<&'a str>),
-    /// Absolute under `/<grant>/...`, with grant name and components under it.
     Absolute { grant: &'a str, parts: Vec<&'a str> },
 }
 
-/// Lexically normalize `path`, rejecting invalid UTF-8 (`EINVAL`) and any `..`
-/// that would escape a granted directory root (`EACCES`).
 pub fn normalize_path(path: &[u8]) -> Result<Normalized<'_>, i32> {
     let path = core::str::from_utf8(path).map_err(|_| EINVAL)?;
     if path.starts_with('/') {
@@ -420,7 +348,6 @@ pub fn normalize_path(path: &[u8]) -> Result<Normalized<'_>, i32> {
             match part {
                 "" | "." => {}
                 ".." => {
-                    // Never escape above a granted directory (`/work/..`) or `/`.
                     if names.len() <= 1 {
                         return Err(EACCES);
                     }
@@ -441,7 +368,6 @@ pub fn normalize_path(path: &[u8]) -> Result<Normalized<'_>, i32> {
             match part {
                 "" | "." => {}
                 ".." => {
-                    // Never escape above the default granted directory.
                     if names.pop().is_none() {
                         return Err(EACCES);
                     }
@@ -463,8 +389,6 @@ fn walk_from(root: Cap, parents: &[&str]) -> Result<Base, i32> {
     Ok(base)
 }
 
-/// Walk `path` to the directory its last name is in: that directory and
-/// the name (`None` when the path names the directory itself).
 pub fn walk(path: &[u8]) -> Result<(Base, Option<String>), i32> {
     let (root, mut parts) = match normalize_path(path)? {
         Normalized::RootList => return Ok((Base::Names, None)),
@@ -492,10 +416,6 @@ fn resolve_for_rename(p: &[u8]) -> Result<(Cap, Vec<&str>), i32> {
     }
 }
 
-/// Rename `old_path` to `new_path` strictly within granted directory
-/// capabilities: rejects `..` escape (`EACCES`), ungranted roots (`EACCES`),
-/// renaming a grant root itself (`EACCES`), and moving across different
-/// granted roots (`EXDEV`).
 pub fn rename(old_path: &[u8], new_path: &[u8]) -> Result<(), i32> {
     let (old_root, mut old_parts) = resolve_for_rename(old_path)?;
     let (new_root, mut new_parts) = resolve_for_rename(new_path)?;
@@ -520,7 +440,6 @@ pub fn rename(old_path: &[u8], new_path: &[u8]) -> Result<(), i32> {
     old_dir.rename_to(old_name, to_handle, new_name).map(drop).map_err(dir_error)
 }
 
-/// Open `path` as `open(2)` would, with the flags the hosted ABI defines.
 pub fn open(path: &[u8], flags: i32) -> Result<i32, i32> {
     let (base, last) = walk(path)?;
     let acc = flags & O_ACCMODE;
@@ -535,8 +454,6 @@ pub fn open(path: &[u8], flags: i32) -> Result<i32, i32> {
         let h = d.open_dir(&name, ALL).map_err(dir_error)?.dir;
         return Ok(add(Base::Opened(h).into_obj()));
     }
-    // Writing asks for reading too, which the directory gives where it
-    // can: seeking from the end and appending need the size.
     let rights = if acc == O_RDONLY { READ } else { READ | WRITE };
     let opened = if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
         d.create_file(&name).map(|r| r.file)
@@ -557,7 +474,6 @@ pub fn open(path: &[u8], flags: i32) -> Result<i32, i32> {
     Ok(add(Obj::File { f, pos: 0, append: flags & O_APPEND != 0, bulk: None }))
 }
 
-/// What `stat` reports.
 pub struct Info {
     pub id: u64,
     pub dir: bool,
@@ -594,7 +510,6 @@ pub fn stat_file(f: &mut File) -> Result<Info, i32> {
     Ok(Info { id: s.id, dir: false, size: s.size, modified_ns: s.modified_ns })
 }
 
-/// What to do with a path's last name.
 pub enum Change {
     MakeDir,
     Remove,
@@ -610,15 +525,12 @@ pub fn change(path: &[u8], what: Change) -> Result<(), i32> {
     }
 }
 
-/// One directory entry.
 pub struct Entry {
     pub name: String,
     pub id: u64,
     pub dir: bool,
 }
 
-/// The entries of a directory descriptor not yet read, fetched a page at
-/// a time (empty at its end).
 pub fn entries(obj: &mut Obj) -> Result<&mut VecDeque<Entry>, i32> {
     match obj {
         Obj::Dir { d, cursor, done, pending } => {
@@ -663,7 +575,6 @@ mod tests {
         assert_eq!(normalize_path(b"///."), Ok(Normalized::RootList));
         assert_eq!(normalize_path(b"/work"), Ok(Normalized::Absolute { grant: "work", parts: vec![] }));
         assert_eq!(normalize_path(b"/work/sub/../file.txt"), Ok(Normalized::Absolute { grant: "work", parts: vec!["file.txt"] }));
-        // Escaping a granted root (`/work/..` or `/work/../ro/x`) must fail EACCES.
         assert_eq!(normalize_path(b"/.."), Err(EACCES));
         assert_eq!(normalize_path(b"/work/.."), Err(EACCES));
         assert_eq!(normalize_path(b"/work/../ro/readme.txt"), Err(EACCES));

@@ -1,15 +1,3 @@
-//! A small HTTP/1.1 server over `silica.net.Tcp`, the first program on the
-//! network stack's TCP (spec/SPEC.md section 7, M4's exit test).
-//!
-//! `GET /<n>` answers `n` bytes (at most 16 MiB) whose byte `i` is
-//! `i % 251`, so a client checks a body without being sent its hash;
-//! `GET /quit` answers, and the server ends (status 0) once the client
-//! has closed that connection, so the answer is never lost with the
-//! server's memory, where the command line allows it (`httpd.quit=allowed`,
-//! for a test that ends the server so); elsewhere it is answered 404, as
-//! any other path, and said once. Connections are kept alive between
-//! requests (HTTP/1.1) unless the request says `Connection: close` or is
-//! HTTP/1.0, and let go of after a minute with nothing to read or send.
 #![no_std]
 #![no_main]
 
@@ -20,43 +8,28 @@ use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// The largest body asked for.
 const MOST: u64 = 16 << 20;
-/// The longest request head kept (method, path, version, headers).
 const HEAD: usize = 8192;
 
 struct Conn {
     s: Stream,
-    /// What arrived and is not yet a whole request.
     input: Vec<u8>,
-    /// The answer being sent: its head, then `body` bytes of the pattern.
     head: Vec<u8>,
     head_sent: usize,
     body: u64,
     body_sent: u64,
-    /// Close once the answer is sent; the peer has finished sending.
     close_after: bool,
     peer_done: bool,
     finished: bool,
-    /// This connection asked the server to end.
     quit: bool,
-    /// When something was last read or sent: a connection idle for
-    /// [`IDLE`] is closed (one that never sends again kept its place, and
-    /// the stack's, for good).
     last: u64,
 }
 
-/// How long a connection may be idle.
 const IDLE: u64 = 60_000_000_000;
 
-/// Whether a refused `GET /quit` has been said.
 static QUIT_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn main(_info: &'static ProcessInfo) -> i64 {
-    // On its events: the stack is its need 0 (bit 0), so a restart of the
-    // stack is seen and its listener set up again; its own bits from 32.
-    // 8 MiB lent: 128 connections (one for every 64 KiB, the stack's rule),
-    // accepted, waiting to be, and let go of but not yet ended.
     let mut tcp = match Tcp::on(silica_rt::sys::Cap(slots::FIRST_GRANT), 23, slots::EVENTS, 32, 1) {
         Ok(t) => t,
         Err(e) => {
@@ -64,7 +37,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
             return 1;
         }
     };
-    // On the port its declaration was given (`listen=<port>`).
     let (listener, port) = match tcp.listen() {
         Ok(l) => l,
         Err(e) => {
@@ -73,13 +45,10 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     };
     println!("httpd: listening on port {port}");
-    // No request loop of the runtime's: it serves from here.
     silica_rt::serving();
     let quit_allowed = silica_rt::option("quit") == Some("allowed");
     let mut conns: Vec<Conn> = Vec::new();
     let mut buf = [0u8; HEAD];
-    // The body's bytes from any offset, as one slice: the pattern repeats
-    // every 251 bytes. Sized for a full 32 KiB stream refill in one write.
     let pattern: Vec<u8> = (0..251 + 32768).map(|i| (i % 251) as u8).collect();
     let mut served = 0u64;
     loop {
@@ -103,9 +72,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
                     });
                 }
                 Ok(None) => break,
-                // Every block in use, or the stack short of room for one more:
-                // the waiting ones wait, and are taken when this program next
-                // looks (a refusal is a moment's shortage, not an end).
                 Err(silica_net::tcp::Failure::NoRoom | silica_net::tcp::Failure::Refused(silica_net::tcp::Error::NoRoom)) => break,
                 Err(e) => {
                     println!("ERROR: httpd: accept: {e:?}");
@@ -119,18 +85,9 @@ fn main(_info: &'static ProcessInfo) -> i64 {
                 c.last = now;
                 progress = true;
             } else if now >= c.last + IDLE && !c.finished {
-                // Idle for a minute: let go of, as a failed one is.
                 progress |= failed(c);
             }
         }
-        // Done with: the answer sent and finished. The stack sends the rest
-        // and ends the connection, which stays this program's to pay for
-        // until then and gives its place when this program needs it: a
-        // peer that never reads its answer, or never finishes, holds
-        // nothing here (before, each such connection kept its block for
-        // good, and 64 of them shut the server). The one that asked the
-        // server to end is kept until its peer has finished, so that the
-        // answer is not lost with the server.
         let mut i = 0;
         while i < conns.len() {
             let c = &conns[i];
@@ -150,11 +107,8 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         if progress {
             continue;
         }
-        // Nothing moved: say what each connection waits for, then wait.
         let mut may_sleep = true;
         for c in conns.iter_mut() {
-            // While a response is blocked, only a writable stream can
-            // advance it. Unread pipeline data must not keep us spinning.
             if !c.peer_done && !sending(c) && !c.s.sleep_read() {
                 may_sleep = false;
             }
@@ -169,8 +123,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     }
 }
 
-/// The connection failed (reset by the peer, or the stack started again):
-/// nothing more is sent or read, and it is let go of.
 fn failed(c: &mut Conn) -> bool {
     c.head.clear();
     c.head_sent = 0;
@@ -185,10 +137,8 @@ fn sending(c: &Conn) -> bool {
     c.head_sent < c.head.len() || c.body_sent < c.body
 }
 
-/// Read, answer and send for one connection; whether anything moved.
 fn step(c: &mut Conn, buf: &mut [u8], pattern: &[u8], served: &mut u64, quit_allowed: bool) -> bool {
     let mut progress = false;
-    // Send what is being sent.
     while sending(c) {
         if c.head_sent < c.head.len() {
             let Ok(n) = c.s.write(&c.head[c.head_sent..]) else { return failed(c) };
@@ -209,18 +159,12 @@ fn step(c: &mut Conn, buf: &mut [u8], pattern: &[u8], served: &mut u64, quit_all
         c.body_sent += n as u64;
         progress = true;
     }
-    // The answer is sent: end this side if asked to, or if the peer ended
-    // its side while the answer was going out (it asks nothing more; before,
-    // such a connection was kept for good).
     let more = c.input.windows(4).any(|w| w == b"\r\n\r\n");
     if !c.finished && (c.close_after || (c.peer_done && !more)) {
         c.s.finish();
         c.finished = true;
         progress = true;
     }
-    // Leave later requests in the peer's bounded stream. Consume a
-    // complete buffered head before reading again, even after a FIN.
-    // After /quit, discard input until the peer closes.
     if !c.peer_done && (c.finished || !more) {
         let room = if c.finished { HEAD } else { HEAD - c.input.len() };
         match c.s.read(&mut buf[..room]) {
@@ -246,19 +190,15 @@ fn step(c: &mut Conn, buf: &mut [u8], pattern: &[u8], served: &mut u64, quit_all
         input.drain(..end + 4);
         c.input = input;
         *served += 1;
-        // A line now and then: how far a test's load got (and when to act).
         if (*served).is_multiple_of(1000) {
             println!("httpd: {served} answers");
         }
         progress = true;
     } else if c.input.len() == HEAD {
-        // A head longer than any client sends: answered and closed.
         c.input.clear();
         respond(c, 431, 0, true);
         progress = true;
     } else if c.peer_done {
-        // FIN follows all the peer's requests, including those already in
-        // input. Finish only after the last complete request was answered.
         c.s.finish();
         c.finished = true;
         progress = true;
@@ -282,14 +222,11 @@ fn answer(c: &mut Conn, request: &[u8], quit_allowed: bool) {
     if method != "GET" {
         return respond(c, 405, 0, true);
     }
-    // Only where the boot options allow it (a test that ends the server
-    // through it): otherwise any peer could stop the service.
     if path == "/quit" && quit_allowed {
         c.quit = true;
         return respond(c, 200, 0, true);
     }
     if path == "/quit" && !QUIT_REFUSED.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        // Said once: a peer asking again and again writes nothing more.
         println!("httpd: GET /quit refused: httpd.quit is not allowed on this machine");
     }
     match path.strip_prefix('/').and_then(|n| n.parse::<u64>().ok()) {

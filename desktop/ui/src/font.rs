@@ -1,7 +1,3 @@
-//! Production TrueType/OpenType text shaping (`rustybuzz`), outline rasterization (`ttf-parser`),
-//! bounded LRU shaped-run cache and glyph atlas, script-based Noto font fallback chain,
-//! UAX #9 bidirectional visual ordering, and linear-light sRGB glyph compositing.
-
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,41 +11,33 @@ use crate::linebreak::{BreakKind, line_breaks};
 use crate::math::{ceil_f32, floor_f32, round_f32, sqrt_f32};
 use crate::tokens::Color;
 
-/// Bundled humanist sans-serif fonts (`NotoSans-{Regular,Medium,Bold}.ttf`, SIL OFL 1.1).
 static NOTO_SANS_REGULAR_TTF: &[u8] = include_bytes!("../fonts/NotoSans-Regular.ttf");
 static NOTO_SANS_MEDIUM_TTF: &[u8] = include_bytes!("../fonts/NotoSans-Medium.ttf");
 static NOTO_SANS_BOLD_TTF: &[u8] = include_bytes!("../fonts/NotoSans-Bold.ttf");
 
-/// Bundled monospace fonts (`NotoSansMono-{Regular,Medium}.ttf`, SIL OFL 1.1).
 static NOTO_MONO_REGULAR_TTF: &[u8] = include_bytes!("../fonts/NotoSansMono-Regular.ttf");
 static NOTO_MONO_MEDIUM_TTF: &[u8] = include_bytes!("../fonts/NotoSansMono-Medium.ttf");
 
-/// Bundled international script fallback fonts (SIL OFL 1.1).
 static NOTO_ARABIC_TTF: &[u8] = include_bytes!("../fonts/NotoSansArabic-Regular.ttf");
 static NOTO_HEBREW_TTF: &[u8] = include_bytes!("../fonts/NotoSansHebrew-Regular.ttf");
 static NOTO_DEVANAGARI_TTF: &[u8] = include_bytes!("../fonts/NotoSansDevanagari-Regular.ttf");
 static NOTO_THAI_TTF: &[u8] = include_bytes!("../fonts/NotoSansThai-Regular.ttf");
 
-/// Maximum cached rasterized glyphs retained in a [`GlyphAtlas`] (strictly bounded memory).
 pub const MAX_CACHED_GLYPHS: usize = 512;
 
-/// Maximum cached shaped text runs retained in a [`GlyphAtlas`] (strictly bounded memory).
 pub const MAX_SHAPED_RUNS: usize = 256;
 
-/// Maximum text byte length eligible for the shaped-run cache (prevents unbounded keys).
 const MAX_CACHED_RUN_BYTES: usize = 256;
 
 const EMPTY_SLOT: u16 = u16::MAX;
 const TOMBSTONE_SLOT: u16 = u16::MAX - 1;
 
-/// Font family selector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontFamily {
     Sans,
     Mono,
 }
 
-/// Typographic weight hierarchy backed by real bundled TrueType weights (zero faux smear).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Weight {
     Light,
@@ -59,7 +47,6 @@ pub enum Weight {
     Bold,
 }
 
-/// Internal bundled font slot (primary family/weight faces + complex-script fallbacks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FontSlot {
@@ -91,7 +78,6 @@ impl FontSlot {
 
     const FALLBACKS: [Self; 4] = [Self::Arabic, Self::Hebrew, Self::Devanagari, Self::Thai];
 
-    /// Resolve the real bundled font face for `(family, weight)`.
     #[inline]
     pub const fn primary(family: FontFamily, weight: Weight) -> Self {
         match (family, weight) {
@@ -124,7 +110,6 @@ impl FontSlot {
     }
 }
 
-/// Hint the preferred fallback [`FontSlot`] for a character's Unicode script block.
 #[inline]
 const fn script_fallback_hint(ch: char) -> Option<FontSlot> {
     let cp = ch as u32;
@@ -137,16 +122,12 @@ const fn script_fallback_hint(ch: char) -> Option<FontSlot> {
     }
 }
 
-/// Whether `ch` is a joining/formatting character that should inherit the previous run's font.
 #[inline]
 const fn is_font_neutral(ch: char) -> bool {
     matches!(ch as u32, 0x200B..=0x200F | 0x2060..=0x2069 | 0xFE00..=0xFE0F | 0x061C | 0x00AD)
 }
 
-/// Lock-free `#![no_std]` cached font metrics for printable ASCII (`0x20..=0x7E`) used for
-/// instant monospace measurement and vertical font metrics without re-parsing tables.
 struct AsciiMetricsCache {
-    /// 0 = uninitialized, 1 = initializing, 2 = ready.
     state: AtomicU8,
     units_per_em: AtomicU16,
     ascender: AtomicI16,
@@ -222,36 +203,23 @@ fn primary_metrics(slot: FontSlot) -> &'static AsciiMetricsCache {
     &PRIMARY_METRICS[slot.idx().min(4)]
 }
 
-/// A single shaped & positioned glyph from `rustybuzz`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapedGlyph {
-    /// Bundled font face that owns `glyph_id`.
     pub font: FontSlot,
-    /// Glyph index in `font`.
     pub glyph_id: u16,
-    /// Horizontal advance in pixels (includes OpenType GPOS kerning).
     pub x_advance: f32,
-    /// Horizontal placement offset in pixels (GPOS mark / cursive positioning).
     pub x_offset: f32,
-    /// Vertical placement offset in pixels (positive = upward in font coords).
     pub y_offset: f32,
-    /// UTF-8 byte offset in the input string where this glyph's cluster starts.
     pub cluster: u32,
-    /// Whether this glyph came from an RTL bidi run.
     pub rtl: bool,
 }
 
-/// Complete shaped visual line returned by [`GlyphAtlas::shape_run`] or [`shape_text`].
 #[derive(Clone, Debug)]
 pub struct ShapedRun {
     pub glyphs: Vec<ShapedGlyph>,
-    /// Total visual advance width in pixels.
     pub width: f32,
-    /// Line ascent above baseline in pixels.
     pub ascent: i32,
-    /// Line descent below baseline in pixels (non-negative).
     pub descent: i32,
-    /// Recommended line height in pixels.
     pub line_height: u32,
 }
 
@@ -272,18 +240,13 @@ impl GlyphKey {
     }
 }
 
-/// Rasterized alpha-mask glyph stored in [`GlyphAtlas`].
 #[derive(Clone, Debug)]
 pub struct CachedGlyph {
     pub width: u16,
     pub height: u16,
-    /// Horizontal bearing from pen x to bitmap left edge (pixels).
     pub offset_x: i16,
-    /// Vertical offset from baseline to bitmap top edge (pixels, typically negative).
     pub offset_y: i16,
-    /// Horizontal advance in pixels (rounded).
     pub advance: i16,
-    /// Row-major `width * height` coverage alpha (`0..=255`).
     pub alpha: Vec<u8>,
 }
 
@@ -293,7 +256,6 @@ struct AtlasEntry {
     last_used: u64,
 }
 
-/// Open-addressed hash-indexed LRU glyph storage.
 struct GlyphStore {
     entries: Vec<AtlasEntry>,
     index_table: Vec<u16>,
@@ -418,7 +380,6 @@ struct RunKey {
     family: FontFamily,
     size_px: u16,
     weight: Weight,
-    /// 0 = auto, 1 = LTR, 2 = RTL.
     dir_mode: u8,
     text: String,
 }
@@ -457,7 +418,6 @@ struct RunCacheEntry {
     last_used: u64,
 }
 
-/// Bounded open-addressed LRU cache of shaped OpenType text runs.
 struct ShapedRunCache {
     entries: Vec<RunCacheEntry>,
     index_table: Vec<u16>,
@@ -594,7 +554,6 @@ impl ShapedRunCache {
     }
 }
 
-/// Pre-parsed collection of all bundled OpenType faces.
 fn parse_all_faces() -> [Option<RbFace<'static>>; FontSlot::COUNT] {
     [
         RbFace::from_slice(FontSlot::SansRegular.bytes(), 0),
@@ -609,7 +568,6 @@ fn parse_all_faces() -> [Option<RbFace<'static>>; FontSlot::COUNT] {
     ]
 }
 
-/// Select the best bundled [`FontSlot`] for `ch` given the preferred `primary` slot.
 fn resolve_slot_for_char(
     faces: &[Option<RbFace<'static>>; FontSlot::COUNT],
     primary: FontSlot,
@@ -642,7 +600,6 @@ fn resolve_slot_for_char(
     primary
 }
 
-/// Shape `text` into visually ordered OpenType glyphs across script fallback faces using `rustybuzz`.
 fn shape_with_faces(
     faces: &[Option<RbFace<'static>>; FontSlot::COUNT],
     family: FontFamily,
@@ -671,7 +628,6 @@ fn shape_with_faces(
         }
         let is_rtl = bidi_run.dir == Direction::Rtl;
 
-        // Segment this directional run into homogeneous font-fallback sub-runs.
         let mut sub_runs: Vec<(FontSlot, usize, usize)> = Vec::new();
         let mut cur_slot: Option<FontSlot> = None;
         let mut cur_start = 0usize;
@@ -694,7 +650,6 @@ fn shape_with_faces(
             sub_runs.push((last, cur_start, slice.len()));
         }
 
-        // Inside an RTL bidi run, logically later font sub-runs appear visually to the left.
         if is_rtl && sub_runs.len() > 1 {
             sub_runs.reverse();
         }
@@ -736,8 +691,6 @@ fn shape_with_faces(
     ShapedRun { glyphs: out_glyphs, width: total_width.max(0.0), ascent, descent, line_height }
 }
 
-/// Bounded hash-indexed LRU cache of rasterized TrueType glyphs and shaped OpenType runs
-/// over pre-parsed bundled Noto font faces.
 pub struct GlyphAtlas {
     store: GlyphStore,
     runs: ShapedRunCache,
@@ -751,47 +704,39 @@ impl Default for GlyphAtlas {
 }
 
 impl GlyphAtlas {
-    /// Create a glyph atlas with default capacities ([`MAX_CACHED_GLYPHS`] glyphs, [`MAX_SHAPED_RUNS`] runs).
     pub fn new() -> Self {
         Self::with_capacity(MAX_CACHED_GLYPHS)
     }
 
-    /// Create a glyph atlas bounded to at most `capacity` cached glyphs (clamped to `1..=MAX_CACHED_GLYPHS`).
     pub fn with_capacity(capacity: usize) -> Self {
         Self { store: GlyphStore::with_capacity(capacity), runs: ShapedRunCache::with_capacity(MAX_SHAPED_RUNS), faces: parse_all_faces() }
     }
 
-    /// Number of currently cached rasterized glyphs.
     #[inline]
     pub fn len(&self) -> usize {
         self.store.entries.len()
     }
 
-    /// Whether the glyph cache is empty.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.store.entries.is_empty()
     }
 
-    /// Number of currently cached shaped runs.
     #[inline]
     pub fn shaped_run_count(&self) -> usize {
         self.runs.entries.len()
     }
 
-    /// Clear all cached glyphs and shaped runs (keeps pre-parsed font faces alive).
     pub fn clear(&mut self) {
         self.store.clear();
         self.runs.clear();
     }
 
-    /// Access the pre-parsed bundled [`ttf_parser::Face`] for `slot`.
     #[inline]
     pub fn face(&self, slot: FontSlot) -> Option<&Face<'static>> {
         self.faces[slot.idx()].as_deref()
     }
 
-    /// Fetch or rasterize `glyph_id` for `(family, size_px, weight)` from the primary face.
     pub fn get_or_rasterize(
         &mut self,
         face: &Face<'_>,
@@ -804,7 +749,6 @@ impl GlyphAtlas {
         self.store.get_or_rasterize(face, slot, size_px, glyph_id)
     }
 
-    /// Shape `text` (hitting the bounded LRU shaped-run cache for steady-state strings).
     pub fn shape_run(&mut self, family: FontFamily, size_px: u16, weight: Weight, base_dir: Option<Direction>, text: &str) -> ShapedRun {
         if text.len() <= MAX_CACHED_RUN_BYTES {
             self.runs.get_or_shape(&self.faces, family, size_px, weight, base_dir, text).clone()
@@ -813,7 +757,6 @@ impl GlyphAtlas {
         }
     }
 
-    /// Measure `(width_px, height_px)` of single-line `text` using the atlas's shaped-run cache.
     pub fn measure_text(&mut self, family: FontFamily, size_px: u16, weight: Weight, text: &str) -> (u32, u32) {
         if size_px == 0 {
             return (0, 0);
@@ -832,8 +775,6 @@ impl GlyphAtlas {
         }
     }
 
-    /// Wrap `text` into lines fitting within `max_width_px` using UAX #14 line break opportunities
-    /// and real shaped-run widths.
     pub fn wrap_lines(
         &mut self,
         family: FontFamily,
@@ -886,25 +827,21 @@ impl GlyphAtlas {
     }
 }
 
-/// Parse the bundled TrueType [`Face`] for `family` (Regular weight).
 #[inline]
 pub fn bundled_face(family: FontFamily) -> Option<Face<'static>> {
     bundled_face_weighted(family, Weight::Regular)
 }
 
-/// Parse the bundled TrueType [`Face`] for `(family, weight)`.
 #[inline]
 pub fn bundled_face_weighted(family: FontFamily, weight: Weight) -> Option<Face<'static>> {
     Face::parse(FontSlot::primary(family, weight).bytes(), 0).ok()
 }
 
-/// Shape `text` without an atlas (returns visual glyphs, advances, and metrics).
 pub fn shape_text(family: FontFamily, size_px: u16, weight: Weight, base_dir: Option<Direction>, text: &str) -> ShapedRun {
     let faces = parse_all_faces();
     shape_with_faces(&faces, family, size_px, weight, base_dir, text)
 }
 
-/// Font vertical metrics in pixels: `(ascent, descent_positive, line_height)`.
 pub fn font_metrics_px(face: &Face<'_>, size_px: u16) -> (i32, i32, u32) {
     let upem = (face.units_per_em() as f32).max(1.0);
     let scale = (size_px as f32) / upem;
@@ -914,7 +851,6 @@ pub fn font_metrics_px(face: &Face<'_>, size_px: u16) -> (i32, i32, u32) {
     (asc, desc, line_h)
 }
 
-/// Measure rendered `(width_px, height_px)` of single-line `text` in `(family, size_px, weight)`.
 pub fn measure_text(family: FontFamily, size_px: u16, weight: Weight, text: &str) -> (u32, u32) {
     if size_px == 0 {
         return (0, 0);
@@ -926,7 +862,6 @@ pub fn measure_text(family: FontFamily, size_px: u16, weight: Weight, text: &str
         if text.is_empty() {
             return (0, line_h);
         }
-        // Monospace ASCII has fixed advance, zero kerning, and zero ligatures.
         if family == FontFamily::Mono && text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
             return (ceil_f32(cache.ascii_width(size_px, text)) as u32, line_h);
         }
@@ -935,8 +870,6 @@ pub fn measure_text(family: FontFamily, size_px: u16, weight: Weight, text: &str
     (ceil_f32(run.width) as u32, run.line_height)
 }
 
-/// Return the valid UTF-8 byte index in `text` whose caret position is nearest to `rel_x`
-/// (horizontal offset in logical pixels from the start of `text`).
 pub fn char_index_at_x(family: FontFamily, px: u16, weight: Weight, text: &str, rel_x: i32) -> usize {
     if rel_x <= 0 || text.is_empty() || px == 0 {
         return 0;
@@ -978,7 +911,6 @@ pub fn char_index_at_x(family: FontFamily, px: u16, weight: Weight, text: &str, 
             if !rtl {
                 return cluster.min(text.len());
             } else {
-                // Next logical boundary after this cluster.
                 return crate::grapheme::next_grapheme_boundary(text, cluster.min(text.len()));
             }
         }
@@ -988,9 +920,6 @@ pub fn char_index_at_x(family: FontFamily, px: u16, weight: Weight, text: &str, 
     text.len()
 }
 
-/// Return the horizontal pixel offset from the start of `text` to `byte_idx`.
-///
-/// UTF-8 safe: clamps `byte_idx` to `text.len()` and aligns down to a valid character boundary.
 pub fn x_for_char_index(family: FontFamily, px: u16, weight: Weight, text: &str, byte_idx: usize) -> i32 {
     if px == 0 || text.is_empty() || byte_idx == 0 {
         return 0;
@@ -1014,7 +943,6 @@ pub fn x_for_char_index(family: FontFamily, px: u16, weight: Weight, text: &str,
     round_f32(run.width) as i32
 }
 
-/// Blit a pre-shaped run into `canvas` at physical `(phys_x, phys_y)` with physical font `phys_size`.
 #[allow(clippy::too_many_arguments)]
 fn draw_shaped_run_phys(
     canvas: &mut Canvas<'_>,
@@ -1073,9 +1001,6 @@ fn draw_shaped_run_phys(
     round_f32(pen_x) as i32
 }
 
-/// Draw single-line `text` at logical `(x, y)` using real OpenType shaping, script fallback,
-/// UAX #9 bidi reordering, and linear-light sRGB glyph compositing at `canvas.scale_pct`.
-/// Returns the final logical pen `x` coordinate.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text(
     canvas: &mut Canvas<'_>,
@@ -1091,8 +1016,6 @@ pub fn draw_text(
     draw_text_bidi(canvas, atlas, x, y, family, size_px, weight, None, color, text)
 }
 
-/// Draw single-line `text` with an explicit UAX #9 base paragraph direction (`None` = auto-detect).
-/// Returns the final logical pen `x` coordinate.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_bidi(
     canvas: &mut Canvas<'_>,
@@ -1126,7 +1049,6 @@ pub fn draw_text_bidi(
     canvas.from_phys_i32(phys_end)
 }
 
-/// Draw single-line text clipped cleanly with an ellipsis (`…`) if wider than logical `max_width`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text_truncated(
     canvas: &mut Canvas<'_>,
@@ -1168,7 +1090,6 @@ pub fn draw_text_truncated(
     }
     let budget = phys_max_w.saturating_sub(ell_w);
 
-    // Binary search on extended grapheme cluster boundaries so truncation never splits a cluster.
     let bounds = crate::grapheme::grapheme_boundaries(text);
     let mut lo = 0usize;
     let mut hi = bounds.len().saturating_sub(1);
@@ -1195,8 +1116,6 @@ pub fn draw_text_truncated(
     clipped.from_phys_i32(phys_end)
 }
 
-/// Flattens TrueType contours (quadratic & cubic Béziers) into directed line segments
-/// in pixel space (origin at baseline pen, `y` pointing down).
 struct OutlineCollector {
     scale: f32,
     segments: Vec<(f32, f32, f32, f32)>,
@@ -1326,8 +1245,6 @@ impl OutlineBuilder for OutlineCollector {
     }
 }
 
-/// Accumulate exact analytical pixel coverage of directed segment `(x0, y0) -> (x1, y1)`
-/// into row-major prefix-sum buffer `buf` of stride `w + 1` and height `h`.
 pub fn accumulate_segment(buf: &mut [f32], w: usize, h: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
     let dir = if y1 > y0 { 1.0f32 } else { -1.0f32 };
     let (mut sx0, mut sy0, sx1, mut sy1) = if y1 > y0 { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) };
@@ -1407,7 +1324,6 @@ pub fn accumulate_segment(buf: &mut [f32], w: usize, h: usize, x0: f32, y0: f32,
     }
 }
 
-/// Rasterize directed closed outline segments into a `w × h` coverage alpha buffer (`0..=255`).
 pub fn rasterize_segments_alpha(segments: &[(f32, f32, f32, f32)], ox: f32, oy: f32, w: usize, h: usize) -> Vec<u8> {
     if w == 0 || h == 0 {
         return Vec::new();
@@ -1431,7 +1347,6 @@ pub fn rasterize_segments_alpha(segments: &[(f32, f32, f32, f32)], ox: f32, oy: 
     alpha
 }
 
-/// Rasterize a single glyph from its true TrueType outline at `size_px` (zero faux weight smear).
 fn rasterize_glyph_clean(face: &Face<'_>, glyph_id: GlyphId, size_px: u16) -> CachedGlyph {
     let upem = (face.units_per_em() as f32).max(1.0);
     let scale = (size_px as f32) / upem;

@@ -1,39 +1,22 @@
-//! RFC 8446 Section 5 TLS 1.3 record framing and AEAD protection
-//! (`TLS_CHACHA20_POLY1305_SHA256`).
-//!
-//! Zero `unsafe`, total parsing with zero panics on arbitrary bytes, strict AAD
-//! verification, constant-time tag checks via [`silica_crypto::aead`], and
-//! sequence-number overflow refusal.
-
 use crate::Error;
 use crate::hkdf::{TrafficKeys, record_nonce};
 use alloc::vec::Vec;
 use silica_crypto::aead;
 use silica_crypto::wipe;
 
-/// TLS record content types (RFC 8446 §5.1).
 pub const CONTENT_CHANGE_CIPHER_SPEC: u8 = 20;
 pub const CONTENT_ALERT: u8 = 21;
 pub const CONTENT_HANDSHAKE: u8 = 22;
 pub const CONTENT_APPLICATION_DATA: u8 = 23;
 
-/// TLS 1.2 legacy record version (`0x0303`), required on encrypted records and
-/// ServerHello (RFC 8446 §5.1).
 pub const LEGACY_RECORD_VERSION: [u8; 2] = [0x03, 0x03];
-/// TLS 1.0 legacy record version (`0x0301`), permitted on the initial
-/// ClientHello record (RFC 8446 §5.1).
 pub const TLS10_RECORD_VERSION: [u8; 2] = [0x03, 0x01];
 
-/// Length of the 5-byte TLS record header.
 pub const RECORD_HEADER_LEN: usize = 5;
-/// AEAD authentication tag length (ChaCha20-Poly1305: 16 bytes).
 pub const AEAD_TAG_LEN: usize = aead::TAG;
-/// Maximum unencrypted record plaintext length (RFC 8446 §5.1).
 pub const MAX_PLAINTEXT: usize = 16_384;
-/// Maximum encrypted `TLSCiphertext.encrypted_record` length (RFC 8446 §5.2).
 pub const MAX_CIPHERTEXT: usize = MAX_PLAINTEXT + 256;
 
-/// Parsed 5-byte TLS record header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecordHeader {
     pub content_type: u8,
@@ -42,11 +25,6 @@ pub struct RecordHeader {
     pub raw: [u8; RECORD_HEADER_LEN],
 }
 
-/// Inspect the 5-byte TLS record header at the front of `buf`.
-///
-/// Returns `Ok(None)` if fewer than 5 bytes are available, `Err(RecordOverflow)`
-/// if the declared payload length exceeds `max_len`, or `Ok(Some(header))`.
-/// Never panics on arbitrary bytes.
 pub fn parse_record_header(buf: &[u8], max_len: usize) -> Result<Option<RecordHeader>, Error> {
     if buf.len() < RECORD_HEADER_LEN {
         return Ok(None);
@@ -59,7 +37,6 @@ pub fn parse_record_header(buf: &[u8], max_len: usize) -> Result<Option<RecordHe
     Ok(Some(RecordHeader { content_type: raw[0], legacy_version: [raw[1], raw[2]], length, raw }))
 }
 
-/// Encode an unencrypted TLS record (`TLSPlaintext`) onto `out`.
 pub fn encode_plaintext_record(content_type: u8, legacy_version: [u8; 2], payload: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     if payload.len() > MAX_PLAINTEXT {
         return Err(Error::RecordOverflow);
@@ -73,7 +50,6 @@ pub fn encode_plaintext_record(content_type: u8, legacy_version: [u8; 2], payloa
     Ok(())
 }
 
-/// Per-direction TLS 1.3 AEAD record cipher (`TLS_CHACHA20_POLY1305_SHA256`).
 pub struct RecordCipher {
     key: [u8; 32],
     iv: [u8; 12],
@@ -88,18 +64,14 @@ impl Drop for RecordCipher {
 }
 
 impl RecordCipher {
-    /// Construct a new record cipher initialized at sequence number `0`.
     pub fn new(keys: &TrafficKeys) -> Self {
         Self { key: keys.key, iv: keys.iv, seq: 0 }
     }
 
-    /// Current sequence number.
     pub fn seq(&self) -> u64 {
         self.seq
     }
 
-    /// Encrypt `plaintext` with inner `content_type` into a `TLSCiphertext`
-    /// record appended to `out` (RFC 8446 §5.2).
     pub fn encrypt(&mut self, content_type: u8, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         if plaintext.len() > MAX_PLAINTEXT {
             return Err(Error::RecordOverflow);
@@ -126,10 +98,6 @@ impl RecordCipher {
         Ok(())
     }
 
-    /// Decrypt and authenticate a `TLSCiphertext` record, verifying the 5-byte
-    /// AAD header and stripping RFC 8446 §5.4 zero padding.
-    ///
-    /// Returns `(inner_content_type, plaintext)`. Never panics on any input.
     pub fn decrypt(&mut self, header: [u8; RECORD_HEADER_LEN], ciphertext: &[u8]) -> Result<(u8, Vec<u8>), Error> {
         if header[0] != CONTENT_APPLICATION_DATA || header[1..3] != LEGACY_RECORD_VERSION {
             return Err(Error::UnexpectedMessage);
@@ -157,8 +125,6 @@ impl RecordCipher {
         self.seq += 1;
         buf.truncate(inner_len);
 
-        // RFC 8446 §5.4: strip trailing 0x00 padding bytes; last non-zero byte
-        // is the true inner ContentType.
         while buf.last() == Some(&0) {
             buf.pop();
         }
@@ -196,7 +162,6 @@ mod tests {
         assert_eq!(tx.seq(), 1);
         assert_eq!(rx.seq(), 1);
 
-        // Manually craft a record with RFC 8446 §5.4 zero padding and verify stripping.
         let mut padded = b"padded".to_vec();
         padded.push(CONTENT_HANDSHAKE);
         padded.extend_from_slice(&[0u8; 17]);
@@ -218,7 +183,6 @@ mod tests {
         tx.encrypt(CONTENT_APPLICATION_DATA, b"secret payload", &mut wire).unwrap();
         let hdr = parse_record_header(&wire, MAX_CIPHERTEXT).unwrap().unwrap();
 
-        // 1. Every single byte flip in ciphertext or tag MUST be rejected.
         for i in RECORD_HEADER_LEN..wire.len() {
             let mut tampered = wire.clone();
             tampered[i] ^= 0x01;
@@ -226,7 +190,6 @@ mod tests {
             assert_eq!(rx.decrypt(hdr.raw, &tampered[RECORD_HEADER_LEN..]), Err(Error::BadRecordMac));
         }
 
-        // 2. Truncated ciphertext rejected without panic.
         {
             let mut rx = RecordCipher::new(&keys);
             assert_eq!(rx.decrypt(hdr.raw, &wire[RECORD_HEADER_LEN..wire.len() - 1]), Err(Error::DecodeError));
@@ -234,11 +197,9 @@ mod tests {
             assert_eq!(rx.decrypt(short_hdr, &[0u8; 5]), Err(Error::BadRecordMac));
         }
 
-        // 3. Oversized record header rejected without panic.
         let oversized = [CONTENT_APPLICATION_DATA, 0x03, 0x03, 0xff, 0xff];
         assert_eq!(parse_record_header(&oversized, MAX_CIPHERTEXT), Err(Error::RecordOverflow));
 
-        // 4. Sequence number overflow refused.
         let mut overflow = RecordCipher { key: keys.key, iv: keys.iv, seq: u64::MAX };
         let mut out = Vec::new();
         assert_eq!(overflow.encrypt(CONTENT_APPLICATION_DATA, b"x", &mut out), Err(Error::SequenceOverflow));

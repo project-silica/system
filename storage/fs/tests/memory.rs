@@ -1,15 +1,7 @@
-//! What the engine holds in memory is what its configuration says.
-//!
-//! The service gives the engine a share of the memory it was started with
-//! (`Config`); were a client able to make the engine hold more (by writing
-//! without end, by a long directory, by having the volume checked), the
-//! client could end the service. Measured here with an allocator that
-//! counts, the one place this crate's tests need `unsafe`.
 #![allow(unsafe_code)]
 
 use silica_fs::{Access, BLOCK, Config, Disk, Error, Fs, Kind, ROOT};
 
-/// Bytes the thread has allocated and not freed, and the most that was.
 mod counted {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
@@ -21,25 +13,20 @@ mod counted {
 
     pub struct Counting;
 
-    // SAFETY: every request is the system allocator's, counted.
-
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let _ = NOW.try_with(|n| {
                 n.set(n.get() + layout.size());
                 let _ = PEAK.try_with(|p| p.set(p.get().max(n.get())));
             });
-            // SAFETY: the caller's layout, passed on.
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             let _ = NOW.try_with(|n| n.set(n.get().saturating_sub(layout.size())));
-            // SAFETY: the caller's block and layout, passed on.
             unsafe { System.dealloc(ptr, layout) }
         }
     }
 
-    /// Start counting from here: what is held now is the base.
     pub fn mark() -> usize {
         let now = NOW.with(Cell::get);
         PEAK.with(|p| p.set(now));
@@ -54,7 +41,6 @@ mod counted {
 #[global_allocator]
 static COUNTING: counted::Counting = counted::Counting;
 
-/// A device that allocates nothing after it is made.
 struct Flat(Vec<u8>);
 
 impl Disk for Flat {
@@ -74,10 +60,6 @@ impl Disk for Flat {
     }
 }
 
-/// What the service gives the engine is what the engine holds: a client
-/// that writes without end, lists, reads and has the volume checked does
-/// not make it hold more than its configuration says (in the service, more
-/// is the service's end).
 #[test]
 fn memory_is_bounded_by_the_configuration() {
     let cfg = Config { nodes: 512, pages: 1024, dirty_pages: 256, dirty_nodes: 512 };
@@ -87,7 +69,6 @@ fn memory_is_bounded_by_the_configuration() {
     for n in 0..3000 {
         fs.create(dir, &format!("a-file-with-a-name-{n}"), Kind::File, 1).unwrap();
     }
-    // Names looked up are kept, as many as the configuration says.
     for n in 0..3000 {
         fs.lookup(dir, &format!("a-file-with-a-name-{n}")).unwrap();
     }

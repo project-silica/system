@@ -1,8 +1,3 @@
-//! Any bytes from a hostile Virtio-GPU device or untrusted display client:
-//! `decode_nodata_resp`, `decode_display_info`, `OutputTable::from_display_info`,
-//! `validate_present`, `can_zero_copy_present`, `build_zero_copy_entries`,
-//! `validate_cursor`, `split_row_across_chunks`, and `PresentPool` never panic
-//! and enforce strict protocol/geometry invariants.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -32,12 +27,10 @@ fn rd_u64(data: &[u8], off: usize) -> u64 {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Untrusted controlq RESP_OK_NODATA decoding.
     if let Ok(hdr) = decode_nodata_resp(data) {
         assert_eq!(hdr.kind, RESP_OK_NODATA);
     }
 
-    // 2. Untrusted RESP_OK_DISPLAY_INFO decoding & OutputTable layout invariants.
     if let Ok(info) = decode_display_info(data) {
         assert_eq!(info.hdr.kind, RESP_OK_DISPLAY_INFO);
         let num_scanouts = if data.len() > 408 { u32::from(data[408]) } else { 16 };
@@ -52,7 +45,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 3. Untrusted geometry, rect clipping, zero-copy backing, and transfer offset checks.
     if data.len() >= 48 {
         let mode_w = rd_u32(data, 0);
         let mode_h = rd_u32(data, 4);
@@ -91,7 +83,6 @@ fuzz_target!(|data: &[u8]| {
             }
         }
 
-        // 4. Cursor validation & encoding bounds.
         let cx = rd_u32(data, 8) as i32;
         let cy = rd_u32(data, 12) as i32;
         let hx = rd_u32(data, 16);
@@ -116,7 +107,6 @@ fuzz_target!(|data: &[u8]| {
         }
         let _ = rgba_to_bgra_u32([data[0], data[1], data[2], data[3]]);
 
-        // 5. Fallback chunk row splitter bounds.
         let chunks = [4096usize, 8192usize, 4096usize];
         let _ = split_row_across_chunks(
             &chunks,
@@ -130,7 +120,6 @@ fuzz_target!(|data: &[u8]| {
         );
     }
 
-    // 6. Multi-slot async PresentPool state-machine invariants.
     let mut pool: PresentPool<u8> = PresentPool::new();
     let mut next_tok = 1u64;
     for &b in data.iter().take(64) {
@@ -155,7 +144,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(pool.oldest_submitted_at().is_some(), !pool.is_empty());
     }
 
-    // 7. Untrusted Virtio-GPU 3D / Venus / Blob / EDID wire decoders & ShmAllocator.
     {
         use virtio_gpu::gpu3d::{
             self, BLOB_FLAG_MAPPABLE, BLOB_FLAG_SHAREABLE, BLOB_MEM_GUEST, BLOB_MEM_HOST3D, BLOB_MEM_HOST3D_GUEST,
@@ -224,7 +212,6 @@ fuzz_target!(|data: &[u8]| {
             });
         }
 
-        // Fuzz ShmAllocator fragmentation & coalescing invariants.
         let mut shm = ShmAllocator::new(1024 * 1024, 4096);
         let mut live_offs = Vec::new();
         for &b in data.iter().take(32) {
@@ -241,7 +228,6 @@ fuzz_target!(|data: &[u8]| {
             }
         }
 
-        // Fuzz Gpu3dState hostile client sequences, isolation, budgets & live CapRevoke.
         let mut st = Gpu3dState::new(
             true,
             true,
@@ -338,7 +324,6 @@ fuzz_target!(|data: &[u8]| {
                     let _ = st.active_context_count(del);
                 }
             }
-            // Invariant: compositor's root context & buffer are NEVER disrupted by untrusted clients.
             assert!(st.check_context(0, comp_ctx).is_ok());
             assert!(st.check_resource_access(0, comp_res, false).is_ok());
         }

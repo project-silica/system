@@ -1,11 +1,3 @@
-//! Declarative retained-mode Silica Glass UI toolkit (`silica_ui::kit`).
-//!
-//! Apps build a typed [`Node<M>`] tree in `view()`, and [`KitRuntime`] automatically
-//! computes two-pass flex/stack/scroll/virtualized layout, RTL mirroring, shaped text
-//! wrapping, per-node damaged-rectangle repainting, focus & keyboard navigation,
-//! compositor `set_regions` (drag / controls / glass materials), and a complete
-//! `silica.ui.A11y` tree with `UiEvent::A11yPerform` dispatch.
-
 pub mod glass;
 pub mod layout;
 pub mod node;

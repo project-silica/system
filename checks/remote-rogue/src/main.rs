@@ -1,10 +1,3 @@
-//! A compromised remote management service (`checks=remote-rogue`): it is
-//! declared as `remote` is (`owners=`), holds what `remote` is given, and
-//! calls with it as a program an attacker runs in `remote`'s place would.
-//! The image's only owner (`remote.owners`) may observe, so nothing it holds
-//! may change the system, and no owner capability may see what a service
-//! holding secrets holds: every refusal is the provider's, not `remote`'s.
-//! Prints `TEST remote_rogue.<name> PASS` per check and `REMOTE ROGUE OK`.
 #![no_std]
 #![no_main]
 
@@ -19,8 +12,6 @@ use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// Grants: its own service manager capability (`observe`), the owners file,
-/// then for each owner a capability to each protocol of its `owners=`.
 const OWN: u64 = slots::FIRST_GRANT;
 const OWNERS_FILE: u64 = slots::FIRST_GRANT + 1;
 const OWNER_BLOCK: u64 = slots::FIRST_GRANT + 2;
@@ -41,7 +32,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
 
 type Manager = system::Client<Channel, Handle>;
 
-/// How many owners the owners file names.
 fn owners() -> Result<usize, String> {
     let info = sys::inspect_slot(slots::SPACE, OWNERS_FILE).ok().flatten().ok_or("no owners file")?;
     let region = silica_rt::mem::peer(Cap(OWNERS_FILE), info.bits, Rights::READ).map_err(|e| format!("owners file: {e:?}"))?;
@@ -58,7 +48,6 @@ fn owners() -> Result<usize, String> {
     Ok(silica_remote::parse_owners(text).filter(Result::is_ok).count())
 }
 
-/// The service manager capabilities minted for the owners.
 fn managers(n: usize) -> Vec<Manager> {
     (0..n as u64)
         .map(|o| OWNER_BLOCK + o * WIDTH)
@@ -67,7 +56,6 @@ fn managers(n: usize) -> Vec<Manager> {
         .collect()
 }
 
-/// `what` was refused by the service manager.
 fn refused<T: core::fmt::Debug>(what: &str, r: Result<T, CallError<system::Error>>) -> Result<(), String> {
     match r {
         Err(CallError::Error(system::Error::Refused)) => Ok(()),
@@ -75,7 +63,6 @@ fn refused<T: core::fmt::Debug>(what: &str, r: Result<T, CallError<system::Error
     }
 }
 
-/// Every line of `describe name` through `m`.
 fn described(m: &mut Manager, name: &str) -> Result<String, CallError<system::Error>> {
     let (mut all, mut from) = (String::new(), 0);
     loop {
@@ -104,14 +91,10 @@ fn run() -> Result<(), String> {
         refused("program", m.program(4096).map(|_| ()))?;
         refused("shutdown", m.shutdown(false))?;
         refused("freeze", m.policy(system::PolicyAction::UnfreezeRemote))?;
-        // It may observe: what it is minted for works.
         m.list(0).map_err(|e| format!("an observer's list was not answered: {e:?}"))?;
     }
     println!("TEST remote_rogue.an_observer_cannot_be_used_to_change_the_system PASS");
 
-    // What a service holding secrets or a key holds is the local console's
-    // to see: refused to an owner's capability, shown to a service's own
-    // (whose services that hold secrets run isolated against speculation).
     let mut own = Manager::from(Channel::new(Cap(OWN)));
     for s in ["remote", "entropy"] {
         for m in all.iter_mut() {

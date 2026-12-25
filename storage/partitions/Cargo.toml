@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# How the service manager runs it (init documents the fields).
 [package.metadata.silica.service]
 provides = "silica.block.Partitions"
 needs = ["silica.device.Manager:block+delegate"]
@@ -35,8 +34,6 @@ silica-block = { workspace = true }
 silica-queue = { workspace = true }
 
 [features]
-# Test images only (os/tools/lib/build.sh): a block server that abuses
-# `delegate`, for the test of what bounds it (`partitions.hostile_delegate`).
 harness = []
 
 [lints]

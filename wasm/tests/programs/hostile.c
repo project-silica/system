@@ -1,6 +1,3 @@
-/* What a hostile or broken program does to the machine running it: each
-   export must end in a trap or a refusal, never in the interpreter's
-   failure (tests/hostile.rs). */
 typedef unsigned u32; typedef int i32; typedef unsigned long long u64;
 __attribute__((export_name("recurse"))) u64 recurse(u64 n) { volatile u64 pad[4] = {n, n, n, n}; return recurse(n + 1) + pad[n & 3]; }
 __attribute__((export_name("load"))) u32 load(u32 addr) { return *(volatile u32 *)(unsigned long)addr; }

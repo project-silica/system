@@ -1,7 +1,3 @@
-//! Retained-mode runtime ([`KitRuntime`]): event routing, keyboard focus manager,
-//! clipboard integration, `UiEvent::A11yPerform` dispatch, and buffer-age-2 per-node
-//! damaged-rectangle repainting.
-
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
@@ -22,16 +18,11 @@ use super::layout::LayoutTree;
 use super::node::{Node, NodeId, Widget, WindowControl};
 use super::paint::{A11yTarget, CollectedRegions, NodeFingerprint, PaintState, collect_metadata, paint_tree};
 
-/// Result of handling one [`UiEvent`] through [`KitRuntime::handle_event`].
 #[derive(Clone, Debug)]
 pub struct KitOutcome<M> {
-    /// Application messages produced by user or accessibility interactions.
     pub messages: Vec<M>,
-    /// Whether visual state changed and the app should re-render.
     pub redraw: bool,
-    /// Optional text to store in the focus-gated desktop clipboard (Ctrl+C / Ctrl+X).
     pub clipboard_set: Option<String>,
-    /// Cursor shape appropriate for the current pointer location.
     pub cursor: Cursor,
 }
 
@@ -41,7 +32,6 @@ impl<M> Default for KitOutcome<M> {
     }
 }
 
-/// Persistent retained state and layout/damage engine for declarative [`Node`] trees.
 pub struct KitRuntime {
     layout: LayoutTree,
     hovered: Option<NodeId>,
@@ -103,9 +93,6 @@ impl KitRuntime {
         }
     }
 
-    /// Control whether nodes declaring `MaterialKind` clear transparent pixels for the
-    /// compositor's live glass service (`true`, default) or paint a standalone translucent
-    /// glass fallback (`false`, for offscreen widget tests/goldens).
     pub fn set_compositor_glass(&mut self, enabled: bool) {
         if self.compositor_glass != enabled {
             self.compositor_glass = enabled;
@@ -113,7 +100,6 @@ impl KitRuntime {
         }
     }
 
-    /// Force the next [`Self::render`] call to repaint the entire viewport.
     pub fn invalidate(&mut self) {
         self.prev_fingerprints.clear();
         self.prev_damage.clear();
@@ -164,12 +150,6 @@ impl KitRuntime {
         self.desired_cursor
     }
 
-    /// Layout `tree`, diff per-node visual fingerprints against the previous frame,
-    /// paint only the damaged rectangles (keeping double-buffered back buffers coherent),
-    /// update the accessibility tree and compositor regions, and return the exact
-    /// logical damaged rectangles for `Surface::present`.
-    ///
-    /// Returns an empty `Vec` when nothing visually changed.
     #[allow(clippy::too_many_arguments)]
     pub fn render<M>(
         &mut self,
@@ -225,8 +205,6 @@ impl KitRuntime {
             return damage;
         }
 
-        // Keep double-buffered back buffers coherent by repainting `damage ∪ prev_damage`,
-        // while returning strictly `damage` so the compositor only recomposites what changed now.
         let mut paint_rects = damage.clone();
         if !force_full {
             for &pr in &self.prev_damage {
@@ -266,7 +244,6 @@ impl KitRuntime {
         damage
     }
 
-    /// Process one [`UiEvent`] against `tree` and the most recent [`LayoutTree`].
     pub fn handle_event<M: Clone>(
         &mut self,
         ev: UiEvent,
@@ -336,7 +313,6 @@ impl KitRuntime {
             }
             UiEvent::PointerButton { button: 1, pressed: true, x, y, .. } => {
                 self.last_pointer = (x, y);
-                // Scrollbar thumb/track hit takes priority over underlying scroll child.
                 if let Some(sbid) = self.hit_test_scrollbar(x, y)
                     && let Some(lb) = self.layout.find(sbid)
                     && let Some(sb) = self.scrollbars.get_mut(&sbid)
@@ -461,7 +437,6 @@ impl KitRuntime {
                     return out;
                 }
                 let (px, py) = self.last_pointer;
-                // First check hovered Slider, otherwise innermost Scroll/Table containing pointer.
                 if let Some(hid) = self.hovered
                     && let Some(node) = find_node(tree, hid)
                     && let Widget::Slider { disabled, on_change, .. } = &node.widget
@@ -499,7 +474,6 @@ impl KitRuntime {
                 }
             }
             UiEvent::Key { usage, mods, pressed: true, ch: ev_ch, .. } => {
-                // Escape dismisses topmost Sheet if present.
                 if usage == KEY_ESC
                     && let Some(msg) = find_sheet_cancel(tree)
                 {
@@ -507,7 +481,6 @@ impl KitRuntime {
                     out.redraw = true;
                     return out;
                 }
-                // Tab / Shift+Tab cycles keyboard focus through `focus_order`.
                 if usage == KEY_TAB {
                     if !self.focus_order.is_empty() {
                         let back = (mods & MOD_SHIFT) != 0;
@@ -934,7 +907,6 @@ fn hit_test_walk<M>(
         }
         Widget::Sheet { content, .. } => {
             if in_box {
-                // Sheet scrim traps pointer hits so background widgets are never hit through a modal.
                 *best = Some(Hit { node_id: node.id, sub: None, cursor: Cursor::Default });
                 if let Some(&pr) = lb.sub_rects.get(1)
                     && pr.contains(x, y)
@@ -1109,12 +1081,10 @@ fn find_sheet_cancel<M: Clone>(root: &Node<M>) -> Option<M> {
     None
 }
 
-/// Diff previous and current node fingerprints into exact damaged logical rectangles.
 fn diff_fingerprints(prev: &[NodeFingerprint], curr: &[NodeFingerprint], viewport: Rect) -> Vec<Rect> {
     let mut raw: Vec<Rect> = Vec::new();
-    let pad = 4i32; // Covers 2 px focus rings and AA edges.
+    let pad = 4i32;
 
-    // Check every current node against its previous entry (fast O(1) index match first).
     for (idx, c) in curr.iter().enumerate() {
         let matched = prev.get(idx).filter(|p| p.id == c.id).or_else(|| prev.iter().find(|p| p.id == c.id));
         match matched {
@@ -1138,7 +1108,6 @@ fn diff_fingerprints(prev: &[NodeFingerprint], curr: &[NodeFingerprint], viewpor
         }
     }
 
-    // Any removed node damages its previous rectangle.
     for p in prev {
         if !curr.iter().any(|c| c.id == p.id) {
             let r = p.rect.inset(-pad).intersect(viewport);
@@ -1151,13 +1120,11 @@ fn diff_fingerprints(prev: &[NodeFingerprint], curr: &[NodeFingerprint], viewpor
     coalesce_rects(raw, viewport)
 }
 
-/// Merge overlapping or adjacent rectangles and fall back to `[viewport]` if damage exceeds 60% of area.
 fn coalesce_rects(mut rects: Vec<Rect>, viewport: Rect) -> Vec<Rect> {
     rects.retain(|r| !r.is_empty());
     if rects.is_empty() {
         return rects;
     }
-    // Iteratively merge overlapping rects (bounded to <= 8 disjoint rects for compositor efficiency).
     let mut merged: Vec<Rect> = Vec::with_capacity(rects.len().min(8));
     for r in rects {
         let mut cur = r;

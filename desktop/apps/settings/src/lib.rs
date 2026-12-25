@@ -1,11 +1,3 @@
-//! Silica OS M6 desktop **Settings** UI engine (`#![no_std]`, `#![forbid(unsafe_code)]`).
-//!
-//! Pure, deterministic, host-testable settings state machine, adaptive
-//! frosted-glass layout (`Displays`, `Audio`, `Input`, `Network`, `System`),
-//! real `silica-ui` widgets (`SliderState`, `ScrollbarState`, `ButtonState`,
-//! `ToggleState`), scaled multi-display diagram, live theme/volume/output controls
-//! with rollback, keyboard-first navigation, and structured `silica.ui.A11y` tree publisher.
-
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -33,17 +25,11 @@ use silica_ui::widgets::{
     key as wkey,
 };
 
-/// Default window width in logical pixels.
 pub const DEFAULT_WIDTH: u32 = 820;
-/// Default window height in logical pixels.
 pub const DEFAULT_HEIGHT: u32 = 620;
-/// Height of the frosted-glass tabbed window header strip (matches `set_glass_regions`).
 pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
-/// Height of the bottom status banner shown only when a warning/revocation notice is active.
 pub const FOOTER_HEIGHT: u32 = 34;
-/// Volume step size for `-` / `+` buttons, arrow keys, and A11y increment/decrement.
 pub const VOLUME_STEP: u32 = 5;
-/// Standard Ethernet MTU displayed for active network adapters.
 pub const DEFAULT_ETH_MTU: u32 = 1500;
 
 mod pages;
@@ -104,8 +90,6 @@ impl SettingsTab {
         Self::Updates,
         Self::Storage,
     ];
-    /// The indices used for launch arguments and hit testing are stable.
-    /// Keyboard traversal follows the visible rows instead.
     const SIDEBAR: [Self; Self::ALL.len()] = {
         let mut tabs = Self::ALL;
         let mut i = 0;
@@ -143,7 +127,6 @@ impl SettingsTab {
     }
 }
 
-/// Live display geometry snapshot from `silica.ui.Compositor::displays`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisplayItem {
     pub id: u32,
@@ -156,20 +139,17 @@ pub struct DisplayItem {
 }
 
 impl DisplayItem {
-    /// Whole refresh rate in Hz (rounded from millihertz when `>= 1000`).
     #[inline]
     pub const fn refresh_hz(&self) -> u32 {
         if self.refresh_mhz >= 1000 { (self.refresh_mhz + 500) / 1000 } else { self.refresh_mhz }
     }
 
-    /// Compact resolution + refresh rate label (e.g. `"1280x800 · 60 Hz"`).
     pub fn mode_label(&self) -> String {
         let hz = self.refresh_hz();
         if hz > 0 { format!("{}x{} · {} Hz", self.width, self.height, hz) } else { format!("{}x{}", self.width, self.height) }
     }
 }
 
-/// One hardware audio output reported by `silica.audio.Mixer::list_outputs`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioOutputItem {
     pub id: u32,
@@ -179,7 +159,6 @@ pub struct AudioOutputItem {
     pub active: bool,
 }
 
-/// Live audio mixer snapshot from `silica.audio.Mixer`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AudioSnapshot {
     pub available: bool,
@@ -193,7 +172,6 @@ pub struct AudioSnapshot {
     pub device_restarts: u64,
 }
 
-/// Device category shown in Input / Network / System panes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
     Input,
@@ -214,7 +192,6 @@ impl DeviceKind {
     }
 }
 
-/// One hardware device entry reported by `silica.device.Manager::list`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceItem {
     pub id: u32,
@@ -222,7 +199,6 @@ pub struct DeviceItem {
     pub driver: String,
 }
 
-/// Live network snapshot from `silica.device.Manager` (`Class::Network`) and `silica.net.Tcp::inspect`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkSnapshot {
     pub available: bool,
@@ -255,19 +231,16 @@ impl Default for NetworkSnapshot {
 }
 
 impl NetworkSnapshot {
-    /// Whether an active IPv4 lease is held.
     #[inline]
     pub const fn link_up(&self) -> bool {
         self.available && self.ipv4 != 0
     }
 
-    /// Honest interface summary showing actual driver name (never guessed link speed).
     pub fn primary_driver(&self) -> Option<&str> {
         self.adapters.first().map(|d| d.driver.as_str())
     }
 }
 
-/// One A/B boot slot entry from `silica.system.Slots::status`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlotEntry {
     pub system: bool,
@@ -276,7 +249,6 @@ pub struct SlotEntry {
     pub size: u64,
 }
 
-/// Truthful state of the `silica.system.Slots` backend.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SlotsState {
     Installed {
@@ -291,7 +263,6 @@ pub enum SlotsState {
     Unavailable,
 }
 
-/// Live system & security snapshot from `Slots`, `device.Manager`, `system.Manager`, and `session.Manager`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemSnapshot {
     pub slots: SlotsState,
@@ -327,7 +298,6 @@ impl Default for SystemSnapshot {
     }
 }
 
-/// Complete live telemetry & configuration snapshot displayed by [`SettingsApp`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsSnapshot {
     pub displays_available: bool,
@@ -355,7 +325,6 @@ impl Default for SettingsSnapshot {
     }
 }
 
-/// Semantic side-effect emitted by [`SettingsApp`] for the runtime (`src/main.rs`) to execute via IPC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsAction {
     SelectMode(u32, u32, u32),
@@ -365,23 +334,15 @@ pub enum SettingsAction {
     ChangePassphrase,
     Revoke(u64),
     Dismiss(u64),
-    /// Persist and apply live desktop theme (`false` = Light, `true` = Dark).
     SetTheme(bool),
-    /// Select active hardware audio output by mixer `output_id`.
     SelectOutput(u32),
-    /// Update master mixer volume (`0..=100`) and mute state.
     SetVolume(u32, bool),
-    /// Request window minimize from compositor.
     Minimize,
-    /// Request window close from compositor.
     Close,
-    /// Request window tile transition from compositor.
     TileToggle,
-    /// Request window maximize/restore transition from compositor.
     ExpandToggle,
 }
 
-/// Interactive control identity shared across pointer hit-testing, keyboard focus, and `A11y::perform`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ControlTarget {
     Choice(Choice),
@@ -400,14 +361,12 @@ enum ControlTarget {
     AudioOutput(u32),
 }
 
-/// Result of processing a [`UiEvent`] in [`SettingsApp`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EventOutcome {
     pub needs_redraw: bool,
     pub action: Option<SettingsAction>,
 }
 
-/// Pure `#![no_std]` Settings application UI state, renderer, and accessibility tree owner.
 pub struct SettingsApp {
     pub extra: Extras,
     choices: Vec<(Rect, Choice)>,
@@ -454,7 +413,6 @@ pub struct SettingsApp {
 }
 
 impl SettingsApp {
-    /// Construct a new Settings UI instance initialized with `dark_theme` and window dimensions.
     pub fn new(dark_theme: bool, width: u32, height: u32) -> Self {
         let mut slider = SliderState::new(0, 100, 0);
         slider.set_enabled(false);
@@ -506,25 +464,21 @@ impl SettingsApp {
         app
     }
 
-    /// Current active category.
     #[inline]
     pub const fn active_tab(&self) -> SettingsTab {
         self.tab
     }
 
-    /// Current active tab scrollbar state (for inspection & tests).
     #[inline]
     pub const fn active_scrollbar(&self) -> &ScrollbarState {
         &self.scrollbars[self.tab.index()]
     }
 
-    /// Current volume slider widget state.
     #[inline]
     pub const fn volume_slider(&self) -> &SliderState {
         &self.volume_slider
     }
 
-    /// Switch directly to `tab`, resetting focus if the previous focus belonged to another pane.
     pub fn set_tab(&mut self, tab: SettingsTab) -> bool {
         if self.tab == tab {
             return false;
@@ -551,31 +505,26 @@ impl SettingsApp {
         true
     }
 
-    /// Active visual theme (`false` = Light, `true` = Dark).
     #[inline]
     pub const fn dark_theme(&self) -> bool {
         self.dark_theme
     }
 
-    /// Currently active Settings category tab.
     #[inline]
     pub const fn tab(&self) -> SettingsTab {
         self.tab
     }
 
-    /// Whether the Settings window currently holds keyboard focus.
     #[inline]
     pub const fn focused(&self) -> bool {
         self.focused
     }
 
-    /// Active semantic [`ThemeKind`].
     #[inline]
     pub const fn theme_kind(&self) -> ThemeKind {
         if self.dark_theme { ThemeKind::DarkPrism } else { ThemeKind::DaylightQuartz }
     }
 
-    /// Apply a confirmed theme update pushed by the compositor or `sessiond`.
     pub fn set_dark_theme(&mut self, dark: bool) -> bool {
         self.confirmed_dark_theme = dark;
         self.theme_toggle.on = dark;
@@ -586,21 +535,18 @@ impl SettingsApp {
         true
     }
 
-    /// Confirm that `session.Manager::set_theme(dark)` succeeded.
     pub fn confirm_theme(&mut self, dark: bool) {
         self.confirmed_dark_theme = dark;
         self.dark_theme = dark;
         self.theme_toggle.on = dark;
     }
 
-    /// Roll back local theme state when `session.Manager::set_theme` fails or is revoked.
     pub fn rollback_theme(&mut self, note: Option<String>) {
         self.dark_theme = self.confirmed_dark_theme;
         self.theme_toggle.on = self.confirmed_dark_theme;
         self.status_note = note;
     }
 
-    /// Confirm that `audio.Mixer::set_master_volume` succeeded.
     pub fn confirm_volume(&mut self, pct: u32, muted: bool) {
         let clamped = pct.min(100);
         self.confirmed_volume = (clamped, muted);
@@ -609,7 +555,6 @@ impl SettingsApp {
         self.volume_slider.set_value(clamped);
     }
 
-    /// Roll back local volume/mute state when `audio.Mixer::set_master_volume` fails or is revoked.
     pub fn rollback_volume(&mut self, note: Option<String>) {
         let (pct, muted) = self.confirmed_volume;
         self.snapshot.audio.master_volume_pct = pct;
@@ -618,7 +563,6 @@ impl SettingsApp {
         self.status_note = note;
     }
 
-    /// Confirm that `audio.Mixer::select_output(id)` succeeded.
     pub fn confirm_output(&mut self, id: u32) {
         self.confirmed_output_id = Some(id);
         for out in &mut self.snapshot.audio.outputs {
@@ -626,7 +570,6 @@ impl SettingsApp {
         }
     }
 
-    /// Roll back active audio output selection when `audio.Mixer::select_output` fails or is revoked.
     pub fn rollback_output(&mut self, note: Option<String>) {
         let active_id = self.confirmed_output_id;
         for out in &mut self.snapshot.audio.outputs {
@@ -635,13 +578,11 @@ impl SettingsApp {
         self.status_note = note;
     }
 
-    /// Current surface dimensions `(width, height)`.
     #[inline]
     pub const fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    /// Update surface dimensions (clamped to safe layout minimums).
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
         let w = width.max(360);
         let h = height.max(300);
@@ -653,7 +594,6 @@ impl SettingsApp {
         true
     }
 
-    /// Update window focus state.
     pub fn set_focused(&mut self, focused: bool) -> bool {
         if self.focused == focused {
             return false;
@@ -662,7 +602,6 @@ impl SettingsApp {
         true
     }
 
-    /// Update maximized/tiled presentation mode (controls 0 px vs 12 px corners & Restore icon).
     pub fn set_maximized_or_tiled(&mut self, maximized_or_tiled: bool) -> bool {
         if self.maximized_or_tiled == maximized_or_tiled {
             return false;
@@ -671,13 +610,11 @@ impl SettingsApp {
         true
     }
 
-    /// Read the current live snapshot.
     #[inline]
     pub fn snapshot(&self) -> &SettingsSnapshot {
         &self.snapshot
     }
 
-    /// Replace the live snapshot with newly queried IPC data.
     pub fn update_snapshot(&mut self, mut snap: SettingsSnapshot) {
         snap.audio.master_volume_pct = snap.audio.master_volume_pct.min(100);
         let ctrl_avail = snap.audio.available && snap.audio.control_available;
@@ -689,18 +626,15 @@ impl SettingsApp {
         self.rebuild_default_focus_order();
     }
 
-    /// Set or clear a short footer status note (e.g. when a capability grant was revoked).
     pub fn set_status_note(&mut self, note: Option<String>) {
         self.status_note = note;
     }
 
-    /// Read the current footer status note.
     #[inline]
     pub fn status_note(&self) -> Option<&str> {
         self.status_note.as_deref()
     }
 
-    /// Mark theme control availability (e.g. set to `false` if `session.Manager::set_theme` returned `Revoked`).
     pub fn set_theme_control_available(&mut self, available: bool) {
         self.snapshot.theme_control_available = available;
         if !available {
@@ -711,7 +645,6 @@ impl SettingsApp {
         }
     }
 
-    /// Mark audio control availability (e.g. set to `false` if `audio.Mixer` control calls returned `Revoked`).
     pub fn set_audio_control_available(&mut self, available: bool) {
         self.snapshot.audio.control_available = available;
         let enabled = self.snapshot.audio.available && available;
@@ -725,18 +658,15 @@ impl SettingsApp {
         }
     }
 
-    /// Surface-local geometry of the most recently painted title bar.
     pub fn header_hits(&self) -> &WindowHeaderHits {
         &self.header_hits
     }
 
-    /// Read the most recently published `silica.ui.A11y` tree.
     #[inline]
     pub fn a11y_tree(&self) -> &A11yTree {
         &self.a11y
     }
 
-    /// Desired compositor cursor shape for the current interaction state.
     pub fn desired_cursor(&self) -> Cursor {
         if self.volume_slider.dragging || self.scrollbars[self.tab.index()].dragging {
             return Cursor::Grabbing;
@@ -769,7 +699,6 @@ impl SettingsApp {
         Cursor::Default
     }
 
-    /// Handle one decoded [`UiEvent`] from the compositor event ring.
     pub fn handle_event(&mut self, ev: UiEvent) -> EventOutcome {
         match ev {
             UiEvent::Key { usage, pressed: true, mods, ch, .. } => self.handle_key(usage, mods, ch),
@@ -797,7 +726,6 @@ impl SettingsApp {
         }
     }
 
-    /// Perform a semantic `silica.ui.A11y` action on `node_id`.
     pub fn perform_a11y(&mut self, node_id: u32, action: A11yAction) -> Result<EventOutcome, A11yError> {
         let Some(&(_, target)) = self.a11y_targets.iter().find(|&&(id, _)| id == node_id) else {
             return Err(A11yError::UnknownNode);
@@ -835,7 +763,6 @@ impl SettingsApp {
         }
     }
 
-    /// Handle a key press (`usage` is USB HID page 7 usage code).
     fn handle_key(&mut self, usage: u16, mods: u8, ch: u32) -> EventOutcome {
         let ctrl = (mods & MOD_CTRL) != 0;
         let shift = (mods & MOD_SHIFT) != 0;
@@ -846,7 +773,6 @@ impl SettingsApp {
         if self.extra.field.is_some() && !ctrl {
             return self.edit_field(usage, ch, mods);
         }
-        // Ctrl+Tab / Ctrl+Shift+Tab switches categories from anywhere.
         if usage == wkey::TAB && ctrl {
             let next = if shift { self.tab.prev() } else { self.tab.next() };
             self.set_tab(next);
@@ -854,7 +780,6 @@ impl SettingsApp {
         }
         let _ = ch;
 
-        // Tab / Shift+Tab moves keyboard focus across interactive controls.
         if usage == wkey::TAB {
             if shift {
                 self.step_focus(-1);
@@ -864,7 +789,6 @@ impl SettingsApp {
             return EventOutcome { needs_redraw: true, action: None };
         }
 
-        // Up / Down arrows traverse interactive controls in the current tab.
         if usage == wkey::UP {
             self.step_focus(-1);
             return EventOutcome { needs_redraw: true, action: None };
@@ -874,7 +798,6 @@ impl SettingsApp {
             return EventOutcome { needs_redraw: true, action: None };
         }
 
-        // Home / End / PageUp / PageDown when VolumeSlider is focused adjust the slider cleanly.
         if self.focused_control == Some(ControlTarget::VolumeSlider)
             && matches!(usage, wkey::LEFT | wkey::RIGHT | wkey::HOME | wkey::END | wkey::PAGE_UP | wkey::PAGE_DOWN)
         {
@@ -891,7 +814,6 @@ impl SettingsApp {
             return self.set_volume(next, self.snapshot.audio.muted);
         }
 
-        // Left / Right arrows switch focused tabs or theme mode (NEVER hijack volume when focus is elsewhere).
         if usage == wkey::LEFT || usage == wkey::RIGHT {
             let delta = if usage == wkey::RIGHT { 1i32 } else { -1i32 };
             match self.focused_control {
@@ -911,7 +833,6 @@ impl SettingsApp {
             }
         }
 
-        // PageUp / PageDown scroll active content pane when not on VolumeSlider.
         if usage == wkey::PAGE_UP || usage == wkey::PAGE_DOWN {
             let dy = if usage == wkey::PAGE_UP { 1 } else { -1 };
             let page = self.scrollbars[self.tab.index()].viewport_len.max(48);
@@ -920,7 +841,6 @@ impl SettingsApp {
             }
         }
 
-        // Direct `-` / `+` keys on Audio tab adjust master volume cleanly.
         if self.tab == SettingsTab::Audio {
             if ch == b'-' as u32 || usage == 0x2D || usage == 0x56 {
                 return self.adjust_volume(-(VOLUME_STEP as i32));
@@ -930,7 +850,6 @@ impl SettingsApp {
             }
         }
 
-        // Enter / Space activates the currently focused control.
         if usage == wkey::ENTER
             || usage == wkey::KP_ENTER
             || usage == wkey::SPACE
@@ -976,28 +895,24 @@ impl SettingsApp {
             self.focused_control = Some(ControlTarget::Choice(choice));
             return self.choose(choice);
         }
-        // 1. Window header chrome buttons (press-capture-release-inside)
         if let Some(btn) = self.header_btn_at(x, y) {
             self.pressed_header_btn = Some(btn);
             self.hovered_header_btn = Some(btn);
             return EventOutcome { needs_redraw: true, action: None };
         }
 
-        // 2. Category tabs (immediate switch on press)
         if let Some(tab) = self.tab_at(x, y) {
             self.focused_control = Some(ControlTarget::Tab(tab));
             let changed = self.set_tab(tab);
             return EventOutcome { needs_redraw: changed, action: None };
         }
 
-        // 3. Vertical content scrollbar
         let sb_idx = self.tab.index();
         if self.scrollbars[sb_idx].is_visible() && self.scrollbar_track_rect.contains(x, y) {
             let _ = self.scrollbars[sb_idx].pointer_down(x, y, self.scrollbar_track_rect);
             return EventOutcome { needs_redraw: true, action: None };
         }
 
-        // 5. Scrollable body controls (must be inside clipped body viewport)
         if !self.body_rect.contains(x, y) {
             return EventOutcome::default();
         }
@@ -1074,7 +989,6 @@ impl SettingsApp {
     }
 
     fn handle_pointer_move(&mut self, x: i32, y: i32) -> EventOutcome {
-        // Active slider drag tracks pointer smoothly even outside slider_track_rect / window.
         if self.volume_slider.dragging {
             let prev_hov = self.volume_slider.hovered;
             match self.volume_slider.pointer_move(x, y, self.slider_track_rect) {
@@ -1093,7 +1007,6 @@ impl SettingsApp {
             }
         }
 
-        // Active scrollbar drag tracks pointer smoothly even outside track_rect.
         let sb_idx = self.tab.index();
         if self.scrollbars[sb_idx].dragging {
             let ev = self.scrollbars[sb_idx].pointer_move(x, y, self.scrollbar_track_rect);
@@ -1171,7 +1084,6 @@ impl SettingsApp {
     }
 
     fn handle_pointer_up(&mut self, x: i32, y: i32) -> EventOutcome {
-        // 1. Volume slider drag commit
         if self.volume_slider.dragging {
             if let SliderEvent::Committed(v) = self.volume_slider.pointer_up(x, y, self.slider_track_rect) {
                 self.snapshot.audio.master_volume_pct = v;
@@ -1181,14 +1093,12 @@ impl SettingsApp {
             return EventOutcome { needs_redraw: true, action: None };
         }
 
-        // 2. Scrollbar drag release
         let sb_idx = self.tab.index();
         if self.scrollbars[sb_idx].dragging {
             self.scrollbars[sb_idx].pointer_up(x, y, self.scrollbar_track_rect);
             return EventOutcome { needs_redraw: true, action: None };
         }
 
-        // 3. Header chrome button release-inside activation
         if let Some(pressed) = self.pressed_header_btn.take() {
             let hit = self.header_btn_at(x, y);
             self.hovered_header_btn = hit;
@@ -1271,7 +1181,6 @@ impl SettingsApp {
         if dy == 0 {
             return EventOutcome::default();
         }
-        // Mouse wheel over the volume slider nudges volume directly.
         if self.tab == SettingsTab::Audio && self.volume_slider.hovered && self.volume_slider.enabled {
             if let SliderEvent::Changed(v) = self.volume_slider.wheel(dy) {
                 return self.set_volume(v, self.snapshot.audio.muted);
@@ -1455,8 +1364,6 @@ impl SettingsApp {
         }
     }
 
-    /// Render the complete Settings window into `buf` (`BGRA8888`, `width * height` pixels)
-    /// and rebuild the full `silica.ui.A11y` tree and widget hit-target geometry.
     pub fn render(&mut self, buf: &mut [u32]) {
         let w = self.width;
         let h = self.height;
@@ -1492,18 +1399,14 @@ impl SettingsApp {
 
         let mut canvas = Canvas::new(buf, w, h, w);
 
-        // Fill rectangular reading surface; outer 16 px corners and border rim are owned by the compositor.
         canvas.fill_rect(viewport, th.surface_primary);
 
-        // Root A11y Window node (`parent = 0`, no siblings -> zero overlap).
         let win_id = self.a11y.push(A11yNode::new(0, Role::Window, "Settings", self.tab.label(), viewport).with_state(if self.focused {
             STATE_FOCUSED
         } else {
             0
         }));
 
-        // Keep a usable detail pane when tiled. Both arrangements publish the
-        // same tabs, in the same order, through the window's existing hit map.
         let sidebar = w >= 560;
         let rail_w = if sidebar { (w * 7 / 24).clamp(194, 222) } else { 0 };
         let detail_w = w - rail_w;
@@ -1539,7 +1442,6 @@ impl SettingsApp {
         }
         self.header_hits = hdr_hits;
 
-        // 2. Scrollable content body panel (only reserve a slim status strip when an error/warning banner is active).
         let footer_h = if self.status_note.is_some() { FOOTER_HEIGHT.min(h.saturating_sub(header_rect.h)) } else { 0 };
         let body_y = header_rect.bottom() + if sidebar { 0 } else { 62 };
         let body_h = h.saturating_sub(body_y as u32 + footer_h);
@@ -1583,13 +1485,11 @@ impl SettingsApp {
             }
         }
 
-        // 3. Bottom status & Refresh action bar (strictly disjoint from body).
         if footer_h > 0 {
             let footer_rect = Rect::new(header_rect.x, (h - footer_h) as i32, detail_w, footer_h);
             self.render_footer(&mut canvas, th, footer_rect, win_id);
         }
 
-        // Sync A11y tree focus state with `self.focused_control`.
         if let Some(fc) = self.focused_control
             && let Some(&(nid, _)) = self.a11y_targets.iter().find(|&&(_, t)| t == fc)
         {
@@ -1636,7 +1536,6 @@ impl SettingsApp {
         let cols = if rail.h < 490 { 2 } else { 1 };
         let step = ((rail.h as i32 - y - 10) / ((15 + cols - 1) / cols)).min(40);
         let cell_w = (rail.w as i32 - 19) / cols;
-        // Hit rectangles retain stable category IDs. The tree follows the visible rows.
         hits.tabs.resize(SettingsTab::ALL.len(), Rect::EMPTY);
         for tab in SettingsTab::SIDEBAR {
             let pos = pages::position(tab);
@@ -1668,7 +1567,6 @@ impl SettingsApp {
         }
     }
 
-    /// Compute the natural virtual content height for the active tab inside `body`.
     fn tab_virtual_height(&self, body: Rect) -> u32 {
         let pad_v = 24u32;
         let gap = 12u32;
@@ -1719,8 +1617,6 @@ impl SettingsApp {
         }
     }
 
-    /// Re-parent nodes emitted by `glass::header` under `win_id` and register A11y targets.
-    /// Window controls are recognised by the IDs the header drew them with, never by name.
     fn reparent_header_a11y(&mut self, win_id: u32, hdr_tree: &A11yTree, controls: WindowHeaderA11yIds) {
         let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(hdr_tree.nodes().len());
         let mut tab_idx = 0usize;
@@ -1779,7 +1675,6 @@ impl SettingsApp {
         self.a11y.push(A11yNode::new(footer_id, Role::Label, "Status", note_text, note_rect));
     }
 
-    /// Push a clipped A11y node strictly inside `clip`, skipping completely scrolled-out items.
     fn push_clipped_a11y(&mut self, node: A11yNode, clip: Rect) -> Option<u32> {
         let vis = node.bounds.intersect(clip);
         if vis.is_empty() {
@@ -1790,7 +1685,6 @@ impl SettingsApp {
         Some(self.a11y.push(clipped))
     }
 
-    /// Tab 1: **Displays** — Scaled dual-display arrangement diagram + live Appearance theme toggle.
     fn render_displays_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
@@ -1799,7 +1693,6 @@ impl SettingsApp {
         let avail_for_card1 = self.body_rect.h.saturating_sub(pages::height(&self.groups())).saturating_sub(24 + card2_h + (gap as u32));
         let card1_h: u32 = avail_for_card1.clamp(168, 380);
 
-        // Card 1: Display Arrangement Diagram
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
         let card1_vis = card1.intersect(view);
@@ -1838,7 +1731,6 @@ impl SettingsApp {
             self.push_clipped_a11y(A11yNode::new(cid, Role::Badge, "Display Count", count_label, pill_r), card1_vis);
         }
 
-        // Diagram stage inside Card 1
         let stage_top = card1.y + 38;
         let stage_h = card1.h.saturating_sub(74).max(60);
         let stage = Rect::new(card1.x + 16, stage_top, card1.w.saturating_sub(32), stage_h);
@@ -1929,7 +1821,6 @@ impl SettingsApp {
             }
         }
 
-        // Bottom display summary line inside Card 1
         let sum_y = stage.bottom() + 8;
         let sum_h = (card1.bottom() - sum_y - 6).max(12) as u32;
         let sum_rect = Rect::new(card1.x + 16, sum_y, card1.w.saturating_sub(32), sum_h);
@@ -1943,7 +1834,6 @@ impl SettingsApp {
             self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Primary Display Summary", summary, sum_rect), card1_vis);
         }
 
-        // Card 2: Appearance (Live Light / Dark toggle + mode buttons)
         let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
         let card2_vis = card2.intersect(view);
@@ -2000,7 +1890,6 @@ impl SettingsApp {
             self.focus_order.push(ControlTarget::ThemeToggle);
         }
 
-        // Two explicit theme mode buttons below toggle row (using the shared action style)
         let btn_y = row_rect.bottom() + 5;
         let btn_h = 62u32;
         let half_w = (card2.w.saturating_sub(44)) / 2;
@@ -2110,8 +1999,6 @@ impl SettingsApp {
         }
     }
 
-    /// Tab 2: **Audio** — Real draggable `SliderState`, `ButtonState` Mute / `-` / `+`, live mixer telemetry,
-    /// and ALL hardware audio outputs inside the scrollable viewport.
     fn render_audio_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
@@ -2125,7 +2012,6 @@ impl SettingsApp {
         self.volume_slider.set_value(vol);
         self.volume_slider.set_enabled(ctrl_avail);
 
-        // Card 1: Master Volume & Telemetry
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
         let card1_vis = card1.intersect(view);
@@ -2134,7 +2020,6 @@ impl SettingsApp {
         let title_r = Rect::new(card1.x + 16, card1.y + 10, 128, 20);
         draw_text(canvas, &mut self.atlas, title_r.x, title_r.y + 2, FontFamily::Sans, 15, Weight::SemiBold, th.text_primary, "Volume");
 
-        // Mute toggle button (top-right of Card 1) using the shared action style
         let mute_w: u32 = 76;
         let mute_h: u32 = 24;
         let mute_rect = Rect::new(card1.right() - 16 - (mute_w as i32), card1.y + 8, mute_w, mute_h);
@@ -2174,7 +2059,6 @@ impl SettingsApp {
             self.focus_order.push(ControlTarget::MuteToggle);
         }
 
-        // Percentage readout to left of Mute button
         let pct_str = if !audio_avail {
             String::from("Unavailable")
         } else if muted {
@@ -2198,7 +2082,6 @@ impl SettingsApp {
             &pct_str,
         );
 
-        // Volume `-` [real SliderState] `+` row
         let row_y = card1.y + 44;
         let btn_s: u32 = 28;
         let dec_rect = Rect::new(card1.x + 16, row_y, btn_s, btn_s);
@@ -2230,7 +2113,6 @@ impl SettingsApp {
             self.focus_order.push(ControlTarget::VolumeDec);
         }
 
-        // Real draggable silica-ui Slider
         let slider_focused = self.focused_control == Some(ControlTarget::VolumeSlider);
         glass::volume_slider(canvas, slider_rect, &self.volume_slider, th, ctrl_avail, slider_focused);
 
@@ -2274,7 +2156,6 @@ impl SettingsApp {
             self.focus_order.push(ControlTarget::VolumeInc);
         }
 
-        // Live mixer telemetry footer inside Card 1
         let tel_y = row_y + (btn_s as i32) + 14;
         let tel_h = (card1.bottom() - tel_y - 8).max(14) as u32;
         let tel_rect = Rect::new(card1.x + 16, tel_y, card1.w.saturating_sub(32), tel_h);
@@ -2304,7 +2185,6 @@ impl SettingsApp {
             self.push_clipped_a11y(A11yNode::new(cid, Role::Label, "Audio Telemetry", tel_text, tel_rect), card1_vis);
         }
 
-        // Card 2: Hardware Audio Outputs (renders ALL outputs, scrollable!)
         let rows_needed = if !audio_avail || self.snapshot.audio.outputs.is_empty() {
             44u32
         } else {
@@ -2458,7 +2338,6 @@ impl SettingsApp {
         }
     }
 
-    /// Tab 3: **Input** — ALL live `Class::Input` & `Class::Usb` devices + keyboard shortcuts reference card.
     fn render_input_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
@@ -2473,7 +2352,6 @@ impl SettingsApp {
         let min_card1_h = (44 + rows_needed).max(92);
         let card1_h = min_card1_h;
 
-        // Card 1: Connected Input & USB Devices
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
         let card1_vis = card1.intersect(view);
@@ -2582,7 +2460,6 @@ impl SettingsApp {
             }
         }
 
-        // Card 2: Keyboard Shortcuts Reference
         let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
         let card2_vis = card2.intersect(view);
@@ -2647,7 +2524,6 @@ impl SettingsApp {
         }
     }
 
-    /// Tab 4: **Network** — Live `Class::Network` adapter + `net.Tcp::inspect()` snapshot (honest driver + MTU).
     fn render_network_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
@@ -2655,7 +2531,6 @@ impl SettingsApp {
         let card1_h: u32 = 168;
         let card2_h: u32 = 156;
 
-        // Card 1: Interface & Addressing
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
         let card1_vis = card1.intersect(view);
@@ -2748,7 +2623,6 @@ impl SettingsApp {
             ry += (row_h as i32) + 4;
         }
 
-        // Card 2: TCP Stack Counters (`net.Tcp::inspect()`)
         let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
         let card2_vis = card2.intersect(view);
@@ -2806,7 +2680,6 @@ impl SettingsApp {
         }
     }
 
-    /// Tab 5: **System** — Live A/B slot status, TPM2 Verified badge, running service count, honest OS summary.
     fn render_system_tab(&mut self, canvas: &mut Canvas<'_>, th: &Theme, view: Rect, scroll_y: i32, body_id: u32) {
         let pad = 16i32;
         let gap = 12i32;
@@ -2815,7 +2688,6 @@ impl SettingsApp {
         let avail_card2_h = view.h.saturating_sub(24 + card1_h + (gap as u32));
         let card2_h: u32 = avail_card2_h.clamp(164, 212);
 
-        // Card 1: A/B System Slots (`silica.system.Slots::status`)
         let card1 = Rect::new(view.x + pad, view.y + 12 - scroll_y, card_w, card1_h);
         draw_card_frame(canvas, card1, th);
         let card1_vis = card1.intersect(view);
@@ -2993,7 +2865,6 @@ impl SettingsApp {
             }
         }
 
-        // Card 2: Hardware Trust (TPM2), Running Services, OS Version
         let card2 = Rect::new(view.x + pad, card1.bottom() + gap, card_w, card2_h);
         draw_card_frame(canvas, card2, th);
         let card2_vis = card2.intersect(view);
@@ -3064,8 +2935,6 @@ impl SettingsApp {
     }
 }
 
-/// Put a short label and a trailing value on a single baseline. Preserve a gap
-/// even for a long driver name or a narrow, tiled window.
 fn detail_row(
     c: &mut Canvas<'_>,
     atlas: &mut GlyphAtlas,
@@ -3147,7 +3016,6 @@ fn draw_card_frame(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
     fill_rounded_rect(canvas, rect, 16., th.surface_elevated);
 }
 
-/// Draw a `2 px` `focus_ring` keyboard focus outline around `rect`.
 fn draw_focus_ring(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
     let ring = rect.inset(-2).intersect(canvas.bounds());
     if !ring.is_empty() {
@@ -3155,15 +3023,11 @@ fn draw_focus_ring(canvas: &mut Canvas<'_>, rect: Rect, th: &Theme) {
     }
 }
 
-/// Format a network-order (first byte highest) IPv4 `u32` as dotted-quad ASCII.
 pub fn format_ipv4(ip: u32) -> String {
     let [a, b, c, d] = ip.to_be_bytes();
     format!("{a}.{b}.{c}.{d}")
 }
 
-/// Scale all reported `displays` uniformly into `stage` preserving aspect ratios and
-/// relative `(x, y)` coordinates, with a `2 px` inset between touching tiles so sibling
-/// A11y bounds never overlap.
 pub fn layout_display_diagram(displays: &[DisplayItem], stage: Rect) -> Vec<Rect> {
     if displays.is_empty() || stage.is_empty() {
         return Vec::new();
@@ -3200,8 +3064,6 @@ pub fn layout_display_diagram(displays: &[DisplayItem], stage: Rect) -> Vec<Rect
         let rx1 = off_x + (((i64::from(d.x) + i64::from(d.width.max(1)) - min_x) as f32) * scale) as i32;
         let ry1 = off_y + (((i64::from(d.y) + i64::from(d.height.max(1)) - min_y) as f32) * scale) as i32;
 
-        // Inset by 2 px when multiple displays exist so adjacent tiles have a crisp 4 px gap
-        // and strictly non-overlapping bounds.
         let inset = if displays.len() > 1 { 2 } else { 0 };
         let x0 = (rx0 + inset).clamp(stage.x, stage.right() - 1);
         let y0 = (ry0 + inset).clamp(stage.y, stage.bottom() - 1);
@@ -3338,7 +3200,6 @@ mod tests {
                     assert!(tree.nodes().iter().any(|n| n.role == Role::Button && n.name == "virtio-sound"));
                 }
                 if tab == SettingsTab::Network {
-                    // Honest adapter + MTU, never guessed "2.5G"
                     assert!(tree.nodes().iter().all(|n| !n.value.contains("2.5G")));
                     assert!(tree.nodes().iter().any(|n| n.name == "Link & MTU" && n.value.contains("MTU 1500")));
                 }
@@ -3353,45 +3214,38 @@ mod tests {
         app.update_snapshot(rich_snapshot());
         app.render(&mut buf);
 
-        // 1. Toggle Dark via A11y Activate -> SetTheme(true)
         let theme_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Theme").unwrap().id;
         let out = app.perform_a11y(theme_id, A11yAction::Activate).unwrap();
         assert_eq!(out.action, Some(SettingsAction::SetTheme(true)));
         assert!(app.dark_theme());
 
-        // Toggle back via Light button -> SetTheme(false)
         app.render(&mut buf);
         let light_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Button && n.name == "Light appearance").unwrap().id;
         let out = app.perform_a11y(light_id, A11yAction::Activate).unwrap();
         assert_eq!(out.action, Some(SettingsAction::SetTheme(false)));
         assert!(!app.dark_theme());
 
-        // 2. Switch to Audio tab via Ctrl+Tab
         let out = app.handle_event(UiEvent::Key { usage: 0x2B, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(out.needs_redraw);
         assert_eq!(app.active_tab(), SettingsTab::Audio);
         app.render(&mut buf);
 
-        // 3. Volume +/- clamping (0..=100) via A11y Increment/Decrement & keyboard Left/Right when Slider is focused
         let slider_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Slider).unwrap().id;
         assert_eq!(app.perform_a11y(slider_id, A11yAction::Increment).unwrap().action, Some(SettingsAction::SetVolume(70, false)));
         assert_eq!(app.perform_a11y(slider_id, A11yAction::Decrement).unwrap().action, Some(SettingsAction::SetVolume(65, false)));
 
-        // Clamp upper bound at 100
         for _ in 0..10 {
             let _ = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, repeat: false, mods: 0, ch: 0 });
         }
         let upper = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(upper.action, Some(SettingsAction::SetVolume(100, false)));
 
-        // Clamp lower bound at 0
         for _ in 0..25 {
             let _ = app.handle_event(UiEvent::Key { usage: 0x50, pressed: true, repeat: false, mods: 0, ch: 0 });
         }
         let lower = app.handle_event(UiEvent::Key { usage: 0x50, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(lower.action, Some(SettingsAction::SetVolume(0, false)));
 
-        // Home/End on focused slider
         assert_eq!(
             app.handle_event(UiEvent::Key { usage: wkey::END, pressed: true, repeat: false, mods: 0, ch: 0 }).action,
             Some(SettingsAction::SetVolume(100, false))
@@ -3401,7 +3255,6 @@ mod tests {
             Some(SettingsAction::SetVolume(0, false))
         );
 
-        // 4. Mute toggle + Left/Right MUST NOT hijack volume when Mute is focused!
         app.render(&mut buf);
         let mute_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Mute Audio").unwrap().id;
         assert_eq!(app.perform_a11y(mute_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SetVolume(0, true)));
@@ -3411,13 +3264,11 @@ mod tests {
         assert_eq!(app.perform_a11y(mute_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SetVolume(0, false)));
         assert!(!app.snapshot().audio.muted);
 
-        // 5. Audio output selection -> SelectOutput(2)
         app.render(&mut buf);
         let out2_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Button && n.name == "virtio-sound").unwrap().id;
         assert_eq!(app.perform_a11y(out2_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SelectOutput(2)));
         assert!(app.snapshot().audio.outputs.iter().find(|o| o.id == 2).unwrap().active);
 
-        // 6. No manual Refresh button — Settings updates live via event watches.
         app.render(&mut buf);
         assert!(
             !app.a11y_tree().nodes().iter().any(|n| n.role == Role::Button && n.name == "Refresh"),
@@ -3438,36 +3289,29 @@ mod tests {
         let track_right = slider_r.right() - SliderState::TRACK_INSET;
         let mid_x = (track_left + track_right) / 2;
 
-        // Press at exact left track edge -> 0%, cursor becomes Grabbing
         let down = app.handle_event(UiEvent::PointerButton { button: 1, pressed: true, x: track_left, y: slider_r.y + 10, mods: 0 });
         assert_eq!(down.action, Some(SettingsAction::SetVolume(0, false)));
         assert_eq!(app.desired_cursor(), Cursor::Grabbing);
 
-        // Drag WAY outside the slider rect vertically & past right edge -> smoothly clamps to 100%
         let drag_far_right = app.handle_event(UiEvent::PointerMove { x: track_right + 200, y: slider_r.y + 250, mods: 0 });
         assert_eq!(drag_far_right.action, Some(SettingsAction::SetVolume(100, false)));
         assert_eq!(app.snapshot().audio.master_volume_pct, 100);
 
-        // PointerLeave preserves active drag capture
         let _ = app.handle_event(UiEvent::PointerLeave);
         assert!(app.volume_slider().dragging);
 
-        // Drag to midpoint outside vertically -> 50%
         let drag_mid = app.handle_event(UiEvent::PointerMove { x: mid_x, y: -40, mods: 0 });
         assert_eq!(drag_mid.action, Some(SettingsAction::SetVolume(50, false)));
 
-        // Release commits 50%
         let up = app.handle_event(UiEvent::PointerButton { button: 1, pressed: false, x: mid_x, y: -40, mods: 0 });
         assert_eq!(up.action, Some(SettingsAction::SetVolume(50, false)));
         assert!(!app.volume_slider().dragging);
 
-        // Simulate IPC failure -> rollback restores confirmed 65%
         app.rollback_volume(Some(String::from("Audio volume update failed")));
         assert_eq!(app.snapshot().audio.master_volume_pct, 65);
         assert_eq!(app.volume_slider().value, 65);
         assert!(!app.snapshot().audio.muted);
 
-        // Simulate output selection failure -> rollback restores output #1
         let out2_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Button && n.name == "virtio-sound").unwrap().id;
         assert_eq!(app.perform_a11y(out2_id, A11yAction::Activate).unwrap().action, Some(SettingsAction::SelectOutput(2)));
         assert!(app.snapshot().audio.outputs.iter().find(|o| o.id == 2).unwrap().active);
@@ -3475,7 +3319,6 @@ mod tests {
         assert!(app.snapshot().audio.outputs.iter().find(|o| o.id == 1).unwrap().active);
         assert!(!app.snapshot().audio.outputs.iter().find(|o| o.id == 2).unwrap().active);
 
-        // Simulate theme update failure -> rollback restores Light (false)
         app.set_tab(SettingsTab::Displays);
         app.render(&mut buf);
         let theme_id = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Toggle && n.name == "Dark Theme").unwrap().id;
@@ -3523,7 +3366,6 @@ mod tests {
         let (w, h) = (360u32, 300u32);
         let mut buf = vec![0u32; (w * h) as usize];
         let mut snap = rich_snapshot();
-        // Add 6 audio outputs & 6 input devices (past old hardcoded 4-row cap!)
         for id in 3..=6 {
             snap.audio.outputs.push(AudioOutputItem {
                 id,
@@ -3547,7 +3389,6 @@ mod tests {
                 continue;
             }
 
-            // Scroll down via wheel and verify zero overlap & clipped A11y at bottom too
             for _ in 0..10 {
                 let _ = app.handle_event(UiEvent::PointerWheel { dx: 0, dy: -2, dx_120: 0, dy_120: -240, mods: 0 });
             }
@@ -3577,7 +3418,6 @@ mod tests {
             verify_full_a11y_tree(&app);
         }
 
-        // Disabled audio controls refuse A11y activation cleanly with A11yError::Disabled and NEVER show hover glow.
         app.set_tab(SettingsTab::Audio);
         app.render(&mut buf);
         let slider_r = app.a11y_tree().nodes().iter().find(|n| n.role == Role::Slider).unwrap().bounds;
@@ -3590,7 +3430,6 @@ mod tests {
         let out = app.handle_event(UiEvent::Key { usage: 0x4F, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(out.action, None);
 
-        // System tab Live image mode also renders cleanly without overlap.
         let mut live_snap = SettingsSnapshot::default();
         live_snap.system.slots = SlotsState::Live;
         app.update_snapshot(live_snap);

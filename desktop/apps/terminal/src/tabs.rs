@@ -1,4 +1,3 @@
-//! A window owns independent command histories, cursors, selections and scrollback.
 use super::*;
 pub struct TerminalWindow {
     sessions: Vec<TerminalState>,
@@ -20,7 +19,6 @@ impl TerminalWindow {
     pub fn new(w: u32, h: u32) -> Self {
         Self { sessions: alloc::vec![TerminalState::new(w, h)], active: 0, nodes: Vec::new() }
     }
-    /// Update the live system accent palette across every open terminal tab.
     pub fn set_accent(&mut self, accent: AccentColor) -> bool {
         let mut changed = false;
         for session in &mut self.sessions {

@@ -1,34 +1,3 @@
-//! The network stack, first slice: it takes the machine's network interface
-//! (waiting for one to have a driver, without waking until one does), gets
-//! it an IPv4 address by DHCP and keeps it (renewing, rebinding, starting
-//! over when it is lost), answers ARP for that address and pings to it,
-//! and checks once bound that the router answers a ping.
-//!
-//! Frames arrive in buffers the device writes. Each is copied once into the
-//! stack's own memory and parsed there (`silica_inet`): the device, which a
-//! driver the stack does not trust controls, may go on writing the buffer,
-//! and reading it in place twice could see two different packets. What is
-//! malformed or not for this host is dropped and counted by reason.
-//!
-//! It sets the wall clock from up to three time servers named by the lease.
-//! A test image can select a server with `netd.ntp=<address>[:<port>]`.
-//! It asks when bound and then every 64 s doubling to 1,024 s. An answer is
-//! taken only from the server asked, to the port asked from, echoing the
-//! question's random number. A step past 1,000 s waits for a second answer
-//! that agrees, from another server where one is known: where only one is,
-//! that guards against a wrong answer, not against the server (or anyone on
-//! the path to it) answering both; authenticated time (NTS) is owed.
-//!
-//! It provides TCP to programs (`silica.net.Tcp`, the `tcp` module), in the
-//! same thread and the same wait as its interface: one notification, the
-//! interface's bits below `tcp::GONE`, then the kernel's notice that a
-//! program using TCP ended, the device manager's word that an interface
-//! gained or lost its driver ([`DEVICES_CHANGED`]), then the programs' bits.
-//!
-//! What it does not do yet (spec/SPEC.md section 7, M4): UDP for programs,
-//! IPv6, more than one interface, reassembly; a program's call made before
-//! the machine has an interface is answered once it has one.
-
 #![no_std]
 #![no_main]
 
@@ -57,28 +26,16 @@ mod tcp;
 mod udp_dns;
 
 const SECOND: u64 = 1_000_000_000;
-/// The endpoint it provides `silica.net.Tcp` on: its first grant; the
-/// device manager: its second.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 1);
-/// The owner's `net.config` (`files=`): an empty slot when the image has none.
 const CONFIG: Cap = Cap(slots::FIRST_GRANT + 2);
-/// Receive buffers kept offered (tags 1 to `BUFFERS`), each `BUFFER` bytes
-/// from the start of the memory; then `SLOTS` transmit buffers.
 const BUFFERS: u64 = 16;
 const BUFFER: usize = 2048;
 const SLOTS: usize = 8;
-/// Transmit tags: `SENT + slot`, then `SENT + SLOTS + burst`.
 const SENT: u64 = 1 << 32;
-/// Transmit buffers for TCP segments the interface cuts (its segmentation
-/// offload): `BURSTS` of `BURST` bytes in memory 1, registered only with an
-/// interface that cuts. A frame of 64 KiB holds 45 segments of 1448 bytes.
 const BURSTS: usize = 4;
 const BURST: usize = 1 << 16;
-/// Packets waiting for their next hop's address: one for each hop asked
-/// about at once (a newer one for the same hop replaces it).
 const HELD: usize = 4;
-/// How long an address is asked for before what waits for it is dropped.
 const RESOLVE_WAIT: u64 = 3 * SECOND;
 
 fn main(info: &'static ProcessInfo) -> i64 {
@@ -91,8 +48,6 @@ fn main(info: &'static ProcessInfo) -> i64 {
     }
 }
 
-/// A copy of `cap` in a free slot of this program, with `rights` and
-/// `badge`, to hand to another program in a call.
 fn lend(cap: Cap, rights: Rights, badge: u64) -> Result<Handle, &'static str> {
     let slot = free_slot().ok_or("no free capability slot")?;
     if sys::cap_derive(slots::SPACE, slot, cap, rights, badge).is_err() {
@@ -102,17 +57,10 @@ fn lend(cap: Cap, rights: Rights, badge: u64) -> Result<Handle, &'static str> {
     Ok(Handle::new(Cap(slot)))
 }
 
-/// The bit of the stack's notification the device manager signals when a
-/// network interface gains or loses its driver (its `watch`): how the stack
-/// hears that the driver of the interface it uses is back, and that there
-/// is an interface at all. Between `tcp::GONE` and the programs' bits.
 const DEVICES_CHANGED: u64 = 1 << 9;
 
 fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
-    // Options that do not parse stop the stack, rather than have it guess.
     let (settings, said) = settings()?;
-    // One notification for everything, for as long as the stack runs: the
-    // interface's bits, the device manager's, then the programs' (`tcp`).
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     let mut devices = manager::Client::<Channel, Handle>::from(Channel::new(DEVICES));
     devices
@@ -178,43 +126,25 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
     silica_rt::ipc::serve_events(ENDPOINT, note.cap(), &mut s)
 }
 
-/// The ports the time-server client asks from: a random one of these for
-/// each question, so that an answer must reach the one it was asked from.
 const TIME_PORTS: core::ops::Range<u16> = 50_000..60_000;
 
-/// The time-server client's state (SNTP to the servers it knows, one at a
-/// time).
 struct TimeClient {
-    /// The time page, writable (this service `sets_time`); none: no clock
-    /// to set, and no question asked.
     page: Option<Mmio>,
-    /// The server the boot options name (`ntp=<address>[:<port>]`).
     configured: Option<(Ipv4, u16)>,
-    /// The question in flight: the random number it carried as its
-    /// transmit timestamp, its time (ns since 1970 by this clock), and
-    /// the port it was asked from, and the server asked (`server_key`).
     asked: Option<(u64, u64, u16, (Ipv4, u16))>,
-    /// When to ask next, questions sent since the last answer, seconds
-    /// between answers, and whether the clock was set: by the firmware, by
-    /// this instance, or by one before it (the time page says which), for
-    /// what is said of a step (the step limit holds whether or not).
     next: u64,
     tries: u32,
     poll: u64,
     set: bool,
-    /// Steps past the limit, taken only when answers agree.
     steps: ntp::Steps,
 }
 
 impl TimeClient {
-    /// `configured`: the time server the settings name (`ntp=`), if any.
     fn new(page: Option<Mmio>, now: u64, configured: Option<(Ipv4, u16)>) -> TimeClient {
         let set = page.as_ref().is_some_and(|p| silica_rt::time::read(p).1 != silica_rt::time::Source::None);
         TimeClient { page, configured, asked: None, next: now, tries: 0, poll: 64, set, steps: ntp::Steps::new() }
     }
 
-    /// The servers that may be asked: the configured one, else the lease's
-    /// (up to three), and how many there are.
     fn servers(&self, lease: Option<&Lease>) -> ([(Ipv4, u16); 3], usize) {
         let mut out = [(Ipv4::UNSPECIFIED, 0); 3];
         if let Some(c) = self.configured {
@@ -229,9 +159,6 @@ impl TimeClient {
         (out, n)
     }
 
-    /// The server to ask: the first, or, while a step waits to be
-    /// confirmed, another than the one that asked for it, where there is
-    /// one (`ntp::Steps`).
     fn server(&self, lease: Option<&Lease>) -> Option<(Ipv4, u16)> {
         let (list, n) = self.servers(lease);
         let list = &list[..n];
@@ -240,9 +167,7 @@ impl TimeClient {
     }
 }
 
-/// The mark of a lease in the page kept across restarts.
-const KEPT_LEASE: u64 = 0x4553_4145_4c5f_4454; // "TD_LEASE"
-/// The mark of a persisted `NetConfig` at bytes 88..112 of the keep page.
+const KEPT_LEASE: u64 = 0x4553_4145_4c5f_4454;
 const KEPT_CONFIG: u64 = 0x4746_435f_4454_3031;
 
 fn kept_config(k: &Mmio) -> Option<proto::NetConfig> {
@@ -310,23 +235,14 @@ fn lease_from_config(cfg: &proto::NetConfig) -> Option<Lease> {
     })
 }
 
-/// A client `silica.net.Tcp::delegate` made: an identity of its own, for as
-/// long as whoever asked for it holds the object behind `watch`.
 struct DelegatedClient {
     owner: u64,
-    /// The stack's endpoint. Every capability the client is given derives
-    /// from this one, so they all go with it, wherever they were passed to.
     door: Handle,
-    /// The client that asked for it, and the first delegated client above it
-    /// (itself, when a program of the system's asked).
     by: u64,
     root: u64,
     watch: tcp::Watched,
 }
 
-/// The delegated clients, each after the one that made it. One ends when its
-/// watched object does, and with it every client it made: what an
-/// application passed on is no more its programs' than it is its own.
 struct Delegations {
     endpoint: Cap,
     note: Cap,
@@ -334,9 +250,6 @@ struct Delegations {
     clients: Vec<DelegatedClient>,
 }
 
-/// How many clients there may be, how many of them the delegated ones may
-/// have made, and how many may come from one application. No application, nor
-/// a few together, can leave the system without a client to give the next.
 const DELEGATED: usize = 256;
 const DELEGATED_AGAIN: usize = 192;
 const DELEGATED_BY_ONE: usize = 48;
@@ -351,14 +264,10 @@ impl Delegations {
         self.clients.iter().find(|c| c.owner == owner)
     }
 
-    /// `badge` as the stack is to see it: with no scope at all when it is
-    /// that of a delegated client that has ended, whose last calls were
-    /// waiting here as its capabilities went.
     fn admitted(&self, badge: u64) -> u64 {
         if !tcp::is_delegated(badge) || self.client(badge).is_some() { badge } else { badge & !(scope::of(u64::MAX) << scope::SHIFT) }
     }
 
-    /// A capability to the stack for the client behind `caller`, with `badge`.
     fn give(&self, caller: u64, rights: Rights, badge: u64) -> Result<Handle, proto::Error> {
         match self.client(caller) {
             Some(client) => lend(client.door.cap(), rights, badge).map_err(|_| proto::Error::NoRoom),
@@ -368,11 +277,9 @@ impl Delegations {
 
     fn delegate(&mut self, caller_badge: u64, requested_scopes: u64, watch: Handle) -> Result<proto::DelegateReply<Handle>, proto::Error> {
         let held = scope::of(caller_badge);
-        // Fail closed if caller requests any scope bit it does not hold, or tries to mint a port scope.
         if requested_scopes == 0 || (requested_scopes & !held) != 0 {
             return Err(proto::Error::NotGranted);
         }
-        // Reject forging specific port scopes via bit manipulation unless caller already holds the exact port bits.
         if scope::tcp_port(requested_scopes << scope::SHIFT).is_some()
             && scope::tcp_port(requested_scopes << scope::SHIFT) != scope::tcp_port(caller_badge)
         {
@@ -423,13 +330,6 @@ impl Delegations {
     }
 }
 
-/// The stack's settings (`silica_inet::config`): the owner's `net.config`,
-/// provisioned for this machine in the boot archive and given as a file
-/// (`files=`), when it has one; else, on a test image, the boot command
-/// line's `netd.<key>=` words (a machine's service manager gives a service
-/// none: the unsigned line is not the owner's). Nothing: DHCP and the
-/// lease's time servers. `Err` for settings that do not parse, which stops
-/// the stack rather than guess. Also says where they came from.
 fn settings() -> Result<(Settings, &'static str), &'static str> {
     if let Some(info) = sys::inspect_slot(slots::SPACE, CONFIG.0).ok().flatten() {
         let region = silica_rt::mem::peer(CONFIG, info.bits, Rights::READ).map_err(|_| "net.config cannot be read")?;
@@ -451,8 +351,6 @@ fn settings() -> Result<(Settings, &'static str), &'static str> {
     Ok((silica_inet::config::parse(&words)?, "the boot options say"))
 }
 
-/// The lease an earlier instance kept in `k`, if there is one, for the
-/// interface `mac`.
 fn kept_lease(k: &Mmio, mac: Mac) -> Option<Lease> {
     if k.read64(0) != KEPT_LEASE {
         return None;
@@ -482,7 +380,6 @@ fn kept_lease(k: &Mmio, mac: Mac) -> Option<Lease> {
     })
 }
 
-/// A packet waiting for its next hop's Ethernet address.
 struct Held {
     hop: Ipv4,
     since: u64,
@@ -491,7 +388,6 @@ struct Held {
     packet: [u8; BUFFER],
 }
 
-/// An IPv6 packet waiting for NDP neighbor resolution.
 struct Held6 {
     hop: Ipv6,
     since: u64,
@@ -500,7 +396,6 @@ struct Held6 {
     packet: [u8; BUFFER],
 }
 
-/// Frames dropped, by why.
 #[derive(Default)]
 struct Dropped {
     malformed: [u64; 5],
@@ -515,7 +410,6 @@ impl Dropped {
     }
 }
 
-/// The ping to the router once bound: its sequence number and when it left.
 struct Probe {
     router: Ipv4,
     sent: u64,
@@ -524,7 +418,6 @@ struct Probe {
 
 struct Stack {
     nic: Option<Interface>,
-    /// The interface's identity, and the device manager to ask about it.
     id: u32,
     devices: manager::Client<Channel, Handle>,
     note: Cap,
@@ -534,15 +427,10 @@ struct Stack {
     _memory: Option<Memory>,
     m: Option<Mmio>,
     mac: Mac,
-    /// Free transmit slots, a bit each.
     free: u32,
-    /// The burst buffers (memory 1) and which are free, with an interface
-    /// that cuts TCP segments.
     _burst_memory: Option<Memory>,
     bursts: Option<Mmio>,
     bursts_free: u32,
-    /// Whether the attached NIC advertises [`silica_net::OFFLOAD_RX_CHECKSUM`]
-    /// and sets valid RX checksum flags in receive completion values.
     rx_checksum_offload: bool,
     dhcp: Option<Client>,
     lease: Option<Lease>,
@@ -554,43 +442,25 @@ struct Stack {
     dhcpv6_sent: bool,
     dhcpv6_next: u64,
     config: proto::NetConfig,
-    /// The page kept across restarts (`slots::KEEP`), the lease in it.
     keep: Option<Mmio>,
-    /// Who is where on the link, and the questions in flight.
     neighbours: Neighbours<NEIGHBOURS>,
-    /// When another host was last told this address is ours (a conflict).
     defended: u64,
     held: [Option<Held>; HELD],
     held_mask: u16,
     ip_id: u16,
-    /// Scratch buffer for received frames copied out of shared DMA memory.
     rx_buf: Vec<u8>,
-    /// The frame being built.
     out: [u8; BUFFER],
     probe: Option<Probe>,
     dropped: Dropped,
-    /// TCP; out of its place only while it sends through the stack.
     tcp: Option<tcp::Tcp>,
-    /// Capability-scoped UDP sockets and async DNS resolver.
     udp_dns: udp_dns::UdpDns,
-    /// The clients made by `silica.net.Tcp::delegate`.
     delegations: Delegations,
-    /// The badge of the call being answered.
     caller: u64,
-    /// The last stack's connections whose peers have not yet said they no
-    /// longer hold them (`send_resets`).
     resets: Vec<tcp::Kept>,
-    /// When those still unanswered are given up (their peers, or their
-    /// hops, never answered); set when the first is asked.
     resets_until: u64,
-    /// When they are asked again.
     resets_next: u64,
-    /// The address those connections were on, when another program's
-    /// page says so: they are reset only from that address.
     resets_from: Option<Ipv4>,
     time: TimeClient,
-    /// Work is left (a completion there, segments with no transmit slot):
-    /// look again at once rather than wait.
     more: bool,
 }
 
@@ -750,9 +620,6 @@ impl Stack {
         nic.submit(&r).map_err(|_| "cannot offer a receive buffer")
     }
 
-    /// Send the `len` bytes built in `out`: copied into a free transmit
-    /// slot, padded to the shortest frame. With every slot busy the frame
-    /// is dropped and counted (the next one is sent when one completes).
     fn transmit(&mut self, len: usize) {
         let (Some(nic), Some(m)) = (self.nic.as_mut(), self.m.as_ref()) else { return };
         if self.free == 0 {
@@ -778,9 +645,6 @@ impl Stack {
         }
     }
 
-    /// Everything there is to do now: timers, the interface's completions
-    /// (frames in, transmit slots back), and TCP's connections. Then
-    /// whether to look again before waiting.
     fn work(&mut self) {
         let now = silica_rt::clock().now();
         if self.nic.is_some() {
@@ -839,7 +703,6 @@ impl Stack {
             self.send_resets(now);
             self.ask_time(now);
         }
-        // Drain caller-lent holder-paid UDP TX rings (loopback works even offline).
         if self.udp_dns.has_udp_sockets() {
             let (ipv6_ll, ipv6_global) = if self.nic.is_some() { (Some(self.ipv6.link_local), self.ipv6.global) } else { (None, None) };
             let udp_tx = self.udp_dns.pump_udp_tx(self.lease.as_ref(), ipv6_ll, ipv6_global, 64);
@@ -880,7 +743,6 @@ impl Stack {
         }
     }
 
-    /// The soonest of what waits for a time.
     fn deadline(&self) -> u64 {
         let mut d = u64::MAX;
         if let Some(t) = self.tcp.as_ref().and_then(|t| t.deadline()) {
@@ -913,7 +775,6 @@ impl Stack {
             }
             if !self.resets.is_empty() && self.lease.is_some() && self.resets_until != 0 {
                 d = d.min(self.resets_until);
-                // A transmit completion wakes us when a slot opens.
                 if self.free != 0 {
                     d = d.min(self.resets_next);
                 }
@@ -946,8 +807,6 @@ impl Stack {
                 }
             }
         }
-        // Neighbours in use whose entries end soon: asked again, so what
-        // is sent to them never waits for an answer.
         while let Some(ip) = self.neighbours.refresh(now) {
             self.arp_request(ip);
         }
@@ -957,7 +816,6 @@ impl Stack {
             println!("netd: the router {} does not answer a ping", p.router);
             self.probe = None;
         }
-        // IPv6 SLAAC Router Solicitation, timers, NDP held packets, and DHCPv6.
         self.ipv6.tick(now);
         if self.ipv6.poll_rs(now) {
             self.send_rs();
@@ -1006,8 +864,6 @@ impl Stack {
     fn dhcp_step(&mut self, now: u64, step: dhcp_client::Step) {
         match step.event {
             Some(Event::Bound(l)) => {
-                // A new address (the old lease ended while the stack was not
-                // running, or another was given): nothing on the old one lives.
                 if self.lease.is_some_and(|old| old.address != l.address)
                     && let Some(tcp) = self.tcp.as_mut()
                 {
@@ -1056,14 +912,6 @@ impl Stack {
         }
     }
 
-    /// The interface's driver is away and the device manager says the
-    /// machine's interfaces changed. A driver being started again is
-    /// waited for, for as long as the device manager takes: it signals
-    /// again when there is one, and the connections wait as they do for a
-    /// cable put back. If the device itself is gone and the machine has
-    /// another interface, the stack starts again on that one. (Before, the
-    /// stack looked every 50 us to 4 ms for 5 s and then ended, whatever
-    /// the device manager knew.)
     fn interface_away(&mut self) {
         let Ok(listed) = self.devices.list(manager::Class::Network, 0) else { return };
         let mut others = listed.devices.iter().filter(|d| d.id != self.id);
@@ -1075,15 +923,6 @@ impl Stack {
         }
     }
 
-    /// Reset the connections the last stack had (`tcp::kept_connections`),
-    /// once the lease is held and each first hop's Ethernet address known.
-    /// A peer still waiting for its SYN-ACK needs a reset acknowledging
-    /// its SYN. One with data in flight may silently reject the recorded
-    /// sequence number. `ResetRecovery` follows the reset with a probe:
-    /// the peer answers with the byte it expects (and `Tcp::segment` then
-    /// resets it at that number), or confirms closure with a reset of its
-    /// own ([`Stack::reset_answered`]). Stop after `2 * RESOLVE_WAIT` if
-    /// the network peer never answers.
     fn send_resets(&mut self, now: u64) {
         let Some(l) = self.lease else { return };
         if self.resets.is_empty() {
@@ -1111,8 +950,6 @@ impl Stack {
         if now < self.resets_next {
             return;
         }
-        // Every peer whose next hop is known is asked; one whose hop is
-        // not waits, its hop asked for (once while it is unanswered).
         let mut next = now.saturating_add(SECOND);
         let mut i = self.resets.len();
         while i > 0 {
@@ -1154,10 +991,6 @@ impl Stack {
         self.resets_next = next;
     }
 
-    /// A segment `s` from `remote` that no connection took: if it is the
-    /// answer of a peer of the last stack's connections that it no longer
-    /// holds one (a reset), that connection is done; when the last is, the
-    /// stack says so.
     fn reset_answered(&mut self, remote: Ipv4, s: &silica_inet::tcp::Segment<'_>) {
         if self.resets.is_empty() || !s.has(silica_inet::tcp::RST) {
             return;
@@ -1170,21 +1003,14 @@ impl Stack {
         }
     }
 
-    /// Ask the time server, when it is time to (and the clock is ours to set).
     fn ask_time(&mut self, now: u64) {
         let Some((server, port)) = self.time.server(self.lease.as_ref()) else { return };
         let Some(page) = self.time.page else { return };
-        // Not before the address: a question sent without one goes nowhere
-        // and used up one of the quick tries.
         if now < self.time.next || self.lease.is_none() {
             return;
         }
-        // The question's time, by this clock (the firmware's, or none yet:
-        // the offset is relative to whatever it says).
         let (offset, _) = silica_rt::time::read(&page);
         let t1 = offset.wrapping_add(now);
-        // Not the clock (anyone can guess it) but a random number, and a
-        // random port: an answer comes from whoever got the question.
         let r = silica_rt::random::u64();
         let nonce = r | 1 << 63;
         let from = TIME_PORTS.start + (r as u32 % TIME_PORTS.len() as u32) as u16;
@@ -1199,12 +1025,9 @@ impl Stack {
         self.send_udp(server, from, port, &q);
     }
 
-    /// The time server answered: set the clock if it answers our question.
     fn time_answer(&mut self, now: u64, r: &ntp::Reply) {
         let Some(page) = self.time.page else { return };
         let Some((nonce, t1, _, asked_of)) = self.time.asked else { return };
-        // Only the answer to the question in flight: a blind sender does
-        // not know its number.
         if r.originate != nonce {
             return;
         }
@@ -1228,8 +1051,6 @@ impl Stack {
                 return;
             }
             Err(ntp::Refused::Unconfirmed(shift)) => {
-                // Asked again soon, from another port with another number:
-                // a second answer that agrees takes the step.
                 println!(
                     "netd: a time server would move the clock by {} s; not believed until another answer agrees",
                     shift / SECOND as i64
@@ -1255,10 +1076,8 @@ impl Stack {
         self.time.poll = (self.time.poll * 2).min(1024);
     }
 
-    /// Put the lease held (or none) in the page kept across restarts.
     fn keep_lease(&mut self) {
         let Some(k) = self.keep else { return };
-        // The mark first out and last in: a lease half written is no lease.
         k.write64(0, 0);
         let Some(l) = self.lease else { return };
         let ip = |a: Ipv4| a.to_u32() as u64;
@@ -1280,7 +1099,6 @@ impl Stack {
         let Some(n) = dhcp::build(&mut msg, m.ask, self.mac, m.xid, m.secs) else { return };
         match m.to {
             To::Broadcast => {
-                // From the address held, when rebinding; from none before.
                 let src = match m.ask {
                     dhcp::Ask::Renew { address } => address,
                     _ => Ipv4::UNSPECIFIED,
@@ -1291,8 +1109,6 @@ impl Stack {
         }
     }
 
-    /// A UDP datagram straight to an Ethernet address (DHCP before the
-    /// client has an address, and broadcasts).
     fn send_udp_raw(&mut self, dst_mac: Mac, src: Ipv4, dst: Ipv4, src_port: u16, dst_port: u16, data: &[u8]) {
         let mac = self.mac;
         let id = self.next_id();
@@ -1304,7 +1120,6 @@ impl Stack {
         self.transmit(ether::HEADER + ipv4::HEADER + udp::HEADER + data.len());
     }
 
-    /// A UDP datagram from the leased address, routed.
     fn send_udp(&mut self, dst: Ipv4, src_port: u16, dst_port: u16, data: &[u8]) {
         let Some(l) = self.lease else { return };
         let mut seg = [0u8; BUFFER];
@@ -1317,8 +1132,6 @@ impl Stack {
         self.ip_id
     }
 
-    /// An IPv4 packet from the leased address to `dst`, through the router
-    /// when `dst` is off the subnet; held while its next hop is resolved.
     fn send_ip(&mut self, dst: Ipv4, protocol: u8, payload: &[u8]) {
         let Some(l) = self.lease else { return };
         let hop = if l.address.same_subnet(dst, l.prefix) {
@@ -1338,9 +1151,6 @@ impl Stack {
         match self.neighbour(hop, now) {
             Some(mac) => self.frame_out(mac, &packet[..len]),
             None => {
-                // One packet waits for each hop asked about: a newer one
-                // for the same hop replaces it, and with every place taken
-                // the oldest goes (each is sent again if lost).
                 let k = self
                     .held
                     .iter()
@@ -1357,13 +1167,6 @@ impl Stack {
         }
     }
 
-    /// A TCP segment whose checksum the interface finishes (it holds the
-    /// pseudo-header's sum), and that it cuts when it carries more than
-    /// `mss` bytes of data: its Ethernet and IPv4 headers and the segment
-    /// written straight into a transmit buffer, a burst buffer for one to
-    /// cut. A segment whose next hop is not known yet is finished here and
-    /// held as any packet; one to cut is dropped and counted (TCP sends it
-    /// again), as is one with no buffer free.
     fn send_tcp(&mut self, dst: Ipv4, segment: &[u8], mss: u16) {
         self.send_tcp_parts(silica_rt::clock().now(), dst, segment, &[], &[], mss);
     }
@@ -1430,11 +1233,6 @@ impl Stack {
         if !p2.is_empty() {
             m.write_bytes(off, p2);
         }
-        // Do not pad behind a checksum-offloaded TCP frame: NICs that derive
-        // the L4 length from the descriptor length (such as 82574L/e1000e with
-        // TUCSE=0) would include trailing pad bytes in the pseudo-header length,
-        // and hardware (TCTL.PSP / virtio) pads short Ethernet frames on the wire
-        // after checksum insertion.
         let length = len;
         let start = head.len() as u16;
         let offload = silica_net::Offload {
@@ -1457,8 +1255,6 @@ impl Stack {
         }
     }
 
-    /// IPv6 mirror of [`Stack::send_tcp_parts`]: offloads TCP checksum and
-    /// optional TSO6 directly into a shared transmit or burst DMA slot.
     #[allow(clippy::too_many_arguments)]
     fn send_tcp_v6_parts(&mut self, now: u64, src: Ipv6, dst: Ipv6, tcp_head: &[u8], p1: &[u8], p2: &[u8], mss: u16) {
         let Some(hop) = self.ipv6.next_hop(dst) else {
@@ -1634,7 +1430,6 @@ impl Stack {
         self.neighbours.lookup(ip, now)
     }
 
-    /// `ip` was learned to be at `mac`: what waited for it goes.
     fn learned(&mut self, ip: Ipv4, mac: Mac) {
         if self.held_mask != 0 {
             for k in 0..HELD {
@@ -1646,21 +1441,16 @@ impl Stack {
                 }
             }
         }
-        // Any kept connections waiting for this hop's Ethernet address can be
-        // reset immediately instead of waiting a full second for resets_next.
         if !self.resets.is_empty() {
             self.resets_next = 0;
         }
     }
 
-    /// Ask who has `ip`: its answer is believed (`Neighbours`).
     fn ask(&mut self, ip: Ipv4) {
         self.neighbours.asked(ip);
         self.arp_request(ip);
     }
 
-    /// Send an ARP request for `ip` from the leased address (for our own
-    /// address: an announcement that it is ours).
     fn arp_request(&mut self, ip: Ipv4) {
         let Some(l) = self.lease else { return };
         let a = arp::Arp { op: arp::REQUEST, sender_mac: self.mac, sender_ip: l.address, target_mac: Mac::ZERO, target_ip: ip };
@@ -1679,7 +1469,6 @@ impl Stack {
         self.send_ip(router, ipv4::ICMP, &m[..n]);
     }
 
-    /// A received Ethernet frame.
     fn receive(&mut self, frame: &[u8], rx_flags: u32) {
         let f = match ether::parse(frame) {
             Ok(f) => f,
@@ -1714,13 +1503,8 @@ impl Stack {
 
     fn arp(&mut self, now: u64, a: &arp::Arp) {
         let Some(l) = self.lease else { return };
-        // What the packet teaches is the table's to say: only answers to
-        // our questions and strangers asking for us (one unsolicited packet
-        // redirected all our traffic for a host, the router's included).
         let h = self.neighbours.heard(a, (l.address, self.mac), l.router, now);
         if let Some(other) = h.conflict {
-            // Another host says our address is its: a conflict. Said, and
-            // our claim announced, no more than every ten seconds.
             if now >= self.defended + 10 * SECOND {
                 self.defended = now;
                 println!("netd: {other} says {} is its address too", l.address);
@@ -1748,7 +1532,6 @@ impl Stack {
     fn ip(&mut self, now: u64, from: Mac, p: &ipv4::Packet<'_>, l4_csum_ok: bool) {
         let ours = self.lease.is_some_and(|l| p.dst == l.address);
         let broadcast = p.dst == Ipv4::BROADCAST || self.lease.is_some_and(|l| p.dst.to_u32() | silica_inet::mask(l.prefix) == u32::MAX);
-        // Before an address, a DHCP answer may come to the one offered.
         let offered = self.lease.is_none() && p.protocol == ipv4::UDP;
         if !ours && !broadcast && !offered {
             self.dropped.not_ours += 1;
@@ -1979,7 +1762,6 @@ impl Stack {
     fn icmp(&mut self, now: u64, from: Mac, p: &ipv4::Packet<'_>, m: &icmp::Message<'_>) {
         match m.kind {
             icmp::ECHO_REQUEST => {
-                // The asker is a neighbour, or behind one: answer the way it came.
                 let mut reply = [0u8; BUFFER];
                 let Some(n) = icmp::echo(&mut reply, icmp::ECHO_REPLY, m.id(), m.seq(), m.data) else { return };
                 let Some(l) = self.lease else { return };
@@ -2065,7 +1847,6 @@ impl Events for Stack {
         reply_caps: &mut CapList<Handle>,
     ) -> usize {
         let is_socket = badge & udp_dns::BADGE_CHILD_BIT != 0 && badge & udp_dns::BADGE_DNS_BIT == 0;
-        // A socket's own number is in its badge, and it ends with its owner.
         let badge = if is_socket { badge } else { self.delegations.admitted(badge) };
         self.caller = badge;
         let n = if badge & udp_dns::BADGE_CHILD_BIT == 0 {
@@ -2076,7 +1857,6 @@ impl Events for Stack {
         } else {
             udp_proto::dispatch(self, request, caps, reply, reply_caps)
         };
-        // What the call changed (a connection made) goes now.
         self.work();
         n
     }
@@ -2099,7 +1879,6 @@ impl Events for Stack {
             if signals & tcp::GONE != 0 {
                 t.forget_ended();
             }
-            // The connections whose programs signalled.
             t.signalled(signals);
         }
         self.work();
@@ -2130,12 +1909,10 @@ impl proto::Server<Handle> for Stack {
         self.tcp.as_mut().ok_or(proto::Error::NoRoom)?.add_memory(badge, memory)
     }
 
-    /// Retired: naming a port is never the authority to listen on it.
     fn listen(&mut self, _port: u16, _backlog: u32, _ready: Handle) -> Result<proto::ListenReply, proto::Error> {
         Err(proto::Error::NotGranted)
     }
 
-    /// Retired: a backlog is a second bound beside the memory the caller lent.
     fn listen_given(&mut self, _backlog: u32, _ready: Handle) -> Result<proto::ListenGivenReply, proto::Error> {
         Err(proto::Error::NotGranted)
     }
@@ -2463,7 +2240,6 @@ impl dns_proto::Server<Handle> for Stack {
     }
 }
 
-/// How a time server is named to `ntp::Steps`: its address and port.
 fn server_key((a, port): (Ipv4, u16)) -> u64 {
     u64::from(a.to_u32()) << 16 | u64::from(port)
 }

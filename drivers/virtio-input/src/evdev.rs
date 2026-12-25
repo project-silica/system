@@ -1,41 +1,28 @@
-//! Linux evdev event translation and frame coalescing for `virtio-input`.
-//!
-//! Pure state machine: takes raw `(ev_type, code, value)` tuples from the
-//! virtio event queue, coalesces per-frame relative motion, wheel deltas,
-//! and normalized absolute coordinates across `EV_SYN` (`SYN_REPORT`)
-//! boundaries, and emits [`silica_input::Event`] values.
-
 use silica_input::{Event, normalize_abs};
 use silica_protocols::input::device::Kind;
 
 use crate::keys;
 
-/// Virtio input config selectors (virtio 1.2, section 5.8.4).
 pub const CFG_ID_NAME: u8 = 0x01;
 pub const CFG_EV_BITS: u8 = 0x11;
 pub const CFG_ABS_INFO: u8 = 0x12;
 
-/// Linux evdev event types (`input-event-codes.h`).
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
 pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 
-/// `EV_SYN` codes.
 pub const SYN_REPORT: u16 = 0x00;
 pub const SYN_DROPPED: u16 = 0x03;
 
-/// `EV_REL` axis codes.
 pub const REL_X: u16 = 0x00;
 pub const REL_Y: u16 = 0x01;
 pub const REL_HWHEEL: u16 = 0x06;
 pub const REL_WHEEL: u16 = 0x08;
 
-/// `EV_ABS` axis codes.
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 
-/// Raw `[min, max]` range reported by `VIRTIO_INPUT_CFG_ABS_INFO`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AxisRange {
     pub min: i32,
@@ -43,44 +30,28 @@ pub struct AxisRange {
 }
 
 impl AxisRange {
-    /// Default QEMU virtio-tablet coordinate range when `ABS_INFO` is absent
-    /// or degenerate.
     pub const DEFAULT: Self = Self { min: 0, max: 32_767 };
 
-    /// Construct a validated range, falling back to [`Self::DEFAULT`] when
-    /// `max <= min`.
     pub const fn new(min: i32, max: i32) -> Self {
         if max > min { Self { min, max } } else { Self::DEFAULT }
     }
 }
 
-/// Event capability summary probed from `VIRTIO_INPUT_CFG_EV_BITS`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Capabilities {
-    /// At least one keyboard keycode (`keys::usage(code).is_some()`) is advertised.
     pub has_keys: bool,
-    /// At least one pointer button (`BTN_LEFT..=BTN_EXTRA`) is advertised.
     pub has_buttons: bool,
-    /// Relative X or Y axis (`REL_X` / `REL_Y`) is advertised.
     pub has_rel_xy: bool,
-    /// Any relative axis (including scroll wheel) is advertised.
     pub has_any_rel: bool,
-    /// Absolute X or Y axis (`ABS_X` / `ABS_Y`) is advertised.
     pub has_abs_xy: bool,
 }
 
-/// Whether `bit` is set in a virtio `EV_BITS` bitmap.
 pub fn bitmap_has(bitmap: &[u8], bit: u16) -> bool {
     let byte = (bit / 8) as usize;
     let mask = 1u8 << (bit % 8);
     bitmap.get(byte).is_some_and(|b| b & mask != 0)
 }
 
-/// Classify a virtio-input device into `silica.input.Device::Kind`.
-///
-/// Devices that advertise only keyboard keys (or expose no config bitmaps)
-/// stay `Kind::Keyboard` so keyboard-only clients and tests behave unchanged.
-/// Tablets that also expose `REL_WHEEL` classify as `Kind::Tablet`.
 pub const fn classify(caps: Capabilities) -> Kind {
     let has_pointer = caps.has_abs_xy || caps.has_rel_xy || caps.has_buttons || caps.has_any_rel;
     if caps.has_keys && has_pointer {
@@ -94,7 +65,6 @@ pub const fn classify(caps: Capabilities) -> Kind {
     }
 }
 
-/// Stateful evdev-to-`silica_input::Event` translator and `EV_SYN` coalescer.
 #[derive(Debug)]
 pub struct Translator {
     abs_x_range: AxisRange,
@@ -105,7 +75,6 @@ pub struct Translator {
     wheel_dx: i32,
     wheel_dy: i32,
     wheel_dirty: bool,
-    /// Last normalized absolute coordinates; preserved across single-axis updates.
     abs_x: u16,
     abs_y: u16,
     abs_dirty: bool,
@@ -128,12 +97,9 @@ impl Translator {
         }
     }
 
-    /// Feed one raw 8-byte virtio-input event, invoking `emit` for each
-    /// resulting `silica_input::Event`.
     pub fn feed(&mut self, ev_type: u16, code: u16, value: u32, mut emit: impl FnMut(Event)) {
         match ev_type {
             EV_KEY => {
-                // Drop key repeats (`value >= 2`) and invalid values.
                 if value > 1 {
                     return;
                 }
@@ -141,8 +107,6 @@ impl Translator {
                 if let Some(usage) = keys::usage(code) {
                     emit(Event::Key { usage, down });
                 } else if let Some(btn) = keys::button(code) {
-                    // Flush any accumulated pointer motion in this frame before
-                    // delivering the button edge so clicks land at the new position.
                     self.flush_motion(&mut emit);
                     emit(Event::Button { code: btn, down });
                 }
@@ -245,7 +209,6 @@ const fn clamp_i16(v: i32) -> i16 {
 mod tests {
     use super::*;
 
-    /// Fixed-capacity `no_std` event sink for unit tests.
     struct Collector {
         events: [Event; 16],
         len: usize,
@@ -276,19 +239,16 @@ mod tests {
         let mut tr = Translator::new(AxisRange::DEFAULT, AxisRange::DEFAULT);
         let mut out = Collector::new();
 
-        // Press 'a' (30), repeat 'a' (dropped), release 'a'.
         tr.feed(EV_KEY, 30, 1, |e| out.push(e));
         tr.feed(EV_KEY, 30, 2, |e| out.push(e));
         tr.feed(EV_KEY, 30, 3, |e| out.push(e));
         tr.feed(EV_KEY, 30, u32::MAX, |e| out.push(e));
         tr.feed(EV_KEY, 30, 0, |e| out.push(e));
 
-        // Modifiers, arrow, and function key.
-        tr.feed(EV_KEY, 42, 1, |e| out.push(e)); // Left Shift
-        tr.feed(EV_KEY, 103, 1, |e| out.push(e)); // Up Arrow
-        tr.feed(EV_KEY, 88, 1, |e| out.push(e)); // F12
+        tr.feed(EV_KEY, 42, 1, |e| out.push(e));
+        tr.feed(EV_KEY, 103, 1, |e| out.push(e));
+        tr.feed(EV_KEY, 88, 1, |e| out.push(e));
 
-        // Unknown / out-of-range keycodes safely ignored.
         tr.feed(EV_KEY, 0, 1, |e| out.push(e));
         tr.feed(EV_KEY, 250, 1, |e| out.push(e));
         tr.feed(EV_KEY, u16::MAX, 1, |e| out.push(e));
@@ -310,7 +270,6 @@ mod tests {
         let mut tr = Translator::new(AxisRange::DEFAULT, AxisRange::DEFAULT);
         let mut out = Collector::new();
 
-        // Multiple REL_X, REL_Y, REL_WHEEL, REL_HWHEEL before SYN_REPORT coalesce.
         tr.feed(EV_REL, REL_X, 10, |e| out.push(e));
         tr.feed(EV_REL, REL_X, (-3i32) as u32, |e| out.push(e));
         tr.feed(EV_REL, REL_Y, (-5i32) as u32, |e| out.push(e));
@@ -318,13 +277,11 @@ mod tests {
         tr.feed(EV_REL, REL_WHEEL, 2, |e| out.push(e));
         tr.feed(EV_REL, REL_HWHEEL, (-1i32) as u32, |e| out.push(e));
         tr.feed(EV_REL, REL_WHEEL, 1, |e| out.push(e));
-        // Nothing emitted before SYN_REPORT.
         assert!(out.slice().is_empty());
 
         tr.feed(EV_SYN, SYN_REPORT, 0, |e| out.push(e));
         assert_eq!(out.slice(), &[Event::RelMotion { dx: 7, dy: -12 }, Event::Wheel { dx: -1, dy: 3 }]);
 
-        // Cancelling deltas emit nothing on SYN_REPORT.
         out.clear();
         tr.feed(EV_REL, REL_X, 5, |e| out.push(e));
         tr.feed(EV_REL, REL_X, (-5i32) as u32, |e| out.push(e));
@@ -333,7 +290,6 @@ mod tests {
         tr.feed(EV_SYN, SYN_REPORT, 0, |e| out.push(e));
         assert!(out.slice().is_empty());
 
-        // Extreme / saturating deltas clamp cleanly to i16::MIN..=i16::MAX.
         tr.feed(EV_REL, REL_X, i32::MAX as u32, |e| out.push(e));
         tr.feed(EV_REL, REL_X, i32::MAX as u32, |e| out.push(e));
         tr.feed(EV_REL, REL_Y, i32::MIN as u32, |e| out.push(e));
@@ -343,7 +299,6 @@ mod tests {
         tr.feed(EV_SYN, SYN_REPORT, 0, |e| out.push(e));
         assert_eq!(out.slice(), &[Event::RelMotion { dx: i16::MAX, dy: i16::MIN }, Event::Wheel { dx: i16::MIN, dy: i16::MAX }]);
 
-        // SYN_DROPPED discards in-flight relative and wheel deltas.
         out.clear();
         tr.feed(EV_REL, REL_X, 20, |e| out.push(e));
         tr.feed(EV_REL, REL_WHEEL, 4, |e| out.push(e));
@@ -354,7 +309,6 @@ mod tests {
 
     #[test]
     fn absolute_tablet_normalization_single_axis_and_hostile_ranges() {
-        // Custom range including negative min and clamping.
         let mut tr = Translator::new(AxisRange::new(0, 1000), AxisRange::new(-500, 500));
         let mut out = Collector::new();
 
@@ -364,26 +318,22 @@ mod tests {
         tr.feed(EV_SYN, SYN_REPORT, 0, |e| out.push(e));
         assert_eq!(out.slice(), &[Event::AbsMotion { x: 16383, y: 16383 }]);
 
-        // Single-axis update preserves the unchanged axis.
         out.clear();
         tr.feed(EV_ABS, ABS_X, 1000, |e| out.push(e));
         tr.feed(EV_SYN, SYN_REPORT, 0, |e| out.push(e));
         assert_eq!(out.slice(), &[Event::AbsMotion { x: 32767, y: 16383 }]);
 
-        // Out-of-range raw coordinates clamp cleanly to 0..=32767.
         out.clear();
         tr.feed(EV_ABS, ABS_X, (-999i32) as u32, |e| out.push(e));
         tr.feed(EV_ABS, ABS_Y, 9999, |e| out.push(e));
         tr.feed(EV_SYN, SYN_REPORT, 0, |e| out.push(e));
         assert_eq!(out.slice(), &[Event::AbsMotion { x: 0, y: 32767 }]);
 
-        // AxisRange::new rejects zero and inverted ranges by falling back to DEFAULT.
         assert_eq!(AxisRange::new(0, 0), AxisRange::DEFAULT);
         assert_eq!(AxisRange::new(100, 100), AxisRange::DEFAULT);
         assert_eq!(AxisRange::new(500, -500), AxisRange::DEFAULT);
         assert_eq!(AxisRange::new(i32::MAX, i32::MIN), AxisRange::DEFAULT);
 
-        // Even a directly constructed degenerate/inverted AxisRange never divides by zero or panics.
         let mut hostile = Translator::new(AxisRange { min: 42, max: 42 }, AxisRange { min: 1000, max: -1000 });
         out.clear();
         hostile.feed(EV_ABS, ABS_X, 42, |e| out.push(e));
@@ -391,7 +341,6 @@ mod tests {
         hostile.feed(EV_SYN, SYN_REPORT, 0, |e| out.push(e));
         assert_eq!(out.slice(), &[Event::AbsMotion { x: 0, y: 0 }]);
 
-        // Full i32 span [i32::MIN, i32::MAX] normalizes without overflow.
         let mut full_i32 = Translator::new(AxisRange::new(i32::MIN, i32::MAX), AxisRange::new(i32::MIN, i32::MAX));
         out.clear();
         full_i32.feed(EV_ABS, ABS_X, i32::MIN as u32, |e| out.push(e));
@@ -405,14 +354,12 @@ mod tests {
         let mut tr = Translator::new(AxisRange::DEFAULT, AxisRange::DEFAULT);
         let mut out = Collector::new();
 
-        // Accumulated relative motion flushes BEFORE button press so clicks land at the new position.
         tr.feed(EV_REL, REL_X, 4, |e| out.push(e));
         tr.feed(EV_REL, REL_Y, (-2i32) as u32, |e| out.push(e));
         tr.feed(EV_KEY, keys::EV_BTN_LEFT, 1, |e| out.push(e));
         tr.feed(EV_SYN, SYN_REPORT, 0, |e| out.push(e));
         assert_eq!(out.slice(), &[Event::RelMotion { dx: 4, dy: -2 }, Event::Button { code: silica_input::BTN_LEFT, down: true }]);
 
-        // Press all 5 standard buttons, verify wire round-trip and button-state bitmask tracking.
         let buttons = [
             (keys::EV_BTN_LEFT, silica_input::BTN_LEFT),
             (keys::EV_BTN_RIGHT, silica_input::BTN_RIGHT),
@@ -424,7 +371,6 @@ mod tests {
         out.clear();
         for &(ev_code, _) in &buttons {
             tr.feed(EV_KEY, ev_code, 1, |e| out.push(e));
-            // Repeats on buttons are dropped.
             tr.feed(EV_KEY, ev_code, 2, |e| out.push(e));
         }
         assert_eq!(out.slice().len(), 5);
@@ -436,7 +382,6 @@ mod tests {
         }
         assert_eq!(mask, 0b0001_1111);
 
-        // Releasing each button clears its bit in the button bitmask.
         out.clear();
         for &(ev_code, _) in &buttons {
             tr.feed(EV_KEY, ev_code, 0, |e| out.push(e));
@@ -461,7 +406,6 @@ mod tests {
                 }
             }
         }
-        // Unknown sub-codes under known types.
         tr.feed(EV_SYN, 0xFF, u32::MAX, |e| out.push(e));
         tr.feed(EV_REL, 0xFF, u32::MAX, |e| out.push(e));
         tr.feed(EV_ABS, 0xFF, u32::MAX, |e| out.push(e));

@@ -1,8 +1,3 @@
-//! Linear-light 2x-downsampled 3-pass Gaussian-approximating separable Kawase/box blur,
-//! reusable [`BlurScratch`], optical glass panels with saturation, edge refraction,
-//! specular rim, layered elevation shadows, zero-DC-bias Bayer dithering, and stationary
-//! backdrop tile caching.
-
 use alloc::vec::Vec;
 
 use crate::draw::{draw_elevation_shadow_outside, draw_shadow_outside, sd_rounded_box, stroke_rounded_rect};
@@ -10,15 +5,10 @@ use crate::gamma::{Canvas, LIN_TO_SRGB, Rect, SRGB_TO_LIN, blend_pixel_linear, d
 use crate::math::{ceil_f32, nearest, sqrt_f32};
 use crate::tokens::{Color, MaterialKind, MaterialSpec, Theme, material_spec};
 
-/// Default logical blur radius of glass panels.
 pub const GLASS_BLUR_RADIUS: u32 = 10;
 
-/// 12-bit linear-light red, green and blue (`0..=4095`), and a lane nothing
-/// reads: whole pixels of four lanes are what every architecture's vectors hold.
 type LinRgb = [u16; 4];
 
-/// Resize a scratch buffer to `len` without exponential doubling and releasing the old
-/// allocation before growing, returning `false` cleanly if memory is exhausted.
 fn resize_exact_lin(buf: &mut Vec<LinRgb>, len: usize) -> bool {
     buf.clear();
     if buf.capacity() < len {
@@ -31,11 +21,6 @@ fn resize_exact_lin(buf: &mut Vec<LinRgb>, len: usize) -> bool {
     true
 }
 
-/// How far outside its target a blur of physical `radius` reads: all three separable
-/// passes at half resolution, one half-resolution texel for bilinear upsampling,
-/// and one pixel of alignment to the even 2x grid. A compositor that repaints part
-/// of a frame recomposes this much around any glass it redraws, so the glass never
-/// samples pixels from an earlier frame.
 pub const fn backdrop_halo(radius: u32) -> i32 {
     let (r1, r2, r3) = blur_radii(radius);
     ((r1 + r2 + r3 + 2) * 2 + 1) as i32
@@ -51,7 +36,6 @@ const fn clamp_blur_rad(v: u32) -> usize {
     }
 }
 
-/// Three separable half-resolution box radii approximating a smooth Gaussian kernel.
 const fn blur_radii(radius: u32) -> (usize, usize, usize) {
     let half = radius.div_ceil(2);
     let r1 = clamp_blur_rad((half * 4).div_ceil(5));
@@ -60,7 +44,6 @@ const fn blur_radii(radius: u32) -> (usize, usize, usize) {
     (r1, r2, r3)
 }
 
-/// Reusable scratch buffers for zero-allocation repeated 2x linear-light blur passes.
 #[derive(Clone, Debug, Default)]
 pub struct BlurScratch {
     half: Vec<LinRgb>,
@@ -68,19 +51,15 @@ pub struct BlurScratch {
 }
 
 impl BlurScratch {
-    /// Create an empty reusable blur scratch buffer.
     pub const fn new() -> Self {
         Self { half: Vec::new(), tmp: Vec::new() }
     }
 
-    /// Release scratch memory.
     pub fn clear(&mut self) {
         self.half.clear();
         self.tmp.clear();
     }
 
-    /// Apply a 2x-downsampled 3-pass linear-light Gaussian-approximating blur in-place on
-    /// logical `rect`, reusing internal scratch allocations and padding sampling by the halo.
     pub fn blur_region_2x(&mut self, canvas: &mut Canvas<'_>, rect: Rect, radius: u32) {
         let phys_rect = canvas.to_phys_rect(rect);
         let phys_rad = canvas.to_phys_u32(radius);
@@ -108,7 +87,6 @@ impl BlurScratch {
         }
     }
 
-    /// Draw an optical glass panel at logical `rect`, reusing scratch allocations across calls.
     pub fn draw_glass_panel(&mut self, canvas: &mut Canvas<'_>, rect: Rect, radius: u32, theme: &Theme, shadow: bool) {
         if rect.is_empty() {
             return;
@@ -123,7 +101,6 @@ impl BlurScratch {
             }
             return;
         }
-        // Sample clean backdrop BEFORE drawing elevation shadow so shadow is never baked into the glass blur.
         let blurred = blur_to_half_tile_into(canvas, clipped, phys_blur, &mut self.half, &mut self.tmp);
         if shadow {
             draw_shadow_outside(canvas, rect, radius as f32, theme.shadow_ambient, 16, 6);
@@ -136,14 +113,11 @@ impl BlurScratch {
         composite_glass_from_half(canvas, phys_rect, clipped, sample_rect, phys_corner, theme, None, hw, hh, &self.half);
     }
 
-    /// Draw a Silica Glass material panel using a [`MaterialKind`] token (linear-light blur,
-    /// saturation boost, edge refraction band, adaptive specular rim, and layered elevation shadow).
     pub fn draw_material_panel(&mut self, canvas: &mut Canvas<'_>, rect: Rect, kind: MaterialKind, theme: &Theme) {
         let spec = material_spec(kind, theme.kind);
         self.draw_material_panel_with_spec(canvas, rect, &spec, theme);
     }
 
-    /// Draw a Silica Glass material panel using an explicit [`MaterialSpec`].
     pub fn draw_material_panel_with_spec(&mut self, canvas: &mut Canvas<'_>, rect: Rect, spec: &MaterialSpec, theme: &Theme) {
         if rect.is_empty() {
             return;
@@ -168,24 +142,19 @@ impl BlurScratch {
     }
 }
 
-/// Convert a 12-bit linear RGB pixel back into an opaque sRGB BGRA8888 pixel.
 #[inline(always)]
 fn lin_to_bgra(c: LinRgb) -> u32 {
     let [r, g, b, _] = c.map(|v| LIN_TO_SRGB[v as usize & 0xFFF] as u32);
     0xFF00_0000 | (r << 16) | (g << 8) | b
 }
 
-/// Apply a linear-light saturation adjustment (`sat_q8 = 256` neutral, more boosts).
 #[inline(always)]
 fn saturate_lin(run: &mut [LinRgb], sat_q8: i32) {
     if sat_q8 == 256 {
         return;
     }
-    // Sixteen times is more than any material asks for, and what no product
-    // below overflows with.
     let sat_q8 = sat_q8.clamp(0, 16 * 256);
     for run in run.chunks_mut(RUN) {
-        // Rec.709 linear luminance weights (scaled to 1024: 218, 732, 74).
         let mut lumas = [0u16; RUN];
         for (luma, c) in lumas.iter_mut().zip(run.iter()) {
             *luma = ((218 * c[0] as u32 + 732 * c[1] as u32 + 74 * c[2] as u32 + 512) >> 10) as u16;
@@ -197,8 +166,6 @@ fn saturate_lin(run: &mut [LinRgb], sat_q8: i32) {
     }
 }
 
-/// Lay a tint over blurred samples in linear light: `tint` is its colour times
-/// its alpha, and `inv_a` the share of 255 the samples keep.
 #[inline(always)]
 fn tint_lin(run: &mut [LinRgb], tint: [u32; 4], inv_a: u8) {
     for c in run {
@@ -208,20 +175,13 @@ fn tint_lin(run: &mut [LinRgb], tint: [u32; 4], inv_a: u8) {
     }
 }
 
-/// Pixels the vertical pass sums side by side: whole vectors of them, and few
-/// enough that a window of rows stays in the nearest cache.
 const STRIP: usize = 64;
 
-/// Move a running sum on by one: `sum` loses `leaves` and gains `enters`. It
-/// holds at most 49 values of 4095, so `wrapping` only tells the compiler that
-/// there is no overflow to check for, which would keep it from using vectors.
 #[inline(always)]
 fn slide(sum: &mut u32, leaves: u16, enters: u16) {
     *sum = sum.wrapping_add(enters as u32).wrapping_sub(leaves as u32);
 }
 
-/// Separable horizontal + vertical O(w*h) running-sum box blur in 12-bit linear
-/// light. Both passes go through memory in the order it lies in.
 fn box_blur_separable_lin(src: &mut [LinRgb], tmp: &mut [LinRgb], w: usize, h: usize, radius: usize) {
     if w == 0 || h == 0 || radius == 0 {
         return;
@@ -229,7 +189,6 @@ fn box_blur_separable_lin(src: &mut [LinRgb], tmp: &mut [LinRgb], w: usize, h: u
     let rad = radius.min(24);
     let reciprocal = 1.0 / (2 * rad + 1) as f32;
 
-    // Horizontal pass: src -> tmp
     for (row, out) in src.chunks_exact(w).zip(tmp.chunks_exact_mut(w)).take(h) {
         let mut sum = row[0].map(|v| v as u32 * (rad as u32 + 1));
         for k in 1..=rad {
@@ -247,7 +206,6 @@ fn box_blur_separable_lin(src: &mut [LinRgb], tmp: &mut [LinRgb], w: usize, h: u
         }
     }
 
-    // Vertical pass: tmp -> src
     for x in (0..w).step_by(STRIP) {
         let n = STRIP.min(w - x);
         let row = |y: usize| tmp[y * w + x..][..n].as_flattened();
@@ -272,8 +230,6 @@ fn box_blur_separable_lin(src: &mut [LinRgb], tmp: &mut [LinRgb], w: usize, h: u
     }
 }
 
-/// Downsample physical `target_rect` padded by the 3-pass blur halo into 12-bit linear-light
-/// `half_out` using `tmp_buf`, returning `(sample_rect, hw, hh)`.
 fn blur_to_half_tile_into(
     canvas: &Canvas<'_>,
     target_rect: Rect,
@@ -310,13 +266,11 @@ fn blur_to_half_tile_into(
     let rx0 = sx0 as usize;
     let ry0 = sy0 as usize;
 
-    // 2x2 linear-light box downsample (converts sRGB -> 12-bit linear BEFORE averaging).
     let row = |y: usize| &canvas.pixels[(ry0 + y.min(rh - 1)) * stride + rx0..][..rw];
     let lin = |p: u32| [(p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF].map(|v| SRGB_TO_LIN[v as usize] as u32);
     for (hy, out) in half_out.chunks_exact_mut(hw).enumerate() {
         let pairs = row(hy * 2).chunks(2).zip(row(hy * 2 + 1).chunks(2));
         for (out, (above, below)) in out.iter_mut().zip(pairs) {
-            // The last column of an odd width stands for its missing neighbour.
             let four = [above[0], above[above.len() - 1], below[0], below[below.len() - 1]].map(lin);
             for c in 0..3 {
                 out[c] = ((four[0][c] + four[1][c] + four[2][c] + four[3][c] + 2) >> 2) as u16;
@@ -324,14 +278,12 @@ fn blur_to_half_tile_into(
         }
     }
 
-    // Three separable linear-light box passes converge cleanly to a Gaussian kernel.
     box_blur_separable_lin(half_out, tmp_buf, hw, hh, r1);
     box_blur_separable_lin(half_out, tmp_buf, hw, hh, r2);
     box_blur_separable_lin(half_out, tmp_buf, hw, hh, r3);
     Some((Rect::new(sx0, sy0, rw as u32, rh as u32), hw, hh))
 }
 
-/// Bilinearly sample a 2x-downsampled 12-bit linear tile at full-res local coordinate `(lx, ly)`.
 #[inline]
 fn sample_half_bilinear_lin(half: &[LinRgb], hw: usize, hh: usize, lx: usize, ly: usize) -> LinRgb {
     let hx0 = (lx >> 1).min(hw - 1);
@@ -349,11 +301,8 @@ fn sample_half_bilinear_lin(half: &[LinRgb], hw: usize, hh: usize, lx: usize, ly
     core::array::from_fn(|c| (((0..4).map(|i| four[i][c] as u32 * weights[i]).sum::<u32>() + 8) >> 4) as u16)
 }
 
-/// Pixels sampled at once: a span is made of runs of these.
 const RUN: usize = 64;
 
-/// What [`sample_half_bilinear_lin`] gives for the `RUN` pixels from the even
-/// column `lx` on in row `ly`.
 fn sample_half_run(half: &[LinRgb], hw: usize, hh: usize, lx: usize, ly: usize, out: &mut [LinRgb; RUN]) {
     let first = (lx >> 1).min(hw - 1);
     let above = (ly >> 1).min(hh - 1);
@@ -362,7 +311,6 @@ fn sample_half_run(half: &[LinRgb], hw: usize, hh: usize, lx: usize, ly: usize, 
     let n = (hw - first).min(RUN / 2 + 1);
     let above = &half[above * hw + first..][..n];
     let below = &half[below * hw + first..][..n];
-    // Both rows as one, 4 times as bright; past the last texel, that one again.
     let mut row = [[0u16; 4]; RUN / 2 + 1];
     for ((out, a), b) in row.iter_mut().zip(above).zip(below) {
         for c in 0..4 {
@@ -380,9 +328,6 @@ fn sample_half_run(half: &[LinRgb], hw: usize, hh: usize, lx: usize, ly: usize, 
     }
 }
 
-/// Fill `span`, whose first pixel is column `lx` of row `ly` of the tile, with
-/// what `pixels` makes of the samples there: it gets a run of them, with the
-/// pixels to write and the place in the span of the first.
 #[inline(always)]
 fn for_each_run(
     span: &mut [u32],
@@ -401,14 +346,11 @@ fn for_each_run(
     }
 }
 
-/// Apply a 2x-downsampled 3-pass linear-light blur in-place on logical `rect`.
 pub fn blur_region_2x(canvas: &mut Canvas<'_>, rect: Rect, radius: u32) {
     let mut scratch = BlurScratch::new();
     scratch.blur_region_2x(canvas, rect, radius);
 }
 
-/// Composite an optical glass panel over physical `rect` using a pre-blurred 12-bit linear
-/// half-resolution tile covering `sample_rect`.
 #[allow(clippy::too_many_arguments)]
 fn composite_glass_from_half(
     canvas: &mut Canvas<'_>,
@@ -449,7 +391,6 @@ fn composite_glass_from_half(
     let eff_a = glass_tint.a as u32;
     let inv_a = 255 - glass_tint.a;
     let tint = [glass_tint.r, glass_tint.g, glass_tint.b, 0].map(|v| SRGB_TO_LIN[v as usize] as u32 * eff_a);
-    // Blurred samples as the glass shows them, in linear light.
     let through_glass = |run: &mut [LinRgb]| {
         saturate_lin(run, sat_q8);
         tint_lin(run, tint, inv_a);
@@ -472,9 +413,6 @@ fn composite_glass_from_half(
         let in_mid_y = is_square || (y >= inner_y0 && y < inner_y1);
         let in_vert_inner = is_square || (y > rect.y + refract_px && y < rect.bottom() - 1 - refract_px);
 
-        // Between these columns the panel covers whole pixels and bends nothing.
-        // (`margin` is more than `refract_px`: of the two ranges a middle row
-        // could have, this one holds the other.)
         let (plain_x0, plain_x1) = if is_square {
             (clipped.x, clipped.right())
         } else if in_mid_y {
@@ -505,7 +443,6 @@ fn composite_glass_from_half(
                 continue;
             }
 
-            // Subtle inward refraction shift along the SDF normal inside the edge band.
             let (slx, sly) = if refract_px > 0 && d < 0.0 && (-d) < (refract_px as f32) {
                 let gx = sd_rounded_box(px_f + 0.5, py, cx, cy, hx, hy, rf) - sd_rounded_box(px_f - 0.5, py, cx, cy, hx, hy, rf);
                 let gy = sd_rounded_box(px_f, py + 0.5, cx, cy, hx, hy, rf) - sd_rounded_box(px_f, py - 0.5, cx, cy, hx, hy, rf);
@@ -529,7 +466,6 @@ fn composite_glass_from_half(
         }
     }
 
-    // 1 logical px luminous top specular prism rim inside the rounded corners.
     let rim_h = canvas.to_phys_u32(1).max(1) as i32;
     let rim_y0 = rect.y + rim_h;
     let inset = (radius as i32).min((rect.w as i32) / 3).max(2);
@@ -546,26 +482,19 @@ fn composite_glass_from_half(
         }
     }
 
-    // 1 logical px crisp outer glass border hairline (in physical coordinates directly).
     crate::draw::stroke_rounded_rect_phys(canvas, rect, rf, canvas.to_phys_f32(1.0), theme.glass_border);
 }
 
-/// Draw an optical glass panel at logical `rect` with corner radius `radius`.
 pub fn draw_glass_panel(canvas: &mut Canvas<'_>, rect: Rect, radius: u32, theme: &Theme, shadow: bool) {
     let mut scratch = BlurScratch::new();
     scratch.draw_glass_panel(canvas, rect, radius, theme, shadow);
 }
 
-/// Draw a Silica Glass material panel using a [`MaterialKind`] token.
 pub fn draw_material_panel(canvas: &mut Canvas<'_>, rect: Rect, kind: MaterialKind, theme: &Theme) {
     let mut scratch = BlurScratch::new();
     scratch.draw_material_panel(canvas, rect, kind, theme);
 }
 
-/// Cached 2x-blurred linear-light backdrop tile behind a stationary glass surface.
-///
-/// While the wallpaper / backdrop generation is unchanged and the panel has not moved,
-/// re-compositing the glass panel (including partial-damage sub-rects) skips the blur pass completely.
 #[derive(Clone, Debug, Default)]
 pub struct BackdropCache {
     rect: Rect,
@@ -579,12 +508,10 @@ pub struct BackdropCache {
 }
 
 impl BackdropCache {
-    /// Create an empty backdrop cache.
     pub const fn new() -> Self {
         Self { rect: Rect::EMPTY, sample_rect: Rect::EMPTY, generation: 0, blur_radius: 0, hw: 0, hh: 0, half: Vec::new(), tmp: Vec::new() }
     }
 
-    /// Drop any cached tile so the next draw re-samples and blurs the backdrop.
     pub fn invalidate(&mut self) {
         self.half.clear();
         self.rect = Rect::EMPTY;
@@ -593,13 +520,10 @@ impl BackdropCache {
         self.hh = 0;
     }
 
-    /// Whether the cache already holds a valid blurred backdrop for `(rect, generation, blur_radius)`.
     pub fn is_valid(&self, rect: Rect, generation: u64, blur_radius: u32) -> bool {
         !self.half.is_empty() && self.rect == rect && self.generation == generation && self.blur_radius == blur_radius
     }
 
-    /// Draw a glass panel at logical `rect`, reusing the cached blurred backdrop tile whenever
-    /// `(rect, backdrop_gen)` matches (even across partial-damage clips).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_glass_panel(
         &mut self,
@@ -653,7 +577,6 @@ impl BackdropCache {
 mod tests {
     use super::*;
 
-    /// Values that reach both ends and have no pattern a pass could hide behind.
     fn noise(n: usize) -> Vec<LinRgb> {
         let mut state = 0x9E37_79B9u32;
         let mut next = || {
@@ -663,8 +586,6 @@ mod tests {
         (0..n).map(|_| [next(), next(), next(), 0]).collect()
     }
 
-    /// Both passes are the mean of the window around each pixel, whose edge
-    /// pixels stand for the ones outside, at every width a vector may leave over.
     #[test]
     fn box_blur_is_the_mean_of_its_window() {
         let mean = |from: &[LinRgb], radius: usize, at: &dyn Fn(isize) -> usize| -> LinRgb {
@@ -685,8 +606,6 @@ mod tests {
         }
     }
 
-    /// A span of samples is what sampling its pixels one by one gives, from odd
-    /// and even columns, and past the last texel.
     #[test]
     fn a_span_samples_as_its_pixels_do() {
         for (hw, hh) in [(1, 1), (3, 2), (33, 3), (100, 5)] {

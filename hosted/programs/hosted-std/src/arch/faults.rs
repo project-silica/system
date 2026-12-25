@@ -1,5 +1,3 @@
-//! Faults a program expects of its own code (`<silica/fault.h>`).
-
 use std::arch::asm;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -23,13 +21,10 @@ unsafe extern "C" {
     fn silica_fault_handle(handler: Option<Handler>) -> i32;
 }
 
-/// Nothing is ever mapped here.
 pub const NOWHERE: usize = 0x1_2340;
 
-/// Where the code under test faults, and where it goes on.
 static FAULTS_AT: AtomicUsize = AtomicUsize::new(0);
 static GOES_ON_AT: AtomicUsize = AtomicUsize::new(0);
-/// What the handler was told last.
 static TOLD: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
@@ -38,7 +33,6 @@ thread_local! {
 }
 
 extern "C" fn expects_one(fault: *const Fault) -> usize {
-    // SAFETY: the C library's, for the length of the call.
     let f = unsafe { *fault };
     ASKED.fetch_add(1, Ordering::Relaxed);
     ASKED_HERE.set(ASKED_HERE.get() + 1);
@@ -52,7 +46,6 @@ extern "C" fn expects_none(_: *const Fault) -> usize {
     0
 }
 
-/// What a thread has in some of its registers, and its stack and frame.
 #[cfg(target_arch = "x86_64")]
 #[derive(Debug, PartialEq, Eq)]
 struct Kept {
@@ -63,7 +56,6 @@ struct Kept {
     flags: u64,
 }
 
-/// Runs `$fault`, an instruction that faults, with `$address` in `rdi`.
 #[cfg(target_arch = "x86_64")]
 macro_rules! faulting {
     ($fault:literal, $arm:literal, $address:expr) => {{
@@ -71,8 +63,6 @@ macro_rules! faulting {
         let (sp, fp): (usize, usize);
         let of = [1u64, 2, 3, 4].map(|i| i * 0x0101_0101_0101_0101);
         let mut ymm7 = [0u64; 4];
-        // SAFETY: the instruction faults; the handler has the thread go on at
-        // label 3, which the code here expects with its registers kept.
         unsafe {
             asm!(
                 "lea {t}, [rip + 2f]",
@@ -118,8 +108,6 @@ macro_rules! faulting {
         let (sp, fp, flags, recovered, x12, x13): (usize, usize, u64, u64, u64, u64);
         let original = [0x1234_5678_90ab_cdefu64, 0xfedc_ba09_8765_4321];
         let mut vector = [0u64; 2];
-        // SAFETY: both labels and the register snapshot live in this block.
-        // The handler resumes at label 3 without touching the saved registers.
         unsafe {
             asm!(
                 "adr x9, 2f",
@@ -162,9 +150,7 @@ fn told() -> [usize; 5] {
     [0, 1, 2, 3, 4].map(|i| TOLD[i].load(Ordering::Relaxed))
 }
 
-/// Faults that are expected: true, or what went wrong.
 pub fn expected() -> Result<(), &'static str> {
-    // SAFETY: a handler that keeps to its contract.
     if unsafe { silica_fault_handle(Some(expects_one)) } != 0 {
         return Err("no handler can be set");
     }
@@ -188,9 +174,7 @@ pub fn expected() -> Result<(), &'static str> {
     if ASKED.load(Ordering::Relaxed) != 1001 || ASKED_HERE.get() != 0 {
         return Err("the handler was not asked once a fault, on another thread");
     }
-    // Another thread's handler is its own.
     let other = std::thread::spawn(|| {
-        // SAFETY: as above.
         let set = unsafe { silica_fault_handle(Some(expects_one)) } == 0;
         set && faulting!("mov al, [rdi]", "ldrb w9, [x0]", NOWHERE).0
     });
@@ -200,26 +184,18 @@ pub fn expected() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Memory another program took back is answered by whoever started this one,
-/// also for a thread that has a handler. `lent` is the address of such.
 pub fn lent_memory_taken_back(lent: usize) -> bool {
     let asked = ASKED.load(Ordering::Relaxed);
-    // SAFETY: lent memory may be read at any time.
     let byte = unsafe { (lent as *const u8).read_volatile() };
     byte == 0 && ASKED.load(Ordering::Relaxed) == asked
 }
 
-/// No handler any more.
 pub fn none() -> bool {
-    // SAFETY: no handler.
     unsafe { silica_fault_handle(None) == 0 }
 }
 
-/// What `mode` asks for: a fault that whoever started the program is to see.
 pub fn unexpected(mode: &str) {
     let touch = || {
-        // SAFETY: the child deliberately faults on a single load. No Rust
-        // pointer has to be valid for a read from the unmapped page.
         unsafe {
             #[cfg(target_arch = "x86_64")]
             asm!("mov al, [{}]", in(reg) NOWHERE, out("al") _, options(nostack));
@@ -227,7 +203,6 @@ pub fn unexpected(mode: &str) {
             asm!("ldrb wzr, [{}]", in(reg) NOWHERE, options(nostack));
         }
     };
-    // SAFETY: handlers that keep to their contract.
     unsafe {
         match mode {
             "declined" => {
@@ -241,7 +216,6 @@ pub fn unexpected(mode: &str) {
                 #[cfg(target_arch = "aarch64")]
                 asm!("brk #0x51");
             }
-            // Of a thread that has no handler, made by one that has.
             _ => {
                 extern "C" fn wrongly_asked(_: *const Fault) -> usize {
                     std::process::exit(3)

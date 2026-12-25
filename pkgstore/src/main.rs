@@ -1,37 +1,3 @@
-//! The package store (`silica.pkg.Store`): immutable bundles, kept on the
-//! machine's volume by what they hold.
-//!
-//! # On the volume
-//!
-//! Under `pkg` in the volume's root: `bundles/<identity>` is a bundle's
-//! manifest, `blobs/<digest>` a file's bytes (identities and digests as 64
-//! hexadecimal digits). A file two bundles name is there once. A bundle
-//! exists when its manifest is there, which is written last, after every
-//! file it names was written and synced: at whatever write the power
-//! goes, the volume holds whole bundles and, at worst, files nothing
-//! names, which `collect` frees.
-//!
-//! # What is trusted
-//!
-//! A bundle is taken in only when its manifest is signed by one of the
-//! machine's keys (`pkg.keys`: Ed25519 and ML-DSA-87, both), and each file
-//! only when its bytes hash to what that manifest says. What is hashed is
-//! this service's own copy of what the client put, and that copy is what
-//! is written: a client that changes its frame while it is read changes
-//! nothing. The manifest is hostile input until parsed (`silica-pkg`),
-//! and its paths are never the volume's: a file is stored under its
-//! digest, so no path in a manifest leads anywhere.
-//!
-//! # A bundle's directories
-//!
-//! `open` returns a capability to this service's endpoint whose badge
-//! names a bundle and a directory of its manifest; it is served as
-//! `silica.fs.Directory` with the `read` scope alone, from the manifest in
-//! memory. `open_file` through it returns the filesystem service's own
-//! capability to the file's bytes, to read: the store is on the way to a
-//! file, never on the way of its bytes. The manifests of the bundles
-//! opened last are kept (1 MiB of them); a root whose manifest made room
-//! for another names nothing and is opened again.
 #![no_std]
 #![no_main]
 
@@ -58,7 +24,6 @@ use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// Grants: the service's endpoint, the volume's root, user keys, system keys, system bundle pack.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const ROOT: Cap = Cap(slots::FIRST_GRANT + 1);
 const KEYS: u64 = slots::FIRST_GRANT + 2;
@@ -68,36 +33,24 @@ const SYSPKGS: u64 = slots::FIRST_GRANT + 4;
 type DirClient = dir::Client<Channel, Handle>;
 type FileClient = file::Client<Channel, Handle>;
 
-/// The memory file data moves through: 1 MiB, this service's own.
 const BITS: u8 = 20;
 const MOVE: usize = 1 << BITS;
-/// The manifests kept of the bundles used last, in bytes and in number: read
-/// again when a directory of another is called.
 const KEPT_BYTES: usize = 2 << 20;
 const KEPT: usize = 64;
 const READ: u32 = scope::FS_READ as u32;
 const ALL: u32 = 0x0f;
 
-/// A bundle directory's badge: bit 63, then the start of the bundle's identity
-/// ([`tag`], 39 bits), the directory's first file (14) and its depth (10). It
-/// names the bundle, not where its manifest is kept, so it is good for as long
-/// as the bundle is there, this service's own restarts included.
 const OWN: u64 = 1 << 63;
 const TAG_SHIFT: u32 = 24;
 const FIRST_SHIFT: u32 = 10;
 const _: () = assert!(silica_pkg::FILES <= 1 << (TAG_SHIFT - FIRST_SHIFT) && silica_pkg::DEPTH < 1 << FIRST_SHIFT);
 
-/// What a badge has of the bundle `id`.
 fn tag(id: &[u8; DIGEST]) -> u64 {
     u64::from_le_bytes(*id.first_chunk().expect("a digest is longer")) & ((1 << (63 - TAG_SHIFT)) - 1)
 }
 
-/// A read-only file capability inside a verified boot-archive system bundle:
-/// bit 62, then system bundle index (16 bits) and file index (32 bits).
 const OWN_FILE: u64 = 1 << 62;
 
-/// A cryptographically verified system bundle from the boot archive (`syspkgs`,
-/// verified under `system.keys`).
 struct SystemBundle {
     id: [u8; DIGEST],
     manifest: Manifest<Vec<u8>>,
@@ -148,7 +101,6 @@ fn unhex(s: &str) -> Option<[u8; DIGEST]> {
     Some(d)
 }
 
-/// The volume's answer, as the store's caller sees it.
 fn vol<E>(e: CallError<E>) -> Error
 where
     E: Into<VolError>,
@@ -179,13 +131,11 @@ impl From<file::Error> for VolError {
     }
 }
 
-/// A bundle, as `list` says it.
 struct Bundle {
     id: [u8; DIGEST],
     name: String,
     files: u32,
     bytes: u64,
-    /// The manifest's length.
     manifest: usize,
 }
 
@@ -195,50 +145,37 @@ impl Bundle {
     }
 }
 
-/// A manifest kept for its bundle's directories.
 struct View {
     id: [u8; DIGEST],
     used: u64,
     manifest: Option<Manifest<Vec<u8>>>,
 }
 
-/// A bundle being taken in.
 struct Import {
     manifest: Manifest<Vec<u8>>,
-    /// The file being put: its index, what was written of it, its hash so
-    /// far.
     file: Option<(u32, FileClient, u64, Blake2s)>,
 }
 
 struct Store {
     root: DirClient,
-    /// `pkg/bundles` and `pkg/blobs`, once the volume is there.
     dirs: Option<(DirClient, DirClient)>,
-    /// The volume bundles, read from the volume once.
     bundles: Option<Vec<Bundle>>,
-    /// Boot-archive system bundles verified under `system.keys`.
     syspkgs_frame: Option<Lent>,
     system_bundles: Vec<SystemBundle>,
     keys: Vec<[u8; pkgsig::KEYS]>,
     memory: Memory,
     alive_note: Object,
-    /// Files of the system bundles, for who maps them.
     windows: Windows<SharedMemory>,
     views: Vec<View>,
     used: u64,
     import: Option<Import>,
-    /// The directory the call being answered is to, when it is to one.
     at: Option<(usize, Node)>,
-    /// The system-bundle file the call being answered is to, when it is to one.
     at_file: Option<(usize, usize)>,
-    /// Badge of the current top-level `silica.pkg.Store` caller.
     caller: u64,
-    /// Registered `Store::watch` notification handles `(caller_id, note)` (max 16).
     watchers: Vec<(u64, Handle)>,
     buf: Vec<u8>,
 }
 
-/// A capability of this program's, lent: a copy that what receives it keeps.
 fn lend(cap: Cap, rights: Rights) -> Option<Handle> {
     let slot = free_slot()?;
     if sys::cap_derive(slots::SPACE, slot, cap, rights, 0).is_err() {
@@ -249,7 +186,6 @@ fn lend(cap: Cap, rights: Rights) -> Option<Handle> {
 }
 
 impl Store {
-    /// `pkg/bundles` and `pkg/blobs`, made if the volume has none.
     fn dirs(&mut self) -> Result<&mut (DirClient, DirClient), Error> {
         if self.dirs.is_none() {
             let sub = |d: &mut DirClient, name: &str| -> Result<DirClient, Error> {
@@ -266,7 +202,6 @@ impl Store {
         self.dirs.as_mut().ok_or(Error::Io)
     }
 
-    /// The whole of file `name` of `d`, if it is at most `most` bytes.
     fn read(&mut self, bundles: bool, name: &str, most: usize) -> Result<Vec<u8>, Error> {
         let frame = self.memory.frame();
         self.dirs()?;
@@ -296,7 +231,6 @@ impl Store {
         Ok(all)
     }
 
-    /// The names in `pkg/bundles` or `pkg/blobs`.
     fn names(&mut self, bundles: bool) -> Result<Vec<String>, Error> {
         self.dirs()?;
         let (b, l) = self.dirs.as_mut().ok_or(Error::Io)?;
@@ -312,7 +246,6 @@ impl Store {
         }
     }
 
-    /// The manifest of bundle `id`, from a verified system bundle or from the volume.
     fn manifest(&mut self, id: &[u8; DIGEST]) -> Result<Manifest<Vec<u8>>, Error> {
         if let Some(sb) = self.system_bundles.iter().find(|b| b.id == *id) {
             return Ok(sb.manifest.clone());
@@ -350,8 +283,6 @@ impl Store {
         if self.bundles().is_ok_and(|all| all.iter().any(|b| b.id == id)) { Ok(id) } else { Err(Error::NotFound) }
     }
 
-    /// The place bundle `id`'s manifest is kept in, read into one if it
-    /// is in none; those used longest ago make room.
     fn view(&mut self, id: &[u8; DIGEST]) -> Result<usize, Error> {
         self.used += 1;
         if let Some(i) = self.views.iter().position(|v| v.id == *id && v.manifest.is_some()) {
@@ -362,8 +293,6 @@ impl Store {
             Some(i) => self.system_bundles[i].manifest.as_bytes().len(),
             None => self.bundles()?.iter().find(|b| b.id == *id).ok_or(Error::NotFound)?.manifest,
         };
-        // Room is made first: this one and those kept are never both held
-        // beyond the bound.
         let size = |v: &View| v.manifest.as_ref().map_or(0, |m| m.as_bytes().len());
         loop {
             let kept: usize = self.views.iter().map(size).sum();
@@ -387,15 +316,11 @@ impl Store {
         Ok(i)
     }
 
-    /// A capability to directory `node` of the manifest kept in place `i`.
     fn mint(&self, i: usize, node: Node) -> Handle {
         let badge = OWN | tag(&self.views[i].id) << TAG_SHIFT | u64::from(node.first) << FIRST_SHIFT | u64::from(node.depth);
         Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge)
     }
 
-    /// The directory `badge` names, and the place its manifest is kept in, if
-    /// the bundle is there. Two bundles on the volume whose identities start
-    /// the same (one would have to be made so) are neither of them named.
     fn named(&mut self, badge: u64) -> Option<(usize, Node)> {
         let field = |from: u32, to: u32| badge >> from & ((1 << (to - from)) - 1);
         let node = Node { first: field(FIRST_SHIFT, TAG_SHIFT) as u32, depth: field(0, FIRST_SHIFT) as u16 };
@@ -420,8 +345,6 @@ impl Store {
         }
     }
 
-    /// Write `self.buf` as file `name` of `pkg/bundles` or `pkg/blobs`,
-    /// whole or not at all: under another name first.
     fn write_new(&mut self, bundles: bool, name: &str) -> Result<(), Error> {
         let frame = self.memory.frame();
         let data = core::mem::take(&mut self.buf);
@@ -446,7 +369,6 @@ impl Store {
         Ok(())
     }
 
-    /// A capability to read-only file `file_idx` of verified system bundle `sys_idx`.
     fn mint_sys_file(&self, sys_idx: usize, file_idx: usize) -> Option<Handle> {
         if sys_idx > 0xFFFF || file_idx > 0xFFFF_FFFF {
             return None;
@@ -467,8 +389,6 @@ impl Store {
             status_reply(reply, reply_caps, store::ListRequest::ORDINAL, store::VERSION, status)
         };
         let Ok(req) = store::ListRequest::decode_message(request, caps) else { return fail(reply, reply_caps, Status::MalformedRequest) };
-        // Populate volume bundles if a data volume is mounted; if none is mounted yet,
-        // verified boot-archive system bundles are still served cleanly.
         let vol_err = if self.system_bundles.is_empty() {
             self.bundles().err()
         } else {
@@ -515,7 +435,6 @@ impl Store {
         let Ok(req) = dir::EntriesRequest::decode_message(request, caps) else { return fail(reply, reply_caps, Status::MalformedRequest) };
         let Some((i, node)) = self.at else { return not_found(reply, reply_caps) };
         let Some(m) = self.views[i].manifest.as_ref() else { return not_found(reply, reply_caps) };
-        // A cursor is the file to go on from, plus one (0: the start).
         let (mut page, mut cursor, mut room) = (Vec::new(), (req.cursor as u32).saturating_sub(1), 2400usize);
         let mut next = 0;
         while let Some((name, held, after)) = m.next(node, cursor) {
@@ -540,7 +459,6 @@ impl Store {
             .unwrap_or_else(|_| fail(reply, reply_caps, Status::ReplyTooLarge))
     }
 
-    /// The digests every bundle names, and the one being taken in.
     fn named_blobs(&mut self) -> Result<BTreeSet<[u8; DIGEST]>, Error> {
         let ids: Vec<[u8; DIGEST]> = self.bundles()?.iter().map(|b| b.id).collect();
         let mut named = BTreeSet::new();
@@ -631,15 +549,11 @@ impl store::Server<Handle> for Store {
         if len > silica_pkg::MAX || len + pkgsig::LEN > lent.region().len() {
             return Err(Error::Invalid);
         }
-        // Copied out before anything is checked: what is checked is what
-        // is kept, whatever the client does with its frame.
         let mut bytes = vec![0u8; len];
         let mut signature = [0u8; pkgsig::LEN];
         lent.region().read_bytes(0, &mut bytes);
         lent.region().read_bytes(len, &mut signature);
         let id = silica_pkg::digest(&bytes);
-        // The signature first: a manifest nobody the machine trusts made
-        // is not parsed at all.
         if !self.keys.iter().fold(false, |any, keys| any | pkgsig::verify(keys, &id, &signature)) {
             return Err(Error::Unsigned);
         }
@@ -675,13 +589,11 @@ impl store::Server<Handle> for Store {
         if len > MOVE || len > lent.region().len() {
             return Err(Error::Invalid);
         }
-        // This service's copy: it is what is hashed and what is written.
         self.buf.resize(len, 0);
         lent.region().read_bytes(0, &mut self.buf);
         drop(lent);
         self.memory.shared().write_bytes(0, &self.buf);
         let own = self.memory.frame();
-        // The file being put goes on, or another begins.
         let going = matches!(&self.import, Some(Import { file: Some((i, ..)), .. }) if *i == index);
         if !going {
             let blobs = &mut self.dirs()?.1;
@@ -725,8 +637,6 @@ impl store::Server<Handle> for Store {
         }
         let import = self.import.take().ok_or(Error::NotReady)?;
         let id = import.manifest.id();
-        // The files are on the device before the manifest that makes
-        // them a bundle.
         self.dirs()?.1.sync().map_err(vol)?;
         self.buf.clear();
         self.buf.extend_from_slice(import.manifest.as_bytes());
@@ -752,7 +662,6 @@ impl store::Server<Handle> for Store {
         bundles.unlink(&hex(&id)).map_err(vol)?;
         bundles.sync().map_err(vol)?;
         self.bundles()?.retain(|b| b.id != id);
-        // Its directories name nothing from now on, and nothing is kept of it.
         for v in self.views.iter_mut().filter(|v| v.id == id) {
             v.manifest = None;
         }
@@ -804,7 +713,6 @@ impl store::Server<Handle> for Store {
 }
 
 impl Store {
-    /// Signal all registered `Store::watch` listeners (dropping revoked/dead handles).
     fn notify_watchers(&mut self) {
         self.watchers.retain(|(_, h)| sys::signal(h.cap()).is_ok());
     }
@@ -827,7 +735,6 @@ impl dir::Server<Handle> for Store {
         if let Some(sys_idx) = self.system_index(&self.views[i].id) {
             return Ok(dir::OpenFileReply { file: self.mint_sys_file(sys_idx, file_idx).ok_or(DirError::NoRoom)? });
         }
-        // The volume's own capability to the bytes, to read.
         let blobs = &mut self.dirs().map_err(|_| DirError::Io)?.1;
         match blobs.open_file(&hex(&digest), READ) {
             Ok(r) => Ok(dir::OpenFileReply { file: r.file }),
@@ -858,8 +765,6 @@ impl dir::Server<Handle> for Store {
         Ok(dir::RestrictReply { dir: self.mint(i, node) })
     }
 
-    // A bundle never changes: its directories are called with the `read`
-    // scope alone, so none of these is reached.
     fn create_file(&mut self, _name: &str) -> Result<dir::CreateFileReply<Handle>, DirError> {
         Err(DirError::ReadOnly)
     }
@@ -882,7 +787,6 @@ impl dir::Server<Handle> for Store {
         Err(DirError::ReadOnly)
     }
     fn watch(&mut self, _changed: Handle) -> Result<dir::WatchReply, DirError> {
-        // Nothing of a bundle ever changes: there is nothing to tell.
         Ok(dir::WatchReply {})
     }
     fn check(&mut self, _data: bool) -> Result<dir::CheckReply, DirError> {
@@ -1031,9 +935,6 @@ impl file::Server<Handle> for Store {
     }
 }
 
-/// Load and cryptographically verify boot-archive system bundles (`syspkgs`)
-/// against `system.keys` (both Ed25519 + ML-DSA-87 signatures AND every file's
-/// BLAKE2s-256 digest). Fail closed on any invalid signature or digest.
 fn load_system_bundles(system_keys: &[[u8; pkgsig::KEYS]]) -> (Option<Lent>, Vec<SystemBundle>) {
     if system_keys.is_empty() {
         return (None, Vec::new());
@@ -1098,8 +999,6 @@ fn load_system_bundles(system_keys: &[[u8; pkgsig::KEYS]]) -> (Option<Lent>, Vec
     (Some(lent), verified)
 }
 
-/// The machine's keys: the file in `slot`, as many keys as it holds whole
-/// (zeros follow them in the frame).
 fn keys(slot: u64) -> Vec<[u8; pkgsig::KEYS]> {
     let mut all = Vec::new();
     let Some(info) = sys::inspect_slot(slots::SPACE, slot).ok().flatten().filter(|s| s.ty == ObjectType::Frame) else { return all };
@@ -1157,7 +1056,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         store.caller = badge;
         let ordinal = Header::decode(request).ok().filter(|h| !h.reply).map(|h| h.ordinal);
         if badge & OWN != 0 {
-            // A bundle's directory: read, and nothing else.
             store.at = store.named(badge);
             if ordinal == Some(dir::EntriesRequest::ORDINAL) {
                 return store.answer_entries(request, caps, reply, reply_caps);
@@ -1165,7 +1063,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
             return dir::dispatch_scoped(&mut store, Caller(scope::FS_READ), request, caps, reply, reply_caps);
         }
         if badge & OWN_FILE != 0 {
-            // A file inside a verified boot-archive system bundle: read-only.
             store.at_file = store.named_sys_file(badge);
             return file::dispatch_scoped(&mut store, Caller(scope::FS_READ), request, caps, reply, reply_caps);
         }

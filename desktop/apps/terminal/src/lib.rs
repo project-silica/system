@@ -1,16 +1,3 @@
-//! Pure `#![no_std]` M6 Silica desktop **Terminal** engine.
-//!
-//! Owns the bounded scrollback buffer, `console_grid::Grid` viewport cell
-//! synchronization, command history, control-character sanitization via
-//! `silica_rt::text::printable`, interactive Silica shell commands backed by
-//! injected `silica.system.Manager` & `silica.session.Manager` telemetry,
-//! real `silica-ui` widgets (`ScrollbarState`, `ButtonState`, `ContextMenuState`),
-//! click-and-drag text selection + focus-gated clipboard (`Ctrl+Shift+C`/`V`),
-//! frosted-glass single-row window chrome (`glass::header`) + high-contrast
-//! ink rendering, and full `silica.ui.A11y` tree publication.
-//!
-//! Strictly `#![no_std]` and `#![forbid(unsafe_code)]` with zero kernel
-//! syscalls so the entire engine and renderer are tested directly on the host.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -39,43 +26,27 @@ use silica_ui::widgets::{
     draw_scrollbar,
 };
 
-/// Default logical window width in pixels.
 pub const DEFAULT_WIDTH: u32 = 640;
-/// Default logical window height in pixels.
 pub const DEFAULT_HEIGHT: u32 = 420;
-/// Glass title and session strip.
 pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
-/// Horizontal inner padding inside the terminal ink pane (strict 4 px grid).
 pub const PANE_PAD_X: i32 = 20;
-/// Vertical inner padding inside the terminal ink pane (strict 4 px grid).
 pub const PANE_PAD_Y: i32 = 16;
-/// Reserved right-side scrollbar gutter width so text and block cursor never clip.
 const SCROLLBAR_GUTTER_W: u32 = 16;
-/// Monospace font size in pixels (`NotoSansMono`, `13 px / 20 px`).
 pub const FONT_SIZE_PX: u16 = 13;
-/// Line height in pixels for terminal rows (`20 px`).
 pub const LINE_HEIGHT_PX: u32 = 20;
-/// Maximum retained logical lines in scrollback history.
 pub const MAX_SCROLLBACK_LINES: usize = 256;
-/// Maximum retained submitted command history entries.
 pub const MAX_HISTORY_ENTRIES: usize = 64;
-/// Maximum interactive input line length in Unicode scalars.
 pub const MAX_INPUT_CHARS: usize = 256;
-/// Default prompt username when `session.Manager` is unavailable.
 pub const DEFAULT_USER: &str = "silica";
-/// Host label shown in the local prompt (`<user>@workstation:~$ `).
 pub const PROMPT_HOST: &str = "workstation";
 
-// Right-click context menu item IDs.
 const CTX_COPY: u32 = 1;
 const CTX_PASTE: u32 = 2;
 const CTX_CLEAR: u32 = 3;
 
-/// USB HID keyboard usage codes (Page 7) re-exported from [`silica_ui::keys`].
 pub use silica_ui::keys as hid;
 pub use silica_ui::keys::hid_usage_to_ascii;
 
-/// Semantic color category for one terminal line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
     Normal,
@@ -91,8 +62,6 @@ fn terminal_paper(th: &Theme) -> Color {
 }
 
 impl LineKind {
-    /// Foreground ink color guaranteed WCAG AA (`>= 4.5:1`) against `surface_terminal`
-    /// in both Light (`#1E2022`) and Dark (`#0E161E`).
     #[inline]
     pub const fn color(self) -> Color {
         self.ink(&DARK_PRISM)
@@ -110,18 +79,13 @@ impl LineKind {
     }
 }
 
-/// One sanitized logical line in the terminal scrollback history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalLine {
-    /// Optional colored prompt prefix (rendered in cyan accent before `text`).
     pub prefix: String,
-    /// Sanitized line body text.
     pub text: String,
-    /// Semantic ink color for `text`.
     pub kind: LineKind,
 }
 
-/// Service summary record injected from `silica.system.Manager::list`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceRow {
     pub name: String,
@@ -130,7 +94,6 @@ pub struct ServiceRow {
     pub provides: String,
 }
 
-/// Capability grant record injected from `silica.session.Manager::list_grants`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantRow {
     pub grant_id: u64,
@@ -139,7 +102,6 @@ pub struct GrantRow {
     pub active: bool,
 }
 
-/// Live desktop session snapshot injected from `silica.session.Manager::status`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSnapshot {
     pub user: String,
@@ -149,18 +111,12 @@ pub struct SessionSnapshot {
     pub compositor_restarts: u32,
 }
 
-/// Error returned when a live capability-backed telemetry call fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TelemetryError {
-    /// The capability was revoked mid-run (`TransportError::Revoked` or deleted slot).
     Revoked,
-    /// The peer service is restarting or temporarily unreachable.
     Unavailable,
 }
 
-/// Abstract telemetry source backing built-in shell commands (`uptime`, `status`,
-/// `services`, `grants`). Implemented by real IPC clients in `src/main.rs` and by
-/// deterministic mocks in host unit tests.
 pub trait TelemetryProvider {
     fn uptime_secs(&self) -> u64;
     fn session_status(&mut self) -> Result<SessionSnapshot, TelemetryError>;
@@ -168,28 +124,18 @@ pub trait TelemetryProvider {
     fn list_services(&mut self) -> Result<Vec<ServiceRow>, TelemetryError>;
 }
 
-/// High-level action requested by terminal input or pointer handling.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalAction {
-    /// No visible state changed.
     None,
-    /// Terminal contents or cursor changed; redraw & commit surface.
     Redraw,
-    /// Store selected UTF-8 text in the focus-gated desktop clipboard (`surface.clipboard_set`).
     Copy(String),
-    /// Request UTF-8 text from the focus-gated desktop clipboard (`surface.clipboard_get`).
     RequestPaste,
-    /// User clicked `[minimize]` hairline chrome button.
     RequestMinimize,
-    /// User clicked `[split]` hairline chrome button.
     RequestSplit,
-    /// User clicked `[expand]` / `[restore]` hairline chrome button.
     RequestExpand,
-    /// User clicked `[x]` hairline button, ran `exit`, or pressed `Ctrl+D` on empty line.
     RequestClose,
 }
 
-/// One wrapped visual row projected onto the terminal viewport.
 #[derive(Clone, Debug)]
 struct VisualRow {
     text: String,
@@ -197,10 +143,6 @@ struct VisualRow {
     prefix_chars: usize,
 }
 
-/// Sanitize arbitrary untrusted text into printable single-line segments using
-/// `silica_rt::text::printable`, stripping/replacing ANSI escape sequences, C0/C1/DEL
-/// controls, and bare carriage returns so hostile output can never forge lines or
-/// alter terminal state.
 pub fn sanitize_text(raw: &str) -> Vec<String> {
     let safe = printable(raw);
     let mut lines = Vec::new();
@@ -222,7 +164,6 @@ pub fn sanitize_text(raw: &str) -> Vec<String> {
     lines
 }
 
-/// Sanitize a single-line string (replacing any embedded newlines or controls with `?`).
 pub fn sanitize_inline(raw: &str) -> String {
     let safe = printable(raw);
     let mut out = String::with_capacity(safe.len());
@@ -240,7 +181,6 @@ pub fn sanitize_inline(raw: &str) -> String {
 mod tabs;
 pub use tabs::TerminalWindow;
 
-/// Complete `#![no_std]` state for the Silica M6 Terminal application.
 pub struct TerminalState {
     shell: shell::Shell,
     user: String,
@@ -291,7 +231,6 @@ impl Default for TerminalState {
 }
 
 impl TerminalState {
-    /// Construct a fresh terminal sized for `(width, height)` logical pixels with a welcome banner.
     pub fn new(width: u32, height: u32) -> Self {
         let cell_w = measure_text(FontFamily::Mono, FONT_SIZE_PX, Weight::Regular, "M").0.max(7);
         let w = width.max(1);
@@ -346,14 +285,12 @@ impl TerminalState {
         term
     }
 
-    /// Append the initial welcome banner lines.
     pub fn push_welcome_banner(&mut self) {
         self.push_line("Silica Terminal — capability-scoped local shell", LineKind::Accent);
         self.push_line("Type 'help' for commands, 'status --capabilities' for live grants.", LineKind::Muted);
         self.sync_grid();
     }
 
-    /// Update the live system accent palette used when rendering Terminal.
     pub fn set_accent(&mut self, accent: AccentColor) -> bool {
         if self.accent == accent {
             return false;
@@ -362,7 +299,6 @@ impl TerminalState {
         true
     }
 
-    /// Update maximized/tiled presentation mode (0 px vs 12 px corners & Restore icon).
     pub fn set_maximized_or_tiled(&mut self, val: bool) -> bool {
         if self.maximized_or_tiled == val {
             return false;
@@ -371,7 +307,6 @@ impl TerminalState {
         true
     }
 
-    /// Update the active username displayed in the prompt (sanitized).
     pub fn set_user(&mut self, user: &str) {
         let clean = sanitize_inline(user);
         if !clean.is_empty() && clean != self.user {
@@ -380,88 +315,73 @@ impl TerminalState {
         }
     }
 
-    /// Formatted prompt string (`"<user>@workstation:~$ "`).
     pub fn prompt(&self) -> String {
         format!("{}@{}:{}$ ", self.user, PROMPT_HOST, self.shell.path())
     }
 
-    /// Current surface pixel dimensions `(width, height)`.
     #[inline]
     pub const fn pixel_size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    /// Current terminal character grid dimensions `(cols, rows)`.
     #[inline]
     pub const fn grid_size(&self) -> (u32, u32) {
         (self.cols, self.rows)
     }
 
-    /// Borrow the synchronized `console_grid::Grid` holding the visible viewport cells.
     #[inline]
     pub fn grid(&self) -> &Grid {
         &self.grid
     }
 
-    /// Current scrollback lines (oldest to newest).
     #[inline]
     pub fn scrollback(&self) -> &[TerminalLine] {
         &self.scrollback
     }
 
-    /// Current command history entries (oldest to newest).
     #[inline]
     pub fn history(&self) -> &[String] {
         &self.history
     }
 
-    /// Current interactive input line as a `String`.
     pub fn input_text(&self) -> String {
         self.input.iter().collect()
     }
 
-    /// Current cursor offset within `input_text()` (in Unicode scalars).
     #[inline]
     pub const fn cursor_index(&self) -> usize {
         self.cursor
     }
 
-    /// Lines scrolled upward from the bottom live prompt (`0` = live prompt visible).
     #[inline]
     pub const fn scroll_offset(&self) -> usize {
         self.scroll_offset
     }
 
-    /// Current vertical scrollbar widget state.
     #[inline]
     pub const fn scrollbar(&self) -> &ScrollbarState {
         &self.scrollbar
     }
 
-    /// Current scrollbar track rect from the most recent layout/render.
     #[inline]
     pub const fn scrollbar_track_rect(&self) -> Rect {
         self.scrollbar_track_rect
     }
 
-    /// Current clickable `"+N lines"` pill rect (empty when `scroll_offset == 0`).
     #[inline]
     pub const fn pill_rect(&self) -> Rect {
         self.pill_rect
     }
 
-    /// Current terminal pane rect.
     #[inline]
     pub const fn pane_rect(&self) -> Rect {
         self.pane_rect
     }
 
-    /// Whether a non-empty text selection is active.
     pub fn has_selection(&self) -> bool {
         matches!((self.sel_anchor, self.sel_cursor), (Some(a), Some(b)) if a != b)
     }
 
-    /// Extract currently selected text across wrapped visual rows, joining rows with `'\n'`.
     pub fn selected_text(&self) -> Option<String> {
         let (Some(a), Some(b)) = (self.sel_anchor, self.sel_cursor) else {
             return None;
@@ -489,14 +409,12 @@ impl TerminalState {
         if out.is_empty() { None } else { Some(out) }
     }
 
-    /// Clear any active mouse text selection.
     pub fn clear_selection(&mut self) {
         self.sel_anchor = None;
         self.sel_cursor = None;
         self.selecting = false;
     }
 
-    /// Paste UTF-8 text received from `surface.clipboard_get()` at the input cursor.
     pub fn paste_text(&mut self, text: &str) -> bool {
         if let Some(query) = &mut self.search {
             query.extend(text.chars().filter(|c| !c.is_control()).take(128usize.saturating_sub(query.chars().count())));
@@ -527,7 +445,6 @@ impl TerminalState {
         inserted
     }
 
-    /// Desired compositor cursor shape for the current hover/drag state.
     pub fn desired_cursor(&self) -> Cursor {
         if self.scrollbar.dragging {
             return Cursor::Grabbing;
@@ -547,8 +464,6 @@ impl TerminalState {
         Cursor::Default
     }
 
-    /// Recompute pane, scrollbar track, and header button rects immediately after resize
-    /// so hits are NEVER stale even when `Configure` + pointer events arrive in the same batch.
     fn recompute_layout_rects(&mut self) {
         let w = self.width;
         let h = self.height;
@@ -556,7 +471,6 @@ impl TerminalState {
         let header_rect = Rect::new(0, 0, w, header_h);
         self.pane_rect = Rect::new(0, header_h as i32, w, h.saturating_sub(header_h));
 
-        // Exact header button geometry matching `glass::header` (single-row 36 px)
         let ctrl_size: u32 = 24;
         let ctrl_gap: i32 = 4;
         let ctrl_y = header_h.min(35) as i32 / 2 - ctrl_size as i32 / 2;
@@ -582,8 +496,6 @@ impl TerminalState {
         }
     }
 
-    /// Resize the terminal to `(width, height)` logical pixels, reflowing wrapped rows,
-    /// updating layout rects immediately, and resizing `console_grid::Grid`.
     pub fn resize_pixels(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
@@ -600,14 +512,12 @@ impl TerminalState {
         self.sync_grid();
     }
 
-    /// Append sanitized text to scrollback, splitting on `\n` and enforcing [`MAX_SCROLLBACK_LINES`].
     pub fn push_line(&mut self, raw: &str, kind: LineKind) {
         for line in sanitize_text(raw) {
             self.push_raw_entry(String::new(), line, kind);
         }
     }
 
-    /// Append a line with a cyan prompt prefix and sanitized body text.
     fn push_prompt_line(&mut self, prefix: String, body: &str, kind: LineKind) {
         let clean_body = sanitize_inline(body);
         self.push_raw_entry(prefix, clean_body, kind);
@@ -621,7 +531,6 @@ impl TerminalState {
         }
     }
 
-    /// Clear all scrollback lines and reset scroll offset to 0.
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
         self.scroll_offset = 0;
@@ -629,9 +538,6 @@ impl TerminalState {
         self.sync_grid();
     }
 
-    /// What `silica.ui.A11y::perform` of `action` on `node` asks for. Window
-    /// controls are the nodes whose IDs the header recorded in `hits.a11y`;
-    /// node names are never consulted.
     pub fn perform_a11y(&mut self, node: u32, action: A11yAction, hits: &WindowHeaderHits) -> Result<TerminalAction, A11yError> {
         match action {
             A11yAction::Focus => Ok(TerminalAction::Redraw),
@@ -648,7 +554,6 @@ impl TerminalState {
         }
     }
 
-    /// Scroll upward into history by `lines` visual rows. Returns `true` if offset changed.
     pub fn scroll_up(&mut self, lines: usize) -> bool {
         if lines == 0 {
             return false;
@@ -664,7 +569,6 @@ impl TerminalState {
         }
     }
 
-    /// Scroll downward toward the live prompt by `lines` visual rows. Returns `true` if offset changed.
     pub fn scroll_down(&mut self, lines: usize) -> bool {
         if lines == 0 || self.scroll_offset == 0 {
             return false;
@@ -679,7 +583,6 @@ impl TerminalState {
         }
     }
 
-    /// Jump smoothly to the oldest scrollback row.
     pub fn scroll_to_top(&mut self) -> bool {
         let max_off = self.max_scroll_offset();
         if self.scroll_offset != max_off {
@@ -691,7 +594,6 @@ impl TerminalState {
         }
     }
 
-    /// Jump smoothly to the live prompt at the bottom (`scroll_offset = 0`).
     pub fn scroll_to_bottom(&mut self) -> bool {
         if self.scroll_offset != 0 {
             self.scroll_offset = 0;
@@ -702,7 +604,6 @@ impl TerminalState {
         }
     }
 
-    /// Handle pointer scroll wheel deltas (`dy > 0` scrolls up into history, `dy < 0` down).
     pub fn handle_wheel(&mut self, dy: i32) -> TerminalAction {
         if dy == 0 {
             return TerminalAction::None;
@@ -779,9 +680,7 @@ impl TerminalState {
         Some((abs_row, char_col))
     }
 
-    /// Handle a pointer button event against the latest [`WindowHeaderHits`].
     pub fn handle_pointer_button(&mut self, button: u16, pressed: bool, x: i32, y: i32, hits: &WindowHeaderHits) -> TerminalAction {
-        // Right-click opens context menu inside terminal pane
         if button == 2 && pressed {
             if self.pane_rect.contains(x, y) {
                 self.context_menu.open_at(x, y);
@@ -798,7 +697,6 @@ impl TerminalState {
         }
 
         if pressed {
-            // 1. Open context menu intercepts left click
             if self.context_menu.open {
                 let items = self.build_context_menu_items();
                 return match self.context_menu.pointer_down(x, y, &self.context_menu_layout, &items) {
@@ -808,19 +706,16 @@ impl TerminalState {
                 };
             }
 
-            // 2. Header buttons (arm press-capture)
             if let Some(btn) = self.header_btn_at(x, y, hits) {
                 self.pressed_header_btn = Some(btn);
                 self.hovered_header_btn = Some(btn);
                 return TerminalAction::Redraw;
             }
 
-            // 3. Clickable "+N lines" pill
             if self.scroll_offset > 0 && self.pill_btn.pointer_down(x, y, self.pill_rect) {
                 return TerminalAction::Redraw;
             }
 
-            // 4. Draggable vertical scrollbar
             if self.scrollbar.is_visible() && self.scrollbar_track_rect.contains(x, y) {
                 if let ScrollbarEvent::Scrolled(sb_off) = self.scrollbar.pointer_down(x, y, self.scrollbar_track_rect) {
                     self.scroll_offset = self.scrollbar.max_offset().saturating_sub(sb_off) as usize;
@@ -829,7 +724,6 @@ impl TerminalState {
                 return TerminalAction::Redraw;
             }
 
-            // 5. Start text selection inside terminal pane
             if self.pane_rect.contains(x, y)
                 && let Some(pos) = self.cell_pos_at(x, y)
             {
@@ -841,7 +735,6 @@ impl TerminalState {
             }
             TerminalAction::None
         } else {
-            // Left button release
             if self.scrollbar.dragging {
                 self.scrollbar.pointer_up(x, y, self.scrollbar_track_rect);
                 return TerminalAction::Redraw;
@@ -952,7 +845,6 @@ impl TerminalState {
         if dirty { TerminalAction::Redraw } else { TerminalAction::None }
     }
 
-    /// Handle a decoded [`UiEvent`] (keyboard, pointer wheel, pointer move/button/leave).
     pub fn handle_ui_event(&mut self, ev: UiEvent, hits: &WindowHeaderHits, provider: &mut impl TelemetryProvider) -> TerminalAction {
         let eff_hits = if hits.header.is_empty() { self.header_hits.clone() } else { hits.clone() };
         match ev {
@@ -1005,7 +897,6 @@ impl TerminalState {
         }
     }
 
-    /// Process a single key press event.
     pub fn handle_key(&mut self, usage: u16, mods: u8, ch: u32, provider: &mut impl TelemetryProvider) -> TerminalAction {
         if self.context_menu.open {
             let items = self.build_context_menu_items();
@@ -1049,7 +940,6 @@ impl TerminalState {
             return TerminalAction::Redraw;
         }
 
-        // Ctrl+Shift+C (copy selection WITHOUT cancelling command line!) & Ctrl+Shift+V (paste)
         if ctrl && shift && !alt_or_super {
             match usage {
                 hid::KEY_C => {
@@ -1065,7 +955,6 @@ impl TerminalState {
             }
         }
 
-        // Ctrl shortcuts (without Shift)
         if ctrl && !alt_or_super {
             match usage {
                 hid::KEY_L => {
@@ -1159,7 +1048,6 @@ impl TerminalState {
             return TerminalAction::None;
         }
 
-        // Scrollback paging (`Shift+PgUp` / `Shift+PgDn` / `PgUp` / `PgDn`, `Shift+Home` / `Shift+End`)
         if usage == hid::KEY_PAGE_UP {
             let page = ((self.rows as usize) / 2).max(1);
             return if self.scroll_up(page) { TerminalAction::Redraw } else { TerminalAction::None };
@@ -1175,7 +1063,6 @@ impl TerminalState {
             return if self.scroll_to_bottom() { TerminalAction::Redraw } else { TerminalAction::None };
         }
 
-        // Enter / Keypad Enter: submit command
         if usage == hid::KEY_ENTER || usage == hid::KEY_KP_ENTER || ch == b'\r' as u32 || ch == b'\n' as u32 {
             let line = self.input_text();
             self.input.clear();
@@ -1187,7 +1074,6 @@ impl TerminalState {
             return self.execute_line(&line, provider);
         }
 
-        // Backspace
         if usage == hid::KEY_BACKSPACE || ch == 0x08 || ch == 0x7F {
             if self.cursor > 0 {
                 self.cursor -= 1;
@@ -1199,7 +1085,6 @@ impl TerminalState {
             return TerminalAction::None;
         }
 
-        // Delete
         if usage == hid::KEY_DELETE {
             if self.cursor < self.input.len() {
                 self.input.remove(self.cursor);
@@ -1210,7 +1095,6 @@ impl TerminalState {
             return TerminalAction::None;
         }
 
-        // Horizontal cursor navigation
         if usage == hid::KEY_LEFT {
             if self.cursor > 0 {
                 self.cursor -= 1;
@@ -1245,7 +1129,6 @@ impl TerminalState {
             return TerminalAction::None;
         }
 
-        // Command history navigation (`Up` / `Down`)
         if usage == hid::KEY_UP {
             return if self.history_prev() { TerminalAction::Redraw } else { TerminalAction::None };
         }
@@ -1253,7 +1136,6 @@ impl TerminalState {
             return if self.history_next() { TerminalAction::Redraw } else { TerminalAction::None };
         }
 
-        // Printable text insertion
         let scalar = if ch >= 0x20 && ch != 0x7F { char::from_u32(ch) } else { hid_usage_to_ascii(usage, shift) };
         if let Some(c) = scalar
             && !c.is_control()
@@ -1309,8 +1191,6 @@ impl TerminalState {
         true
     }
 
-    /// Execute one submitted command line (echoing it with the prompt, updating history,
-    /// and querying live telemetry via `provider`).
     pub fn execute_line(&mut self, raw_line: &str, provider: &mut impl TelemetryProvider) -> TerminalAction {
         let clean = sanitize_inline(raw_line);
         let prefix = self.prompt();
@@ -1322,7 +1202,6 @@ impl TerminalState {
             return TerminalAction::Redraw;
         }
 
-        // Record in bounded command history (skip consecutive duplicates).
         if self.history.last().map(String::as_str) != Some(trimmed) {
             if self.history.len() >= MAX_HISTORY_ENTRIES {
                 self.history.remove(0);
@@ -1529,7 +1408,6 @@ impl TerminalState {
         }
     }
 
-    /// Project all scrollback lines plus the live prompt/input into wrapped visual rows.
     fn build_visual_rows(&self) -> (Vec<VisualRow>, usize, usize) {
         let cols = (self.cols as usize).max(1);
         let mut out = Vec::new();
@@ -1542,7 +1420,6 @@ impl TerminalState {
             push_wrapped_chars(&mut out, &combined, cols, entry.kind, prefix_chars);
         }
 
-        // Active prompt + input line
         let prompt = self.prompt();
         let prompt_chars = prompt.chars().count();
         let mut active_chars = Vec::with_capacity(prompt_chars + self.input.len());
@@ -1563,14 +1440,11 @@ impl TerminalState {
         (out, cursor_abs_row, cursor_col)
     }
 
-    /// O(1) maximum scroll offset computed directly from cached `visual_rows.len()`.
     #[inline]
     pub fn max_scroll_offset(&self) -> usize {
         self.cached_visual_rows.len().saturating_sub(self.rows as usize)
     }
 
-    /// Synchronize the currently visible viewport slice into `self.grid: console_grid::Grid`
-    /// and update `cached_visual_rows` and `self.scrollbar` metrics.
     fn sync_grid(&mut self) {
         let (all_rows, cursor_abs_row, cursor_col) = self.build_visual_rows();
         let vis_rows = (self.rows as usize).max(1);
@@ -1593,7 +1467,6 @@ impl TerminalState {
         }
         self.grid = fresh;
 
-        // Sync ScrollbarState (offset 0 = top/oldest, offset max = bottom/live prompt)
         self.scrollbar.set_metrics(all_rows.len() as u32, vis_rows as u32);
         self.scrollbar.set_offset(max_off.saturating_sub(self.scroll_offset) as u32);
 
@@ -1608,7 +1481,6 @@ impl TerminalState {
         }
     }
 
-    /// Concise accessible value summary for the `Role::Terminal` node (prompt + last output line).
     fn a11y_terminal_summary(&self) -> String {
         let mut out = String::new();
         if let Some(last) = self.scrollback.last() {
@@ -1624,9 +1496,6 @@ impl TerminalState {
         out
     }
 
-    /// Render the complete Terminal window (single-row frosted-glass header v2, high-contrast
-    /// ink pane, text selection, crisp block cursor, draggable `ScrollbarState`, clickable
-    /// `"+N lines"` pill, and context menu) into `canvas`, populating `a11y` and returning header hits.
     pub fn render(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -1698,12 +1567,10 @@ impl TerminalState {
         }
         self.header_hits = hits.clone();
 
-        // 3. Use opaque paper for predictable output contrast in either appearance.
         if !pane_rect.is_empty() {
             let mut pane_clip = canvas.with_clip(pane_rect);
             pane_clip.fill_rect(pane_rect, paper);
 
-            // Compute scrollbar & pill rects upfront so text reserves bottom margin cleanly when scrolled up!
             let max_off = self.max_scroll_offset();
             let sb_track = if max_off > 0 && pane_rect.h > 32 && pane_rect.w > 48 {
                 Rect::new(pane_rect.right() - 12, pane_rect.y + 10, 8, pane_rect.h.saturating_sub(20))
@@ -1726,7 +1593,6 @@ impl TerminalState {
                 self.pill_rect = pill_r;
             }
 
-            // Reserve clean bottom margin above pill so scrolled text NEVER overlaps the "+N lines" pill.
             let text_bottom_limit = if !pill_r.is_empty() { pill_r.y - 4 } else { pane_rect.bottom() - 4 };
 
             let cols = self.grid.size().0 as usize;
@@ -1734,7 +1600,6 @@ impl TerminalState {
             let text_x = PANE_PAD_X;
             let base_y = pane_rect.y + PANE_PAD_Y;
 
-            // Ordered selection bounds in absolute visual row coordinates
             let sel_ordered = match (self.sel_anchor, self.sel_cursor) {
                 (Some(a), Some(b)) if a != b => Some(if a <= b { (a, b) } else { (b, a) }),
                 _ => None,
@@ -1760,7 +1625,6 @@ impl TerminalState {
                 let row_slice = &cells[cell_start..cell_start + cols];
                 let trimmed_len = row_slice.iter().rposition(|&c| c != ' ').map_or(0, |p| p + 1);
 
-                // Selection highlight for this visual row (behind text)
                 let abs_row = self.viewport_start_row + row_idx;
                 if let Some(((r0, c0), (r1, c1))) = sel_ordered
                     && abs_row >= r0
@@ -1790,7 +1654,6 @@ impl TerminalState {
                 }
 
                 if prefix_chars > 0 {
-                    // A quiet margin mark distinguishes prompts without moving text cells.
                     fill_rounded_rect(&mut pane_clip, Rect::new(7, row_y + 4, 3, 12), 1.5, th.accent_primary);
                     let split = prefix_chars.min(trimmed_len);
                     let prefix_str: String = row_slice[..split].iter().collect();
@@ -1835,7 +1698,6 @@ impl TerminalState {
                 }
             }
 
-            // 4. Clean block cursor (guaranteed inside right scrollbar gutter — zero right-edge clipping!).
             if let Some(cur_row) = self.cursor_visual_row {
                 let cy = base_y + (cur_row as i32) * (LINE_HEIGHT_PX as i32);
                 if cy + (LINE_HEIGHT_PX as i32) <= text_bottom_limit {
@@ -1867,7 +1729,6 @@ impl TerminalState {
                 }
             }
 
-            // 5. Real draggable `ScrollbarState` & clickable `"+N lines"` scrollback pill.
             if !sb_track.is_empty() {
                 draw_scrollbar(&mut pane_clip, sb_track, &self.scrollbar, th);
             }
@@ -1898,15 +1759,12 @@ impl TerminalState {
             }
         }
 
-        // 6. Right-click context menu overlay (on top of everything when open).
         if self.context_menu.open {
             let items = self.build_context_menu_items();
             self.context_menu_layout = self.context_menu.layout(&items, bounds);
             draw_context_menu(canvas, atlas, &self.context_menu_layout, &items, &self.context_menu, th);
         }
 
-        // 7. Populate complete `A11yTree` (Window -> Header controls + Terminal pane)
-        //    with zero sibling overlap and strict viewport containment.
         let win_id = a11y.push(
             A11yNode::new(0, Role::Window, "Terminal", if focused { "Focused" } else { "Inactive" }, bounds)
                 .with_state(if focused { STATE_FOCUSED } else { 0 })
@@ -1926,8 +1784,6 @@ impl TerminalState {
 }
 
 fn compute_grid_dims(width: u32, height: u32, cell_w: u32) -> (u32, u32) {
-    // Reserve PANE_PAD_X on the left plus SCROLLBAR_GUTTER_W + right breathing margin so
-    // the rightmost column and block cursor never clip against the scrollbar.
     let inner_w = width.saturating_sub((PANE_PAD_X as u32) + SCROLLBAR_GUTTER_W + 10);
     let inner_h = height.saturating_sub(HEADER_HEIGHT + (PANE_PAD_Y as u32) * 2);
     let cols = (inner_w / cell_w.max(1)).clamp(8, 240);
@@ -2097,7 +1953,6 @@ mod tests {
     #[test]
     fn window_controls_are_found_by_id_in_the_rendered_tree() {
         let mut term = TerminalState::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
-        // Output a program controls, named like a window control.
         term.push_line("Close Window", LineKind::Normal);
         term.sync_grid();
         let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
@@ -2108,14 +1963,12 @@ mod tests {
             term.render(&mut c, &mut atlas, ThemeKind::DarkPrism, true, &mut a11y)
         };
 
-        // Every control ID names the button it stands for in the tree the compositor reads.
         for (id, name) in [(hits.a11y.minimize, "Minimize Window"), (hits.a11y.split, "Tile Window"), (hits.a11y.close, "Close Window")] {
             assert_eq!(a11y.find(id).map(|n| n.name.as_str()), Some(name));
         }
         assert_eq!(term.perform_a11y(hits.a11y.close, A11yAction::Activate, &hits), Ok(TerminalAction::RequestClose));
         assert_eq!(term.perform_a11y(hits.a11y.minimize, A11yAction::Activate, &hits), Ok(TerminalAction::RequestMinimize));
 
-        // No other node in the tree is a window control.
         let controls = [hits.a11y.minimize, hits.a11y.split, hits.a11y.expand, hits.a11y.close];
         for node in a11y.nodes().iter().filter(|n| !controls.contains(&n.id)) {
             assert_eq!(term.perform_a11y(node.id, A11yAction::Activate, &hits), Err(A11yError::UnsupportedAction), "{}", node.name);
@@ -2145,7 +1998,6 @@ mod tests {
         let thumb = term.scrollbar().thumb_rect(track);
         assert!(!thumb.is_empty());
 
-        // Grab thumb near bottom and drag upward -> scroll_offset increases!
         assert_eq!(
             term.handle_ui_event(
                 UiEvent::PointerButton { button: 1, pressed: true, x: thumb.x + 3, y: thumb.y + 4, mods: 0 },
@@ -2166,7 +2018,6 @@ mod tests {
             &mut prov,
         );
 
-        // Render so "+N lines" pill rect is populated, then click it -> jumps to bottom (scroll_offset == 0)!
         let hits = {
             let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
             term.render(&mut c, &mut atlas, ThemeKind::DarkPrism, true, &mut a11y)
@@ -2185,8 +2036,6 @@ mod tests {
         );
         assert_eq!(term.scroll_offset(), 0, "clicking '+N lines' pill must jump back to bottom");
 
-        // Type an active command, select text on row 0 via click+drag, and press Ctrl+Shift+C:
-        // MUST emit Copy(...) WITHOUT cancelling the active command line!
         type_str(&mut term, "keep-me", &mut prov);
         let hits = {
             let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
@@ -2210,7 +2059,6 @@ mod tests {
         }
         assert_eq!(term.input_text(), "keep-me", "Ctrl+Shift+C must NEVER cancel the command line");
 
-        // Ctrl+Shift+V requests paste, and paste_text inserts cleanly
         assert_eq!(term.handle_key(hid::KEY_V, MOD_CTRL | MOD_SHIFT, 0, &mut prov), TerminalAction::RequestPaste);
         assert!(term.paste_text(" --flag"));
         assert_eq!(term.input_text(), "keep-me --flag");
@@ -2243,7 +2091,6 @@ mod tests {
         let mut prov = MockTelemetry::healthy();
         let mut term = TerminalState::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
 
-        // Type "ehco hi", edit with Left/Backspace/Right/Home/End into "echo hi"
         type_str(&mut term, "ehco hi", &mut prov);
         assert_eq!(term.input_text(), "ehco hi");
         assert_eq!(term.handle_key(hid::KEY_HOME, 0, 0, &mut prov), TerminalAction::Redraw);
@@ -2257,7 +2104,6 @@ mod tests {
         assert_eq!(term.cursor_index(), 7);
         assert_eq!(term.handle_key(hid::KEY_ENTER, 0, 0, &mut prov), TerminalAction::Redraw);
 
-        // Ctrl+W deletes word, Ctrl+K kills to end, Ctrl+D deletes forward or exits on empty
         type_str(&mut term, "alpha beta gamma", &mut prov);
         assert_eq!(term.handle_key(hid::KEY_W, MOD_CTRL, 0, &mut prov), TerminalAction::Redraw);
         assert_eq!(term.input_text(), "alpha beta ");
@@ -2271,11 +2117,9 @@ mod tests {
         assert_eq!(term.input_text(), "");
         assert_eq!(term.handle_key(hid::KEY_D, MOD_CTRL, 0, &mut prov), TerminalAction::RequestClose);
 
-        // Second command & keypad digit support
         type_str(&mut term, "uname", &mut prov);
         assert_eq!(term.handle_key(hid::KEY_KP_ENTER, 0, 0, &mut prov), TerminalAction::Redraw);
 
-        // Draft preservation + Up/Down history browsing
         type_str(&mut term, "draft", &mut prov);
         assert_eq!(term.handle_key(hid::KEY_UP, 0, 0, &mut prov), TerminalAction::Redraw);
         assert_eq!(term.input_text(), "uname");
@@ -2286,12 +2130,10 @@ mod tests {
         assert_eq!(term.handle_key(hid::KEY_DOWN, 0, 0, &mut prov), TerminalAction::Redraw);
         assert_eq!(term.input_text(), "draft");
 
-        // Ctrl+C cancels draft
         assert_eq!(term.handle_key(hid::KEY_C, MOD_CTRL, 0, &mut prov), TerminalAction::Redraw);
         assert_eq!(term.input_text(), "");
         assert!(all_scrollback_text(&term).contains("draft^C"));
 
-        // Fill scrollback past viewport height & test Shift+Home/End/PgUp/PgDn + mouse wheel
         for i in 0..40 {
             term.push_line(&format!("line-{i:02}"), LineKind::Normal);
         }
@@ -2309,12 +2151,10 @@ mod tests {
         assert_eq!(term.handle_key(hid::KEY_PAGE_DOWN, MOD_SHIFT, 0, &mut prov), TerminalAction::Redraw);
         assert!(term.scroll_offset() < after_pgup + 3);
 
-        // Ctrl+L clears scrollback and resets scroll_offset
         assert_eq!(term.handle_key(hid::KEY_L, MOD_CTRL, 0, &mut prov), TerminalAction::Redraw);
         assert!(term.scrollback().is_empty());
         assert_eq!(term.scroll_offset(), 0);
 
-        // Bounded scrollback invariant (<= MAX_SCROLLBACK_LINES)
         for i in 0..(MAX_SCROLLBACK_LINES + 50) {
             term.push_line(&format!("row-{i}"), LineKind::Normal);
         }
@@ -2394,7 +2234,6 @@ mod tests {
             assert_ne!(h_a, 0);
             hashes[idx] = h_a;
 
-            // Header hit targets valid & press-release-inside responsive
             assert!(!hits.minimize.is_empty() && !hits.split.is_empty() && !hits.expand.is_empty() && !hits.close.is_empty());
             assert_eq!(term.handle_pointer_button(1, true, hits.minimize.x + 2, hits.minimize.y + 2, &hits), TerminalAction::Redraw);
             assert_eq!(
@@ -2476,7 +2315,6 @@ mod tests {
         }
         assert_ne!(teal, amber, "Terminal must repaint with the live system accent color");
 
-        // Opening a second tab inherits the live accent color.
         let mut prov = MockTelemetry::healthy();
         let _ = win.handle_ui_event(
             UiEvent::Key { usage: 0x17, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 },

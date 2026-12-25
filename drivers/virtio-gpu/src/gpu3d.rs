@@ -1,44 +1,20 @@
-//! Virtio 1.2 §5.7 3D, Venus, Blob, EDID, and hardware fence wire codecs plus
-//! the pure `#![no_std]` per-client isolation, budget, SHM, and O(1) revocation
-//! state machine for `silica.gpu.{Device,Context,Buffer,Fence}`.
-//!
-//! Pure safe Rust (`#![forbid(unsafe_code)]`); zero raw transmutes or MMIO.
-
 extern crate alloc;
 
 use crate::{CTRL_HDR_LEN, CtrlHdr, GpuRect, MEM_ENTRY_LEN, MemEntry, ProtoError};
 use alloc::vec::Vec;
 
-// ---------------------------------------------------------------------------
-// Virtio 1.2 §5.7 Feature Bits & Config Offsets
-// ---------------------------------------------------------------------------
-
-/// Virtio-GPU 3D / VirGL feature (`VIRTIO_GPU_F_VIRGL`, bit 0).
 pub const F_VIRGL: u64 = 1 << 0;
-/// Virtio-GPU EDID feature (`VIRTIO_GPU_F_EDID`, bit 1).
 pub const F_EDID: u64 = 1 << 1;
-/// Virtio-GPU resource UUID feature (`VIRTIO_GPU_F_RESOURCE_UUID`, bit 2).
 pub const F_RESOURCE_UUID: u64 = 1 << 2;
-/// Virtio-GPU blob resources (`VIRTIO_GPU_F_RESOURCE_BLOB`, bit 3).
 pub const F_RESOURCE_BLOB: u64 = 1 << 3;
-/// Virtio-GPU `context_init` capset selection (`VIRTIO_GPU_F_CONTEXT_INIT`, bit 4).
 pub const F_CONTEXT_INIT: u64 = 1 << 4;
-/// Virtio-GPU explicit blob alignment (`VIRTIO_GPU_F_BLOB_ALIGNMENT`, bit 5).
 pub const F_BLOB_ALIGNMENT: u64 = 1 << 5;
 
-/// Optional 3D/Venus/EDID/Blob feature mask passed as `wanted` to `Transport::negotiate`.
 pub const WANTED_3D_FEATURES: u64 = F_VIRGL | F_EDID | F_RESOURCE_UUID | F_RESOURCE_BLOB | F_CONTEXT_INIT | F_BLOB_ALIGNMENT;
 
-/// Device config offset: `blob_alignment` (u32, valid when `F_BLOB_ALIGNMENT` is negotiated).
 pub const CFG_BLOB_ALIGNMENT: usize = 0x10;
-/// Virtio PCI capability kind for shared memory regions (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`).
 pub const VIRTIO_PCI_CAP_SHM: u8 = 8;
-/// Virtio-GPU shared memory region ID for host-visible blobs (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`).
 pub const SHM_ID_HOST_VISIBLE: u8 = 1;
-
-// ---------------------------------------------------------------------------
-// Virtio 1.2 §5.7 3D / Venus / Blob / EDID Opcodes & Constants
-// ---------------------------------------------------------------------------
 
 pub const CMD_GET_CAPSET_INFO: u32 = 0x0108;
 pub const CMD_GET_CAPSET: u32 = 0x0109;
@@ -90,48 +66,33 @@ pub const MAP_CACHE_CACHED: u32 = 0x01;
 pub const MAP_CACHE_UNCACHED: u32 = 0x02;
 pub const MAP_CACHE_WC: u32 = 0x03;
 
-// Wire struct lengths
-pub const GET_CAPSET_INFO_LEN: usize = CTRL_HDR_LEN + 8; // 32
-pub const RESP_CAPSET_INFO_LEN: usize = CTRL_HDR_LEN + 16; // 40
-pub const GET_CAPSET_LEN: usize = CTRL_HDR_LEN + 8; // 32
-pub const GET_EDID_LEN: usize = CTRL_HDR_LEN + 8; // 32
-pub const RESP_EDID_LEN: usize = CTRL_HDR_LEN + 8 + 1024; // 1056
-pub const CTX_CREATE_LEN: usize = CTRL_HDR_LEN + 8 + 64; // 96
-pub const CTX_DESTROY_LEN: usize = CTRL_HDR_LEN; // 24
-pub const CTX_RESOURCE_LEN: usize = CTRL_HDR_LEN + 8; // 32
-pub const RESOURCE_CREATE_3D_LEN: usize = CTRL_HDR_LEN + 48; // 72
-pub const TRANSFER_HOST_3D_LEN: usize = CTRL_HDR_LEN + 24 + 24; // 72
-pub const CMD_SUBMIT_3D_HDR_LEN: usize = CTRL_HDR_LEN + 8; // 32
-pub const RESOURCE_CREATE_BLOB_HDR_LEN: usize = CTRL_HDR_LEN + 32; // 56
-pub const RESOURCE_MAP_BLOB_LEN: usize = CTRL_HDR_LEN + 16; // 40
-pub const RESP_MAP_INFO_LEN: usize = CTRL_HDR_LEN + 8; // 32
-pub const RESOURCE_UNMAP_BLOB_LEN: usize = CTRL_HDR_LEN + 8; // 32
-pub const SET_SCANOUT_BLOB_LEN: usize = CTRL_HDR_LEN + 16 + 24 + 32; // 96
+pub const GET_CAPSET_INFO_LEN: usize = CTRL_HDR_LEN + 8;
+pub const RESP_CAPSET_INFO_LEN: usize = CTRL_HDR_LEN + 16;
+pub const GET_CAPSET_LEN: usize = CTRL_HDR_LEN + 8;
+pub const GET_EDID_LEN: usize = CTRL_HDR_LEN + 8;
+pub const RESP_EDID_LEN: usize = CTRL_HDR_LEN + 8 + 1024;
+pub const CTX_CREATE_LEN: usize = CTRL_HDR_LEN + 8 + 64;
+pub const CTX_DESTROY_LEN: usize = CTRL_HDR_LEN;
+pub const CTX_RESOURCE_LEN: usize = CTRL_HDR_LEN + 8;
+pub const RESOURCE_CREATE_3D_LEN: usize = CTRL_HDR_LEN + 48;
+pub const TRANSFER_HOST_3D_LEN: usize = CTRL_HDR_LEN + 24 + 24;
+pub const CMD_SUBMIT_3D_HDR_LEN: usize = CTRL_HDR_LEN + 8;
+pub const RESOURCE_CREATE_BLOB_HDR_LEN: usize = CTRL_HDR_LEN + 32;
+pub const RESOURCE_MAP_BLOB_LEN: usize = CTRL_HDR_LEN + 16;
+pub const RESP_MAP_INFO_LEN: usize = CTRL_HDR_LEN + 8;
+pub const RESOURCE_UNMAP_BLOB_LEN: usize = CTRL_HDR_LEN + 8;
+pub const SET_SCANOUT_BLOB_LEN: usize = CTRL_HDR_LEN + 16 + 24 + 32;
 
-/// Hard per-command-buffer byte ceiling for `SUBMIT_3D` (256 KiB; prevents hostile DoS).
 pub const MAX_SUBMIT_3D_BYTES: u32 = 256 * 1024;
-/// Maximum capset descriptor payload size accepted from the device (2 KiB).
 pub const MAX_CAPSET_BYTES: usize = 2048;
-/// Maximum capsets queried from `num_capsets`.
 pub const MAX_CAPSETS: u32 = 16;
-/// Maximum contexts allowed per delegated client.
 pub const MAX_CONTEXTS_PER_CLIENT: u32 = 16;
-/// Maximum total live contexts across all clients.
 pub const MAX_TOTAL_CONTEXTS: usize = 64;
-/// Maximum total live 3D/blob resources across all clients.
 pub const MAX_TOTAL_RESOURCES: usize = 1024;
-/// Maximum fences one client has at a time, until it destroys them.
 pub const MAX_FENCES_PER_CLIENT: usize = 64;
-/// Maximum fence rings per context (Venus uses multiple timeline rings).
 pub const MAX_FENCE_RINGS: usize = 64;
-/// Default max single GPU buffer allocation (256 MiB).
 pub const MAX_SINGLE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
-/// Base resource ID for 3D/blob resources (disjoint from 2D scanout 1..16 & cursor 100..116).
 pub const RES_3D_BASE: u32 = 0x1000;
-
-// ---------------------------------------------------------------------------
-// Little-endian wire helpers
-// ---------------------------------------------------------------------------
 
 #[inline]
 fn put_u32(dst: &mut [u8], off: usize, v: u32) {
@@ -182,11 +143,6 @@ fn check_resp(hdr: &CtrlHdr, expected: u32) -> Result<(), ProtoError> {
     Err(ProtoError::UnexpectedResponse(hdr.kind))
 }
 
-// ---------------------------------------------------------------------------
-// Wire Encoders & Decoders (Virtio 1.2 §5.7)
-// ---------------------------------------------------------------------------
-
-/// Decoded `RESP_OK_CAPSET_INFO`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CapsetInfoDesc {
     pub capset_id: u32,
@@ -194,7 +150,6 @@ pub struct CapsetInfoDesc {
     pub max_size: u32,
 }
 
-/// 3D transfer box.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Box3d {
     pub x: u32,
@@ -205,7 +160,6 @@ pub struct Box3d {
     pub d: u32,
 }
 
-/// Parameters for `RESOURCE_CREATE_3D`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resource3dSpec {
     pub resource_id: u32,
@@ -221,7 +175,6 @@ pub struct Resource3dSpec {
     pub flags: u32,
 }
 
-/// Parameters for `RESOURCE_CREATE_BLOB`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlobCreateSpec {
     pub ctx_id: u32,
@@ -232,7 +185,6 @@ pub struct BlobCreateSpec {
     pub size: u64,
 }
 
-/// Parameters for `SET_SCANOUT_BLOB`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScanoutBlobSpec {
     pub rect: GpuRect,
@@ -301,7 +253,6 @@ pub fn decode_edid(src: &[u8]) -> Result<&[u8], ProtoError> {
     Ok(&src[CTRL_HDR_LEN + 8..CTRL_HDR_LEN + 8 + sz])
 }
 
-/// Extract preferred timing `(width, height, refresh_mhz)` from a standard 128-byte EDID 1.3/1.4 block.
 pub fn parse_edid_preferred_mode(edid: &[u8]) -> Option<(u32, u32, u32)> {
     if edid.len() < 128 {
         return None;
@@ -309,12 +260,10 @@ pub fn parse_edid_preferred_mode(edid: &[u8]) -> Option<(u32, u32, u32)> {
     if edid[0..8] != [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] {
         return None;
     }
-    // Checksum of first 128 bytes must sum to 0 mod 256.
     let sum = edid[..128].iter().fold(0u8, |acc, &x| acc.wrapping_add(x));
     if sum != 0 {
         return None;
     }
-    // First Detailed Timing Descriptor starts at offset 54.
     let dtd = &edid[54..72];
     let pixel_clock_10khz = u32::from(u16::from_le_bytes([dtd[0], dtd[1]]));
     if pixel_clock_10khz == 0 {
@@ -481,8 +430,6 @@ pub fn encode_transfer_3d(
     b
 }
 
-/// Encode the 32-byte header of `CMD_SUBMIT_3D`; the `payload_len` bytes of Venus/VirGL
-/// command stream immediately follow in the next virtqueue scatter-gather descriptor.
 pub fn encode_submit_3d_hdr(ctx_id: u32, payload_len: u32, fence_seq: Option<u64>, ring_idx: u8) -> [u8; CMD_SUBMIT_3D_HDR_LEN] {
     let mut b = [0u8; CMD_SUBMIT_3D_HDR_LEN];
     let (flags, fence_id, ridx) = match fence_seq {
@@ -498,15 +445,11 @@ pub fn encode_submit_3d_hdr(ctx_id: u32, payload_len: u32, fence_seq: Option<u64
     b
 }
 
-// ---------------------------------------------------------------------------
-// Host-Visible PCI SHM Range Allocator (first-fit, coalescing, page-aligned)
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug, Default)]
 pub struct ShmAllocator {
     total: u64,
     alignment: u64,
-    used: Vec<(u64, u64)>, // sorted non-overlapping (offset, len)
+    used: Vec<(u64, u64)>,
 }
 
 impl ShmAllocator {
@@ -523,8 +466,6 @@ impl ShmAllocator {
         if size == 0 || self.total == 0 {
             return None;
         }
-        // Naturally power-of-two sized & aligned so each allocation maps to an
-        // isolated Silica `ObjectType::Frame` carved from the PCI SHM BAR Untyped.
         let aligned = size.max(self.alignment).checked_next_power_of_two()?;
         if aligned > self.total {
             return None;
@@ -557,11 +498,6 @@ impl ShmAllocator {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-Client Isolation, Budget, & O(1) Revocation State Machine
-// ---------------------------------------------------------------------------
-
-/// Error returned by the pure 3D GPU policy/state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gpu3dError {
     Refused,
@@ -583,9 +519,7 @@ pub struct DelegationRecord {
 
 #[derive(Clone, Debug)]
 pub struct ContextRecord {
-    /// What capabilities to it name, and to nothing else ever.
     pub serial: u64,
-    /// What the device calls it, while it lives.
     pub ctx_id: u32,
     pub delegation_id: u32,
     pub capset_id: u32,
@@ -594,9 +528,7 @@ pub struct ContextRecord {
 
 #[derive(Clone, Debug)]
 pub struct ResourceRecord {
-    /// What capabilities to it name, and to nothing else ever.
     pub serial: u64,
-    /// What the device calls it, while it lives.
     pub res_id: u32,
     pub owner_delegation: u32,
     pub owner_ctx: u32,
@@ -614,7 +546,6 @@ pub struct ResourceRecord {
     pub attached_ctxs: Vec<u32>,
 }
 
-/// How far the submission of a fence is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FenceState {
     Pending,
@@ -624,8 +555,6 @@ pub enum FenceState {
 
 #[derive(Clone, Debug)]
 pub struct FenceRecord {
-    /// Its place among all fences of the device, and what capabilities to it
-    /// name.
     pub seq: u64,
     pub ctx_id: u32,
     pub delegation_id: u32,
@@ -633,25 +562,16 @@ pub struct FenceRecord {
     pub state: FenceState,
 }
 
-/// Hardware cleanup plan returned when a context or delegation is destroyed/revoked.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TeardownPlan {
-    /// Resources that must be unmapped (`RESOURCE_UNMAP_BLOB`).
     pub unmap_res_ids: Vec<u32>,
-    /// `(shm_offset, shm_len)` ranges whose isolated `BarPool` Frames must be revoked.
     pub unmap_shm_ranges: Vec<(u64, u64)>,
-    /// `(ctx_id, res_id)` pairs that must be detached (`CTX_DETACH_RESOURCE`).
     pub detach_pairs: Vec<(u32, u32)>,
-    /// Owned resources that must be unreffed (`RESOURCE_UNREF`).
     pub unref_res_ids: Vec<u32>,
-    /// Contexts that must be destroyed (`CTX_DESTROY`).
     pub destroy_ctx_ids: Vec<u32>,
-    /// Fences cancelled/destroyed.
     pub cancelled_fences: Vec<u64>,
 }
 
-/// Pure `#![no_std]` state machine enforcing capability isolation, memory budgets,
-/// fence progression, and clean per-client teardown on `CapRevoke`.
 pub struct Gpu3dState {
     pub supports_3d: bool,
     pub supports_blob: bool,
@@ -672,8 +592,6 @@ pub struct Gpu3dState {
     next_serial: u64,
 }
 
-/// A number for the device to call a new object by: the next from `next` on,
-/// `first` again after the last, that `live` does not have.
 fn device_id(next: &mut u32, first: u32, live: impl Fn(u32) -> bool) -> u32 {
     loop {
         let id = *next;
@@ -695,7 +613,6 @@ impl Gpu3dState {
         capsets: Vec<CapsetInfoDesc>,
     ) -> Self {
         let supports_venus = capsets.iter().any(|c| c.capset_id == CAPSET_VENUS);
-        // Delegation 0 is the root holder (e.g., trusted compositor or devmgr root open).
         let delegations = alloc::vec![DelegationRecord {
             id: 0,
             mem_budget_bytes: host_visible_bytes.max(512 * 1024 * 1024),
@@ -724,7 +641,6 @@ impl Gpu3dState {
     }
 
     pub fn create_delegation(&mut self, caller_delegation: u32, mem_budget_bytes: u64) -> Result<u32, Gpu3dError> {
-        // Only the root holder (delegation 0) may mint new delegated endpoints.
         if caller_delegation != 0 {
             return Err(Gpu3dError::Refused);
         }
@@ -756,13 +672,11 @@ impl Gpu3dState {
         serial
     }
 
-    /// The client and the context that a capability naming `serial` is to.
     pub fn context_of(&self, serial: u64) -> Result<(u32, u32), Gpu3dError> {
         let c = self.contexts.iter().find(|c| c.serial == serial).ok_or(Gpu3dError::Destroyed)?;
         Ok((c.delegation_id, c.ctx_id))
     }
 
-    /// The owner of and the resource that a capability naming `serial` is to.
     pub fn resource_of(&self, serial: u64) -> Result<(u32, u32), Gpu3dError> {
         let r = self.resources.iter().find(|r| r.serial == serial).ok_or(Gpu3dError::Destroyed)?;
         Ok((r.owner_delegation, r.res_id))
@@ -923,7 +837,6 @@ impl Gpu3dState {
         Ok(true)
     }
 
-    /// Undo an attachment the device refused.
     pub fn detach_resource_from_ctx(&mut self, ctx_id: u32, res_id: u32) {
         if let Some(r) = self.resources.iter_mut().find(|r| r.res_id == res_id) {
             r.attached_ctxs.retain(|&c| c != ctx_id);
@@ -984,7 +897,6 @@ impl Gpu3dState {
         Ok(())
     }
 
-    /// A fence for a submission on `ring_idx` of `ctx_id`: its sequence.
     pub fn alloc_fence(&mut self, delegation_id: u32, ctx_id: u32, ring_idx: u8) -> Result<u64, Gpu3dError> {
         let _ = self.check_context(delegation_id, ctx_id)?;
         if (ring_idx as usize) >= MAX_FENCE_RINGS {
@@ -999,10 +911,6 @@ impl Gpu3dState {
         Ok(seq)
     }
 
-    /// The device answered the submission of fence `seq`, which it refused
-    /// unless `ok`: that fence and any earlier ones on the same `(ctx_id,
-    /// ring_idx)` are complete. Returns them, so the driver can signal
-    /// client `Notification`s.
     pub fn complete_fence(&mut self, ctx_id: u32, ring_idx: u8, seq: u64, ok: bool) -> Vec<u64> {
         if let Some(ctx) = self.contexts.iter_mut().find(|c| c.ctx_id == ctx_id)
             && let Some(done) = ctx.completed_fences.get_mut(ring_idx as usize)
@@ -1019,8 +927,6 @@ impl Gpu3dState {
         complete
     }
 
-    /// The ring of fence `seq` and whether it is complete; `Hardware` if the
-    /// device refused what it was submitted with.
     pub fn fence_status(&self, seq: u64) -> Result<(u8, bool), Gpu3dError> {
         let f = self.fences.iter().find(|f| f.seq == seq).ok_or(Gpu3dError::Destroyed)?;
         match f.state {
@@ -1035,7 +941,6 @@ impl Gpu3dState {
         Ok(())
     }
 
-    /// Forget resource `i` and add what the device has to undo to `plan`.
     fn forget_resource(&mut self, i: usize, plan: &mut TeardownPlan) {
         let r = self.resources.swap_remove(i);
         if let Some((off, len)) = r.shm_range {
@@ -1068,8 +973,6 @@ impl Gpu3dState {
         Ok(plan)
     }
 
-    /// Forget context `ctx_id` and all it owns, and add what the device has
-    /// to undo to `plan`.
     fn forget_context(&mut self, ctx_id: u32, plan: &mut TeardownPlan) {
         let Some(i) = self.contexts.iter().position(|c| c.ctx_id == ctx_id) else { return };
         let owner = self.contexts.swap_remove(i).delegation_id;
@@ -1094,8 +997,6 @@ impl Gpu3dState {
         plan.destroy_ctx_ids.push(ctx_id);
     }
 
-    /// Revoke a delegated client upon kernel `CapNotice` (`SIG_GPU_GRANT_REVOKED`).
-    /// Never disturbs any other delegation (e.g. compositor or sibling apps).
     pub fn revoke_delegation(&mut self, delegation_id: u32) -> TeardownPlan {
         let mut plan = TeardownPlan::default();
         if delegation_id == 0 {
@@ -1116,10 +1017,6 @@ impl Gpu3dState {
         self.delegations.iter().find(|d| d.id == delegation_id).map_or(0, |d| d.ctx_count)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Unit & Hostile GPU Client Attack Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1181,23 +1078,18 @@ mod tests {
     #[test]
     fn attack_hostile_gpu_client_oom_isolation_and_live_cap_revoke() {
         let mut st = venus_state();
-        // Root (delegation 0 = compositor) creates a Venus context and a buffer.
         let comp_ctx = st.create_context(0, CAPSET_VENUS).unwrap();
         let comp_res = st.alloc_resource(0, comp_ctx, 4 * 1024 * 1024, 1, BLOB_MEM_HOST3D, BLOB_FLAG_MAPPABLE, 1280, 720, 5120, 1).unwrap();
         let (_comp_shm, _comp_len, _) = st.map_host_blob(0, comp_res).unwrap();
 
-        // Untrusted app gets an 8 MiB delegated GPU budget.
         let hostile_del = st.create_delegation(0, 8 * 1024 * 1024).unwrap();
-        // Attack 1: hostile client cannot re-delegate.
         assert_eq!(st.create_delegation(hostile_del, 4096), Err(Gpu3dError::Refused));
 
         let hostile_ctx = st.create_context(hostile_del, CAPSET_VENUS).unwrap();
-        // Attack 2: hostile client cannot access or destroy compositor's un-exported buffer or context.
         assert_eq!(st.check_resource_access(hostile_del, comp_res, true).err(), Some(Gpu3dError::Refused));
         assert_eq!(st.destroy_resource(hostile_del, comp_res).err(), Some(Gpu3dError::Refused));
         assert_eq!(st.destroy_context(hostile_del, comp_ctx).err(), Some(Gpu3dError::Refused));
 
-        // Attack 3: hostile client tries to blow its 8 MiB budget -> OOM before hardware touch.
         let h_res1 =
             st.alloc_resource(hostile_del, hostile_ctx, 6 * 1024 * 1024, 10, BLOB_MEM_HOST3D, BLOB_FLAG_MAPPABLE, 0, 0, 0, 0).unwrap();
         let (_h_shm, _h_len, _) = st.map_host_blob(hostile_del, h_res1).unwrap();
@@ -1206,17 +1098,14 @@ mod tests {
             Err(Gpu3dError::OutOfMemory)
         );
 
-        // Attack 4: hostile malformed SUBMIT_3D (zero len, oversized, unaligned, out-of-bounds).
         assert_eq!(st.validate_submit_3d(hostile_del, hostile_ctx, 0, 0, 4096, 0), Err(Gpu3dError::InvalidArg));
         assert_eq!(st.validate_submit_3d(hostile_del, hostile_ctx, 0, 3, 4096, 0), Err(Gpu3dError::InvalidArg));
         assert_eq!(st.validate_submit_3d(hostile_del, hostile_ctx, 0, MAX_SUBMIT_3D_BYTES + 4, 1 << 20, 0), Err(Gpu3dError::InvalidArg));
         assert_eq!(st.validate_submit_3d(hostile_del, hostile_ctx, 4092, 8, 4096, 0), Err(Gpu3dError::InvalidArg));
 
-        // Hostile client submits a valid command with a pending fence.
         let fence = st.alloc_fence(hostile_del, hostile_ctx, 0).unwrap();
         assert_eq!(st.fence_status(fence), Ok((0, false)));
 
-        // Attack 5: live CapRevoke under load tears down ONLY hostile_del and preserves compositor!
         let plan = st.revoke_delegation(hostile_del);
         assert_eq!(plan.unmap_res_ids, alloc::vec![h_res1]);
         assert_eq!(plan.unmap_shm_ranges.len(), 1);
@@ -1226,11 +1115,9 @@ mod tests {
         assert_eq!(st.mem_used(hostile_del), 0);
         assert_eq!(st.active_context_count(hostile_del), 0);
 
-        // Post-revocation calls from hostile client are refused immediately.
         assert_eq!(st.create_context(hostile_del, CAPSET_VENUS), Err(Gpu3dError::Refused));
         assert_eq!(st.fence_status(fence), Err(Gpu3dError::Destroyed));
 
-        // Compositor's context and buffer remain 100% healthy and untouched!
         assert!(st.check_context(0, comp_ctx).is_ok());
         assert!(st.check_resource_access(0, comp_res, false).is_ok());
         assert_eq!(st.mem_used(0), 4 * 1024 * 1024);
@@ -1272,7 +1159,6 @@ mod tests {
         let named = st.resource(first).unwrap().serial;
         let kept = blob(&mut st);
         st.destroy_resource(0, first).unwrap();
-        // The device's numbers come round; one in use is not given again.
         st.next_res_id = u32::MAX;
         assert_eq!([blob(&mut st), blob(&mut st), blob(&mut st)], [u32::MAX, first, kept + 1]);
         assert_eq!(st.resource_of(named), Err(Gpu3dError::Destroyed));
@@ -1285,17 +1171,13 @@ mod tests {
         let app_del = st.create_delegation(0, 16 * 1024 * 1024).unwrap();
         let app_ctx = st.create_context(app_del, CAPSET_VENUS).unwrap();
         let buf = st.alloc_resource(app_del, app_ctx, 1280 * 720 * 4, 7, BLOB_MEM_HOST3D_GUEST, BLOB_FLAG_SHAREABLE, 0, 0, 0, 0).unwrap();
-        // Before export, compositor cannot attach it.
         assert_eq!(st.attach_resource_to_ctx(0, comp_ctx, buf), Err(Gpu3dError::Refused));
-        // After export with valid geometry, compositor attaches it cleanly!
         st.export_resource(app_del, buf, 1280, 720, 1280 * 4, 1).unwrap();
         assert_eq!(st.attach_resource_to_ctx(0, comp_ctx, buf), Ok(true));
-        // Hardware fence completion advances completed_fences cleanly.
         let f1 = st.alloc_fence(app_del, app_ctx, 1).unwrap();
         let f2 = st.alloc_fence(app_del, app_ctx, 1).unwrap();
         assert_eq!(st.complete_fence(app_ctx, 1, f2, false), alloc::vec![f1, f2]);
         assert_eq!(st.fence_status(f1), Ok((1, true)));
-        // What the device refused is not said to be done.
         assert_eq!(st.fence_status(f2), Err(Gpu3dError::Hardware));
     }
 
@@ -1303,7 +1185,6 @@ mod tests {
     fn edid_preferred_mode_parses_1080p60() {
         let mut edid = [0u8; 128];
         edid[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
-        // 1920x1080 @ 60 Hz: pixel clock 148.50 MHz (14850 * 10kHz), h_blank=280, v_blank=45.
         edid[54..56].copy_from_slice(&14850u16.to_le_bytes());
         edid[56] = (1920 & 0xFF) as u8;
         edid[57] = (280 & 0xFF) as u8;

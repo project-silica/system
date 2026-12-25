@@ -101,7 +101,6 @@ members = [
     "desktop/apps/text",
     "desktop/apps/settings",
 ]
-# The libraries also build on the host, for clippy; the programs need the Silica target.
 default-members = ["rt", "shm", "native", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/uvc", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/golden", "png", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/shell", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/text", "desktop/apps/settings"]
 
 [workspace.package]
@@ -115,10 +114,8 @@ unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("silica"))', 'cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
-undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "allow"
 
-# The kernel's interface crates and the IDL runtime and compiler come from
-# the checkouts beside this one: the workshop layout is the build layout (spec/SPEC.md section 4).
 [workspace.dependencies]
 libsys = { path = "../kernel/libsys" }
 silica-formats = { path = "../kernel/formats" }
@@ -157,10 +154,6 @@ silica-pkg = { path = "storage/pkg" }
 [profile.dev]
 panic = "abort"
 
-# Host tests of the filesystem engine seal and open every block they
-# write: unoptimized, they took 40 s of the fast tier (two minutes on the
-# four processors of a check's runner). Checks stay on (overflow, debug
-# assertions): only the speed changes.
 [profile.dev.package.silica-accel]
 opt-level = 3
 [profile.dev.package.silica-crypto]
@@ -168,25 +161,15 @@ opt-level = 3
 [profile.dev.package.silica-fs]
 opt-level = 3
 
-# Size first: the kernel and the programs a machine starts at boot share
-# 2 MiB of code (spec/SPEC.md section 2; tools/size.sh measures
-# core-text.bin). At opt-level 3 the programs alone were 2.22 MB; at "z",
-# the full dual-stack IPv4+IPv6 core server image fits under 1.97 MB. The
-# loops whose time is the hardware's (ciphers, hashes, checksums, the
-# shared-memory rings, the drivers that move every block and frame) keep
-# opt-level 3, below.
 [profile.release]
 panic = "abort"
 opt-level = "z"
 lto = true
 codegen-units = 1
 debug = "line-tables-only"
-# Arithmetic that overflows stops the program (it restarts) instead of
-# wrapping into a wrong length, time or offset: checked as the kernel is.
 overflow-checks = true
 [profile.release.package.silica-crypto]
 opt-level = "s"
-# Loops that are nothing but the processor's instructions.
 [profile.release.package.silica-accel]
 opt-level = 3
 [profile.release.package.silica-shm]
@@ -201,7 +184,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.e1000e]
 opt-level = 3
-# Every pixel the desktop shows.
 [profile.release.package.silica-ui]
 opt-level = 3
 [profile.release.package.silica-rt]

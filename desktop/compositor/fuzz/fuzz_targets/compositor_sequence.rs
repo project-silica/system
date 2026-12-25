@@ -1,7 +1,3 @@
-//! Coverage-guided state-machine sequence fuzzer driving the shared `compositor::dst`
-//! model harness (`DstOp` + `assert_invariants`). Verifies window lifecycle phases,
-//! grab exclusivity, popup parent/lock invariants, pushed a11y splicing, material regions,
-//! and `frame_done` delivery across arbitrary hostile operation sequences.
 #![no_main]
 
 use compositor::dst::{DstOp, Rng, step};
@@ -44,7 +40,6 @@ fuzz_target!(|data: &[u8]| {
     let mut fb = Vec::new();
     let mut step_idx = 0u64;
 
-    // Decode direct byte-driven ops (bounded to 96 steps per input so libFuzzer stays fast).
     while step_idx < 96 {
         let Some(tag) = b.next_u8() else {
             break;
@@ -128,7 +123,6 @@ fuzz_target!(|data: &[u8]| {
         step_idx += 1;
     }
 
-    // If the input was short (e.g. a seed), run a short PRNG tail seeded from it, then compose.
     if step_idx < 8 && !data.is_empty() {
         let mut seed = 0u64;
         for &byte in data {

@@ -1,11 +1,3 @@
-//! Pure `#![no_std]` Files browser, full-featured monospace document editor,
-//! scoped document state, real `silica-ui` widgets (`ScrollbarState`,
-//! `ButtonState`, `ContextMenuState`), software renderer, and `silica.ui.A11y`
-//! tree builder.
-//!
-//! Kept free of kernel syscalls and `unsafe` so every interaction, layout invariant,
-//! revocation transition, and deterministic frame render can be verified directly
-//! on the host with `cargo test`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -35,28 +27,20 @@ use silica_ui::widgets::{
     draw_context_menu, draw_scrollbar,
 };
 
-/// Height of the tabbed frosted-glass window header strip (`34 px` title + `34 px` tabs).
 pub const HEADER_HEIGHT: u32 = WINDOW_HEADER_TABBED_H;
 
-/// Default window width in logical pixels.
 pub const DEFAULT_WIDTH: u32 = 860;
 
-/// Default window height in logical pixels.
 pub const DEFAULT_HEIGHT: u32 = 560;
 
-/// Favorites and drive shortcuts in navigation order.
 pub const SCOPE_TABS: [&str; 6] = ["Home", "Documents", "Downloads", "Pictures", "Trash", "External drives"];
 
-/// Default document filename created on `Ctrl+N` / New button when unused.
 pub const DEFAULT_NEW_DOC_NAME: &str = "notes.txt";
 
-/// Maximum UTF-8 bytes held in the lightweight built-in document editor.
 pub const MAX_DOC_BYTES: usize = 64 * 1024;
 
-/// Maximum inter-click interval for double-click detection (`400 ms`).
 pub const DOUBLE_CLICK_NS: u64 = 400_000_000;
 
-/// Editor monospace font size and line height.
 const EDITOR_FONT_SIZE: u16 = 13;
 const EDITOR_LINE_H: i32 = 20;
 
@@ -66,7 +50,6 @@ use silica_ui::keys::{
     KEY_PAGE_UP, KEY_R, KEY_RIGHT, KEY_S, KEY_TAB, KEY_UP, KEY_V, KEY_X,
 };
 
-// Context menu item IDs.
 const CTX_OPEN: u32 = 1;
 const CTX_NEW_FILE: u32 = 2;
 const CTX_NEW_FOLDER: u32 = 3;
@@ -76,7 +59,6 @@ const CTX_COPY: u32 = 11;
 const CTX_PASTE: u32 = 12;
 const CTX_SELECT_ALL: u32 = 13;
 
-/// One directory entry displayed in the architectural file table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
     pub name: String,
@@ -86,20 +68,17 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
-    /// Construct a new file or directory entry.
     pub fn new(name: impl Into<String>, is_dir: bool, size: u64, modified: impl Into<String>) -> Self {
         Self { name: name.into(), is_dir, size, modified: modified.into() }
     }
 }
 
-/// Active view mode inside the Files window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
     Table,
     Editor,
 }
 
-/// Pending destructive navigation waiting for user confirmation when the editor has unsaved edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingDiscard {
     CloseEditor,
@@ -107,19 +86,13 @@ enum PendingDiscard {
     SwitchTab(usize),
 }
 
-/// External IPC / window-manager action emitted by [`FilesState`] in response to input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilesCommand {
-    /// No external IPC required.
     None,
-    /// Switch active horizontal scope tab (`0..3`) and reload entries.
     SwitchTab(usize),
-    /// Descend into subdirectory `name`.
     OpenDir(String),
-    /// Ascend to parent directory.
     NavigateUp,
     Ancestor(usize),
-    /// Delegate a read grant to the registered document handler.
     LoadFile(String),
     OpenText(String),
     NewText,
@@ -130,59 +103,36 @@ pub enum FilesCommand {
     Pick,
     SaveAs,
     ResetDocument,
-    /// Write and sync a Text document via the selected file capability.
-    SaveDocument {
-        name: String,
-        content: String,
-    },
-    /// Create a new subdirectory in the active directory and sync.
+    SaveDocument { name: String, content: String },
     CreateDir(String),
-    /// Move the selection to Trash or restore it to Home.
     DeleteEntry(String),
-    /// Store UTF-8 text into the focus-gated desktop clipboard (`surface.clipboard_set`).
     ClipboardSet(String),
-    /// Request UTF-8 text from the focus-gated desktop clipboard (`surface.clipboard_get`).
     ClipboardGet,
-    /// Refresh entries from the active directory / volumes service.
     Refresh,
-    /// Request window minimize (`[minimize]` header control).
     WindowMinimize,
-    /// Toggle window split tiling (`[split]` header control).
     WindowTile,
-    /// Toggle window maximize/restore (`[expand]` header control).
     WindowExpand,
-    /// Close the application window (`[x]` header control or compositor Close).
     WindowClose,
 }
 
-/// Lightweight monospace UTF-8 document editor buffer, selection, and scroll state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EditorState {
     pub filename: String,
     pub content: String,
-    /// Caret byte index in `content`, always on a UTF-8 character boundary.
     pub cursor: usize,
-    /// Selection anchor byte index in `content` (selection is `min(cursor, anchor)..max(cursor, anchor)`).
     pub anchor: usize,
-    /// `true` when unsaved edits exist since last load or confirmed durable sync.
     pub dirty: bool,
-    /// First visible line index for vertical scrolling.
     pub scroll_lines: usize,
-    /// Horizontal pixel scroll offset (`>= 0`).
     pub scroll_x: i32,
-    /// Non-empty when the loaded file was truncated or binary and must NOT be overwritten.
     pub read_only_reason: Option<String>,
-    /// Transient save / durability confirmation or error note.
     pub save_note: Option<String>,
 }
 
 impl EditorState {
-    /// Open `filename` with writable `content`, placing the cursor at the end cleanly.
     pub fn open(&mut self, filename: impl Into<String>, content: impl Into<String>) {
         self.open_internal(filename, content, None);
     }
 
-    /// Open `filename` in read-only mode with an explicit banner reason (e.g. truncated > 64 KiB or binary NULs).
     pub fn open_read_only(&mut self, filename: impl Into<String>, content: impl Into<String>, reason: impl Into<String>) {
         self.open_internal(filename, content, Some(reason.into()));
     }
@@ -210,13 +160,11 @@ impl EditorState {
         self.save_note = None;
     }
 
-    /// Whether editing and saving are permitted for this document.
     #[inline]
     pub const fn is_writable(&self) -> bool {
         self.read_only_reason.is_none()
     }
 
-    /// Return ordered selection byte range `(start, end)` on valid UTF-8 boundaries.
     #[inline]
     pub fn selection_range(&self) -> (usize, usize) {
         let c = self.clamped_byte(self.cursor);
@@ -224,27 +172,23 @@ impl EditorState {
         if c <= a { (c, a) } else { (a, c) }
     }
 
-    /// Whether a non-empty text selection is active.
     #[inline]
     pub fn has_selection(&self) -> bool {
         let (s, e) = self.selection_range();
         s != e
     }
 
-    /// Borrow the currently selected text slice.
     #[inline]
     pub fn selected_text(&self) -> &str {
         let (s, e) = self.selection_range();
         &self.content[s..e]
     }
 
-    /// Select all text in the document.
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.content.len();
     }
 
-    /// Delete the current selection (if writable & non-empty).
     pub fn delete_selection(&mut self) -> bool {
         if !self.is_writable() {
             return false;
@@ -261,7 +205,6 @@ impl EditorState {
         true
     }
 
-    /// Insert a printable character or newline at the cursor (replacing any selection).
     pub fn insert_char(&mut self, ch: char) -> bool {
         if !self.is_writable() {
             return false;
@@ -284,7 +227,6 @@ impl EditorState {
         true
     }
 
-    /// Insert a string slice (e.g. Tab spaces or pasted text) at the cursor, replacing any selection.
     pub fn insert_str(&mut self, s: &str) -> bool {
         if !self.is_writable() || s.is_empty() {
             return false;
@@ -332,7 +274,6 @@ impl EditorState {
         true
     }
 
-    /// Delete the selection or the character immediately before the cursor (`Backspace`).
     pub fn backspace(&mut self) -> bool {
         if !self.is_writable() {
             return false;
@@ -353,7 +294,6 @@ impl EditorState {
         true
     }
 
-    /// Delete the selection or the character at the cursor (`Delete`).
     pub fn delete(&mut self) -> bool {
         if !self.is_writable() {
             return false;
@@ -373,7 +313,6 @@ impl EditorState {
         true
     }
 
-    /// Move cursor one character left (extending selection when `extend` is `true`).
     pub fn move_left_sel(&mut self, extend: bool) -> bool {
         if !extend && self.has_selection() {
             let (s, _) = self.selection_range();
@@ -392,12 +331,10 @@ impl EditorState {
         true
     }
 
-    /// Move cursor one character left.
     pub fn move_left(&mut self) -> bool {
         self.move_left_sel(false)
     }
 
-    /// Move cursor one character right (extending selection when `extend` is `true`).
     pub fn move_right_sel(&mut self, extend: bool) -> bool {
         if !extend && self.has_selection() {
             let (_, e) = self.selection_range();
@@ -416,12 +353,10 @@ impl EditorState {
         true
     }
 
-    /// Move cursor one character right.
     pub fn move_right(&mut self) -> bool {
         self.move_right_sel(false)
     }
 
-    /// Move cursor to the start of the current line (`Home`).
     pub fn move_home_sel(&mut self, extend: bool) -> bool {
         let pos = self.clamped_cursor();
         let start = self.content[..pos].rfind('\n').map_or(0, |i| i + 1);
@@ -433,7 +368,6 @@ impl EditorState {
         changed
     }
 
-    /// Move cursor to the end of the current line (`End`).
     pub fn move_end_sel(&mut self, extend: bool) -> bool {
         let pos = self.clamped_cursor();
         let end = self.content[pos..].find('\n').map_or(self.content.len(), |off| pos + off);
@@ -445,7 +379,6 @@ impl EditorState {
         changed
     }
 
-    /// Move cursor to the start of the entire document (`Ctrl+Home`).
     pub fn move_doc_start(&mut self, extend: bool) -> bool {
         let changed = self.cursor != 0 || (!extend && self.anchor != 0);
         self.cursor = 0;
@@ -455,7 +388,6 @@ impl EditorState {
         changed
     }
 
-    /// Move cursor to the end of the entire document (`Ctrl+End`).
     pub fn move_doc_end(&mut self, extend: bool) -> bool {
         let end = self.content.len();
         let changed = self.cursor != end || (!extend && self.anchor != end);
@@ -466,7 +398,6 @@ impl EditorState {
         changed
     }
 
-    /// Move cursor up/down by `delta_lines` preserving character column where possible.
     pub fn move_lines(&mut self, delta_lines: isize, extend: bool) -> bool {
         if delta_lines == 0 {
             return false;
@@ -488,17 +419,14 @@ impl EditorState {
         changed
     }
 
-    /// Move cursor up one line.
     pub fn move_up(&mut self) -> bool {
         self.move_lines(-1, false)
     }
 
-    /// Move cursor down one line.
     pub fn move_down(&mut self) -> bool {
         self.move_lines(1, false)
     }
 
-    /// Return 0-based `(line, col_chars)` of the current cursor.
     pub fn cursor_line_col(&self) -> (usize, usize) {
         let pos = self.clamped_cursor();
         let prefix = &self.content[..pos];
@@ -508,12 +436,10 @@ impl EditorState {
         (line, col)
     }
 
-    /// Total number of logical lines (`>= 1`).
     pub fn line_count(&self) -> usize {
         self.content.bytes().filter(|&b| b == b'\n').count() + 1
     }
 
-    /// Return `(start_byte, end_byte)` (excluding `'\n'`) for every line in `content`.
     pub fn line_byte_ranges(&self) -> Vec<(usize, usize)> {
         let mut ranges = Vec::new();
         let mut start = 0usize;
@@ -527,7 +453,6 @@ impl EditorState {
         ranges
     }
 
-    /// Select the word surrounding byte offset `idx`.
     pub fn select_word_at(&mut self, idx: usize) {
         let len = self.content.len();
         if len == 0 {
@@ -563,7 +488,6 @@ impl EditorState {
         self.cursor = end;
     }
 
-    /// Record that the active buffer has been written and synced.
     pub fn mark_saved(&mut self) {
         self.dirty = false;
         self.save_note = Some(String::from("Saved"));
@@ -593,7 +517,6 @@ fn char_word_class(ch: char) -> u8 {
     }
 }
 
-/// Interactive hit-test rectangles captured during [`FilesState::render`].
 #[derive(Clone, Debug, Default)]
 pub struct FilesHits {
     pub header: WindowHeaderHits,
@@ -628,7 +551,6 @@ enum A11yTarget {
     Editor,
 }
 
-/// Complete `#![no_std]` Files application state machine, hit-tester, renderer, and A11y publisher.
 #[derive(Clone, Debug)]
 pub struct FilesState {
     browser: Browser,
@@ -684,7 +606,6 @@ impl Default for FilesState {
 }
 
 impl FilesState {
-    /// Create a fresh `FilesState` positioned on the `"Home"` tab in table mode.
     pub fn new() -> Self {
         Self {
             active_tab: 0,
@@ -734,7 +655,6 @@ impl FilesState {
         }
     }
 
-    /// Update the live system accent palette used when rendering Files / Text.
     pub fn set_accent(&mut self, accent: AccentColor) -> bool {
         if self.accent == accent {
             return false;
@@ -743,31 +663,26 @@ impl FilesState {
         true
     }
 
-    /// Current system accent color used when rendering.
     #[inline]
     pub const fn accent(&self) -> AccentColor {
         self.accent
     }
 
-    /// Active horizontal scope tab index (`0..3`).
     #[inline]
     pub const fn active_tab(&self) -> usize {
         self.active_tab
     }
 
-    /// Active horizontal scope tab label (`"Home"`, `"Documents"`, or `"Downloads"`).
     #[inline]
     pub const fn active_tab_name(&self) -> &'static str {
         SCOPE_TABS[self.active_tab]
     }
 
-    /// Current UI mode (`Table` or `Editor`).
     #[inline]
     pub const fn mode(&self) -> ViewMode {
         self.mode
     }
 
-    /// Update maximized/tiled presentation mode (controls 0 px vs 12 px corners & Restore icon).
     pub fn set_maximized_or_tiled(&mut self, val: bool) -> bool {
         if self.maximized_or_tiled == val {
             return false;
@@ -776,91 +691,76 @@ impl FilesState {
         true
     }
 
-    /// Whether the app's storage capability (`Volumes`/`Directory`/`File`) has been revoked.
     #[inline]
     pub const fn is_revoked(&self) -> bool {
         self.revoked
     }
 
-    /// Whether a live data volume is currently mounted for the active tab.
     #[inline]
     pub const fn is_volume_mounted(&self) -> bool {
         self.volume_mounted
     }
 
-    /// Whether the mounted volume is read-only.
     #[inline]
     pub const fn is_read_only(&self) -> bool {
         self.volume_read_only
     }
 
-    /// Current directory entries.
     #[inline]
     pub fn entries(&self) -> &[FileEntry] {
         &self.entries
     }
 
-    /// Currently selected row index in table mode.
     #[inline]
     pub const fn selected_row(&self) -> usize {
         self.selected_row
     }
 
-    /// Current first visible row index in table mode.
     #[inline]
     pub const fn scroll_row(&self) -> usize {
         self.scroll_row
     }
 
-    /// Table vertical scrollbar widget state.
     #[inline]
     pub const fn table_scrollbar(&self) -> &ScrollbarState {
         &self.table_scrollbar
     }
 
-    /// Editor vertical scrollbar widget state.
     #[inline]
     pub const fn editor_scrollbar(&self) -> &ScrollbarState {
         &self.editor_scrollbar
     }
 
-    /// Whether the right-click context menu is currently open.
     #[inline]
     pub const fn is_context_menu_open(&self) -> bool {
         self.context_menu.open
     }
 
-    /// Whether an unsaved-changes confirmation banner is currently displayed.
     #[inline]
     pub const fn has_pending_discard(&self) -> bool {
         self.pending_discard.is_some()
     }
 
-    /// Current subdirectory path segments beneath the active scope tab.
     #[inline]
     pub fn path_segments(&self) -> &[String] {
         &self.path_segments
     }
 
-    /// Immutable reference to the document editor state.
     #[inline]
     pub const fn editor(&self) -> &EditorState {
         &self.editor
     }
 
-    /// Mutable reference to the document editor state.
     #[inline]
     pub fn editor_mut(&mut self) -> &mut EditorState {
         &mut self.editor
     }
 
-    /// Hit-test geometry from the most recent [`render`](Self::render) call.
     #[inline]
     pub const fn hits(&self) -> &FilesHits {
         &self.hits
     }
 
-    /// Desired compositor cursor shape for the current hover / drag state.
     pub fn desired_cursor(&self) -> Cursor {
         if self.table_scrollbar.dragging || self.editor_scrollbar.dragging {
             return Cursor::Grabbing;
@@ -903,8 +803,6 @@ impl FilesState {
         }
     }
 
-    /// Header status pill text and `is_ok` flag (`true` = green `status_ok` pill).
-    /// Local writable folders have no status badge.
     pub const fn status_pill(&self) -> (&'static str, bool) {
         if self.revoked {
             ("Access Revoked", false)
@@ -923,7 +821,6 @@ impl FilesState {
         }
     }
 
-    /// Standalone editor. Open and Save As go through the desktop picker.
     pub fn text() -> Self {
         let mut s = Self::new();
         s.volume_mounted = true;
@@ -933,7 +830,6 @@ impl FilesState {
         s
     }
 
-    /// Human-readable breadcrumb path for the toolbar.
     pub fn breadcrumb(&self) -> String {
         if self.standalone {
             return self.editor.filename.clone();
@@ -952,7 +848,6 @@ impl FilesState {
         out
     }
 
-    /// Pick a non-colliding new document filename (`notes.txt`, `notes-2.txt`, `notes-3.txt`, ...).
     pub fn next_available_doc_name(&self) -> String {
         let exists = |cand: &str| self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(cand));
         if !exists(DEFAULT_NEW_DOC_NAME) {
@@ -967,7 +862,6 @@ impl FilesState {
         String::from("notes-new.txt")
     }
 
-    /// Pick a non-colliding new folder name (`New Folder`, `New Folder 2`, ...).
     pub fn next_available_folder_name(&self) -> String {
         let exists = |cand: &str| self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(cand));
         if !exists("New Folder") {
@@ -982,9 +876,7 @@ impl FilesState {
         String::from("New Folder Extra")
     }
 
-    /// Update the active directory listing and volume mount metadata.
     pub fn set_entries(&mut self, mut entries: Vec<FileEntry>, mounted: bool, read_only: bool, volume_label: impl Into<String>) {
-        // Architectural sort: directories first, then case-insensitive ASCII / lexicographic name.
         entries.sort_by(|a, b| {
             b.is_dir
                 .cmp(&a.is_dir)
@@ -1009,7 +901,6 @@ impl FilesState {
         }
     }
 
-    /// Record entering a subdirectory `name`.
     pub fn push_dir(&mut self, name: impl Into<String>) {
         self.reset_search();
         self.path_segments.push(name.into());
@@ -1020,7 +911,6 @@ impl FilesState {
         self.status_notice = None;
     }
 
-    /// Record leaving the current subdirectory back to its parent.
     pub fn pop_dir(&mut self) -> bool {
         self.reset_search();
         let popped = self.path_segments.pop().is_some();
@@ -1034,7 +924,6 @@ impl FilesState {
         popped
     }
 
-    /// Clear subdirectory stack (used when switching tabs or re-mounting).
     pub fn clear_path(&mut self) {
         self.path_segments.clear();
         self.selected_row = 0;
@@ -1042,7 +931,6 @@ impl FilesState {
         self.last_row_click = None;
     }
 
-    /// Transition cleanly into or out of capability-revoked mode without panicking.
     pub fn set_revoked(&mut self, revoked: bool) {
         self.revoked = revoked;
         if revoked {
@@ -1058,7 +946,6 @@ impl FilesState {
         }
     }
 
-    /// Set a transient status notice (e.g. `"Volume is read-only"` or I/O error).
     pub fn set_notice(&mut self, msg: Option<String>) {
         if self.mode == ViewMode::Editor {
             self.editor.save_note = msg.clone();
@@ -1066,7 +953,6 @@ impl FilesState {
         self.status_notice = msg;
     }
 
-    /// Open `filename` with writable `content` in the built-in document editor.
     pub fn open_editor(&mut self, filename: impl Into<String>, content: impl Into<String>) {
         self.editor.open(filename, content);
         self.mode = ViewMode::Editor;
@@ -1076,7 +962,6 @@ impl FilesState {
         self.status_notice = None;
     }
 
-    /// Open `filename` in read-only mode (for files truncated at 64 KiB or containing NUL bytes).
     pub fn open_editor_read_only(&mut self, filename: impl Into<String>, content: impl Into<String>, reason: impl Into<String>) {
         self.editor.open_read_only(filename, content, reason);
         self.mode = ViewMode::Editor;
@@ -1086,7 +971,6 @@ impl FilesState {
         self.status_notice = None;
     }
 
-    /// Open a new empty document (`notes.txt` or a caller-provided name) in the built-in editor.
     pub fn open_new_document(&mut self, filename: impl Into<String>) {
         self.editor.open(filename, "");
         self.mode = ViewMode::Editor;
@@ -1096,13 +980,11 @@ impl FilesState {
         self.status_notice = None;
     }
 
-    /// A preview has no save path. Release the pixels on dismissal.
     pub fn preview_png(&mut self, name: &str, image: silica_png::Image) {
         self.open_editor_read_only(name, "", format!("Quick Preview · {} × {}", image.width, image.height));
         self.image = Some(image);
     }
 
-    /// Return from the document editor to the file table view.
     pub fn close_editor(&mut self) {
         self.image = None;
         self.mode = ViewMode::Table;
@@ -1112,7 +994,6 @@ impl FilesState {
         self.status_notice = None;
     }
 
-    /// Paste UTF-8 text received from `surface.clipboard_get()` into the editor.
     pub fn paste_text(&mut self, text: &str) -> bool {
         if self.mode == ViewMode::Table && (self.browser.search.focused || self.browser.rename.is_some()) {
             let changed = self.browser.input().insert_text(text);
@@ -1132,8 +1013,6 @@ impl FilesState {
         changed
     }
 
-    /// Confirm that the active editor document was durably written and synced to storage,
-    /// clearing the unsaved change indicator.
     pub fn mark_saved(&mut self) {
         self.editor.mark_saved();
         self.pending_discard = None;
@@ -1159,7 +1038,6 @@ impl FilesState {
         }
     }
 
-    /// Select tab `idx` (`0..3`). Clicking the already-active tab in Table view is a no-op!
     pub fn select_tab(&mut self, idx: usize) -> FilesCommand {
         let clamped = idx % SCOPE_TABS.len();
         if clamped == self.active_tab {
@@ -1184,7 +1062,6 @@ impl FilesState {
         FilesCommand::SwitchTab(clamped)
     }
 
-    /// Guard a navigation that would discard unsaved edits in Editor mode.
     fn request_or_confirm_discard(&mut self, action: PendingDiscard) -> (bool, FilesCommand) {
         if self.mode == ViewMode::Editor && self.editor.dirty {
             if self.pending_discard == Some(action) {
@@ -1221,7 +1098,6 @@ impl FilesState {
         }
     }
 
-    /// Activate the currently selected table row (`OpenDir` or `LoadFile`).
     fn activate_selected_row(&mut self) -> (bool, FilesCommand) {
         if self.revoked {
             self.status_notice = Some(String::from("Access Revoked — cannot open entry"));
@@ -1233,7 +1109,6 @@ impl FilesState {
         if entry.is_dir { (true, FilesCommand::OpenDir(entry.name)) } else { (true, FilesCommand::LoadFile(entry.name)) }
     }
 
-    /// Trigger an atomic save request for the active editor document.
     fn request_save(&mut self) -> (bool, FilesCommand) {
         if self.mode != ViewMode::Editor {
             return (false, FilesCommand::None);
@@ -1370,14 +1245,12 @@ impl FilesState {
         }
     }
 
-    /// Handle one decoded [`UiEvent`] with a fallback non-double-click synthetic timestamp.
     pub fn handle_event(&mut self, ev: UiEvent) -> (bool, FilesCommand) {
         self.synthetic_clock_ns = self.synthetic_clock_ns.saturating_add(DOUBLE_CLICK_NS + 100_000_000);
         let ts = self.synthetic_clock_ns;
         self.handle_event_at(ev, ts)
     }
 
-    /// Handle one decoded [`UiEvent`] at monotonic timestamp `now_ns` (enables accurate 400 ms double-click).
     pub fn handle_event_at(&mut self, ev: UiEvent, now_ns: u64) -> (bool, FilesCommand) {
         if self.browser.sheet.is_some() {
             return self.sheet_event(ev);
@@ -1506,7 +1379,6 @@ impl FilesState {
                 return (true, FilesCommand::SaveAs);
             }
         }
-        // Global Ctrl shortcuts.
         if ctrl && !alt_or_super {
             if usage == KEY_TAB {
                 let next = if shift {
@@ -1625,7 +1497,6 @@ impl FilesState {
             return (false, FilesCommand::None);
         }
 
-        // Ctrl editor shortcuts: Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+Home, Ctrl+End
         if ctrl {
             match usage {
                 KEY_A => {
@@ -1800,7 +1671,6 @@ impl FilesState {
             return (changed, FilesCommand::None);
         }
 
-        // Active scrollbar drags
         if self.mode == ViewMode::Table && self.table_scrollbar.dragging {
             if let ScrollbarEvent::Scrolled(off) = self.table_scrollbar.pointer_move(x, y, self.hits.table_scrollbar) {
                 self.scroll_row = off as usize;
@@ -1818,7 +1688,6 @@ impl FilesState {
             return (false, FilesCommand::None);
         }
 
-        // Active editor drag selection
         if self.mode == ViewMode::Editor && self.editor_dragging {
             let next_cur = self.editor_byte_at(x, y);
             if next_cur != self.editor.cursor {
@@ -1921,14 +1790,12 @@ impl FilesState {
         self.browser.search.focused = false;
         self.browser.rename = None;
         self.status_notice = None;
-        // Window header buttons (press-capture-release-inside)
         if let Some(btn) = self.header_btn_at(x, y) {
             self.pressed_header_btn = Some(btn);
             self.hovered_header_btn = Some(btn);
             return (true, FilesCommand::None);
         }
 
-        // Scope tabs
         for (idx, tab_rect) in self.hits.header.tabs.iter().enumerate() {
             if tab_rect.contains(x, y) {
                 if idx == self.active_tab && self.mode == ViewMode::Table {
@@ -2161,7 +2028,6 @@ impl FilesState {
         }
     }
 
-    /// Dispatch a semantic `silica.ui.A11y::perform` action against the most recently built tree.
     pub fn perform_a11y_action(&mut self, a11y: &mut A11yTree, node_id: u32, action: Action) -> Result<(bool, FilesCommand), A11yError> {
         let Some(node) = a11y.find(node_id) else {
             return Err(A11yError::UnknownNode);
@@ -2201,8 +2067,6 @@ impl FilesState {
         }
     }
 
-    /// Render the full Files window into `canvas` and populate `a11y` with a complete,
-    /// non-overlapping accessibility tree rooted at `Role::Window`.
     pub fn render(&mut self, canvas: &mut Canvas<'_>, atlas: &mut GlyphAtlas, theme_kind: ThemeKind, focused: bool, a11y: &mut A11yTree) {
         let w = canvas.width;
         let h = canvas.height;
@@ -2218,7 +2082,6 @@ impl FilesState {
         let full = Rect::new(0, 0, w, h);
         self.viewport_rect = full;
 
-        // Fill rectangular reading surface; outer 16 px corners and border rim are owned by the compositor.
         canvas.fill_rect(full, if self.mode == ViewMode::Table && !th.kind.is_dark() { th.surface_elevated } else { th.surface_primary });
 
         let (pill_text, pill_ok) = self.status_pill();
@@ -2255,7 +2118,6 @@ impl FilesState {
         }
         self.merge_header_a11y(a11y, win_id, &hdr_a11y, controls);
 
-        // 2. Crisp Tier-2 workspace body below the header.
         if h <= hdr_h + 8 {
             return;
         }
@@ -2263,7 +2125,6 @@ impl FilesState {
         let crumb = self.breadcrumb();
         let body_id = a11y.push(A11yNode::new(win_id, Role::Panel, "Workspace", crumb.as_str(), body_rect));
 
-        // 2a. Action & breadcrumb toolbar strip (48 px).
         let toolbar_h = 48u32.min(body_rect.h);
         let toolbar_rect = Rect::new(body_rect.x, body_rect.y, body_rect.w, toolbar_h);
         self.render_toolbar(canvas, atlas, th, toolbar_rect, &crumb, body_id, a11y);
@@ -2295,7 +2156,6 @@ impl FilesState {
             cur_y += 34;
         }
 
-        // 2b. Capability revocation banner (graceful non-panicking state when revoked mid-run).
         if self.revoked && body_rect.bottom() - cur_y >= 56 {
             let banner_rect = Rect::new(body_rect.x + 12, cur_y + 8, body_rect.w.saturating_sub(24), 48);
             self.render_revoked_banner(canvas, atlas, th, banner_rect, body_id, a11y);
@@ -2310,7 +2170,6 @@ impl FilesState {
             cur_y = banner_rect.bottom() + 4;
         }
 
-        // 2c. Main content pane (File Table or Built-in Document Editor).
         let rem_h = (body_rect.bottom() - cur_y).max(0) as u32;
         if rem_h >= 24 {
             let content_rect = Rect::new(body_rect.x, cur_y, body_rect.w, rem_h);
@@ -2330,7 +2189,6 @@ impl FilesState {
         if self.browser.sheet.is_some() {
             self.render_sheet(canvas, atlas, th, a11y);
         }
-        // 3. Context menu overlay on top of everything when open.
         if self.context_menu.open {
             let items = self.build_context_menu_items();
             self.context_menu_layout = self.context_menu.layout(&items, full);
@@ -2338,7 +2196,6 @@ impl FilesState {
         }
     }
 
-    /// Window controls are recognised by the IDs the header drew them with, never by name.
     fn merge_header_a11y(&mut self, dst: &mut A11yTree, win_id: u32, hdr_tree: &A11yTree, controls: WindowHeaderA11yIds) {
         let mut id_map: Vec<(u32, u32)> = Vec::with_capacity(hdr_tree.nodes().len());
         let mut tab_idx = 0usize;
@@ -2479,7 +2336,6 @@ impl FilesState {
             }
         }
 
-        // Left-aligned breadcrumb strictly disjoint from right-aligned buttons.
         let crumb_x = rect.x + 46;
         draw_icon(
             canvas,
@@ -2634,7 +2490,6 @@ impl FilesState {
         };
         let table_id = a11y.push(A11yNode::new(parent_id, Role::Table, self.active_tab_name(), table_val, rect));
 
-        // Column header strip (28 px).
         let grid = self.browser.grid;
         let col_hdr_h = if grid { 0 } else { 28u32.min(rect.h) };
         let rows_top = rect.y + (col_hdr_h as i32) + 4;
@@ -2643,7 +2498,6 @@ impl FilesState {
         let row_h = if grid { 88 } else { 36 };
         let visible_cap = (rows_avail_h / row_h).max(1) as usize * cols;
 
-        // Update vertical scrollbar metrics (NEVER snap back unless ensure_selection_visible is true!).
         self.table_scrollbar.set_metrics(self.entries.len() as u32, visible_cap as u32);
         let sb_visible = self.table_scrollbar.is_visible();
         let right_gutter: i32 = if sb_visible { 14 } else { 0 };
@@ -2716,7 +2570,6 @@ impl FilesState {
             return;
         }
 
-        // Only reveal selected_row when keyboard navigation asked for it — NEVER undo wheel/scrollbar scroll!
         if self.ensure_selection_visible {
             if self.selected_row < self.scroll_row {
                 self.scroll_row = self.selected_row;
@@ -2894,7 +2747,6 @@ impl FilesState {
 
         let (cur_line, cur_col) = self.editor.cursor_line_col();
 
-        // Only auto-scroll vertically to keep cursor visible when keyboard/editing requested it!
         if self.ensure_cursor_visible {
             if cur_line < self.editor.scroll_lines {
                 self.editor.scroll_lines = cur_line;
@@ -2907,7 +2759,6 @@ impl FilesState {
         self.editor_scrollbar.set_offset(self.editor.scroll_lines as u32);
 
         if !inner.is_empty() {
-            // Dynamic right-aligned gutter sized for total_lines so 4+ digit line numbers never bleed.
             let max_num_s = format!("{total_lines}");
             let (max_nw, _) = measure_text(FontFamily::Mono, 11, Weight::Regular, &max_num_s);
             let gutter_w: i32 = (max_nw as i32 + 12).max(34).min((inner.w as i32) / 3);
@@ -2917,7 +2768,6 @@ impl FilesState {
             let text_rect = Rect::new(text_x, inner.y, text_w, inner.h);
             self.hits.editor_text_rect = text_rect;
 
-            // Keep caret horizontally visible inside `text_rect` when editing/navigating.
             if self.ensure_cursor_visible {
                 let (ls, le) = line_ranges[cur_line.min(line_ranges.len() - 1)];
                 let line = &self.editor.content[ls..le];
@@ -2932,14 +2782,12 @@ impl FilesState {
                 self.ensure_cursor_visible = false;
             }
 
-            // Gutter separator hairline.
             canvas.blend_rect(Rect::new(inner.x + gutter_w, inner.y, 1, inner.h), th.divider_hairline);
 
             let start_line = self.editor.scroll_lines;
             let end_line = (start_line + vis_lines).min(line_ranges.len());
             let (sel_start, sel_end) = self.editor.selection_range();
 
-            // Draw right-aligned line numbers strictly clipped inside the gutter.
             {
                 let mut gutter_clip = canvas.with_clip(gutter_rect);
                 for (vis_idx, line_idx) in (start_line..end_line).enumerate() {
@@ -2951,7 +2799,6 @@ impl FilesState {
                 }
             }
 
-            // Draw selection highlight, horizontally-scrolled text, and caret strictly clipped to `text_rect`.
             {
                 let mut text_clip = canvas.with_clip(text_rect);
                 for (vis_idx, line_idx) in (start_line..end_line).enumerate() {
@@ -2959,7 +2806,6 @@ impl FilesState {
                     let (ls, le) = line_ranges[line_idx];
                     let line = &self.editor.content[ls..le];
 
-                    // Selection highlight intersecting this line
                     if sel_start < sel_end && sel_end > ls && sel_start <= le {
                         let s0 = sel_start.max(ls) - ls;
                         let s1 = sel_end.min(le) - ls;
@@ -2967,7 +2813,6 @@ impl FilesState {
                             - self.editor.scroll_x;
                         let mut sx1 = text_rect.x + x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, line, s1)
                             - self.editor.scroll_x;
-                        // Extend highlight slightly across newline when selection spans past line end
                         if sel_end > le {
                             sx1 += 8;
                         }
@@ -3005,7 +2850,6 @@ impl FilesState {
             }
         }
 
-        // Compact editor footer status bar strictly below `ed_rect`.
         let footer_y = ed_rect.bottom() + pad_gap;
         let footer_avail = (rect.bottom() - footer_y).max(0) as u32;
         if footer_avail >= 12 {
@@ -3035,7 +2879,6 @@ impl FilesState {
     }
 }
 
-/// Format a directory entry's size into a compact human-readable table label.
 pub fn format_entry_size(size: u64, is_dir: bool) -> String {
     if is_dir {
         if size == 0 {
@@ -3201,10 +3044,8 @@ mod tests {
         let mut state = FilesState::new();
         assert_eq!(state.active_tab(), 0);
         assert_eq!(state.active_tab_name(), "Home");
-        // Unmounted volumes always report their state
         assert_eq!(state.status_pill(), ("No Volume", false));
 
-        // Ctrl+Tab cycles forward through all three horizontal tabs.
         let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::SwitchTab(1));
@@ -3215,13 +3056,11 @@ mod tests {
         assert_eq!(cmd, FilesCommand::SwitchTab(2));
         assert_eq!(state.active_tab_name(), "Downloads");
 
-        // Ctrl+Shift+Tab cycles backward.
         let (dirty, cmd) =
             state.handle_event(UiEvent::Key { usage: KEY_TAB, pressed: true, repeat: false, mods: MOD_CTRL | MOD_SHIFT, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::SwitchTab(1));
 
-        // Render once so pointer hit targets for tabs are populated.
         let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
         let mut canvas = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
         let mut atlas = GlyphAtlas::new();
@@ -3229,13 +3068,11 @@ mod tests {
         state.render(&mut canvas, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
         assert_eq!(state.hits().header.tabs.len(), 6);
 
-        // Clicking already-active tab 1 is a no-op!
         let tab1 = state.hits().header.tabs[1];
         let (dirty, cmd) = state.handle_event(UiEvent::PointerButton { button: 1, pressed: true, x: tab1.x + 4, y: tab1.y + 4, mods: 0 });
         assert!(!dirty);
         assert_eq!(cmd, FilesCommand::None);
 
-        // Pointer click on tab 0 ("Home") switches cleanly back to tab 0.
         let tab0 = state.hits().header.tabs[0];
         let (dirty, cmd) = state.handle_event(UiEvent::PointerButton { button: 1, pressed: true, x: tab0.x + 4, y: tab0.y + 4, mods: 0 });
         assert!(dirty);
@@ -3249,7 +3086,6 @@ mod tests {
         let mut atlas = GlyphAtlas::new();
         let mut a11y = A11yTree::new();
 
-        // 1. Table wheel scroll must NOT snap back to selected_row == 0 during render()!
         let mut state = FilesState::new();
         let many: Vec<FileEntry> = (0..40).map(|i| FileEntry::new(format!("file-{i:02}.txt"), false, 128, "Today")).collect();
         state.set_entries(many, true, false, "Silica CoW");
@@ -3265,14 +3101,12 @@ mod tests {
         let scrolled = state.scroll_row();
         assert!(scrolled > 0, "wheel down must scroll table");
 
-        // Re-render: MUST stay scrolled!
         {
             let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
             state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
         }
         assert_eq!(state.scroll_row(), scrolled, "render() must NEVER snap table scroll back to selected_row");
 
-        // 2. Editor wheel scroll must NOT snap back to cursor line during render()!
         let mut doc = String::new();
         for i in 0..80 {
             doc.push_str(&format!("line {i:03} — silica durable document\n"));
@@ -3291,7 +3125,6 @@ mod tests {
         let scrolled_up = state.editor().scroll_lines;
         assert!(scrolled_up < at_bottom, "wheel up must scroll editor upward");
 
-        // Re-render: MUST stay scrolled!
         {
             let mut c = Canvas::new(&mut buf, DEFAULT_WIDTH, DEFAULT_HEIGHT, DEFAULT_WIDTH);
             state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
@@ -3312,7 +3145,6 @@ mod tests {
         }
 
         let row0_rect = state.hits().rows[0].1;
-        // Single-click on already-selected row 0 must NOT open it!
         let (_, cmd1) = state.handle_event_at(
             UiEvent::PointerButton { button: 1, pressed: true, x: row0_rect.x + 20, y: row0_rect.y + 12, mods: 0 },
             1_000_000_000,
@@ -3320,14 +3152,12 @@ mod tests {
         assert_eq!(cmd1, FilesCommand::None, "single click on row 0 must select without opening");
         assert_eq!(state.selected_row(), 0);
 
-        // Slow second click (> 400 ms later) must still NOT open it!
         let (_, cmd_slow) = state.handle_event_at(
             UiEvent::PointerButton { button: 1, pressed: true, x: row0_rect.x + 20, y: row0_rect.y + 12, mods: 0 },
             1_600_000_000,
         );
         assert_eq!(cmd_slow, FilesCommand::None, "click > 400ms later is not a double-click");
 
-        // Fast second click (within 400 ms) opens row 0 ("architecture")!
         let (_, cmd_dbl) = state.handle_event_at(
             UiEvent::PointerButton { button: 1, pressed: true, x: row0_rect.x + 20, y: row0_rect.y + 12, mods: 0 },
             1_800_000_000,
@@ -3348,7 +3178,6 @@ mod tests {
             state.render(&mut c, &mut atlas, ThemeKind::DaylightQuartz, true, &mut a11y);
         }
 
-        // Click at start of "Silica" on line 0 and drag to end of "Silica"
         let tr = state.hits().editor_text_rect;
         let x0 = tr.x + x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, "Hello Silica", 6);
         let x1 = tr.x + x_for_char_index(FontFamily::Mono, EDITOR_FONT_SIZE, Weight::Regular, "Hello Silica", 12);
@@ -3360,41 +3189,34 @@ mod tests {
         state.handle_event_at(UiEvent::PointerButton { button: 1, pressed: false, x: x1, y: y0, mods: 0 }, 1_080_000_000);
         assert_eq!(state.editor().selected_text(), "Silica");
 
-        // Ctrl+C copies selection via ClipboardSet
         let (_, copy_cmd) = state.handle_event(UiEvent::Key { usage: KEY_C, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert_eq!(copy_cmd, FilesCommand::ClipboardSet(String::from("Silica")));
 
-        // Ctrl+X cuts selection & marks dirty
         let (dirty, cut_cmd) = state.handle_event(UiEvent::Key { usage: KEY_X, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cut_cmd, FilesCommand::ClipboardSet(String::from("Silica")));
         assert_eq!(state.editor().content, "Hello \nSecond line");
         assert!(state.editor().dirty);
 
-        // Ctrl+V emits ClipboardGet and paste_text inserts cleanly
         let (_, paste_cmd) = state.handle_event(UiEvent::Key { usage: KEY_V, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert_eq!(paste_cmd, FilesCommand::ClipboardGet);
         assert!(state.paste_text("OS"));
         assert_eq!(state.editor().content, "Hello OS\nSecond line");
 
-        // First Esc shows non-destructive unsaved-changes banner instead of discarding edits!
         let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert!(dirty);
         assert_eq!(state.mode(), ViewMode::Editor);
         assert!(state.has_pending_discard());
 
-        // Second Esc confirms discard cleanly
         let (dirty, _) = state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert!(dirty);
         assert_eq!(state.mode(), ViewMode::Table);
 
-        // Files delegates new documents to Text.
         let (dirty, cmd) = state.handle_event(UiEvent::Key { usage: KEY_N, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 });
         assert!(dirty);
         assert_eq!(cmd, FilesCommand::NewText);
         assert_eq!(state.next_available_doc_name(), "notes-2.txt");
 
-        // Read-only binary / truncated file blocks edits & saves
         state.open_editor_read_only("big.bin", "preview", "Read-only: binary file contains NUL bytes");
         assert!(!state.editor().is_writable());
         assert_eq!(state.status_pill(), ("Read-only", false));
@@ -3412,11 +3234,9 @@ mod tests {
         assert_eq!(state.selected_row(), 0);
         assert!(state.entries()[0].is_dir);
 
-        // Press Enter on directory -> emits OpenDir.
         let (_, cmd) = state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(cmd, FilesCommand::OpenDir(String::from("architecture")));
 
-        // Navigate down to "notes.txt"
         state.handle_event(UiEvent::Key { usage: KEY_DOWN, pressed: true, repeat: false, mods: 0, ch: 0 });
         state.handle_event(UiEvent::Key { usage: KEY_DOWN, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(state.entries()[state.selected_row()].name, "notes.txt");
@@ -3435,8 +3255,8 @@ mod tests {
             assert_eq!(cmd, FilesCommand::None);
         }
         state.handle_event(UiEvent::Key { usage: KEY_ENTER, pressed: true, repeat: false, mods: 0, ch: 0 });
-        state.handle_event(UiEvent::Key { usage: 0x12, pressed: true, repeat: false, mods: 0, ch: 0 }); // 'o'
-        state.handle_event(UiEvent::Key { usage: 0x0E, pressed: true, repeat: false, mods: 0, ch: 0 }); // 'k'
+        state.handle_event(UiEvent::Key { usage: 0x12, pressed: true, repeat: false, mods: 0, ch: 0 });
+        state.handle_event(UiEvent::Key { usage: 0x0E, pressed: true, repeat: false, mods: 0, ch: 0 });
         state.handle_event(UiEvent::Key { usage: KEY_BACKSPACE, pressed: true, repeat: false, mods: 0, ch: 0 });
 
         assert_eq!(state.editor().content, "Hello Silica!\no");
@@ -3451,7 +3271,6 @@ mod tests {
         assert!(!state.editor().dirty);
         assert_eq!(state.status_pill(), ("", false));
 
-        // Esc returns cleanly to Table view when clean.
         state.handle_event(UiEvent::Key { usage: KEY_ESC, pressed: true, repeat: false, mods: 0, ch: 0 });
         assert_eq!(state.mode(), ViewMode::Table);
     }

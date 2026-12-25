@@ -1,9 +1,3 @@
-//! Floating Silica Glass bottom Dock rendered on a `SurfaceRole::Panel`
-//! (`Anchor::Bottom`, `MaterialKind::Dock`, radius 22).
-//!
-//! 100% data-driven from `ShellModel::dock_apps()` and live status snapshots
-//! (zero hardcoded 4-slot arrays; overflows by shrinking icons then scrolling).
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,18 +13,12 @@ use silica_ui::tokens::{Color, MaterialKind, Radii, Theme};
 
 use crate::model::{DockAppSlot, PopoverKind, ShellCommand, ShellModel, app_icon_for};
 
-/// Exclusive zone height reserved at the bottom edge of the primary display.
 pub const DOCK_EXCLUSIVE_ZONE: u32 = 84;
-/// Total panel surface height (includes top space for floating glass hover tooltip pills).
 pub const DOCK_SURFACE_H: u32 = 112;
-/// Height of the floating Dock pill itself.
 pub const DOCK_PILL_H: u32 = 64;
-/// Bottom margin lifting the floating Dock pill above the screen edge.
 pub const DOCK_BOTTOM_MARGIN: i32 = 10;
-/// Corner radius of the Dock glass capsule.
 pub const DOCK_RADIUS: u32 = Radii::PANEL;
 
-/// Interactive hit-target inside the floating Dock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DockTarget {
     Prism,
@@ -42,7 +30,6 @@ pub enum DockTarget {
     Clock,
 }
 
-/// Computed layout geometry & hit boxes for one Dock render pass.
 #[derive(Clone, Debug, Default)]
 pub struct DockLayout {
     pub pill: Rect,
@@ -92,8 +79,6 @@ impl DockLayout {
         None
     }
 
-    /// Anchor `(x, y)` in Dock-surface local coordinates for placing a `SurfaceRole::Popup`
-    /// centered above `target`.
     pub fn popup_anchor(&self, target: &DockTarget, pop_w: u32, pop_h: u32) -> (i32, i32) {
         let r = match target {
             DockTarget::Prism => self.prism,
@@ -111,7 +96,6 @@ impl DockLayout {
     }
 }
 
-/// Interactive Dock hover/press/A11y state.
 #[derive(Clone, Debug, Default)]
 pub struct DockView {
     pub layout: DockLayout,
@@ -127,8 +111,6 @@ pub struct DockView {
     pub icons: Vec<(String, silica_png::Image)>,
 }
 
-/// Compute adaptive Dock layout: shrinks app icons cleanly from preferred size down to 32 px
-/// before enabling horizontal scroll so apps are never dropped.
 pub fn compute_dock_layout(surface_w: u32, surface_h: u32, model: &ShellModel) -> DockLayout {
     let apps = model.dock_apps();
     let base_icon = model.prefs.dock_size.clamp(32, 64);
@@ -138,7 +120,6 @@ pub fn compute_dock_layout(surface_w: u32, surface_h: u32, model: &ShellModel) -
     let prism_w = if compact { 36 } else { base_icon };
     let divider_w = 13u32;
 
-    // Right status cluster widths (compact, legible, measured).
     let net_w = 30u32;
     let sound_w = if compact { 30u32 } else { 62 };
     let shield_w = if compact { 30u32 } else { 46 };
@@ -150,7 +131,6 @@ pub fn compute_dock_layout(surface_w: u32, surface_h: u32, model: &ShellModel) -
     let fixed_w = (pad_x as u32) * 2 + prism_w + (gap as u32) + divider_w + (gap as u32) + status_w;
     let avail_apps_w = max_pill_w.saturating_sub(fixed_w);
 
-    // Shrink icons first before scrolling (never drop apps!).
     let mut icon_size = base_icon;
     if !apps.is_empty() {
         let needed = |sz: u32| -> u32 { (apps.len() as u32) * sz + (apps.len().saturating_sub(1) as u32) * (gap as u32) };
@@ -203,7 +183,6 @@ pub fn compute_dock_layout(surface_w: u32, surface_h: u32, model: &ShellModel) -
     DockLayout { pill, prism, apps: app_rects, apps_clip, icon_size, max_scroll, divider, network, sound, shield, control_center, clock }
 }
 
-/// Material region specification returned for `Surface::set_regions` so the compositor blurs behind the Dock pill.
 pub fn dock_material_rect(layout: &DockLayout) -> (Rect, u32, MaterialKind) {
     (layout.pill, DOCK_RADIUS, MaterialKind::Dock)
 }
@@ -229,10 +208,7 @@ impl DockView {
     fn drop_index(&self, x: i32, id: &str, model: &ShellModel) -> usize {
         self.layout.apps.iter().filter(|(other, r)| other != id && model.is_pinned(other) && x > r.x + r.w as i32 / 2).count()
     }
-    /// Render the floating Silica Glass Dock onto a transparent surface canvas,
-    /// rebuilding the Dock A11y tree and hover tooltip capsule.
     pub fn render(&mut self, canvas: &mut Canvas<'_>, atlas: &mut GlyphAtlas, th: &Theme, model: &ShellModel, standalone_glass: bool) {
-        // Clear full surface transparent so pixels outside the floating pill show wallpaper/windows.
         canvas.pixels.fill(0);
         if canvas.logical_height() <= 6 {
             self.layout = DockLayout::default();
@@ -264,7 +240,6 @@ impl DockView {
             stroke_rounded_rect(canvas, prism.inset(-2), 14., 1.5, th.accent_primary);
         }
 
-        // 2. Application squircle icons (clipped cleanly inside `dl.apps_clip`).
         {
             let mut clip = if dl.max_scroll > 0 { dl.apps_clip } else { dl.apps_clip.inset(-5) };
             clip.y -= 22;
@@ -328,7 +303,6 @@ impl DockView {
             }
         }
         canvas.blend_rect(dl.divider, th.text_secondary.with_alpha(70));
-        // Status glyphs share a baseline. Preserve counts in tooltips at compact widths.
         let compact = dl.sound.w < 48;
         let vol_lbl = if model.audio.muted { String::from("Off") } else { format!("{}%", model.audio.volume_pct.min(100)) };
         let count = format!("{}", model.grants.len());
@@ -373,7 +347,6 @@ impl DockView {
             }
         }
         if model.has_active_media_capture() {
-            // Live red recording indicator on the Capability Shield chip (one-click revoke).
             fill_circle(canvas, (dl.shield.right() - 6) as f32, (dl.shield.y + 6) as f32, 3.2, th.status_danger);
         }
         let cc = dl.control_center;
@@ -422,7 +395,6 @@ impl DockView {
             fill_circle(canvas, (clock.right() - 6) as f32, (clock.y + 6) as f32, 2.7, th.accent_primary);
         }
 
-        // 5. Floating glass hover tooltip pill above hovered item.
         if let Some(ref hov) = self.hovered {
             let (tip_text, anchor_r) = match hov {
                 DockTarget::Prism => (String::from("Command Prism"), dl.prism),
@@ -456,7 +428,6 @@ impl DockView {
             glass::centered(canvas, atlas, tr, 12, Weight::Medium, th.text_primary, &tip_text);
         }
 
-        // 6. Rebuild Dock A11y tree (pushed via `Surface::push_a11y_tree`).
         self.rebuild_a11y(&dl, &apps, model, &hm, &date_short);
     }
 
@@ -532,7 +503,6 @@ impl DockView {
         self.a11y_targets.push((clk_nid, DockTarget::Clock));
     }
 
-    /// Process one [`UiEvent`] on the Dock surface, returning `(needs_redraw, optional ShellCommand)`.
     pub fn handle_event(&mut self, ev: &UiEvent, model: &mut ShellModel) -> (bool, Option<ShellCommand>) {
         match *ev {
             UiEvent::PointerMove { x, y, .. } => {
@@ -638,5 +608,4 @@ fn toggle_popover_cmd(model: &ShellModel, kind: PopoverKind) -> ShellCommand {
     if model.popover.as_ref() == Some(&kind) { ShellCommand::ClosePopover } else { ShellCommand::OpenPopover(kind) }
 }
 
-/// Anchor used by `Compositor::create_panel @17` for the bottom Dock.
 pub const DOCK_ANCHOR: Anchor = Anchor::Bottom;

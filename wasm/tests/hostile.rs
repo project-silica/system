@@ -1,7 +1,3 @@
-//! A hostile or broken module can stop itself and nothing else: every
-//! fault a trap, every limit a refusal, every malformed or invalid module
-//! refused before it runs.
-
 mod common;
 use common::wasm_of;
 use silica_wasm::{Error, Host, Limits, Machine, Module, Trap};
@@ -25,8 +21,6 @@ fn call(module: &Module, m: &mut Machine, name: &str, args: &[u64]) -> Result<Ve
     m.invoke(&mut NoHost, module.export_func(name).unwrap(), args)
 }
 
-/// (func (param i64) (result i64) local.get 0 i64.const 1 i64.add call 0),
-/// exported as "recurse": recursion with nothing in linear memory.
 fn recursion() -> Vec<u8> {
     let mut w = b"\0asm\x01\0\0\0".to_vec();
     w.extend([1, 6, 1, 0x60, 1, 0x7e, 1, 0x7e]);
@@ -44,12 +38,9 @@ fn unbounded_recursion_exhausts_the_stack_it_was_given() {
         let module = Arc::new(Module::parse(&recursion()).expect("valid"));
         let mut m = Machine::new(module.clone(), limits).unwrap();
         assert_eq!(call(&module, &mut m, "recurse", &[0]), Err(Trap::StackExhausted));
-        // C's recursion keeps its frames in linear memory too: whichever
-        // runs out first, the program traps.
         let (module, mut m) = machine(limits);
         let r = call(&module, &mut m, "recurse", &[0]);
         assert!(matches!(r, Err(Trap::StackExhausted | Trap::MemoryOutOfBounds)), "{r:?}");
-        // And the machine still runs.
         assert_eq!(call(&module, &mut m, "div", &[7, 2]), Ok(vec![3]));
     }
 }
@@ -78,7 +69,6 @@ fn memory_grows_only_as_far_as_the_holder_allows() {
     assert_eq!(call(&module, &mut m, "grow", &[(8 - size)]).unwrap()[0], size);
     assert_eq!(call(&module, &mut m, "grow", &[1]).unwrap()[0] as u32, u32::MAX);
     assert_eq!(call(&module, &mut m, "grow", &[0x7fff_ffff]).unwrap()[0] as u32, u32::MAX);
-    // A module whose least memory is past the limit is not instantiated.
     let big = Arc::new(Module::parse(&wasm_of("hostile", &[])).unwrap());
     let least = big.memory().unwrap().0;
     assert!(Machine::new(big.clone(), Limits { memory_pages: least, ..Limits::default() }).is_ok());
@@ -91,8 +81,6 @@ fn faults_are_traps() {
     assert_eq!(call(&module, &mut m, "div", &[1, 0]), Err(Trap::DivideByZero));
     assert_eq!(call(&module, &mut m, "div", &[i32::MIN as u32 as u64, u32::MAX as u64]), Err(Trap::IntegerOverflow));
     assert_eq!(call(&module, &mut m, "trap", &[]), Err(Trap::Unreachable));
-    // Calls through the table: a null element, one past it, a function of
-    // another type.
     assert_eq!(call(&module, &mut m, "call", &[0, 1]), Err(Trap::UninitializedElement));
     assert_eq!(call(&module, &mut m, "call", &[1 << 20, 1]), Err(Trap::TableOutOfBounds));
     let e = call(&module, &mut m, "call", &[1, 1]);
@@ -100,12 +88,10 @@ fn faults_are_traps() {
     assert_eq!(call(&module, &mut m, "spin", &[1000]).map(|v| v.len()), Ok(1));
 }
 
-/// A module of one function of type [] -> [i32] with `body` (locals and
-/// code, without the size).
 fn one_function(body: &[u8]) -> Vec<u8> {
     let mut w = b"\0asm\x01\0\0\0".to_vec();
-    w.extend([1, 5, 1, 0x60, 0, 1, 0x7f]); // types: [] -> [i32]
-    w.extend([3, 2, 1, 0]); // functions: one, of type 0
+    w.extend([1, 5, 1, 0x60, 0, 1, 0x7f]);
+    w.extend([3, 2, 1, 0]);
     let mut code = vec![1, body.len() as u8];
     code.extend(body);
     w.push(10);
@@ -116,7 +102,6 @@ fn one_function(body: &[u8]) -> Vec<u8> {
 
 #[test]
 fn invalid_code_is_refused_before_it_runs() {
-    // Valid: (i32.const 7).
     assert!(Module::parse(&one_function(&[0, 0x41, 7, 0x0b])).is_ok());
     let invalid: &[(&[u8], &str)] = &[
         (&[0, 0x0b], "returns nothing for [i32]"),
@@ -143,8 +128,6 @@ fn invalid_code_is_refused_before_it_runs() {
 fn every_truncation_of_a_valid_module_is_refused() {
     let w = wasm_of("hostile", &[]);
     for n in 0..w.len() {
-        // Some prefixes are whole modules (every section boundary): those
-        // may be valid, and the others must not be.
         let _ = Module::parse(&w[..n]);
     }
     assert!(Module::parse(&w[..w.len() - 1]).is_err());
@@ -183,33 +166,26 @@ fn section(out: &mut Vec<u8>, id: u8, body: &[u8]) {
 
 #[test]
 fn multi_table_element_explosion_is_rejected() {
-    // 10 tables each with min = 1_000_000 (10M total > default 1M limit).
     let mut w = b"\0asm\x01\0\0\0".to_vec();
     let mut tables = Vec::new();
     leb_u32(&mut tables, 10);
     for _ in 0..10 {
-        tables.push(0x70); // funcref
-        tables.push(0x00); // min only
+        tables.push(0x70);
+        tables.push(0x00);
         leb_u32(&mut tables, 1_000_000);
     }
     section(&mut w, 4, &tables);
     let module = Arc::new(Module::parse(&w).expect("valid wasm"));
     assert!(matches!(Machine::new(module, Limits::default()), Err(Error::TooBig(_))));
 
-    // Growing across two tables cannot exceed the total table element limit.
     let mut w2 = b"\0asm\x01\0\0\0".to_vec();
-    // type 0: (i32) -> (i32)
     section(&mut w2, 1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
-    // func 0: grow table 0; func 1: grow table 1
     section(&mut w2, 3, &[2, 0, 0]);
-    // 2 tables: min 0, no max
     section(&mut w2, 4, &[2, 0x70, 0x00, 0, 0x70, 0x00, 0]);
-    // exports "g0" -> 0, "g1" -> 1
     let mut exp = vec![2];
     exp.extend([2, b'g', b'0', 0, 0]);
     exp.extend([2, b'g', b'1', 0, 1]);
     section(&mut w2, 7, &exp);
-    // bodies: ref.null funcref; local.get 0; table.grow t; end
     let mut code = vec![2];
     for t in [0u8, 1u8] {
         let body = [0, 0xd0, 0x70, 0x20, 0, 0xfc, 15, t, 0x0b];
@@ -220,17 +196,13 @@ fn multi_table_element_explosion_is_rejected() {
     let m2 = Arc::new(Module::parse(&w2).expect("valid wasm"));
     let mut mach = Machine::new(m2.clone(), Limits { table_elems: 100, ..Limits::default() }).unwrap();
     assert_eq!(call(&m2, &mut mach, "g0", &[60]), Ok(vec![0]));
-    // 60 + 60 = 120 > 100 total limit -> refused (u32::MAX)
     assert_eq!(call(&m2, &mut mach, "g1", &[60]), Ok(vec![u32::MAX as u64]));
-    // 60 + 40 = 100 -> allowed
     assert_eq!(call(&m2, &mut mach, "g1", &[40]), Ok(vec![0]));
-    // 100 + 1 > 100 -> refused
     assert_eq!(call(&m2, &mut mach, "g0", &[1]), Ok(vec![u32::MAX as u64]));
 }
 
 #[test]
 fn host_recursion_depth_traps_without_native_stack_overflow() {
-    // Module imports host fn 0: () -> () and exports "entry" (fn 1) that calls import 0.
     let mut w = b"\0asm\x01\0\0\0".to_vec();
     section(&mut w, 1, &[1, 0x60, 0, 0]);
     section(&mut w, 2, &[1, 1, b'h', 1, b'f', 0, 0]);
@@ -260,31 +232,23 @@ fn host_recursion_depth_traps_without_native_stack_overflow() {
 
 #[test]
 fn table_copy_between_tables_works_and_bounds_checks() {
-    // Two tables of 4 elements; copy 0->1 and 1->0 and check OOB trap.
     let mut w = b"\0asm\x01\0\0\0".to_vec();
-    // type 0: (i32, i32, i32) -> (); type 1: (i32) -> (i32)
     section(&mut w, 1, &[2, 0x60, 3, 0x7f, 0x7f, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]);
-    // func 0: copy 0 -> 1; func 1: copy 1 -> 0; func 2: check t1[i] is_null
     section(&mut w, 3, &[3, 0, 0, 1]);
-    // 2 tables of min 4
     section(&mut w, 4, &[2, 0x70, 0x00, 4, 0x70, 0x00, 4]);
     let mut exp = vec![3];
     exp.extend([3, b'c', b'0', b'1', 0, 0]);
     exp.extend([3, b'c', b'1', b'0', 0, 1]);
     exp.extend([4, b'n', b'u', b'l', b'l', 0, 2]);
     section(&mut w, 7, &exp);
-    // Active elem putting func 0 at table 0 index 0
     section(&mut w, 9, &[1, 0, 0x41, 0, 0x0b, 1, 0]);
     let mut code = vec![3];
-    // c01(d, s, n): table.copy dst=1 src=0
     let b0 = [0, 0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 14, 1, 0, 0x0b];
     code.push(b0.len() as u8);
     code.extend(b0);
-    // c10(d, s, n): table.copy dst=0 src=1
     let b1 = [0, 0x20, 0, 0x20, 1, 0x20, 2, 0xfc, 14, 0, 1, 0x0b];
     code.push(b1.len() as u8);
     code.extend(b1);
-    // null(i): table.get 1; ref.is_null
     let b2 = [0, 0x20, 0, 0x25, 1, 0xd1, 0x0b];
     code.push(b2.len() as u8);
     code.extend(b2);

@@ -1,12 +1,3 @@
-//! Capability-scoped Silica OS desktop compositor service (`compositor`).
-//!
-//! Serves `silica.ui.Compositor` (with `dispatch_scoped` enforcing `surface`,
-//! `shell`, and `a11y` scopes), per-surface `silica.ui.Surface` endpoints, and
-//! the aggregated root `silica.ui.A11y` endpoint — all multiplexed over a single
-//! endpoint via kernel-verified capability badges (Move #2: 1 event loop, O(1)
-//! routing, zero extra threads).
-//!
-//! Grants: 0 its `silica.ui.Compositor` endpoint, 1 `silica.device.Manager:display+input+list`.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -64,11 +55,9 @@ use silica_ui::gamma::Rect;
 
 silica_rt::main!(main);
 
-/// Grants: 0 its service endpoint, 1 `silica.device.Manager:display+input+list`.
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const DEVICES: Cap = Cap(slots::FIRST_GRANT + 1);
 
-/// Notification bitmasks on `slots::EVENTS` (below `UP = 1 << 30`, `END = 1 << 31`).
 const SIG_DEVMGR_RESTART: u64 = 1 << 0;
 const SIG_MODES: u64 = 1 << 22;
 const SIG_DISPLAY_CHANGED: u64 = 1 << 16;
@@ -76,33 +65,20 @@ const SIG_DISPLAY_GONE: u64 = 1 << 17;
 const SIG_INPUT_CHANGED: u64 = 1 << 18;
 const SIG_INPUT_GONE: u64 = 1 << 19;
 const SIG_INPUT_DATA: u64 = 1 << 20;
-/// A client's event ring or wakeup went (`cap_notice`): the client ended, or let
-/// go of its window. Its window goes at once, not at the next frame drawn.
 const SIG_SURFACE_GONE: u64 = 1 << 21;
-/// Display driver completed the in-flight `present_output` batch (real VSync pacing).
 const SIG_VSYNC_DONE: u64 = 1 << 23;
-/// `Class::Gpu` device arrived or restarted on `devmgr`.
 const SIG_GPU_CHANGED: u64 = 1 << 24;
-/// Active `Class::Gpu` driver exited; drop GPU context and fall back to CPU compositing.
 const SIG_GPU_GONE: u64 = 1 << 25;
-/// An asynchronous client `acquire_fence` passed to `Surface::present_gpu` completed on GPU hardware.
 const SIG_GPU_FENCE: u64 = 1 << 26;
 
-/// Single-endpoint badge routing bits (bit 63 is always 0 for service-manager grants).
 const BADGE_CHILD_BIT: u64 = 1 << 63;
 const BADGE_A11Y_BIT: u64 = 1 << 62;
-/// A `Compositor` capability minted by `app_grant`: the low 32 bits index
-/// `CompositorService::apps`, the application its windows belong to.
 const BADGE_APP_BIT: u64 = 1 << 61;
-/// A `silica.ui.Screencast` stream capability minted by `open_screencast` (`shell`-only).
 const BADGE_SCREENCAST_BIT: u64 = 1 << 60;
 const BADGE_SURFACE_ID_MASK: u64 = 0xFFFF_FFFF;
 
-/// Maximum simultaneous `Class::Input` devices connected at once.
 const MAX_INPUT_DEVICES: usize = 8;
-/// Maximum serialized byte length accepted in `Surface::set_a11y_tree` (4 MiB holder-paid Frame).
 const MAX_PUSHED_A11Y_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum concurrent user-consented screencast streams.
 const MAX_SCREENCASTS: usize = 16;
 
 const _: () = {
@@ -111,7 +87,6 @@ const _: () = {
     assert!(comp_proto::scope::A11Y == scope::COMPOSITOR_A11Y);
 };
 
-/// Derive a capability from `cap` with `rights` and `badge` in a free CapSpace slot.
 fn lend(cap: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     let slot = free_slot()?;
     if sys::cap_derive(slots::SPACE, slot, cap, rights, badge).is_err() {
@@ -121,9 +96,6 @@ fn lend(cap: Cap, rights: Rights, badge: u64) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
-/// Be told on `SIG_SURFACE_GONE` when the client capability in `watched` goes
-/// (`cap_notice`): the notice, whose drop ends the watch. Without a slot or
-/// the watch, the window still goes, when the compositor next looks.
 fn watch_gone(watched: Cap) -> Option<Handle> {
     let slot = free_slot()?;
     let notice = Handle::new(Cap(slot));
@@ -131,7 +103,6 @@ fn watch_gone(watched: Cap) -> Option<Handle> {
     Some(notice)
 }
 
-/// Active display output scanout buffer and compositing framebuffer.
 struct OutputBuffer {
     id: u32,
     width: u32,
@@ -139,15 +110,12 @@ struct OutputBuffer {
     x: i32,
     y: i32,
     refresh_mhz: u32,
-    // Only the compositor can write the scanout. BGRX is our native
-    // drawing format, so only RGBX hardware needs a conversion buffer.
     scanout: mem::ReadLentMemory,
     bgra: Option<Vec<u32>>,
     hw_cursor: bool,
     hw_cursor_visible: bool,
 }
 
-/// Active connection to the primary `silica.display.Device` driver.
 struct DisplayConn {
     device_id: u32,
     driver_name: String,
@@ -162,7 +130,6 @@ struct DisplayConn {
     cursor_hot: (u32, u32),
 }
 
-/// Active connection to one `silica.input.Device` driver.
 struct InputConn {
     device_id: u32,
     consumer: Consumer<8>,
@@ -170,8 +137,6 @@ struct InputConn {
     _driver: Handle,
 }
 
-/// Active hardware 3D/Venus GPU connection (`silica.gpu.Device` + `Context`).
-/// Absent on 2D-only hardware, in which case compositor runs cleanly on its CPU SIMD renderer.
 struct GpuConn {
     _device_id: u32,
     _dev_client: gpu_dev::Client<Channel, Handle>,
@@ -179,14 +144,10 @@ struct GpuConn {
     _supports_venus: bool,
 }
 
-/// Client-lent read-only BGRA8888 pixel frame (or exported `silica.gpu.Buffer`) for one surface.
 struct SurfacePixels {
-    /// Kernel `cap_notice` watch on `frame` (`SIG_SURFACE_GONE`) so revoked pixel buffers
-    /// are detected via kernel facts rather than per-frame polling (Move #2).
     _notice: Option<Handle>,
     frame: Handle,
     mapped: mem::Lent,
-    /// Optional zero-copy exported `silica.gpu.Buffer` capability + compositor-attached `res_id`.
     gpu_buf: Option<(Handle, u32)>,
     width: u32,
     height: u32,
@@ -199,8 +160,6 @@ impl SurfacePixels {
     }
 }
 
-/// Size bits of a client-lent pixel frame, checked to be a readable `Frame`
-/// holding at least `stride * height` BGRA8888 pixels.
 fn lent_frame_bits(pixels: &Handle, stride: u32, height: u32) -> Result<u8, SurfError> {
     let need_bytes = u64::from(stride).checked_mul(u64::from(height)).and_then(|n| n.checked_mul(4)).ok_or(SurfError::InvalidSize)?;
     match sys::inspect_slot(slots::SPACE, pixels.cap().0) {
@@ -248,10 +207,7 @@ impl SurfacePixels {
     }
 }
 
-/// Client-lent 4 KiB `UiEvent` ring + level-triggered seqlock `SurfaceState` slot + wakeup notification.
 struct SurfaceEvents {
-    /// The kernel's watches on `ring_cap` and `wake` (`SIG_SURFACE_GONE`),
-    /// declared first so they end before what they watch is let go.
     _notices: [Option<Handle>; 2],
     ring_cap: Handle,
     _mapped: mem::Lent,
@@ -262,10 +218,6 @@ struct SurfaceEvents {
 }
 
 impl SurfaceEvents {
-    /// Map the client-lent event `ring` (a writable frame of at least 4 KiB)
-    /// and keep its wakeup `wake`, each watched by the kernel so the window
-    /// goes when the client lets go of either. `None` when either is not
-    /// what it must be.
     fn lend(ring: Handle, wake: Handle) -> Option<Self> {
         let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
         let bits = match sys::inspect_slot(slots::SPACE, ring.cap().0) {
@@ -284,7 +236,6 @@ impl SurfaceEvents {
         Some(Self { _notices, ring_cap: ring, _mapped: mapped, producer, state_slot, last_state_serial: 0, wake })
     }
 
-    /// Publish latest level-triggered `SurfaceState` under the seqlock; signals `wake` if serial changed.
     fn publish_state(&mut self, state: silica_protocols::ui::events::SurfaceState) {
         if state.serial != self.last_state_serial {
             self.state_slot.write(&state.encode_words());
@@ -300,7 +251,6 @@ impl SurfaceEvents {
     }
 }
 
-/// Deferred GPU present awaiting hardware completion of its verified `acquire_fence`.
 struct PendingGpuPresent {
     damage: Vec<Rect>,
     frame_done: Option<Handle>,
@@ -309,7 +259,6 @@ struct PendingGpuPresent {
     release_note: Option<Handle>,
 }
 
-/// Per-surface kernel capability/memory bindings paired with `CompositorCore` state.
 struct SurfaceRuntime {
     id: u32,
     pixels: SurfaceBuffers<SurfacePixels>,
@@ -321,29 +270,21 @@ struct SurfaceRuntime {
 }
 
 impl SurfaceRuntime {
-    /// Whether the client ended: it let go of its event ring or wakeup.
     fn has_ended(&self) -> bool {
         !self.events.is_alive()
     }
 }
 
-/// Active user-consented `silica.ui.Screencast` session (`open_screencast @31`).
 struct ScreencastStream {
     id: u32,
-    /// `0` = desktop output, `1` = window surface.
     target_kind: u32,
     target_id: u32,
-    /// Kernel `cap_notice` watch on `watch` (`SIG_SURFACE_GONE`) so revoking the consent grant
-    /// in `sessiond` immediately terminates pixel delivery in O(1) (Move #2).
     _watch_notice: Option<Handle>,
     watch: Handle,
-    /// Consumer-lent writable BGRA8888 pixel Frame (`attach_buffer`).
     buffer: Option<(Handle, mem::Lent, usize)>,
-    /// Consumer wakeup `Notification` signalled when a new frame is composited.
     ready: Option<Handle>,
     seq: u64,
     dirty: bool,
-    /// Reusable title buffer borrowed by `Screencast::info`.
     cached_title: String,
 }
 
@@ -355,7 +296,6 @@ impl ScreencastStream {
 
 const MAX_PENDING_PASTES: usize = 8;
 
-/// Holder-paid lazy clipboard offer owned by the focused source surface.
 struct LazyClipboardSource {
     source_sid: u32,
     request_note: Handle,
@@ -375,7 +315,6 @@ struct PendingClipboardPaste {
     state: PasteState,
 }
 
-/// Runtime state of the `compositor` service.
 struct CompositorService {
     devices: manager::Client<Channel, Handle>,
     core: CompositorCore,
@@ -383,41 +322,24 @@ struct CompositorService {
     gpu: Option<GpuConn>,
     inputs: Vec<InputConn>,
     surfaces: Vec<SurfaceRuntime>,
-    /// Active surface ID during a `silica.ui.Surface` dispatch.
     active_surface_id: u32,
-    /// Active screencast stream ID during a `silica.ui.Screencast` dispatch.
     active_screencast_id: u32,
     screencasts: Vec<ScreencastStream>,
     next_screencast_id: u32,
-    /// Whether an async v3 `present_output` batch is in flight awaiting `SIG_VSYNC_DONE`.
     vsync_waiting: bool,
-    /// Client `frame_done` notifications queued for delivery when the current VSync finishes.
     inflight_frame_done: Vec<Handle>,
-    /// Notification armed by `poll_hotkey @24` to wake the desktop shell on global hotkeys.
     hotkey_wake: Option<Handle>,
-    /// Watchers registered via `watch_windows @21` (signaled on window/focus/title/tile/theme/lock changes).
     window_watchers: Vec<(u64, Handle)>,
-    /// Reusable reply buffers borrowed by `Compositor::Server` methods.
     idl_displays: Vec<DisplayInfo>,
     idl_displays_v2: Vec<DisplayInfoV2>,
-    /// Whether display recovery is in progress after a driver death notice.
     scale_pct: u32,
     pending_display_recovery: bool,
-    /// Badge of the `silica.ui.Compositor` call being dispatched.
     active_badge: u64,
-    /// The application the capability being dispatched was granted for
-    /// (`app_grant`), as an index into `apps`.
     active_app: Option<usize>,
-    /// Application identities named by `app_grant`, kept in `keep` so that
-    /// capabilities minted before a restart name the same applications after.
     apps: AppIdentities,
     keep: Option<Mmio>,
-    /// `watch_settled` waiters: one per caller badge (a new watch replaces
-    /// the caller's previous one), so callers bound their number.
     settled_waiters: Vec<(u64, Handle)>,
-    /// Active lazy multi-MIME clipboard source, if any.
     lazy_clipboard: Option<LazyClipboardSource>,
-    /// Bounded pending lazy clipboard pastes (`<= MAX_PENDING_PASTES`).
     pending_pastes: Vec<PendingClipboardPaste>,
     next_paste_id: u64,
 }
@@ -426,7 +348,6 @@ impl CompositorService {
     fn new(devices: manager::Client<Channel, Handle>) -> Self {
         let keep = mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok();
         let apps = keep.as_ref().map_or_else(|| AppIdentities::empty(0), kept_apps);
-        // On recovery the session already has application identities.
         let core = CompositorCore::for_session(apps.name(0).is_none());
         Self {
             devices,
@@ -458,8 +379,6 @@ impl CompositorService {
         }
     }
 
-    /// Clear any active lazy clipboard source and mark all pending pastes closed,
-    /// waking their `done` notifications immediately.
     fn clear_lazy_clipboard(&mut self) {
         self.lazy_clipboard = None;
         for p in &mut self.pending_pastes {
@@ -469,7 +388,6 @@ impl CompositorService {
         }
     }
 
-    /// Register `devmgr` watches for `Class::Display`, `Class::Gpu`, and `Class::Input` hotplug/restart.
     fn register_watches(&mut self) {
         if let Some(changed) = lend(slots::EVENTS, Rights::WRITE, SIG_DISPLAY_CHANGED) {
             let _ = self.devices.watch(manager::Class::Display, changed);
@@ -482,8 +400,6 @@ impl CompositorService {
         }
     }
 
-    /// Opportunistically attach to a `Class::Gpu` driver (`virtio-gpu` Venus/3D) for zero-copy
-    /// `attach_gpu_buffer` compositing; falls back silently to CPU SIMD compositing when absent.
     fn attach_gpu(&mut self) {
         if self.gpu.is_some() {
             return;
@@ -510,11 +426,6 @@ impl CompositorService {
         self.gpu = Some(GpuConn { _device_id: dev_id, _dev_client: dev_client, ctx, _supports_venus: supports_venus });
     }
 
-    /// Reap any surface whose client ended (its event ring was revoked), and
-    /// let go of the pixel buffers a client let go of. A revoked buffer is a
-    /// buffer gone, not a client gone: a client lets go of the one it draws
-    /// into to lend a larger size (maximize, resize), and its window stays,
-    /// drawn from whatever buffer is still shown, until it attaches again.
     fn reap_revoked_surfaces(&mut self) {
         let before = self.surfaces.len();
         let mut i = 0;
@@ -534,21 +445,17 @@ impl CompositorService {
                 if sr.pixels.front().is_none() {
                     self.core.detach_surface(id);
                 } else {
-                    // What is shown changed: draw the window again.
                     self.core.show_surface(id, &[]);
                 }
             }
             i += 1;
         }
         if self.surfaces.len() != before {
-            // The keyboard went to another window, which draws that.
             self.flush_surface_events();
         }
-        // Reap any user-consented screencast whose grant watch was revoked in `sessiond` (O(1) teardown).
         self.screencasts.retain(ScreencastStream::is_alive);
     }
 
-    /// Open and attach to the primary `Class::Display` driver (`virtio-gpu` preferred, then `fbdisplay`).
     fn attach_display(&mut self) {
         if self.display.is_some() {
             return;
@@ -569,7 +476,6 @@ impl CompositorService {
         if candidates.is_empty() {
             return;
         }
-        // Prefer `virtio-gpu` (multi-output + ZeroCopy + HW cursor) ahead of `fbdisplay`.
         candidates.sort_by_key(|(_, name)| if name == "virtio-gpu" { 0u8 } else { 1u8 });
 
         for (dev_id, driver_name) in candidates {
@@ -613,8 +519,6 @@ impl CompositorService {
 
     fn refresh_modes(&mut self) {
         let Some(mut conn) = self.display.take() else { return };
-        // Coalesced signals are hints. Compare current facts, including
-        // position and connection count, before revoking any scanout.
         let unchanged = conn.client.outputs().is_ok_and(|r| {
             r.outputs
                 .iter()
@@ -622,8 +526,6 @@ impl CompositorService {
                 .map(|o| (o.id, o.x, o.y, o.mode.width, o.mode.height))
                 .eq(conn.outputs.iter().map(|o| (o.id, o.x, o.y, o.width, o.height)))
         });
-        // A -> B -> A may leave identical dimensions and a detached
-        // resource. A zero-area present checks the binding without a DMA.
         if unchanged
             && conn.outputs.iter().all(|out| {
                 let empty = DisplayRect { x: 0, y: 0, width: 0, height: 0 };
@@ -669,7 +571,6 @@ impl CompositorService {
             refresh_mhz: u32,
         }
 
-        // Enumerate outputs via v3 `outputs()`, falling back to v1/v2 `mode()`.
         let (v3, raw_outputs): (bool, Vec<RawOutput>) = match client.outputs() {
             Ok(rep) => {
                 let mut list = Vec::new();
@@ -713,7 +614,6 @@ impl CompositorService {
             return None;
         }
 
-        // Prepare optional 64x64 RGBA hardware cursor buffer (16 KiB) with exact (0, 0) hotspot.
         let mut init_hot = (0u32, 0u32);
         let cursor_shm = SharedMemory::new(14).ok().inspect(|shm| {
             let mut rgba = [0u8; 64 * 64 * 4];
@@ -748,7 +648,6 @@ impl CompositorService {
                 continue;
             }
 
-            // Probe hardware cursor plane on v3 outputs (succeeds on virtio-gpu, cleanly refused on fbdisplay).
             let mut hw_cursor = false;
             let mut hw_cursor_visible = false;
             if v3
@@ -760,7 +659,6 @@ impl CompositorService {
                 if out_idx == 0 {
                     hw_cursor_visible = true;
                 } else {
-                    // Hide on secondary outputs until the pointer enters them (zero multi-output ghosting).
                     let _ = client.set_cursor(id, None, i32::MIN, i32::MIN, 0, 0);
                 }
             }
@@ -781,8 +679,6 @@ impl CompositorService {
         let variable = if let Some(out) = outputs.first() {
             client.watch_modes(out.id, out.scanout.lend().ok()?, lend(slots::EVENTS, Rights::WRITE, SIG_MODES)?).is_ok()
         } else if v3 && (watching || !had_heads) {
-            // Keep the connection and its mode watch even when the new
-            // scanout could not be allocated. A later mode can fit again.
             true
         } else {
             return None;
@@ -813,7 +709,6 @@ impl CompositorService {
         self.attach_display();
     }
 
-    /// Synchronize connected `Class::Input` devices with `devmgr` (handles hotplug & driver restarts).
     fn sync_inputs(&mut self) {
         let mut listed_ids: Vec<u32> = Vec::new();
         let mut from = 0u32;
@@ -829,10 +724,8 @@ impl CompositorService {
             from = listed.next;
         }
 
-        // Drop devices that disappeared from `devmgr`.
         self.inputs.retain(|inp| listed_ids.contains(&inp.device_id));
 
-        // Open any newly arrived or restarted input devices.
         for dev_id in listed_ids {
             if self.inputs.len() >= MAX_INPUT_DEVICES {
                 break;
@@ -868,18 +761,14 @@ impl CompositorService {
         }
     }
 
-    /// Whether EVERY active output supports a hardware cursor plane (when false, SW cursor damage is tracked).
     fn all_outputs_hw_cursor(&self) -> bool {
         self.display.as_ref().is_some_and(|d| !d.outputs.is_empty() && d.outputs.iter().all(|o| o.hw_cursor))
     }
 
-    /// Whether ANY active output supports a hardware cursor plane.
     fn any_output_hw_cursor(&self) -> bool {
         self.display.as_ref().is_some_and(|d| d.outputs.iter().any(|o| o.hw_cursor))
     }
 
-    /// Update hardware cursor position, shape bitmap, HiDPI scale, custom cursor, hotspot, and
-    /// visibility across all outputs (explicitly hiding on `!inside` or `Cursor::None`).
     fn update_hw_cursors(&mut self) {
         let (cx, cy, visible) = self.core.cursor();
         let shape = self.core.effective_cursor();
@@ -954,7 +843,6 @@ impl CompositorService {
         }
     }
 
-    /// Drain all pending hardware input events from connected `silica.input.Device` rings.
     fn drain_inputs(&mut self) {
         let now_ns = silica_rt::clock().now();
         let all_hw_cursor = self.all_outputs_hw_cursor();
@@ -1032,14 +920,10 @@ impl CompositorService {
         }
     }
 
-    /// Publish latest level-triggered `SurfaceState` under each surface's seqlock,
-    /// and push edge `UiEvent`s into its client-lent `Producer<16>` ring.
     fn flush_surface_events(&mut self) {
         const RESERVED_SLOTS: u32 = 16;
         const MAX_PENDING_CRITICAL: usize = 32;
 
-        // Always sync the seqlock state slot for every live surface first so level-triggered
-        // configure/focus/theme/accent/tile/closed state is never lost on ring overflow.
         for sr in &mut self.surfaces {
             if let Some(state) = self.core.latest_surface_state(sr.id) {
                 sr.events.publish_state(state);
@@ -1047,7 +931,6 @@ impl CompositorService {
         }
 
         let events = self.core.drain_surface_events();
-        // First try draining any previously buffered critical events across all surfaces.
         for sr in &mut self.surfaces {
             if sr.pending_events.is_empty() {
                 continue;
@@ -1078,7 +961,6 @@ impl CompositorService {
             let ev_state = &mut sr.events;
             let is_move = matches!(ev, UiEvent::PointerMove { .. });
             if is_move {
-                // Drop redundant PointerMove whenever ring has < 16 free slots or critical events are backed up.
                 if !sr.pending_events.is_empty() || ev_state.producer.room() < RESERVED_SLOTS {
                     continue;
                 }
@@ -1090,9 +972,6 @@ impl CompositorService {
                     let _ = sys::signal(ev_state.wake.cap());
                 }
             } else {
-                // Buffer critical events in a bounded pending queue. A `Configure`
-                // carries the window's whole state, so the latest replaces any one
-                // still pending and is never dropped.
                 if matches!(ev, UiEvent::Configure { .. }) {
                     match sr.pending_events.iter_mut().find(|p| matches!(p, UiEvent::Configure { .. })) {
                         Some(pending) => *pending = ev,
@@ -1105,7 +984,6 @@ impl CompositorService {
         }
     }
 
-    /// Wake the desktop shell if a global hotkey is queued or open windows changed.
     fn notify_shell_if_pending(&mut self) {
         if self.core.has_pending_hotkey()
             && let Some(wake) = &self.hotkey_wake
@@ -1122,8 +1000,6 @@ impl CompositorService {
         }
     }
 
-    /// Deliver pending `frame_done` notifications for all presented surfaces (including
-    /// occluded and minimized surfaces so frame pacing never stalls).
     fn deliver_frame_done(&mut self) {
         let _ = self.core.take_frame_done_windows();
         for sr in &mut self.surfaces {
@@ -1133,14 +1009,12 @@ impl CompositorService {
         }
     }
 
-    /// Deliver `frame_done` notifications that were waiting on the in-flight VSync completion.
     fn deliver_inflight_frame_done(&mut self) {
         for note in self.inflight_frame_done.drain(..) {
             let _ = sys::signal(note.cap());
         }
     }
 
-    /// Wake active `silica.ui.Screencast` consumers whose target just received a new frame.
     fn notify_screencasts(&mut self) {
         for sc in &mut self.screencasts {
             sc.dirty = true;
@@ -1150,8 +1024,6 @@ impl CompositorService {
         }
     }
 
-    /// Composite dirty rectangles directly into each read-lent scanout and present only
-    /// damaged regions, paced by real v3 display VSync completion (`SIG_VSYNC_DONE`).
     fn flush_outputs(&mut self) {
         self.flush_outputs_inner(false);
     }
@@ -1163,12 +1035,9 @@ impl CompositorService {
             return;
         }
         if !force_sync && self.vsync_waiting {
-            // Coalesce damage while the previous v3 display present batch is in flight;
-            // `SIG_VSYNC_DONE` will immediately flush accumulated damage with zero wasted frames.
             return;
         }
         if !self.core.any_dirty() {
-            // Nothing waits to be drawn: what was presented is on screen (or occluded/minimized).
             self.deliver_frame_done();
             self.core.mark_composited();
             self.signal_settled();
@@ -1190,9 +1059,6 @@ impl CompositorService {
                 let width = out.width;
                 let height = out.height;
                 let hw_cursor = out.hw_cursor;
-                // Zero-copy direct GPU scanout fast path: when an unoccluded fullscreen
-                // surface has an imported GPU resource matching the output dimensions,
-                // skip CPU composition and flip the GPU scanout plane directly.
                 if disp.v3
                     && let Some(cand_sid) = self.core.direct_scanout_candidate(idx, hw_cursor)
                     && let Some(res_id) = surfaces
@@ -1248,7 +1114,6 @@ impl CompositorService {
                                 Ok(())
                             }
                             Err(CallError::Error(_)) => {
-                                // Software-only display (e.g. fbdisplay): mark dirty to repaint on CPU scanout.
                                 self.core.mark_all_outputs_dirty();
                                 Ok(())
                             }
@@ -1280,8 +1145,6 @@ impl CompositorService {
             self.deliver_frame_done();
             self.handle_display_gone();
         } else if armed_vsync {
-            // Defer `frame_done` delivery and `mark_composited` until `SIG_VSYNC_DONE` arrives
-            // from the display driver (true VSync pacing with zero polling).
             self.vsync_waiting = true;
             let _ = self.core.take_frame_done_windows();
             for sr in &mut self.surfaces {
@@ -1299,8 +1162,6 @@ impl CompositorService {
         self.notify_window_watchers();
     }
 
-    /// Signal every `watch_settled` waiter once every window on screen shows
-    /// its latest state.
     fn signal_settled(&mut self) {
         if self.settled_waiters.is_empty() || self.core.unsettled() != 0 {
             return;
@@ -1310,8 +1171,6 @@ impl CompositorService {
         }
     }
 
-    /// Answer `silica.ui.A11y::snapshot` directly from the cached root tree + client-pushed
-    /// subtrees (strictly non-blocking: zero outbound IPC calls to client apps).
     fn answer_a11y_snapshot(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
         let req = match SnapshotRequest::decode_message(request, caps) {
             Ok(r) => r,
@@ -1402,7 +1261,6 @@ impl CompositorService {
         }
     }
 
-    /// Clean shutdown on `silica_rt::END`.
     fn shutdown(&mut self) -> ! {
         self.screencasts.clear();
         self.surfaces.clear();
@@ -1427,9 +1285,6 @@ impl comp_proto::Server<Handle> for CompositorService {
         events: Handle,
         ring_version: u32,
     ) -> Result<CreateWindowReply<Handle>, CompError> {
-        // Whose window this is comes from the capability, never the request:
-        // an application's from its `app_grant`; one with no application
-        // only for the shell's own surfaces.
         let app_id = match self.active_app {
             Some(i) => self.apps.name(i).map(String::from).ok_or(CompError::NoIdentity)?,
             None if scope::has(self.active_badge, scope::COMPOSITOR_SHELL) && matches!(role, SurfaceRole::Login | SurfaceRole::Overlay) => {
@@ -1458,7 +1313,6 @@ impl comp_proto::Server<Handle> for CompositorService {
             active_release_note: None,
             pending_gpu_present: None,
         });
-        // The window's first `Configure` is in its seqlock & ring before the reply.
         self.flush_surface_events();
         let badge = BADGE_CHILD_BIT | u64::from(surface_id);
         let surface = Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge);
@@ -1515,7 +1369,6 @@ impl comp_proto::Server<Handle> for CompositorService {
         if ring_version != EVENT_RING_VERSION {
             return Err(CompError::Unsupported);
         }
-        // Trust boundary: a surface-scoped app may only anchor a popup to a window owned by its own app identity.
         let is_shell = scope::has(self.active_badge, scope::COMPOSITOR_SHELL);
         let parent_app = self.core.window(parent_id).map(|w| w.app_id.as_str()).ok_or(CompError::Unsupported)?;
         if !is_shell {
@@ -1560,12 +1413,8 @@ impl comp_proto::Server<Handle> for CompositorService {
             GrantError::Full => CompError::TooManyApps,
         })?;
         if added {
-            // Kept before the capability exists, so no capability ever names
-            // an index a restarted compositor does not know.
             match &self.keep {
                 Some(keep) => keep.write_bytes(0, &self.apps.encode()),
-                // Without its kept page the compositor cannot promise an
-                // index names the same application after a restart.
                 None => return Err(CompError::Unsupported),
             }
         }
@@ -1734,7 +1583,6 @@ impl comp_proto::Server<Handle> for CompositorService {
     }
 
     fn windows<'a>(&'a mut self) -> WindowsReply<'a> {
-        // Handled directly in `Events::call` via `answer_windows`.
         WindowsReply { windows: Array::new(&[]) }
     }
 
@@ -1956,15 +1804,11 @@ impl surface::Server<Handle> for CompositorService {
         if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM || stride < width || stride > MAX_SURFACE_DIM {
             return Err(SurfError::InvalidSize);
         }
-        // Only the size the compositor configured (and the client acknowledged):
-        // refused before anything changes, so the buffers on screen stay.
         self.core.check_attach(sid, width, height)?;
         let bits = lent_frame_bits(&pixels, stride, height)?;
         let Some(sr) = self.surfaces.iter_mut().find(|s| s.id == sid) else {
             return Err(SurfError::Closed);
         };
-        // Release the old lent mappings (front and back) first so their virtual
-        // address ranges are immediately reused for the resized frame.
         sr.pixels = SurfaceBuffers::new();
         let mapped = mem::Lent::map(pixels.cap(), bits, Rights::READ).map_err(|_| SurfError::BadMemory)?;
         let _notice = watch_gone(pixels.cap());
@@ -1988,7 +1832,6 @@ impl surface::Server<Handle> for CompositorService {
         let shown_back = sr.pixels.shown_index() == 1;
         drop(sr.pixels.attach_back(SurfacePixels { _notice, frame: pixels, mapped, gpu_buf: None, width, height, stride })?);
         if shown_back {
-            // The frame on screen changed: recomposite the whole surface.
             self.core.show_surface(sid, &[]);
             self.flush_outputs();
         }
@@ -2019,7 +1862,6 @@ impl surface::Server<Handle> for CompositorService {
                 _ => return Err(SurfError::BadMemory),
             }
         }
-        // From here on only `buffer` is read: the other is the client's to draw into.
         sr.pixels.commit(buffer)?;
         let mut rects = Vec::new();
         for r in damage.iter().take(32) {
@@ -2199,7 +2041,6 @@ impl surface::Server<Handle> for CompositorService {
     }
 
     fn clipboard_types<'a>(&'a mut self) -> Result<ClipboardTypesReply<'a>, SurfError> {
-        // Handled directly in `Events::call` via `answer_clipboard_types`.
         Ok(ClipboardTypesReply { mime_types: Array::new(&[]) })
     }
 
@@ -2316,7 +2157,6 @@ impl surface::Server<Handle> for CompositorService {
     }
 
     fn drag_types<'a>(&'a mut self) -> Result<DragTypesReply<'a>, SurfError> {
-        // Handled directly in `Events::call` via `answer_drag_types`.
         Ok(DragTypesReply { mime_types: Array::new(&[]) })
     }
 
@@ -2406,10 +2246,6 @@ impl surface::Server<Handle> for CompositorService {
         if slot == 0 {
             self.core.check_attach(sid, width, height)?;
         }
-        // Verify and import the exported `silica.gpu.Buffer` capability strictly
-        // through our own trusted GPU driver context (`Context::import_buffer @9`).
-        // The compositor NEVER makes IPC calls into an untrusted client-supplied
-        // endpoint (eliminating the confused-deputy / stalled-endpoint freeze).
         let buf_cap = buffer.cap();
         let need_bytes = u64::from(stride).checked_mul(u64::from(height)).ok_or(SurfError::InvalidSize)?;
         let gpu = self.gpu.as_mut().ok_or(SurfError::BadMemory)?;
@@ -2468,8 +2304,6 @@ impl surface::Server<Handle> for CompositorService {
             None => None,
         };
         if let Some(fence) = acquire_fence {
-            // Verify and wait asynchronously on `acquire_fence` strictly via our
-            // trusted GPU driver context (`Context::import_fence @10`).
             let gpu = self.gpu.as_mut().ok_or(SurfError::BadMemory)?;
             let note = lend(slots::EVENTS, Rights::WRITE, SIG_GPU_FENCE).ok_or(SurfError::BadMemory)?;
             let rep = gpu.ctx.import_fence(fence, note).map_err(|_| SurfError::BadMemory)?;
@@ -2566,8 +2400,6 @@ impl surface::Server<Handle> for CompositorService {
         }
         buf.resize(byte_len, 0);
         lent.region().read_bytes(0, &mut buf);
-        // Delta patch wire format: u32 removal_count, followed by removal_count * u32 node ids,
-        // followed by standard `decode_a11y_frame` payload for upserted nodes (if non-empty).
         let rem_count = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         let rem_end = 4usize.checked_add(rem_count.checked_mul(4).ok_or(SurfError::InvalidSize)?).ok_or(SurfError::InvalidSize)?;
         if rem_end > buf.len() {
@@ -2627,7 +2459,6 @@ impl surface::Server<Handle> for CompositorService {
         if !done_ok {
             return Err(SurfError::BadMemory);
         }
-        // Eager fast path when no lazy clipboard source is active.
         if self.lazy_clipboard.is_none() {
             let bytes = self.core.clipboard_read(sid, mime_type)?;
             let cap_bytes = 1usize.checked_shl(u32::from(dst_bits)).unwrap_or(0);
@@ -2642,7 +2473,6 @@ impl surface::Server<Handle> for CompositorService {
         if !self.core.clipboard_has_mime(sid, mime_type)? {
             return Err(SurfError::Denied);
         }
-        // Replace any prior pending paste from this surface and bound total queue.
         self.pending_pastes.retain(|p| p.paster_sid != sid);
         if self.pending_pastes.len() >= MAX_PENDING_PASTES {
             if let Some(pos) = self.pending_pastes.iter().position(|p| !matches!(p.state, PasteState::Pending { .. })) {
@@ -2714,7 +2544,6 @@ impl surface::Server<Handle> for CompositorService {
             let _ = sys::signal(done.cap());
             SurfError::BadMemory
         })?;
-        // Direct Frame -> Frame copy in 16 KiB stack chunks (zero compositor heap allocation).
         let mut chunk = [0u8; 16384];
         let mut off = 0usize;
         while off < byte_len {
@@ -2749,7 +2578,6 @@ impl surface::Server<Handle> for CompositorService {
 
 impl a11y::Server<Handle> for CompositorService {
     fn snapshot<'a>(&'a mut self, _start_index: u32) -> SnapshotReply<'a> {
-        // Handled directly in `Events::call` via `answer_a11y_snapshot`.
         SnapshotReply { nodes: Array::new(&[]), total: 0, generation: self.core.a11y_tree().generation() }
     }
 
@@ -2925,7 +2753,6 @@ impl screencast::Server<Handle> for CompositorService {
             });
         }
 
-        // Window capture: copy directly from the target surface's shown BGRA buffer.
         let Some(sr) = self.surfaces.iter().find(|s| s.id == target_id) else {
             return Err(ScreencastError::Closed);
         };
@@ -2986,8 +2813,6 @@ impl Events for CompositorService {
         reply_caps: &mut CapList<Handle>,
     ) -> usize {
         if badge & BADGE_CHILD_BIT == 0 || badge & BADGE_APP_BIT != 0 {
-            // A service manager grant carries its scopes; an `app_grant`
-            // capability carries `surface` and the application it names.
             let (scopes, app) = if badge & BADGE_CHILD_BIT == 0 {
                 (scope::of(badge), None)
             } else {
@@ -3066,7 +2891,6 @@ impl Events for CompositorService {
             self.drain_inputs();
         }
         if bits & SIG_SURFACE_GONE != 0 {
-            // Reap revoked surfaces/buffers/screencasts via kernel `cap_notice` and repaint what was under them.
             self.reap_revoked_surfaces();
             self.flush_outputs();
         }
@@ -3106,7 +2930,6 @@ impl Events for CompositorService {
     }
 
     fn deadline(&self) -> Option<u64> {
-        // Strictly `None` whenever no animation or held-key repeat is active -> 0 idle wakeups over 60 s.
         self.core.next_deadline()
     }
 
@@ -3139,7 +2962,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     serve_events(ENDPOINT, slots::EVENTS, &mut service)
 }
 
-/// The application identities kept in `keep` (empty on a first start).
 fn kept_apps(keep: &Mmio) -> AppIdentities {
     let mut page = silica_rt::alloc::vec![0u8; 1 << slots::KEEP_BITS];
     keep.read_bytes(0, &mut page);

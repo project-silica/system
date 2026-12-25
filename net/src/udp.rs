@@ -1,6 +1,3 @@
-//! Dual-stack holder-paid UDP sockets (`silica.net.Udp`), opened via
-//! `silica.net.Tcp::open_udp_v2` over a caller-lent shared ring `Frame`.
-
 use silica_protocols::net::{tcp as tcp_proto, udp as proto};
 use silica_rt::ipc::{Channel, Handle};
 use silica_rt::mem::{Memory, Object};
@@ -9,23 +6,15 @@ use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 
 pub use proto::{Endpoint, Error, SockAddr};
 
-/// Maximum single UDP datagram payload supported by `netd` (1500 MTU - 20 IPv4 - 8 UDP).
 pub const MAX_DATAGRAM: usize = 1472;
-/// Fixed datagram frame header inside the caller-lent UDP ring.
 pub const FRAME_HDR: usize = 24;
-/// Default caller-lent ring size (`2^16 = 64 KiB`, 32 KiB RX + 32 KiB TX).
 pub const DEFAULT_RING_BITS: u8 = 16;
 
-/// Why a UDP operation failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// The socket refused the call.
     Refused(Error),
-    /// Opening the socket on `silica.net.Tcp` was refused.
     Open(tcp_proto::Error),
-    /// Transport or protocol failure talking to the stack.
     Stack,
-    /// Local capability slot or notification allocation failed.
     NoRoom,
 }
 
@@ -61,7 +50,6 @@ impl Note {
     }
 }
 
-/// An owned dual-stack holder-paid UDP socket backed by a caller-lent ring `Frame`.
 pub struct UdpSocket {
     client: proto::Client<Channel, Handle>,
     _cap: Handle,
@@ -75,26 +63,21 @@ pub struct UdpSocket {
 }
 
 impl UdpSocket {
-    /// Open an IPv4 UDP socket on `stack` (`silica.net.Tcp`) bound to `0.0.0.0:port`
-    /// (`0` for ephemeral, non-zero matching `listen=<port>`).
     pub fn open(stack: Cap, port: u16) -> Result<UdpSocket, Failure> {
         let bind = tcp_proto::SockAddr { v6: false, hi: 0, lo: 0, port };
         Self::open_v2(stack, bind, DEFAULT_RING_BITS)
     }
 
-    /// Like [`UdpSocket::open`], signalling `bit` on `note` when datagrams arrive.
     pub fn open_on(stack: Cap, port: u16, note: Cap, bit: u64) -> Result<UdpSocket, Failure> {
         let bind = tcp_proto::SockAddr { v6: false, hi: 0, lo: 0, port };
         Self::open_v2_on(stack, bind, DEFAULT_RING_BITS, note, bit)
     }
 
-    /// Open a dual-stack IPv4/IPv6 holder-paid UDP socket with a `2^ring_bits` ring `Frame`.
     pub fn open_v2(stack: Cap, bind: tcp_proto::SockAddr, ring_bits: u8) -> Result<UdpSocket, Failure> {
         let note = Object::new(ObjectType::Notification, 0).map_err(|_| Failure::NoRoom)?;
         Self::make(stack, bind, ring_bits, Note::Own(note), 1)
     }
 
-    /// Like [`UdpSocket::open_v2`], signalling `bit` on the caller's shared `note`.
     pub fn open_v2_on(stack: Cap, bind: tcp_proto::SockAddr, ring_bits: u8, note: Cap, bit: u64) -> Result<UdpSocket, Failure> {
         Self::make(stack, bind, ring_bits, Note::Shared(note), bit)
     }
@@ -126,47 +109,38 @@ impl UdpSocket {
         Ok(UdpSocket { client, _cap: cap, _ring: ring, rx, tx, requests: reply.requests, note, local, closed: false })
     }
 
-    /// The bound local UDP port.
     pub fn local_port(&self) -> u16 {
         self.local.port
     }
 
-    /// The bound local dual-stack address snapshot from `open_udp_v2`.
     pub fn bound_addr(&self) -> SockAddr {
         self.local.clone()
     }
 
-    /// The underlying `silica.net.Udp` endpoint capability.
     pub fn cap(&self) -> Cap {
         self._cap.cap()
     }
 
-    /// The notification signalled when a datagram arrives.
     pub fn note(&self) -> Cap {
         self.note.cap()
     }
 
-    /// Query the socket's bound IPv4 address and port from `netd`.
     pub fn local_endpoint(&mut self) -> Result<Endpoint, Failure> {
         Ok(self.client.local_endpoint()?.endpoint)
     }
 
-    /// Query the socket's bound dual-stack address and port from `netd`.
     pub fn local_addr(&mut self) -> Result<SockAddr, Failure> {
         Ok(self.client.local_addr()?.addr)
     }
 
-    /// Send one IPv4 datagram synchronously (validating peer scope & size via RPC).
     pub fn send_to(&mut self, peer: Endpoint, data: &[u8]) -> Result<usize, Failure> {
         Ok(self.client.send_to(peer, data)?.sent as usize)
     }
 
-    /// Send one dual-stack datagram synchronously (validating peer scope & size via RPC).
     pub fn send_to_v2(&mut self, peer: SockAddr, data: &[u8]) -> Result<usize, Failure> {
         Ok(self.client.send_to_v2(peer, data)?.sent as usize)
     }
 
-    /// Enqueue one dual-stack datagram directly into the holder-paid TX ring (zero IPC).
     pub fn send_to_ring(&mut self, peer: SockAddr, data: &[u8]) -> Result<usize, Failure> {
         if data.len() > MAX_DATAGRAM {
             return Err(Failure::Refused(Error::TooLarge));
@@ -192,7 +166,6 @@ impl UdpSocket {
         Ok(data.len())
     }
 
-    /// Dequeue the oldest received dual-stack datagram from the holder-paid RX ring (zero IPC).
     pub fn recv_from_v2(&mut self, buf: &mut [u8]) -> Result<(usize, SockAddr), Failure> {
         let avail = self.rx.available().map_err(|_| Failure::Stack)?;
         if avail < FRAME_HDR {
@@ -228,19 +201,16 @@ impl UdpSocket {
         Ok((read, peer))
     }
 
-    /// Dequeue the oldest received IPv4 datagram from the holder-paid RX ring.
     pub fn recv_from(&mut self, buf: &mut [u8]) -> Result<(usize, Endpoint), Failure> {
         let (n, peer) = self.recv_from_v2(buf)?;
         let address = if peer.v6 { 0 } else { (peer.hi >> 32) as u32 };
         Ok((n, Endpoint { address, port: peer.port }))
     }
 
-    /// Arm RX wake notification before sleeping (`false` if a datagram is already queued).
     pub fn sleep_read(&mut self) -> bool {
         self.rx.sleep()
     }
 
-    /// Wait for the socket's notification (or until `deadline` in monotonic ns).
     pub fn wait(&self, deadline: Option<u64>) -> u64 {
         match sys::recv(self.note.cap(), deadline.map_or(Wait::Forever, Wait::Until)) {
             Ok(m) => m.badge,
@@ -248,18 +218,15 @@ impl UdpSocket {
         }
     }
 
-    /// Configure per-socket UDP and IP options (`UdpOptions`).
     pub fn set_options(&mut self, options: silica_protocols::net::udp::UdpOptions) -> Result<(), Failure> {
         self.client.set_options(options)?;
         Ok(())
     }
 
-    /// Read active per-socket UDP and IP options (`UdpOptions`).
     pub fn get_options(&mut self) -> Result<silica_protocols::net::udp::UdpOptions, Failure> {
         Ok(self.client.get_options()?.options)
     }
 
-    /// Close the socket explicitly and release its port and ring mapping.
     pub fn close(mut self) -> Result<(), Failure> {
         self.closed = true;
         self.client.close()?;

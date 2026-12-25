@@ -1,23 +1,3 @@
-//! FAT12, FAT16 and FAT32, with long names: the EFI system partition and
-//! most removable media. Read and written.
-//!
-//! # Names
-//!
-//! Names keep their case and are not told apart by it. A name is the
-//! entry's long name when it has one, else its 8.3 name; an entry whose
-//! name cannot be a `silica.fs` name (or is 8.3 in a code page) is not
-//! there. A name made here that is not 8.3 as it stands gets a long name
-//! and an alias (`NAME~1.EXT`) no other entry of its directory has.
-//!
-//! # What a crash leaves
-//!
-//! FAT has no journal. Changes are ordered so that power lost between two
-//! writes leaves clusters no file owns (space lost until a check finds
-//! it), never a cluster two files own or an entry that points at clusters
-//! not its own: new clusters are marked used before anything points at
-//! them, an entry is updated after its clusters, and clusters are freed
-//! after the entry that owned them is gone. What `sync` returned for is
-//! on the medium.
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
@@ -28,9 +8,7 @@ use crate::{
     valid_name, write_at,
 };
 
-/// Entries a directory may have (the format's own limit).
 const DIR_ENTRIES: u32 = 65536;
-/// The longest a file may be.
 const MAX_FILE: u64 = 0xFFFF_FFFF;
 
 const ATTR_READ_ONLY: u8 = 0x01;
@@ -39,14 +17,10 @@ const ATTR_DIR: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_LONG: u8 = 0x0F;
 
-/// One entry of a directory, with its long name if it has one.
 struct Found {
-    /// Where the 8.3 entry is, and where its set starts (long name
-    /// entries come first).
     index: u32,
     first: u32,
     name: String,
-    /// The 8.3 name as text, when the entry has a long name too.
     alias: Option<String>,
     raw: [u8; 32],
 }
@@ -76,40 +50,29 @@ impl Found {
 pub struct Fat<M: Media> {
     m: M,
     read_only: bool,
-    /// 12, 16 or 32.
     bits: u8,
     cluster_bytes: u64,
-    /// The file allocation tables: where the first is, how long each is,
-    /// and how many are kept alike.
     fat_at: u64,
     fat_bytes: u64,
     fats: u64,
-    /// FAT12 and FAT16: the root directory's fixed place.
     root_at: u64,
     root_entries: u32,
-    /// FAT32: the root directory's first cluster (else 0).
     root_cluster: u32,
     data_at: u64,
-    /// Clusters are numbered from 2 to below this.
     end: u32,
     fsinfo_at: Option<u64>,
-    /// FSInfo says the free count is not known (it is not, between syncs).
     info_stale: bool,
     hint: u32,
     free: Option<u32>,
     objects: Objects,
-    /// The last place reached in a chain: its first cluster, how far, and
-    /// the cluster there.
     reached: (u32, u64, u32),
     failed: bool,
 }
 
-/// The sum that ties long name entries to their 8.3 entry.
 fn checksum(short: &[u8]) -> u8 {
     short.iter().take(11).fold(0u8, |sum, c| sum.rotate_right(1).wrapping_add(*c))
 }
 
-/// The 8.3 name of an entry as text, when it is plain ASCII.
 fn short_name(raw: &[u8; 32]) -> Option<String> {
     let mut s = String::new();
     let (base, ext) = (raw[..8].trim_ascii_end(), raw[8..11].trim_ascii_end());
@@ -130,13 +93,10 @@ fn short_name(raw: &[u8; 32]) -> Option<String> {
     Some(s)
 }
 
-/// Whether `c` may stand in an 8.3 name.
 fn short_char(c: u8) -> bool {
     c.is_ascii_uppercase() || c.is_ascii_digit() || b"!#$%&'()-@^_`{}~".contains(&c)
 }
 
-/// `name` as an 8.3 entry's name and case bits, when it is one as it
-/// stands.
 fn as_short(name: &str) -> Option<([u8; 11], u8)> {
     let (base, ext) = match name.rsplit_once('.') {
         Some((b, e)) => (b, e),
@@ -158,7 +118,6 @@ fn as_short(name: &str) -> Option<([u8; 11], u8)> {
             }
             out[at + i] = c;
         }
-        // One case a part: what the case bits can say.
         if lower && upper {
             return None;
         }
@@ -169,7 +128,6 @@ fn as_short(name: &str) -> Option<([u8; 11], u8)> {
     Some((out, case))
 }
 
-/// Whether `name` can be a long name.
 fn valid_long(name: &str) -> bool {
     valid_name(name).is_ok()
         && name.encode_utf16().count() <= 255
@@ -179,7 +137,6 @@ fn valid_long(name: &str) -> bool {
 }
 
 impl<M: Media> Fat<M> {
-    /// The volume on `m`.
     pub fn mount(mut m: M, read_only: bool) -> Result<Fat<M>, Error> {
         let mut b = [0u8; 512];
         read_at(&mut m, 0, &mut b)?;
@@ -215,7 +172,6 @@ impl<M: Media> Fat<M> {
             _ => return Err(Error::Corrupt),
         };
         let end = clusters as u32 + 2;
-        // The table has an entry for every cluster.
         if fat_sectors * sector * 8 / u64::from(bits) < u64::from(end) {
             return Err(Error::Corrupt);
         }
@@ -225,7 +181,6 @@ impl<M: Media> Fat<M> {
             if root_entries != 0 || !(2..end).contains(&root_cluster) {
                 return Err(Error::Corrupt);
             }
-            // Mirroring off: one table is the volume's, the other stale.
             if le16(&b, 40) & 0x80 != 0 {
                 let active = u64::from(le16(&b, 40) & 0xF);
                 if active >= fats {
@@ -274,8 +229,6 @@ impl<M: Media> Fat<M> {
         r
     }
 
-    /// The table's word for `cluster`: the next of its chain (`None`:
-    /// it is the last), 0 for a free one.
     fn next(&mut self, cluster: u32) -> Result<Option<u32>, Error> {
         if !(2..self.end).contains(&cluster) {
             return Err(Error::Corrupt);
@@ -308,13 +261,10 @@ impl<M: Media> Fat<M> {
         } else if (2..self.end).contains(&v) {
             Ok(Some(v))
         } else {
-            // A bad-cluster mark or a number off the volume, in a chain.
             Err(Error::Corrupt)
         }
     }
 
-    /// Set the table's word for `cluster`: `Some(n)` the next of its
-    /// chain (0: free), `None` the last.
     fn set(&mut self, cluster: u32, to: Option<u32>) -> Result<(), Error> {
         if !(2..self.end).contains(&cluster) {
             return Err(Error::Corrupt);
@@ -334,7 +284,6 @@ impl<M: Media> Fat<M> {
                 }
                 16 => self.put(base + u64::from(cluster) * 2, &(v as u16).to_le_bytes())?,
                 _ => {
-                    // The top four bits are not the chain's.
                     let at = base + u64::from(cluster) * 4;
                     read_at(&mut self.m, at, &mut b)?;
                     let new = le32(&b, 0) & 0xF000_0000 | v & 0x0FFF_FFFF;
@@ -352,8 +301,6 @@ impl<M: Media> Fat<M> {
         Ok(self.data_at + u64::from(cluster - 2) * self.cluster_bytes)
     }
 
-    /// The `n`th cluster of the chain that starts at `first`; `None` when
-    /// the chain is shorter.
     fn seek(&mut self, first: u32, n: u64) -> Result<Option<u32>, Error> {
         let (mut at, mut cluster) = match self.reached {
             (f, at, cluster) if f == first && at <= n => (at, cluster),
@@ -374,7 +321,6 @@ impl<M: Media> Fat<M> {
         Ok(Some(cluster))
     }
 
-    /// How many free clusters there are.
     fn count_free(&mut self) -> Result<u32, Error> {
         if let Some(free) = self.free {
             return Ok(free);
@@ -385,7 +331,6 @@ impl<M: Media> Fat<M> {
                 free += u32::from(self.next(c).is_ok_and(|n| n == Some(0)));
             }
         } else {
-            // The table in pieces, not an entry a read.
             let width = usize::from(self.bits / 8);
             let mut b = vec![0u8; 1 << 16];
             let (mut c, end) = (2u64, u64::from(self.end));
@@ -403,8 +348,6 @@ impl<M: Media> Fat<M> {
         Ok(free)
     }
 
-    /// The first change since a sync: FSInfo's free count is not to be
-    /// believed until the next.
     fn changing(&mut self) -> Result<(), Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -416,7 +359,6 @@ impl<M: Media> Fat<M> {
         Ok(())
     }
 
-    /// Take a free cluster, marked as the last of a chain.
     fn allocate(&mut self) -> Result<u32, Error> {
         let span = self.end - 2;
         let start = u64::from(self.hint - 2);
@@ -432,7 +374,6 @@ impl<M: Media> Fat<M> {
         Err(Error::NoSpace)
     }
 
-    /// Free the chain from `cluster` on.
     fn release(&mut self, mut cluster: u32) -> Result<(), Error> {
         self.reached = (0, 0, 0);
         for _ in 2..self.end {
@@ -464,13 +405,10 @@ impl<M: Media> Fat<M> {
         Ok(())
     }
 
-    /// The directory that is the volume's root, as directories are named
-    /// here: by first cluster, 0 for the fixed root of FAT12 and FAT16.
     fn root(&self) -> u32 {
         self.root_cluster
     }
 
-    /// Where entry `index` of directory `dir` lies; `None` past its end.
     fn entry_at(&mut self, dir: u32, index: u32) -> Result<Option<u64>, Error> {
         if index >= DIR_ENTRIES {
             return Ok(None);
@@ -485,12 +423,7 @@ impl<M: Media> Fat<M> {
         }
     }
 
-    /// Walk directory `dir` from entry `from` (the start of an entry's
-    /// set): `each` is given every entry that has a usable name and says
-    /// whether to stop. The set the walk stopped at, if it did.
     fn walk(&mut self, dir: u32, from: u32, mut each: impl FnMut(&Found) -> bool) -> Result<Option<u32>, Error> {
-        // A long name being read: entries still to come, its checksum,
-        // its UTF-16, where it started.
         let mut long: Option<(u8, u8, Vec<u16>, u32)> = None;
         let mut index = from;
         while let Some(at) = self.entry_at(dir, index)? {
@@ -550,7 +483,6 @@ impl<M: Media> Fat<M> {
         Ok(found)
     }
 
-    /// The entry of object `id`, and where it is.
     fn entry(&mut self, id: u64) -> Result<(Loc, [u8; 32]), Error> {
         let loc = self.objects.at(id)?;
         let at = self.entry_at(loc.0, loc.1)?.ok_or(Error::NotFound)?;
@@ -559,7 +491,6 @@ impl<M: Media> Fat<M> {
         Ok((loc, raw))
     }
 
-    /// The directory `id` names: its first cluster (0: the fixed root).
     fn dir_of(&mut self, id: u64) -> Result<u32, Error> {
         if id == ROOT {
             return Ok(self.root());
@@ -569,22 +500,18 @@ impl<M: Media> Fat<M> {
             return Err(Error::NotADirectory);
         }
         let cluster = u32::from(le16(&raw, 26)) | u32::from(le16(&raw, 20)) << 16;
-        // A directory has a cluster of its own (its `.` and `..`).
         if !(2..self.end).contains(&cluster) {
             return Err(Error::Corrupt);
         }
         Ok(cluster)
     }
 
-    /// `count` entries of `dir` one after another that nothing uses, the
-    /// directory made longer if it must be: the index of the first.
     fn room(&mut self, dir: u32, count: u32) -> Result<u32, Error> {
         let (mut index, mut run) = (0, 0);
         loop {
             let at = match self.entry_at(dir, index)? {
                 Some(at) => at,
                 None => {
-                    // Past the end: a cluster more, where it can have one.
                     if dir == 0 || index >= DIR_ENTRIES {
                         return Err(Error::NoSpace);
                     }
@@ -606,7 +533,6 @@ impl<M: Media> Fat<M> {
         }
     }
 
-    /// An 8.3 name no entry of `dir` has, for the long name `name`.
     fn alias(&mut self, dir: u32, name: &str) -> Result<[u8; 11], Error> {
         let mut taken: BTreeSet<[u8; 11]> = BTreeSet::new();
         let mut index = 0;
@@ -655,9 +581,6 @@ impl<M: Media> Fat<M> {
         Err(Error::NoSpace)
     }
 
-    /// Write the entries of `name` into `dir`: its long name's, when it
-    /// needs one, then `raw` with the 8.3 name filled in. Where the 8.3
-    /// entry is.
     fn insert(&mut self, dir: u32, name: &str, mut raw: [u8; 32]) -> Result<u32, Error> {
         if !valid_long(name) {
             return Err(Error::InvalidName);
@@ -685,7 +608,6 @@ impl<M: Media> Fat<M> {
             e[13] = sum;
             for (i, at) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].into_iter().enumerate() {
                 let n = part as usize * 13 + i;
-                // The name, one zero after it, then ones.
                 let unit = match n.cmp(&units.len()) {
                     core::cmp::Ordering::Less => units[n],
                     core::cmp::Ordering::Equal => 0,
@@ -701,9 +623,7 @@ impl<M: Media> Fat<M> {
         Ok(first + parts)
     }
 
-    /// Mark the entries from `first` to `index` of `dir` as unused.
     fn erase(&mut self, dir: u32, first: u32, index: u32) -> Result<(), Error> {
-        // The 8.3 entry first: without it the long name's are no one's.
         for i in (first..=index).rev() {
             let at = self.entry_at(dir, i)?.ok_or(Error::Corrupt)?;
             self.put(at, &[0xE5])?;
@@ -723,8 +643,6 @@ impl<M: Media> Fat<M> {
         raw[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
     }
 
-    /// Give file `id` the length `size` (longer: zeros between), then
-    /// write `data` at `offset` (which lies within `size`).
     fn resize_write(&mut self, id: u64, size: Option<u64>, offset: u64, data: &[u8], now: u64) -> Result<(), Error> {
         self.changing()?;
         let (loc, mut raw) = self.entry(id)?;
@@ -748,7 +666,6 @@ impl<M: Media> Fat<M> {
             return Err(Error::Corrupt);
         }
         if new < old {
-            // Shorter: the entry first, then the clusters it gave up.
             raw[28..32].copy_from_slice(&(new as u32).to_le_bytes());
             if want == 0 {
                 Fat::<M>::set_cluster(&mut raw, 0);
@@ -766,11 +683,9 @@ impl<M: Media> Fat<M> {
             }
             return Ok(());
         }
-        // Longer: clusters first (marked used, then linked), the entry last.
         let mut last = None;
         if want > had && had > 0 {
             let l = self.seek(first, had - 1)?.ok_or(Error::Corrupt)?;
-            // Clusters past the length are no part of the file.
             if let Some(rest) = self.next(l)? {
                 self.set(l, None)?;
                 self.release(rest)?;
@@ -781,7 +696,6 @@ impl<M: Media> Fat<M> {
             let c = match self.allocate() {
                 Ok(c) => c,
                 Err(e) => {
-                    // What was taken for this call goes back.
                     if had > 0 {
                         let kept = self.seek(first, had - 1)?.ok_or(Error::Corrupt)?;
                         if let Some(rest) = self.next(kept)? {
@@ -800,8 +714,6 @@ impl<M: Media> Fat<M> {
             }
             last = Some(c);
         }
-        // Zeros from the old end to where the data starts (the rest of
-        // the old last cluster is whatever was there before).
         let zeros = vec![0u8; cb as usize];
         let fill_to = if data.is_empty() { new } else { offset };
         let mut at = old;
@@ -828,11 +740,8 @@ impl<M: Media> Fat<M> {
         self.put(entry_at, &raw)
     }
 
-    /// Whether directory `inner` is `outer` or lies under it.
     fn within(&mut self, inner: u32, outer: u32) -> Result<bool, Error> {
         let mut dir = inner;
-        // Each step is one level up; no volume is deeper than it has
-        // clusters.
         for _ in 0..self.end {
             if dir == outer {
                 return Ok(true);
@@ -840,7 +749,6 @@ impl<M: Media> Fat<M> {
             if dir == self.root() || dir == 0 {
                 return Ok(false);
             }
-            // `..` is a directory's second entry.
             let at = self.entry_at(dir, 1)?.ok_or(Error::Corrupt)?;
             let mut raw = [0u8; 32];
             read_at(&mut self.m, at, &mut raw)?;
@@ -848,14 +756,12 @@ impl<M: Media> Fat<M> {
                 return Err(Error::Corrupt);
             }
             let up = u32::from(le16(&raw, 26)) | u32::from(le16(&raw, 20)) << 16;
-            // 0 there is the root, whatever kind of root.
             dir = if up == 0 { self.root() } else { up };
         }
         Err(Error::Corrupt)
     }
 
     fn empty(&mut self, dir: u32) -> Result<bool, Error> {
-        // Entries this system cannot name are entries all the same.
         let mut any = false;
         let mut index = 0;
         while let Some(at) = self.entry_at(dir, index)? {
@@ -870,7 +776,6 @@ impl<M: Media> Fat<M> {
         Ok(!any)
     }
 
-    /// Remove what `f` in `dir` names: its entries, then its clusters.
     fn remove(&mut self, dir: u32, f: &Found) -> Result<(), Error> {
         if f.raw[11] & ATTR_READ_ONLY != 0 {
             return Err(Error::ReadOnly);
@@ -996,7 +901,6 @@ impl<M: Media> Volume for Fat<M> {
             if !valid_long(name) {
                 return Err(Error::InvalidName);
             }
-            // Its cluster first, with `.` and `..` in it.
             own = self.allocate()?;
             self.zero(own)?;
             let mut dots = [0u8; 64];
@@ -1049,8 +953,6 @@ impl<M: Media> Volume for Fat<M> {
         if f.dir() && self.within(to, f.cluster())? {
             return Err(Error::InvalidName);
         }
-        // What has the new name goes, unless it is the entry itself
-        // (a change of case).
         if let Some(there) = self.find(to, new)?
             && !(from == to && there.index == f.index)
         {
@@ -1059,8 +961,6 @@ impl<M: Media> Volume for Fat<M> {
             }
             self.remove(to, &there)?;
         }
-        // The new entries first: a directory with no room for them
-        // leaves the old name as it was.
         let mut raw = f.raw;
         Fat::<M>::stamp(&mut raw, now);
         let index = self.insert(to, new, raw)?;

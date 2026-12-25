@@ -1,6 +1,3 @@
-//! A client of `sample.Echo`: calls the provider behind the endpoint it was
-//! granted (its first grant) and checks every answer. Exit status 0 means
-//! every call came back as the protocol says.
 #![no_std]
 #![no_main]
 
@@ -15,9 +12,6 @@ silica_rt::main!(main);
 
 fn main(_info: &'static ProcessInfo) -> i64 {
     let endpoint = Cap(slots::FIRST_GRANT);
-    // A complete header for an unknown method, accompanied by a word
-    // outside its declared byte length. The transport must reject the
-    // envelope before method lookup, then serve the ordinary calls below.
     let ordinal = u32::MAX;
     let malformed = sys::call(endpoint, sys::MsgInfo::new(16, 3), [ordinal.into(), 1, 0, 0]);
     if !malformed.is_ok_and(|m| {
@@ -29,8 +23,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     }
     let mut client = echo::Client::<Channel, Handle>::from(Channel::new(endpoint));
 
-    // Bytes of every length that matters: empty, inside the registers, across
-    // into the buffer, and the largest a message can carry.
     let mut data = [0u8; 3900];
     for (i, b) in data.iter_mut().enumerate() {
         *b = (i * 7 + 3) as u8;
@@ -49,7 +41,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     }
 
-    // The method's own error arrives as the method's own error.
     match client.echo_records(silica_idl_rt::Array::new(&[])) {
         Err(CallError::Error(echo::EchoError::Empty)) => {}
         other => {
@@ -58,9 +49,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         }
     }
 
-    // Capabilities move there and back: a frame, no peer, a notification.
-    // From a block of the program's memory (its Untyped is the allocator's
-    // once anything was allocated: the client's message buffer was).
     let (Some(frame), Some(note), Ok(block)) = (silica_rt::ipc::free_slot(), silica_rt::ipc::free_slot(), silica_rt::mem::alloc(13)) else {
         return 4;
     };
@@ -77,8 +65,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
             return 5;
         }
     };
-    // What came back are working capabilities of the kinds that were sent,
-    // and the ones sent are gone from where they were.
     let came_back = sys::inspect_slot(slots::SPACE, returned.frame.cap().0).ok().flatten().map(|i| i.ty) == Some(ObjectType::Frame)
         && sys::signal(returned.any.cap()).is_ok()
         && returned.peer.is_none();
@@ -87,8 +73,6 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         println!("echo-client: capabilities did not move there and back (came back: {came_back}, moved: {moved})");
         return 6;
     }
-    // Far more round trips than the CapSpace has slots: every slot a
-    // capability leaves or is deleted from is used again.
     let (mut frame, mut any) = (returned.frame, returned.any);
     for round in 0..5000 {
         match client.echo_caps(frame, None, any) {

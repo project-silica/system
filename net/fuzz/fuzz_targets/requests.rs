@@ -1,9 +1,3 @@
-//! What a network driver takes from its client: request records, any 32
-//! bytes, judged against an interface's description, any. Nothing may panic
-//! or overflow; a record that decodes encodes to one that decodes the same;
-//! and a transmit `Offload::allowed` lets through keeps inside its frame
-//! every position the device will use, and asks only what the interface
-//! said it does (silica_net's documentation of the data path).
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

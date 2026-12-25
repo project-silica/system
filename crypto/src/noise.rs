@@ -1,52 +1,16 @@
-//! The Noise IK handshake (Noise Protocol Framework, revision 34), as
-//! `Noise_IK_25519_ChaChaPoly_BLAKE2s`, and the transport it leaves.
-//!
-//! ```text
-//! IK:
-//!   <- s
-//!   ...
-//!   -> e, es, s, ss
-//!   <- e, ee, se
-//! ```
-//!
-//! The initiator knows the responder's static key before it starts (the
-//! owner's tool knows the machine's, as `known_hosts` does for SSH) and
-//! sends its own encrypted in the first message, so the responder learns
-//! who is asking before it answers, and answers nobody it does not know.
-//! One round trip; then each side has a key to send with and one to
-//! receive with, and the handshake's hash, which names the session.
-//!
-//! The first message can be replayed by anyone who saw it: what it carries
-//! (its payload) must be harmless to repeat. The transport keys depend on
-//! the responder's fresh ephemeral, so nothing after the handshake can be.
-//!
-//! Every function works in place on caller buffers: no allocation.
-
 use crate::aead::{self, TAG};
 use crate::blake2s::{self, LEN};
 use crate::x25519::{self, Public, Secret};
 
-/// The protocol name, hashed into the first state.
 pub const NAME: &[u8] = b"Noise_IK_25519_ChaChaPoly_BLAKE2s";
-/// The first message's length without its payload: `e`, the encrypted
-/// `s` and the payload's tag.
 pub const FIRST: usize = 32 + 32 + TAG + TAG;
-/// The second message's length without its payload: `e` and the
-/// payload's tag.
 pub const SECOND: usize = 32 + TAG;
 
-/// Why a handshake or transport message was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The message is shorter than its fixed part, or the buffer for one
-    /// is too small for it.
     Length,
-    /// It does not authenticate: not made by the holder of the keys this
-    /// side expects, or changed on the way.
     Forged,
-    /// A key in it is of small order: no honest peer sends one.
     LowOrder,
-    /// The 2^64 - 1 messages one key may seal are used up.
     Exhausted,
 }
 
@@ -62,7 +26,6 @@ impl From<x25519::LowOrder> for Error {
     }
 }
 
-/// A static key: the secret and its public half, computed once.
 #[derive(Clone)]
 pub struct Keypair {
     pub secret: Secret,
@@ -81,7 +44,6 @@ impl Drop for Keypair {
     }
 }
 
-/// A key and its nonce (Noise's CipherState).
 pub struct Cipher {
     key: [u8; 32],
     n: u64,
@@ -94,7 +56,6 @@ impl Cipher {
         nonce
     }
 
-    /// Seal `buf[..len - TAG]` in place, its tag in the last [`TAG`] bytes.
     pub fn seal(&mut self, ad: &[u8], buf: &mut [u8]) -> Result<(), Error> {
         if self.n == u64::MAX {
             return Err(Error::Exhausted);
@@ -107,7 +68,6 @@ impl Cipher {
         Ok(())
     }
 
-    /// Open `buf` in place: the plaintext's length, in its first bytes.
     pub fn open(&mut self, ad: &[u8], buf: &mut [u8]) -> Result<usize, Error> {
         if self.n == u64::MAX {
             return Err(Error::Exhausted);
@@ -124,7 +84,6 @@ impl Drop for Cipher {
     }
 }
 
-/// Noise's SymmetricState.
 struct Symmetric {
     ck: [u8; LEN],
     h: [u8; LEN],
@@ -132,24 +91,18 @@ struct Symmetric {
 }
 
 impl Drop for Symmetric {
-    /// The chaining key, with the ephemeral keys a party saw, gives the
-    /// session's keys: wiped however the handshake ends (its cipher's key
-    /// is wiped by the cipher's own drop).
     fn drop(&mut self) {
         self.forget();
     }
 }
 
 impl Symmetric {
-    /// Zero the chaining key and drop the cipher (whose key its drop
-    /// wipes), as dropping the state does.
     fn forget(&mut self) {
         crate::wipe(&mut self.ck);
         self.k = None;
     }
 
     fn new(prologue: &[u8]) -> Self {
-        // NAME is longer than HASHLEN: hashed.
         let h = blake2s::hash(&[NAME]);
         let mut s = Symmetric { ck: h, h, k: None };
         s.mix_hash(prologue);
@@ -167,8 +120,6 @@ impl Symmetric {
         self.k = Some(Cipher { key: k, n: 0 });
     }
 
-    /// Encrypt `buf[..len - TAG]` (with a key; there always is one where
-    /// this is used) and hash the ciphertext.
     fn encrypt_and_hash(&mut self, buf: &mut [u8]) -> Result<(), Error> {
         let h = self.h;
         self.k.as_mut().ok_or(Error::Forged)?.seal(&h, buf)?;
@@ -191,28 +142,22 @@ impl Symmetric {
     }
 }
 
-/// What a finished handshake leaves: a cipher for each direction and the
-/// handshake's hash.
 pub struct Transport {
     pub send: Cipher,
     pub receive: Cipher,
-    /// The handshake hash: the same on both sides, and on no other session.
     pub hash: [u8; LEN],
 }
 
 impl Transport {
-    /// Seal `buf[..len - TAG]` in place for the peer.
     pub fn seal(&mut self, buf: &mut [u8]) -> Result<(), Error> {
         self.send.seal(&[], buf)
     }
 
-    /// Open a sealed message from the peer in place: its plaintext's length.
     pub fn open(&mut self, buf: &mut [u8]) -> Result<usize, Error> {
         self.receive.open(&[], buf)
     }
 }
 
-/// The side that starts: it knows the responder's static key.
 pub struct Initiator {
     sym: Symmetric,
     s: Secret,
@@ -220,11 +165,6 @@ pub struct Initiator {
 }
 
 impl Initiator {
-    /// Write the first message into `out`: `payload` after the fixed part
-    /// ([`FIRST`] + payload bytes in all). `s` is this side's static
-    /// secret, `rs` the responder's public key, `e` fresh random bytes,
-    /// wiped here whatever happens (taken by value, the caller's copy of
-    /// the ephemeral secret stayed on its stack).
     pub fn start(
         prologue: &[u8],
         s: &Keypair,
@@ -242,17 +182,13 @@ impl Initiator {
             }
             let mut sym = Symmetric::new(prologue);
             sym.mix_hash(rs);
-            // e
             let e_pub = x25519::public(&e_local);
             out[..32].copy_from_slice(&e_pub);
             sym.mix_hash(&e_pub);
-            // es
             let mut es = x25519::exchange(&e_local, rs)?;
             sym.mix_key(&mut es);
-            // s
             out[32..64].copy_from_slice(&s.public);
             sym.encrypt_and_hash(&mut out[32..64 + TAG])?;
-            // ss
             let mut ss = x25519::exchange(&s.secret, rs)?;
             sym.mix_key(&mut ss);
             out[64 + TAG..len - TAG].copy_from_slice(payload);
@@ -263,15 +199,12 @@ impl Initiator {
         res
     }
 
-    /// Read the responder's answer in place; its payload is
-    /// `msg[32..32 + n]`.
     pub fn finish(mut self, msg: &mut [u8]) -> Result<(Transport, usize), Error> {
         if msg.len() < SECOND {
             return Err(Error::Length);
         }
         let re: Public = msg[..32].try_into().map_err(|_| Error::Length)?;
         self.sym.mix_hash(&re);
-        // ee, se
         let mut ee = x25519::exchange(&self.e, &re)?;
         self.sym.mix_key(&mut ee);
         let mut se = x25519::exchange(&self.s, &re)?;
@@ -291,8 +224,6 @@ impl Drop for Initiator {
     }
 }
 
-/// The side that answers, after the first message: it knows who asked
-/// ([`Responder::peer`]) and decides whether to answer.
 pub struct Responder {
     sym: Symmetric,
     re: Public,
@@ -300,9 +231,6 @@ pub struct Responder {
 }
 
 impl Responder {
-    /// Read the first message in place with this side's static secret
-    /// `s`: the state to answer from, and the payload's length (it is
-    /// `msg[..n]` afterwards).
     pub fn read(prologue: &[u8], s: &Keypair, msg: &mut [u8]) -> Result<(Responder, usize), Error> {
         if msg.len() < FIRST {
             return Err(Error::Length);
@@ -323,18 +251,10 @@ impl Responder {
         Ok((Responder { sym, re, rs }, n))
     }
 
-    /// The initiator's static public key: who is asking. It has proved it
-    /// holds the secret half only once the session's first transport
-    /// message opens (the `ss` term binds it, but a replayed first message
-    /// carries it too).
     pub fn peer(&self) -> &Public {
         &self.rs
     }
 
-    /// Write the answer into `out` ([`SECOND`] + payload bytes), with `e`
-    /// fresh random bytes, wiped here whatever happens (taken by value, the
-    /// caller's copy of the session's ephemeral secret stayed on its
-    /// stack: the audit of 2026-11-27); the session's transport.
     pub fn answer(mut self, e: &mut Secret, payload: &[u8], out: &mut [u8]) -> Result<(Transport, usize), Error> {
         let len = SECOND + payload.len();
         if out.len() < len {
@@ -380,8 +300,6 @@ mod tests {
         keys(seed).0.secret
     }
 
-    /// The ephemeral secret handed to `Initiator::start` is the caller's and is
-    /// wiped through its reference on both success and error paths.
     #[test]
     fn initiator_start_wipes_the_callers_ephemeral_secret() {
         let (is, _) = keys(1);
@@ -394,9 +312,6 @@ mod tests {
         }
     }
 
-    /// The ephemeral secret handed to the answer is the caller's and is
-    /// wiped through its reference, whether the answer is made or refused:
-    /// taken by value, the caller's copy stayed on its stack.
     #[test]
     fn the_answer_wipes_the_callers_ephemeral_secret() {
         for out_len in [SECOND, SECOND - 1] {
@@ -491,7 +406,6 @@ mod tests {
         let (resp, _) = Responder::read(PROLOGUE, &rs, &mut { m1 }[..n1]).unwrap();
         let mut m2 = [0u8; 128];
         let (_, n2) = resp.answer(&mut eph(4), b"y", &mut m2).unwrap();
-        // The initiator can only finish once; check each change on a fresh one.
         drop(init);
         for k in 0..n2 {
             let mut m = m2;
@@ -505,9 +419,6 @@ mod tests {
         }
     }
 
-    /// The chaining key, which with the ephemerals seen gives every key of
-    /// the session, and the handshake's cipher are gone once the state is
-    /// (`forget`, which its drop runs).
     #[test]
     fn the_chaining_key_is_zeroed_when_the_handshake_state_goes() {
         let mut s = Symmetric::new(PROLOGUE);
@@ -521,9 +432,6 @@ mod tests {
 
     #[test]
     fn a_replayed_first_message_gives_the_replayer_nothing() {
-        // The responder answers a replay with a new ephemeral; without the
-        // initiator's ephemeral secret the attacker cannot open what follows,
-        // and the transport differs from the real session's.
         let (is, _) = keys(1);
         let (rs, rp) = keys(2);
         let mut m1 = [0u8; 128];
@@ -535,9 +443,6 @@ mod tests {
         assert_ne!(t1.hash, t2.hash);
     }
 
-    /// The Noise_IK_25519_ChaChaPoly_BLAKE2s vector of cacophony's
-    /// `vectors/cacophony.txt` (haskell-cryptography/cacophony): the
-    /// handshake and four transport messages, byte for byte.
     #[test]
     fn cacophony_vector() {
         use crate::hex;
@@ -583,7 +488,6 @@ mod tests {
         assert_eq!(out[..k], p[..pn]);
         assert_eq!(it.hash, h32("48f3cb8bc9319da4ba1e9933991b1c4ed4034f1f126a76d3a1fbcfd7f94248d4"));
         assert_eq!(rt.hash, it.hash);
-        // Transport: the initiator sends the odd ones, the responder the even.
         for (m, (payload, cipher)) in messages.iter().enumerate().skip(2) {
             let (p, pn) = bytes(payload);
             let (c, cn) = bytes(cipher);

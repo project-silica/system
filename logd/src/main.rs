@@ -1,29 +1,3 @@
-//! The log service (component D08): it provides `silica.log.Reader`.
-//!
-//! The service manager gives every other service a ring to print into
-//! (`silica_rt::log`), creates the rings and the notification their writers
-//! signal before it starts anything, and gives them all to this service:
-//! grants 0 its endpoint, 1 the notification (its own events notification,
-//! which the writers signal too), 2 the ring directory
-//! (`silica_rt::log::directory`), then a slot per entry of the directory
-//! (`args[0]` of them), holding that entry's ring. A service that runs
-//! programs of its own gives each a ring through the service manager too
-//! (the device manager, one per device for its drivers: `add_log`), which
-//! puts it in the next slot, names it in the directory and signals
-//! [`ADDED`]: those are sources named `<service>/<name>`. This service
-//! never calls the service manager. Asked to end (`silica_rt::END`, as the
-//! machine turns off, when every other service has ended), it puts
-//! everything the rings hold on the console and exits: the service
-//! manager hears of the exit from the kernel, so the services' last lines
-//! are out before the power goes and nothing waits out a time for them.
-//! On every wake-up it takes the
-//! text out of every ring, keeps the last [`KEPT`] bytes of each service's,
-//! and puts it on the console as it was written: another source's text
-//! starts on a fresh line, and a line it cut short (a prompt, and what was
-//! typed after it) is shown again below it, for its writer to go on.
-//!
-//! Nothing here waits on a writer, and the service manager never calls this
-//! service: a log that stops costs the system its log, not its services.
 #![no_std]
 #![no_main]
 
@@ -42,58 +16,32 @@ use silica_rt::{ProcessInfo, mem, print, println, slots};
 
 silica_rt::main!(main);
 
-/// Bytes of each service's text kept for `read`.
 const KEPT: usize = 32 * 1024;
-/// Structured log ring byte ceiling (fits comfortably in `logd`'s 4 MiB budget).
 const MAX_RECORD_BYTES: usize = 256 * 1024;
-/// Longest single structured log line kept per record.
 const MAX_RECORD_LINE: usize = 512;
-/// The longest line put on the console in one piece; a longer one goes in parts.
 const LINE: usize = 220;
-/// The kept page (`slots::KEEP`): a mark, then `open` and `cut`, each its
-/// source's directory entry + 1 (0: none), its line's length and its line,
-/// followed by the monotonic structured-record sequence counter (`KEPT_SEQ`).
-const KEPT_MAGIC: u64 = 0x3170_6565_6B64_676F; // "ogdkeep1"
+const KEPT_MAGIC: u64 = 0x3170_6565_6B64_676F;
 const KEPT_OPEN: usize = 8;
 const KEPT_CUT: usize = KEPT_OPEN + 8 + LINE;
 const KEPT_SEQ: usize = KEPT_CUT + 8 + LINE;
-/// The writer [`Log::emit`] knows this service's own lines by.
 const OWN: usize = usize::MAX;
-/// Rounds of taking text (a ring's worth of each source) between looking
-/// at calls.
 const ROUNDS: usize = 4;
-/// The bit of the notification that says services gave their programs logs
-/// (`silica.system.Manager`'s `add_log`): this service asks for the rings.
 const ADDED: u64 = 4;
 
 struct Source {
-    /// As the directory names it; an entry reused for another name (a log
-    /// whose maker ended for good gives its place to a new one) starts a
-    /// new source in its place.
     name: String,
     ring: Consumer<RECORD>,
-    /// Where the ring is mapped: replaced with it.
     _mapped: mem::Lent,
     kept: VecDeque<u8>,
     written: u64,
-    /// Its ring made no sense, and that was said.
     broken: bool,
-    /// Its text since its last newline: what is shown again when another
-    /// source's line cut it short.
     partial: Vec<u8>,
-    /// The start of a write whose last record has not come yet: held, so
-    /// that a write reaches the console whole.
     held: Vec<u8>,
-    /// Line accumulator for structured log records (`read_records`).
     line_buf: Vec<u8>,
-    /// Its directory entry, and that entry's generation when its ring was
-    /// taken: a new one names a replacement ring (the program that made
-    /// the old one was started again), taken from the same slot.
     entry: usize,
     generation: u32,
 }
 
-/// One structured log record synthesized by `logd` from a completed line.
 struct OwnedRecord {
     seq: u64,
     mono_ns: u64,
@@ -157,47 +105,27 @@ fn hex8(bytes: &[u8; 32]) -> String {
 
 struct Log {
     sources: Vec<Source>,
-    /// Read-only kernel log ring (`SLOT_KLOG`, C30) and our byte cursor.
     klog: Option<(silica_rt::mmio::Mmio, u64)>,
     kernel_src: Synthetic,
-    /// Tamper-evident hash-chained audit ring (writable only by trusted `init`/`remote` `AUDIT:` lines).
     audit_src: Synthetic,
     audit_prev: [u8; 32],
     audit_seq: u64,
-    /// Global ring of structured records across all sources (bounded by `MAX_RECORD_BYTES`).
     records: VecDeque<OwnedRecord>,
     record_bytes: usize,
     next_seq: u64,
     dropped_records: u64,
-    /// The ring directory, and how many entries (and ring slots) there are.
     directory: silica_rt::mmio::Mmio,
     entries: usize,
-    /// Some ring had more than the last drain took.
     more: bool,
-    /// The source whose unfinished line the console ends with.
     open: Option<usize>,
-    /// The source whose unfinished line another's text cut short, until
-    /// it is shown again.
     cut: Option<usize>,
-    /// The page the service manager keeps across this service's restarts
-    /// (`slots::KEEP`), with `open` and `cut` and their lines in it.
     keep: Option<silica_rt::mmio::Mmio>,
     text: String,
 }
 
 impl Log {
-    /// Take everything the rings hold, until each is empty and says this
-    /// side sleeps, and put it on the console as it came: a line not yet
-    /// finished goes out too (a prompt), and the next text of another
-    /// service starts on a fresh line, as the kernel does for its writers
-    /// (to the kernel, all of this is one writer).
     fn drain(&mut self) {
         self.drain_klog();
-        // A round takes at most a ring's worth from each source, so one
-        // that writes without pause cannot keep the others waiting, and a
-        // few rounds at a time, so it cannot keep callers (the
-        // shell) waiting either: what is left is taken at once after them
-        // (`deadline`).
         for _ in 0..ROUNDS {
             let mut more = false;
             for i in 0..self.sources.len() {
@@ -211,8 +139,6 @@ impl Log {
         self.save();
     }
 
-    /// Drain new bytes from the read-only kernel log ring (`SLOT_KLOG`) into
-    /// the synthetic `"kernel"` source without echoing back to serial console.
     fn drain_klog(&mut self) {
         let Some((mmio, tail)) = &mut self.klog else { return };
         if mmio.read64(0) != KLOG_MAGIC {
@@ -275,8 +201,6 @@ impl Log {
         }
     }
 
-    /// Append a tamper-evident, BLAKE2s-256 hash-chained audit record.
-    /// Only called for `AUDIT: ` lines emitted by trusted system sources (`init`, `remote`).
     fn record_audit(&mut self, origin: &str, event: &str, mono_ns: u64, wall_ns: u64) {
         self.audit_seq += 1;
         let hash = silica_crypto::blake2s::hash(&[
@@ -294,11 +218,6 @@ impl Log {
         self.push_structured(mono_ns, wall_ns, 1, proto::Level::Info, String::from("audit"), line);
     }
 
-    /// Keep `open` and `cut`, and their lines, in the kept page: what the
-    /// console ends with is this service's to know, and a log service
-    /// started again must not write after a prompt as if the line were
-    /// empty (it did: `silica> remote: ...`, 2026-11-24). Sources are kept
-    /// by their directory entry, which the next instance finds them by.
     fn save(&self) {
         let Some(k) = &self.keep else { return };
         for (at, which) in [(KEPT_OPEN, self.open), (KEPT_CUT, self.cut)] {
@@ -314,8 +233,6 @@ impl Log {
         k.write64(0, KEPT_MAGIC);
     }
 
-    /// What the last instance kept (`save`), once its sources are taken
-    /// again.
     fn restore(&mut self) {
         let Some(k) = &self.keep else { return };
         if k.read64(0) != KEPT_MAGIC {
@@ -340,12 +257,8 @@ impl Log {
         [self.open, self.cut] = kept;
     }
 
-    /// Take up to a ring's worth of source `i`'s text and put it on the
-    /// console. Returns whether it has more.
     fn drain_one(&mut self, i: usize) -> bool {
         let s = &mut self.sources[i];
-        // A write held back for its last record goes on from where it
-        // stopped; what goes out ends where a write ended.
         let mut out: Vec<u8> = core::mem::take(&mut s.held);
         let mut whole = 0;
         let (mut more, mut taken, mut notice) = (false, 0, None);
@@ -378,13 +291,6 @@ impl Log {
                     }
                 }
                 Err(_) => {
-                    // Its writer broke the ring: what it held is lost, and
-                    // reading goes on from what the writer (or the next
-                    // one: a driver started again) writes next. Said once
-                    // until the ring makes sense again. A ring that is
-                    // gone (its maker ended, and its memory with it: the
-                    // kernel emptied the slot) reads as zeros, which is no
-                    // writer's doing: nothing is said of it.
                     let gone = !matches!(sys::inspect_slot(slots::SPACE, ring_slot(s.entry).0), Ok(Some(_)));
                     if !s.broken && !gone {
                         notice =
@@ -393,13 +299,10 @@ impl Log {
                     }
                     ring.skip();
                     taken += 1;
-                    // The write it was in the middle of is not coming.
                     whole = out.len();
                 }
             }
         }
-        // A writer that says more follows and does not send it holds back
-        // its own text only, and no more than its ring holds.
         if out.len() - whole > RECORDS as usize * (RECORD - 1) {
             whole = out.len();
         }
@@ -412,7 +315,6 @@ impl Log {
         more
     }
 
-    /// Synthesize structured log records from completed lines in `out` for source `i`.
     fn ingest_records(&mut self, i: usize, out: &[u8]) {
         if out.is_empty() {
             return;
@@ -446,28 +348,20 @@ impl Log {
         }
     }
 
-    /// Put `out`, text of source `from` (or [`OWN`]), on the console:
-    /// another source's unfinished line ends first, and is shown again
-    /// below once this text ends its line, for its writer to go on.
     fn emit(&mut self, from: usize, out: &[u8]) {
         if out.is_empty() {
             return;
         }
         if let Some(o) = self.open.filter(|o| *o != from) {
             print!("\n");
-            // One line cut short is kept: the first, until shown again.
             self.cut.get_or_insert(o);
         }
         if self.cut == Some(from) {
-            // This source's own line was cut short: it goes on where it was.
             self.cut = None;
             self.show_partial(from);
         }
-        // In pieces of whole lines where it can, each written whole.
         for piece in out.split_inclusive(|b| *b == b'\n') {
             for part in piece.chunks(LINE) {
-                // Another program's text: shown, not obeyed
-                // (`silica_rt::text`).
                 print!("{}", silica_rt::text::printable(&String::from_utf8_lossy(part)));
             }
         }
@@ -476,31 +370,23 @@ impl Log {
                 Some(n) => s.partial = out[n + 1..].to_vec(),
                 None => s.partial.extend_from_slice(out),
             }
-            // Longer than is shown again: only the length counts.
             s.partial.truncate(LINE + 1);
         }
         self.open = (out.last() != Some(&b'\n')).then_some(from);
         if self.open.is_none()
             && let Some(c) = self.cut.take()
+            && self.show_partial(c)
         {
-            // The line done, the one it cut short (a prompt and what was
-            // typed after it) again below it, for its next text to continue.
-            if self.show_partial(c) {
-                self.open = Some(c);
-            }
+            self.open = Some(c);
         }
     }
 
-    /// Put out what source `i` held back of a write whose end will not
-    /// come (its writer was replaced, or this service ends).
     fn release(&mut self, i: usize) {
         let held = core::mem::take(&mut self.sources[i].held);
         self.ingest_records(i, &held);
         self.emit(i, &held);
     }
 
-    /// Put source `i`'s unfinished line on the console again, if it was
-    /// kept whole.
     fn show_partial(&self, i: usize) -> bool {
         let Some(s) = self.sources.get(i) else { return false };
         if s.partial.len() > LINE {
@@ -510,8 +396,6 @@ impl Log {
         true
     }
 
-    /// Take the rings the directory names that are new, or replaced since
-    /// they were taken.
     fn take_rings(&mut self) {
         let mut name = [0u8; directory::NAME];
         for entry in 0..self.entries {
@@ -523,24 +407,17 @@ impl Log {
             if known.is_some_and(|i| self.sources[i].generation == generation) {
                 continue;
             }
-            // Not there (its maker already ended): looked at again with the
-            // next change.
             let Some((ring, mapped)) = ring_in(ring_slot(entry)) else { continue };
             let name = String::from_utf8_lossy(&name[..n]).into_owned();
-            // Never allow any service ring to shadow the reserved kernel or audit sources.
             if name == "kernel" || name == "audit" {
                 continue;
             }
             match known {
-                // Read on from the new ring under the same source, its text kept.
                 Some(i) if self.sources[i].name == name => {
-                    // A write the program before left unfinished: as far
-                    // as it got.
                     self.release(i);
                     let s = &mut self.sources[i];
                     (s.ring, s._mapped, s.broken, s.generation) = (ring, mapped, false, generation);
                 }
-                // The entry is another log's now: a new source in its place.
                 known => {
                     if let Some(i) = known {
                         self.release(i);
@@ -736,7 +613,6 @@ impl Events for Log {
     }
 
     fn deadline(&self) -> Option<u64> {
-        // Text left over: at once, after any calls waiting.
         self.more.then_some(0)
     }
 
@@ -750,8 +626,6 @@ impl Events for Log {
         }
         self.drain();
         if bits & silica_rt::END != 0 {
-            // Everything written so far on the console, then the end
-            // (within reason: a writer that never pauses is not waited for).
             for _ in 0..16 {
                 if !self.more {
                     break;
@@ -767,7 +641,6 @@ impl Events for Log {
     }
 }
 
-/// The log ring in the frame `cap`, mapped, if it is one.
 fn ring_in(cap: Cap) -> Option<(Consumer<RECORD>, mem::Lent)> {
     let Ok(Some(slot)) = sys::inspect_slot(slots::SPACE, cap.0) else { return None };
     if slot.ty != ObjectType::Frame || slot.bits != BITS {
@@ -779,7 +652,6 @@ fn ring_in(cap: Cap) -> Option<(Consumer<RECORD>, mem::Lent)> {
     Some((ring, mapped))
 }
 
-/// The slot holding directory entry `entry`'s ring.
 fn ring_slot(entry: usize) -> Cap {
     Cap(slots::FIRST_GRANT + 3 + entry as u64)
 }
@@ -813,8 +685,6 @@ fn main(info: &'static ProcessInfo) -> i64 {
         keep: mem::peer(slots::KEEP, slots::KEEP_BITS, Rights(Rights::READ.0 | Rights::WRITE.0)).ok(),
         text: String::new(),
     };
-    // Every ring there is, and what was written before this service
-    // started (or before it last ended).
     log.take_rings();
     log.restore();
     log.drain();

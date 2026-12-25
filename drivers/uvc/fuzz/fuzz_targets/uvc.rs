@@ -8,7 +8,6 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // 1. Fuzz USB UVC Configuration Descriptor parser and bandwidth selector.
     if let Some(desc) = UvcDescriptor::parse(data) {
         let req = u32::from(data[0]) * 16;
         let _ = desc.select_alt_for_bandwidth(req);
@@ -19,10 +18,8 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 2. Fuzz Probe/Commit response parsing on raw bytes.
     let _ = UvcProbeCommit::parse(data);
 
-    // 3. Fuzz UVC payload header parser and frame reassembler across MJPEG, YUY2, NV12.
     let fmt = match data[0] % 3 {
         0 => PixelFormat::Mjpeg,
         1 => PixelFormat::Yuy2,

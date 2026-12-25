@@ -1,10 +1,3 @@
-//! xHCI 1.2 USB Host Controller + USB HID (keyboard, relative mouse, wheel,
-//! tablet, multi-tier hub, hotplug) driver for Silica OS.
-//!
-//! Supports Intel Tiger Lake-LP (`8086:a0ed`, 64B contexts, scratchpad buffers,
-//! USBLEGSUP BIOS handoff, MSI via `pci::MSI_SIGNAL`, USB 3.2 Warm Port Reset)
-//! and QEMU (`qemu-xhci`, MSI-X, 32B/64B contexts). Publishes each USB HID
-//! interface independently under `Class::Input` via pre-badged endpoint caps.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -45,16 +38,10 @@ use xhci::usb::*;
 
 silica_rt::main!(main);
 
-/// Signal bit for MSI-X vector 0 (bit 1 is `pci::MSI_SIGNAL`).
 const XHCI_IRQ: u64 = 1 << 2;
-/// Kernel `CapNotice` signal bit for revoked delegated camera grants or client video rings.
 const SIG_CAMERA_GRANT_REVOKED: u64 = 1 << 3;
-/// Badge bit distinguishing `silica.camera.Device` endpoints from HID `silica.input.Device` badges.
 const BADGE_CAMERA_BIT: u64 = 1 << 62;
 
-/// Isochronous IN DMA layout per UVC camera (64 KiB = `2^16` B):
-/// - `0x0000..0x0400`: 64-TRB Isoch IN Transfer Ring (`64 * 16 = 1024 B`).
-/// - `0x0400..0xC400`: 16 x 3072 B isochronous packet buffers (`49152 B`).
 const ISOCH_DMA_BITS: u8 = 16;
 const ISOCH_RING_TRBS: usize = 64;
 const ISOCH_BUF_OFF: usize = 0x0400;
@@ -64,12 +51,6 @@ const ISOCH_SLOT_BYTES: usize = 3072;
 const MAX_ACTIVE_DEVICES: usize = 16;
 const MAX_CONSECUTIVE_EP_ERRORS: u8 = 8;
 
-/// Per-device 8 KiB (`0x2000`) DMA layout:
-/// - `0x0000..0x0800`: Output Device Context (32 * 64 B = 2048 B)
-/// - `0x0800..0x0C00`: EP0 Transfer Ring (64 TRBs * 16 B = 1024 B)
-/// - `0x0C00..0x0E00`: Hub Status Change Interrupt Ring (32 TRBs * 16 B = 512 B)
-/// - `0x0E00..0x1000`: Hub Status Change Buffers (16 B stride)
-/// - `0x1000..0x2000`: 4 HID Interrupt slots (`0x0400` each: 512 B ring + 512 B buffers)
 const OFF_EP0_RING: usize = 0x0800;
 const EP0_RING_TRBS: usize = 64;
 const OFF_HUB_RING: usize = 0x0C00;
@@ -177,22 +158,15 @@ struct SlotDma {
     in_use: bool,
 }
 
-/// Physical USB topology + xHCI Transaction Translator (TT) context for one device.
 #[derive(Clone, Copy, Debug)]
 struct DeviceTopology {
     root_port: u8,
     route_string: u32,
-    /// `0` for root-port-attached devices; `1..=5` for devices behind hubs.
     hub_depth: u8,
-    /// Physical upstream hub Slot ID (`0` if attached directly to a root port).
     parent_hub_slot: u8,
-    /// Physical 1-based port on `parent_hub_slot` (`0` if attached directly to a root port).
     parent_hub_port: u8,
-    /// Nearest upstream High-Speed hub Slot ID for LS/FS split transactions (`0` otherwise).
     tt_hub_slot: u8,
-    /// Downstream port on `tt_hub_slot` (`0` otherwise).
     tt_port: u8,
-    /// Whether `tt_hub_slot` has Multi-TT enabled (`false` otherwise).
     tt_mtt: bool,
 }
 
@@ -201,8 +175,6 @@ impl DeviceTopology {
         Self { root_port, route_string: 0, hub_depth: 0, parent_hub_slot: 0, parent_hub_port: 0, tt_hub_slot: 0, tt_port: 0, tt_mtt: false }
     }
 
-    /// Compute the child topology for a device at `child_speed` attached to `port`
-    /// (1-based) of `parent` (with `parent_slot`, `parent_speed`, `parent_mtt`).
     const fn behind_hub(
         parent: &Self,
         parent_slot: u8,
@@ -219,7 +191,6 @@ impl DeviceTopology {
             if matches!(parent_speed, UsbSpeed::High) {
                 (parent_slot, port, parent_mtt)
             } else {
-                // Full-Speed hub behind a High-Speed hub inherits its parent's TT.
                 (parent.tt_hub_slot, parent.tt_port, parent.tt_mtt)
             }
         } else {
@@ -249,9 +220,6 @@ struct IntrEp {
     trb_buf: [u8; INTR_RING_TRBS],
     errors: u8,
     stopped: bool,
-    /// Deferred recovery requested from `handle_transfer_event`:
-    /// `Some(true)` = STALL (also send `CLEAR_FEATURE(ENDPOINT_HALT)`),
-    /// `Some(false)` = non-STALL bus error (babble / transaction error).
     needs_recovery: Option<bool>,
     needs_quiesce: bool,
 }
@@ -287,8 +255,6 @@ impl IntrEp {
     }
 }
 
-/// Active input client ring attachment.
-/// Field declaration order ensures `prod` drops before `_mapped`, which drops before `ring_cap`.
 struct ClientConn {
     prod: Producer<8>,
     _mapped: mem::Lent,
@@ -296,7 +262,6 @@ struct ClientConn {
     events_cap: Handle,
 }
 
-/// Per-HID-interface publication and input ring state.
 struct HidClient {
     badge: u64,
     hid_kind: HidKind,
@@ -428,7 +393,6 @@ impl CameraRingConn {
     }
 }
 
-/// Active USB Video Class (UVC) camera state owned by one USB device slot.
 struct ActiveCamera {
     cam_id: u16,
     core: CameraCore,
@@ -617,8 +581,6 @@ impl Xhci {
             return Ok(len.saturating_sub(data_residual as usize));
         }
 
-        // Recover EP0 from any Halted completion (STALL, USB Transaction Error, or Babble)
-        // via Reset Endpoint -> Set TR Dequeue Pointer with the ring's exact current DCS bit.
         if matches!(cc, CC_STALL | CC_USB_TRANSACTION_ERROR | CC_BABBLE) && self.run_command(Trb::reset_ep(slot_id, 1), "Reset EP0").is_ok()
         {
             let ep0 = self.devices[dev_idx].ep0_ring;
@@ -668,7 +630,6 @@ impl Xhci {
                 EventTrb::CommandCompletion { .. } | EventTrb::Other { .. } => {}
             }
         }
-        // Always write ERDP with EHB=1 to clear Event Handler Busy even on spurious IRQs.
         write64_lohi(&self.regs, self.caps.intr0(INTR_ERDP), self.ev_ring.erdp_value());
     }
 
@@ -682,7 +643,6 @@ impl Xhci {
         };
         let dma_idx = self.devices[dev_idx].dma_idx;
 
-        // 1. Hub Status Change Interrupt Endpoint.
         if let Some(hub) = &mut self.devices[dev_idx].hub
             && hub.ep.dci == dci
         {
@@ -715,7 +675,6 @@ impl Xhci {
             return;
         }
 
-        // 1b. UVC Camera Isochronous IN Endpoint.
         if let Some(cam) = &mut self.devices[dev_idx].camera
             && cam.isoch_dci == Some(dci)
         {
@@ -756,7 +715,6 @@ impl Xhci {
                         }
                     }
                 }
-                // Re-arm Isoch IN TRB cleanly while stream is still running.
                 if cam.core.stream.as_ref().is_some_and(|s| s.running) && bs < ISOCH_BUF_SLOTS {
                     let isoch_mem = cam.isoch_dma.shared();
                     let buf_addr = cam.isoch_dma.device_address() + (ISOCH_BUF_OFF + bs * ISOCH_SLOT_BYTES) as u64;
@@ -769,7 +727,6 @@ impl Xhci {
             return;
         }
 
-        // 2. HID Interrupt IN Endpoint.
         let Some(hid_pos) = self.devices[dev_idx].hids.iter().position(|h| h.as_ref().is_some_and(|x| x.ep.dci == dci)) else {
             return;
         };
@@ -831,15 +788,12 @@ impl Xhci {
             (hid.ep.ep_addr, hid.ep.dci, hid.ep.ring_off, 4)
         };
 
-        // Step 1: Transition the halted endpoint from Halted -> Stopped on the xHC.
         self.run_command(Trb::reset_ep(slot_id, dci), "Reset Interrupt EP")?;
 
-        // Step 2: On a USB STALL, also clear the device-side HALT feature & reset DATA0 toggle.
         if stalled {
             let _ = self.control_no_data(dev_idx, setup_clear_ep_halt(ep_addr));
         }
 
-        // Step 3: Reset the transfer ring and program Set TR Dequeue Pointer with exact DCS.
         let mem = self.dma_pool[dma_idx].mem.shared();
         let dev_base = self.dma_pool[dma_idx].mem.device_address();
         zero_range(&mem, ring_off, INTR_RING_TRBS * 16);
@@ -858,7 +812,6 @@ impl Xhci {
         };
         self.run_command(set_dq, "Set Interrupt EP Dequeue")?;
 
-        // Step 4: Re-prime transfer buffers and ring the endpoint doorbell.
         if is_hub {
             if let Some(hub) = &mut self.devices[dev_idx].hub {
                 hub.ep.prime(&mem, dev_base, prime_count);
@@ -971,8 +924,6 @@ impl Xhci {
 
     fn run_port_reset(&self, off: usize, warm: bool) -> bool {
         let sc = self.regs.read32(off);
-        // Clear any stale reset-change bits before asserting reset so we never
-        // mistake a pre-existing PRC/WRC for completion of this reset.
         if sc & (PORTSC_PRC | PORTSC_WRC) != 0 {
             self.regs.write32(off, portsc_clear_changes(sc, PORTSC_PRC | PORTSC_WRC));
         }
@@ -1010,7 +961,6 @@ impl Xhci {
 
     fn scan_root_ports(&mut self) {
         let max_ports = self.caps.max_ports as usize;
-        // Ensure Port Power (PP) is enabled on all root ports before probing.
         let mut powered_any = false;
         for port_idx in 0..max_ports {
             let off = self.caps.portsc(port_idx);
@@ -1132,7 +1082,6 @@ impl Xhci {
             return res;
         }
 
-        // Power on downstream ports of newly enumerated hubs and wait bPwrOn2PwrGood * 2 ms.
         if let Some((num_ports, pwr_good_2ms)) = self.devices[dev_idx].hub.as_ref().map(|h| (h.num_ports, h.pwr_on_2_pwr_good_2ms))
             && topo.hub_depth < MAX_HUB_DEPTH
         {
@@ -1168,7 +1117,6 @@ impl Xhci {
         self.run_command(Trb::cmd(TRB_ADDRESS_DEVICE, self.input_ctx.device_address() & !0xF, slot_id, 0, 0), "Address Device")?;
         sleep_ns(3_000_000);
 
-        // SuperSpeed (USB 3.x) uses 512 B EP0 MPS immediately; LS/FS/HS probe 8 B first.
         let mut dev_raw = [0u8; 18];
         if !speed.is_superspeed() {
             let n8 = self.control_read(dev_idx, setup_get_descriptor(DESC_DEVICE, 0, 0, 8), &mut dev_raw[..8])?;
@@ -1247,7 +1195,6 @@ impl Xhci {
         let vs_iface = uvc.vs_iface;
         let core = CameraCore::new(String::from(label), dev_desc.vendor_id, dev_desc.product_id, uvc);
 
-        // Select idle alt 0 on VideoStreaming interface until a client calls `start`.
         let _ = self.control_no_data(dev_idx, setup_set_interface(vs_iface, 0));
 
         let mut published_id = None;
@@ -1293,7 +1240,6 @@ impl Xhci {
                 None => return Err(CamError::NotOpen),
             };
 
-        // 1. UVC 1.1 Probe (SET_CUR + GET_CUR) & Commit (SET_CUR) negotiation.
         let mut probe = UvcProbeCommit::for_mode(&mode);
         let probe_bytes = probe.encode();
         let _ = self.control_write(dev_idx, UvcProbeCommit::setup_packet(vs_iface, VS_PROBE_CONTROL, false), &probe_bytes);
@@ -1306,7 +1252,6 @@ impl Xhci {
         let commit_bytes = probe.encode();
         let _ = self.control_write(dev_idx, UvcProbeCommit::setup_packet(vs_iface, VS_COMMIT_CONTROL, false), &commit_bytes);
 
-        // 2. Choose lowest-bandwidth alt setting satisfying negotiated payload size.
         let req_payload = probe.max_payload_transfer_size.clamp(64, ISOCH_SLOT_BYTES as u32);
         let alt = self.devices[dev_idx]
             .camera
@@ -1316,16 +1261,13 @@ impl Xhci {
         let dci = endpoint_dci(alt.ep_addr).filter(|&d| d > 1).ok_or(CamError::Hardware)?;
         let iv = xhci_isoch_interval(speed, alt.interval);
 
-        // 3. Reserve periodic USB microframe bandwidth before committing HW alt setting.
         let bw_cost = self.bw.try_reserve(speed, alt.bytes_per_interval, iv).ok_or(CamError::Busy)?;
 
-        // 4. Issue USB SET_INTERFACE(vs_iface, alt.alt_setting).
         if self.control_no_data(dev_idx, setup_set_interface(vs_iface, alt.alt_setting)).is_err() {
             self.bw.release(bw_cost);
             return Err(CamError::Hardware);
         }
 
-        // 5. Configure Isochronous IN Endpoint Context (`CErr = 0`) on xHC.
         let ctx_size = self.caps.ctx_size();
         let (in_mem, slot_in) = self.prep_input_from_slot(dma_idx);
         let ring_base = {
@@ -1356,7 +1298,6 @@ impl Xhci {
             return Err(CamError::Hardware);
         }
 
-        // 6. Arm 16 Isochronous IN TRBs and ring the endpoint doorbell.
         let pkt_bytes = alt.bytes_per_interval.clamp(64, ISOCH_SLOT_BYTES as u32);
         if let Some(cam) = self.devices[dev_idx].camera.as_mut() {
             cam.isoch_dci = Some(dci);
@@ -1399,7 +1340,7 @@ impl Xhci {
         if let Some(dci) = dci_opt {
             let _ = self.control_no_data(dev_idx, setup_set_interface(vs_iface, 0));
             let (in_mem, _) = self.prep_input_from_slot(dma_idx);
-            in_mem.write32(0, 1u32 << dci); // Drop Isoch EP cleanly.
+            in_mem.write32(0, 1u32 << dci);
             let _ = self.configure_ep(slot_id, &in_mem, 1 << 0, "Drop UVC Isoch EP");
         }
     }
@@ -1532,8 +1473,6 @@ impl Xhci {
                 continue;
             };
 
-            // Many mice STALL SET_IDLE(0) per HID 1.11 §7.2.4; tolerate gracefully
-            // (control_transfer recovers EP0 on STALL via Reset EP + Set TR Dequeue).
             let _ = self.control_no_data(dev_idx, setup_hid_set_idle(iface.interface_num, 0, 0));
 
             let mut hid_map = None;
@@ -1622,18 +1561,15 @@ impl Xhci {
         let hub_depth = self.devices[dev_idx].topo.hub_depth;
         let dev_base = self.dma_pool[dma_idx].mem.device_address();
 
-        // Read Hub Descriptor (12 bytes for SuperSpeed 0x2A; USB 2.0 0x29 returns 9 B short packet).
         let desc_type = if speed.is_superspeed() { DESC_HUB_3 } else { DESC_HUB_2 };
         let mut hraw = [0u8; 12];
         let nh = self.control_read(dev_idx, setup_hub_get_descriptor(desc_type, 12), &mut hraw)?;
         let hd = HubDescriptor::parse(&hraw[..nh]).ok_or(DeviceError::Protocol("bad Hub Descriptor"))?;
 
-        // SuperSpeed hubs require SET_HUB_DEPTH before downstream traffic is routed.
         if speed.is_superspeed() {
             self.control_no_data(dev_idx, setup_hub_set_depth(hub_depth))?;
         }
 
-        // Enable Multi-TT on High-Speed hubs that advertise a Multi-TT alternate setting.
         let mut mtt = false;
         let mut chosen_ep = cfg.hub_ep;
         if speed == UsbSpeed::High
@@ -1771,7 +1707,6 @@ impl Xhci {
                 continue;
             }
 
-            // USB 2.0 §7.1.7.3 T_ATTDB connect debounce when a fresh attachment is observed.
             if !is_ss && (ch & HUB_PORT_CHG_CONNECTION != 0) {
                 let mut stable = false;
                 for _ in 0..4 {
@@ -1844,7 +1779,6 @@ impl Xhci {
         self.quiesce_camera(dev_idx);
     }
 
-    /// Recursively tear down `root_slot` and any downstream devices attached through it.
     fn teardown_subtree(&mut self, root_slot: u8) {
         let mut order = Vec::new();
         let mut queue = alloc::vec![root_slot];
@@ -1856,7 +1790,6 @@ impl Xhci {
                 }
             }
         }
-        // Tear down children before their parent hub.
         for slot in order.into_iter().rev() {
             if let Some(idx) = self.devices.iter().position(|d| d.slot_id == slot) {
                 self.teardown_device_at(idx);
@@ -2101,9 +2034,6 @@ fn init_ext_caps(regs: &Mmio, caps: &CapParams) -> [bool; 256] {
     usb3_ports
 }
 
-/// Allocate the xHCI Scratchpad Buffer Array and `sp_count` (`1..=1023`) scratchpad
-/// pages, populating `DCBAA[0]`. Uses power-of-two blocks up to 16 pages with
-/// automatic halving fallback so fragmented memory never fails boot.
 fn alloc_scratchpad_buffers(
     dma: &Dma,
     dcbaa: &DmaMemory,

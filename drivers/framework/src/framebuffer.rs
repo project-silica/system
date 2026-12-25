@@ -1,9 +1,5 @@
-//! Copying rectangles from a client's byte-addressed pixel buffer to a
-//! linear framebuffer. Both buffers use four bytes per pixel.
-
 use silica_rt::mmio::Mmio;
 
-/// The exclusive end of a rectangle of pixels, including row padding.
 pub fn byte_end(offset: u64, width: u32, height: u32, stride: u32) -> Option<u64> {
     if width == 0 || height == 0 {
         return Some(offset);
@@ -15,9 +11,6 @@ pub fn byte_end(offset: u64, width: u32, height: u32, stride: u32) -> Option<u64
     offset.checked_add(pixels.checked_mul(4)?)
 }
 
-/// Copy a row between ranges already checked to contain all its pixels.
-/// The framebuffer starts at a pixel boundary. Clients can place their
-/// source pixels at any byte offset.
 #[inline]
 pub fn copy_row(to: &Mmio, dst: usize, from: &Mmio, src: usize, width: u32) {
     let bytes = width as usize * 4;
@@ -59,8 +52,6 @@ mod tests {
     fn packed_pixels_copy_whole_at_every_byte_offset() {
         let mut source = [0u64; 4];
         let mut screen = [0u64; 4];
-        // SAFETY: both arrays are disjoint, live, aligned storage accessed
-        // only through these views for the duration of the test.
         #[allow(unsafe_code)]
         let (from, to) = unsafe { (Mmio::new(source.as_mut_ptr() as usize, 32), Mmio::new(screen.as_mut_ptr() as usize, 32)) };
         for i in 0..32 {

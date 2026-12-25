@@ -1,9 +1,3 @@
-//! A TCP connection with a hostile peer. The connection is opened (from
-//! this side, or accepted), then the input is a script: segments whose
-//! every field the peer chooses, the clock moving, and the application
-//! sending, reading, closing and aborting. Nothing may panic or overflow,
-//! every segment the connection sends must parse, what it says is readable
-//! must be readable, and its buffers' bounds must hold.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -45,7 +39,6 @@ fuzz_target!(|data: &[u8]| {
     let buffers = Buffers { send: vec![0u8; SEND], receive: vec![0u8; RECEIVE] };
     let iss = 0xFFFF_FF00u32.wrapping_add(first as u32);
     let mut now = 0u64;
-    // The peer's sequence numbers, so that a script can follow them or not.
     let mut peer_seq = input.u32().unwrap_or(0);
     let mut c = if first & 1 == 0 {
         Connection::connect(ends, iss, iss.rotate_left(13) ^ 0x5bd1_e995, 1500, buffers)
@@ -58,8 +51,6 @@ fuzz_target!(|data: &[u8]| {
         peer_seq = peer_seq.wrapping_add(1);
         Connection::accept(ends, &syn, iss, iss.rotate_left(13) ^ 0x5bd1_e995, 1500, buffers)
     };
-    // An interface that sums checksums and cuts segments of up to 44 MSS
-    // (silica.net.Device's offloads), for inputs whose first byte says so.
     let offloads = first & 2 != 0;
     if offloads {
         c.set_offloads(true, 44 * 1448);
@@ -73,12 +64,10 @@ fuzz_target!(|data: &[u8]| {
             break;
         }
         match op % 8 {
-            // A segment from the peer.
             0..=2 => {
                 let follow = op & 0x80 != 0;
                 let seq = if follow { peer_seq } else { input.u32().unwrap_or(0) };
                 let ack = if op & 0x40 != 0 {
-                    // Acknowledge something we sent, so the script gets far.
                     let i = input.u8().unwrap_or(0) as usize;
                     sent_by_us.get(i % sent_by_us.len().max(1)).map_or(iss, |&(s, l)| s.wrapping_add(l))
                 } else {
@@ -96,8 +85,6 @@ fuzz_target!(|data: &[u8]| {
                 if c.readable() == 0
                     && let Some(open) = c.reopen(now, &s)
                 {
-                    // A listener may reuse a released tuple. Exercise both
-                    // the new handshake and the wait saved for a rollback.
                     let buffers = Buffers { send: vec![0; SEND], receive: vec![0; RECEIVE] };
                     let (next, previous) = open.accept(ack, ack.rotate_left(11), 1500, buffers);
                     assert_eq!(next.state(), State::SynReceived);
@@ -134,8 +121,6 @@ fuzz_target!(|data: &[u8]| {
                 if op & 0x10 != 0 {
                     c.abort();
                 } else if op & 0x20 != 0 {
-                    // The stack doubles a send buffer that holds the
-                    // connection back; here at any moment, up to 4x.
                     let capacity = c.send_capacity();
                     let limited = c.buffer_limited();
                     if capacity < 4 * SEND && c.grow_send_buffer(vec![0u8; 2 * capacity]) {
@@ -154,7 +139,6 @@ fuzz_target!(|data: &[u8]| {
             polls += 1;
             assert!(polls < 1000, "poll goes on giving segments");
             if offloads {
-                // What the device does before the segment is on the wire.
                 tcp::seal(&mut out[..n], US, PEER);
             }
             let s = tcp::parse(&out[..n], US, PEER).expect("a segment the connection built does not parse");

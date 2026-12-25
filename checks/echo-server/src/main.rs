@@ -1,5 +1,3 @@
-//! A provider of `sample.Echo`: answers every call on the endpoint it was
-//! granted (its first grant) with what it was sent.
 #![no_std]
 #![no_main]
 

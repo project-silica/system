@@ -1,6 +1,3 @@
-//! The lock's state machine on the host, with a notification that behaves
-//! as the kernel's does: signals made while nobody sleeps become one.
-
 extern crate std;
 
 use super::*;
@@ -11,7 +8,6 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct Note {
-    /// A signal nobody has taken; threads asleep; sleepers let go.
     inner: Mutex<(bool, usize, usize)>,
     woken: Condvar,
     sleeps: AtomicUsize,
@@ -49,8 +45,6 @@ impl Note {
     }
 }
 
-/// Many threads, few processors, a holder that is sometimes slow: no two
-/// hold it at once, and none is left asleep (the test would not end).
 #[test]
 fn one_holder_at_a_time_and_nobody_left_asleep() {
     const THREADS: usize = 16;
@@ -80,8 +74,6 @@ fn one_holder_at_a_time_and_nobody_left_asleep() {
     assert_eq!(note.asleep(), 0);
 }
 
-/// Threads that wait for a lock held for long are asleep, not spinning, and
-/// all get it once it is let go.
 #[test]
 fn waiters_sleep_until_the_holder_lets_go() {
     let (state, note) = (State(AtomicU32::new(FREE)), Note::default());
@@ -107,7 +99,6 @@ fn waiters_sleep_until_the_holder_lets_go() {
     assert_eq!(state.0.load(Ordering::Relaxed), FREE);
 }
 
-/// A lock nobody else wants makes no system call.
 #[test]
 fn a_lock_nobody_waits_for_signals_nobody() {
     let (state, note) = (State(AtomicU32::new(FREE)), Note::default());

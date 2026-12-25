@@ -1,10 +1,3 @@
-//! SipHash-2-4 (Aumasson and Bernstein, 2012): a pseudorandom function of
-//! short inputs under a 128-bit key, made for one job: placing what an
-//! adversary names (a hash table's keys, a directory's entries) where the
-//! adversary cannot predict, so it cannot pile its names in one place. It
-//! is not a hash for integrity or a MAC for long messages (BLAKE2s is);
-//! for a name of a few bytes it costs a tenth of a BLAKE2s block.
-
 const C: [u64; 4] = [0x736f_6d65_7073_6575, 0x646f_7261_6e64_6f6d, 0x6c79_6765_6e65_7261, 0x7465_6462_7974_6573];
 
 fn round(v: &mut [u64; 4]) {
@@ -27,14 +20,11 @@ fn absorb(v: &mut [u64; 4], m: u64) {
     v[0] ^= m;
 }
 
-/// SipHash-2-4 of `data` under `key`.
 pub fn siphash24(key: &[u8; 16], data: &[u8]) -> u64 {
     let mut v = start(key);
     rest(&mut v, data, data.len())
 }
 
-/// SipHash-2-4 of `prefix`'s eight bytes (little-endian) and then `data`,
-/// under `key`: a number and a name without copying them together.
 #[inline(always)]
 pub fn siphash24_prefixed(key: &[u8; 16], prefix: u64, data: &[u8]) -> u64 {
     let mut v = start(key);
@@ -47,8 +37,6 @@ fn start(key: &[u8; 16]) -> [u64; 4] {
     [k0 ^ C[0], k1 ^ C[1], k0 ^ C[2], k1 ^ C[3]]
 }
 
-/// The words of `data`, then its tail with the whole input's length
-/// (`len`), then the finalization.
 fn rest(v: &mut [u64; 4], data: &[u8], len: usize) -> u64 {
     let (words, tail) = data.as_chunks::<8>();
     for w in words {
@@ -70,8 +58,6 @@ mod tests {
     use super::siphash24;
     use std::vec::Vec;
 
-    /// The paper's vectors (its appendix and the reference's
-    /// `vectors.h`): key 00 01 .. 0f, input 00 01 .. of each length.
     #[test]
     fn reference_vectors() {
         let key: [u8; 16] = core::array::from_fn(|i| i as u8);
@@ -90,7 +76,6 @@ mod tests {
         }
     }
 
-    /// A prefix and the rest hash as the eight bytes and the rest together.
     #[test]
     fn prefixed_is_the_concatenation() {
         let key: [u8; 16] = core::array::from_fn(|i| (i * 13 + 5) as u8);
@@ -103,8 +88,6 @@ mod tests {
         }
     }
 
-    /// Every length up to four words, under many keys, as `core`'s own
-    /// SipHash-2-4 (the one its `HashMap` used to use) computes it.
     #[test]
     #[allow(deprecated)]
     fn as_core_computes_it() {

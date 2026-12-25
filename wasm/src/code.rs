@@ -1,51 +1,20 @@
-//! Function bodies: validated (the specification's algorithm, appendix
-//! "Validation Algorithm") and turned, in the same pass, into [`Op`]s the
-//! interpreter runs. A branch names the op it goes to, how many values it
-//! keeps and the stack height it leaves under them: in valid code every
-//! height is known before it runs, so nothing is searched for at run time.
-
 use crate::module::{MOST_LOCALS, Module};
 use crate::read::{Reader, valtype};
 use crate::{Error, FuncType, NULL, ValType};
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// One instruction, as the interpreter runs it. Heights count values
-/// above the frame's locals.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Op {
     Unreachable,
-    /// Go to `to`, keeping the top `keep` values at `height`.
-    Br {
-        to: u32,
-        keep: u32,
-        height: u32,
-    },
-    /// As `Br`, when the popped value is not zero.
-    BrIf {
-        to: u32,
-        keep: u32,
-        height: u32,
-    },
-    /// Go to `to` when the popped value is zero (`if`).
-    BrUnless {
-        to: u32,
-    },
-    /// Go to `to` (the end of an `if`'s first arm).
-    Jump {
-        to: u32,
-    },
-    /// `targets[at + i]` for the popped `i`, `targets[at + len]` past them.
-    BrTable {
-        at: u32,
-        len: u32,
-    },
+    Br { to: u32, keep: u32, height: u32 },
+    BrIf { to: u32, keep: u32, height: u32 },
+    BrUnless { to: u32 },
+    Jump { to: u32 },
+    BrTable { at: u32, len: u32 },
     Return,
     Call(u32),
-    CallIndirect {
-        ty: u32,
-        table: u32,
-    },
+    CallIndirect { ty: u32, table: u32 },
     Drop,
     Select,
     LocalGet(u32),
@@ -58,44 +27,20 @@ pub enum Op {
     TableSize(u32),
     TableGrow(u32),
     TableFill(u32),
-    TableCopy {
-        dst: u32,
-        src: u32,
-    },
-    TableInit {
-        table: u32,
-        elem: u32,
-    },
+    TableCopy { dst: u32, src: u32 },
+    TableInit { table: u32, elem: u32 },
     ElemDrop(u32),
-    /// The load opcode (0x28..=0x35), memory index, and offset.
-    Load {
-        op: u8,
-        mem: u32,
-        offset: u32,
-    },
-    /// The store opcode (0x36..=0x3e), memory index, and offset.
-    Store {
-        op: u8,
-        mem: u32,
-        offset: u32,
-    },
+    Load { op: u8, mem: u32, offset: u32 },
+    Store { op: u8, mem: u32, offset: u32 },
     MemorySize(u32),
     MemoryGrow(u32),
-    MemoryInit {
-        data: u32,
-        mem: u32,
-    },
+    MemoryInit { data: u32, mem: u32 },
     DataDrop(u32),
-    MemoryCopy {
-        dst: u32,
-        src: u32,
-    },
+    MemoryCopy { dst: u32, src: u32 },
     MemoryFill(u32),
     Const(u64),
     RefIsNull,
     RefFunc(u32),
-    /// A numeric instruction: its opcode (0x45..=0xc4), or 0xc5 + n for
-    /// the saturating conversion 0xfc n.
     Num(u8),
 }
 
@@ -106,18 +51,13 @@ pub struct Target {
     pub height: u32,
 }
 
-/// A function's code.
 #[derive(Clone, Debug, Default)]
 pub struct Body {
-    /// Parameter count (cached from function type for fast dispatch).
     pub params: u32,
-    /// Result count (cached from function type for fast return).
     pub results: u32,
-    /// Its locals past the parameters (each starts at zero).
     pub locals: u32,
     pub code: Vec<Op>,
     pub targets: Vec<Target>,
-    /// The most values its operand stack holds.
     pub max_height: u32,
 }
 
@@ -141,15 +81,11 @@ struct Ctrl {
     results: Vec<ValType>,
     height: usize,
     unreachable: bool,
-    /// Branches out of it, to be pointed at its end.
     patches: Vec<Patch>,
-    /// Where a loop starts.
     start: u32,
-    /// An `if`'s branch to its `else` arm, until there is one.
     unless: Option<usize>,
 }
 
-/// `None` is the unknown type of unreachable code.
 type T = Option<ValType>;
 
 struct V<'m> {
@@ -219,8 +155,6 @@ impl V<'_> {
     fn pc(&self) -> u32 {
         self.code.len() as u32
     }
-    /// Where a branch to label `l` goes (0 until a forward one is
-    /// patched), what it keeps, and the height it leaves.
     fn target(&self, l: u32) -> Result<Target, Error> {
         let c = self.label(l)?;
         let to = if c.kind == Kind::Loop { c.start } else { 0 };
@@ -291,7 +225,6 @@ impl V<'_> {
     }
 }
 
-/// The types a numeric instruction pops and pushes.
 fn num_type(op: u8) -> Option<(&'static [ValType], ValType)> {
     use ValType::*;
     const I: &[ValType] = &[I32];
@@ -335,7 +268,6 @@ fn num_type(op: u8) -> Option<(&'static [ValType], ValType)> {
         0xbf => (L, F64),
         0xc0 | 0xc1 => (I, I32),
         0xc2..=0xc4 => (L, I64),
-        // 0xfc 0..=7, the saturating conversions.
         0xc5 | 0xc6 => (F, I32),
         0xc7 | 0xc8 => (D, I32),
         0xc9 | 0xca => (F, I64),
@@ -344,7 +276,6 @@ fn num_type(op: u8) -> Option<(&'static [ValType], ValType)> {
     })
 }
 
-/// Validate and compile the body of function `f`.
 pub fn compile(m: &Module, f: u32, bytes: &[u8], data_count: Option<u32>) -> Result<Body, Error> {
     let mut r = Reader::new(bytes);
     let ty = m.func_type(f).clone();
@@ -443,7 +374,6 @@ pub fn compile(m: &Module, f: u32, bytes: &[u8], data_count: Option<u32>) -> Res
                 if c.kind == Kind::If && c.params != c.results {
                     return Err(MISMATCH);
                 }
-                // Branches out of a function go to its return.
                 let pc = v.pc();
                 if c.kind == Kind::Func {
                     v.code.push(Op::Return);

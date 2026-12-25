@@ -1,8 +1,3 @@
-//! Untrusted Virtio-Sound device wire messages (`DeviceConfig`, `Hdr`,
-//! `Event`, `QueryInfo`, `PcmHdr`, `PcmInfo`, `PcmSetParams`, `PcmXfer`,
-//! `PcmStatus`, `R_PCM_INFO` control responses) and hostile client PCM rings:
-//! decoders, negotiation, and bulk period transfers never panic or access out
-//! of bounds.
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -85,7 +80,6 @@ fn le64(data: &[u8], off: usize) -> u64 {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // 1. Untrusted Virtio-Sound device config, headers, eventq records, and status words.
     if let Ok(cfg) = DeviceConfig::decode(data) {
         assert!(cfg.bounded_streams() <= MAX_STREAMS);
         assert_eq!(DeviceConfig::decode(&cfg.encode()), Ok(cfg));
@@ -109,7 +103,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(PcmInfo::decode(&info.encode()), Ok(info));
     }
 
-    // 2. Untrusted R_PCM_INFO control responses and stream negotiation.
     let mut infos = [PcmInfo::default(); 8];
     for count in 0..=infos.len() {
         if let Ok(n) = decode_pcm_info_response(data, &mut infos[..count]) {
@@ -127,7 +120,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 3. Hostile client ring pointers & device completions on playback and capture schedulers.
     if data.len() >= 32 {
         let cap = ring_capacity_frames(MIN_RING_BYTES, 2, Format::PcmS16le).unwrap();
         let ring = FuzzMem::new(MIN_RING_BYTES);
@@ -142,7 +134,6 @@ fuzz_target!(|data: &[u8]| {
         let token = le64(data, 24);
         let slot = (data[0] as usize) % (PERIOD_COUNT + 2);
 
-        // Populate ring header with hostile client values and sample payload bytes.
         ring.write_u32(OFF_WRITE_POS, write_pos);
         ring.write_u32(OFF_READ_POS, read_pos);
         ring.write_u32(OFF_WAKE_FLAGS, wake_flags);
@@ -172,7 +163,6 @@ fuzz_target!(|data: &[u8]| {
             let _ = pb.begin_stop();
         }
 
-        // 4. Exercise HwPcmState Virtio 1.2 §5.14.6.6 transition invariants.
         for &op in data.iter().take(32) {
             let prev = pb.hw_state();
             let _ = prev.next_teardown_cmd();

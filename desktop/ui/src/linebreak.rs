@@ -1,55 +1,45 @@
-//! Pure `#![no_std]` Unicode Line Breaking Algorithm (UAX #14).
-//!
-//! Computes mandatory breaks and safe line-wrap opportunities across Latin, Arabic,
-//! Hebrew, Devanagari, Thai, CJK, punctuation, and numeric runs without external crates.
-
 use alloc::vec::Vec;
 
-/// Kind of line break opportunity at a UTF-8 byte boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BreakKind {
-    /// Mandatory line break (newline / paragraph separator / end of text).
     Mandatory,
-    /// Allowed line-wrap opportunity.
     Opportunity,
 }
 
-/// A line break boundary in the source text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineBreak {
-    /// UTF-8 byte offset where the next line may begin.
     pub byte_offset: usize,
     pub kind: BreakKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LbClass {
-    Bk, // Mandatory break
+    Bk,
     Cr,
     Lf,
-    Sp,  // Space
-    Zw,  // Zero-width space
-    Wj,  // Word joiner
-    Gl,  // Non-breaking glue (NBSP)
-    Ba,  // Break after (tab, soft hyphen, em dash, etc.)
-    Bb,  // Break before
-    Hy,  // Hyphen-minus
-    Cl,  // Close punctuation
-    Cp,  // Close parenthesis
-    Ex,  // Exclamation / interrogation
-    In,  // Inseparable (ellipsis)
-    Ns,  // Nonstarter
-    Op,  // Open punctuation
-    Qu,  // Ambiguous quotation
-    Is,  // Infix numeric separator
-    Nu,  // Numeric
-    Po,  // Postfix numeric
-    Pr,  // Prefix numeric
-    Sy,  // Symbols allowing break after (/)
-    Al,  // Alphabetic
-    Id,  // Ideographic (CJK)
-    Cm,  // Combining mark
-    Zwj, // Zero-width joiner
+    Sp,
+    Zw,
+    Wj,
+    Gl,
+    Ba,
+    Bb,
+    Hy,
+    Cl,
+    Cp,
+    Ex,
+    In,
+    Ns,
+    Op,
+    Qu,
+    Is,
+    Nu,
+    Po,
+    Pr,
+    Sy,
+    Al,
+    Id,
+    Cm,
+    Zwj,
 }
 
 fn lb_class(ch: char) -> LbClass {
@@ -78,7 +68,6 @@ fn lb_class(ch: char) -> LbClass {
         0x0024 | 0x002B | 0x00A3 | 0x00A5 | 0x20AC => LbClass::Pr,
         0x00B4 | 0x2015 => LbClass::Bb,
         0x3005 | 0x301C | 0x309B..=0x309E | 0x30A0 | 0x30FB..=0x30FE => LbClass::Ns,
-        // Combining marks (Latin, Arabic, Hebrew, Devanagari, Thai, variation selectors)
         0x0300..=0x036F
         | 0x0483..=0x0489
         | 0x0591..=0x05BD
@@ -98,7 +87,6 @@ fn lb_class(ch: char) -> LbClass {
         | 0x0E34..=0x0E3A
         | 0x0E47..=0x0E4E
         | 0xFE00..=0xFE0F => LbClass::Cm,
-        // CJK unified ideographs, Hiragana, Katakana, Hangul, Fullwidth, Emoji
         0x2E80..=0x2FFF | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0x1F300..=0x1FAFF => {
             LbClass::Id
         }
@@ -106,8 +94,6 @@ fn lb_class(ch: char) -> LbClass {
     }
 }
 
-/// Enumerate all UAX #14 line break boundaries in `text` (always ending with a mandatory break
-/// at `text.len()` when `text` is non-empty).
 pub fn line_breaks(text: &str) -> Vec<LineBreak> {
     let mut out = Vec::new();
     if text.is_empty() {
@@ -122,7 +108,6 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
     let mut saw_zw = prev == LbClass::Zw;
 
     for &(byte_off, _, cur) in chars.iter().skip(1) {
-        // LB4–LB6: Always break after BK/LF/CR (except CR+LF); never break before BK/CR/LF.
         if prev == LbClass::Bk || prev == LbClass::Lf {
             out.push(LineBreak { byte_offset: byte_off, kind: BreakKind::Mandatory });
             prev = cur;
@@ -149,7 +134,6 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB7: Never break before SP or ZW.
         if cur == LbClass::Sp {
             saw_sp = true;
             prev = cur;
@@ -161,7 +145,6 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB8: Break after ZW (even with intervening spaces).
         if saw_zw {
             out.push(LineBreak { byte_offset: byte_off, kind: BreakKind::Opportunity });
             prev = cur;
@@ -171,7 +154,6 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB8a: Never break after ZWJ.
         if prev == LbClass::Zwj {
             prev = cur;
             if cur != LbClass::Cm {
@@ -181,7 +163,6 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB9: Combining marks attach to preceding base (unless SP/BK/CR/LF/ZW).
         if cur == LbClass::Cm || cur == LbClass::Zwj {
             if saw_sp {
                 out.push(LineBreak { byte_offset: byte_off, kind: BreakKind::Opportunity });
@@ -192,7 +173,6 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB11: Never break before or after Word Joiner.
         if prev_non_sp == LbClass::Wj || cur == LbClass::Wj {
             prev = cur;
             prev_non_sp = cur;
@@ -200,14 +180,12 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB12: Never break after GL (NBSP / non-breaking hyphen).
         if !saw_sp && prev_non_sp == LbClass::Gl {
             prev = cur;
             prev_non_sp = cur;
             continue;
         }
 
-        // LB13: Never break before CL, CP, EX, IS, SY.
         if matches!(cur, LbClass::Cl | LbClass::Cp | LbClass::Ex | LbClass::Is | LbClass::Sy) {
             prev = cur;
             prev_non_sp = cur;
@@ -215,7 +193,6 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB14: Never break after OP (even across spaces).
         if prev_non_sp == LbClass::Op {
             prev = cur;
             prev_non_sp = cur;
@@ -223,7 +200,6 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB15–LB17: Do not break before NS/IN after SP only when allowed; handle SP break (LB18).
         if saw_sp {
             if cur != LbClass::Gl || prev_non_sp != LbClass::Sp {
                 out.push(LineBreak { byte_offset: byte_off, kind: BreakKind::Opportunity });
@@ -234,35 +210,30 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
             continue;
         }
 
-        // LB12a: Never break before GL unless preceded by SP/BA/HY.
         if cur == LbClass::Gl && !matches!(prev_non_sp, LbClass::Ba | LbClass::Hy) {
             prev = cur;
             prev_non_sp = cur;
             continue;
         }
 
-        // LB19: Do not break before or after QU.
         if prev_non_sp == LbClass::Qu || cur == LbClass::Qu {
             prev = cur;
             prev_non_sp = cur;
             continue;
         }
 
-        // LB21: Do not break before BA, HY, NS; do not break after BB.
         if matches!(cur, LbClass::Ba | LbClass::Hy | LbClass::Ns) || prev_non_sp == LbClass::Bb {
             prev = cur;
             prev_non_sp = cur;
             continue;
         }
 
-        // LB22: Do not break before IN.
         if cur == LbClass::In {
             prev = cur;
             prev_non_sp = cur;
             continue;
         }
 
-        // LB23–LB25: Keep numbers, prefix/postfix/infix separators, and adjacent alphanumerics together.
         let keep_pair = matches!(
             (prev_non_sp, cur),
             (LbClass::Al, LbClass::Al)
@@ -285,20 +256,17 @@ pub fn line_breaks(text: &str) -> Vec<LineBreak> {
                 | (LbClass::Cp, LbClass::Al)
                 | (LbClass::Cp, LbClass::Nu)
         );
-        if !keep_pair {
-            // Break allowed after BA/HY/SY, before/after ID (CJK), or between punctuation and text.
-            if matches!(prev_non_sp, LbClass::Ba | LbClass::Hy | LbClass::Sy | LbClass::Id | LbClass::Cl | LbClass::Cp | LbClass::Ex)
-                || matches!(cur, LbClass::Id | LbClass::Bb | LbClass::Op)
-            {
-                out.push(LineBreak { byte_offset: byte_off, kind: BreakKind::Opportunity });
-            }
+        if !keep_pair
+            && (matches!(prev_non_sp, LbClass::Ba | LbClass::Hy | LbClass::Sy | LbClass::Id | LbClass::Cl | LbClass::Cp | LbClass::Ex)
+                || matches!(cur, LbClass::Id | LbClass::Bb | LbClass::Op))
+        {
+            out.push(LineBreak { byte_offset: byte_off, kind: BreakKind::Opportunity });
         }
 
         prev = cur;
         prev_non_sp = cur;
     }
 
-    // LB3: Always break at the end of text.
     out.push(LineBreak { byte_offset: text.len(), kind: BreakKind::Mandatory });
     out
 }

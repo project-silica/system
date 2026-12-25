@@ -6,15 +6,6 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# How the service manager runs it (init documents the fields). It needs the
-# network stack, to listen on port 22, and serves the owners the boot
-# archive names (`files`, as provisioned for this machine): the service
-# manager mints each owner, from their line, a capability of their own to
-# each protocol of `owners`, in that order (a session's channels 1 to 4),
-# and this service holds no capability to them of its own. It has a key of
-# its own that lasts across boots (`key`: made on the machine from its
-# secret, on no disk): the machine's key. Without either it says so and
-# ends: remote management is off.
 [package.metadata.silica.service]
 needs = ["silica.net.Tcp:listen=22"]
 owners = [
@@ -25,10 +16,6 @@ owners = [
     "silica.system.Slots:read+update",
     "silica.pkg.Store:read+import+remove",
 ]
-# What its owners' control and update reach, each within their own line's
-# `controls=`: an update hands on what its target holds, so netd (the stack,
-# updated in place by its owners) is named; remote itself is not: updating it
-# is holding its key, which no owner's line can be given.
 controls = ["*", "netd"]
 files = ["remote.owners"]
 key = true
@@ -37,8 +24,6 @@ memory = 23
 start = "boot"
 restart = "always"
 secrets = true
-# Asked to end as the machine goes down: it sends its sessions' last
-# answers (a shutdown's own) and ends them before it exits.
 ends = true
 
 [[bin]]

@@ -1,12 +1,3 @@
-//! Capability-scoped in-process byte pipes.
-//!
-//! Each pipe is a bounded ring buffer paired with two futex sequence words
-//! (`read_seq` and `write_seq`). Uncontended reads and writes execute entirely
-//! in userspace with zero kernel syscalls; threads block on a futex only when
-//! the ring is empty (readers) or full (writers). Closing all write ends wakes
-//! blocked readers and yields EOF (`0`); closing all read ends wakes blocked
-//! writers and fails subsequent writes with `-EPIPE`.
-
 use crate::errno::*;
 use crate::sync::Lock;
 use crate::threads;
@@ -15,10 +6,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Capacity of an in-process pipe ring buffer (16 KiB).
 pub const PIPE_CAPACITY: usize = 16 * 1024;
 
-/// Pure bounded byte ring and endpoint reference counts.
 pub struct PipeRing {
     buf: Box<[u8]>,
     head: usize,
@@ -59,7 +48,6 @@ impl PipeRing {
         self.writers > 0
     }
 
-    /// Push up to `data.len()` bytes into the ring; returns how many fit.
     pub fn push(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(self.free_space());
         if n == 0 {
@@ -77,7 +65,6 @@ impl PipeRing {
         n
     }
 
-    /// Pop up to `out.len()` bytes from the ring; returns how many were read.
     pub fn pop(&mut self, out: &mut [u8]) -> usize {
         let n = out.len().min(self.len);
         if n == 0 {
@@ -95,25 +82,20 @@ impl PipeRing {
         n
     }
 
-    /// Close a reader end; returns `true` if blocked writers should be woken.
     pub fn close_reader(&mut self) -> bool {
         self.readers = self.readers.saturating_sub(1);
         self.readers == 0 && self.write_waiters > 0
     }
 
-    /// Close a writer end; returns `true` if blocked readers should be woken.
     pub fn close_writer(&mut self) -> bool {
         self.writers = self.writers.saturating_sub(1);
         self.writers == 0 && self.read_waiters > 0
     }
 }
 
-/// Shared state for a pipe's read and write ends.
 pub struct Pipe {
     state: Lock<PipeRing>,
-    /// Bumped whenever bytes arrive or all writers close, to wake readers.
     read_seq: AtomicU32,
-    /// Bumped whenever space frees or all readers close, to wake writers.
     write_seq: AtomicU32,
 }
 
@@ -122,8 +104,6 @@ impl Pipe {
         Arc::new(Self { state: Lock::new(PipeRing::new(capacity)), read_seq: AtomicU32::new(0), write_seq: AtomicU32::new(0) })
     }
 
-    /// Read at least one byte into `out`, or `0` at EOF (empty and all writers
-    /// closed). Zero kernel syscalls when bytes are already buffered.
     pub fn read(&self, out: &mut [u8]) -> Result<usize, i32> {
         if out.is_empty() {
             return Ok(0);
@@ -154,8 +134,6 @@ impl Pipe {
         }
     }
 
-    /// Write all of `bytes` into the pipe, blocking only when the ring is full.
-    /// Fails with `Err(EPIPE)` if all read ends are closed.
     pub fn write(&self, bytes: &[u8]) -> Result<usize, i32> {
         if bytes.is_empty() {
             let s = self.state.lock();
@@ -219,7 +197,6 @@ impl Pipe {
     }
 }
 
-/// Read end of a pipe; closing all descriptors to it marks readers gone.
 pub struct ReadEnd(Arc<Pipe>);
 
 impl ReadEnd {
@@ -234,7 +211,6 @@ impl Drop for ReadEnd {
     }
 }
 
-/// Write end of a pipe; closing all descriptors to it marks writers gone (EOF).
 pub struct WriteEnd(Arc<Pipe>);
 
 impl WriteEnd {
@@ -249,7 +225,6 @@ impl Drop for WriteEnd {
     }
 }
 
-/// Create a connected pair of in-process pipe ends.
 pub fn pair() -> (ReadEnd, WriteEnd) {
     let pipe = Pipe::new(PIPE_CAPACITY);
     (ReadEnd(Arc::clone(&pipe)), WriteEnd(pipe))
@@ -273,7 +248,6 @@ mod tests {
         assert_eq!(&out, b"abcd");
         assert_eq!(r.len(), 2);
 
-        // Push 6 bytes across the wrap boundary (tail=6, cap=8 -> 2 at end + 4 at start).
         assert_eq!(r.push(b"12345678"), 6);
         assert_eq!(r.len(), 8);
         assert_eq!(r.free_space(), 0);
@@ -308,16 +282,16 @@ mod tests {
         let mut r = PipeRing::new(16);
         assert!(r.has_readers());
         assert!(r.has_writers());
-        assert!(!r.close_writer()); // no read waiters
+        assert!(!r.close_writer());
         assert!(!r.has_writers());
 
         let mut r2 = PipeRing::new(16);
         r2.read_waiters = 1;
-        assert!(r2.close_writer()); // wakes blocked reader
+        assert!(r2.close_writer());
         assert!(!r2.has_writers());
 
         r2.write_waiters = 1;
-        assert!(r2.close_reader()); // wakes blocked writer
+        assert!(r2.close_reader());
         assert!(!r2.has_readers());
     }
 
@@ -329,12 +303,10 @@ mod tests {
         assert_eq!(r.pipe().read(&mut buf).unwrap(), 10);
         assert_eq!(&buf[..10], b"hello pipe");
 
-        // Close write end -> EOF (0).
         drop(w);
         assert_eq!(r.pipe().read(&mut buf).unwrap(), 0);
         drop(r);
 
-        // Close read end -> EPIPE.
         let (r2, w2) = pair();
         drop(r2);
         assert_eq!(w2.pipe().write(b"nope"), Err(EPIPE));

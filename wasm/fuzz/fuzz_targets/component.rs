@@ -1,6 +1,3 @@
-//! Any bytes as a WebAssembly Component Model binary: parsed structurally,
-//! and if valid, instantiated with small limits and every exported run entry
-//! invoked. Must refuse, trap or return: never panic, never exceed limits.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

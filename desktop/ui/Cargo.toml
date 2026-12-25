@@ -13,8 +13,6 @@ bench = false
 workspace = true
 
 [features]
-# Programs built on Rust `std` (through `silica-sdk`'s `native`): the font
-# parser uses std's float functions instead of its no_std replacements.
 std = ["ttf-parser/std", "rustybuzz/std"]
 
 [dependencies]

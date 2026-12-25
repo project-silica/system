@@ -6,10 +6,6 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# How the service manager runs it (init documents the fields). It reaches
-# the data partition through the block server, and the volume's key
-# through `fskey`, which holds it in an isolated address space: this one,
-# which every program's calls enter, holds no key and is not isolated.
 [package.metadata.silica.service]
 provides = "silica.fs.Directory"
 needs = ["silica.block.Partitions:list+open", "silica.device.Manager:list", "silica.fs.Seal:seal"]

@@ -1,8 +1,6 @@
 use alloc::{string::String, vec, vec::Vec};
 use silica_idl_rt::Array;
 use silica_protocols::session::manager::Preferences;
-/// Owned mirror of `silica.session.Manager::Preferences` for round-trip updates
-/// (preserving all fields the shell itself does not edit).
 #[derive(Clone, Debug)]
 pub struct OwnedPrefs {
     pub dark_theme: bool,

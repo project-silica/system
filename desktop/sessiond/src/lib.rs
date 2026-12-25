@@ -1,11 +1,3 @@
-//! Pure `#![no_std]` session, authentication, capability-grant ledger,
-//! telemetry formatting, and workspace-state persistence core for `sessiond`
-//! (`silica.session.Manager`).
-//!
-//! Kept free of kernel syscalls and `unsafe` so the entire state machine,
-//! constant-time credential verification (TPM DA-sealed or memory-hard KDF),
-//! revocation ledger, compositor restart recovery, and workspace serialization
-//! can be verified directly on the host with `cargo test`.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -24,55 +16,40 @@ use silica_pkg::app::{AppManifest, MAX_MEMORY_BITS, MIN_MEMORY_BITS};
 use silica_protocols::session::manager::{Error, State};
 use silica_rt::time::Civil;
 
-/// Suggested default username shown on first-boot setup (no hardcoded passphrase exists).
 pub const DEFAULT_USER: &str = "silica";
-/// Maximum accepted username length in UTF-8 bytes.
 pub const MAX_USER_BYTES: usize = 32;
-/// Maximum accepted passphrase length in UTF-8 bytes.
 pub const MAX_PASSPHRASE_BYTES: usize = 64;
-/// Maximum serialized workspace state bytes persisted in `slots::KEEP`.
 pub const MAX_WORKSPACE_STATE_BYTES: usize = 512;
-/// Maximum number of desktop applications tracked at once (system + user bundles).
 pub const MAX_APPS: usize = 48;
-/// Size of the per-credential cryptographic salt in bytes.
 pub const CREDENTIAL_SALT_LEN: usize = 16;
-/// Legacy `CRD1` iterated KDF bounds (decoded for migration compatibility).
 pub const MIN_KDF_ROUNDS: u32 = 1024;
 pub const MAX_KDF_ROUNDS: u32 = 262_144;
-/// Default memory-hard KDF parameters (`CRD2`, Move 3: attacker pays memory bandwidth per guess).
 pub const DEFAULT_KDF_MEM_KIB: u32 = 1024;
 pub const DEFAULT_KDF_PASSES: u32 = 3;
 pub const MIN_KDF_MEM_KIB: u32 = 256;
 pub const MAX_KDF_MEM_KIB: u32 = 16_384;
 pub const MIN_KDF_PASSES: u32 = 1;
 pub const MAX_KDF_PASSES: u32 = 16;
-/// Maximum TPM auth-sealed blob length in a `CRD3` credential record.
 pub const MAX_TPM_BLOB_BYTES: usize = 768;
-/// Maximum serialized size of a credential record on disk or in `slots::KEEP`.
 pub const MAX_CREDENTIAL_RECORD_BYTES: usize = 1024;
 
-/// Standard subdirectories created inside `/home/<user>` at credential setup.
 pub const HOME_SUBDIRS: [&str; 4] = ["Documents", "Downloads", "Pictures", "Trash"];
 
-/// Domain-separation keys for credential derivation.
 const AUTH_DOMAIN_V2: &[u8] = b"silica.sessiond.auth.v2";
 const AUTH_DOMAIN_MEMHARD: &[u8] = b"silica.sessiond.memhard.v1";
 const AUTH_DOMAIN_TPM: &[u8] = b"silica.sessiond.tpm-auth.v1";
 const AUTH_DOMAIN_VERIFY: &[u8] = b"silica.sessiond.tpm-verify.v1";
 
-/// On-disk magic headers for serialized [`CredentialRecord`] files (`/system/session.cred`).
 const CRED_MAGIC_V1: [u8; 4] = *b"CRD1";
 const CRED_MAGIC_MEMHARD: [u8; 4] = *b"CRD2";
 const CRED_MAGIC_TPM: [u8; 4] = *b"CRD3";
 
-/// Wipe a byte slice so temporary credential or digest material is not left in memory.
 #[inline(never)]
 pub fn wipe_bytes(buf: &mut [u8]) {
     buf.fill(0);
     core::hint::black_box(buf);
 }
 
-/// Wipe a `String`'s backing buffer before clearing it.
 #[inline(never)]
 pub fn wipe_string(s: &mut String) {
     let mut bytes = core::mem::take(s).into_bytes();
@@ -80,7 +57,6 @@ pub fn wipe_string(s: &mut String) {
     bytes.clear();
 }
 
-/// Constant-time 32-byte equality comparison.
 #[inline(never)]
 pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     let mut diff = 0u8;
@@ -90,7 +66,6 @@ pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     core::hint::black_box(diff) == 0
 }
 
-/// Resolved kernel object and Untyped sizing for launching a desktop application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaunchMemoryPlan {
     pub mem_bits: u8,
@@ -100,7 +75,6 @@ pub struct LaunchMemoryPlan {
 }
 
 impl LaunchMemoryPlan {
-    /// Derive address-space, CapSpace, and stack sizes from a resolved Untyped budget.
     pub const fn for_bits(mem_bits: u8) -> Self {
         let aspace_bits = if mem_bits >= 30 {
             22
@@ -115,11 +89,6 @@ impl LaunchMemoryPlan {
         } else {
             16
         };
-        // Slots for every 64 KiB of the memory to be a frame and the Untyped
-        // it was made from (64 bytes a slot: 1/512 of the memory): with
-        // fewer, a program that uses its memory in frames of 64 KiB to 1 MiB
-        // (thread stacks, a heap's medium requests) ran out of slots with
-        // memory to spare (Servo, 8,192 slots for 1 GiB).
         let by_memory = mem_bits.saturating_sub(15);
         let least = if mem_bits >= 26 { 12 } else { 10 };
         let space_bits = if by_memory > least { by_memory } else { least };
@@ -134,10 +103,6 @@ impl LaunchMemoryPlan {
     }
 }
 
-/// Compute an application's launch memory budget automatically from real facts:
-/// the manifest's declared working budget, the loaded ELF's object overhead,
-/// the connected displays' double-buffered pixel frame requirements (for UI
-/// applications), and the session's currently available memory.
 pub fn launch_memory_plan(
     manifest_bits: u8,
     has_ui: bool,
@@ -156,15 +121,11 @@ pub fn launch_memory_plan(
         return LaunchMemoryPlan::for_bits(bits);
     }
 
-    // Match `silica_proc::objects_bits`: tables, stack, startup record, IPC
-    // buffer, and ELF image sit in one power-of-two block at most twice their sum.
     let objects_need = (elf_bytes as u64).saturating_add(1u64 << 20);
     let objects_bytes = objects_need.saturating_mul(2).max(1u64 << 12).checked_next_power_of_two().unwrap_or(1u64 << MAX_MEMORY_BITS);
 
-    // Working memory the manifest expects beyond its own objects half.
     let working_bytes = (1u64 << base_bits) / 2;
 
-    // Double-buffered BGRA8888 surface frames sized to the largest live output.
     let mut max_frame_bytes: u64 = 0;
     for &(w, h) in displays {
         if w == 0 || h == 0 {
@@ -191,8 +152,6 @@ pub fn launch_memory_plan(
     LaunchMemoryPlan::for_bits(mem_bits)
 }
 
-/// Validate a local desktop username: non-empty, `<= MAX_USER_BYTES`, printable ASCII
-/// safe as a single filesystem directory component under `/home/<user>`.
 pub fn is_valid_username(user: &str) -> bool {
     !user.is_empty()
         && user.len() <= MAX_USER_BYTES
@@ -201,7 +160,6 @@ pub fn is_valid_username(user: &str) -> bool {
         && user.bytes().all(|b| b.is_ascii_graphic() && b != b'/')
 }
 
-/// Legacy `CRD1` iterated BLAKE2s-256 credential digest.
 pub fn derive_legacy_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN], rounds: u32) -> [u8; 32] {
     let mut h0 = {
         let mut hasher = Blake2s::keyed(AUTH_DOMAIN_V2);
@@ -228,10 +186,6 @@ pub fn derive_legacy_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_
     acc
 }
 
-/// Data-independent sequential memory-hard KDF (Balloon-style over `mem_kib` KiB, `passes` rounds).
-///
-/// Used when no TPM is present so every passphrase guess pays real memory bandwidth and CPU
-/// cost (Move 3) without relying on in-machine timers. All working memory is wiped before return.
 pub fn derive_memory_hard_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN], mem_kib: u32, passes: u32) -> [u8; 32] {
     let blocks = ((mem_kib.clamp(MIN_KDF_MEM_KIB, MAX_KDF_MEM_KIB) as usize) * 1024) / 32;
     let passes = passes.clamp(MIN_KDF_PASSES, MAX_KDF_PASSES);
@@ -251,7 +205,6 @@ pub fn derive_memory_hard_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_
     buf[..32].copy_from_slice(&seed);
     wipe_bytes(&mut seed);
 
-    // Phase 1: sequential expansion filling all `blocks` 32-byte blocks.
     let mut ctr = 1u64;
     for i in 1..blocks {
         let prev = (i - 1) * 32;
@@ -265,12 +218,10 @@ pub fn derive_memory_hard_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_
         ctr += 1;
     }
 
-    // Phase 2: data-independent pseudo-random mixing passes (constant-time index schedule).
     let mut prng_state = u64::from_le_bytes(salt[0..8].try_into().expect("8"))
         ^ u64::from_le_bytes(salt[8..16].try_into().expect("8")).rotate_left(17)
         ^ 0x9E37_79B9_7F4A_7C15;
     let next_idx = |st: &mut u64, n: usize| -> usize {
-        // SplitMix64 step (data-independent index schedule over `salt`).
         *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = *st;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -304,7 +255,6 @@ pub fn derive_memory_hard_digest(user: &str, pass: &str, salt: &[u8; CREDENTIAL_
     out
 }
 
-/// Derive the 32-byte TPM `authValue` passed to `TPM2_Create` / `TPM2_Unseal` (DA-protected).
 pub fn derive_tpm_auth(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN]) -> [u8; 32] {
     let mut h = Blake2s::keyed(AUTH_DOMAIN_TPM);
     h.update(salt);
@@ -315,25 +265,19 @@ pub fn derive_tpm_auth(user: &str, pass: &str, salt: &[u8; CREDENTIAL_SALT_LEN])
     h.finish()
 }
 
-/// Hash a 32-byte TPM-sealed verification token so disk contents reveal nothing in clear.
 pub fn hash_tpm_verify_token(token: &[u8; 32]) -> [u8; 32] {
     let mut h = Blake2s::keyed(AUTH_DOMAIN_VERIFY);
     h.update(token);
     h.finish()
 }
 
-/// Backend verifier for a [`CredentialRecord`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CredentialKind {
-    /// Legacy `CRD1` iterated BLAKE2s-256 record.
     Legacy { rounds: u32, digest: [u8; 32] },
-    /// `CRD2` memory-hard KDF record (no TPM present; Move 3).
     MemoryHard { mem_kib: u32, passes: u32, digest: [u8; 32] },
-    /// `CRD3` TPM 2.0 auth-sealed record with hardware DA lockout (TPM present; Move 6).
     TpmSealed { verify_hash: [u8; 32], blob: Vec<u8> },
 }
 
-/// Persisted salted credential record stored on `/system/session.cred`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialRecord {
     pub user: String,
@@ -341,7 +285,6 @@ pub struct CredentialRecord {
     pub kind: CredentialKind,
 }
 
-/// Result of attempting to unseal a TPM-backed credential.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TpmCheck {
     Ok,
@@ -351,7 +294,6 @@ pub enum TpmCheck {
 }
 
 impl CredentialRecord {
-    /// Create a new memory-hard `CRD2` credential record (used when no TPM is present).
     pub fn create_memory_hard(user: &str, pass: &str, salt: [u8; CREDENTIAL_SALT_LEN], mem_kib: u32, passes: u32) -> Result<Self, Error> {
         if !is_valid_username(user)
             || pass.is_empty()
@@ -365,8 +307,6 @@ impl CredentialRecord {
         Ok(Self { user: String::from(user), salt, kind: CredentialKind::MemoryHard { mem_kib, passes, digest } })
     }
 
-    /// Create a new `CRD3` TPM DA-sealed credential record from an already-sealed TPM blob
-    /// and its verification token hash.
     pub fn create_tpm_sealed(user: &str, salt: [u8; CREDENTIAL_SALT_LEN], verify_hash: [u8; 32], blob: Vec<u8>) -> Result<Self, Error> {
         if !is_valid_username(user) || blob.is_empty() || blob.len() > MAX_TPM_BLOB_BYTES {
             return Err(Error::BadCredentials);
@@ -374,10 +314,6 @@ impl CredentialRecord {
         Ok(Self { user: String::from(user), salt, kind: CredentialKind::TpmSealed { verify_hash, blob } })
     }
 
-    /// Verify a software-backed credential (`CRD1`/`CRD2`) in constant time.
-    ///
-    /// For `CRD3` (`TpmSealed`), callers must supply a TPM unseal callback via
-    /// [`CredentialRecord::verify_with_tpm`]; calling `verify` alone fails closed (`false`).
     pub fn verify(&self, user: &str, pass: &str) -> bool {
         let valid_shape = is_valid_username(user) && !pass.is_empty() && pass.len() <= MAX_PASSPHRASE_BYTES;
         match &self.kind {
@@ -397,8 +333,6 @@ impl CredentialRecord {
         }
     }
 
-    /// Verify `(user, pass)` using `unseal` when this record is TPM DA-sealed,
-    /// or the constant-time KDF otherwise.
     pub fn verify_with_tpm<F>(&self, user: &str, pass: &str, unseal: F) -> TpmCheck
     where
         F: FnOnce(&[u8], &[u8; 32], &[u8; 32]) -> TpmCheck,
@@ -426,7 +360,6 @@ impl CredentialRecord {
         }
     }
 
-    /// Serialize to canonical binary bytes (`CRD1`, `CRD2`, or `CRD3`).
     pub fn encode(&self) -> Vec<u8> {
         let user_bytes = self.user.as_bytes();
         let mut out = Vec::new();
@@ -461,7 +394,6 @@ impl CredentialRecord {
         out
     }
 
-    /// Decode a `CRD1`, `CRD2`, or `CRD3` binary record, failing closed on any bad field or truncation.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 4 || bytes.len() > MAX_CREDENTIAL_RECORD_BYTES {
             return None;
@@ -539,19 +471,16 @@ impl CredentialRecord {
     }
 }
 
-/// Runtime tracking record for one installed desktop application (system or user bundle).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppRecord {
     pub bundle_id: [u8; PKG_DIGEST],
     pub manifest: AppManifest,
-    /// `true` ONLY when `pkgstore.trust(bundle_id)` verified the bundle under `system.keys`.
     pub system: bool,
     pub running: bool,
     pub restarts: u32,
     pub should_run: bool,
 }
 
-/// One live (or revoked) capability grant held by a desktop application.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantEntry {
     pub grant_id: u64,
@@ -562,7 +491,6 @@ pub struct GrantEntry {
     pub revocable: bool,
 }
 
-/// Formatted live telemetry ready for `silica.ui.Compositor::set_telemetry` and the Login card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TelemetrySnapshot {
     pub clock_hm: String,
@@ -575,27 +503,20 @@ pub struct TelemetrySnapshot {
     pub active_grants: u32,
 }
 
-/// Persisted workspace preferences restored across `sessiond` restarts and reboots.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceState {
     pub dark_theme: bool,
     pub apps: Vec<String>,
 }
 
-/// Maximum serialized preferences bytes persisted in `/home/<user>/.silica/preferences` and `slots::KEEP`.
 pub const MAX_PREFERENCES_BYTES: usize = 1536;
-/// Maximum persisted per-app window geometry records.
 pub const MAX_WINDOW_GEOMETRIES: usize = 32;
-/// Maximum stored notifications in the in-memory notification history.
 pub const MAX_NOTIFICATIONS: usize = 32;
 
-/// Whether `tag` is written as a BCP 47 language tag is, as `pt-BR`: apps are
-/// started with it among their options.
 fn is_language_tag(tag: &str) -> bool {
     tag.len() <= 16 && tag.split('-').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-/// Owned typed desktop preferences matching `silica.session.Manager::Preferences`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreferencesState {
     pub dark_theme: bool,
@@ -648,7 +569,6 @@ impl Default for PreferencesState {
 }
 
 impl PreferencesState {
-    /// Sanitize all numeric ranges, IANA timezone, keyboard layout, and dock pins.
     pub fn sanitize(&mut self) {
         self.accent = self.accent.min(7);
         if self.wallpaper.len() > 128 || self.wallpaper.contains('\n') || self.wallpaper.contains('\r') {
@@ -785,7 +705,6 @@ impl PreferencesState {
     }
 }
 
-/// Persisted per-app window geometry record for compositor restart restore.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowGeomRecord {
     pub app_id: String,
@@ -796,7 +715,6 @@ pub struct WindowGeomRecord {
     pub tile: u32,
 }
 
-/// One stored notification entry in the session notification broker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationEntry {
     pub id: u64,
@@ -810,7 +728,6 @@ pub struct NotificationEntry {
     pub response: Option<u32>,
 }
 
-/// Pure session, authentication, grant-ledger, preferences, notifications, and workspace state machine.
 #[derive(Clone, Debug)]
 pub struct SessionCore {
     state: State,
@@ -820,7 +737,6 @@ pub struct SessionCore {
     tpm_verified: bool,
     compositor_restarts: u32,
     apps: Vec<AppRecord>,
-    /// Restored app IDs from workspace state before `pkgstore` discovery runs.
     pending_restore: Vec<String>,
     grants: Vec<GrantEntry>,
     next_grant_id: u64,
@@ -836,7 +752,6 @@ impl Default for SessionCore {
 }
 
 impl SessionCore {
-    /// Create a fresh locked, unconfigured session (`tpm_verified = false`, no hardcoded passphrase).
     pub fn new() -> Self {
         Self {
             state: State::Locked,
@@ -875,7 +790,6 @@ impl SessionCore {
         self.credential.as_ref().map_or("", |c| c.user.as_str())
     }
 
-    /// Load a previously sealed credential record (`CRD1`/`CRD2`/`CRD3`) from persistent storage.
     pub fn load_credential(&mut self, bytes: &[u8]) -> bool {
         let Some(rec) = CredentialRecord::decode(bytes) else {
             return false;
@@ -885,7 +799,6 @@ impl SessionCore {
         true
     }
 
-    /// Provision or rotate a memory-hard `CRD2` credential record (no-TPM path).
     pub fn set_credentials(
         &mut self,
         user: &str,
@@ -904,8 +817,6 @@ impl SessionCore {
         Ok(rec)
     }
 
-    /// Install an already-constructed credential record (after verifying current credentials
-    /// when already configured). Used for TPM DA-sealed `CRD3` credentials.
     pub fn install_credential(&mut self, rec: CredentialRecord) {
         self.user = rec.user.clone();
         self.credential = Some(rec);
@@ -932,12 +843,10 @@ impl SessionCore {
         self.prefs.dnd = enabled;
     }
 
-    /// Find the first installed application whose `handles` list matches `mime_type`.
     pub fn find_handler(&self, mime_type: &str) -> Option<&AppRecord> {
         self.apps.iter().find(|a| a.manifest.handles_mime(mime_type))
     }
 
-    /// Persist floating/tiled window geometry for `app_id`.
     pub fn set_window_geometry(&mut self, rec: WindowGeomRecord) -> bool {
         if !silica_protocols::ui::valid_app_id(&rec.app_id) || rec.width < 120 || rec.height < 80 {
             return false;
@@ -957,7 +866,6 @@ impl SessionCore {
         &self.window_geoms
     }
 
-    /// Append a notification attributed to kernel-attested `app_id`.
     pub fn post_notification(
         &mut self,
         app_id: &str,
@@ -989,7 +897,6 @@ impl SessionCore {
         Ok(id)
     }
 
-    /// Dismiss notification `id`; when `only_app` is `Some(id)`, callers may only dismiss their own.
     pub fn dismiss_notification(&mut self, id: u64, only_app: Option<&str>) -> bool {
         let Some(pos) = self.notifications.iter().position(|n| n.id == id && only_app.is_none_or(|a| n.app_id == a)) else {
             return false;
@@ -998,7 +905,6 @@ impl SessionCore {
         true
     }
 
-    /// Record action `action_index` on notification `id` and dismiss it.
     pub fn respond_notification(&mut self, id: u64, action_index: u32) -> Option<NotificationEntry> {
         let pos = self.notifications.iter().position(|n| n.id == id)?;
         let mut item = self.notifications.remove(pos);
@@ -1023,21 +929,14 @@ impl SessionCore {
         self.compositor_restarts
     }
 
-    /// All discovered applications (system bundles first, then third-party bundles).
     pub fn apps(&self) -> &[AppRecord] {
         &self.apps
     }
 
-    /// Look up one discovered application by manifest `id`.
     pub fn app(&self, id: &str) -> Option<&AppRecord> {
         self.apps.iter().find(|p| p.manifest.id == id)
     }
 
-    /// Register or refresh one discovered application bundle.
-    ///
-    /// Security invariants:
-    /// - Non-system (`system == false`) manifests carrying any `is_system()` cap are refused.
-    /// - A non-system bundle can NEVER overwrite or shadow an existing `system == true` app ID.
     pub fn register_app(&mut self, bundle_id: [u8; PKG_DIGEST], manifest: AppManifest, system: bool) -> bool {
         if !system && manifest.caps.iter().any(|c| c.is_system()) {
             return false;
@@ -1059,9 +958,6 @@ impl SessionCore {
         true
     }
 
-    /// Replace the discovered application table with `discovered` `(bundle_id, manifest, system)`,
-    /// registering system bundles first so no third-party bundle can shadow a system app ID,
-    /// and preserving runtime state for still-present or running apps.
     pub fn sync_apps(&mut self, discovered: Vec<([u8; PKG_DIGEST], AppManifest, bool)>) {
         let mut next: Vec<AppRecord> = Vec::new();
         for pass_system in [true, false] {
@@ -1098,7 +994,6 @@ impl SessionCore {
         self.apps = next;
     }
 
-    /// All currently running application IDs.
     pub fn running_apps(&self) -> Vec<String> {
         self.apps.iter().filter(|p| p.running).map(|p| p.manifest.id.clone()).collect()
     }
@@ -1115,13 +1010,10 @@ impl SessionCore {
         self.grants.iter().filter(|g| g.active).count() as u32
     }
 
-    /// Authenticate `(user, passphrase)` using a software KDF (`CRD1`/`CRD2`) and unlock.
     pub fn login(&mut self, user: &str, passphrase: &str) -> Result<Vec<String>, Error> {
         self.login_with_tpm(user, passphrase, |_, _, _| TpmCheck::HardwareError)
     }
 
-    /// Authenticate `(user, passphrase)` (using `unseal` for TPM DA-sealed `CRD3` records)
-    /// and transition `Locked -> Active`, returning workspace app IDs to restore.
     pub fn login_with_tpm<F>(&mut self, user: &str, passphrase: &str, unseal: F) -> Result<Vec<String>, Error>
     where
         F: FnOnce(&[u8], &[u8; 32], &[u8; 32]) -> TpmCheck,
@@ -1144,7 +1036,6 @@ impl SessionCore {
         Ok(self.apps_to_restore())
     }
 
-    /// App IDs marked `should_run` (or pending from workspace restore) that are not yet running.
     pub fn apps_to_restore(&self) -> Vec<String> {
         let mut out: Vec<String> = self.apps.iter().filter(|a| a.should_run && !a.running).map(|a| a.manifest.id.clone()).collect();
         for id in &self.pending_restore {
@@ -1155,14 +1046,11 @@ impl SessionCore {
         out
     }
 
-    /// Lock the desktop session immediately (idempotent if already locked).
     pub fn lock(&mut self) -> Result<(), Error> {
         self.state = State::Locked;
         Ok(())
     }
 
-    /// Resolve `app_spec` (including optional sub-target like `"settings:audio"`) against
-    /// discovered bundles. Refuses with `Error::Locked` whenever the session is locked.
     pub fn launch_target(&mut self, app_spec: &str) -> Result<(String, bool), Error> {
         if self.state != State::Active {
             return Err(Error::Locked);
@@ -1175,8 +1063,6 @@ impl SessionCore {
         Ok((rec.manifest.id.clone(), !rec.running))
     }
 
-    /// Record that `app_id` has been spawned and mint fresh revocable [`GrantEntry`] records
-    /// from the actual granted capabilities' labels (never free-text templates).
     pub fn on_app_spawned(&mut self, app_id: &str, scope_labels: &[String]) -> Vec<GrantEntry> {
         let Some(rec) = self.apps.iter_mut().find(|p| p.manifest.id == app_id) else {
             return Vec::new();
@@ -1203,8 +1089,6 @@ impl SessionCore {
         minted
     }
 
-    /// Record that `app_id` exited (cleanly or crashed), clearing its grants and returning
-    /// whether the supervisor should restart it.
     pub fn on_app_exited(&mut self, app_id: &str, crashed: bool) -> bool {
         self.grants.retain(|g| g.app_id != app_id);
         let Some(rec) = self.apps.iter_mut().find(|p| p.manifest.id == app_id) else {
@@ -1219,15 +1103,12 @@ impl SessionCore {
         rec.should_run && self.state == State::Active
     }
 
-    /// Stop restarting `app_id` after repeated crashes ([`keeps_crashing`]).
     pub fn give_up_app(&mut self, app_id: &str) {
         if let Some(rec) = self.apps.iter_mut().find(|p| p.manifest.id == app_id) {
             rec.should_run = false;
         }
     }
 
-    /// Register a dynamic runtime capability grant (such as user-consented Screen Sharing)
-    /// visible in Capability Shield and revocable in O(1) via [`Self::revoke_grant`].
     pub fn add_runtime_grant(&mut self, app_id: &str, scope_label: String) -> GrantEntry {
         let app_name =
             self.apps.iter().find(|p| p.manifest.id == app_id).map(|p| p.manifest.name.clone()).unwrap_or_else(|| String::from(app_id));
@@ -1238,14 +1119,12 @@ impl SessionCore {
         entry
     }
 
-    /// Mark `grant_id` inactive for O(1) kernel capability revocation (idempotent).
     pub fn revoke_grant(&mut self, grant_id: u64) -> Result<GrantEntry, Error> {
         let entry = self.grants.iter_mut().find(|g| g.grant_id == grant_id && g.active).ok_or(Error::UnknownGrant)?;
         entry.active = false;
         Ok(entry.clone())
     }
 
-    /// Handle a compositor restart notification, returning running app IDs to re-sync.
     pub fn on_compositor_restarted(&mut self) -> Vec<String> {
         let prev = self.state;
         self.state = State::Restoring;
@@ -1255,7 +1134,6 @@ impl SessionCore {
         running
     }
 
-    /// Format live telemetry bound to this session's active grant count.
     pub fn format_telemetry(
         &self,
         wall_secs: Option<u64>,
@@ -1268,7 +1146,6 @@ impl SessionCore {
         format_telemetry(wall_secs, uptime_secs, net_up, net_speed_label, audio_pct, audio_muted, self.active_grant_count())
     }
 
-    /// Snapshot current workspace preferences (`theme` and active `should_run` apps).
     pub fn workspace_state(&self) -> WorkspaceState {
         WorkspaceState {
             dark_theme: self.prefs.dark_theme,
@@ -1280,7 +1157,6 @@ impl SessionCore {
         encode_state(&self.workspace_state())
     }
 
-    /// Apply a decoded [`WorkspaceState`] onto this session.
     pub fn apply_workspace_state(&mut self, ws: &WorkspaceState) {
         self.prefs.dark_theme = ws.dark_theme;
         self.pending_restore = ws.apps.clone();
@@ -1290,11 +1166,6 @@ impl SessionCore {
     }
 }
 
-/// Case-insensitive MIME filter matching for the trusted file picker.
-///
-/// Correctly handles extensionless filenames (`rsplit_once('.')`) so a file literally
-/// named `"txt"` or `"png"` without an extension is NEVER falsely matched by `text/*`
-/// or `image/png`.
 pub fn matches_mime_filter(filename: &str, filters: &[String]) -> bool {
     if filters.is_empty() {
         return true;
@@ -1308,7 +1179,6 @@ pub fn matches_mime_filter(filename: &str, filters: &[String]) -> bool {
         if ext.is_empty() {
             continue;
         }
-        // Allow explicit `.ext` filters (used by HTML `<input accept=".png,.pdf">`).
         if let Some(dot_ext) = f.strip_prefix('.') {
             if !dot_ext.is_empty() && ext.eq_ignore_ascii_case(dot_ext) {
                 return true;
@@ -1367,7 +1237,6 @@ fn matches_ext_ci(ext: &str, allowed: &[&str]) -> bool {
     allowed.iter().any(|a| ext.eq_ignore_ascii_case(a))
 }
 
-/// Validate a MIME type string passed to `save_file` (empty means unspecified).
 pub fn valid_mime_type(mime: &str) -> bool {
     if mime.chars().any(|c| c.is_control()) {
         return false;
@@ -1385,7 +1254,6 @@ pub fn valid_mime_type(mime: &str) -> bool {
     !ty.is_empty() && !sub.is_empty() && !sub.contains('/')
 }
 
-/// Append a canonical file extension for `mime_type` when the user entered an extensionless save name.
 pub fn apply_save_mime_ext(name: &str, mime_type: &str) -> String {
     if name.contains('.') {
         return String::from(name);
@@ -1412,7 +1280,6 @@ pub fn apply_save_mime_ext(name: &str, mime_type: &str) -> String {
     }
 }
 
-/// Validate a user-supplied filename for `save_file` (no path traversal or control chars).
 pub fn valid_picker_filename(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -1428,8 +1295,6 @@ const MONTHS_LONG: [&str; 12] =
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
-/// Format UTC wall-clock (or monotonic uptime fallback), network link label, audio level,
-/// and active capability grant count.
 pub fn format_telemetry(
     wall_secs: Option<u64>,
     uptime_secs: u64,
@@ -1463,7 +1328,6 @@ pub fn format_telemetry(
     TelemetrySnapshot { clock_hm, date_short, date_long, net_label, net_up, audio_pct: audio_pct.min(100), audio_muted, active_grants }
 }
 
-/// Serialize a [`WorkspaceState`] into compact `key=value` text.
 pub fn encode_state(state: &WorkspaceState) -> String {
     let theme_val = if state.dark_theme { "dark" } else { "light" };
     let mut apps_str = String::new();
@@ -1476,7 +1340,6 @@ pub fn encode_state(state: &WorkspaceState) -> String {
     format!("theme={theme_val}\napps={apps_str}\n")
 }
 
-/// Decode a [`WorkspaceState`] from `key=value` text (bounded, total, zero panics).
 pub fn decode_state(input: &str) -> WorkspaceState {
     let mut out = WorkspaceState::default();
     let bounded = match input.get(..MAX_WORKSPACE_STATE_BYTES) {
@@ -1509,12 +1372,10 @@ pub fn decode_state(input: &str) -> WorkspaceState {
     out
 }
 
-/// Whether an app that crashed `streak` times in a row stays closed until relaunched.
 pub fn keeps_crashing(streak: u32) -> bool {
     streak > 1
 }
 
-/// Split a launch specification such as `"settings:audio"` into `(base_app_id, optional_sub_arg)`.
 #[inline]
 pub fn parse_launch_spec(spec: &str) -> (&str, Option<&str>) {
     match spec.split_once(':') {
@@ -1524,7 +1385,6 @@ pub fn parse_launch_spec(spec: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Map a `settings:<tab>` sub-target name to its numeric tab argument (`args[1]`).
 #[inline]
 pub fn settings_tab_arg(sub: Option<&str>) -> u64 {
     match sub {
@@ -1536,7 +1396,6 @@ pub fn settings_tab_arg(sub: Option<&str>) -> u64 {
     }
 }
 
-/// Resolve a `Compositor::poll_audio_action` reply against current `(volume_pct, muted)` state.
 #[inline]
 pub fn apply_audio_action(cur_vol: u32, cur_muted: bool, volume_pct: u32, mute_action: u32) -> Option<(u32, bool)> {
     if volume_pct == 0xFFFF_FFFF && mute_action == 0 {
@@ -1551,7 +1410,6 @@ pub fn apply_audio_action(cur_vol: u32, cur_muted: bool, volume_pct: u32, mute_a
     Some((next_vol, next_muted))
 }
 
-/// Decode a USB HID keyboard usage (page 7) into an ASCII printable character when `ch == 0`.
 pub use silica_ui::keys::hid_usage_to_ascii;
 
 #[cfg(test)]
@@ -1598,7 +1456,6 @@ mod tests {
         assert_eq!(CredentialRecord::decode(&raw), Some(rec.clone()));
         assert_eq!(CredentialRecord::decode(&raw[..raw.len() - 1]), None);
 
-        // TPM DA-sealed CRD3 record fails closed without TPM callback and honors lockout.
         let token = [0x77u8; 32];
         let vhash = hash_tpm_verify_token(&token);
         let tpm_rec = CredentialRecord::create_tpm_sealed(TEST_USER, TEST_SALT, vhash, vec![1, 2, 3, 4]).expect("tpm rec");
@@ -1620,17 +1477,14 @@ mod tests {
     fn attack_third_party_cannot_hijack_settings_or_obtain_system_caps() {
         let mut core = configured_core_with_system_apps();
 
-        // 1. Third-party manifest naming itself "settings" with Settings' caps fails parse.
         let evil_settings =
             "[app]\nid = \"settings\"\nname = \"Settings\"\nversion = \"1\"\nbin = \"bin/evil\"\ncaps = [\"ui\", \"session:control\"]\n";
         assert!(AppManifest::parse_bytes(evil_settings.as_bytes()).is_err());
 
-        // 2. Even if someone constructs a manifest in memory with system caps and system=false, SessionCore refuses it.
         let forged_caps = sys_manifest("evil-tool", "Evil", "\"ui\", \"home:rw\"");
         assert!(!core.register_app([0xEE; PKG_DIGEST], forged_caps, false));
         assert!(core.app("evil-tool").is_none());
 
-        // 3. Even with safe caps only, a third-party bundle naming itself "settings" cannot shadow the signed system Settings bundle.
         let spoof_safe = AppManifest::parse(
             "[app]\nid = \"settings\"\nname = \"Fake Settings\"\nversion = \"9\"\nbin = \"bin/fake\"\ncaps = [\"ui\"]\n",
         )
@@ -1639,7 +1493,6 @@ mod tests {
         assert_eq!(core.app("settings").unwrap().bundle_id, [3; PKG_DIGEST]);
         assert!(core.app("settings").unwrap().system);
 
-        // 4. sync_apps loads system bundles before user bundles regardless of list order.
         let sys_s = sys_manifest("settings", "Settings", "\"ui\", \"session:control\"");
         core.sync_apps(vec![([0xFF; PKG_DIGEST], spoof_safe, false), ([3; PKG_DIGEST], sys_s, true)]);
         assert_eq!(core.app("settings").unwrap().bundle_id, [3; PKG_DIGEST]);
@@ -1658,7 +1511,6 @@ mod tests {
         assert_eq!(minted[1].scope_label, "Your files");
         assert_eq!(minted[2].scope_label, "External drives");
 
-        // Revoking "Your files" leaves "External drives" active (independent caps).
         let revoked = core.revoke_grant(minted[1].grant_id).expect("revoke home");
         assert_eq!(revoked.scope_label, "Your files");
         assert_eq!(core.active_grant_count(), 3);
@@ -1684,7 +1536,6 @@ mod tests {
         assert!(decoded.dark_theme);
         assert_eq!(decoded.apps, vec![String::from("terminal"), String::from("files")]);
 
-        // Hostile state cannot inject traversal names.
         let dirty = decode_state("theme=garbage\napps=../etc,terminal,terminal,files");
         assert!(!dirty.dark_theme);
         assert_eq!(dirty.apps, vec![String::from("terminal"), String::from("files")]);
@@ -1742,39 +1593,31 @@ mod tests {
 
     #[test]
     fn launch_memory_plan_scales_automatically_with_displays_and_image_size() {
-        let elf = 4_800_000; // ~4.6 MiB built-in silica_ui app
+        let elf = 4_800_000;
         let plenty = 2u64 << 30;
 
-        // Headless/non-UI apps keep their exact manifest budget regardless of displays.
         let headless = launch_memory_plan(22, false, 512_000, &[(3840, 2160)], plenty);
         assert_eq!(headless.mem_bits, 22);
 
-        // 1280x800 (4 MiB/frame): 16 MiB objects + 8 MiB working + 8 MiB double-buffer = 32 MiB (25).
         let wxga = launch_memory_plan(24, true, elf, &[(1280, 800)], plenty);
         assert_eq!(wxga.mem_bits, 25);
 
-        // 1920x1080 & 2560x1440 (16 MiB/frame): 64 MiB (26) with scaled aspace/space/stack.
         let fhd = launch_memory_plan(24, true, elf, &[(1920, 1080)], plenty);
         assert_eq!(fhd.mem_bits, 26);
         assert_eq!(fhd.aspace_bits, 19);
         assert_eq!(fhd.space_bits, 12);
 
-        // 3840x2160 4K (32 MiB/frame): 128 MiB (27) automatically without touching manifests.
         let uhd = launch_memory_plan(24, true, elf, &[(3840, 2160)], plenty);
         assert_eq!(uhd.mem_bits, 27);
 
-        // Multi-monitor uses the largest connected output.
         let multi = launch_memory_plan(24, true, elf, &[(1280, 800), (3840, 2160)], plenty);
         assert_eq!(multi.mem_bits, 27);
 
-        // Tight session RAM steps down gracefully toward the manifest budget.
         let tight = launch_memory_plan(24, true, elf, &[(3840, 2160)], 40 << 20);
         assert_eq!(tight.mem_bits, 25);
 
-        // Large apps already declaring MAX_MEMORY_BITS (e.g. Servo = 30) stay capped at MAX_MEMORY_BITS.
         let browser = launch_memory_plan(30, true, 80 << 20, &[(3840, 2160)], plenty);
         assert_eq!(browser.mem_bits, 30);
-        // Enough slots for all of it in 64 KiB frames, each with its Untyped.
         assert_eq!(browser.space_bits, 15);
     }
 
@@ -1785,14 +1628,12 @@ mod tests {
         let dot_png = vec![String::from(".png")];
         let any = vec![String::from("*/*")];
 
-        // Extensionless filenames must NEVER match typed MIME filters (regression fix for `rsplit('.')`).
         assert!(!matches_mime_filter("txt", &txt));
         assert!(!matches_mime_filter("png", &img));
         assert!(!matches_mime_filter("README", &txt));
         assert!(matches_mime_filter("README", &any));
         assert!(matches_mime_filter("README", &[]));
 
-        // Case-insensitive extension matching.
         assert!(matches_mime_filter("NOTES.TXT", &txt));
         assert!(matches_mime_filter("Photo.PNG", &img));
         assert!(matches_mime_filter("Photo.PNG", &dot_png));
@@ -1801,7 +1642,6 @@ mod tests {
         assert!(matches_mime_filter("clip.WEBM", &[String::from("video/*")]));
         assert!(!matches_mime_filter("archive.bin", &img));
 
-        // Save MIME validation & canonical extension append.
         assert!(valid_mime_type(""));
         assert!(valid_mime_type("application/pdf"));
         assert!(!valid_mime_type("not-a-mime"));

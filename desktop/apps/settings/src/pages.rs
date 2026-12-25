@@ -1,4 +1,3 @@
-//! Grouped controls shared by the preference and device panes.
 use super::*;
 use alloc::vec;
 use silica_protocols::net::tcp::NetConfig;
@@ -339,7 +338,6 @@ impl NetworkForm {
         let ip = |s: &str| s.parse::<core::net::Ipv4Addr>().ok().map(u32::from);
         let [addr, prefix, router, dns] = &self.values;
         let dns = if dns.is_empty() { 0 } else { ip(dns)? };
-        // A hidden, incomplete static draft must not prevent switching to DHCP.
         if self.dhcp {
             return Some(NetConfig { dhcp: true, ipv4: 0, prefix: 0, router: 0, dns });
         }

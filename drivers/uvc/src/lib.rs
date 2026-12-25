@@ -1,10 +1,3 @@
-//! Isolated `#![no_std]`, `#![forbid(unsafe_code)]` USB Video Class (UVC 1.1/1.5)
-//! descriptor parser, Probe/Commit negotiator, payload reassembler, and
-//! `silica.camera.Device` session/delegation state machine.
-//!
-//! Zero raw pointers, zero MMIO, zero unsafe code: xHCI feeds raw USB descriptor
-//! bytes and IOMMU-confined Isochronous IN packet payloads into this crate, and
-//! writes reassembled frames into the caller-lent `Frame` ring (`mem::Lent`).
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -13,10 +6,6 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 pub use silica_protocols::camera::device::{Error, FrameMeta, Mode, PixelFormat};
-
-// ---------------------------------------------------------------------------
-// USB Video Class (UVC 1.1 / 1.5) Constants
-// ---------------------------------------------------------------------------
 
 pub const CLASS_VIDEO: u8 = 0x0E;
 pub const SUBCLASS_VIDEOCONTROL: u8 = 0x01;
@@ -29,24 +18,20 @@ pub const DESC_SS_EP_COMPANION: u8 = 0x30;
 
 pub const EP_ATTR_ISOCH: u8 = 0x01;
 
-// Video Streaming CS_INTERFACE Subtypes (UVC 1.1 Table A-6).
 pub const VS_INPUT_HEADER: u8 = 0x01;
 pub const VS_FORMAT_UNCOMPRESSED: u8 = 0x04;
 pub const VS_FRAME_UNCOMPRESSED: u8 = 0x05;
 pub const VS_FORMAT_MJPEG: u8 = 0x06;
 pub const VS_FRAME_MJPEG: u8 = 0x07;
 
-// UVC Class-Specific Requests (UVC 1.1 Table A-8).
 pub const UVC_REQ_SET_CUR: u8 = 0x01;
 pub const UVC_REQ_GET_CUR: u8 = 0x81;
 pub const UVC_BM_REQ_OUT_IFACE: u8 = 0x21;
 pub const UVC_BM_REQ_IN_IFACE: u8 = 0xA1;
 
-// Video Streaming Control Selectors (UVC 1.1 Table A-18).
 pub const VS_PROBE_CONTROL: u8 = 0x01;
 pub const VS_COMMIT_CONTROL: u8 = 0x02;
 
-// UVC Payload Header `bmHeaderInfo` bits (UVC 1.1 §2.4.3.3).
 pub const HDR_FID: u8 = 1 << 0;
 pub const HDR_EOF: u8 = 1 << 1;
 pub const HDR_PTS: u8 = 1 << 2;
@@ -56,30 +41,20 @@ pub const HDR_STI: u8 = 1 << 5;
 pub const HDR_ERR: u8 = 1 << 6;
 pub const HDR_EOH: u8 = 1 << 7;
 
-/// Standard 16-byte UVC GUID for YUY2 (`32595559-0000-0010-8000-00AA00389B71`).
 pub const GUID_YUY2: [u8; 16] = [0x59, 0x55, 0x59, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
 
-/// Standard 16-byte UVC GUID for NV12 (`3231564E-0000-0010-8000-00AA00389B71`).
 pub const GUID_NV12: [u8; 16] = [0x4E, 0x56, 0x31, 0x32, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
 
-/// Maximum modes retained from one UVC camera descriptor.
 pub const MAX_MODES: usize = 32;
-/// Maximum alternate streaming settings retained from one UVC camera.
 pub const MAX_ALT_SETTINGS: usize = 16;
-/// Maximum camera resolution accepted (`4096 x 2160` 4K UHD).
 pub const MAX_CAMERA_WIDTH: u32 = 4096;
 pub const MAX_CAMERA_HEIGHT: u32 = 2160;
-/// Minimum/maximum client-lent video ring frame size (`2^16` = 64 KiB .. `2^24` = 16 MiB).
 pub const MIN_CAMERA_RING_BITS: u8 = 16;
 pub const MAX_CAMERA_RING_BITS: u8 = 24;
-/// Number of frame slots in a client video ring (triple-buffered by default).
 pub const DEFAULT_RING_SLOTS: u32 = 3;
-/// Maximum concurrent delegated camera capabilities.
 pub const MAX_DELEGATIONS: usize = 32;
-/// Badge bit distinguishing delegated camera endpoints from the root holder.
 pub const DELEGATED_BADGE_BIT: u64 = 1 << 63;
 
-/// Extract delegation ID from a caller badge, if delegated.
 pub const fn delegation_id_of(badge: u64) -> Option<u32> {
     if badge & DELEGATED_BADGE_BIT != 0 {
         let id = (badge & 0xFFFF_FFFF) as u32;
@@ -89,39 +64,26 @@ pub const fn delegation_id_of(badge: u64) -> Option<u32> {
     }
 }
 
-/// Construct a delegated camera endpoint badge.
 pub const fn delegated_badge(camera_slot: u32, delegation_id: u32) -> u64 {
     DELEGATED_BADGE_BIT | ((camera_slot as u64 & 0xFFFF) << 32) | (delegation_id as u64)
 }
 
-// ---------------------------------------------------------------------------
-// UVC Descriptor Parser
-// ---------------------------------------------------------------------------
-
-/// One parsed Video Streaming alternate setting with its Isochronous IN endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvcAltSetting {
     pub alt_setting: u8,
     pub ep_addr: u8,
-    /// Base max packet size (`bits 10:0` of `wMaxPacketSize`).
     pub max_packet_size: u16,
-    /// Additional high-bandwidth transactions per microframe (`0..=2` on USB 2.0 HS,
-    /// or `bMaxBurst` on USB 3.x).
     pub max_burst: u8,
-    /// USB endpoint `bInterval`.
     pub interval: u8,
-    /// Total bytes per service interval (`mps * (max_burst + 1)` or SS `wBytesPerInterval`).
     pub bytes_per_interval: u32,
 }
 
-/// One parsed UVC capture mode linking format/frame indices to `silica.camera.Device::Mode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvcMode {
     pub format_index: u8,
     pub frame_index: u8,
     pub width: u32,
     pub height: u32,
-    /// Default frame interval in 100 ns units (e.g. `333_333` = 30 fps).
     pub default_interval_100ns: u32,
     pub fps_num: u32,
     pub fps_den: u32,
@@ -130,12 +92,10 @@ pub struct UvcMode {
 }
 
 impl UvcMode {
-    /// Convert to wire `silica.camera.Device::Mode`.
     pub const fn to_proto(self) -> Mode {
         Mode { width: self.width, height: self.height, fps_num: self.fps_num, fps_den: self.fps_den, format: self.format }
     }
 
-    /// Bytes per scanline for uncompressed formats, or `0` for MJPEG.
     pub const fn stride(&self) -> u32 {
         match self.format {
             PixelFormat::Yuy2 => self.width.saturating_mul(2),
@@ -145,26 +105,22 @@ impl UvcMode {
         }
     }
 
-    /// Conservative buffer size required to hold one full frame in this mode.
     pub const fn required_slot_bytes(&self) -> u32 {
         let min_by_fmt = match self.format {
             PixelFormat::Yuy2 => self.width.saturating_mul(self.height).saturating_mul(2),
             PixelFormat::Nv12 => (self.width.saturating_mul(self.height).saturating_mul(3)) / 2,
             PixelFormat::Bgra => self.width.saturating_mul(self.height).saturating_mul(4),
             PixelFormat::Mjpeg | PixelFormat::Unknown(_) => {
-                // Uncompressed fallback ceiling or reported max_frame_bytes, capped cleanly.
                 let est = self.width.saturating_mul(self.height);
                 if est < 65_536 { 65_536 } else { est }
             }
         };
         let raw =
             if self.max_frame_bytes > min_by_fmt && self.max_frame_bytes <= (16 * 1024 * 1024) { self.max_frame_bytes } else { min_by_fmt };
-        // Align slot size up to 64 bytes for clean DMA/SIMD access.
         (raw.saturating_add(63)) & !63
     }
 }
 
-/// Parsed UVC VideoControl + VideoStreaming configuration summary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UvcDescriptor {
     pub vc_iface: u8,
@@ -174,15 +130,12 @@ pub struct UvcDescriptor {
     pub alts: Vec<UvcAltSetting>,
 }
 
-/// Convert UVC `dwDefaultFrameInterval` (100 ns ticks) to rational `(fps_num, fps_den)`.
 pub const fn interval_100ns_to_fps(interval_100ns: u32) -> (u32, u32) {
     if interval_100ns == 0 {
         return (30, 1);
     }
-    // 1 second = 10_000_000 * 100 ns.
     let num = 10_000_000u32;
     let den = interval_100ns;
-    // Simplify common exact rates (30, 60, 25, 24, 15, 10, 5 fps).
     if num.is_multiple_of(den) {
         return (num / den, 1);
     }
@@ -191,10 +144,6 @@ pub const fn interval_100ns_to_fps(interval_100ns: u32) -> (u32, u32) {
 }
 
 impl UvcDescriptor {
-    /// Total, panic-free parser for a USB Configuration Descriptor buffer.
-    /// Returns `Some(UvcDescriptor)` only when valid VideoControl + VideoStreaming
-    /// interfaces with at least one supported capture mode and Isochronous IN
-    /// alternate setting are present.
     pub fn parse(buf: &[u8]) -> Option<Self> {
         if buf.len() < 9 || buf[0] < 9 || buf[1] != 0x02 {
             return None;
@@ -380,9 +329,6 @@ impl UvcDescriptor {
         Some(Self { vc_iface, vs_iface, vs_ep_addr, modes, alts })
     }
 
-    /// Choose the lowest-bandwidth alternate setting whose `bytes_per_interval`
-    /// satisfies `required_payload_bytes` (or the largest available alt if all
-    /// are smaller, provided `required_payload_bytes > 0`).
     pub fn select_alt_for_bandwidth(&self, required_payload_bytes: u32) -> Option<UvcAltSetting> {
         let mut best_fit: Option<UvcAltSetting> = None;
         let mut largest: Option<UvcAltSetting> = None;
@@ -398,11 +344,6 @@ impl UvcDescriptor {
     }
 }
 
-// ---------------------------------------------------------------------------
-// UVC Probe / Commit Control (UVC 1.1 26-byte structure)
-// ---------------------------------------------------------------------------
-
-/// 26-byte UVC 1.1 `VS_PROBE_CONTROL` / `VS_COMMIT_CONTROL` parameter block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UvcProbeCommit {
     pub bm_hint: u16,
@@ -418,7 +359,7 @@ impl UvcProbeCommit {
 
     pub const fn for_mode(mode: &UvcMode) -> Self {
         Self {
-            bm_hint: 1, // dwFrameInterval valid
+            bm_hint: 1,
             format_index: mode.format_index,
             frame_index: mode.frame_index,
             frame_interval: mode.default_interval_100ns,
@@ -452,8 +393,6 @@ impl UvcProbeCommit {
         })
     }
 
-    /// Build the 8-byte USB Setup packet for `SET_CUR` or `GET_CUR` on `selector`
-    /// (`VS_PROBE_CONTROL` or `VS_COMMIT_CONTROL`) of `vs_iface`.
     pub const fn setup_packet(vs_iface: u8, selector: u8, get: bool) -> [u8; 8] {
         let bm_req = if get { UVC_BM_REQ_IN_IFACE } else { UVC_BM_REQ_OUT_IFACE };
         let req = if get { UVC_REQ_GET_CUR } else { UVC_REQ_SET_CUR };
@@ -467,11 +406,6 @@ impl UvcProbeCommit {
     }
 }
 
-// ---------------------------------------------------------------------------
-// UVC Payload Header Parser & Frame Reassembler
-// ---------------------------------------------------------------------------
-
-/// Parsed header of one UVC Isochronous/Bulk packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PayloadHeader {
     pub header_len: usize,
@@ -481,8 +415,6 @@ pub struct PayloadHeader {
     pub pts: Option<u32>,
 }
 
-/// Parse the variable-length UVC 1.1/1.5 payload header at the start of `packet`.
-/// Returns `(PayloadHeader, payload_slice)` or `None` if malformed/truncated.
 pub fn parse_payload_packet(packet: &[u8]) -> Option<(PayloadHeader, &[u8])> {
     if packet.len() < 2 {
         return None;
@@ -505,19 +437,13 @@ pub fn parse_payload_packet(packet: &[u8]) -> Option<(PayloadHeader, &[u8])> {
     Some((hdr, &packet[hlen..]))
 }
 
-/// Result of feeding one USB packet into [`FrameReassembler`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacketOutcome {
-    /// Packet appended (or skipped safely); frame not yet complete.
     InProgress,
-    /// Packet dropped due to header error, UVC `ERR` bit, or slot overflow.
     Dropped,
-    /// A complete frame of `bytes` length has been written into `dst`.
     FrameReady { bytes: u32, seq: u64 },
 }
 
-/// Zero-allocation streaming UVC frame reassembler writing directly into a
-/// caller-provided destination frame slot buffer.
 #[derive(Clone, Debug)]
 pub struct FrameReassembler {
     mode: UvcMode,
@@ -547,15 +473,12 @@ impl FrameReassembler {
         self.corrupted = false;
     }
 
-    /// Feed one raw UVC payload packet into `dst` (the current write slot of the
-    /// client-lent video ring). Never panics on hostile/corrupt/oversized USB data.
     pub fn push_packet(&mut self, packet: &[u8], dst: &mut [u8]) -> PacketOutcome {
         let Some((hdr, payload)) = parse_payload_packet(packet) else {
             self.corrupted = true;
             return PacketOutcome::Dropped;
         };
 
-        // FID toggle signals the boundary of a new frame.
         if let Some(prev_fid) = self.cur_fid {
             if prev_fid != hdr.fid {
                 let mut completed: Option<(u32, u64)> = None;
@@ -569,10 +492,6 @@ impl FrameReassembler {
                 self.written = 0;
                 self.corrupted = false;
                 if let Some((bytes, seq)) = completed {
-                    // Note: caller swaps slots after FrameReady; drop any trailing
-                    // payload of the new frame only if we already completed the old
-                    // frame in the same slot (normal UVC cameras send EOF on the last
-                    // packet of the old frame so FID-only completion is rare).
                     return PacketOutcome::FrameReady { bytes, seq };
                 }
             }
@@ -638,17 +557,12 @@ impl FrameReassembler {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Camera Session & Delegation State Machine (`silica.camera.Device`)
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CameraDelegation {
     id: u32,
     revoked: bool,
 }
 
-/// Active stream state for one camera device.
 #[derive(Clone, Debug)]
 pub struct ActiveCameraStream {
     pub owner_badge: u64,
@@ -663,7 +577,6 @@ pub struct ActiveCameraStream {
     pub reassembler: FrameReassembler,
 }
 
-/// Pure `silica.camera.Device` session + O(1) `CapRevoke` delegation engine.
 #[derive(Clone, Debug)]
 pub struct CameraCore {
     pub name: String,
@@ -688,8 +601,6 @@ impl CameraCore {
         }
     }
 
-    /// Check whether `caller_badge` is live (root caller is always live; delegated
-    /// callers are live only until their `watch` is revoked).
     pub fn is_caller_live(&self, caller_badge: u64) -> bool {
         match delegation_id_of(caller_badge) {
             None => true,
@@ -697,7 +608,6 @@ impl CameraCore {
         }
     }
 
-    /// Mint a new delegation ID (root callers only; already-delegated apps refused).
     pub fn create_delegation(&mut self, caller_badge: u64) -> Result<u32, Error> {
         if delegation_id_of(caller_badge).is_some() {
             return Err(Error::Refused);
@@ -720,9 +630,6 @@ impl CameraCore {
         Ok(id)
     }
 
-    /// Revoke delegation `delegation_id` in O(1). Returns `true` if an active
-    /// stream belonged to this delegation and was immediately torn down (caller
-    /// MUST stop DMA, zero every mapped ring page, and unmap `mem::Lent`).
     pub fn revoke_delegation(&mut self, delegation_id: u32) -> bool {
         if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation_id) {
             d.revoked = true;
@@ -734,7 +641,6 @@ impl CameraCore {
         false
     }
 
-    /// Open a video stream in `mode_index` on a caller-lent ring of `ring_bytes`.
     pub fn open_stream(&mut self, caller_badge: u64, mode_index: u32, ring_bytes: usize) -> Result<(Mode, u32, u32), Error> {
         if !self.is_caller_live(caller_badge) {
             return Err(Error::Refused);
@@ -765,7 +671,6 @@ impl CameraCore {
         Ok((mode.to_proto(), slot_bytes, slot_count))
     }
 
-    /// Mark the stream started (after xHCI Probe/Commit + SET_INTERFACE + Isoch arm).
     pub fn start(&mut self, caller_badge: u64) -> Result<UvcMode, Error> {
         if !self.is_caller_live(caller_badge) {
             return Err(Error::Refused);
@@ -779,7 +684,6 @@ impl CameraCore {
         Ok(s.mode)
     }
 
-    /// Stop streaming (caller MUST halt DMA and zero ring slots).
     pub fn stop(&mut self, caller_badge: u64) -> Result<bool, Error> {
         if !self.is_caller_live(caller_badge) {
             return Err(Error::Refused);
@@ -795,7 +699,6 @@ impl CameraCore {
         Ok(was_running)
     }
 
-    /// Close the active stream completely (caller MUST halt DMA, zero ring, and unmap).
     pub fn close_stream(&mut self, caller_badge: u64) -> Result<bool, Error> {
         if !self.is_caller_live(caller_badge) {
             return Err(Error::Refused);
@@ -809,7 +712,6 @@ impl CameraCore {
         Ok(was_running)
     }
 
-    /// Record a completed frame in `write_slot` and advance `write_slot`.
     pub fn publish_frame(&mut self, bytes: u32, seq: u64, timestamp_ns: u64) -> Option<(u32, FrameMeta)> {
         let s = self.stream.as_mut()?;
         if !s.running {
@@ -830,7 +732,6 @@ impl CameraCore {
         Some((slot, meta))
     }
 
-    /// Claim the latest completed frame slot and metadata.
     pub fn next_frame(&mut self, caller_badge: u64) -> Result<(u32, FrameMeta), Error> {
         if !self.is_caller_live(caller_badge) {
             return Err(Error::Refused);
@@ -848,21 +749,13 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    /// Build a realistic USB Configuration Descriptor for a UVC 1.1 webcam
-    /// exposing 640x480@30fps MJPEG and 320x240@30fps YUY2 + 2 Isoch IN alts.
     fn sample_uvc_config() -> Vec<u8> {
         let mut d = Vec::new();
-        // Config descriptor (9 B) - total_len patched at end.
         d.extend_from_slice(&[9, 0x02, 0, 0, 2, 1, 0, 0x80, 250]);
-        // Interface 0: Video Control (class 0x0E, subclass 0x01)
         d.extend_from_slice(&[9, DESC_INTERFACE, 0, 0, 0, CLASS_VIDEO, SUBCLASS_VIDEOCONTROL, 0, 0]);
-        // Interface 1 Alt 0: Video Streaming (class 0x0E, subclass 0x02)
         d.extend_from_slice(&[9, DESC_INTERFACE, 1, 0, 0, CLASS_VIDEO, SUBCLASS_VIDEOSTREAMING, 0, 0]);
-        // VS Input Header (13 B), bEndpointAddress = 0x81
         d.extend_from_slice(&[13, DESC_CS_INTERFACE, VS_INPUT_HEADER, 2, 0, 0, 0x81, 0, 1, 0, 0, 0, 0]);
-        // VS Format MJPEG (index 1)
         d.extend_from_slice(&[11, DESC_CS_INTERFACE, VS_FORMAT_MJPEG, 1, 1, 0, 1, 0, 0, 0, 0]);
-        // VS Frame MJPEG (index 1, 640x480, max_frame=153600, interval=333333 -> 30 fps)
         let mut f_mjpeg = [0u8; 30];
         f_mjpeg[0] = 30;
         f_mjpeg[1] = DESC_CS_INTERFACE;
@@ -873,7 +766,6 @@ mod tests {
         f_mjpeg[17..21].copy_from_slice(&153_600u32.to_le_bytes());
         f_mjpeg[21..25].copy_from_slice(&333_333u32.to_le_bytes());
         d.extend_from_slice(&f_mjpeg);
-        // VS Format Uncompressed YUY2 (index 2)
         let mut fmt_yuy2 = [0u8; 27];
         fmt_yuy2[0] = 27;
         fmt_yuy2[1] = DESC_CS_INTERFACE;
@@ -883,7 +775,6 @@ mod tests {
         fmt_yuy2[5..21].copy_from_slice(&GUID_YUY2);
         fmt_yuy2[21] = 16;
         d.extend_from_slice(&fmt_yuy2);
-        // VS Frame Uncompressed (index 1, 320x240, max_frame=153600, interval=333333)
         let mut f_yuy2 = [0u8; 30];
         f_yuy2[0] = 30;
         f_yuy2[1] = DESC_CS_INTERFACE;
@@ -894,12 +785,10 @@ mod tests {
         f_yuy2[17..21].copy_from_slice(&(320u32 * 240 * 2).to_le_bytes());
         f_yuy2[21..25].copy_from_slice(&333_333u32.to_le_bytes());
         d.extend_from_slice(&f_yuy2);
-        // Interface 1 Alt 1: Isoch IN EP 0x81, 1024 B/uframe
         d.extend_from_slice(&[9, DESC_INTERFACE, 1, 1, 1, CLASS_VIDEO, SUBCLASS_VIDEOSTREAMING, 0, 0]);
-        d.extend_from_slice(&[7, DESC_ENDPOINT, 0x81, 0x05, 0x00, 0x04, 1]); // mps=1024, mult=0
-        // Interface 1 Alt 2: Isoch IN EP 0x81, 3 * 1024 = 3072 B/uframe
+        d.extend_from_slice(&[7, DESC_ENDPOINT, 0x81, 0x05, 0x00, 0x04, 1]);
         d.extend_from_slice(&[9, DESC_INTERFACE, 1, 2, 1, CLASS_VIDEO, SUBCLASS_VIDEOSTREAMING, 0, 0]);
-        d.extend_from_slice(&[7, DESC_ENDPOINT, 0x81, 0x05, 0x00, 0x14, 1]); // mps=1024, mult=2 (3x)
+        d.extend_from_slice(&[7, DESC_ENDPOINT, 0x81, 0x05, 0x00, 0x14, 1]);
         let total = d.len() as u16;
         d[2..4].copy_from_slice(&total.to_le_bytes());
         d
@@ -931,18 +820,15 @@ mod tests {
         let mut r = FrameReassembler::new(desc.modes[0]);
         let mut slot = vec![0u8; 4096];
 
-        // Valid 2-packet MJPEG frame (SOI 0xFF 0xD8 .. EOI 0xFF 0xD9).
         assert_eq!(r.push_packet(&[2, HDR_EOH, 0xFF, 0xD8, 0xAA, 0xBB], &mut slot), PacketOutcome::InProgress);
         assert_eq!(r.push_packet(&[2, HDR_EOH | HDR_EOF, 0xCC, 0xFF, 0xD9], &mut slot), PacketOutcome::FrameReady { bytes: 7, seq: 1 });
         assert_eq!(&slot[..7], &[0xFF, 0xD8, 0xAA, 0xBB, 0xCC, 0xFF, 0xD9]);
 
-        // Packet with ERR bit set drops the entire frame cleanly.
         assert_eq!(r.push_packet(&[2, HDR_FID | HDR_EOH, 0xFF, 0xD8], &mut slot), PacketOutcome::InProgress);
         assert_eq!(r.push_packet(&[2, HDR_FID | HDR_ERR | HDR_EOH, 0x11], &mut slot), PacketOutcome::Dropped);
         assert_eq!(r.push_packet(&[2, HDR_FID | HDR_EOF | HDR_EOH, 0xFF, 0xD9], &mut slot), PacketOutcome::Dropped);
         assert!(r.dropped_frames() >= 1);
 
-        // Oversized payload > slot.len() never panics and drops cleanly.
         let mut tiny = [0u8; 4];
         assert_eq!(r.push_packet(&[2, HDR_EOH, 0xFF, 0xD8, 1, 2, 3, 4, 5], &mut tiny), PacketOutcome::Dropped);
     }
@@ -953,27 +839,21 @@ mod tests {
         let desc = UvcDescriptor::parse(&cfg).unwrap();
         let mut cam = CameraCore::new(String::from("USB Webcam"), 0x046D, 0x0825, desc);
 
-        // Root badge (sessiond) mints a delegated camera endpoint for an app.
         let del_id = cam.create_delegation(0).unwrap();
         let app_badge = delegated_badge(1, del_id);
 
-        // Delegated app CANNOT re-delegate to another app.
         assert_eq!(cam.create_delegation(app_badge), Err(Error::Refused));
 
-        // App opens and starts streaming into a 1 MiB lent ring.
         let (_mode, slot_bytes, slot_count) = cam.open_stream(app_badge, 0, 1024 * 1024).unwrap();
         assert!(slot_bytes >= 153_600 && slot_count >= 2);
         cam.start(app_badge).unwrap();
         cam.publish_frame(1024, 1, 999).unwrap();
         assert_eq!(cam.next_frame(app_badge).unwrap().1.seq, 1);
 
-        // User revokes Camera grant via Capability Shield (CapNotice on watch):
-        // revoke_delegation returns true -> driver halts DMA and zeroes ring immediately!
         assert!(cam.revoke_delegation(del_id));
         assert!(cam.stream.is_none());
         assert!(!cam.is_caller_live(app_badge));
 
-        // Every subsequent RPC on the revoked badge is refused.
         assert_eq!(cam.open_stream(app_badge, 0, 1024 * 1024), Err(Error::Refused));
         assert_eq!(cam.start(app_badge), Err(Error::Refused));
         assert_eq!(cam.next_frame(app_badge), Err(Error::Refused));

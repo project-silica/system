@@ -6,7 +6,6 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# How the service manager runs it (init documents the fields).
 [package.metadata.silica.service]
 needs = [
     "silica.session.Manager:observe+control",
@@ -16,8 +15,6 @@ needs = [
     "silica.device.Manager:port",
 ]
 controls = ["compositor", "audiod", "sessiond", "shelld"]
-# 2^25 bytes (32 MiB): a golden shot of a 1080p output holds the captured
-# frame (8 MiB), its pixels (8 MiB) and the PNG rows being compressed (6 MiB).
 memory = 25
 start = "check:desktop"
 restart = "never"

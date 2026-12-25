@@ -1,23 +1,3 @@
-//! Live in-OS QEMU verification suite for the Silica OS M6 desktop stack
-//! (`start = "check:desktop"`).
-//!
-//! Runs 8 sequential end-to-end sub-suites in one boot against the live
-//! `sessiond`, `compositor`, `audiod`, desktop apps (`terminal`, `files`,
-//! `settings`), display driver (`fbdisplay` / `virtio-gpu`), and audio driver
-//! (`hda` / `virtio-sound`):
-//!
-//! 1. `desktop.login`         — wait for `Locked` session + display, authenticate.
-//! 2. `desktop.apps`          — launch `terminal`, `files`, `settings`; verify surfaces.
-//! 3. `desktop.theme_capture` — capture light and dark frames; with the login screen they are
-//!    golden shots, each taken once the compositor reports the desktop settled
-//!    (`watch_settled`), sent to the host on the console port (`show_golden`).
-//! 4. `desktop.a11y`          — paginate root desktop A11y tree; validate Dock, Telemetry, Shield, windows & bounds.
-//! 5. `desktop.audio`         — list outputs, set master volume, stream PCM periods with 0 underruns.
-//! 6. `desktop.revoke`        — O(1) revoke `"files"` `"Home Vault (RW)"` grant; verify `"files"` stays alive.
-//! 7. `desktop.quiet`         — wait until settled, sleep 3 s, assert strictly 0 idle wakeups in compositor & audiod.
-//! 8. `desktop.faults`        — restart `compositor` via `silica.system.Manager`; verify session & apps reconnect.
-//!
-//! Prints `TEST desktop.<case> PASS` per sub-suite and `DESKTOPCHECK OK` on exit 0.
 #![no_std]
 #![no_main]
 #![forbid(unsafe_code)]
@@ -50,10 +30,8 @@ const SECOND: u64 = 1_000_000_000;
 const RPC_LIMIT: u64 = 10 * SECOND;
 const RW: Rights = Rights(Rights::READ.0 | Rights::WRITE.0);
 
-/// Audio playback test ring size (`2^16 = 64 KiB`, >= 16 periods @ 48 kHz stereo s16).
 const AUDIO_RING_BITS: u8 = 16;
 
-/// Capability grants matching `needs` order in `Cargo.toml`.
 const SESSION_CAP: Cap = Cap(slots::FIRST_GRANT);
 const COMPOSITOR_CAP: Cap = Cap(slots::FIRST_GRANT + 1);
 const MIXER_CAP: Cap = Cap(slots::FIRST_GRANT + 2);
@@ -106,10 +84,6 @@ fn sleep_ns(note: &OwnedObject, ns: u64) {
     let _ = sys::recv(note.cap(), Wait::Until(deadline));
 }
 
-/// Wait for the compositor to report the desktop settled (`watch_settled`):
-/// every window shows a frame drawn for its latest state and no animation
-/// runs. The fact from the party that has it, not a guessed pause; the bound
-/// only turns a compositor that never settles into a failure.
 fn wait_settled(comp: &mut CompositorClient, what: &str) -> Result<(), String> {
     let note = new_note()?;
     comp.watch_settled(lend(note.cap(), Rights::WRITE, 0)?).map_err(|e| format!("watch_settled ({what}): {e:?}"))?;
@@ -121,7 +95,6 @@ fn wait_settled(comp: &mut CompositorClient, what: &str) -> Result<(), String> {
     Err(format!("the desktop did not settle within 5 s of {what} (unsettled={unsettled:?})"))
 }
 
-/// The compositor's theme, which `silica.session.Manager.set_theme` sets before it returns.
 fn expect_theme(comp: &mut CompositorClient, want: Theme) -> Result<(), String> {
     let got = comp.stats().map_err(|e| format!("compositor.stats: {e:?}"))?.stats.theme;
     if got == want { Ok(()) } else { Err(format!("theme {got:?} after set_theme({want:?})")) }
@@ -181,7 +154,6 @@ fn desktop_bounds(displays: &[DisplayGeom]) -> Rect {
     bounds
 }
 
-/// Capture `output_id` into `frame`, returning `(fnv1a_hash, distinct_pixel_colors)`.
 fn capture_and_hash(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory) -> Result<(u64, usize), String> {
     let rep = comp
         .capture_frame(output_id, lend(frame.frame(), Rights(Rights::READ.0 | Rights::WRITE.0), 0)?)
@@ -287,7 +259,6 @@ fn write_pcm_ramp(mem: &Mmio, mut off: usize, mut len: usize, phase: &mut u32) {
         }
         let frames = chunk / 4;
         for f in 0..frames {
-            // Smooth triangle-wave stereo s16le test tone (~375 Hz @ 48 kHz, low amplitude).
             let p = *phase & 127;
             let tri: i32 = if p < 64 { (p as i32) - 32 } else { 96 - (p as i32) };
             let sample_l = (tri * 120) as i16;
@@ -329,10 +300,6 @@ fn push_audio_frames(mem: &Mmio, wp: &mut u32, cap_frames: u32, fb: usize, want_
     }
 }
 
-/// The network and the resolver an application is given are one client of the
-/// network's own, never the session's, which every other application would be
-/// too: each could then poll and cancel the others' lookups, and use up what
-/// one client may ask for.
 fn check_app_network() -> Result<(), String> {
     const DELEGATED: u64 = 1 << 39;
     let client = |cap: Option<Cap>| {
@@ -355,8 +322,6 @@ fn check_lease() -> Result<(), String> {
     if !matches!(broker.acquire_lease(15, request()), Err(CallError::Error(pressure::Error::Invalid))) {
         return Err(String::from("invalid size was not rejected"));
     }
-    // More releases than the per-caller limit. Reuse must include slot
-    // reclamation and revocation of objects made from the received Untyped.
     for _ in 0..16 {
         let grant = broker.acquire_lease(16, request()).map_err(|e| format!("lease: {e:?}"))?;
         let cap = grant.untyped.cap();
@@ -367,7 +332,6 @@ fn check_lease() -> Result<(), String> {
             .map_err(|e| format!("lease map: {e:?}"))?;
         mapping.region().write_bytes(0, b"live");
         broker.release_lease(grant.lease_id).map_err(|e| format!("release: {e:?}"))?;
-        // Force a real peer fault on an already mapped, revoked frame.
         let mut bytes = [0xff; 4];
         mapping.region().read_bytes(0, &mut bytes);
         if bytes != [0; 4] {
@@ -408,22 +372,13 @@ fn run() -> Result<(), String> {
     let timer = new_note()?;
     let mut port = GoldenPort::open()?;
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 1: desktop.login
-    // -----------------------------------------------------------------------
     let displays = check_login(&mut session, &mut comp, &mut port, &timer)?;
     println!("TEST desktop.login PASS");
     if session.apps().is_ok_and(|r| r.apps.iter().any(|a| a.app_id == "leasecheck")) {
         session.launch("leasecheck").map_err(|e| format!("session.launch(leasecheck): {e:?}"))?;
     }
 
-    // Optional GPU Vulkan + OpenGL ES 3.0+ E2E app harness (only present when
-    // `SILICA_EXTRA_SYSPKGS` ships `silica-gpu` + `gpu-e2e` in a dedicated test image).
     if session.apps().is_ok_and(|r| r.apps.iter().any(|a| a.app_id == "gpu-e2e")) {
-        // Subscribe before launching. Launch returns after sessiond has
-        // recorded the running child, and status is authoritative even if
-        // the launch and exit notifications coalesce. The external VM
-        // watchdog bounds a hung app without racing a busy renderer here.
         let changed = new_note()?;
         session.watch_preferences(lend(changed.cap(), Rights::WRITE, 1)?).map_err(|e| format!("watch GPU app: {e:?}"))?;
         session.launch("gpu-e2e").map_err(|e| format!("session.launch(gpu-e2e): {e:?}"))?;
@@ -442,30 +397,18 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 2: desktop.apps
-    // -----------------------------------------------------------------------
     check_apps(&mut session, &mut comp, &timer)?;
     println!("TEST desktop.apps PASS");
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 3: desktop.theme_capture
-    // -----------------------------------------------------------------------
     let primary = primary_display(&displays)?;
     check_theme_capture(&mut session, &mut comp, &mut port, primary)?;
     println!("TEST desktop.theme_capture PASS");
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 4: desktop.a11y
-    // -----------------------------------------------------------------------
     let bounds = desktop_bounds(&displays);
     check_a11y(&mut comp, bounds, &timer)?;
     check_prism(&mut comp, &timer)?;
     println!("TEST desktop.a11y PASS");
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 4b: desktop.double_buffer
-    // -----------------------------------------------------------------------
     let mut app = app_compositor(&mut comp)?;
     check_double_buffer(&mut comp, &mut app, primary)?;
     check_buffer_let_go(&mut comp, &mut app, primary)?;
@@ -496,27 +439,15 @@ fn run() -> Result<(), String> {
     }
     println!("TEST desktop.shell_protocols PASS");
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 5: desktop.audio
-    // -----------------------------------------------------------------------
     check_audio(&mut mixer, &timer)?;
     println!("TEST desktop.audio PASS");
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 6: desktop.revoke
-    // -----------------------------------------------------------------------
     check_revoke(&mut session, &timer)?;
     println!("TEST desktop.revoke PASS");
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 7: desktop.quiet
-    // -----------------------------------------------------------------------
     check_quiet(&mut session, &mut comp, &mut mixer, &timer)?;
     println!("TEST desktop.quiet PASS");
 
-    // -----------------------------------------------------------------------
-    // Sub-suite 8: desktop.faults
-    // -----------------------------------------------------------------------
     check_faults(&mut session, &mut comp, &mut system, &timer)?;
     println!("TEST desktop.faults PASS");
 
@@ -543,7 +474,6 @@ fn check_login(
         sleep_ns(timer, 100 * MILLI);
     };
 
-    // Wait for `shelld` to present the full-screen Login surface before capturing the first-boot golden.
     {
         let login_deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
         loop {
@@ -564,14 +494,12 @@ fn check_login(
         show_golden(comp, port, primary.id, &frame, "login-first-boot")?;
     }
 
-    // Verify fresh unconfigured boot fails closed against hardcoded "silica"/"silica".
     let cred_before = session.credential_status().map_err(|e| format!("session.credential_status: {e:?}"))?;
     if !cred_before.configured {
         match session.login("silica", "silica") {
             Err(CallError::Error(SessionError::BadCredentials)) => {}
             other => return Err(format!("unconfigured session must refuse hardcoded silica/silica, got {other:?}")),
         }
-        // Provision real sealed operator credential (first-boot setup).
         session
             .set_credentials("silica", "", "silica-desktop-verify-pass")
             .map_err(|e| format!("session.set_credentials (first boot): {e:?}"))?;
@@ -582,7 +510,6 @@ fn check_login(
                 cred_after.configured, cred_after.user
             ));
         }
-        // Attack: attempting to hijack credentials with empty or wrong current_passphrase must fail closed.
         match session.set_credentials("mallory", "", "hijacked") {
             Err(CallError::Error(SessionError::BadCredentials)) => {}
             other => return Err(format!("overwrite with empty current_passphrase must fail, got {other:?}")),
@@ -603,7 +530,6 @@ fn check_login(
 }
 
 fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
-    // Wait for `shelld` to transition from Login to the bottom Dock panel after unlock.
     let dock_deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
     loop {
         if let Ok((nodes, _)) = collect_a11y_tree(comp)
@@ -618,8 +544,6 @@ fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &
     }
 
     const REQUIRED: [&str; 3] = ["terminal", "files", "settings"];
-    // Launch each app and wait for its window to appear in `compositor.windows()` so
-    // cascade placement and Z-order are deterministic even under slow TCG emulation.
     for &app_id in &REQUIRED {
         session.launch(app_id).map_err(|e| format!("session.launch({app_id}): {e:?}"))?;
         let deadline = silica_rt::clock().now().saturating_add(10 * SECOND);
@@ -638,8 +562,6 @@ fn check_apps(session: &mut SessionClient, comp: &mut CompositorClient, timer: &
             sleep_ns(timer, 50 * MILLI);
         }
     }
-    // Wait for `shelld`'s Dock to reflect all 3 apps' active grants and focused Settings window
-    // before capturing desktop goldens (Move #2: wait on real A11y state, never race).
     let dock_sync_deadline = silica_rt::clock().now().saturating_add(5 * SECOND);
     loop {
         if let Ok((nodes, _)) = collect_a11y_tree(comp) {
@@ -666,7 +588,6 @@ fn check_theme_capture(
     port: &mut GoldenPort,
     primary: DisplayGeom,
 ) -> Result<(), String> {
-    // Ensure we start in DaylightQuartz so the light vs dark transition is deterministic.
     session.set_theme(false).map_err(|e| format!("session.set_theme(false): {e:?}"))?;
     expect_theme(comp, Theme::DaylightQuartz)?;
     wait_settled(comp, "the light theme")?;
@@ -705,8 +626,6 @@ fn click_node(comp: &mut CompositorClient, button: &OwnedA11yNode) -> Result<(),
     Ok(())
 }
 
-// Check drawn bounds published from the attached buffer, not just the layout
-// target. A stale floating buffer at (0, 0) also reports a maximized tile.
 fn check_maximize(comp: &mut CompositorClient, timer: &OwnedObject, width: u32, height: u32) -> Result<(), String> {
     for app in ["terminal", "files", "settings"] {
         let windows = comp.windows().map_err(|e| format!("windows: {e:?}"))?;
@@ -802,7 +721,6 @@ fn check_a11y(comp: &mut CompositorClient, bounds: Rect, timer: &OwnedObject) ->
         return Err(String::from("A11y tree missing application Window nodes"));
     }
 
-    // Verify `compositor.windows()` reports all open app windows with real identities.
     let win_list = comp.windows().map_err(|e| format!("comp.windows: {e:?}"))?;
     if win_list.windows.len() < 3 {
         return Err(format!("expected >= 3 open app windows in compositor.windows(), got {}", win_list.windows.len()));
@@ -831,14 +749,11 @@ fn check_a11y(comp: &mut CompositorClient, bounds: Rect, timer: &OwnedObject) ->
     Ok(())
 }
 
-/// Opaque BGRA8888 test colours (`0xAARRGGBB` little-endian words).
 const RED: u32 = 0xFFFF_0000;
 const BLUE: u32 = 0xFF00_00FF;
 const GREEN: u32 = 0xFF00_FF00;
-/// Side of the square test surface (at least the compositor's smallest floating size).
 const DBUF_SIDE: u32 = 320;
 
-/// Fill a lent pixel frame with one colour.
 fn fill_frame(mem: &SharedMemory, px: u32) {
     let shared = mem.shared();
     let row: Vec<u8> = core::iter::repeat_n(px.to_le_bytes(), DBUF_SIDE as usize).flatten().collect();
@@ -847,7 +762,6 @@ fn fill_frame(mem: &SharedMemory, px: u32) {
     }
 }
 
-/// How many pixels of the captured primary output are exactly `px`.
 fn count_px(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory, px: u32) -> Result<usize, String> {
     let rep =
         comp.capture_frame(output_id, lend(frame.frame(), RW, 0)?).map_err(|e| format!("compositor.capture_frame({output_id}): {e:?}"))?;
@@ -861,16 +775,7 @@ fn count_px(comp: &mut CompositorClient, output_id: u32, frame: &SharedMemory, p
     Ok(n)
 }
 
-/// `silica.ui.Surface` v3 double buffering, end to end: once a present names a
-/// buffer, the compositor shows only that buffer, so what the client draws
-/// into the other one never reaches the screen, even when the compositor
-/// recomposites the window meanwhile. Hostile buffer indices, configure
-/// serials and ring formats are refused.
-/// `present` composites before it returns and `capture_frame` flushes pending
-/// damage first, so call order alone orders what is captured: no sleeps.
 fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
-    // Only ring format 3 is spoken: a client that cannot read configure serials
-    // cannot say what its frames were drawn for.
     let ring_mem = SharedMemory::new(12).map_err(|e| format!("ring alloc: {e:?}"))?;
     let note = new_note()?;
     for old in [1, 2] {
@@ -891,13 +796,10 @@ fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, 
     let tiny = SharedMemory::new(12).map_err(|e| format!("tiny alloc: {e:?}"))?;
     let all = [SurfRect { x: 0, y: 0, width: DBUF_SIDE, height: DBUF_SIDE }];
 
-    // Hostile orders and indices.
     if !matches!(surf.attach_back(lend(back.frame(), Rights::READ, 0)?), Err(CallError::Error(SurfError::NotAttached))) {
         return Err(String::from("attach_back before attach was not refused with not_attached"));
     }
     fill_frame(&front, RED);
-    // The compositor decides the size: one it never configured is refused, and
-    // a refusal leaves nothing attached (attach_back still has no front).
     let wrong = DBUF_SIDE - 16;
     if !matches!(surf.attach(lend(front.frame(), Rights::READ, 0)?, wrong, wrong, wrong), Err(CallError::Error(SurfError::InvalidSize))) {
         return Err(String::from("attach at a size never configured was not refused with invalid_size"));
@@ -913,7 +815,6 @@ fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, 
     if !matches!(surf.present(Array::new(&all), None, 2, serial), Err(CallError::Error(SurfError::Outside))) {
         return Err(String::from("present(buffer=2) was not refused with outside"));
     }
-    // A frame must name a configure this surface was sent.
     for hostile in [0, serial + 1_000] {
         if !matches!(surf.present(Array::new(&all), None, 0, hostile), Err(CallError::Error(SurfError::Outside))) {
             return Err(format!("present(drawn_for={hostile}) was not refused with outside"));
@@ -924,7 +825,6 @@ fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, 
     }
     surf.present(Array::new(&all), None, 0, serial).map_err(|e| format!("present(0): {e:?}"))?;
 
-    // Buffer 1 shown.
     fill_frame(&back, BLUE);
     surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
     surf.present(Array::new(&all), None, 1, serial).map_err(|e| format!("present(1): {e:?}"))?;
@@ -936,8 +836,6 @@ fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, 
         return Err(format!("after present(1): blue={blue} red={red}; the back buffer is not the one shown"));
     }
 
-    // Draw into the front buffer (not shown) and make the compositor
-    // recomposite the window: nothing of it may appear.
     fill_frame(&front, GREEN);
     surf.set_regions(Array::new(&[]), Array::new(&[]), Array::new(&[])).map_err(|e| format!("set_regions: {e:?}"))?;
     let green = count_px(comp, primary.id, &capture, GREEN)?;
@@ -945,7 +843,6 @@ fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, 
         return Err(format!("{green} pixels of the buffer being drawn reached the screen"));
     }
 
-    // Presenting the front buffer shows it.
     surf.present(Array::new(&all), None, 0, serial).map_err(|e| format!("present(0) after drawing: {e:?}"))?;
     let green = count_px(comp, primary.id, &capture, GREEN)?;
     if green < (DBUF_SIDE * DBUF_SIDE / 2) as usize {
@@ -956,11 +853,6 @@ fn check_double_buffer(comp: &mut CompositorClient, app: &mut CompositorClient, 
     Ok(())
 }
 
-/// Maximize and resize, end to end, as the SDK does them: the client lets go
-/// of the buffer it draws into to lend a larger size. The compositor keeps
-/// the window, still showing the other buffer, and takes the new size once
-/// acknowledged. It removed the whole window (2026-12-11: a window
-/// maximized or resized vanished for good, its client told `closed`).
 fn check_buffer_let_go(comp: &mut CompositorClient, app: &mut CompositorClient, primary: DisplayGeom) -> Result<(), String> {
     let mut win = open_window(app, "Resize check")?;
     if (win.width, win.height) != (DBUF_SIDE, DBUF_SIDE) {
@@ -980,7 +872,6 @@ fn check_buffer_let_go(comp: &mut CompositorClient, app: &mut CompositorClient, 
     surf.attach_back(lend(back.frame(), Rights::READ, 0)?).map_err(|e| format!("attach_back: {e:?}"))?;
     surf.present(Array::new(&all), None, 1, serial0).map_err(|e| format!("present(1): {e:?}"))?;
 
-    // Let go of buffer 0, the one being drawn into: the window stays, blue.
     drop(front);
     let cap_bits = scanout_bits(primary.width, primary.height)?;
     let capture = SharedMemory::new(cap_bits).map_err(|e| format!("capture alloc: {e:?}"))?;
@@ -989,7 +880,6 @@ fn check_buffer_let_go(comp: &mut CompositorClient, app: &mut CompositorClient, 
         return Err(format!("after its client let go of the buffer it draws into, the window shows blue={blue}"));
     }
 
-    // Maximized: the new size is acknowledged and attached on the same surface.
     surf.request_action(Tile::Maximized, false).map_err(|e| format!("request_action(maximize): {e:?}"))?;
     let mut configured = None;
     while let Ok(Some(raw)) = events.pop() {
@@ -1012,13 +902,6 @@ fn check_buffer_let_go(comp: &mut CompositorClient, app: &mut CompositorClient, 
     Ok(())
 }
 
-/// A window goes when its client does, at once: the compositor is told by
-/// the kernel that the client's event ring went (`cap_notice`), with
-/// nothing else on the desktop to make it look. Before, it looked only when
-/// it next drew a frame or was called, so a crashed app's window stayed on
-/// a still desktop beside the one its restart opened (Servo, 2026-12-11).
-/// The window below it then has the keyboard, and is told so at once: it had
-/// to be clicked to be typed in (the Workbench, 2026-12-25).
 fn check_window_goes_with_client(comp: &mut CompositorClient, app: &mut CompositorClient, timer: &OwnedObject) -> Result<(), String> {
     const TITLE: &str = "Gone check";
     let mut below = show_window(open_window(app, "Below it")?, BLUE)?;
@@ -1040,11 +923,9 @@ fn check_window_goes_with_client(comp: &mut CompositorClient, app: &mut Composit
     if has_keyboard(true) {
         return Err(String::from("the window below the newest one still has the keyboard"));
     }
-    // The client ends: what it lent goes with it.
     drop(window);
     let t0 = silica_rt::clock().now();
     let deadline = t0.saturating_add(2 * SECOND);
-    // Nothing is asked of the compositor here that would make it look.
     while !has_keyboard(false) {
         if silica_rt::clock().now() >= deadline {
             return Err(String::from("the window below one that went was not given the keyboard in 2 s"));
@@ -1087,7 +968,6 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
         let mut wp = mem.load_acquire32(OFF_READ_POS);
         let mut phase = 0u32;
 
-        // Pre-fill 4 periods so hardware DMA starts without underrun while consuming 2+ periods.
         push_audio_frames(&mem, &mut wp, cap_frames, fb, period.saturating_mul(4), &mut phase);
 
         let deadline = silica_rt::clock().now().saturating_add(5 * SECOND);
@@ -1114,8 +994,6 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
             return Err(format!("mixer reported {underruns} underruns during playback"));
         }
 
-        // Phase 5: verify open_playback_v2 resampling (44.1 kHz mono), stream_clock,
-        // >20 ms idle-pause resume via `wake` notification, list_inputs, and live CapRevoke.
         let in_count = mixer.list_inputs().map_err(|e| format!("mixer.list_inputs: {e:?}"))?.inputs.len();
         mixer.set_input_mute(true).map_err(|e| format!("mixer.set_input_mute(true): {e:?}"))?;
         mixer.set_input_mute(false).map_err(|e| format!("mixer.set_input_mute(false): {e:?}"))?;
@@ -1144,10 +1022,8 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
             if clk.frames_processed == 0 || clk.sample_rate_hz != 44_100 {
                 return Err(format!("unexpected stream_clock for 44.1kHz mono v2 stream: {clk:?}"));
             }
-            // Wait >60 ms with empty ring so audiod stops HW DMA (idle silence).
             sleep_ns(timer, 80 * MILLI);
             let paused_mixed = mixer.stats().map_err(|e| format!("mixer.stats(paused): {e:?}"))?.stats.frames_mixed;
-            // Push new PCM frames and signal `wake` -> HW DMA MUST resume cleanly!
             push_audio_frames(&mem2, &mut wp2, cap2, 2, 1600, &mut ph2);
             let _ = sys::signal(v2.wake.cap());
             sleep_ns(timer, 60 * MILLI);
@@ -1158,7 +1034,6 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
             }
         }
 
-        // Phase 5 security check: live CapRevoke via Mixer::delegate tears down active playback & capture immediately.
         {
             let watch_root = new_note()?;
             let watch_gate = lend(watch_root.cap(), Rights::READ, 0)?;
@@ -1197,7 +1072,6 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
                 None
             };
 
-            // Revoke the delegation watch token -> audiod MUST tear down all delegated streams immediately!
             let _ = watch_gate.revoke();
             drop(watch_gate);
             sleep_ns(timer, 50 * MILLI);
@@ -1211,7 +1085,6 @@ fn check_audio(mixer: &mut MixerClient, timer: &OwnedObject) -> Result<(), Strin
             }
         }
 
-        // Allow hardware DMA stop & ring cleanup to settle before quiet-idle check.
         sleep_ns(timer, 150 * MILLI);
         println!(
             "desktopcheck: audio mixed {mixed} frames across {out_count} output(s), {in_count} input(s) (v2 resample + pause-resume + live CapRevoke PASS)"
@@ -1308,8 +1181,6 @@ fn check_faults(
     system: &mut SystemClient,
     timer: &OwnedObject,
 ) -> Result<(), String> {
-    // 1. Kill & restart `shelld` while apps are running: Dock + A11y must recover
-    // cleanly with ZERO disruption to running app windows.
     let windows_before = comp.windows().map_err(|e| format!("comp.windows before shelld restart: {e:?}"))?.windows.len();
     let t_shell = silica_rt::clock().now();
     system.restart("shelld").map_err(|e| format!("system.restart(shelld): {e:?}"))?;
@@ -1333,7 +1204,6 @@ fn check_faults(
     let shell_ms = (silica_rt::clock().now() - t_shell) / MILLI;
     println!("desktopcheck: shelld restarted & recovered Dock in {shell_ms} ms ({windows_after} app windows preserved)");
 
-    // 2. Kill & restart `compositor`: session, shelld, and apps must reconnect.
     let restarts_before = session.status().map_err(|e| format!("session.status before restart: {e:?}"))?.status.compositor_restarts;
 
     let t0 = silica_rt::clock().now();
@@ -1367,16 +1237,11 @@ fn check_faults(
     }
 }
 
-/// The console port golden shots travel through to the host (qemu.sh
-/// --console-port): a port write is answered once the device has taken the
-/// bytes, so nothing is lost on the way, unlike a log, which never waits.
 struct GoldenPort {
     port: PortClient,
 }
 
 impl GoldenPort {
-    /// The first console port, waiting (on the device manager's notice, not a
-    /// clock) for its driver to start if it has not yet.
     fn open() -> Result<Self, String> {
         let mut devices = DeviceClient::from(Channel::within(DEVICE_CAP, RPC_LIMIT));
         let changed = new_note()?;
@@ -1404,13 +1269,6 @@ impl GoldenPort {
     }
 }
 
-/// Show output `output_id`'s current frame to the host as golden shot `name`
-/// (checked by os/host-tools `screen golden` against
-/// `checks/desktopcheck/goldens/<name>.png`). On the port: a line
-/// `GOLDEN <name> <width> <height> <live> <bytes> <crc32>` and then the PNG,
-/// where `<live>` lists the rectangles (`x,y,w,h;...`, or `-`) of values that
-/// change on their own (a clock): the accessibility tree marks them, and the
-/// comparison skips them.
 fn show_golden(comp: &mut CompositorClient, port: &mut GoldenPort, output_id: u32, frame: &SharedMemory, name: &str) -> Result<(), String> {
     let rep = comp
         .capture_frame(output_id, lend(frame.frame(), RW, 0)?)
@@ -1424,7 +1282,6 @@ fn show_golden(comp: &mut CompositorClient, port: &mut GoldenPort, output_id: u3
     let mut row = silica_rt::alloc::vec![0u8; w * 4];
     for y in 0..h {
         mem.read_bytes(y * stride * 4, &mut row);
-        // The scanout's fourth byte is padding: the screen is opaque.
         pixels.extend(row.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p) | 0xFF00_0000));
     }
     let (nodes, _) = collect_a11y_tree(comp)?;
@@ -1452,17 +1309,11 @@ fn show_golden(comp: &mut CompositorClient, port: &mut GoldenPort, output_id: u3
     Ok(())
 }
 
-/// The `Compositor` capability desktopcheck's windows are created through:
-/// minted for the application `desktopcheck`, as `sessiond` mints one for
-/// every application it starts.
 fn app_compositor(comp: &mut CompositorClient) -> Result<CompositorClient, String> {
     let granted = comp.app_grant("desktopcheck").map_err(|e| format!("compositor.app_grant: {e:?}"))?;
     Ok(CompositorClient::from(Channel::owned_within(granted.compositor, RPC_LIMIT)))
 }
 
-/// A window created through an application's capability, with the event
-/// ring lent at creation and its first `Configure` read from it. Dropping it
-/// is its client letting go: the window goes.
 struct Window {
     surf: SurfaceClient,
     events: silica_rt::ring::Consumer<RECORD_SIZE>,
@@ -1499,14 +1350,11 @@ fn open_window(app: &mut CompositorClient, title: &str) -> Result<Window, String
     Ok(Window { surf, events, serial: u64::from(serial), width, height, _ring: ring, _note: note })
 }
 
-/// A shown window: the client side a test holds until it lets the window go.
 struct ShownWindow {
     window: Window,
     _frame: SharedMemory,
 }
 
-/// Attach one filled buffer to `w` and present it, so the window is mapped
-/// (shown, in the a11y tree) as an application's would be.
 fn show_window(mut w: Window, px: u32) -> Result<ShownWindow, String> {
     w.surf.ack_configure(w.serial).map_err(|e| format!("ack_configure: {e:?}"))?;
     let frame = SharedMemory::new(scanout_bits(w.width, w.height)?).map_err(|e| format!("frame alloc: {e:?}"))?;
@@ -1517,15 +1365,7 @@ fn show_window(mut w: Window, px: u32) -> Result<ShownWindow, String> {
     Ok(ShownWindow { window: w, _frame: frame })
 }
 
-/// A window's application is the one the capability it was created through
-/// was minted for, never one it names: before version 6 a client asking for
-/// a window as "files" was given Files' identity (its Dock slot, its running
-/// indicator, its windows' a11y identity).
-/// - A window created through `app` is `desktopcheck`'s, whatever its title.
-/// - A capability that names no application creates no application window.
-/// - An application's capability mints no identity, its own or another's.
 fn check_identity(comp: &mut CompositorClient, app: &mut CompositorClient) -> Result<(), String> {
-    // Named like the app it is not; the real Files window is titled "Files".
     const TITLE: &str = "Files (impostor)";
     let shown = show_window(open_window(app, TITLE)?, BLUE)?;
     let window = collect_a11y_tree(comp)?.0.into_iter().find(|n| n.role == Role::Window && n.name == TITLE);
@@ -1560,19 +1400,12 @@ fn check_identity(comp: &mut CompositorClient, app: &mut CompositorClient) -> Re
     Ok(())
 }
 
-/// Verify Phase 5 shell & session protocols end-to-end:
-/// - `SessionManager` v3 `apps`, `get_preferences`, `watch_preferences`, `set_preferences`
-/// - `Notifications` v1 `open_notifications` -> `post` -> `list` -> `set_dnd` -> `dismiss`
-/// - `Compositor` v8 `set_keyboard_layout`, `set_reduce_transparency`
-/// - `Surface` v8 typed focus-gated clipboard (`clipboard_offer` / `clipboard_types` / `clipboard_read`)
 fn check_shell_protocols(session: &mut SessionClient, comp: &mut CompositorClient, app: &mut CompositorClient) -> Result<(), String> {
-    // 1. SessionManager::apps v3 catalog metadata.
     let app_list = session.apps().map_err(|e| format!("session.apps: {e:?}"))?;
     if app_list.apps.len() < 3 {
         return Err(format!("session.apps returned only {} entries (expected >= 3)", app_list.apps.len()));
     }
 
-    // 2. Preferences + zero-poll watch_preferences signal.
     let note = new_note()?;
     session.watch_preferences(lend(note.cap(), Rights::WRITE, 1)?).map_err(|e| format!("session.watch_preferences: {e:?}"))?;
     let (
@@ -1649,7 +1482,6 @@ fn check_shell_protocols(session: &mut SessionClient, comp: &mut CompositorClien
     if !sys::recv(note.cap(), Wait::Until(deadline)).is_ok_and(|m| m.badge != 0) {
         return Err(String::from("watch_preferences did not fire after set_preferences"));
     }
-    // Restore original accent.
     let restored = session_mgr::Preferences {
         dark_theme,
         accent: orig_accent,
@@ -1674,7 +1506,6 @@ fn check_shell_protocols(session: &mut SessionClient, comp: &mut CompositorClien
     };
     session.set_preferences(restored).map_err(|e| format!("session.set_preferences(restore): {e:?}"))?;
 
-    // 3. Notifications v1 (open_notifications -> post -> list -> set_dnd -> dismiss).
     let nep = session.open_notifications().map_err(|e| format!("session.open_notifications: {e:?}"))?.notifications;
     let mut notifs = notif_proto::Client::from(Channel::owned_within(nep, RPC_LIMIT));
     let acts = ["Inspect"];
@@ -1690,18 +1521,13 @@ fn check_shell_protocols(session: &mut SessionClient, comp: &mut CompositorClien
     notifs.dismiss(nid).map_err(|e| format!("notifications.dismiss: {e:?}"))?;
     notifs.set_dnd(false).map_err(|e| format!("notifications.set_dnd(false): {e:?}"))?;
 
-    // 4. Compositor v8 keyboard layout & reduce_transparency toggles.
     comp.set_keyboard_layout("de").map_err(|e| format!("comp.set_keyboard_layout(de): {e:?}"))?;
     comp.set_keyboard_layout("us").map_err(|e| format!("comp.set_keyboard_layout(us): {e:?}"))?;
     comp.set_reduce_transparency(true).map_err(|e| format!("comp.set_reduce_transparency(true): {e:?}"))?;
     comp.set_reduce_transparency(false).map_err(|e| format!("comp.set_reduce_transparency(false): {e:?}"))?;
 
-    // 5. Surface v8 focus-gated typed clipboard (holder-lent frame, Move #3).
-    // Both windows must be mapped (`show_window`); `w2` maps last and holds keyboard focus.
     let mut w1 = show_window(open_window(app, "Clipboard Owner")?, RED)?;
     let mut w2 = show_window(open_window(app, "Clipboard Focused")?, BLUE)?;
-    // A composed sequence may span several records. Verify exact UTF-8
-    // ordering and focus isolation on the same rings real toolkits consume.
     for window in [&mut w1, &mut w2] {
         window.window.surf.set_text_input(true, 12, 24, 18, "café").map_err(|e| format!("set_text_input: {e:?}"))?;
     }
@@ -1728,7 +1554,6 @@ fn check_shell_protocols(session: &mut SessionClient, comp: &mut CompositorClien
     src_frame.shared().write_bytes(0, payload);
     let dst_frame = SharedMemory::new(12).map_err(|e| format!("clip dst frame: {e:?}"))?;
     let mimes = ["text/plain", "text/html"];
-    // w2 is now focused; offering & reading on w2 succeeds, while unfocused w1 must be refused.
     w2.window
         .surf
         .clipboard_offer(Array::new(&mimes), lend(src_frame.frame(), Rights::READ, 0)?, payload.len() as u32)

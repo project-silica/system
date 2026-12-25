@@ -1,6 +1,3 @@
-//! Unified window record, explicit lifecycle state machine, client-declared regions,
-//! panel/popup role descriptors, and persistent kernel-attested [`AppIdentities`].
-
 use alloc::string::String;
 use alloc::vec::Vec;
 use silica_protocols::ui::MAX_SURFACE_DIM;
@@ -11,29 +8,16 @@ use silica_ui::a11y::A11yNode;
 use silica_ui::gamma::Rect;
 use silica_ui::tokens::MaterialKind;
 
-/// How many recent configure serials a window remembers for `ack_configure`.
 pub const CONFIGURE_HISTORY: usize = 8;
 
-/// Maximum client-declared regions accepted per category (`drag`, `controls`, `material`).
 pub const MAX_CLIENT_REGIONS: usize = 16;
 
-/// Explicit lifecycle phase of a compositor [`WindowState`].
-///
-/// Every lifecycle mutation passes through [`WindowState::transition`], enforcing valid
-/// state transitions:
-/// - `Created` -> `Configured(serial)` -> `Mapped` <-> `Unmapped` -> `Dead`
-/// - Any live phase -> `Dead` on client death (`cap_notice` / fault).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowPhase {
-    /// Newly created; initial configure has not yet been published.
     Created,
-    /// Configured with `serial`; waiting for client `ack_configure` + `attach` + `present`.
     Configured(u64),
-    /// Buffer attached matching acked size and presented; eligible for compositing & input.
     Mapped,
-    /// Temporarily hidden (e.g. minimized or locked behind login screen); retains its buffers.
     Unmapped,
-    /// Terminal state after `cap_notice` / explicit close removal.
     Dead,
 }
 
@@ -49,7 +33,6 @@ impl WindowPhase {
     }
 }
 
-/// Convert wire `silica.ui.Surface::MaterialKind` to `silica_ui::tokens::MaterialKind`.
 #[inline]
 pub const fn wire_to_material_kind(kind: WireMaterialKind) -> MaterialKind {
     match kind {
@@ -63,7 +46,6 @@ pub const fn wire_to_material_kind(kind: WireMaterialKind) -> MaterialKind {
     }
 }
 
-/// One client-declared glass material region in surface-local logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaterialRegionSpec {
     pub rect: Rect,
@@ -71,25 +53,19 @@ pub struct MaterialRegionSpec {
     pub kind: MaterialKind,
 }
 
-/// Single geometry source declared by the client via `Surface::set_regions`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowRegions {
-    /// Surface-local drag regions (primary-button drag moves the window unless inside `controls`).
     pub drag: Vec<Rect>,
-    /// Surface-local client-owned header controls (compositor routes clicks directly to client).
     pub controls: Vec<Rect>,
-    /// Surface-local glass material regions rendered by the compositor material service.
     pub material: Vec<MaterialRegionSpec>,
 }
 
-/// Configuration for a shell-only anchored [`SurfaceRole::Panel`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PanelConfig {
     pub anchor: Anchor,
     pub exclusive_zone: u32,
 }
 
-/// Scale a logical pixel measurement by a HiDPI percentage (`100` = 1x, `150` = 1.5x, `200` = 2x).
 #[inline]
 pub const fn scale_px(px: u32, scale_pct: u32) -> u32 {
     let s = if scale_pct < 100 {
@@ -102,7 +78,6 @@ pub const fn scale_px(px: u32, scale_pct: u32) -> u32 {
     (px * s + 50) / 100
 }
 
-/// Configuration for a parent-anchored [`SurfaceRole::Popup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PopupConfig {
     pub parent_id: u32,
@@ -110,27 +85,21 @@ pub struct PopupConfig {
     pub anchor_y: i32,
     pub anchor_w: u32,
     pub anchor_h: u32,
-    /// Whether this popup grabs pointer/keyboard input (dismissed on outside click or Escape).
     pub grab: bool,
-    /// Whether mapping this popup steals keyboard focus from its parent.
     pub activate: bool,
 }
 
-/// Client-supplied custom RGBA8888 cursor image (`Surface::set_custom_cursor @22`, max 64x64).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustomCursor {
     pub width: u32,
     pub height: u32,
     pub hot_x: u32,
     pub hot_y: u32,
-    /// Tightly packed RGBA8888 pixel bytes (`width * height * 4`).
     pub rgba: Vec<u8>,
 }
 
-/// Latest IME composition/commit payload queued for `Surface::ime_read @26`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImePayload {
-    /// `0` none, `1` preedit, `2` commit, `3` cancel, `4` delete_surrounding.
     pub kind: u32,
     pub text: String,
     pub cursor_start: u32,
@@ -139,16 +108,12 @@ pub struct ImePayload {
     pub delete_after: u32,
 }
 
-/// Why [`AppIdentities::grant`] named no application.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrantError {
-    /// Not an application identifier ([`silica_protocols::ui::valid_app_id`]).
     BadAppId,
-    /// A new identity would not fit the kept page.
     Full,
 }
 
-/// The applications `silica.ui.Compositor::app_grant` has named, by index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppIdentities {
     ids: Vec<String>,
@@ -224,7 +189,6 @@ impl AppIdentities {
     }
 }
 
-/// A window's latest level-triggered state as configured by the compositor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Configure {
     pub serial: u64,
@@ -240,7 +204,6 @@ pub struct Configure {
 }
 
 impl Configure {
-    /// Convert to the wire seqlock [`SurfaceState`] written in place in the event ring page.
     pub const fn to_surface_state(self) -> SurfaceState {
         let mut flags = configure_flags(self.focused, self.dark_theme, self.tile.raw());
         if self.closed {
@@ -258,7 +221,6 @@ impl Configure {
     }
 }
 
-/// Client IME text-input anchor and surrounding context (`Surface::set_text_input @21`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextInputState {
     pub enabled: bool,
@@ -268,7 +230,6 @@ pub struct TextInputState {
     pub surrounding: String,
 }
 
-/// Single authoritative compositor record for one client surface.
 #[derive(Clone, Debug)]
 pub struct WindowState {
     pub id: u32,
@@ -281,50 +242,33 @@ pub struct WindowState {
     pub tile: Tile,
     pub restore_tile: Tile,
     pub rect: Rect,
-    /// Desktop origin where the currently attached pixel buffer is drawn.
-    /// Moves immediately on same-size drags, and atomically on `attach_surface`
-    /// after a resize/maximize/tile so a window never jumps to a new corner
-    /// before its resized buffer is attached.
     pub drawn_pos: (i32, i32),
     pub restore_rect: Rect,
-    /// Attached buffer dimensions (`0, 0` before `attach`).
     pub width: u32,
     pub height: u32,
     pub stride: u32,
-    /// Client-declared drag, control, and glass material regions (`Surface::set_regions`).
     pub regions: WindowRegions,
-    /// Legacy alias mirrored from `regions.material` rects for callers inspecting glass rects.
     pub glass_regions: Vec<Rect>,
-    /// Pushed accessibility tree nodes from `Surface::set_a11y_tree` (zero blocking client pulls).
     pub a11y_nodes: Vec<A11yNode>,
     pub a11y_generation: u64,
     pub requested_cursor: Cursor,
-    /// Custom RGBA8888 cursor image set via `Surface::set_custom_cursor @22` (used when `requested_cursor == Cursor::Custom`).
     pub custom_cursor: Option<CustomCursor>,
     pub focused: bool,
     pub visible: bool,
     pub configure_serial: u64,
     pub acked_configure_serial: u64,
     configured: [(u64, u32, u32); CONFIGURE_HISTORY],
-    /// Size of the configure last acknowledged: the one `attach` must use.
     pub acked_size: Option<(u32, u32)>,
-    /// Smallest size the client lays out in (`create_window` min; `0` none).
     pub min_size: (u32, u32),
-    /// Serial the frame shown was drawn for (`present`; `0` before the first).
     pub drawn_for: u64,
-    /// Whether the frame last presented has been composited onto its output.
     pub composited: bool,
-    /// Whether a `present` requested a `frame_done` delivery (delivered even if occluded/minimized).
     pub pending_frame_done: bool,
     pub scale_pct: u32,
     pub pending_close: bool,
-    /// IME text-input cursor anchor and surrounding context (`Surface::set_text_input`).
     pub text_input: TextInputState,
-    /// Latest IME preedit/commit payload readable via `Surface::ime_read @26`.
     pub ime_payload: ImePayload,
 }
 
-/// Chrome hit rectangles along a window's top 36 px header strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowChromeRects {
     pub header: Rect,
@@ -335,7 +279,6 @@ pub struct WindowChromeRects {
 }
 
 impl WindowState {
-    /// Construct a new window in [`WindowPhase::Created`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u32,
@@ -388,8 +331,6 @@ impl WindowState {
         }
     }
 
-    /// Execute an explicit lifecycle transition. Returns `false` if the transition is illegal
-    /// (e.g., transitioning out of [`WindowPhase::Dead`]).
     pub fn transition(&mut self, next: WindowPhase) -> bool {
         if self.phase == WindowPhase::Dead {
             return false;
@@ -409,8 +350,6 @@ impl WindowState {
         match next {
             WindowPhase::Mapped => self.visible = true,
             WindowPhase::Unmapped => {
-                // Keep `self.visible` intact if already shown so Dock running indicators stay live;
-                // compositing & input check `phase.is_mapped()` / `tile != Tile::Minimized`.
                 self.focused = false;
             }
             WindowPhase::Created | WindowPhase::Configured(_) | WindowPhase::Dead => {
@@ -423,20 +362,14 @@ impl WindowState {
         true
     }
 
-    /// The size the compositor configures this window to: its layout rect,
-    /// bounded by what a surface may lend.
     pub fn configured_size(&self) -> (u32, u32) {
         (self.rect.w.clamp(1, MAX_SURFACE_DIM), self.rect.h.clamp(1, MAX_SURFACE_DIM))
     }
 
-    /// The desktop rectangle the attached buffer currently draws: what is shown,
-    /// and the only part that takes input.
     pub fn drawn_rect(&self) -> Rect {
         if self.width > 0 && self.height > 0 { Rect::new(self.drawn_pos.0, self.drawn_pos.1, self.width, self.height) } else { self.rect }
     }
 
-    /// Start a new configure for the current layout: the next serial, with
-    /// its size remembered for `ack_configure`.
     pub(crate) fn reconfigure(&mut self) {
         self.configure_serial = self.configure_serial.saturating_add(1).min(u64::from(u32::MAX));
         self.record_configure();
@@ -445,26 +378,20 @@ impl WindowState {
         }
     }
 
-    /// Remember the size of the configure with the current serial.
     pub(crate) fn record_configure(&mut self) {
         let (w, h) = self.configured_size();
         self.configured[(self.configure_serial % CONFIGURE_HISTORY as u64) as usize] = (self.configure_serial, w, h);
     }
 
-    /// The size configure `serial` carried, while it is still remembered.
     pub fn configured_size_of(&self, serial: u64) -> Option<(u32, u32)> {
         let (s, w, h) = self.configured[(serial % CONFIGURE_HISTORY as u64) as usize];
         (s == serial && serial != 0).then_some((w, h))
     }
 
-    /// Smallest floating size within `work`: the client's minimum, never
-    /// below the compositor's, never beyond the work area.
     pub fn min_floating_size(&self, work: Rect, floor_w: u32, floor_h: u32) -> (u32, u32) {
         (self.min_size.0.max(floor_w).min(work.w.max(1)), self.min_size.1.max(floor_h).min(work.h.max(1)))
     }
 
-    /// Compute top-header drag and 4 button rectangles matching `silica_ui::chrome::draw_window_header_v2`,
-    /// scaled logically by `self.scale_pct` for HiDPI outputs.
     pub fn chrome_rects(&self) -> WindowChromeRects {
         let drawn = self.drawn_rect();
         let (vis_w, vis_h) = (drawn.w, drawn.h);
@@ -488,13 +415,10 @@ impl WindowState {
         }
     }
 
-    /// Whether a client-declared `controls` rect contains surface-local point `(lx, ly)`.
     pub fn in_client_controls(&self, lx: i32, ly: i32) -> bool {
         self.regions.controls.iter().any(|r| r.contains(lx, ly))
     }
 
-    /// Whether a client-declared `drag` rect contains surface-local point `(lx, ly)`
-    /// (strictly excluding any overlapping `controls` rect).
     pub fn in_client_drag(&self, lx: i32, ly: i32) -> bool {
         if self.in_client_controls(lx, ly) {
             return false;
@@ -502,12 +426,10 @@ impl WindowState {
         self.regions.drag.iter().any(|r| r.contains(lx, ly))
     }
 
-    /// Whether this window has client-declared regions (`drag` or `controls`).
     pub fn has_declared_regions(&self) -> bool {
         !self.regions.drag.is_empty() || !self.regions.controls.is_empty()
     }
 
-    /// This window's latest state, as published in the seqlock state slot.
     pub fn configure(&self, dark_theme: bool, accent: u8, keymap: silica_ui::keymap::KeymapId) -> Configure {
         let (width, height) = self.configured_size();
         Configure {
@@ -524,13 +446,10 @@ impl WindowState {
         }
     }
 
-    /// Whether what is shown reflects this window's latest state: its last
-    /// `present` was drawn for the latest configure and has been composited.
     pub fn is_settled(&self) -> bool {
         self.tile == Tile::Minimized || (self.drawn_for == self.configure_serial && self.composited)
     }
 
-    /// Build a [`silica_protocols::ui::events::UiEvent::Configure`] record matching this window's latest state.
     pub fn configure_event(&self, dark_theme: bool) -> silica_protocols::ui::events::UiEvent {
         let (width, height) = self.configured_size();
         silica_protocols::ui::events::UiEvent::Configure {

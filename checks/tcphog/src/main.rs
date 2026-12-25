@@ -1,26 +1,3 @@
-//! A hostile program of the network stack's (`silica.net.Tcp`), run as the
-//! check `tcphog`: what one program must not be able to do to the others.
-//!
-//! - It opens connections, to an address on the link that never answers
-//!   (each stays a handshake that is retried), until the stack refuses.
-//!   A program has as many connections as the memory it lent pays for,
-//!   one for every 64 KiB (what a connection costs the stack in buffers
-//!   of its own), however small it cuts its blocks: before 2026-11-25
-//!   one program took every place in the stack's table, then half of
-//!   it whatever it lent. It lends 1 MiB and must be refused its 17th
-//!   with `no_room`.
-//! - It names blocks of the memory it lent that are not in it: at the top
-//!   of the 64-bit range (where the end wraps past zero), past its end, and
-//!   larger than all of it. Each must be refused as `bad_memory`, and the
-//!   stack must still answer (one that checked the end with an addition
-//!   that overflowed aborted, taking every connection on the machine).
-//! - It listens on ports its capability does not carry (it is given
-//!   `connect=9` alone): the remote service's, the web server's and one
-//!   nobody holds. Each must be refused as `not_granted`.
-//! - It connects to a port its capability does not name (port 80 of the
-//!   address it may reach on port 9): refused as `not_granted`.
-//!
-//! Says `tcphog: PASS` and exits 0, or says what went wrong and exits 1.
 #![no_std]
 #![no_main]
 
@@ -34,13 +11,9 @@ use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
-/// What a connection costs the stack (netd's two buffers of 32 KiB), and
-/// so how many this program's memory pays for.
 const COST: usize = 64 << 10;
 const SHARE: usize = (1 << MEMORY_BITS) / COST;
-/// 10.0.2.99: on QEMU's user-mode link, nobody.
 const NOBODY: Endpoint = Endpoint { address: 0x0A00_0263, port: 9 };
-/// The memory lent, in blocks of 4 KiB.
 const MEMORY_BITS: u8 = 20;
 const BLOCK_BITS: u8 = 12;
 
@@ -73,11 +46,6 @@ fn run() -> Result<(), silica_rt::alloc::string::String> {
     let note = Object::new(ObjectType::Notification, 0).map_err(|e| format!("no notification: {e:?}"))?;
     let rw = Rights(Rights::READ.0 | Rights::WRITE.0);
     stack.add_memory(lend(memory.frame(), rw, 0).ok_or("no slot")?).map_err(|e| format!("add_memory: {e:?}"))?;
-    // Its capability carries no port to listen on (`connect=9` alone: a
-    // peer's port, not its own). Before, any holder
-    // took any port first come, first served (the remote service's, while it
-    // started again). Naming one (the retired `listen`) is refused whatever
-    // the port, and so is listening on the port its capability carries.
     for (port, whose) in [(22, "the remote service's"), (80, "the web server's"), (8080, "nobody's")] {
         let ready = lend(note.cap(), Rights::WRITE, 2).ok_or("no slot")?;
         match stack.listen(port, 1, ready) {
@@ -90,7 +58,6 @@ fn run() -> Result<(), silica_rt::alloc::string::String> {
         Err(CallError::Error(Error::NotGranted)) => {}
         r => return Err(format!("listening with a capability that carries no port: {r:?}, not not_granted")),
     }
-    // The retired backlog-taking listen is refused as well.
     let ready = lend(note.cap(), Rights::WRITE, 2).ok_or("no slot")?;
     match stack.listen_given(1, ready) {
         Err(CallError::Error(Error::NotGranted)) => {}
@@ -100,7 +67,6 @@ fn run() -> Result<(), silica_rt::alloc::string::String> {
         let wake = lend(note.cap(), Rights::WRITE, 1).ok_or(CallError::Error(Error::NoRoom))?;
         stack.connect(NOBODY, offset, bits, wake).map(|r| r.connection)
     };
-    // The first, once the stack has an address (DHCP may still be asking).
     let clock = silica_rt::clock();
     let until = clock.now() + 20_000_000_000;
     let first = loop {
@@ -112,9 +78,6 @@ fn run() -> Result<(), silica_rt::alloc::string::String> {
             Err(e) => return Err(format!("the first connection: {e:?}")),
         }
     };
-    // Its capability names the one peer port it may reach (`connect=9`):
-    // any other port is refused, whatever the address (before 2026-11-27 a
-    // capability to connect reached every address and port).
     let wake = lend(note.cap(), Rights::WRITE, 1).ok_or("no slot")?;
     match stack.connect(Endpoint { port: 80, ..NOBODY }, 1 << BLOCK_BITS, BLOCK_BITS, wake) {
         Err(CallError::Error(Error::NotGranted)) => {}
@@ -139,7 +102,6 @@ fn run() -> Result<(), silica_rt::alloc::string::String> {
             held.len()
         ));
     }
-    // Room for the blocks below: one connection let go of.
     let last = held.pop().ok_or("none held")?;
     stack.close(last).map_err(|e| format!("close: {e:?}"))?;
     let top = !((1u64 << BLOCK_BITS) - 1);
@@ -155,7 +117,6 @@ fn run() -> Result<(), silica_rt::alloc::string::String> {
             r => return Err(format!("a block {what} ({offset:#x}, 2^{bits} bytes): {r:?}, not bad_memory")),
         }
     }
-    // The stack still answers, and takes a block that is right.
     let again = connect(&mut stack, (held.len() as u64) << BLOCK_BITS, BLOCK_BITS)
         .map_err(|e| format!("after the bad blocks, a good one: {e:?}"))?;
     held.push(again);
