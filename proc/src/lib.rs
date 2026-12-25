@@ -252,6 +252,7 @@ impl From<Error> for SpawnError {
 pub struct Program<'a> {
     pub image: &'a [u8],
     pub mem_bits: u8,
+    pub mem_more: u64,
     pub id: u64,
     pub grants: &'a [Grant],
     pub args: [u64; 8],
@@ -280,6 +281,7 @@ impl<'a> Program<'a> {
         Program {
             image,
             mem_bits: 22,
+            mem_more: 0,
             id,
             grants: &[],
             args: [0; 8],
@@ -302,6 +304,12 @@ impl<'a> Program<'a> {
             more: false,
             contiguous: false,
         }
+    }
+
+    pub fn memory(self, bytes: u64) -> Option<Self> {
+        let bits = bytes.checked_ilog2()?;
+        let least = 1 << bits.saturating_sub(3).max(PIECE_MIN_BITS.into());
+        Some(Program { mem_bits: bits as u8, mem_more: (bytes - (1 << bits)) / least * least, ..self })
     }
 }
 
@@ -518,6 +526,8 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
         || !(12..=23).contains(&prog.stack_bits)
         || !(13..=56).contains(&mem_bits)
         || (prog.more && mem_bits < 14)
+        || prog.mem_more.checked_shr(mem_bits.into()) != Some(0)
+        || !prog.mem_more.is_multiple_of(1 << PIECE_MIN_BITS)
         || prog.options.len() > silica_rt::OPTIONS_MAX
     {
         return Err(SpawnError::Kernel(Error::BadArg));
@@ -533,14 +543,14 @@ pub fn spawn(p: &Parent, prog: &Program) -> Result<Child, SpawnError> {
     }
     let give_back = |slots: &[u64]| slots.iter().for_each(|s| release_slot(*s));
     let blocks = objects_bits(p, prog).and_then(|ob| {
-        if prog.contiguous {
+        if prog.contiguous && prog.mem_more == 0 {
             match mem::alloc(mem_bits) {
                 Ok(root) => return Ok((mem_bits, (root, Vec::new()))),
                 Err(Error::NoMemory) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        Ok((ob, budget(mem_bits, ob)?))
+        Ok((ob, budget(mem_bits, prog.mem_more, ob)?))
     });
     let (objects_bits, (objects, pieces)) = match blocks {
         Ok(blocks) => blocks,
@@ -607,7 +617,11 @@ fn objects_block(need: u8, mem_bits: u8) -> u8 {
     need.max(least).clamp(12, mem_bits.saturating_sub(1).max(12))
 }
 
-fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
+fn sizes(bits: u8, more: u64, objects: u8) -> impl Iterator<Item = u8> {
+    (0..bits).rev().flat_map(move |k| [k >= objects, more & 1 << k != 0].into_iter().filter(|given| *given).map(move |_| k))
+}
+
+fn budget(bits: u8, more: u64, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     fn gather(k: u8, pieces: &mut Vec<(Cap, u8)>) -> bool {
         if pieces.len() == MAX_PIECES {
             return false;
@@ -623,7 +637,7 @@ fn budget(bits: u8, objects: u8) -> Result<(Cap, Vec<(Cap, u8)>), Error> {
     }
     let block = mem::alloc(objects)?;
     let mut pieces = Vec::with_capacity(MAX_PIECES);
-    if (objects..bits).rev().all(|k| gather(k, &mut pieces)) {
+    if sizes(bits, more, objects).all(|k| gather(k, &mut pieces)) {
         return Ok((block, pieces));
     }
     #[allow(unsafe_code)]
@@ -1258,6 +1272,19 @@ mod tests {
     }
 
     #[test]
+    fn a_program_is_given_the_memory_asked_for_to_an_eighth() {
+        for (bytes, given) in [(3 << 30, 3 << 30), ((3 << 30) - 1, 11 << 28), (1 << 22, 1 << 22), ((1 << 17) - 1, 1 << 16)] {
+            let prog = Program::new(&[], 1).memory(bytes).unwrap();
+            assert_eq!((1 << prog.mem_bits) + prog.mem_more, given);
+            let objects = objects_block(12, prog.mem_bits);
+            let pieces: Vec<u8> = sizes(prog.mem_bits, prog.mem_more, objects).collect();
+            assert!(pieces.is_sorted_by(|a, b| a >= b) && pieces.len() < MAX_PIECES, "{pieces:?}");
+            assert_eq!(pieces.iter().map(|k| 1u64 << k).sum::<u64>() + (1 << objects), given);
+        }
+        assert!(Program::new(&[], 1).memory(0).is_none());
+    }
+
+    #[test]
     fn carve_places_an_object_at_the_mark_rounded_to_its_size() {
         assert_eq!(carve(0, 12), 4096);
         assert_eq!(carve(4096, 13), 16384);
@@ -1282,6 +1309,10 @@ mod tests {
             let mut prog = Program::new(&[], 1);
             prog.mem_bits = bits;
             assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "mem_bits={bits}");
+        }
+        for more in [1 << 12, 1 << 22, 1 << 63] {
+            let prog = Program { mem_more: more, ..Program::new(&[], 1) };
+            assert_eq!(spawn(&parent, &prog).unwrap_err(), SpawnError::Kernel(Error::BadArg), "mem_more={more}");
         }
         let mut prog = Program::new(&[], 1);
         prog.mem_bits = 13;
