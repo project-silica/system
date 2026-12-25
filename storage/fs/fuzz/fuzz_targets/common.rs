@@ -170,7 +170,7 @@ pub fn step(fs: &mut Fs<Ram>, input: &mut Input, known: &mut Known, strict: bool
         }
         4 => {
             let Some(size) = input.word() else { return Step::End };
-            fs.truncate(file, u64::from(size) * 3, 3)
+            fs.truncate(file, u64::from(size) * 3, 3).and_then(|()| fs.set_modified(dir, u64::from(size) << 33))
         }
         5 => fs.unlink(dir, name, 4),
         6 => {

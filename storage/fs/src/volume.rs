@@ -1386,6 +1386,16 @@ impl<D: Disk> Fs<D> {
         })
     }
 
+    pub fn set_modified(&mut self, id: u64, modified_ns: u64) -> Result<(), Error> {
+        let mut inode = self.inode(id)?;
+        self.reserve(0, true)?;
+        self.change(|fs| {
+            inode.modified_ns = modified_ns;
+            inode.generation = fs.txg;
+            fs.put_inode(id, &inode)
+        })
+    }
+
     pub fn truncate(&mut self, id: u64, size: u64, now: u64) -> Result<(), Error> {
         let mut inode = self.file(id)?;
         if size > MAX_SIZE {
@@ -1561,6 +1571,9 @@ impl<D: Disk> crate::Volume for Fs<D> {
     }
     fn truncate(&mut self, id: u64, size: u64, now: u64) -> Result<(), Error> {
         Fs::truncate(self, id, size, now)
+    }
+    fn set_modified(&mut self, id: u64, modified_ns: u64) -> Result<(), Error> {
+        Fs::set_modified(self, id, modified_ns)
     }
     fn sync(&mut self) -> Result<(), Error> {
         Fs::sync(self)

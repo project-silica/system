@@ -429,6 +429,13 @@ impl<H: Host> dir::Server<Handle> for Server<H> {
         Ok(dir::WatchReply {})
     }
 
+    #[inline(never)]
+    fn set_modified(&mut self, modified_ns: u64) -> Result<dir::SetModifiedReply, DirError> {
+        let id = self.who.id;
+        self.host.volume()?.set_modified(id, modified_ns).map_err(dir_error)?;
+        Ok(dir::SetModifiedReply {})
+    }
+
     #[cold]
     #[inline(never)]
     fn check(&mut self, data: bool) -> Result<dir::CheckReply, DirError> {
@@ -588,6 +595,13 @@ impl<H: Host> file::Server<Handle> for Server<H> {
     }
 
     #[inline(never)]
+    fn set_modified(&mut self, modified_ns: u64) -> Result<file::SetModifiedReply, FileError> {
+        let id = self.who.id;
+        self.file()?.set_modified(id, modified_ns).map_err(file_error)?;
+        Ok(file::SetModifiedReply {})
+    }
+
+    #[inline(never)]
     fn restrict(&mut self, rights: u32) -> Result<file::RestrictReply<Handle>, FileError> {
         let who = self.who;
         let file = Who { scopes: who.scopes & u64::from(rights) & 0b11, ..who }.mint(self.endpoint).ok_or(FileError::NoRoom)?;
@@ -691,6 +705,9 @@ mod tests {
             Err(FileError::Invalid)
         }
         fn allocate(&mut self, _: u64, _: u64) -> Result<file::AllocateReply, FileError> {
+            Err(FileError::Invalid)
+        }
+        fn set_modified(&mut self, _: u64) -> Result<file::SetModifiedReply, FileError> {
             Err(FileError::Invalid)
         }
     }

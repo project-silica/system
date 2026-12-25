@@ -361,6 +361,14 @@ fn exercise(img: &Path, steps: usize, seed: u64) -> BTreeMap<String, Option<Vec<
     }
     let want = m.want;
     assert_eq!(whole(&mut *v), want);
+    for path in want.keys() {
+        let id = path.split('/').filter(|p| !p.is_empty()).fold(ROOT, |dir, name| v.lookup(dir, name).unwrap().0);
+        let before = v.stat(id).unwrap();
+        v.set_modified(id, 1_234_567_890_000_000_000).unwrap();
+        assert_eq!(v.stat(id).unwrap(), crate::Stat { modified_ns: 1_234_567_890_000_000_000, ..before }, "{path}");
+    }
+    assert_eq!(whole(&mut *v), want);
+    assert!(v.set_modified(ROOT, 1).is_err());
     v.sync().unwrap();
     assert_eq!(whole(&mut *open(img, true).1), want);
     want
