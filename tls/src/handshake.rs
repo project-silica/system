@@ -4,6 +4,7 @@ use crate::record::{
     self, CONTENT_ALERT, CONTENT_APPLICATION_DATA, CONTENT_CHANGE_CIPHER_SPEC, CONTENT_HANDSHAKE, LEGACY_RECORD_VERSION, MAX_CIPHERTEXT,
     MAX_PLAINTEXT, RECORD_HEADER_LEN, RecordCipher, TLS10_RECORD_VERSION,
 };
+use crate::signature::{OFFERED, PublicKey, SIG_ED25519};
 use crate::x509::{TrustAnchors, parse_ipv4};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -15,7 +16,6 @@ pub const TLS_VERSION_1_3: u16 = 0x0304;
 pub const TLS_VERSION_1_2: u16 = 0x0303;
 pub const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub const GROUP_X25519: u16 = 0x001d;
-pub const SIG_ED25519: u16 = 0x0807;
 
 const HS_CLIENT_HELLO: u8 = 1;
 const HS_SERVER_HELLO: u8 = 2;
@@ -200,7 +200,7 @@ enum ClientState {
     ExpectServerHello,
     ExpectEncryptedExtensions { hs: HandshakeSecrets },
     ExpectCertificate { hs: HandshakeSecrets },
-    ExpectCertificateVerify { hs: HandshakeSecrets, server_pub: [u8; ed25519::PUBLIC_KEY] },
+    ExpectCertificateVerify { hs: HandshakeSecrets, server_pub: PublicKey },
     ExpectFinished { hs: HandshakeSecrets },
     Connected,
     Failed,
@@ -412,11 +412,9 @@ impl ClientConn {
                     if msg_type != HS_CERTIFICATE_VERIFY {
                         return Err(Error::UnexpectedMessage);
                     }
-                    let sig = parse_certificate_verify(body)?;
+                    let (scheme, sig) = parse_certificate_verify(body)?;
                     let th_before_cv = self.transcript.clone().finish();
-                    if !ed25519::verify(&server_pub, &[&CERT_VERIFY_PAD, SERVER_CERT_VERIFY_CONTEXT, &th_before_cv], &sig) {
-                        return Err(Error::BadSignature);
-                    }
+                    server_pub.verify_handshake(scheme, &[&CERT_VERIFY_PAD, SERVER_CERT_VERIFY_CONTEXT, &th_before_cv], sig)?;
                     self.transcript.update(&raw_msg);
                     self.state = ClientState::ExpectFinished { hs };
                 }
@@ -738,7 +736,12 @@ fn build_client_hello(config: &ClientConfig, random: &[u8; 32], client_pub: &[u8
         push_ext(&mut exts, EXT_SERVER_NAME, &sni)?;
     }
     push_ext(&mut exts, EXT_SUPPORTED_GROUPS, &[0x00, 0x02, 0x00, 0x1d])?;
-    push_ext(&mut exts, EXT_SIGNATURE_ALGORITHMS, &[0x00, 0x02, 0x08, 0x07])?;
+    let mut offered = Vec::new();
+    push_u16(&mut offered, OFFERED.len() as u16 * 2);
+    for scheme in OFFERED {
+        push_u16(&mut offered, scheme);
+    }
+    push_ext(&mut exts, EXT_SIGNATURE_ALGORITHMS, &offered)?;
     push_ext(&mut exts, EXT_SUPPORTED_VERSIONS, &[0x02, 0x03, 0x04])?;
     {
         let mut ks = Vec::with_capacity(38);
@@ -1086,20 +1089,12 @@ fn build_certificate_verify(sig: &[u8; ed25519::SIGNATURE]) -> Result<Vec<u8>, E
     wrap_handshake(HS_CERTIFICATE_VERIFY, &body)
 }
 
-fn parse_certificate_verify(body: &[u8]) -> Result<[u8; ed25519::SIGNATURE], Error> {
+fn parse_certificate_verify(body: &[u8]) -> Result<(u16, &[u8]), Error> {
     let mut r = WireReader::new(body);
-    let alg = r.read_u16()?;
-    if alg != SIG_ED25519 {
-        return Err(Error::UnsupportedAlgorithm);
-    }
-    let sig_bytes = r.read_vec_u16()?;
+    let scheme = r.read_u16()?;
+    let signature = r.read_vec_u16()?;
     r.finish()?;
-    if sig_bytes.len() != ed25519::SIGNATURE {
-        return Err(Error::BadSignature);
-    }
-    let mut sig = [0u8; ed25519::SIGNATURE];
-    sig.copy_from_slice(sig_bytes);
-    Ok(sig)
+    Ok((scheme, signature))
 }
 
 #[cfg(test)]

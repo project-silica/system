@@ -570,6 +570,7 @@ name = "silica-crypto"
 version = "0.0.0"
 dependencies = [
  "silica-accel",
+ "silica-formats",
 ]
 
 [[package]]

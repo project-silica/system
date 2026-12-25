@@ -9,6 +9,7 @@ use silica_net::tcp::{Error as TcpError, Failure as TcpFailure, Peer, Read, Stre
 use silica_protocols::fs::file;
 use silica_rt::ipc::Channel;
 use silica_rt::mem::Lent;
+use silica_rt::println;
 use silica_rt::slots;
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_tls::{ClientConfig, ClientConn, Error as TlsError, TrustAnchors};
@@ -852,7 +853,18 @@ pub fn load_trust_anchors(ca_cap: Option<Cap>) -> TrustAnchors {
             Some(i) => &bytes[..i],
             None => &bytes,
         };
-        TrustAnchors::from_pem(trimmed).unwrap_or_else(|_| TrustAnchors::new())
+        match TrustAnchors::from_pem(trimmed) {
+            Ok((anchors, loaded)) => {
+                if loaded.skipped > 0 {
+                    println!("wasi: {} of {} root certificates cannot be used", loaded.skipped, loaded.added + loaded.skipped);
+                }
+                anchors
+            }
+            Err(e) => {
+                println!("wasi: no root certificate can be used: {e}");
+                TrustAnchors::new()
+            }
+        }
     } else {
         TrustAnchors::from_der(&bytes).unwrap_or_else(|_| TrustAnchors::new())
     }

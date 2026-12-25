@@ -93,6 +93,7 @@ name = "silica-crypto"
 version = "0.0.0"
 dependencies = [
  "silica-accel",
+ "silica-formats",
 ]
 
 [[package]]
@@ -112,5 +113,6 @@ name = "tls-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "silica-crypto",
  "silica-tls",
 ]

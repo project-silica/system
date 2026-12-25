@@ -4,8 +4,12 @@
 pub mod aead;
 pub mod blake2s;
 pub mod chacha20;
+pub mod ecdsa;
+pub mod hash;
+mod modular;
 pub mod noise;
 pub mod poly1305;
+pub mod rsa;
 pub mod sha256;
 pub mod siphash;
 pub mod x25519;
