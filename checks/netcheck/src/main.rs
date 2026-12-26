@@ -253,6 +253,21 @@ fn check_udp_dns() -> Result<(), &'static str> {
     if UdpSocket::open(GRANT_UDP_LISTEN, 55333).err() != Some(net_udp::Failure::Open(tcp_proto::Error::InUse)) {
         return Err("duplicate open_udp on port 55333 was not refused InUse");
     }
+    for (what, scopes) in [
+        ("to listen on the port it may connect to", scope::TCP_UDP | 53 << 1),
+        ("to listen on any loopback port", scope::TCP_UDP | scope::TCP_LOOPBACK_LISTEN),
+    ] {
+        if delegate(GRANT_UDP_CONN53, scopes).is_ok() {
+            println!("netcheck: udp_dns: a program that may only connect to port 53 lent the right {what}");
+            return Err("a program lent a right to a port that it does not have");
+        }
+    }
+    let lent = delegate(GRANT_UDP_CONN53, scope::TCP_UDP)?;
+    if UdpSocket::open_v2(lent.net.cap(), loopback_v4(53), DEFAULT_RING_BITS).err()
+        != Some(net_udp::Failure::Open(tcp_proto::Error::NotGranted))
+    {
+        return Err("a program lent only UDP was given a port to listen on");
+    }
     println!("TEST udp_dns.port_scope PASS");
 
     let target_local = net_udp::Endpoint { address: local_ip, port: 55333 };
