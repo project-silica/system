@@ -63,7 +63,7 @@ fn table(devices: &mut manager::Client<Channel, Handle>, id: u32) -> Result<(Vec
     }
     disk.add_memory(0, &memory, true).map_err(|_| "its driver takes no memory")?;
     let m = memory.shared();
-    let read = |disk: &mut Disk, mut block: u64, bytes: usize| -> Result<Vec<u8>, &'static str> {
+    let read = |mut block: u64, bytes: usize| -> Result<Vec<u8>, &'static str> {
         if block.checked_add(bytes.div_ceil(bs) as u64).is_none_or(|end| end > disk_blocks) {
             return Err("its GPT read would extend beyond the disk");
         }
@@ -79,24 +79,11 @@ fn table(devices: &mut manager::Client<Channel, Handle>, id: u32) -> Result<(Vec
         }
         Ok(data)
     };
-    let copy = |disk: &mut Disk, at: u64| -> Result<Option<(String, Vec<gpt::Entry>)>, &'static str> {
-        let Some(header) = gpt::header_at(&read(disk, at, bs)?, disk_blocks, at)? else { return Ok(None) };
-        let entries = read(disk, header.entries_at, header.entries_len())?;
-        let parts = gpt::entries(&header, &entries, |i, why| println!("partitions: disk {id:#x}: entry {i} left out: {why}"))?;
-        Ok(Some((gpt::guid(&header.disk), parts)))
-    };
-    let (disk_guid, parts) = match copy(&mut disk, 1) {
-        Ok(Some(p)) => p,
-        primary => match copy(&mut disk, disk_blocks.saturating_sub(1).max(1)) {
-            Ok(Some(p)) => {
-                let why = primary.err().unwrap_or("it has no primary GPT header");
-                println!("partitions: disk {id:#x}: {why}; its backup GPT is used");
-                p
-            }
-            Ok(None) => return primary.map(|_| (Vec::new(), gone)),
-            Err(_) => return primary.map(|_| (Vec::new(), gone)),
-        },
-    };
+    let found = gpt::table(disk_blocks, bs, read, |told| match told {
+        gpt::Told::LeftOut(i, why) => println!("partitions: disk {id:#x}: entry {i} left out: {why}"),
+        gpt::Told::BackupUsed(why) => println!("partitions: disk {id:#x}: {why}; its backup GPT is used"),
+    })?;
+    let Some(gpt::Table { disk: disk_guid, entries: parts }) = found else { return Ok((Vec::new(), gone)) };
     for e in parts.iter().filter(|e| e.index > 0xFF) {
         println!("partitions: disk {id:#x}: entry {} left out: only the first 256 entries are numbered", e.index);
     }

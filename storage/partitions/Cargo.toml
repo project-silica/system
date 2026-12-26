@@ -15,7 +15,6 @@ restart = "always"
 
 [lib]
 path = "src/lib.rs"
-test = false
 bench = false
 
 [[bin]]
