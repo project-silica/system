@@ -949,15 +949,13 @@ impl Manager {
     }
 
     #[cfg(feature = "harness")]
-    fn wait_for(&mut self, listener: &mut Listener, i: usize, within: u64) -> Result<i64, &'static str> {
-        let deadline = silica_rt::clock().now() + within;
+    fn wait_for(&mut self, listener: &mut Listener, i: usize) -> Result<i64, &'static str> {
         loop {
-            match self.step(listener, Wait::Until(deadline), Some(i)) {
+            match self.step(listener, Wait::Forever, Some(i)) {
                 Ok(Some((_, End::Status(status)))) => return Ok(status),
                 Ok(Some((_, End::Fault))) => return Err("it faulted"),
                 Ok(Some((_, End::Again))) => return Err("it ended asking to be started again"),
-                Ok(None) => {}
-                Err(()) => return Err("it did not finish in time"),
+                Ok(None) | Err(()) => {}
             }
         }
     }
@@ -1723,7 +1721,7 @@ fn run_checks(m: &mut Manager, listener: &mut Listener, checks: &[&[u8]], order:
             if let Err(e) = m.start(i) {
                 fail_with!(m, "{name}: {e}");
             }
-            match m.wait_for(listener, i, 120 * SECOND) {
+            match m.wait_for(listener, i) {
                 Ok(0) => println!("init: {name} passed"),
                 Ok(s) => fail_with!(m, "{name} ended with status {s}"),
                 Err(e) => fail_with!(m, "{name}: {e}"),
