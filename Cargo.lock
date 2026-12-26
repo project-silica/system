@@ -43,6 +43,7 @@ name = "blkload"
 version = "0.0.0"
 dependencies = [
  "silica-block",
+ "silica-devtools",
  "silica-protocols",
  "silica-rt",
 ]
@@ -238,6 +239,7 @@ version = "0.0.0"
 dependencies = [
  "silica-block",
  "silica-crypto",
+ "silica-devtools",
  "silica-formats",
  "silica-fs",
  "silica-fs-serve",
@@ -572,6 +574,10 @@ dependencies = [
  "silica-accel",
  "silica-formats",
 ]
+
+[[package]]
+name = "silica-devtools"
+version = "0.0.0"
 
 [[package]]
 name = "silica-driver"

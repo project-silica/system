@@ -14,6 +14,47 @@ memory = 24
 start = "boot"
 restart = "always"
 
+[package.metadata.silica.guest.fs]
+program = "power_cut"
+alone = true
+checks = ["fs"]
+disks.data = "data 64"
+tests = ["fs.sealed_at_rest", "fs.sealed_to_machine", "fs.power_cut"]
+
+[package.metadata.silica.guest.fs.boot.cut]
+machine = ["disk {data}", "vars {dir}/vars.fd"]
+timeout = 120
+until = "fscheck: committed 450"
+tests = [
+    "fs.volume",
+    "fs.files",
+    "fs.frames",
+    "fs.listing",
+    "fs.rename",
+    "fs.names_confined",
+    "fs.scopes",
+    "fs.rename_target_checked",
+    "fs.badge_unforgeable",
+    "fs.frames_confined",
+    "fs.revoked",
+    "fs.removed_is_gone",
+    "fs.watch",
+    "fs.locks",
+    "fs.mapped",
+    "fs.restart_under_load",
+]
+
+[package.metadata.silica.guest.fs.boot.taken]
+machine = ["disk {dir}/taken.disk", "vars {dir}/other-vars.fd"]
+until = "fsd: no volume: the volume on the data partition is sealed to another key; it is left as it is"
+never = ["fsd: new volume on {}", "fsd: volume mounted: {}"]
+
+[package.metadata.silica.guest.fs.boot.second]
+machine = ["disk {data}", "vars {dir}/vars.fd"]
+timeout = 180
+tests = ["fs.volume", "fs.kept_across_boots", "fs.full_volume"]
+lines = ["fscheck: found {records} records", "FSCHECK OK"]
+
 [lib]
 path = "src/lib.rs"
 bench = false
@@ -33,6 +74,9 @@ silica-fs = { workspace = true }
 silica-fs-serve = { workspace = true }
 silica-protocols = { workspace = true }
 silica-idl-rt = { workspace = true }
+
+[dev-dependencies]
+silica-devtools = { workspace = true }
 
 [lints]
 workspace = true

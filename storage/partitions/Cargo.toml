@@ -13,6 +13,83 @@ memory = 22
 start = "boot"
 restart = "always"
 
+[package.metadata.silica.guest.partitions]
+checks = ["partitions"]
+tests = [
+    "partitions.listed_whole",
+    "partitions.size",
+    "partitions.offset",
+    "partitions.confined",
+    "partitions.write",
+    "partitions.scopes",
+    "partitions.opens_bounded",
+    "partitions.narrowing_bounded",
+    "partitions.flush_bounded",
+    "partitions.holders_apart",
+    "partitions.windows_kept",
+    "partitions.connections_bounded",
+    "partitions.reclaimed_with_inner",
+    "partitions.device_list",
+]
+
+[package.metadata.silica.guest.partitions.each.partitions]
+lines = ["partcheck: 1 partitions listed, in 1 parts"]
+
+[package.metadata.silica.guest.partitions.each.partitions_full_table]
+words = ["partcheck.partitions=129"]
+disks.many = "partitions 128"
+machine = ["disk {many}"]
+lines = [
+    "partitions: disk {disk}: 128 partitions",
+    "partcheck: 129 partitions listed, in {#>=2} parts",
+]
+
+[package.metadata.silica.guest.partitions.each.partitions_peers]
+also_for = ["virtio-console"]
+words = ["partcheck.hold=1"]
+timeout = 90
+machine = ["console-port"]
+port_type = [
+    ["partcheck: holding {#} partitions and {#} windows", 'trace\rrestart-driver 00:01.0\r'],
+    ["partcheck: heard its partition's driver end", 'shutdown\r'],
+]
+order = [
+    "partcheck: holding {#} partitions and {#} windows",
+    "devmgr: restarting virtio-blk for 00:01.0, as asked",
+    "partcheck: heard its partition's driver end",
+]
+lines = [
+    "port:   partition {at} (EFI System) opened through the block server in {#} ns",
+    "port:            accepted by the device   {#} ns",
+]
+ends = "shut down"
+
+[package.metadata.silica.guest.partitions_delegator]
+checks = ["partitions"]
+words = ["partitions.hostile_delegate=1", "partcheck.direct=1"]
+tests = ["partitions.direct"]
+lines = ["partitions: a hostile delegator holds {#} connections and {#} frames for clients it made up"]
+
+[package.metadata.silica.guest.partitions_backup_gpt]
+also_for = ["virtio-input"]
+disks.hot = "partitions 4, 4 zeros at 528"
+machine = ["hotplug {hot}", "device virtio-keyboard-pci,disable-legacy=on,iommu_platform=on"]
+on = [
+    [
+        "devmgr: 00:02.0 takes devices while the system runs",
+        "device_add virtio-blk-pci,id=hotdisk,bus=hp0,drive=hot,disable-legacy=on,iommu_platform=on",
+    ],
+]
+type = [["devmgr: 01:00.0 1af4:1042 class 01.00.00 arrived: virtio-blk", 'trace\n']]
+until = "partitions: disk 0x100: 4 partitions"
+lines = ["partitions: disk 0x100: its GPT header's checksum is wrong; its backup GPT is used"]
+
+[package.metadata.silica.guest.partitions_small_transfer]
+also_for = ["nvme"]
+machine = ["nvme {image}", "nvme-props mdts=1,addr=0x4"]
+until = "partitions: disk 0x20: 1 partitions"
+lines = ["nvme: {} blocks of 512 bytes, {} max 16 blocks per request"]
+
 [lib]
 path = "src/lib.rs"
 bench = false

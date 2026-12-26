@@ -11,6 +11,32 @@ needs = ["silica.device.Manager:block+control"]
 memory = 23
 start = "check:load"
 
+[package.metadata.silica.guest.recovery]
+program = "recovery"
+alone = true
+disks.scratch = "empty 16, in memory"
+tests = ["recovery.no_write_lost"]
+
+[package.metadata.silica.guest.recovery.boot.load]
+checks = ["load"]
+timeout = 120
+lines = [
+    "blkload: a driver's end after an unflushed write is reported by the next flush",
+    "blkload: {#} writes sent again after lost flushes; every block reads back its last round",
+    "BLKLOAD OK",
+]
+
+[package.metadata.silica.guest.recovery.each.recovery.boot.load]
+machine = ["disk {scratch}"]
+lines = [{ line = "devmgr: restarting virtio-blk for 00:02.0, as asked", times = 12 }]
+
+[package.metadata.silica.guest.recovery.each.recovery_nvme]
+also_for = ["nvme"]
+
+[package.metadata.silica.guest.recovery.each.recovery_nvme.boot.load]
+machine = ["nvme-disk {scratch}"]
+lines = [{ line = "devmgr: restarting nvme for 00:02.0, as asked", times = 12 }]
+
 [[bin]]
 name = "blkload"
 path = "src/main.rs"
@@ -21,6 +47,9 @@ bench = false
 silica-rt = { workspace = true }
 silica-block = { workspace = true }
 silica-protocols = { workspace = true }
+
+[dev-dependencies]
+silica-devtools = { workspace = true }
 
 [lints]
 workspace = true
