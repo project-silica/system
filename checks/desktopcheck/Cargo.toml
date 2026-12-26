@@ -1,6 +1,6 @@
 [package]
 name = "desktopcheck"
-description = "In-OS QEMU verification binary exercising the full Silica OS M6 desktop stack (sessiond, compositor, audiod, desktop apps, theme capture, A11y tree, O(1) revocation, zero idle wakeups, and live compositor restart recovery)."
+description = "In-OS QEMU verification binary exercising the full Silica OS desktop stack (sessiond, compositor, audiod, desktop apps, theme capture, A11y tree, O(1) revocation, zero idle wakeups, and live compositor restart recovery)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

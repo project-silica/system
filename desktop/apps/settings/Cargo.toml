@@ -1,6 +1,6 @@
 [package]
 name = "settings"
-description = "Silica OS M6 capability-scoped desktop Settings application."
+description = "Silica OS capability-scoped desktop Settings application."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
