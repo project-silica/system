@@ -805,6 +805,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "silica-workbench"
+version = "0.0.0"
+
+[[package]]
 name = "slots"
 version = "0.0.0"
 dependencies = [
@@ -1108,6 +1112,15 @@ name = "watchdog-esb"
 version = "0.0.0"
 dependencies = [
  "silica-driver",
+ "silica-idl-rt",
+ "silica-protocols",
+ "silica-rt",
+]
+
+[[package]]
+name = "workbenchcheck"
+version = "0.0.0"
+dependencies = [
  "silica-idl-rt",
  "silica-protocols",
  "silica-rt",

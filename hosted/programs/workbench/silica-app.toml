@@ -1,0 +1,11 @@
+[app]
+id = "silica-sdk"
+name = "Workbench"
+version = "0.1.0"
+bin = "bin/workbench"
+description = "Rust, Cargo, C and C++ for this machine, on this machine"
+categories = ["Developer"]
+single_instance = false
+default_size = [900, 600]
+memory_bits = 32
+caps = ["ui", "bundle:ro", "certs:ro", "dir:projects:rw", "downloads:rw", "net:dns", "net:tcp", "net:udp", "net:loopback-listen"]
