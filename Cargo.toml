@@ -102,7 +102,7 @@ members = [
     "desktop/apps/text",
     "desktop/apps/settings",
 ]
-default-members = ["rt", "shm", "native", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/partitions", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/uvc", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/golden", "png", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/shell", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/text", "desktop/apps/settings"]
+default-members = ["rt", "shm", "native", "proc", "init/manifest", "queue", "protocols", "audio", "input", "storage/block", "storage/partitions", "slots", "storage/interop", "net", "inet", "crypto", "tls", "sdk", "remote/proto", "wasm", "wasi", "drivers/framework", "drivers/ahci", "drivers/nvme", "drivers/e1000e", "drivers/virtio-input", "drivers/xhci", "drivers/uvc", "drivers/i225", "drivers/hda", "drivers/virtio-gpu", "drivers/virtio-sound", "console/grid", "storage/fs", "desktop/ui", "desktop/golden", "png", "desktop/audiod", "desktop/compositor", "desktop/sessiond", "desktop/shell", "desktop/apps/terminal", "desktop/apps/files", "desktop/apps/text", "desktop/apps/settings"]
 
 [workspace.package]
 version = "0.0.0"

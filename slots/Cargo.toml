@@ -15,6 +15,10 @@ restart = "always"
 up = true
 files = ["boot.slot", "boot.keys"]
 
+[lib]
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "slots"
 path = "src/main.rs"
@@ -28,6 +32,9 @@ silica-protocols = { workspace = true }
 silica-block = { workspace = true }
 silica-crypto = { workspace = true }
 silica-formats = { workspace = true }
+
+[dev-dependencies]
+silica-formats = { workspace = true, features = ["sign"] }
 
 [features]
 harness = []
