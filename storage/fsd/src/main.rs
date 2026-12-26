@@ -3,8 +3,8 @@
 
 extern crate alloc;
 
+mod drive;
 mod keeper;
-mod store;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -12,6 +12,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use drive::Real;
+use fsd::store;
 use keeper::Remote;
 use silica_block::client::Disk;
 use silica_block::partitions;
@@ -26,9 +28,10 @@ use silica_rt::ipc::{Channel, Events, Handle, free_slot, release_slot, serve_eve
 use silica_rt::mem::{Lent, Object};
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
-use store::Store;
 
 silica_rt::main!(main);
+
+type Store = store::Store<Real>;
 
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
 const PARTITIONS: Cap = Cap(slots::FIRST_GRANT + 1);
@@ -158,7 +161,7 @@ fn data_partition(booted: Option<Booted>) -> Result<u32, &'static str> {
 fn volume(recovery: Option<&[u8; 32]>, booted: Option<Booted>) -> Result<Fs<Store>, &'static str> {
     let id = data_partition(booted)?;
     let disk = Disk::open_partition(PARTITIONS, id).map_err(|_| "the data partition cannot be opened")?;
-    let mut store = Store::new(disk)?;
+    let mut store = Store::new(Real::new(disk)?)?;
     let sixteenth = (silica_rt::mem::available() / 2 / silica_fs::BLOCK as u64 / 16) as usize;
     if sixteenth < 32 {
         return Err("the service has too little memory for a volume");
