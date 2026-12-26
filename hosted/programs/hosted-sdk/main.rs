@@ -8,6 +8,8 @@ use std::time::Instant;
 mod arch;
 use arch::{KERNEL_TARGET, MARCH, TARGET};
 
+const GIB: u64 = 1 << 30;
+
 static FAILED: AtomicBool = AtomicBool::new(false);
 
 fn test(name: &str, ok: bool) {
@@ -180,12 +182,12 @@ fn rust() {
 }
 
 fn cargo(dir: &str, access: DirAccess, args: &[&str]) -> (bool, String) {
-    cargo_with("/sdk/bin/cargo", 31, dir, dir, access, args, &[])
+    cargo_with("/sdk/bin/cargo", 2 * GIB, dir, dir, access, args, &[])
 }
 
 fn cargo_with(
     program: &str,
-    bits: u8,
+    memory: u64,
     given: &str,
     dir: &str,
     access: DirAccess,
@@ -196,17 +198,17 @@ fn cargo_with(
     let start = Instant::now();
     let image = Image::open(program).unwrap();
     let mut child = Command::new(program)
-        .image(&image, 1 << bits)
+        .image(&image, memory)
         .args(args)
         .env_clear()
         .env("PATH", "/sdk/bin")
-        .env("CARGO_HOME", "/work/home")
-        .env("HOME", "/work/home")
+        .env("CARGO_HOME", "/work/cargo-home")
+        .env("HOME", "/work/cargo-home")
         .env("CARGO_TARGET_DIR", "/work/target")
         .envs(env.iter().map(|(name, value)| (name, value)))
         .grant_dir("sdk", "/sdk", DirAccess::Run)
         .grant_dir(&given[1..], given, access)
-        .grant_dir("work/home", "/work/home", DirAccess::ReadWrite)
+        .grant_dir("work/cargo-home", "/work/cargo-home", DirAccess::ReadWrite)
         .grant_dir("work/target", "/work/target", DirAccess::ReadWrite)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -256,9 +258,18 @@ fn cargo_itself() {
     let tree = "/cargo/cargo";
     test(
         "cargo_unpacks",
-        cargo_with("/sdk/bin/cargo", 31, "/cargo", tree, DirAccess::Read, &["fetch", "--locked", "--offline", "--target", TARGET], &[]).0,
+        cargo_with(
+            "/sdk/bin/cargo",
+            2 * GIB,
+            "/cargo",
+            tree,
+            DirAccess::Read,
+            &["fetch", "--locked", "--offline", "--target", TARGET],
+            &[],
+        )
+        .0,
     );
-    let mut unpacked = fs::read_dir("/work/home/registry/src").into_iter().flatten().flatten();
+    let mut unpacked = fs::read_dir("/work/cargo-home/registry/src").into_iter().flatten().flatten();
     let unpacked = unpacked.next().map(|dir| dir.path().display().to_string()).unwrap_or_default();
     let maps = [("/work/target", "/built"), ("/cargo", "/source"), (&unpacked, "/crates")];
     let maps = maps.map(|(from, to)| format!("-prefix-map={from}={to}"));
@@ -271,14 +282,14 @@ fn cargo_itself() {
     let strip = "profile.release.strip='symbols'";
     let build = ["build", "--release", "--locked", "--offline", "--target", TARGET, "--bin", "cargo", "--config", &rust, "--config", strip];
     let made = format!("/work/target/{TARGET}/release/cargo");
-    test("cargo_itself", cargo_with("/sdk/bin/cargo", 32, "/cargo", tree, DirAccess::Read, &build, &env).0);
+    test("cargo_itself", cargo_with("/sdk/bin/cargo", 6 * GIB, "/cargo", tree, DirAccess::Read, &build, &env).0);
     test("cargo_is_the_hosts", is_the_hosts("cargo", &made));
     let new = ["new", "--vcs", "none", "made-by-it"];
     let made_by_it = fs::exists(&made).unwrap()
-        && cargo_with(&made, 31, "/work/out", "/work/out", DirAccess::ReadWrite, &new, &[]).0
+        && cargo_with(&made, 2 * GIB, "/work/out", "/work/out", DirAccess::ReadWrite, &new, &[]).0
         && cargo_with(
             &made,
-            31,
+            2 * GIB,
             "/work/out/made-by-it",
             "/work/out/made-by-it",
             DirAccess::ReadWrite,
@@ -291,7 +302,7 @@ fn cargo_itself() {
 }
 
 fn main() -> ExitCode {
-    for dir in ["out", "home", "target"] {
+    for dir in ["out", "cargo-home", "target"] {
         fs::create_dir_all(format!("/work/{dir}")).unwrap();
     }
     c();
