@@ -83,6 +83,9 @@ impl Inbox {
             none => none.insert(Scratch::take(&Path::new(HOME).join(".cache/workbench"))?),
         };
         let tmp = scratch.fresh()?;
+        if !memory::has_room_to_open(silica_native::memory_available(), fs::metadata(program)?.len()) {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
         let image = Image::open(program)?;
         let start = Instant::now();
         let mut child = spawn(&image, args, env, &given, tmp.path(), self.own)?;
