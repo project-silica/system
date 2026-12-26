@@ -3,16 +3,16 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use silica_crypto::blake2s::Blake2s;
+use core::fmt::Arguments;
+use pkgstore::{Fault, Found, Keys, MOVE, OWN, OWN_FILE, Place, Volume, dir_id, system_bundles};
 use silica_formats::pkgsig;
 use silica_fs_serve::windows::{self, Windows};
-use silica_idl_rt::{Array, CallError, Caller, CapList, Header, Status, encode_error_reply, status_reply};
-use silica_pkg::pack::{PackReader, Span, parse_pack};
-use silica_pkg::{DIGEST, Dir as Node, Manifest, Node as Held};
+use silica_idl_rt::{Array, CallError, Caller, CapList, EncodeError, Header, Status, encode_error_reply, status_reply};
+use silica_pkg::Dir as Node;
+use silica_pkg::pack::{PackReader, Span};
 use silica_protocols::fs::directory::{self as dir, Error as DirError};
 use silica_protocols::fs::file::{self, Error as FileError};
 use silica_protocols::pkg::store::{self, Error};
@@ -34,32 +34,14 @@ type DirClient = dir::Client<Channel, Handle>;
 type FileClient = file::Client<Channel, Handle>;
 
 const BITS: u8 = 20;
-const MOVE: usize = 1 << BITS;
-const KEPT_BYTES: usize = 2 << 20;
-const KEPT: usize = 64;
+const _: () = assert!(MOVE == 1 << BITS);
+const PIECE: usize = 1 << 16;
 const READ: u32 = scope::FS_READ as u32;
 const ALL: u32 = 0x0f;
 
-const OWN: u64 = 1 << 63;
-const TAG_SHIFT: u32 = 24;
-const FIRST_SHIFT: u32 = 10;
-const _: () = assert!(silica_pkg::FILES <= 1 << (TAG_SHIFT - FIRST_SHIFT) && silica_pkg::DEPTH < 1 << FIRST_SHIFT);
+struct Pack(Lent);
 
-fn tag(id: &[u8; DIGEST]) -> u64 {
-    u64::from_le_bytes(*id.first_chunk().expect("a digest is longer")) & ((1 << (63 - TAG_SHIFT)) - 1)
-}
-
-const OWN_FILE: u64 = 1 << 62;
-
-struct SystemBundle {
-    id: [u8; DIGEST],
-    manifest: Manifest<Vec<u8>>,
-    files: Vec<Span>,
-}
-
-struct LentReader<'a>(&'a Lent);
-
-impl PackReader for LentReader<'_> {
+impl PackReader for Pack {
     fn len(&self) -> usize {
         self.0.region().len()
     }
@@ -74,106 +56,22 @@ impl PackReader for LentReader<'_> {
     }
 }
 
-fn hex(d: &[u8; DIGEST]) -> String {
-    let mut s = String::with_capacity(2 * DIGEST);
-    for b in d {
-        for n in [b >> 4, b & 15] {
-            s.push(char::from(b"0123456789abcdef"[usize::from(n)]));
-        }
-    }
-    s
-}
-
-fn unhex(s: &str) -> Option<[u8; DIGEST]> {
-    let b = s.as_bytes();
-    if b.len() != 2 * DIGEST {
-        return None;
-    }
-    let mut d = [0u8; DIGEST];
-    for (i, pair) in b.as_chunks::<2>().0.iter().enumerate() {
-        let n = |c: u8| match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            _ => None,
-        };
-        d[i] = n(pair[0])? << 4 | n(pair[1])?;
-    }
-    Some(d)
-}
-
-fn vol<E>(e: CallError<E>) -> Error
-where
-    E: Into<VolError>,
-{
+fn of_dir(e: CallError<DirError>) -> Fault {
     match e {
-        CallError::Error(e) => match e.into() {
-            VolError::NoSpace => Error::NoSpace,
-            VolError::Other => Error::Io,
-        },
-        _ => Error::Io,
+        CallError::Error(DirError::NotFound) => Fault::NotFound,
+        CallError::Error(DirError::NoSpace) => Fault::NoSpace,
+        _ => Fault::Io,
     }
 }
 
-enum VolError {
-    NoSpace,
-    Other,
+fn of_file(e: CallError<FileError>) -> Fault {
+    if matches!(e, CallError::Error(FileError::NoSpace)) { Fault::NoSpace } else { Fault::Io }
 }
 
-impl From<DirError> for VolError {
-    fn from(e: DirError) -> VolError {
-        if e == DirError::NoSpace { VolError::NoSpace } else { VolError::Other }
-    }
-}
-
-impl From<file::Error> for VolError {
-    fn from(e: file::Error) -> VolError {
-        if e == file::Error::NoSpace { VolError::NoSpace } else { VolError::Other }
-    }
-}
-
-struct Bundle {
-    id: [u8; DIGEST],
-    name: String,
-    files: u32,
-    bytes: u64,
-    manifest: usize,
-}
-
-impl Bundle {
-    fn of(id: [u8; DIGEST], m: &Manifest<Vec<u8>>) -> Bundle {
-        Bundle { id, name: String::from(m.name()), files: m.len() as u32, bytes: m.bytes(), manifest: m.as_bytes().len() }
-    }
-}
-
-struct View {
-    id: [u8; DIGEST],
-    used: u64,
-    manifest: Option<Manifest<Vec<u8>>>,
-}
-
-struct Import {
-    manifest: Manifest<Vec<u8>>,
-    file: Option<(u32, FileClient, u64, Blake2s)>,
-}
-
-struct Store {
+struct Disk {
     root: DirClient,
     dirs: Option<(DirClient, DirClient)>,
-    bundles: Option<Vec<Bundle>>,
-    syspkgs_frame: Option<Lent>,
-    system_bundles: Vec<SystemBundle>,
-    keys: Vec<[u8; pkgsig::KEYS]>,
     memory: Memory,
-    alive_note: Object,
-    windows: Windows<SharedMemory>,
-    views: Vec<View>,
-    used: u64,
-    import: Option<Import>,
-    at: Option<(usize, Node)>,
-    at_file: Option<(usize, usize)>,
-    caller: u64,
-    watchers: Vec<(u64, Handle)>,
-    buf: Vec<u8>,
 }
 
 fn lend(cap: Cap, rights: Rights) -> Option<Handle> {
@@ -185,59 +83,37 @@ fn lend(cap: Cap, rights: Rights) -> Option<Handle> {
     Some(Handle::new(Cap(slot)))
 }
 
-impl Store {
-    fn dirs(&mut self) -> Result<&mut (DirClient, DirClient), Error> {
+impl Disk {
+    fn dir(&mut self, place: Place) -> Result<&mut DirClient, Fault> {
         if self.dirs.is_none() {
-            let sub = |d: &mut DirClient, name: &str| -> Result<DirClient, Error> {
+            let sub = |d: &mut DirClient, name: &str| -> Result<DirClient, Fault> {
                 let h = match d.open_dir(name, ALL) {
                     Ok(r) => r.dir,
-                    Err(CallError::Error(DirError::NotFound)) => d.create_dir(name).map_err(vol)?.dir,
-                    Err(e) => return Err(vol(e)),
+                    Err(CallError::Error(DirError::NotFound)) => d.create_dir(name).map_err(of_dir)?.dir,
+                    Err(e) => return Err(of_dir(e)),
                 };
                 Ok(DirClient::from(Channel::owned(h)))
             };
             let mut pkg = sub(&mut self.root, "pkg")?;
             self.dirs = Some((sub(&mut pkg, "bundles")?, sub(&mut pkg, "blobs")?));
         }
-        self.dirs.as_mut().ok_or(Error::Io)
+        let (bundles, blobs) = self.dirs.as_mut().ok_or(Fault::Io)?;
+        Ok(if place == Place::Bundles { bundles } else { blobs })
     }
 
-    fn read(&mut self, bundles: bool, name: &str, most: usize) -> Result<Vec<u8>, Error> {
-        let frame = self.memory.frame();
-        self.dirs()?;
-        let (b, l) = self.dirs.as_mut().ok_or(Error::Io)?;
-        let d = if bundles { b } else { l };
-        let mut f = match d.open_file(name, READ) {
-            Ok(r) => FileClient::from(Channel::owned(r.file)),
-            Err(CallError::Error(DirError::NotFound)) => return Err(Error::NotFound),
-            Err(e) => return Err(vol(e)),
-        };
-        let size = f.stat().map_err(vol)?.stat.size as usize;
-        if size > most {
-            return Err(Error::Corrupt);
-        }
-        let mut all = vec![0u8; size];
-        let mut done = 0;
-        while done < size {
-            let n = MOVE.min(size - done);
-            let lent = lend(frame, Rights(Rights::READ.0 | Rights::WRITE.0)).ok_or(Error::Io)?;
-            let got = f.read_frame(done as u64, lent, 0, n as u32).map_err(vol)?.read as usize;
-            if got == 0 || got > n {
-                return Err(Error::Io);
-            }
-            self.memory.shared().read_bytes(0, &mut all[done..done + got]);
-            done += got;
-        }
-        Ok(all)
+    fn file(&mut self, place: Place, name: &str) -> Result<Handle, Fault> {
+        Ok(self.dir(place)?.open_file(name, READ).map_err(of_dir)?.file)
     }
+}
 
-    fn names(&mut self, bundles: bool) -> Result<Vec<String>, Error> {
-        self.dirs()?;
-        let (b, l) = self.dirs.as_mut().ok_or(Error::Io)?;
-        let d = if bundles { b } else { l };
+impl Volume for Disk {
+    type File = FileClient;
+
+    fn names(&mut self, place: Place) -> Result<Vec<String>, Fault> {
+        let d = self.dir(place)?;
         let (mut all, mut cursor) = (Vec::new(), 0);
         loop {
-            let page = d.entries(cursor).map_err(vol)?;
+            let page = d.entries(cursor).map_err(of_dir)?;
             all.extend(page.entries.iter().map(|e| String::from(e.name)));
             if page.next == 0 {
                 return Ok(all);
@@ -246,306 +122,157 @@ impl Store {
         }
     }
 
-    fn manifest(&mut self, id: &[u8; DIGEST]) -> Result<Manifest<Vec<u8>>, Error> {
-        if let Some(sb) = self.system_bundles.iter().find(|b| b.id == *id) {
-            return Ok(sb.manifest.clone());
+    fn open(&mut self, place: Place, name: &str) -> Result<FileClient, Fault> {
+        Ok(FileClient::from(Channel::owned(self.file(place, name)?)))
+    }
+
+    fn size(&mut self, file: &mut FileClient) -> Result<u64, Fault> {
+        Ok(file.stat().map_err(of_file)?.stat.size)
+    }
+
+    fn read(&mut self, file: &mut FileClient, at: u64, len: usize, each: &mut dyn FnMut(&[u8])) -> Result<usize, Fault> {
+        let len = len.min(MOVE);
+        let lent = lend(self.memory.frame(), Rights(Rights::READ.0 | Rights::WRITE.0)).ok_or(Fault::Io)?;
+        let got = file.read_frame(at, lent, 0, len as u32).map_err(of_file)?.read as usize;
+        if got > len {
+            return Err(Fault::Io);
         }
-        let bytes = self.read(true, &hex(id), silica_pkg::MAX)?;
-        let m = Manifest::parse(bytes).map_err(|_| Error::Corrupt)?;
-        if m.id() != *id { Err(Error::Corrupt) } else { Ok(m) }
-    }
-
-    fn system_index(&self, id: &[u8; DIGEST]) -> Option<usize> {
-        self.system_bundles.iter().position(|b| b.id == *id)
-    }
-
-    fn bundles(&mut self) -> Result<&mut Vec<Bundle>, Error> {
-        if self.bundles.is_none() {
-            let mut all = Vec::new();
-            for name in self.names(true)? {
-                let Some(id) = unhex(&name) else { continue };
-                match self.manifest(&id) {
-                    Ok(m) => all.push(Bundle::of(id, &m)),
-                    Err(e) => println!("pkgstore: bundle {name} is left out: its manifest cannot be read ({e:?})"),
-                }
-            }
-            println!("pkgstore: {} bundles", all.len());
-            self.bundles = Some(all);
+        let mut piece = vec![0u8; PIECE.min(got)];
+        for from in (0..got).step_by(PIECE) {
+            let some = &mut piece[..PIECE.min(got - from)];
+            self.memory.shared().read_bytes(from, some);
+            each(some);
         }
-        self.bundles.as_mut().ok_or(Error::Io)
+        Ok(got)
     }
 
-    fn known(&mut self, id: &[u8]) -> Result<[u8; DIGEST], Error> {
-        let id: [u8; DIGEST] = id.try_into().map_err(|_| Error::NotFound)?;
-        if self.system_index(&id).is_some() {
-            return Ok(id);
-        }
-        if self.bundles().is_ok_and(|all| all.iter().any(|b| b.id == id)) { Ok(id) } else { Err(Error::NotFound) }
+    fn create(&mut self, place: Place, name: &str) -> Result<FileClient, Fault> {
+        Ok(FileClient::from(Channel::owned(self.dir(place)?.create_file(name).map_err(of_dir)?.file)))
     }
 
-    fn view(&mut self, id: &[u8; DIGEST]) -> Result<usize, Error> {
-        self.used += 1;
-        if let Some(i) = self.views.iter().position(|v| v.id == *id && v.manifest.is_some()) {
-            self.views[i].used = self.used;
-            return Ok(i);
-        }
-        let needs = match self.system_index(id) {
-            Some(i) => self.system_bundles[i].manifest.as_bytes().len(),
-            None => self.bundles()?.iter().find(|b| b.id == *id).ok_or(Error::NotFound)?.manifest,
-        };
-        let size = |v: &View| v.manifest.as_ref().map_or(0, |m| m.as_bytes().len());
-        loop {
-            let kept: usize = self.views.iter().map(size).sum();
-            let full = self.views.len() >= KEPT && self.views.iter().all(|v| v.manifest.is_some());
-            if kept + needs <= KEPT_BYTES && !full {
-                break;
-            }
-            let Some(oldest) = self.views.iter_mut().filter(|v| v.manifest.is_some()).min_by_key(|v| v.used) else { break };
-            oldest.manifest = None;
-        }
-        let m = self.manifest(id)?;
-        let i = match self.views.iter().position(|v| v.manifest.is_none()) {
-            Some(i) => i,
-            None => {
-                self.views.push(View { id: *id, used: 0, manifest: None });
-                self.views.len() - 1
-            }
-        };
-        let v = &mut self.views[i];
-        (v.id, v.used, v.manifest) = (*id, self.used, Some(m));
-        Ok(i)
-    }
-
-    fn mint(&self, i: usize, node: Node) -> Handle {
-        let badge = OWN | tag(&self.views[i].id) << TAG_SHIFT | u64::from(node.first) << FIRST_SHIFT | u64::from(node.depth);
-        Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge)
-    }
-
-    fn named(&mut self, badge: u64) -> Option<(usize, Node)> {
-        let field = |from: u32, to: u32| badge >> from & ((1 << (to - from)) - 1);
-        let node = Node { first: field(FIRST_SHIFT, TAG_SHIFT) as u32, depth: field(0, FIRST_SHIFT) as u16 };
-        let of = field(TAG_SHIFT, 63);
-        let id = match self.system_bundles.iter().find(|b| tag(&b.id) == of) {
-            Some(b) => b.id,
-            None => {
-                let mut ids = self.bundles().ok()?.iter().map(|b| b.id).filter(|id| tag(id) == of);
-                let (Some(id), None) = (ids.next(), ids.next()) else { return None };
-                id
-            }
-        };
-        let i = self.view(&id).ok()?;
-        self.views[i].manifest.as_ref()?.has(node).then_some((i, node))
-    }
-
-    fn blob_exists(&mut self, digest: &[u8; DIGEST]) -> Result<bool, Error> {
-        match self.dirs()?.1.open_file(&hex(digest), READ) {
-            Ok(_) => Ok(true),
-            Err(CallError::Error(DirError::NotFound)) => Ok(false),
-            Err(e) => Err(vol(e)),
-        }
-    }
-
-    fn write_new(&mut self, bundles: bool, name: &str) -> Result<(), Error> {
-        let frame = self.memory.frame();
-        let data = core::mem::take(&mut self.buf);
-        self.dirs()?;
-        let (b, l) = self.dirs.as_mut().ok_or(Error::Io)?;
-        let d = if bundles { b } else { l };
-        let _ = d.unlink("new");
-        let mut f = FileClient::from(Channel::owned(d.create_file("new").map_err(vol)?.file));
+    fn write(&mut self, file: &mut FileClient, at: u64, bytes: &[u8]) -> Result<(), Fault> {
         let mut done = 0;
-        while done < data.len() {
-            let n = MOVE.min(data.len() - done);
-            self.memory.shared().write_bytes(0, &data[done..done + n]);
-            let lent = lend(frame, Rights::READ).ok_or(Error::Io)?;
-            let w = f.write_frame(done as u64, lent, 0, n as u32).map_err(vol)?.written as usize;
-            if w == 0 {
-                return Err(Error::Io);
+        for some in bytes.chunks(MOVE) {
+            self.memory.shared().write_bytes(0, some);
+            let end = done + some.len();
+            let mut from = 0;
+            while done < end {
+                let lent = lend(self.memory.frame(), Rights::READ).ok_or(Fault::Io)?;
+                let w = file.write_frame(at + done as u64, lent, from as u32, (end - done) as u32).map_err(of_file)?.written as usize;
+                if w == 0 || w > end - done {
+                    return Err(Fault::Io);
+                }
+                (done, from) = (done + w, from + w);
             }
-            done += w;
         }
-        d.rename("new", name).map_err(vol)?;
-        d.sync().map_err(vol)?;
         Ok(())
     }
 
-    fn mint_sys_file(&self, sys_idx: usize, file_idx: usize) -> Option<Handle> {
-        if sys_idx > 0xFFFF || file_idx > 0xFFFF_FFFF {
-            return None;
-        }
-        let badge = OWN_FILE | (sys_idx as u64) << 32 | (file_idx as u64);
-        Some(Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge))
+    fn unlink(&mut self, place: Place, name: &str) -> Result<(), Fault> {
+        self.dir(place)?.unlink(name).map_err(of_dir).map(|_| ())
     }
 
-    fn named_sys_file(&self, badge: u64) -> Option<(usize, usize)> {
-        let sys_idx = ((badge >> 32) & 0xFFFF) as usize;
-        let file_idx = (badge & 0xFFFF_FFFF) as usize;
-        let sb = self.system_bundles.get(sys_idx)?;
-        (file_idx < sb.files.len()).then_some((sys_idx, file_idx))
+    fn rename(&mut self, place: Place, from: &str, to: &str) -> Result<(), Fault> {
+        self.dir(place)?.rename(from, to).map_err(of_dir).map(|_| ())
     }
 
-    fn answer_list(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
-        let fail = |reply: &mut [u8], reply_caps: &mut CapList<Handle>, status| {
-            status_reply(reply, reply_caps, store::ListRequest::ORDINAL, store::VERSION, status)
-        };
-        let Ok(req) = store::ListRequest::decode_message(request, caps) else { return fail(reply, reply_caps, Status::MalformedRequest) };
-        let vol_err = if self.system_bundles.is_empty() {
-            self.bundles().err()
-        } else {
-            let _ = self.bundles();
-            None
-        };
-        let encoded = if let Some(e) = vol_err {
-            encode_error_reply(reply, reply_caps, store::ListRequest::ORDINAL, store::VERSION, &e)
-        } else {
-            let mut combined: Vec<store::Bundle<'_>> =
-                Vec::with_capacity(self.system_bundles.len() + self.bundles.as_ref().map_or(0, Vec::len));
-            for sb in &self.system_bundles {
-                combined.push(store::Bundle {
-                    id: &sb.id,
-                    name: sb.manifest.name(),
-                    files: sb.manifest.len() as u32,
-                    bytes: sb.manifest.bytes(),
-                });
-            }
-            if let Some(vol_all) = self.bundles.as_ref() {
-                for b in vol_all {
-                    if self.system_index(&b.id).is_none() {
-                        combined.push(store::Bundle { id: &b.id, name: &b.name, files: b.files, bytes: b.bytes });
-                    }
-                }
-            }
-            let from = (req.from as usize).min(combined.len());
-            let end = (from + 24).min(combined.len());
-            let page = &combined[from..end];
-            let next = if end < combined.len() { end as u32 } else { 0 };
-            store::ListReply { bundles: Array::new(page), next }.encode_message(reply, reply_caps)
-        };
-        encoded.unwrap_or_else(|_| fail(reply, reply_caps, Status::ReplyTooLarge))
+    fn sync(&mut self, place: Place) -> Result<(), Fault> {
+        self.dir(place)?.sync().map_err(of_dir).map(|_| ())
     }
 
-    fn answer_entries(&mut self, request: &[u8], caps: CapList<Handle>, reply: &mut [u8], reply_caps: &mut CapList<Handle>) -> usize {
-        let fail = |reply: &mut [u8], reply_caps: &mut CapList<Handle>, status| {
-            status_reply(reply, reply_caps, dir::EntriesRequest::ORDINAL, dir::VERSION, status)
-        };
-        let not_found = |reply: &mut [u8], reply_caps: &mut CapList<Handle>| {
-            encode_error_reply(reply, reply_caps, dir::EntriesRequest::ORDINAL, dir::VERSION, &DirError::NotFound)
-                .unwrap_or_else(|_| fail(reply, reply_caps, Status::ReplyTooLarge))
-        };
-        let Ok(req) = dir::EntriesRequest::decode_message(request, caps) else { return fail(reply, reply_caps, Status::MalformedRequest) };
-        let Some((i, node)) = self.at else { return not_found(reply, reply_caps) };
-        let Some(m) = self.views[i].manifest.as_ref() else { return not_found(reply, reply_caps) };
-        let (mut page, mut cursor, mut room) = (Vec::new(), (req.cursor as u32).saturating_sub(1), 2400usize);
-        let mut next = 0;
-        while let Some((name, held, after)) = m.next(node, cursor) {
-            if room < name.len() + 28 {
-                next = u64::from(cursor) + 1;
-                break;
-            }
-            room -= name.len() + 28;
-            page.push(match held {
-                Held::File(n, f) => dir::DirEntry { name, id: n as u64 + 1, kind: dir::EntryKind::File, size: f.size },
-                Held::Dir(d) => dir::DirEntry {
-                    name,
-                    id: OWN >> 1 | u64::from(d.first) << 16 | u64::from(d.depth),
-                    kind: dir::EntryKind::Directory,
-                    size: 0,
-                },
-            });
-            cursor = after;
-        }
-        dir::EntriesReply { entries: Array::new(&page), next }
-            .encode_message(reply, reply_caps)
-            .unwrap_or_else(|_| fail(reply, reply_caps, Status::ReplyTooLarge))
-    }
-
-    fn named_blobs(&mut self) -> Result<BTreeSet<[u8; DIGEST]>, Error> {
-        let ids: Vec<[u8; DIGEST]> = self.bundles()?.iter().map(|b| b.id).collect();
-        let mut named = BTreeSet::new();
-        for id in ids {
-            let m = self.manifest(&id)?;
-            named.extend(m.files().map(|f| *f.digest));
-        }
-        if let Some(import) = &self.import {
-            named.extend(import.manifest.files().map(|f| *f.digest));
-        }
-        Ok(named)
+    fn tell(&mut self, line: Arguments) {
+        println!("{line}");
     }
 }
 
-impl store::Server<Handle> for Store {
+struct Service {
+    store: pkgstore::Store<Disk, Pack>,
+    alive_note: Object,
+    windows: Windows<SharedMemory>,
+    at: Option<(usize, Node)>,
+    at_file: Option<(usize, usize, Span)>,
+    caller: u64,
+    watchers: Vec<(u64, Handle)>,
+    buf: Vec<u8>,
+}
+
+fn lent(frame: Cap, rights: Rights) -> Option<Lent> {
+    let slot = sys::inspect_slot(slots::SPACE, frame.0).ok().flatten().filter(|s| s.ty == ObjectType::Frame)?;
+    Lent::map(frame, slot.bits, rights).ok()
+}
+
+fn mint(badge: u64) -> Handle {
+    Handle::mint(ENDPOINT, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge)
+}
+
+fn file_badge(bundle: usize, file: usize) -> u64 {
+    OWN_FILE | (bundle as u64) << 32 | file as u64
+}
+
+type Caps = CapList<Handle>;
+
+fn answered(ordinal: u32, version: u32, reply: &mut [u8], caps: &mut Caps, wrote: Result<usize, EncodeError>) -> usize {
+    wrote.unwrap_or_else(|_| status_reply(reply, caps, ordinal, version, Status::ReplyTooLarge))
+}
+
+impl Service {
+    fn answer_list(&mut self, request: &[u8], caps: Caps, reply: &mut [u8], reply_caps: &mut Caps) -> usize {
+        const N: (u32, u32) = (store::ListRequest::ORDINAL, store::VERSION);
+        let Ok(req) = store::ListRequest::decode_message(request, caps) else {
+            return status_reply(reply, reply_caps, N.0, N.1, Status::MalformedRequest);
+        };
+        let wrote = match self.store.list(req.from) {
+            Ok((page, next)) => store::ListReply { bundles: Array::new(&page), next }.encode_message(reply, reply_caps),
+            Err(e) => encode_error_reply(reply, reply_caps, N.0, N.1, &e),
+        };
+        answered(N.0, N.1, reply, reply_caps, wrote)
+    }
+
+    fn answer_entries(&mut self, request: &[u8], caps: Caps, reply: &mut [u8], reply_caps: &mut Caps) -> usize {
+        const N: (u32, u32) = (dir::EntriesRequest::ORDINAL, dir::VERSION);
+        let Ok(req) = dir::EntriesRequest::decode_message(request, caps) else {
+            return status_reply(reply, reply_caps, N.0, N.1, Status::MalformedRequest);
+        };
+        let wrote = match self.at.ok_or(DirError::NotFound).and_then(|at| self.store.entries(at, req.cursor)) {
+            Ok((page, next)) => dir::EntriesReply { entries: Array::new(&page), next }.encode_message(reply, reply_caps),
+            Err(e) => encode_error_reply(reply, reply_caps, N.0, N.1, &e),
+        };
+        answered(N.0, N.1, reply, reply_caps, wrote)
+    }
+
+    fn system_file(&self) -> Result<(u64, Span, &Lent), FileError> {
+        let (bundle, file, span) = self.at_file.ok_or(FileError::Gone)?;
+        Ok((file_badge(bundle, file), span, &self.store.pack.as_ref().ok_or(FileError::Io)?.0))
+    }
+
+    fn notify_watchers(&mut self) {
+        self.watchers.retain(|(_, h)| sys::signal(h.cap()).is_ok());
+    }
+
+    fn id_reply(&mut self, id: pkgstore::Id) -> &[u8] {
+        self.buf.clear();
+        self.buf.extend_from_slice(&id);
+        &self.buf
+    }
+}
+
+impl store::Server<Handle> for Service {
     fn list(&mut self, _from: u32) -> Result<store::ListReply<'_>, Error> {
-        unreachable!("list is answered by Store::answer_list")
+        unreachable!("list is answered by Service::answer_list")
     }
 
     fn open(&mut self, id: &[u8]) -> Result<store::OpenReply<Handle>, Error> {
-        let id = self.known(id)?;
-        let i = self.view(&id)?;
-        Ok(store::OpenReply { root: self.mint(i, Node::ROOT) })
+        Ok(store::OpenReply { root: mint(self.store.open(id)?) })
     }
 
     fn verify(&mut self, id: &[u8]) -> Result<store::VerifyReply, Error> {
-        let id = self.known(id)?;
-        if let Some(sys_idx) = self.system_index(&id) {
-            let Some(frame) = self.syspkgs_frame.as_ref() else { return Err(Error::Corrupt) };
-            let sb = &self.system_bundles[sys_idx];
-            let mut piece = vec![0u8; 1 << 16];
-            for (idx, f) in sb.manifest.files().enumerate() {
-                let Some(&span) = sb.files.get(idx) else { return Err(Error::Corrupt) };
-                if span.len as u64 != f.size || span.offset.saturating_add(span.len) > frame.region().len() {
-                    return Err(Error::Corrupt);
-                }
-                let mut hash = Blake2s::new();
-                let mut done = 0usize;
-                while done < span.len {
-                    let n = piece.len().min(span.len - done);
-                    frame.region().read_bytes(span.offset + done, &mut piece[..n]);
-                    hash.update(&piece[..n]);
-                    done += n;
-                }
-                if hash.finish() != *f.digest {
-                    return Err(Error::Corrupt);
-                }
-            }
-            return Ok(store::VerifyReply {});
-        }
-        let m = self.manifest(&id)?;
-        let frame = self.memory.frame();
-        for f in m.files() {
-            let mut blob = match self.dirs()?.1.open_file(&hex(f.digest), READ) {
-                Ok(r) => FileClient::from(Channel::owned(r.file)),
-                Err(CallError::Error(DirError::NotFound)) => return Err(Error::Corrupt),
-                Err(e) => return Err(vol(e)),
-            };
-            let (mut hash, mut done) = (Blake2s::new(), 0u64);
-            let mut piece = vec![0u8; 1 << 16];
-            loop {
-                let lent = lend(frame, Rights(Rights::READ.0 | Rights::WRITE.0)).ok_or(Error::Io)?;
-                let got = blob.read_frame(done, lent, 0, MOVE as u32).map_err(vol)?.read as usize;
-                if got == 0 || got > MOVE {
-                    break;
-                }
-                for at in (0..got).step_by(piece.len()) {
-                    let n = piece.len().min(got - at);
-                    self.memory.shared().read_bytes(at, &mut piece[..n]);
-                    hash.update(&piece[..n]);
-                }
-                done += got as u64;
-            }
-            if done != f.size || hash.finish() != *f.digest {
-                println!("ERROR: pkgstore: bundle {}: {} is not what its manifest names", hex(&id), f.path);
-                return Err(Error::Corrupt);
-            }
-        }
-        Ok(store::VerifyReply {})
+        self.store.verify(id).map(|()| store::VerifyReply {})
     }
 
     fn begin(&mut self, frame: Handle, manifest: u32) -> Result<store::BeginReply<'_>, Error> {
-        self.import = None;
+        self.store.forget_import();
         let len = manifest as usize;
-        let slot =
-            sys::inspect_slot(slots::SPACE, frame.cap().0).ok().flatten().filter(|s| s.ty == ObjectType::Frame).ok_or(Error::Invalid)?;
-        let lent = Lent::map(frame.cap(), slot.bits, Rights::READ).map_err(|_| Error::Invalid)?;
+        let lent = lent(frame.cap(), Rights::READ).ok_or(Error::Invalid)?;
         if len > silica_pkg::MAX || len + pkgsig::LEN > lent.region().len() {
             return Err(Error::Invalid);
         }
@@ -553,145 +280,44 @@ impl store::Server<Handle> for Store {
         let mut signature = [0u8; pkgsig::LEN];
         lent.region().read_bytes(0, &mut bytes);
         lent.region().read_bytes(len, &mut signature);
-        let id = silica_pkg::digest(&bytes);
-        if !self.keys.iter().fold(false, |any, keys| any | pkgsig::verify(keys, &id, &signature)) {
-            return Err(Error::Unsigned);
-        }
-        let manifest = Manifest::parse(bytes).map_err(|_| Error::Invalid)?;
-        self.dirs()?;
-        self.import = Some(Import { manifest, file: None });
-        self.buf.clear();
-        self.buf.extend_from_slice(&id);
-        Ok(store::BeginReply { id: &self.buf })
+        let id = self.store.begin(bytes, &signature)?;
+        Ok(store::BeginReply { id: self.id_reply(id) })
     }
 
     fn need(&mut self, from: u32) -> Result<store::NeedReply, Error> {
-        let count = self.import.as_ref().ok_or(Error::NotReady)?.manifest.len() as u32;
-        for index in from..count {
-            let digest = *self.import.as_ref().and_then(|i| i.manifest.file(index as usize)).ok_or(Error::NotReady)?.digest;
-            if !self.blob_exists(&digest)? {
-                return Ok(store::NeedReply { index, missing: true });
-            }
-        }
-        Ok(store::NeedReply { index: count, missing: false })
+        self.store.need(from).map(|(index, missing)| store::NeedReply { index, missing })
     }
 
     fn put(&mut self, index: u32, frame: Handle, len: u32, last: bool) -> Result<store::PutReply, Error> {
         let len = len as usize;
-        let (size, digest) = {
-            let import = self.import.as_ref().ok_or(Error::NotReady)?;
-            let f = import.manifest.file(index as usize).ok_or(Error::Invalid)?;
-            (f.size, *f.digest)
-        };
-        let slot =
-            sys::inspect_slot(slots::SPACE, frame.cap().0).ok().flatten().filter(|s| s.ty == ObjectType::Frame).ok_or(Error::Invalid)?;
-        let lent = Lent::map(frame.cap(), slot.bits, Rights::READ).map_err(|_| Error::Invalid)?;
+        let lent = lent(frame.cap(), Rights::READ).ok_or(Error::Invalid)?;
         if len > MOVE || len > lent.region().len() {
             return Err(Error::Invalid);
         }
         self.buf.resize(len, 0);
         lent.region().read_bytes(0, &mut self.buf);
         drop(lent);
-        self.memory.shared().write_bytes(0, &self.buf);
-        let own = self.memory.frame();
-        let going = matches!(&self.import, Some(Import { file: Some((i, ..)), .. }) if *i == index);
-        if !going {
-            let blobs = &mut self.dirs()?.1;
-            let _ = blobs.unlink("new");
-            let f = FileClient::from(Channel::owned(blobs.create_file("new").map_err(vol)?.file));
-            self.import.as_mut().ok_or(Error::NotReady)?.file = Some((index, f, 0, Blake2s::new()));
-        }
-        let Some(Import { file: Some((_, f, written, hash)), .. }) = self.import.as_mut() else { return Err(Error::NotReady) };
-        if *written + len as u64 > size {
-            self.import.as_mut().ok_or(Error::NotReady)?.file = None;
-            return Err(Error::WrongFile);
-        }
-        let mut done = 0;
-        while done < len {
-            let lent = lend(own, Rights::READ).ok_or(Error::Io)?;
-            let w = f.write_frame(*written + done as u64, lent, done as u32, (len - done) as u32).map_err(vol)?.written as usize;
-            if w == 0 {
-                return Err(Error::Io);
-            }
-            done += w;
-        }
-        hash.update(&self.buf);
-        *written += len as u64;
-        if !last {
-            return Ok(store::PutReply {});
-        }
-        let whole = *written == size && hash.clone().finish() == digest;
-        self.import.as_mut().ok_or(Error::NotReady)?.file = None;
-        let blobs = &mut self.dirs()?.1;
-        if !whole {
-            let _ = blobs.unlink("new");
-            return Err(Error::WrongFile);
-        }
-        blobs.rename("new", &hex(&digest)).map_err(vol)?;
-        Ok(store::PutReply {})
+        self.store.put(index, &self.buf, last).map(|()| store::PutReply {})
     }
 
     fn commit(&mut self) -> Result<store::CommitReply<'_>, Error> {
-        if self.need(0)?.missing {
-            return Err(Error::NotReady);
-        }
-        let import = self.import.take().ok_or(Error::NotReady)?;
-        let id = import.manifest.id();
-        self.dirs()?.1.sync().map_err(vol)?;
-        self.buf.clear();
-        self.buf.extend_from_slice(import.manifest.as_bytes());
-        self.write_new(true, &hex(&id))?;
-        let bundle = Bundle::of(id, &import.manifest);
-        println!("pkgstore: bundle {} ({}): {} files, {} bytes", hex(&id), bundle.name, bundle.files, bundle.bytes);
-        let all = self.bundles()?;
-        if !all.iter().any(|b| b.id == id) {
-            all.push(bundle);
-        }
-        self.buf.clear();
-        self.buf.extend_from_slice(&id);
+        let id = self.store.commit()?;
         self.notify_watchers();
-        Ok(store::CommitReply { id: &self.buf })
+        Ok(store::CommitReply { id: self.id_reply(id) })
     }
 
     fn remove(&mut self, id: &[u8]) -> Result<store::RemoveReply, Error> {
-        let id = self.known(id)?;
-        if self.system_index(&id).is_some() {
-            return Err(Error::Protected);
-        }
-        let bundles = &mut self.dirs()?.0;
-        bundles.unlink(&hex(&id)).map_err(vol)?;
-        bundles.sync().map_err(vol)?;
-        self.bundles()?.retain(|b| b.id != id);
-        for v in self.views.iter_mut().filter(|v| v.id == id) {
-            v.manifest = None;
-        }
-        println!("pkgstore: bundle {} removed", hex(&id));
+        self.store.remove(id)?;
         self.notify_watchers();
         Ok(store::RemoveReply {})
     }
 
     fn collect(&mut self) -> Result<store::CollectReply, Error> {
-        let named = self.named_blobs()?;
-        let (mut files, mut bytes) = (0, 0);
-        for name in self.names(false)? {
-            if unhex(&name).is_some_and(|d| named.contains(&d)) || name == "new" && self.import.is_some() {
-                continue;
-            }
-            let blobs = &mut self.dirs()?.1;
-            if let Ok(r) = blobs.open_file(&name, READ) {
-                bytes += FileClient::from(Channel::owned(r.file)).stat().map_or(0, |s| s.stat.size);
-            }
-            blobs.unlink(&name).map_err(vol)?;
-            files += 1;
-        }
-        self.dirs()?.1.sync().map_err(vol)?;
-        println!("pkgstore: {files} files that no bundle names freed ({bytes} bytes)");
-        Ok(store::CollectReply { files, bytes })
+        self.store.collect().map(|(files, bytes)| store::CollectReply { files, bytes })
     }
 
     fn trust(&mut self, id: &[u8]) -> Result<store::TrustReply, Error> {
-        let id = self.known(id)?;
-        Ok(store::TrustReply { system: self.system_index(&id).is_some() })
+        self.store.trust(id).map(|system| store::TrustReply { system })
     }
 
     fn watch(&mut self, note: Handle) -> Result<store::WatchReply, Error> {
@@ -712,47 +338,32 @@ impl store::Server<Handle> for Store {
     }
 }
 
-impl Store {
-    fn notify_watchers(&mut self) {
-        self.watchers.retain(|(_, h)| sys::signal(h.cap()).is_ok());
-    }
-}
-
-impl dir::Server<Handle> for Store {
+impl dir::Server<Handle> for Service {
     fn set_modified(&mut self, _modified_ns: u64) -> Result<dir::SetModifiedReply, DirError> {
         Err(DirError::ReadOnly)
     }
 
     fn stat(&mut self) -> Result<dir::StatReply, DirError> {
         let (_, node) = self.at.ok_or(DirError::NotFound)?;
-        let id = OWN >> 1 | u64::from(node.first) << 16 | u64::from(node.depth);
-        Ok(dir::StatReply { stat: dir::Stat { id, kind: dir::EntryKind::Directory, size: 0, generation: 0, modified_ns: 0 } })
+        Ok(dir::StatReply { stat: dir::Stat { id: dir_id(node), kind: dir::EntryKind::Directory, size: 0, generation: 0, modified_ns: 0 } })
     }
 
     fn open_file(&mut self, name: &str, _rights: u32) -> Result<dir::OpenFileReply<Handle>, DirError> {
-        let (i, node) = self.at.ok_or(DirError::NotFound)?;
-        let (file_idx, digest) = match self.views[i].manifest.as_ref().and_then(|m| m.lookup(node, name)) {
-            Some(Held::File(idx, f)) => (idx, *f.digest),
-            Some(Held::Dir(_)) => return Err(DirError::NotAFile),
-            None => return Err(DirError::NotFound),
-        };
-        if let Some(sys_idx) = self.system_index(&self.views[i].id) {
-            return Ok(dir::OpenFileReply { file: self.mint_sys_file(sys_idx, file_idx).ok_or(DirError::NoRoom)? });
-        }
-        let blobs = &mut self.dirs().map_err(|_| DirError::Io)?.1;
-        match blobs.open_file(&hex(&digest), READ) {
-            Ok(r) => Ok(dir::OpenFileReply { file: r.file }),
-            Err(CallError::Error(DirError::NotFound)) => Err(DirError::Corrupt),
-            Err(_) => Err(DirError::Io),
+        match self.store.find(self.at.ok_or(DirError::NotFound)?, name)? {
+            Found::Dir(_) => Err(DirError::NotAFile),
+            Found::SystemFile(badge) => Ok(dir::OpenFileReply { file: mint(badge) }),
+            Found::Blob(name) => match self.store.volume.file(Place::Blobs, &name) {
+                Ok(file) => Ok(dir::OpenFileReply { file }),
+                Err(Fault::NotFound) => Err(DirError::Corrupt),
+                Err(_) => Err(DirError::Io),
+            },
         }
     }
 
     fn open_dir(&mut self, name: &str, _rights: u32) -> Result<dir::OpenDirReply<Handle>, DirError> {
-        let (i, node) = self.at.ok_or(DirError::NotFound)?;
-        match self.views[i].manifest.as_ref().and_then(|m| m.lookup(node, name)) {
-            Some(Held::Dir(d)) => Ok(dir::OpenDirReply { dir: self.mint(i, d) }),
-            Some(Held::File(..)) => Err(DirError::NotADirectory),
-            None => Err(DirError::NotFound),
+        match self.store.find(self.at.ok_or(DirError::NotFound)?, name)? {
+            Found::Dir(badge) => Ok(dir::OpenDirReply { dir: mint(badge) }),
+            _ => Err(DirError::NotADirectory),
         }
     }
 
@@ -761,12 +372,12 @@ impl dir::Server<Handle> for Store {
     }
 
     fn entries(&mut self, _cursor: u64) -> Result<dir::EntriesReply<'_>, DirError> {
-        unreachable!("entries is answered by Store::answer_entries")
+        unreachable!("entries is answered by Service::answer_entries")
     }
 
     fn restrict(&mut self, _rights: u32) -> Result<dir::RestrictReply<Handle>, DirError> {
         let (i, node) = self.at.ok_or(DirError::NotFound)?;
-        Ok(dir::RestrictReply { dir: self.mint(i, node) })
+        Ok(dir::RestrictReply { dir: mint(self.store.badge(i, node)) })
     }
 
     fn create_file(&mut self, _name: &str) -> Result<dir::CreateFileReply<Handle>, DirError> {
@@ -804,40 +415,29 @@ impl dir::Server<Handle> for Store {
     }
 }
 
-impl file::Server<Handle> for Store {
+impl file::Server<Handle> for Service {
     fn stat(&mut self) -> Result<file::StatReply, FileError> {
-        let (sys_idx, file_idx) = self.at_file.ok_or(FileError::Gone)?;
-        let span = *self.system_bundles.get(sys_idx).and_then(|b| b.files.get(file_idx)).ok_or(FileError::Gone)?;
-        let id = OWN_FILE | ((sys_idx as u64) << 32) | (file_idx as u64);
+        let (id, span, _) = self.system_file()?;
         Ok(file::StatReply { stat: file::Stat { id, size: span.len as u64, generation: 0, modified_ns: 0 } })
     }
 
     fn read(&mut self, offset: u64, len: u32) -> Result<file::ReadReply<'_>, FileError> {
-        let (sys_idx, file_idx) = self.at_file.ok_or(FileError::Gone)?;
-        let span = *self.system_bundles.get(sys_idx).and_then(|b| b.files.get(file_idx)).ok_or(FileError::Gone)?;
-        let frame = self.syspkgs_frame.as_ref().ok_or(FileError::Io)?;
+        let (_, span, _) = self.system_file()?;
         let want = (len as usize).min(4096);
         let off = usize::try_from(offset).unwrap_or(usize::MAX);
         if off >= span.len || want == 0 {
             self.buf.clear();
             return Ok(file::ReadReply { data: &self.buf });
         }
-        let avail = want.min(span.len - off);
-        self.buf.resize(avail, 0);
-        frame.region().read_bytes(span.offset + off, &mut self.buf);
+        self.buf.resize(want.min(span.len - off), 0);
+        let pack = self.store.pack.as_ref().ok_or(FileError::Io)?;
+        pack.0.region().read_bytes(span.offset + off, &mut self.buf);
         Ok(file::ReadReply { data: &self.buf })
     }
 
     fn read_frame(&mut self, offset: u64, frame_cap: Handle, frame_offset: u32, len: u32) -> Result<file::ReadFrameReply, FileError> {
-        let (sys_idx, file_idx) = self.at_file.ok_or(FileError::Gone)?;
-        let span = *self.system_bundles.get(sys_idx).and_then(|b| b.files.get(file_idx)).ok_or(FileError::Gone)?;
-        let src = self.syspkgs_frame.as_ref().ok_or(FileError::Io)?;
-        let slot = sys::inspect_slot(slots::SPACE, frame_cap.cap().0)
-            .ok()
-            .flatten()
-            .filter(|s| s.ty == ObjectType::Frame)
-            .ok_or(FileError::Invalid)?;
-        let dst = Lent::map(frame_cap.cap(), slot.bits, Rights(Rights::READ.0 | Rights::WRITE.0)).map_err(|_| FileError::Invalid)?;
+        let (_, span, src) = self.system_file()?;
+        let dst = lent(frame_cap.cap(), Rights(Rights::READ.0 | Rights::WRITE.0)).ok_or(FileError::Invalid)?;
         let foff = frame_offset as usize;
         let req = len as usize;
         if foff.checked_add(req).is_none_or(|e| e > dst.region().len()) {
@@ -860,8 +460,7 @@ impl file::Server<Handle> for Store {
     }
 
     fn restrict(&mut self, _rights: u32) -> Result<file::RestrictReply<Handle>, FileError> {
-        let (sys_idx, file_idx) = self.at_file.ok_or(FileError::Gone)?;
-        Ok(file::RestrictReply { file: self.mint_sys_file(sys_idx, file_idx).ok_or(FileError::NoRoom)? })
+        Ok(file::RestrictReply { file: mint(self.system_file()?.0) })
     }
 
     fn write(&mut self, _offset: u64, _data: &[u8]) -> Result<file::WriteReply, FileError> {
@@ -904,14 +503,13 @@ impl file::Server<Handle> for Store {
     }
 
     fn map_ro(&mut self, offset: u64, len: u64) -> Result<file::MapRoReply<Handle>, FileError> {
-        let (sys_idx, file_idx) = self.at_file.ok_or(FileError::Gone)?;
-        let span = *self.system_bundles.get(sys_idx).and_then(|b| b.files.get(file_idx)).ok_or(FileError::Gone)?;
-        let src = self.syspkgs_frame.as_ref().ok_or(FileError::Io)?;
+        let (bundle, file, span) = self.at_file.ok_or(FileError::Gone)?;
+        let src = &self.store.pack.as_ref().ok_or(FileError::Io)?.0;
         let size = span.len as u64;
         if offset >= size {
             return Err(FileError::Invalid);
         }
-        let file = (sys_idx as u64) << 32 | file_idx as u64;
+        let file = (bundle as u64) << 32 | file as u64;
         let piece = self.windows.get(file, offset, size, |mem, from, len| {
             let mut chunk = [0u8; 4096];
             for at in (0..len).step_by(chunk.len()) {
@@ -943,71 +541,7 @@ impl file::Server<Handle> for Store {
     }
 }
 
-fn load_system_bundles(system_keys: &[[u8; pkgsig::KEYS]]) -> (Option<Lent>, Vec<SystemBundle>) {
-    if system_keys.is_empty() {
-        return (None, Vec::new());
-    }
-    let Some(info) = sys::inspect_slot(slots::SPACE, SYSPKGS).ok().flatten().filter(|s| s.ty == ObjectType::Frame) else {
-        return (None, Vec::new());
-    };
-    let Ok(lent) = Lent::map(Cap(SYSPKGS), info.bits, Rights::READ) else {
-        return (None, Vec::new());
-    };
-    let Ok(entries) = parse_pack(&LentReader(&lent)) else {
-        println!("pkgstore: syspkgs failed structural parse; refusing all system bundles");
-        return (None, Vec::new());
-    };
-    let mut verified = Vec::with_capacity(entries.len());
-    let mut chunk = vec![0u8; 1 << 16];
-    for entry in entries {
-        let mut mbytes = vec![0u8; entry.manifest.len];
-        lent.region().read_bytes(entry.manifest.offset, &mut mbytes);
-        let id = silica_pkg::digest(&mbytes);
-        if !system_keys.iter().fold(false, |any, k| any | pkgsig::verify(k, &id, &entry.sig)) {
-            println!("pkgstore: refusing unsigned system bundle {}", hex(&id));
-            continue;
-        }
-        let Ok(manifest) = Manifest::parse(mbytes) else {
-            println!("pkgstore: refusing malformed system bundle {}", hex(&id));
-            continue;
-        };
-        if manifest.len() != entry.files.len() {
-            println!("pkgstore: refusing mismatched file count in system bundle {}", manifest.name());
-            continue;
-        }
-        let mut files_ok = true;
-        for (idx, f) in manifest.files().enumerate() {
-            let span = entry.files[idx];
-            if span.len as u64 != f.size {
-                files_ok = false;
-                break;
-            }
-            let mut hash = Blake2s::new();
-            let mut done = 0usize;
-            while done < span.len {
-                let n = chunk.len().min(span.len - done);
-                lent.region().read_bytes(span.offset + done, &mut chunk[..n]);
-                hash.update(&chunk[..n]);
-                done += n;
-            }
-            if hash.finish() != *f.digest {
-                files_ok = false;
-                break;
-            }
-        }
-        if !files_ok {
-            println!("pkgstore: refusing corrupt system bundle {}", manifest.name());
-            continue;
-        }
-        verified.push(SystemBundle { id, manifest, files: entry.files });
-    }
-    if !verified.is_empty() {
-        println!("pkgstore: verified {} signed system bundles", verified.len());
-    }
-    (Some(lent), verified)
-}
-
-fn keys(slot: u64) -> Vec<[u8; pkgsig::KEYS]> {
+fn keys(slot: u64) -> Vec<Keys> {
     let mut all = Vec::new();
     let Some(info) = sys::inspect_slot(slots::SPACE, slot).ok().flatten().filter(|s| s.ty == ObjectType::Frame) else { return all };
     let Ok(lent) = Lent::map(Cap(slot), info.bits, Rights::READ) else { return all };
@@ -1040,20 +574,13 @@ fn main(_info: &'static ProcessInfo) -> i64 {
     } else {
         println!("pkgstore: bundles are taken from {} signers", user_keys.len());
     }
-    let (syspkgs_frame, system_bundles) = load_system_bundles(&system_keys);
-    let mut store = Store {
-        root: DirClient::from(Channel::new(ROOT)),
-        dirs: None,
-        bundles: None,
-        syspkgs_frame,
-        system_bundles,
-        keys: user_keys,
-        memory,
+    let pack = if system_keys.is_empty() { None } else { lent(Cap(SYSPKGS), Rights::READ).map(Pack) };
+    let system = pack.as_ref().map(|p| system_bundles(p, &system_keys, &mut |line| println!("{line}"))).unwrap_or_default();
+    let disk = Disk { root: DirClient::from(Channel::new(ROOT)), dirs: None, memory };
+    let mut service = Service {
+        store: pkgstore::Store::new(disk, user_keys, pack, system),
         alive_note,
         windows: Windows::new(silica_rt::mem::available() / 2),
-        views: Vec::new(),
-        used: 0,
-        import: None,
         at: None,
         at_file: None,
         caller: 0,
@@ -1061,22 +588,22 @@ fn main(_info: &'static ProcessInfo) -> i64 {
         buf: Vec::new(),
     };
     serve(ENDPOINT, |badge, request, caps, reply, reply_caps| {
-        store.caller = badge;
+        service.caller = badge;
         let ordinal = Header::decode(request).ok().filter(|h| !h.reply).map(|h| h.ordinal);
         if badge & OWN != 0 {
-            store.at = store.named(badge);
+            service.at = service.store.named(badge);
             if ordinal == Some(dir::EntriesRequest::ORDINAL) {
-                return store.answer_entries(request, caps, reply, reply_caps);
+                return service.answer_entries(request, caps, reply, reply_caps);
             }
-            return dir::dispatch_scoped(&mut store, Caller(scope::FS_READ), request, caps, reply, reply_caps);
+            return dir::dispatch_scoped(&mut service, Caller(scope::FS_READ), request, caps, reply, reply_caps);
         }
         if badge & OWN_FILE != 0 {
-            store.at_file = store.named_sys_file(badge);
-            return file::dispatch_scoped(&mut store, Caller(scope::FS_READ), request, caps, reply, reply_caps);
+            service.at_file = service.store.system_file(badge);
+            return file::dispatch_scoped(&mut service, Caller(scope::FS_READ), request, caps, reply, reply_caps);
         }
         if ordinal == Some(store::ListRequest::ORDINAL) && scope::has(badge, scope::PKG_READ) {
-            return store.answer_list(request, caps, reply, reply_caps);
+            return service.answer_list(request, caps, reply, reply_caps);
         }
-        store::dispatch_scoped(&mut store, Caller(scope::of(badge)), request, caps, reply, reply_caps)
+        store::dispatch_scoped(&mut service, Caller(scope::of(badge)), request, caps, reply, reply_caps)
     })
 }
