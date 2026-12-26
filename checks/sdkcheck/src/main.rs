@@ -22,7 +22,7 @@ const ROOT: Cap = Cap(slots::FIRST_GRANT);
 const STORE: Cap = Cap(slots::FIRST_GRANT + 1);
 const FIRST_IMAGE: u64 = slots::FIRST_GRANT + 2;
 const BUNDLES: [&str; 3] = ["silica-sdk", "kernel-source", "cargo-source"];
-const MEMORY_BITS: u8 = 33;
+const KEEP: u64 = 64 << 20;
 const ID: u64 = 1;
 
 type Store = store::Client<Channel, Handle>;
@@ -86,8 +86,8 @@ fn program(info: &ProcessInfo, scratch: usize, image: Cap, bits: u8, roots: &[Ha
     let call = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0);
     let given = [work.cap()].into_iter().chain(roots.iter().map(|root| root.cap()));
     let grants: Vec<Grant> = given.map(|cap| Grant::lend(cap, call)).collect();
-    let program =
-        Program { mem_bits: MEMORY_BITS, grants: &grants, options: b"dirs=work:0,sdk:1,src:2,cargo:3", ..Program::new(&image, ID) };
+    let program = Program { grants: &grants, options: b"dirs=work:0,sdk:1,src:2,cargo:3", ..Program::new(&image, ID) };
+    let program = program.memory(mem::available().saturating_sub(KEEP)).ok_or("no memory for it")?;
     let mut child = spawn(&parent, &program).map_err(|e| format!("it did not start: {e:?}"))?;
     let result = loop {
         let m = sys::recv(endpoint.cap(), Wait::Forever).map_err(|e| format!("waiting for it: {e:?}"))?;
