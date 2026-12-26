@@ -51,6 +51,7 @@ members = [
     "hostedcheck",
     "wasicheck",
     "checks/pkgcheck",
+    "checks/sdkcheck",
     "checks/tpmcheck",
     "checks/devcheck",
     "checks/desktopcheck",
