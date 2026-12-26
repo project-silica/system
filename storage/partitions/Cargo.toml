@@ -45,6 +45,7 @@ lines = [
 ]
 
 [package.metadata.silica.guest.partitions.each.partitions_peers]
+also_for = ["virtio-console"]
 words = ["partcheck.hold=1"]
 timeout = 90
 machine = ["console-port"]
@@ -70,6 +71,7 @@ tests = ["partitions.direct"]
 lines = ["partitions: a hostile delegator holds {#} connections and {#} frames for clients it made up"]
 
 [package.metadata.silica.guest.partitions_backup_gpt]
+also_for = ["virtio-input"]
 disks.hot = "partitions 4, 4 zeros at 528"
 machine = ["hotplug {hot}", "device virtio-keyboard-pci,disable-legacy=on,iommu_platform=on"]
 on = [
@@ -83,6 +85,7 @@ until = "partitions: disk 0x100: 4 partitions"
 lines = ["partitions: disk 0x100: its GPT header's checksum is wrong; its backup GPT is used"]
 
 [package.metadata.silica.guest.partitions_small_transfer]
+also_for = ["nvme"]
 machine = ["nvme {image}", "nvme-props mdts=1,addr=0x4"]
 until = "partitions: disk 0x20: 1 partitions"
 lines = ["nvme: {} blocks of 512 bytes, {} max 16 blocks per request"]

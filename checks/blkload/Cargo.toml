@@ -14,7 +14,6 @@ start = "check:load"
 [package.metadata.silica.guest.recovery]
 program = "recovery"
 alone = true
-also_for = ["virtio-blk", "nvme"]
 disks.scratch = "empty 16, in memory"
 tests = ["recovery.no_write_lost"]
 
@@ -30,6 +29,9 @@ lines = [
 [package.metadata.silica.guest.recovery.each.recovery.boot.load]
 machine = ["disk {scratch}"]
 lines = [{ line = "devmgr: restarting virtio-blk for 00:02.0, as asked", times = 12 }]
+
+[package.metadata.silica.guest.recovery.each.recovery_nvme]
+also_for = ["nvme"]
 
 [package.metadata.silica.guest.recovery.each.recovery_nvme.boot.load]
 machine = ["nvme-disk {scratch}"]
