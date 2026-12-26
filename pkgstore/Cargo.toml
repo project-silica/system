@@ -14,6 +14,10 @@ start = "boot"
 restart = "always"
 files = ["pkg.keys", "system.keys", "syspkgs"]
 
+[lib]
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "pkgstore"
 path = "src/main.rs"
@@ -28,6 +32,9 @@ silica-formats = { workspace = true }
 silica-fs-serve = { workspace = true }
 silica-protocols = { workspace = true }
 silica-idl-rt = { workspace = true }
+
+[dev-dependencies]
+silica-formats = { workspace = true, features = ["sign"] }
 
 [lints]
 workspace = true

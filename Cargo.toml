@@ -117,6 +117,7 @@ default-members = [
     "storage/partitions",
     "slots",
     "logd",
+    "pkgstore",
     "httpd",
     "storage/interop",
     "net",
