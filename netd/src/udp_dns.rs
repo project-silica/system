@@ -1,4 +1,4 @@
-use crate::tcp::{Out, UDP_TX_BIT, Watched, ip_to_sock, owner_id, sock_to_ip};
+use crate::{Lives, Out, Ready, World, ip_to_sock, owner_id, sock_to_ip};
 use silica_idl_rt::Array;
 use silica_inet::dhcp_client::Lease;
 use silica_inet::share::{Payer, may_take};
@@ -11,12 +11,8 @@ use silica_protocols::net::udp as udp_proto;
 use silica_protocols::scope;
 use silica_rt::alloc::string::String;
 use silica_rt::alloc::vec::Vec;
-use silica_rt::ipc::{Handle, free_slot, release_slot};
-use silica_rt::mem;
 use silica_rt::mmio::Mmio;
 use silica_rt::ring::{Read, STREAM_HEADER, StreamConsumer, StreamProducer};
-use silica_rt::slots;
-use silica_rt::sys::{self, Cap, ObjectType, Rights};
 
 const SECOND: u64 = 1_000_000_000;
 
@@ -27,7 +23,7 @@ const PEER_PORT_BIT: u64 = 1 << 17;
 const PEER_PORT_MASK: u64 = (0xFFFFu64 << 1) | PEER_PORT_BIT;
 
 const MAX_UDP: usize = 1024;
-const UDP_RING_BITS: core::ops::RangeInclusive<u8> = 16..=22;
+pub const RING_BITS: core::ops::RangeInclusive<u8> = 16..=22;
 pub const MAX_DGRAM: usize = 1472;
 pub const MAX_GSO_BYTES: usize = 65536;
 pub const UDP_FRAME_HDR: usize = 24;
@@ -42,14 +38,7 @@ const DNS_TIMEOUT: u64 = 5 * SECOND;
 const EPHEMERAL_START: u16 = 49152;
 const EPHEMERAL_SPAN: u32 = 16384;
 
-fn is_writable_notification(cap: Cap) -> bool {
-    matches!(
-        sys::inspect_slot(slots::SPACE, cap.0),
-        Ok(Some(info)) if info.ty == ObjectType::Notification && info.rights.has(Rights::WRITE)
-    )
-}
-
-fn udp_streams_in(memory: &Mmio, size: usize) -> Option<(StreamProducer, StreamConsumer)> {
+pub fn streams_in(memory: &Mmio, size: usize) -> Option<(StreamProducer, StreamConsumer)> {
     let block = memory.part(0, size)?;
     let c = (size - 2 * STREAM_HEADER) / 2;
     let rx = StreamProducer::new(block.part(0, STREAM_HEADER)?, block.part(2 * STREAM_HEADER, c)?)?;
@@ -120,16 +109,15 @@ fn default_udp_options() -> udp_proto::UdpOptions {
     }
 }
 
-struct UdpSocket {
+struct UdpSocket<W: World> {
     id: u32,
     owner: u64,
     payer: Payer,
     peer_scope: u64,
     bind: IpAddr,
     local_port: u16,
-    ready: Watched,
-    _lent: mem::Lent,
-    frame: Handle,
+    ready: W::Ready,
+    memory: W::Memory,
     rx: StreamProducer,
     tx: StreamConsumer,
     opts: udp_proto::UdpOptions,
@@ -143,9 +131,9 @@ struct UdpSocket {
     tx_body: [u8; MAX_DGRAM],
 }
 
-impl UdpSocket {
+impl<W: World> UdpSocket<W> {
     fn is_alive(&self) -> bool {
-        self.ready.is_alive() && matches!(sys::inspect_slot(slots::SPACE, self.frame.cap().0), Ok(Some(_)))
+        self.ready.is_alive() && self.memory.is_alive()
     }
 
     fn matches(&self, dst: IpAddr, dst_port: u16) -> bool {
@@ -181,12 +169,24 @@ impl UdpSocket {
     }
 }
 
+pub struct Taken<W: World> {
+    pub memory: W::Memory,
+    pub rx: StreamProducer,
+    pub tx: StreamConsumer,
+    pub ready: W::Ready,
+}
+
 pub struct TxDatagram {
     pub local: IpAddr,
     pub local_port: u16,
     pub dst: IpAddr,
     pub dst_port: u16,
     pub data: Vec<u8>,
+}
+
+enum Answer {
+    Addresses([IpAddr; dns::MAX_ADDRS], u8, u32),
+    Records(Vec<u8>, u32, u32),
 }
 
 type DnsCacheHit = Result<([IpAddr; dns::MAX_ADDRS], u8, u32), dns_proto::Error>;
@@ -220,31 +220,37 @@ enum DnsState {
         timeout_at: u64,
         need_tcp: bool,
     },
-    Done(DnsCacheHit),
-    DoneRr(Result<(Vec<u8>, u32, u32), dns_proto::Error>),
+    Done(Result<Answer, dns_proto::Error>),
 }
 
-struct DnsQuery {
+struct DnsQuery<W: World> {
     id: u32,
     owner: u64,
     payer: Payer,
-    ready: Watched,
+    ready: W::Ready,
     state: DnsState,
 }
 
+impl<W: World> DnsQuery<W> {
+    fn finish(&mut self, answer: Result<Answer, dns_proto::Error>) {
+        self.state = DnsState::Done(answer);
+        self.ready.signal();
+    }
+}
+
 struct DnsTcp {
-    slot: usize,
+    query: u32,
     conn: Connection<Vec<u8>>,
     sent: bool,
     rx: Vec<u8>,
     deadline: u64,
 }
 
-pub struct UdpDns {
-    note: Cap,
-    sockets: Vec<UdpSocket>,
+pub struct UdpDns<W: World> {
+    sockets: Vec<UdpSocket<W>>,
     next_sock_id: u32,
-    queries: Vec<Option<DnsQuery>>,
+    first_sock: usize,
+    queries: Vec<Option<DnsQuery<W>>>,
     queries_held: usize,
     next_query_id: u32,
     cache: Vec<DnsCacheEntry>,
@@ -254,12 +260,12 @@ pub struct UdpDns {
     dns_rr_buf: Vec<u8>,
 }
 
-impl UdpDns {
-    pub fn new_empty(note: Cap) -> UdpDns {
+impl<W: World> Default for UdpDns<W> {
+    fn default() -> Self {
         UdpDns {
-            note,
             sockets: Vec::new(),
             next_sock_id: 1,
+            first_sock: 0,
             queries: Vec::new(),
             queries_held: 0,
             next_query_id: 1,
@@ -270,11 +276,9 @@ impl UdpDns {
             dns_rr_buf: Vec::new(),
         }
     }
+}
 
-    pub fn new(note: Cap) -> UdpDns {
-        Self::new_empty(note)
-    }
-
+impl<W: World> UdpDns<W> {
     fn ensure_queries(&mut self) {
         if self.queries.is_empty() {
             self.queries.reserve(MAX_DNS_QUERIES);
@@ -290,17 +294,31 @@ impl UdpDns {
         self.queries.iter().position(Option::is_none).ok_or(dns_proto::Error::NoRoom)
     }
 
-    fn set_query(&mut self, slot: usize, q: DnsQuery) {
+    fn waiting_slot(&self, id: u32) -> Option<usize> {
+        self.queries.iter().position(|q| matches!(q, Some(DnsQuery { id: i, state: DnsState::Pending { .. }, .. }) if *i == id))
+    }
+
+    fn free_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_query_id;
+            self.next_query_id = self.next_query_id.wrapping_add(1).max(1);
+            if !self.queries.iter().flatten().any(|q| q.id == id) {
+                return id;
+            }
+        }
+    }
+
+    fn set_query(&mut self, slot: usize, q: DnsQuery<W>) {
         self.queries_held += usize::from(self.queries[slot].replace(q).is_none());
     }
 
-    fn take_query(&mut self, slot: usize) -> Option<DnsQuery> {
+    fn take_query(&mut self, slot: usize) -> Option<DnsQuery<W>> {
         let q = self.queries[slot].take();
         self.queries_held -= usize::from(q.is_some());
         q
     }
 
-    fn drop_queries(&mut self, over: impl Fn(&DnsQuery) -> bool) {
+    fn drop_queries(&mut self, over: impl Fn(&DnsQuery<W>) -> bool) {
         for slot in 0..self.queries.len() {
             if self.queries[slot].as_ref().is_some_and(&over) {
                 self.take_query(slot);
@@ -332,7 +350,7 @@ impl UdpDns {
     }
 
     fn alloc_ephemeral(&self, bind: IpAddr) -> Option<u16> {
-        let start = silica_rt::random::u64() as u32 % EPHEMERAL_SPAN;
+        let start = W::random() as u32 % EPHEMERAL_SPAN;
         for k in 0..EPHEMERAL_SPAN {
             let port = EPHEMERAL_START.wrapping_add(((start + k) % EPHEMERAL_SPAN) as u16);
             if !self.port_in_use(bind, port) {
@@ -352,36 +370,16 @@ impl UdpDns {
         self.queries.iter().position(|q| q.as_ref().is_some_and(|q| q.id == query_id && q.owner == owner))
     }
 
-    fn udp_requests_cap(&self) -> Result<Handle, tcp_proto::Error> {
-        let slot = free_slot().ok_or(tcp_proto::Error::NoRoom)?;
-        if sys::cap_derive(slots::SPACE, slot, self.note, Rights::WRITE, UDP_TX_BIT).is_err() {
-            release_slot(slot);
-            return Err(tcp_proto::Error::NoRoom);
-        }
-        Ok(Handle::new(Cap(slot)))
-    }
-
-    pub fn open_udp(&mut self, caller_badge: u64, _port: u16, _ready: Handle) -> Result<tcp_proto::OpenUdpReply<Handle>, tcp_proto::Error> {
-        if !scope::has(caller_badge, scope::TCP_UDP) {
-            return Err(tcp_proto::Error::NotGranted);
-        }
-        Err(tcp_proto::Error::BadMemory)
-    }
-
-    pub fn open_udp_v2(
+    pub fn open_udp<H>(
         &mut self,
         caller_badge: u64,
         payer: Payer,
         bind: tcp_proto::SockAddr,
-        ring: Handle,
-        ready: Handle,
-        give: impl FnOnce(Rights, u64) -> Result<Handle, tcp_proto::Error>,
-    ) -> Result<tcp_proto::OpenUdpV2Reply<Handle>, tcp_proto::Error> {
+        take: impl FnOnce() -> Result<Taken<W>, tcp_proto::Error>,
+        give: impl FnOnce(u64) -> Result<H, tcp_proto::Error>,
+    ) -> Result<(H, tcp_proto::SockAddr), tcp_proto::Error> {
         if !scope::has(caller_badge, scope::TCP_UDP) {
             return Err(tcp_proto::Error::NotGranted);
-        }
-        if !is_writable_notification(ready.cap()) {
-            return Err(tcp_proto::Error::BadArgument);
         }
         let owner = owner_id(caller_badge);
         if !may_take(MAX_UDP, self.sockets.iter().map(|s| s.payer), payer) {
@@ -404,17 +402,7 @@ impl UdpDns {
             self.alloc_ephemeral(bind_ip).ok_or(tcp_proto::Error::NoRoom)?
         };
 
-        let Ok(Some(info)) = sys::inspect_slot(slots::SPACE, ring.cap().0) else {
-            return Err(tcp_proto::Error::BadMemory);
-        };
-        if info.ty != ObjectType::Frame || !UDP_RING_BITS.contains(&info.bits) {
-            return Err(tcp_proto::Error::BadMemory);
-        }
-        let lent =
-            mem::Lent::map(ring.cap(), info.bits, Rights(Rights::READ.0 | Rights::WRITE.0)).map_err(|_| tcp_proto::Error::BadMemory)?;
-        let (rx, tx) = udp_streams_in(&lent.region(), 1usize << info.bits).ok_or(tcp_proto::Error::BadMemory)?;
-        let ready = Watched::new(ready, self.note)?;
-        let requests = self.udp_requests_cap()?;
+        let Taken { memory, rx, tx, ready } = take()?;
 
         let id = loop {
             let cand = self.next_sock_id;
@@ -434,7 +422,7 @@ impl UdpDns {
         }
 
         let badge = BADGE_CHILD_BIT | (peer_scope << scope::SHIFT) | u64::from(id);
-        let socket = give(Rights::WRITE, badge)?;
+        let socket = give(badge)?;
         self.sockets.push(UdpSocket {
             id,
             owner,
@@ -443,8 +431,7 @@ impl UdpDns {
             bind: bind_ip,
             local_port,
             ready,
-            _lent: lent,
-            frame: ring,
+            memory,
             rx,
             tx,
             opts: default_udp_options(),
@@ -458,21 +445,14 @@ impl UdpDns {
             tx_body: [0; MAX_DGRAM],
         });
 
-        Ok(tcp_proto::OpenUdpV2Reply { socket, local: ip_to_sock(bind_ip, local_port), requests })
+        Ok((socket, ip_to_sock(bind_ip, local_port)))
     }
 
-    pub fn open_dns(
-        &self,
-        caller_badge: u64,
-        give: impl FnOnce(Rights, u64) -> Result<Handle, tcp_proto::Error>,
-    ) -> Result<tcp_proto::OpenDnsReply<Handle>, tcp_proto::Error> {
+    pub fn dns_badge(&self, caller_badge: u64) -> Result<u64, tcp_proto::Error> {
         if !scope::has(caller_badge, scope::TCP_DNS) {
             return Err(tcp_proto::Error::NotGranted);
         }
-        let caller_id = owner_id(caller_badge);
-        let badge = BADGE_CHILD_BIT | BADGE_DNS_BIT | (scope::DNS_LOOKUP << scope::SHIFT) | caller_id;
-        let resolver = give(Rights(Rights::WRITE.0 | Rights::GRANT.0), badge)?;
-        Ok(tcp_proto::OpenDnsReply { resolver })
+        Ok(BADGE_CHILD_BIT | BADGE_DNS_BIT | (scope::DNS_LOOKUP << scope::SHIFT) | owner_id(caller_badge))
     }
 
     fn resolve_local_ip(&self, bind: IpAddr, lease: Option<&Lease>, ipv6_ll: Option<Ipv6>, ipv6_global: Option<Ipv6>) -> Option<IpAddr> {
@@ -552,10 +532,14 @@ impl UdpDns {
         limit: usize,
     ) -> Vec<TxDatagram> {
         let mut out = Vec::new();
-        for sock in &mut self.sockets {
+        let all = self.sockets.len();
+        let first = self.first_sock;
+        for i in (0..all).map(|k| (first + k) % all) {
             if out.len() >= limit {
                 break;
             }
+            self.first_sock = i + 1;
+            let sock = &mut self.sockets[i];
             loop {
                 if out.len() >= limit {
                     break;
@@ -630,7 +614,7 @@ impl UdpDns {
                 out.push(TxDatagram { local, local_port: sock.local_port, dst, dst_port, data });
             }
             if sock.tx.room_needed() {
-                let _ = sys::signal(sock.ready.cap.cap());
+                sock.ready.signal();
             }
         }
         out
@@ -644,14 +628,6 @@ impl UdpDns {
             }
         }
         sleep
-    }
-
-    pub fn recv_from(&mut self, _badge: u64) -> Result<udp_proto::RecvFromReply<'_>, udp_proto::Error> {
-        Err(udp_proto::Error::WouldBlock)
-    }
-
-    pub fn recv_from_v2(&mut self, _badge: u64) -> Result<udp_proto::RecvFromV2Reply<'_>, udp_proto::Error> {
-        Err(udp_proto::Error::WouldBlock)
     }
 
     pub fn close_udp(&mut self, badge: u64) -> Result<udp_proto::CloseReply, udp_proto::Error> {
@@ -696,7 +672,7 @@ impl UdpDns {
         for sock in &mut self.sockets {
             if sock.rx_dirty {
                 sock.rx_dirty = false;
-                let _ = sys::signal(sock.ready.cap.cap());
+                sock.ready.signal();
             }
         }
     }
@@ -765,24 +741,15 @@ impl UdpDns {
         now: u64,
         name: &str,
         kind: dns_proto::QueryKind,
-        ready: Handle,
+        ready: impl FnOnce() -> Result<W::Ready, dns_proto::Error>,
     ) -> Result<(u32, Option<usize>), dns_proto::Error> {
         let trimmed = name.strip_suffix('.').unwrap_or(name);
         if !dns::validate_name(trimmed) {
             return Err(dns_proto::Error::InvalidName);
         }
-        if !is_writable_notification(ready.cap()) {
-            return Err(dns_proto::Error::Malformed);
-        }
         let owner = owner_id(badge);
         let slot = self.free_query(payer)?;
-        let id = loop {
-            let cand = self.next_query_id;
-            self.next_query_id = self.next_query_id.wrapping_add(1).max(1);
-            if !self.queries.iter().flatten().any(|q| q.id == cand) {
-                break cand;
-            }
-        };
+        let id = self.free_id();
 
         if is_localhost(trimmed) {
             let mut addrs = [IpAddr::V4(Ipv4::UNSPECIFIED); dns::MAX_ADDRS];
@@ -802,27 +769,36 @@ impl UdpDns {
                 }
                 _ => return Err(dns_proto::Error::Malformed),
             };
-            let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
-            let _ = sys::signal(ready.cap.cap());
-            self.set_query(slot, DnsQuery { id, owner, payer, ready, state: DnsState::Done(Ok((addrs, count, 3600))) });
+            let ready = ready()?;
+            ready.signal();
+            self.set_query(slot, DnsQuery { id, owner, payer, ready, state: DnsState::Done(Ok(Answer::Addresses(addrs, count, 3600))) });
             return Ok((id, None));
         }
 
         if let Some(hit) = self.cache_lookup(trimmed, kind.raw(), now) {
-            let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
-            let _ = sys::signal(ready.cap.cap());
-            self.set_query(slot, DnsQuery { id, owner, payer, ready, state: DnsState::Done(hit) });
+            let ready = ready()?;
+            ready.signal();
+            self.set_query(
+                slot,
+                DnsQuery {
+                    id,
+                    owner,
+                    payer,
+                    ready,
+                    state: DnsState::Done(hit.map(|(addrs, count, ttl_s)| Answer::Addresses(addrs, count, ttl_s))),
+                },
+            );
             return Ok((id, None));
         }
 
         let (server_idx, server) = next_dns_server(lease, ipv6_dns, 0).ok_or(dns_proto::Error::NoServer)?;
         let local_port = self.alloc_ephemeral(IpAddr::V4(Ipv4::UNSPECIFIED)).ok_or(dns_proto::Error::NoRoom)?;
-        let txid = (silica_rt::random::u64() & 0xFFFF) as u16;
+        let txid = (W::random() & 0xFFFF) as u16;
         let phase_aaaa = kind == dns_proto::QueryKind::Aaaa;
         let qtype = if phase_aaaa { dns::TYPE_AAAA } else { dns::TYPE_A };
         let mut query = [0u8; MAX_DNS_WIRE];
         let n = dns::build_query_type(&mut query, txid, trimmed, qtype, true).ok_or(dns_proto::Error::InvalidName)?;
-        let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
+        let ready = ready()?;
         self.set_query(
             slot,
             DnsQuery {
@@ -863,25 +839,21 @@ impl UdpDns {
         now: u64,
         name: &str,
         qtype: u16,
-        ready: Handle,
+        ready: impl FnOnce() -> Result<W::Ready, dns_proto::Error>,
     ) -> Result<(u32, Option<usize>), dns_proto::Error> {
         let trimmed = name.strip_suffix('.').unwrap_or(name);
         if !dns::validate_name(trimmed) || qtype == 0 {
             return Err(dns_proto::Error::InvalidName);
         }
-        if !is_writable_notification(ready.cap()) {
-            return Err(dns_proto::Error::Malformed);
-        }
         let owner = owner_id(badge);
         let slot = self.free_query(payer)?;
         let (server_idx, server) = next_dns_server(lease, ipv6_dns, 0).ok_or(dns_proto::Error::NoServer)?;
         let local_port = self.alloc_ephemeral(IpAddr::V4(Ipv4::UNSPECIFIED)).ok_or(dns_proto::Error::NoRoom)?;
-        let txid = (silica_rt::random::u64() & 0xFFFF) as u16;
+        let txid = (W::random() & 0xFFFF) as u16;
         let mut query = [0u8; MAX_DNS_WIRE];
         let n = dns::build_query_type(&mut query, txid, trimmed, qtype, true).ok_or(dns_proto::Error::InvalidName)?;
-        let ready = Watched::new(ready, self.note).map_err(|_| dns_proto::Error::NoRoom)?;
-        let id = self.next_query_id;
-        self.next_query_id = self.next_query_id.wrapping_add(1).max(1);
+        let ready = ready()?;
+        let id = self.free_id();
         self.set_query(
             slot,
             DnsQuery {
@@ -917,10 +889,10 @@ impl UdpDns {
         if matches!(self.queries[slot].as_ref().map(|q| &q.state), Some(DnsState::Pending { .. })) {
             return Err(dns_proto::Error::WouldBlock);
         }
-        let Some(DnsQuery { state: DnsState::DoneRr(res), .. }) = self.take_query(slot) else {
+        let Some(DnsQuery { state: DnsState::Done(answer), .. }) = self.take_query(slot) else {
             return Err(dns_proto::Error::NoSuch);
         };
-        let (bytes, count, ttl_s) = res?;
+        let Answer::Records(bytes, count, ttl_s) = answer? else { return Err(dns_proto::Error::NoSuch) };
         self.dns_rr_buf = bytes;
         Ok(dns_proto::PollRrReply { records: &self.dns_rr_buf, count, ttl_s })
     }
@@ -930,10 +902,10 @@ impl UdpDns {
         if matches!(self.queries[slot].as_ref().map(|q| &q.state), Some(DnsState::Pending { .. })) {
             return Err(dns_proto::Error::WouldBlock);
         }
-        let Some(DnsQuery { state: DnsState::Done(res), .. }) = self.take_query(slot) else {
+        let Some(DnsQuery { state: DnsState::Done(answer), .. }) = self.take_query(slot) else {
             return Err(dns_proto::Error::NoSuch);
         };
-        let (addrs, count, ttl_s) = res?;
+        let Answer::Addresses(addrs, count, ttl_s) = answer? else { return Err(dns_proto::Error::NoSuch) };
         let mut n = 0usize;
         for ip in addrs.iter().take(count as usize) {
             if let IpAddr::V4(v4) = *ip {
@@ -952,10 +924,10 @@ impl UdpDns {
         if matches!(self.queries[slot].as_ref().map(|q| &q.state), Some(DnsState::Pending { .. })) {
             return Err(dns_proto::Error::WouldBlock);
         }
-        let Some(DnsQuery { state: DnsState::Done(res), .. }) = self.take_query(slot) else {
+        let Some(DnsQuery { state: DnsState::Done(answer), .. }) = self.take_query(slot) else {
             return Err(dns_proto::Error::NoSuch);
         };
-        let (addrs, count, ttl_s) = res?;
+        let Answer::Addresses(addrs, count, ttl_s) = answer? else { return Err(dns_proto::Error::NoSuch) };
         for i in 0..count as usize {
             let (v6, hi, lo) = addrs[i].to_wire();
             self.dns_addrs_ip[i] = dns_proto::IpAddr { v6, hi, lo };
@@ -1001,13 +973,12 @@ impl UdpDns {
                         return None;
                     }
                     buf.truncate(written);
-                    q.state = DnsState::DoneRr(Ok((buf, count, ttl_s)));
+                    q.finish(Ok(Answer::Records(buf, count, ttl_s)));
                 }
-                Err(dns::ResponseError::NotFound) => q.state = DnsState::DoneRr(Err(dns_proto::Error::NotFound)),
-                Err(dns::ResponseError::ServerFailure) => q.state = DnsState::DoneRr(Err(dns_proto::Error::ServerFailure)),
-                Err(dns::ResponseError::Malformed) => q.state = DnsState::DoneRr(Err(dns_proto::Error::Malformed)),
+                Err(dns::ResponseError::NotFound) => q.finish(Err(dns_proto::Error::NotFound)),
+                Err(dns::ResponseError::ServerFailure) => q.finish(Err(dns_proto::Error::ServerFailure)),
+                Err(dns::ResponseError::Malformed) => q.finish(Err(dns_proto::Error::Malformed)),
             }
-            let _ = sys::signal(q.ready.cap.cap());
             return None;
         }
         let want_v4 = !*phase_aaaa;
@@ -1030,20 +1001,18 @@ impl UdpDns {
             }
             Err(dns::ResponseError::NotFound) => {}
             Err(dns::ResponseError::ServerFailure) => {
-                q.state = DnsState::Done(Err(dns_proto::Error::ServerFailure));
-                let _ = sys::signal(q.ready.cap.cap());
+                q.finish(Err(dns_proto::Error::ServerFailure));
                 return None;
             }
             Err(dns::ResponseError::Malformed) => {
-                q.state = DnsState::Done(Err(dns_proto::Error::Malformed));
-                let _ = sys::signal(q.ready.cap.cap());
+                q.finish(Err(dns_proto::Error::Malformed));
                 return None;
             }
         }
         if *kind == dns_proto::QueryKind::Both && !*phase_aaaa {
             *phase_aaaa = true;
             *need_tcp = false;
-            let new_txid = (silica_rt::random::u64() & 0xFFFF) as u16;
+            let new_txid = (W::random() & 0xFFFF) as u16;
             *txid = new_txid;
             if let Some(n) = dns::build_query_type(query, new_txid, name, dns::TYPE_AAAA, true) {
                 *query_len = n as u16;
@@ -1057,8 +1026,7 @@ impl UdpDns {
         let cached_name = name.clone();
         let cached_kind = kind.raw();
         let outcome = if final_count > 0 { Ok((final_addrs, final_count, final_ttl)) } else { Err(dns_proto::Error::NotFound) };
-        q.state = DnsState::Done(outcome);
-        let _ = sys::signal(q.ready.cap.cap());
+        q.finish(outcome.map(|(addrs, count, ttl_s)| Answer::Addresses(addrs, count, ttl_s)));
         self.cache_insert(&cached_name, cached_kind, outcome, now);
         None
     }
@@ -1102,20 +1070,19 @@ impl UdpDns {
         if dt.rx.len() >= 2 {
             let msg_len = u16::from_be_bytes([dt.rx[0], dt.rx[1]]) as usize;
             if dt.rx.len() >= 2 + msg_len {
-                let slot = dt.slot;
+                let query = dt.query;
                 let msg = dt.rx[2..2 + msg_len].to_vec();
                 dt.conn.close();
                 self.dns_tcp = None;
-                let follow_up = self.apply_dns_message(slot, now, &msg, true);
+                let follow_up = self.waiting_slot(query).and_then(|slot| self.apply_dns_message(slot, now, &msg, true));
                 return (true, follow_up);
             }
         }
         if dt.conn.is_closed() || dt.conn.error().is_some() {
-            let slot = dt.slot;
+            let query = dt.query;
             self.dns_tcp = None;
-            if let Some(q) = self.queries.get_mut(slot).and_then(Option::as_mut) {
-                q.state = DnsState::Done(Err(dns_proto::Error::ServerFailure));
-                let _ = sys::signal(q.ready.cap.cap());
+            if let Some(q) = self.waiting_slot(query).and_then(|slot| self.queries[slot].as_mut()) {
+                q.finish(Err(dns_proto::Error::ServerFailure));
             }
         }
         (true, None)
@@ -1123,32 +1090,33 @@ impl UdpDns {
 
     pub fn pump_dns_tcp(&mut self, now: u64, local_v4: Option<Ipv4>, local_v6: Option<Ipv6>, out: &mut impl Out) {
         if self.dns_tcp.is_none() {
-            let need = self.queries.iter().enumerate().find_map(|(slot, q_opt)| {
+            let need = self.queries.iter().find_map(|q_opt| {
                 let q = q_opt.as_ref()?;
                 match &q.state {
-                    DnsState::Pending { server, need_tcp: true, .. } => Some((slot, *server)),
+                    DnsState::Pending { server, need_tcp: true, .. } => Some((q.id, *server)),
                     _ => None,
                 }
             });
-            if let Some((slot, server)) = need {
+            if let Some((query, server)) = need {
                 let local = match server {
                     IpAddr::V4(_) => local_v4.map(IpAddr::V4),
                     IpAddr::V6(_) => local_v6.map(IpAddr::V6),
                 };
                 if let (Some(local), Some(local_port)) = (local, self.alloc_ephemeral(local.unwrap_or(IpAddr::V4(Ipv4::UNSPECIFIED)))) {
                     let ends = Endpoints { local, local_port, remote: server, remote_port: dns::PORT };
-                    let iss = (silica_rt::random::u64() & 0xFFFF_FFFF) as u32;
-                    let ts_off = (silica_rt::random::u64() >> 32) as u32;
+                    let iss = (W::random() & 0xFFFF_FFFF) as u32;
+                    let ts_off = (W::random() >> 32) as u32;
                     let bufs = Buffers { send: silica_rt::alloc::vec![0u8; 1024], receive: silica_rt::alloc::vec![0u8; 4096] };
                     let conn = Connection::connect(ends, iss, ts_off, 1460, bufs);
-                    self.dns_tcp = Some(DnsTcp { slot, conn, sent: false, rx: Vec::new(), deadline: now + DNS_TIMEOUT });
+                    self.dns_tcp = Some(DnsTcp { query, conn, sent: false, rx: Vec::new(), deadline: now + DNS_TIMEOUT });
                 }
             }
         }
+        let Some(query) = self.dns_tcp.as_ref().map(|dt| dt.query) else { return };
+        let slot = self.waiting_slot(query);
         let Some(dt) = self.dns_tcp.as_mut() else { return };
-        if now >= dt.deadline || self.queries.get(dt.slot).and_then(Option::as_ref).is_none() {
+        if now >= dt.deadline || slot.is_none() {
             dt.conn.abort();
-            let slot = dt.slot;
             let mut seg = [0u8; 1500];
             while out.room()
                 && let Some(n) = dt.conn.poll(now, &mut seg)
@@ -1157,18 +1125,15 @@ impl UdpDns {
                 out.send(e.local, e.remote, &seg[..n], false, 1460);
             }
             self.dns_tcp = None;
-            if let Some(q) = self.queries.get_mut(slot).and_then(Option::as_mut)
-                && matches!(q.state, DnsState::Pending { .. })
-            {
-                q.state = DnsState::Done(Err(dns_proto::Error::TimedOut));
-                let _ = sys::signal(q.ready.cap.cap());
+            if let Some(q) = slot.and_then(|slot| self.queries[slot].as_mut()) {
+                q.finish(Err(dns_proto::Error::TimedOut));
             }
             return;
         }
         dt.conn.on_time(now);
         if !dt.sent
             && dt.conn.state() == TcpState::Established
-            && let Some(DnsState::Pending { query, query_len, .. }) = self.queries.get(dt.slot).and_then(Option::as_ref).map(|q| &q.state)
+            && let Some(DnsState::Pending { query, query_len, .. }) = slot.and_then(|slot| self.queries[slot].as_ref()).map(|q| &q.state)
         {
             let len = *query_len as usize;
             let mut framed = [0u8; MAX_DNS_WIRE + 2];
@@ -1232,8 +1197,7 @@ impl UdpDns {
                 continue;
             };
             if now >= *timeout_at {
-                q.state = DnsState::Done(Err(dns_proto::Error::TimedOut));
-                let _ = sys::signal(q.ready.cap.cap());
+                q.finish(Err(dns_proto::Error::TimedOut));
             } else if !*need_tcp && now >= *retry_at {
                 *retry_at = now + DNS_RETRY;
                 match next_dns_server(lease, ipv6_dns, *server_idx + 1) {
@@ -1243,8 +1207,7 @@ impl UdpDns {
                         resend.push(slot);
                     }
                     None => {
-                        q.state = DnsState::Done(Err(dns_proto::Error::NoServer));
-                        let _ = sys::signal(q.ready.cap.cap());
+                        q.finish(Err(dns_proto::Error::NoServer));
                     }
                 }
             }
@@ -1255,7 +1218,7 @@ impl UdpDns {
     pub fn dns_pending_target(&self, slot: usize) -> Option<(IpAddr, u16, &[u8])> {
         match &self.queries.get(slot)?.as_ref()?.state {
             DnsState::Pending { server, local_port, query, query_len, .. } => Some((*server, *local_port, &query[..*query_len as usize])),
-            DnsState::Done(_) | DnsState::DoneRr(_) => None,
+            DnsState::Done(_) => None,
         }
     }
 
@@ -1267,8 +1230,7 @@ impl UdpDns {
             if let DnsState::Pending { server, .. } = q.state
                 && !server.is_v6()
             {
-                q.state = DnsState::Done(Err(dns_proto::Error::NoServer));
-                let _ = sys::signal(q.ready.cap.cap());
+                q.finish(Err(dns_proto::Error::NoServer));
             }
         }
     }

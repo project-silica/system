@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+use netd::udp_dns::{self, Taken, UdpDns};
+use netd::{DELEGATED_ID_BIT, Lives, Out, World, is_delegated, owner_id};
 use silica_idl_rt::CapList;
 use silica_inet::config::Settings;
 use silica_inet::dhcp_client::{self, Client, Event, Lease, To};
@@ -18,13 +20,13 @@ use silica_rt::ipc::Events;
 use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
 use silica_rt::mem::{self, Memory, Object};
 use silica_rt::mmio::Mmio;
+use silica_rt::ring::{StreamConsumer, StreamProducer};
 use silica_rt::sys::{self, Cap, ObjectType, Rights};
 use silica_rt::{ProcessInfo, println, slots};
 
 silica_rt::main!(main);
 
 mod tcp;
-mod udp_dns;
 
 const SECOND: u64 = 1_000_000_000;
 const ENDPOINT: Cap = Cap(slots::FIRST_GRANT);
@@ -113,7 +115,7 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
         probe: None,
         dropped: Dropped::default(),
         tcp: Some(tcp::Tcp::new(note.cap(), 1500, None, false, 0, 0)),
-        udp_dns: udp_dns::UdpDns::new(note.cap()),
+        udp_dns: UdpDns::default(),
         delegations: Delegations::new(ENDPOINT, note.cap()),
         resets: Vec::new(),
         resets_until: 0,
@@ -125,6 +127,54 @@ fn run(start: &ProcessInfo) -> Result<core::convert::Infallible, &'static str> {
     };
     s.try_attach_nic();
     silica_rt::ipc::serve_events(ENDPOINT, note.cap(), &mut s)
+}
+
+enum Machine {}
+
+struct RingMemory {
+    _lent: mem::Lent,
+    frame: Handle,
+}
+
+impl Lives for RingMemory {
+    fn is_alive(&self) -> bool {
+        matches!(sys::inspect_slot(slots::SPACE, self.frame.cap().0), Ok(Some(_)))
+    }
+}
+
+impl World for Machine {
+    type Ready = tcp::Watched;
+    type Memory = RingMemory;
+
+    fn random() -> u64 {
+        silica_rt::random::u64()
+    }
+}
+
+fn is_writable_notification(cap: Cap) -> bool {
+    matches!(
+        sys::inspect_slot(slots::SPACE, cap.0),
+        Ok(Some(info)) if info.ty == ObjectType::Notification && info.rights.has(Rights::WRITE)
+    )
+}
+
+fn dns_ready(ready: Handle, note: Cap) -> Result<tcp::Watched, dns_proto::Error> {
+    if !is_writable_notification(ready.cap()) {
+        return Err(dns_proto::Error::Malformed);
+    }
+    tcp::Watched::new(ready, note).map_err(|_| dns_proto::Error::NoRoom)
+}
+
+fn udp_ring(ring: Handle) -> Result<(RingMemory, StreamProducer, StreamConsumer), proto::Error> {
+    let Ok(Some(info)) = sys::inspect_slot(slots::SPACE, ring.cap().0) else {
+        return Err(proto::Error::BadMemory);
+    };
+    if info.ty != ObjectType::Frame || !udp_dns::RING_BITS.contains(&info.bits) {
+        return Err(proto::Error::BadMemory);
+    }
+    let lent = mem::Lent::map(ring.cap(), info.bits, Rights(Rights::READ.0 | Rights::WRITE.0)).map_err(|_| proto::Error::BadMemory)?;
+    let (rx, tx) = udp_dns::streams_in(&lent.region(), 1usize << info.bits).ok_or(proto::Error::BadMemory)?;
+    Ok((RingMemory { _lent: lent, frame: ring }, rx, tx))
 }
 
 const TIME_PORTS: core::ops::Range<u16> = 50_000..60_000;
@@ -259,16 +309,16 @@ impl Delegations {
     }
 
     fn client(&self, badge: u64) -> Option<&DelegatedClient> {
-        let owner = tcp::owner_id(badge);
+        let owner = owner_id(badge);
         self.clients.iter().find(|c| c.owner == owner)
     }
 
     fn payer(&self, badge: u64) -> Payer {
-        self.client(badge).map_or(Payer::service(tcp::owner_id(badge)), |c| c.payer)
+        self.client(badge).map_or(Payer::service(owner_id(badge)), |c| c.payer)
     }
 
     fn admitted(&self, badge: u64) -> u64 {
-        if !tcp::is_delegated(badge) || self.client(badge).is_some() { badge } else { badge & !(scope::of(u64::MAX) << scope::SHIFT) }
+        if !is_delegated(badge) || self.client(badge).is_some() { badge } else { badge & !(scope::of(u64::MAX) << scope::SHIFT) }
     }
 
     fn give(&self, caller: u64, rights: Rights, badge: u64) -> Result<Handle, proto::Error> {
@@ -282,13 +332,13 @@ impl Delegations {
         if !scope::tcp_lends(caller_badge, requested_scopes) {
             return Err(proto::Error::NotGranted);
         }
-        let by = tcp::owner_id(caller_badge);
+        let by = owner_id(caller_badge);
         let payer = self.payer(by);
         if !may_take(DELEGATED, self.clients.iter().map(|c| c.payer), payer) {
             return Err(proto::Error::NoRoom);
         }
         let owner = loop {
-            let owner = tcp::DELEGATED_ID_BIT | u64::from(self.next_id);
+            let owner = DELEGATED_ID_BIT | u64::from(self.next_id);
             self.next_id = self.next_id.wrapping_add(1);
             if self.client(owner).is_none() {
                 break owner;
@@ -302,7 +352,7 @@ impl Delegations {
         Ok(proto::DelegateReply { net })
     }
 
-    fn reap_revoked(&mut self, mut tcp: Option<&mut tcp::Tcp>, udp_dns: &mut udp_dns::UdpDns) {
+    fn reap_revoked(&mut self, mut tcp: Option<&mut tcp::Tcp>, udp_dns: &mut UdpDns<Machine>) {
         let mut dead = Vec::new();
         self.clients.retain(|c| {
             let lives = c.watch.is_alive() && !dead.contains(&c.by);
@@ -443,7 +493,7 @@ struct Stack {
     probe: Option<Probe>,
     dropped: Dropped,
     tcp: Option<tcp::Tcp>,
-    udp_dns: udp_dns::UdpDns,
+    udp_dns: UdpDns<Machine>,
     delegations: Delegations,
     caller: u64,
     resets: Vec<tcp::Kept>,
@@ -704,7 +754,7 @@ impl Stack {
         if self.nic.is_some() && self.udp_dns.has_dns_tcp_work() {
             let local_v4 = self.lease.map(|l| l.address);
             let local_v6 = self.ipv6.global.or(Some(self.ipv6.link_local));
-            let mut ud = core::mem::replace(&mut self.udp_dns, udp_dns::UdpDns::new_empty(self.note));
+            let mut ud = core::mem::take(&mut self.udp_dns);
             ud.pump_dns_tcp(now, local_v4, local_v6, self);
             self.udp_dns = ud;
         }
@@ -713,7 +763,7 @@ impl Stack {
         let asleep = tcp.sleep() && self.udp_dns.sleep_udp();
         self.tcp = Some(tcp);
         let nic_asleep = self.nic.as_mut().is_none_or(Interface::sleep);
-        self.more = (blocked && tcp::Out::room(self)) || !asleep || !nic_asleep;
+        self.more = (blocked && Out::room(self)) || !asleep || !nic_asleep;
     }
 
     fn dispatch_udp_tx(&mut self, local: IpAddr, local_port: u16, dst: IpAddr, dst_port: u16, data: &[u8]) {
@@ -1784,7 +1834,7 @@ impl Stack {
     }
 }
 
-impl tcp::Out for Stack {
+impl Out for Stack {
     fn room(&self) -> bool {
         self.nic.is_none() || (self.free != 0 && (self.bursts.is_none() || self.bursts_free != 0))
     }
@@ -1953,13 +2003,14 @@ impl proto::Server<Handle> for Stack {
         Ok(proto::InspectReply { ipv4, prefix, router, rx_dropped, active_conns, time_wait_conns, listeners })
     }
 
-    fn open_udp(&mut self, port: u16, ready: Handle) -> Result<proto::OpenUdpReply<Handle>, proto::Error> {
-        self.udp_dns.open_udp(self.caller, port, ready)
+    fn open_udp(&mut self, _port: u16, _ready: Handle) -> Result<proto::OpenUdpReply<Handle>, proto::Error> {
+        Err(if scope::has(self.caller, scope::TCP_UDP) { proto::Error::BadMemory } else { proto::Error::NotGranted })
     }
 
     fn open_dns(&mut self) -> Result<proto::OpenDnsReply<Handle>, proto::Error> {
         let caller = self.caller;
-        self.udp_dns.open_dns(caller, |rights, badge| self.delegations.give(caller, rights, badge))
+        let badge = self.udp_dns.dns_badge(caller)?;
+        Ok(proto::OpenDnsReply { resolver: self.delegations.give(caller, Rights(Rights::WRITE.0 | Rights::GRANT.0), badge)? })
     }
 
     fn get_config(&mut self) -> Result<proto::GetConfigReply, proto::Error> {
@@ -2065,7 +2116,20 @@ impl proto::Server<Handle> for Stack {
     fn open_udp_v2(&mut self, bind: proto::SockAddr, ring: Handle, ready: Handle) -> Result<proto::OpenUdpV2Reply<Handle>, proto::Error> {
         let caller = self.caller;
         let payer = self.delegations.payer(caller);
-        self.udp_dns.open_udp_v2(caller, payer, bind, ring, ready, |rights, badge| self.delegations.give(caller, rights, badge))
+        let note = self.note;
+        let mut requests = None;
+        let take = || {
+            if !is_writable_notification(ready.cap()) {
+                return Err(proto::Error::BadArgument);
+            }
+            let (memory, rx, tx) = udp_ring(ring)?;
+            let ready = tcp::Watched::new(ready, note)?;
+            requests = Some(lend(note, Rights::WRITE, tcp::UDP_TX_BIT).map_err(|_| proto::Error::NoRoom)?);
+            Ok(Taken { memory, rx, tx, ready })
+        };
+        let (socket, local) =
+            self.udp_dns.open_udp(caller, payer, bind, take, |badge| self.delegations.give(caller, Rights::WRITE, badge))?;
+        Ok(proto::OpenUdpV2Reply { socket, local, requests: requests.ok_or(proto::Error::NoRoom)? })
     }
 
     fn inspect_v2(&mut self) -> Result<proto::InspectV2Reply, proto::Error> {
@@ -2125,7 +2189,7 @@ impl udp_proto::Server<Handle> for Stack {
     }
 
     fn recv_from<'a>(&'a mut self) -> Result<udp_proto::RecvFromReply<'a>, udp_proto::Error> {
-        self.udp_dns.recv_from(self.caller)
+        Err(udp_proto::Error::WouldBlock)
     }
 
     fn close(&mut self) -> Result<udp_proto::CloseReply, udp_proto::Error> {
@@ -2153,7 +2217,7 @@ impl udp_proto::Server<Handle> for Stack {
     }
 
     fn recv_from_v2<'a>(&'a mut self) -> Result<udp_proto::RecvFromV2Reply<'a>, udp_proto::Error> {
-        self.udp_dns.recv_from_v2(self.caller)
+        Err(udp_proto::Error::WouldBlock)
     }
 
     fn set_options(&mut self, options: udp_proto::UdpOptions) -> Result<udp_proto::SetOptionsReply, udp_proto::Error> {
@@ -2179,6 +2243,7 @@ impl dns_proto::Server<Handle> for Stack {
         let ipv6_dns = self.ipv6.dns;
         let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
         let payer = self.delegations.payer(self.caller);
+        let note = self.note;
         let (query_id, slot) = self.udp_dns.dns_query_v2(
             self.caller,
             payer,
@@ -2187,7 +2252,7 @@ impl dns_proto::Server<Handle> for Stack {
             now,
             name,
             dns_proto::QueryKind::A,
-            ready,
+            || dns_ready(ready, note),
         )?;
         if let Some(slot) = slot {
             self.send_dns_slot(slot);
@@ -2213,8 +2278,11 @@ impl dns_proto::Server<Handle> for Stack {
         let ipv6_dns = self.ipv6.dns;
         let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
         let payer = self.delegations.payer(self.caller);
+        let note = self.note;
         let (query_id, slot) =
-            self.udp_dns.dns_query_v2(self.caller, payer, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, kind, ready)?;
+            self.udp_dns.dns_query_v2(self.caller, payer, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, kind, || {
+                dns_ready(ready, note)
+            })?;
         if let Some(slot) = slot {
             self.send_dns_slot(slot);
         }
@@ -2230,8 +2298,11 @@ impl dns_proto::Server<Handle> for Stack {
         let ipv6_dns = self.ipv6.dns;
         let ipv6_dns_count = if self.nic.is_some() { self.ipv6.dns_count } else { 0 };
         let payer = self.delegations.payer(self.caller);
+        let note = self.note;
         let (query_id, slot) =
-            self.udp_dns.dns_query_rr(self.caller, payer, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, qtype, ready)?;
+            self.udp_dns.dns_query_rr(self.caller, payer, self.lease.as_ref(), &ipv6_dns[..ipv6_dns_count], now, name, qtype, || {
+                dns_ready(ready, note)
+            })?;
         if let Some(slot) = slot {
             self.send_dns_slot(slot);
         }

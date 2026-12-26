@@ -1,3 +1,4 @@
+use netd::{Lives, Out, Ready, ip_to_sock, owner_id, sock_to_ip};
 use silica_inet::share::{Payer, may_take};
 use silica_inet::tcp::{ACK, Header, Options, RST, ResetRecovery, SYN, Segment};
 use silica_inet::tcp_conn::{Buffers, Connection, Endpoints, Error as Failure, State, TimeWait};
@@ -17,8 +18,6 @@ pub const UDP_TX_BIT: u64 = 1 << 7;
 pub const GONE: u64 = 1 << 8;
 pub const FIRST_BIT: u32 = 10;
 const BITS: u32 = 64 - FIRST_BIT;
-pub const DELEGATED_ID_BIT: u64 = 1 << 39;
-const OWNER_ID_MASK: u64 = (1u64 << scope::SHIFT) - 1;
 const LISTENERS: usize = 32;
 const CONNECTIONS: usize = 256;
 const TIME_WAITING: usize = 1024;
@@ -107,24 +106,6 @@ impl Listener {
     }
 }
 
-pub fn sock_to_ip(addr: &SockAddr) -> IpAddr {
-    IpAddr::from_wire(addr.v6, addr.hi, addr.lo)
-}
-
-pub fn ip_to_sock(ip: IpAddr, port: u16) -> SockAddr {
-    let (v6, hi, lo) = ip.to_wire();
-    SockAddr { v6, hi, lo, port }
-}
-
-#[inline]
-pub const fn owner_id(badge: u64) -> u64 {
-    badge & OWNER_ID_MASK
-}
-
-pub const fn is_delegated(badge: u64) -> bool {
-    owner_id(badge) >> 32 == DELEGATED_ID_BIT >> 32
-}
-
 pub(crate) struct Watched {
     _notice: Handle,
     pub(crate) cap: Handle,
@@ -143,17 +124,18 @@ impl Watched {
         }
         Ok(Watched { _notice: notice, cap })
     }
+}
 
-    pub(crate) fn is_alive(&self) -> bool {
+impl Lives for Watched {
+    fn is_alive(&self) -> bool {
         matches!(sys::inspect_slot(slots::SPACE, self.cap.cap().0), Ok(Some(_)))
     }
 }
 
-pub trait Out {
-    fn room(&self) -> bool;
-    fn send(&mut self, local: IpAddr, remote: IpAddr, segment: &[u8], partial: bool, mss: u16);
-    #[allow(clippy::too_many_arguments)]
-    fn send_parts(&mut self, now: u64, local: IpAddr, remote: IpAddr, head: &[u8], p1: &[u8], p2: &[u8], mss: u16);
+impl Ready for Watched {
+    fn signal(&self) {
+        let _ = sys::signal(self.cap.cap());
+    }
 }
 
 pub struct Tcp {

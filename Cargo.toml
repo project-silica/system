@@ -119,6 +119,7 @@ default-members = [
     "logd",
     "pkgstore",
     "httpd",
+    "netd",
     "storage/interop",
     "net",
     "inet",
