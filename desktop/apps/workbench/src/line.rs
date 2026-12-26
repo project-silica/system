@@ -74,12 +74,12 @@ mod tests {
 
     #[test]
     fn paths_stay_in_the_tree() {
-        let r = |path| resolve(Path::new("/home"), Path::new("/home/src/a"), path);
-        assert_eq!(r("b.c"), Path::new("/home/src/a/b.c"));
-        assert_eq!(r("../b/./c"), Path::new("/home/src/b/c"));
-        assert_eq!(r("~"), Path::new("/home"));
-        assert_eq!(r("~/x"), Path::new("/home/x"));
-        assert_eq!(r("~x"), Path::new("/home/src/a/~x"));
+        let r = |path| resolve(Path::new("/projects"), Path::new("/projects/src/a"), path);
+        assert_eq!(r("b.c"), Path::new("/projects/src/a/b.c"));
+        assert_eq!(r("../b/./c"), Path::new("/projects/src/b/c"));
+        assert_eq!(r("~"), Path::new("/projects"));
+        assert_eq!(r("~/x"), Path::new("/projects/x"));
+        assert_eq!(r("~x"), Path::new("/projects/src/a/~x"));
         assert_eq!(r("/bundle/bin"), Path::new("/bundle/bin"));
         assert_eq!(r("../../../../.."), Path::new("/"));
     }
