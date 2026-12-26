@@ -5,8 +5,8 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-const TARGET: &str = if cfg!(target_arch = "aarch64") { "aarch64-projectsilica-silica" } else { "amd64-projectsilica-silica" };
-const KERNEL_TARGET: &str = if cfg!(target_arch = "aarch64") { "aarch64-unknown-none-softfloat" } else { "x86_64-unknown-none" };
+mod arch;
+use arch::{KERNEL_TARGET, MARCH, TARGET};
 
 static FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -262,8 +262,7 @@ fn cargo_itself() {
     let unpacked = unpacked.next().map(|dir| dir.path().display().to_string()).unwrap_or_default();
     let maps = [("/work/target", "/built"), ("/cargo", "/source"), (&unpacked, "/crates")];
     let maps = maps.map(|(from, to)| format!("-prefix-map={from}={to}"));
-    let march = if cfg!(target_arch = "aarch64") { "armv8-a" } else { "x86-64-v3" };
-    let c = format!("--target={TARGET} --sysroot=/sdk/sysroot/{TARGET} -march={march} -ffile{}", maps.join(" -ffile"));
+    let c = format!("--target={TARGET} --sysroot=/sdk/sysroot/{TARGET} -march={MARCH} -ffile{}", maps.join(" -ffile"));
     let rust = maps.each_ref().map(|map| format!("'--remap-path{}'", map.replace("-prefix-map", "-prefix")));
     let rust = format!("target.{TARGET}.rustflags=[{}]", rust.join(","));
     let of = |tool: &str| format!("{tool}_{}", TARGET.replace('-', "_"));
