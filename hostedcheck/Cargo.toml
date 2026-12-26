@@ -16,7 +16,7 @@ needs = [
 ]
 logs = 3
 files = ["hosted-std", "hosted-c"]
-memory = 25
+memory = 27
 start = "check:hosted"
 
 [[bin]]

@@ -13,9 +13,9 @@ use silica_proc::{FAULT_BADGE, Grant, Parent, Program, spawn};
 use silica_protocols::fs::directory as dir;
 use silica_protocols::fs::file;
 use silica_protocols::net::tcp as net_tcp;
-use silica_protocols::system::manager;
-use silica_rt::ipc::{Channel, Handle, free_slot, release_slot};
-use silica_rt::mem::{self, Lent, Object};
+use silica_protocols::system::{manager, pressure};
+use silica_rt::ipc::{Channel, Handle, Listener, free_slot, release_slot};
+use silica_rt::mem::{self, Lent, Object, UntypedLease};
 use silica_rt::ring::Producer;
 use silica_rt::sys::{self, Cap, ObjectType, Rights, Wait};
 use silica_rt::{EXIT_LABEL, ProcessInfo, println, slots};
@@ -74,11 +74,18 @@ fn drained(ring: Cap) {
 fn directory(parent: &mut Dir, name: &str, file: &str, text: &[u8]) -> Result<(Dir, Handle), String> {
     let h = parent.create_dir(name).map_err(|e| format!("creating {name}: {e:?}"))?.dir;
     let mut d: Dir = dir::Client::from(Channel::new(h.cap()));
-    let fh = d.create_file(file).map_err(|e| format!("creating {name}/{file}: {e:?}"))?.file;
-    let mut f: file::Client<Channel, Handle> = file::Client::from(Channel::new(fh.cap()));
-    f.write(0, text).map_err(|e| format!("writing {name}/{file}: {e:?}"))?;
-    f.sync().map_err(|e| format!("syncing {name}/{file}: {e:?}"))?;
+    write(&mut d, file, text)?;
     Ok((d, h))
+}
+
+fn write(dir: &mut Dir, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let h = dir.create_file(name).map_err(|e| format!("creating {name}: {e:?}"))?.file;
+    let mut f: file::Client<Channel, Handle> = file::Client::from(Channel::new(h.cap()));
+    for (n, some) in bytes.chunks(2048).enumerate() {
+        f.write(n as u64 * 2048, some).map_err(|e| format!("writing {name}: {e:?}"))?;
+    }
+    f.sync().map_err(|e| format!("syncing {name}: {e:?}"))?;
+    Ok(())
 }
 
 fn where_stuck(name: &str, child: &silica_proc::Child) {
@@ -112,6 +119,9 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
     let (mut work, work_cap) = directory(root, &format!("hosted-{name}"), "given.txt", b"given by the parent\n")?;
     let (mut ro_full, _ro_cap) = directory(root, &format!("hosted-{name}-ro"), "readme.txt", b"read only\n")?;
     let ro = ro_full.restrict(READ).map_err(|e| format!("restrict: {e:?}"))?.dir;
+    if name == "net" {
+        write(&mut ro_full, "program", &image)?;
+    }
     let note = Object::new(ObjectType::Notification, 0).map_err(|_| "no memory for a notification")?;
     work.watch(lend(note.cap(), Rights::WRITE)?).map_err(|e| format!("watch: {e:?}"))?;
     let theirs = lend(work_cap.cap(), Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::GRANT.0))?;
@@ -145,7 +155,6 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
         ..Program::new(&image, id)
     };
     let mut child = spawn(parent, &prog).map_err(|e| format!("hosted-{name} did not start: {e:?}"))?;
-    drop(dns_handle);
     println!("hostedcheck: hosted-{name} started");
     let deadline = silica_rt::clock().now() + LIMIT_NS;
     let mut revoked = false;
@@ -192,6 +201,7 @@ fn run(parent: &Parent, root: &mut Dir, name: &str, slot: u64, id: u64, log: Opt
         }
     };
     child.destroy().map_err(|e| format!("hosted-{name} cannot be destroyed: {e:?}"))?;
+    drop(dns_handle);
     unsafe { note.destroy() };
     result?;
     if name == "std" && !lockable(&mut work, true)? {
@@ -231,6 +241,71 @@ fn faults(parent: &Parent, (name, kind, address): (&str, sys::Fault, u64), id: u
     result
 }
 
+#[derive(Default)]
+struct Bank {
+    lent: Vec<(u64, u64, UntypedLease)>,
+    loans: u64,
+    most: u64,
+    emptied: u32,
+}
+
+impl pressure::Server<Handle> for Bank {
+    fn level(&mut self) -> Result<pressure::LevelReply, pressure::Error> {
+        Err(pressure::Error::Invalid)
+    }
+    fn subscribe(&mut self, _: Handle) -> Result<pressure::SubscribeReply, pressure::Error> {
+        Err(pressure::Error::Invalid)
+    }
+    fn acquire_lease(&mut self, _: u8, _: Handle) -> Result<pressure::AcquireLeaseReply<Handle>, pressure::Error> {
+        Err(pressure::Error::Invalid)
+    }
+    fn set_level(&mut self, _: pressure::Level) -> Result<pressure::SetLevelReply, pressure::Error> {
+        Err(pressure::Error::Invalid)
+    }
+    fn grow(&mut self, bits: u8) -> Result<pressure::GrowReply<Handle>, pressure::Error> {
+        let (root, [low, high]) = UntypedLease::halves(bits).map_err(|_| pressure::Error::NoMemory)?;
+        self.loans += 1;
+        self.lent.push((self.loans, 1 << bits, root));
+        self.most = self.most.max(self.lent.iter().map(|l| l.1).sum());
+        Ok(pressure::GrowReply { lease_id: self.loans, low, high })
+    }
+    fn release_lease(&mut self, id: u64) -> Result<pressure::ReleaseLeaseReply, pressure::Error> {
+        let at = self.lent.iter().position(|l| l.0 == id).ok_or(pressure::Error::Invalid)?;
+        self.lent.remove(at);
+        self.emptied += u32::from(self.lent.is_empty());
+        Ok(pressure::ReleaseLeaseReply {})
+    }
+}
+
+fn growth(parent: &Parent, id: u64) -> Result<(), String> {
+    const SESSION: u64 = 1 << 32;
+    let image = image(IMAGES[0].1)?;
+    let before = mem::available();
+    let call = Rights(Rights::WRITE.0 | Rights::GRANT.0);
+    let grants = [Grant::badged(parent.exit, call, SESSION)];
+    let prog = Program { mem_bits: 24, grants: &grants, options: b"mode=growth pressure=0", aspace_bits: 17, ..Program::new(&image, id) };
+    let child = spawn(parent, &prog).map_err(|e| format!("growth did not start: {e:?}"))?;
+    let (mut bank, mut listener) = (Bank::default(), Listener::new(parent.exit));
+    let ended = loop {
+        let m = listener.recv(Wait::Until(silica_rt::clock().now() + LIMIT_NS)).map_err(|e| format!("growth: told nothing: {e:?}"))?;
+        if m.badge != SESSION {
+            break m.badge == id && m.info.label() == EXIT_LABEL && m.words[0] == 0;
+        }
+        listener.answer(&m, |req, caps, reply, reply_caps| pressure::dispatch(&mut bank, req, caps, reply, reply_caps));
+    };
+    child.destroy().map_err(|e| format!("growth cannot be destroyed: {e:?}"))?;
+    let (most, emptied, held) = (bank.most >> 20, bank.emptied, bank.lent.len());
+    drop(bank);
+    let _ = mem::trim();
+    let left = before.saturating_sub(mem::available());
+    if !ended || most < 32 || emptied < 3 || held == 0 || left > 64 << 10 {
+        return Err(format!(
+            "growth: ended well {ended}, borrowed {most} MiB, all back {emptied} times, {held} loans at its end, {left} bytes lost"
+        ));
+    }
+    Ok(())
+}
+
 fn main(info: &'static ProcessInfo) -> i64 {
     let Some(scratch) = mem::reserve(1 << 21, 1 << 21) else {
         println!("ERROR: hostedcheck: no address space to start a program with");
@@ -260,6 +335,13 @@ fn main(info: &'static ProcessInfo) -> i64 {
                 println!("ERROR: hostedcheck: {e}");
                 failed += 1;
             }
+        }
+    }
+    match growth(&parent, (IMAGES.len() + FAULTS.len()) as u64 + 1) {
+        Ok(()) => println!("TEST hosted.growth PASS"),
+        Err(e) => {
+            println!("ERROR: hostedcheck: {e}");
+            failed += 1;
         }
     }
     for (ring, _) in logs.iter().flatten() {

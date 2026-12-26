@@ -75,6 +75,62 @@ fn polls_meet_writers(listener: &TcpListener) -> bool {
     (0..4).all(|_| pair())
 }
 
+fn the_network_is_given(listener: &TcpListener) {
+    use std::os::silica::process::{CommandExt, DirAccess, Image};
+    let image = Image::open("/ro/program").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let child = |memory: u64, asked: [&str; 2]| {
+        let mut child = std::process::Command::new("hosted-std");
+        child.image(&image, memory).args(asked).env_clear().grant_dir("ro", "/ro", DirAccess::Read);
+        child
+    };
+    let holds = |memory| child(memory, ["holds", "4194304"]).status().unwrap().code();
+    check("a child of 6 MiB can hold 4", holds(6 << 20) == Some(HELD));
+    check("and one of 4 MiB cannot", holds(4 << 20) == Some(REFUSED));
+    let child = |given: bool| {
+        let mut child = child(4 << 20, ["reaches", &port]);
+        if given {
+            child.grant_network();
+        }
+        child.status().unwrap().code()
+    };
+    let mut near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut far, _) = listener.accept().unwrap();
+    check("a child that is given no network has none", child(false) == Some(REFUSED));
+    check("a child that is given the network has it", child(true) == Some(REACHED));
+    let mut said = [0; 5];
+    near.write_all(b"still").unwrap();
+    far.read_exact(&mut said).unwrap();
+    check("and its parent's connections stay the parent's", &said == b"still");
+}
+
+const REACHED: i32 = 40;
+const REFUSED: i32 = 41;
+const HELD: i32 = 42;
+
+fn holds(bytes: &str) -> i32 {
+    let bytes = bytes.parse().unwrap();
+    let mut held = Vec::new();
+    if held.try_reserve_exact(bytes).is_err() {
+        return REFUSED;
+    }
+    held.resize(bytes, 1u8);
+    if std::hint::black_box(held).iter().all(|byte| *byte == 1) { HELD } else { 1 }
+}
+
+fn reaches(port: &str) -> i32 {
+    let names = kind(("localhost.", 80).to_socket_addrs());
+    let connects = kind(TcpStream::connect((Ipv4Addr::LOCALHOST, port.parse().unwrap())));
+    match (names, connects) {
+        (None, None) => REACHED,
+        (Some(_), Some(ErrorKind::PermissionDenied)) => REFUSED,
+        other => {
+            println!("hosted-std: a child's network: {other:?}");
+            1
+        }
+    }
+}
+
 fn run_phase3_net_mode() {
     println!("hosted-net: started");
     check("loopback-listen refuses wildcard IPv4 bind", kind(TcpListener::bind("0.0.0.0:9999")) == Some(ErrorKind::PermissionDenied));
@@ -122,6 +178,7 @@ fn run_phase3_net_mode() {
         server.read_exact(&mut buf[..tag.len()]).unwrap();
         check("dual-stack loopback TCP payload matches", &buf[..tag.len()] == tag);
     }
+    the_network_is_given(&l4);
     drop(l4);
     drop(l6);
 
@@ -313,12 +370,16 @@ fn threads_meet_and_end() {
 }
 
 fn threads_and_memory() {
-    let round = |n| (0..n).for_each(|_| thread::spawn(|| ()).join().unwrap());
-    round(50);
+    let brief = || thread::spawn(|| ()).join().unwrap();
+    (0..50).for_each(|_| brief());
     let before = arch::memory_available();
-    round(1000);
-    let lost = before.saturating_sub(arch::memory_available());
-    check("a thousand threads ended leave nothing behind", lost < 256 << 10);
+    let most = (0..1000).map(|_| {
+        brief();
+        before.saturating_sub(arch::memory_available())
+    });
+    let most = most.max().unwrap_or(0);
+    println!("hosted-std: a joined thread left at most {} KiB", most >> 10);
+    check("a thread joined has given its memory back, a thousand times", most < 256 << 10);
 
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let mut held = Vec::with_capacity(1024);
@@ -343,6 +404,28 @@ fn threads_and_memory() {
     check("and it can start others then", thread::Builder::new().spawn(|| 7).is_ok_and(|t| t.join().is_ok_and(|v| v == 7)));
 }
 
+fn grows_by_what_is_lent() {
+    const MIB: usize = 1 << 20;
+    let filled = |bytes: usize, seed: u64| {
+        let mut v = Vec::new();
+        v.try_reserve_exact(bytes / 8).ok()?;
+        v.extend((0..(bytes / 8) as u64).map(|i| i ^ seed));
+        Some(v)
+    };
+    let whole = |v: &Vec<u64>, seed: u64| v.iter().zip(0..).all(|(v, i): (_, u64)| *v == i ^ seed);
+    for round in 0..3 {
+        let heap = filled(24 * MIB, round);
+        let stacks: Vec<_> = (0..6).map(|_| thread::Builder::new().stack_size(4 * MIB).spawn(|| 1)).collect();
+        check("threads have stacks in borrowed memory", stacks.into_iter().all(|t| t.is_ok_and(|t| t.join().is_ok())));
+        check("a program of 16 MiB fills 24 more", heap.is_some_and(|v| whole(&v, round)));
+        println!("hosted-std: round {round} over");
+        thread::sleep(Duration::from_millis(1));
+    }
+    let held = filled(24 * MIB, 9);
+    check("and ends holding them", held.as_ref().is_some_and(|v| whole(v, 9)));
+    std::process::exit(0);
+}
+
 fn asked_for_stack() {
     fn down(n: usize) -> usize {
         let mut frame = [0u8; 16 << 10];
@@ -355,9 +438,19 @@ fn asked_for_stack() {
 }
 
 fn main() {
+    if let [_, what, with] = &std::env::args().collect::<Vec<_>>()[..] {
+        match what.as_str() {
+            "reaches" => std::process::exit(reaches(with)),
+            "holds" => std::process::exit(holds(with)),
+            _ => {}
+        }
+    }
     if std::env::var("mode").as_deref() == Ok("net") {
         run_phase3_net_mode();
         return;
+    }
+    if std::env::var("mode").as_deref() == Ok("growth") {
+        grows_by_what_is_lent();
     }
     if let Ok(mode) = std::env::var("fault") {
         arch::unexpected_fault(&mode);
