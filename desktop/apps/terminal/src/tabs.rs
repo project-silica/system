@@ -185,6 +185,49 @@ mod tests {
         assert!(term.history().is_empty());
     }
     #[test]
+    fn lines_without_an_end_do_not_fill_the_memory() {
+        let mut term = TerminalState::new(640, 420);
+        term.set_scrollback_limit(4000);
+        let long = "\t".repeat(8 << 10);
+        for _ in 0..4000 {
+            term.push_line(&long, LineKind::Normal);
+        }
+        let held = |term: &TerminalState| term.scrollback().iter().map(|l| l.text.len()).sum::<usize>();
+        assert!(held(&term) <= 2 * MAX_SCROLLBACK_BYTES, "{}", held(&term));
+        term.show();
+        assert!(held(&term) <= MAX_SCROLLBACK_BYTES && held(&term) > MAX_SCROLLBACK_BYTES / 2, "{}", held(&term));
+        term.push_line(&"x".repeat(MAX_SCROLLBACK_BYTES + 1), LineKind::Normal);
+        term.push_line("last", LineKind::Normal);
+        term.show();
+        assert_eq!(term.scrollback().len(), 1);
+        term.clear_scrollback();
+        term.push_line("after", LineKind::Normal);
+        term.show();
+        assert_eq!(term.scrollback().len(), 1);
+    }
+    #[test]
+    fn what_is_selected_stays_selected_while_lines_go() {
+        let mut term = TerminalState::new(640, 420);
+        for i in 0..MAX_SCROLLBACK_LINES {
+            term.push_line(&format!("line {i}"), LineKind::Normal);
+        }
+        term.show();
+        term.scroll_up(20);
+        (term.sel_anchor, term.sel_cursor) = (Some((200, 0)), Some((201, 4)));
+        let selected = term.selected_text();
+        assert_eq!(selected.as_deref(), Some("line 200\nline"));
+        for _ in 0..100 {
+            term.push_line("more", LineKind::Normal);
+        }
+        term.show();
+        assert_eq!(term.selected_text(), selected);
+        for _ in 0..200 {
+            term.push_line("more", LineKind::Normal);
+        }
+        term.show();
+        assert!(!term.has_selection());
+    }
+    #[test]
     fn who_looks_back_goes_on_seeing_the_same_lines() {
         let mut term = TerminalState::new(640, 420);
         for i in 0..100 {

@@ -34,6 +34,7 @@ const SCROLLBAR_GUTTER_W: u32 = 16;
 pub const FONT_SIZE_PX: u16 = 13;
 pub const LINE_HEIGHT_PX: u32 = 20;
 pub const MAX_SCROLLBACK_LINES: usize = 256;
+pub const MAX_SCROLLBACK_BYTES: usize = 2 << 20;
 pub const MAX_HISTORY_ENTRIES: usize = 64;
 pub const MAX_INPUT_CHARS: usize = 256;
 pub const DEFAULT_USER: &str = "silica";
@@ -83,6 +84,12 @@ pub struct TerminalLine {
     pub prefix: String,
     pub text: String,
     pub kind: LineKind,
+}
+
+impl TerminalLine {
+    fn bytes(&self) -> usize {
+        self.prefix.len() + self.text.len()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -158,6 +165,7 @@ pub struct TerminalState {
     busy: bool,
     unfinished: String,
     scrollback: Vec<TerminalLine>,
+    scrollback_bytes: usize,
     scrollback_limit: usize,
     trimmed_rows: usize,
     history: Vec<String>,
@@ -219,6 +227,7 @@ impl TerminalState {
             busy: false,
             unfinished: String::new(),
             scrollback: Vec::new(),
+            scrollback_bytes: 0,
             scrollback_limit: MAX_SCROLLBACK_LINES,
             trimmed_rows: 0,
             history: Vec::new(),
@@ -524,17 +533,29 @@ impl TerminalState {
     }
 
     fn push_raw_entry(&mut self, prefix: String, text: String, kind: LineKind) {
-        self.scrollback.push(TerminalLine { prefix, text, kind });
-        if self.scrollback.len() > 2 * self.scrollback_limit {
+        let line = TerminalLine { prefix, text, kind };
+        self.scrollback_bytes += line.bytes();
+        self.scrollback.push(line);
+        if self.scrollback.len() > 2 * self.scrollback_limit || self.scrollback_bytes > 2 * MAX_SCROLLBACK_BYTES {
             self.trim_scrollback();
         }
     }
 
     fn trim_scrollback(&mut self) {
-        let excess = self.scrollback.len().saturating_sub(self.scrollback_limit);
+        let (mut lines, mut bytes) = (self.scrollback.len(), self.scrollback_bytes);
+        let gone = self.scrollback.iter().take_while(|line| {
+            let over = lines > self.scrollback_limit || bytes > MAX_SCROLLBACK_BYTES && lines > 1;
+            if over {
+                lines -= 1;
+                bytes -= line.bytes();
+            }
+            over
+        });
+        let gone = gone.count();
+        self.scrollback_bytes = bytes;
         let mut rows = Vec::new();
-        for entry in self.scrollback.drain(..excess) {
-            if self.scroll_offset != 0 {
+        for entry in self.scrollback.drain(..gone) {
+            if self.scroll_offset != 0 || self.sel_anchor.is_some() {
                 wrap_entry(&mut rows, &entry, self.cols);
             }
         }
@@ -549,10 +570,16 @@ impl TerminalState {
             self.scroll_offset += (self.cached_visual_rows.len() + trimmed).saturating_sub(before);
             self.sync_grid();
         }
+        let moved = |at: Option<(usize, usize)>| at.map(|(row, col)| Some((row.checked_sub(trimmed)?, col)));
+        match (moved(self.sel_anchor), moved(self.sel_cursor)) {
+            (Some(None), _) | (_, Some(None)) => self.clear_selection(),
+            (anchor, cursor) => (self.sel_anchor, self.sel_cursor) = (anchor.flatten(), cursor.flatten()),
+        }
     }
 
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
+        self.scrollback_bytes = 0;
         self.scroll_offset = 0;
         self.clear_selection();
         self.sync_grid();
