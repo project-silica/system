@@ -753,6 +753,10 @@ impl PeerMem {
     pub fn as_mut_ptr(&self) -> *mut u8 {
         self.addr as *mut u8
     }
+
+    pub fn region(&self) -> Mmio {
+        unsafe { Mmio::new(self.addr, self.len) }
+    }
 }
 
 impl Drop for PeerMem {

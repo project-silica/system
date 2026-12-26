@@ -74,6 +74,19 @@ impl Mmio {
         unsafe { core::sync::atomic::AtomicU32::from_ptr(p as *mut u32) }
     }
 
+    pub fn load_acquire64(&self, offset: usize) -> u64 {
+        self.word64(offset).load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn store_release64(&self, offset: usize, value: u64) {
+        self.word64(offset).store(value, core::sync::atomic::Ordering::Release);
+    }
+
+    fn word64(&self, offset: usize) -> &core::sync::atomic::AtomicU64 {
+        let p = self.at(offset, 8);
+        unsafe { core::sync::atomic::AtomicU64::from_ptr(p as *mut u64) }
+    }
+
     pub fn read_bytes(&self, offset: usize, out: &mut [u8]) {
         assert!(offset.checked_add(out.len()).is_some_and(|end| end <= self.len), "device memory copy outside its range");
         if out.is_empty() {
@@ -97,5 +110,49 @@ impl Mmio {
             return;
         }
         unsafe { crate::arch::wc_copy::copy_wc(self.base + dst, src.base + src_off, len) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::Mmio;
+
+    #[test]
+    fn what_was_written_before_a_released_word_is_read_after_it() {
+        const ROUNDS: u64 = 200;
+        let region = Mmio::test_region(64);
+        let writer = std::thread::spawn(move || {
+            for round in 1..=ROUNDS {
+                while region.load_acquire64(8) != round - 1 {
+                    std::thread::yield_now();
+                }
+                region.write_bytes(16, &[round as u8; 40]);
+                region.store_release64(0, round);
+            }
+        });
+        for round in 1..=ROUNDS {
+            while region.load_acquire64(0) != round {
+                std::thread::yield_now();
+            }
+            let mut read = [0; 40];
+            region.read_bytes(16, &mut read);
+            assert_eq!(read, [round as u8; 40]);
+            region.store_release64(8, round);
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_word_outside_the_region_is_refused() {
+        let region = Mmio::test_region(64);
+        for offset in [57, 60, 64, usize::MAX - 3] {
+            let read = move || region.load_acquire64(offset);
+            assert!(std::panic::catch_unwind(read).is_err(), "read at {offset}");
+            let write = move || region.store_release64(offset, 1);
+            assert!(std::panic::catch_unwind(write).is_err(), "write at {offset}");
+        }
+        region.store_release64(56, u64::MAX);
+        assert_eq!(region.read64(56), u64::MAX);
     }
 }
