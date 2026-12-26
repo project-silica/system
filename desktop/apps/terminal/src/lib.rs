@@ -12,7 +12,6 @@ use console_grid::Grid;
 use silica_protocols::ui::a11y::{Action as A11yAction, Error as A11yError};
 use silica_protocols::ui::events::{CONFIGURE_FOCUSED, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_SUPER, UiEvent};
 use silica_protocols::ui::surface::Cursor;
-use silica_rt::text::printable;
 use silica_ui::a11y::{A11yNode, A11yTree, ACTION_FOCUS, ACTION_SCROLL_DOWN, ACTION_SCROLL_UP, Role, STATE_FOCUSED};
 use silica_ui::chrome::{WINDOW_HEADER_TABBED_H, WindowHeaderButton, WindowHeaderHits, WindowHeaderOpts, graft_header_a11y};
 use silica_ui::draw::{fill_rounded_rect, stroke_rounded_rect};
@@ -35,6 +34,7 @@ const SCROLLBAR_GUTTER_W: u32 = 16;
 pub const FONT_SIZE_PX: u16 = 13;
 pub const LINE_HEIGHT_PX: u32 = 20;
 pub const MAX_SCROLLBACK_LINES: usize = 256;
+pub const MAX_SCROLLBACK_BYTES: usize = 2 << 20;
 pub const MAX_HISTORY_ENTRIES: usize = 64;
 pub const MAX_INPUT_CHARS: usize = 256;
 pub const DEFAULT_USER: &str = "silica";
@@ -86,42 +86,10 @@ pub struct TerminalLine {
     pub kind: LineKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ServiceRow {
-    pub name: String,
-    pub state: &'static str,
-    pub failures: u32,
-    pub provides: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GrantRow {
-    pub grant_id: u64,
-    pub app_name: String,
-    pub scope_label: String,
-    pub active: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SessionSnapshot {
-    pub user: String,
-    pub state: &'static str,
-    pub tpm_verified: bool,
-    pub dark_theme: bool,
-    pub compositor_restarts: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TelemetryError {
-    Revoked,
-    Unavailable,
-}
-
-pub trait TelemetryProvider {
-    fn uptime_secs(&self) -> u64;
-    fn session_status(&mut self) -> Result<SessionSnapshot, TelemetryError>;
-    fn list_grants(&mut self) -> Result<Vec<GrantRow>, TelemetryError>;
-    fn list_services(&mut self) -> Result<Vec<ServiceRow>, TelemetryError>;
+impl TerminalLine {
+    fn bytes(&self) -> usize {
+        self.prefix.len() + self.text.len()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,15 +112,15 @@ struct VisualRow {
 }
 
 pub fn sanitize_text(raw: &str) -> Vec<String> {
-    let safe = printable(raw);
     let mut lines = Vec::new();
     let mut cur = String::new();
-    for ch in safe.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '\n' => {
                 lines.push(core::mem::take(&mut cur));
             }
-            '\r' => {}
+            '\r' if chars.peek() == Some(&'\n') => {}
             '\t' => cur.push_str("    "),
             c if c.is_control() => cur.push('?'),
             c => cur.push(c),
@@ -165,11 +133,9 @@ pub fn sanitize_text(raw: &str) -> Vec<String> {
 }
 
 pub fn sanitize_inline(raw: &str) -> String {
-    let safe = printable(raw);
-    let mut out = String::with_capacity(safe.len());
-    for ch in safe.chars() {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
         match ch {
-            '\n' | '\r' => out.push('?'),
             '\t' => out.push(' '),
             c if c.is_control() => out.push('?'),
             c => out.push(c),
@@ -178,13 +144,30 @@ pub fn sanitize_inline(raw: &str) -> String {
     out
 }
 
+pub trait Commands {
+    fn opened(&mut self, term: &mut TerminalState);
+    fn closed(&mut self, id: u32);
+    fn execute(&mut self, line: &str, term: &mut TerminalState) -> TerminalAction;
+    fn interrupt(&mut self, _term: &mut TerminalState) {}
+    fn end_input(&mut self, _term: &mut TerminalState) {}
+}
+
+pub mod app;
+#[cfg(feature = "rt")]
+pub mod system;
 mod tabs;
 pub use tabs::TerminalWindow;
 
 pub struct TerminalState {
-    shell: shell::Shell,
+    id: u32,
     user: String,
+    place: String,
+    busy: bool,
+    unfinished: String,
     scrollback: Vec<TerminalLine>,
+    scrollback_bytes: usize,
+    scrollback_limit: usize,
+    trimmed_rows: usize,
     history: Vec<String>,
     history_cursor: Option<usize>,
     draft_input: String,
@@ -238,9 +221,15 @@ impl TerminalState {
         let (cols, rows) = compute_grid_dims(w, h, cell_w);
         let grid = Grid::new(cols, rows).unwrap_or_else(|| Grid::new(1, 1).expect("1x1 grid fits"));
         let mut term = Self {
-            shell: shell::Shell::default(),
+            id: 0,
             user: String::from(DEFAULT_USER),
+            place: String::from("~"),
+            busy: false,
+            unfinished: String::new(),
             scrollback: Vec::new(),
+            scrollback_bytes: 0,
+            scrollback_limit: MAX_SCROLLBACK_LINES,
+            trimmed_rows: 0,
             history: Vec::new(),
             history_cursor: None,
             draft_input: String::new(),
@@ -280,15 +269,12 @@ impl TerminalState {
             context_menu_layout: ContextMenuLayout::default(),
         };
         term.recompute_layout_rects();
-        term.push_welcome_banner();
         term.sync_grid();
         term
     }
 
-    pub fn push_welcome_banner(&mut self) {
-        self.push_line("Silica Terminal — capability-scoped local shell", LineKind::Accent);
-        self.push_line("Type 'help' for commands, 'status --capabilities' for live grants.", LineKind::Muted);
-        self.sync_grid();
+    pub const fn id(&self) -> u32 {
+        self.id
     }
 
     pub fn set_accent(&mut self, accent: AccentColor) -> bool {
@@ -315,8 +301,31 @@ impl TerminalState {
         }
     }
 
+    pub fn set_place(&mut self, place: &str) {
+        self.place = sanitize_inline(place);
+        self.sync_grid();
+    }
+
+    pub fn set_busy(&mut self, busy: bool) {
+        self.busy = busy;
+        self.unfinished.clear();
+        self.sync_grid();
+    }
+
+    pub fn set_unfinished(&mut self, line: &str) {
+        self.unfinished = sanitize_inline(line);
+    }
+
+    pub const fn busy(&self) -> bool {
+        self.busy
+    }
+
+    pub const fn set_scrollback_limit(&mut self, lines: usize) {
+        self.scrollback_limit = lines;
+    }
+
     pub fn prompt(&self) -> String {
-        format!("{}@{}:{}$ ", self.user, PROMPT_HOST, self.shell.path())
+        if self.busy { self.unfinished.clone() } else { format!("{}@{}:{}$ ", self.user, PROMPT_HOST, self.place) }
     }
 
     #[inline]
@@ -524,15 +533,53 @@ impl TerminalState {
     }
 
     fn push_raw_entry(&mut self, prefix: String, text: String, kind: LineKind) {
-        self.scrollback.push(TerminalLine { prefix, text, kind });
-        if self.scrollback.len() > MAX_SCROLLBACK_LINES {
-            let excess = self.scrollback.len() - MAX_SCROLLBACK_LINES;
-            self.scrollback.drain(..excess);
+        let line = TerminalLine { prefix, text, kind };
+        self.scrollback_bytes += line.bytes();
+        self.scrollback.push(line);
+        if self.scrollback.len() > 2 * self.scrollback_limit || self.scrollback_bytes > 2 * MAX_SCROLLBACK_BYTES {
+            self.trim_scrollback();
+        }
+    }
+
+    fn trim_scrollback(&mut self) {
+        let (mut lines, mut bytes) = (self.scrollback.len(), self.scrollback_bytes);
+        let gone = self.scrollback.iter().take_while(|line| {
+            let over = lines > self.scrollback_limit || bytes > MAX_SCROLLBACK_BYTES && lines > 1;
+            if over {
+                lines -= 1;
+                bytes -= line.bytes();
+            }
+            over
+        });
+        let gone = gone.count();
+        self.scrollback_bytes = bytes;
+        let mut rows = Vec::new();
+        for entry in self.scrollback.drain(..gone) {
+            if self.scroll_offset != 0 || self.sel_anchor.is_some() {
+                wrap_entry(&mut rows, &entry, self.cols);
+            }
+        }
+        self.trimmed_rows += rows.len();
+    }
+
+    pub fn show(&mut self) {
+        let before = self.cached_visual_rows.len();
+        self.sync_grid();
+        let trimmed = core::mem::take(&mut self.trimmed_rows);
+        if self.scroll_offset != 0 {
+            self.scroll_offset += (self.cached_visual_rows.len() + trimmed).saturating_sub(before);
+            self.sync_grid();
+        }
+        let moved = |at: Option<(usize, usize)>| at.map(|(row, col)| Some((row.checked_sub(trimmed)?, col)));
+        match (moved(self.sel_anchor), moved(self.sel_cursor)) {
+            (Some(None), _) | (_, Some(None)) => self.clear_selection(),
+            (anchor, cursor) => (self.sel_anchor, self.sel_cursor) = (anchor.flatten(), cursor.flatten()),
         }
     }
 
     pub fn clear_scrollback(&mut self) {
         self.scrollback.clear();
+        self.scrollback_bytes = 0;
         self.scroll_offset = 0;
         self.clear_selection();
         self.sync_grid();
@@ -845,16 +892,16 @@ impl TerminalState {
         if dirty { TerminalAction::Redraw } else { TerminalAction::None }
     }
 
-    pub fn handle_ui_event(&mut self, ev: UiEvent, hits: &WindowHeaderHits, provider: &mut impl TelemetryProvider) -> TerminalAction {
+    pub fn handle_ui_event(&mut self, ev: UiEvent, hits: &WindowHeaderHits, commands: &mut impl Commands) -> TerminalAction {
         let eff_hits = if hits.header.is_empty() { self.header_hits.clone() } else { hits.clone() };
         match ev {
-            UiEvent::Key { usage, pressed: true, mods, ch, .. } => self.handle_key(usage, mods, ch, provider),
+            UiEvent::Key { usage, pressed: true, mods, ch, .. } => self.handle_key(usage, mods, ch, commands),
             UiEvent::Text { .. } => {
                 if let Some(s) = ev.text_str() {
                     let mut action = TerminalAction::None;
                     for c in s.chars() {
                         if !c.is_control() {
-                            let next = self.handle_key(0, 0, c as u32, provider);
+                            let next = self.handle_key(0, 0, c as u32, commands);
                             if action == TerminalAction::None {
                                 action = next;
                             }
@@ -897,7 +944,7 @@ impl TerminalState {
         }
     }
 
-    pub fn handle_key(&mut self, usage: u16, mods: u8, ch: u32, provider: &mut impl TelemetryProvider) -> TerminalAction {
+    pub fn handle_key(&mut self, usage: u16, mods: u8, ch: u32, commands: &mut impl Commands) -> TerminalAction {
         if self.context_menu.open {
             let items = self.build_context_menu_items();
             return match self.context_menu.handle_key(usage, &items) {
@@ -959,6 +1006,16 @@ impl TerminalState {
             match usage {
                 hid::KEY_L => {
                     self.clear_scrollback();
+                    return TerminalAction::Redraw;
+                }
+                hid::KEY_C if self.busy => {
+                    commands.interrupt(self);
+                    self.sync_grid();
+                    return TerminalAction::Redraw;
+                }
+                hid::KEY_D if self.busy && self.input.is_empty() => {
+                    commands.end_input(self);
+                    self.sync_grid();
                     return TerminalAction::Redraw;
                 }
                 hid::KEY_C => {
@@ -1071,7 +1128,7 @@ impl TerminalState {
             self.draft_input.clear();
             self.scroll_offset = 0;
             self.clear_selection();
-            return self.execute_line(&line, provider);
+            return self.execute_line(&line, commands);
         }
 
         if usage == hid::KEY_BACKSPACE || ch == 0x08 || ch == 0x7F {
@@ -1191,11 +1248,16 @@ impl TerminalState {
         true
     }
 
-    pub fn execute_line(&mut self, raw_line: &str, provider: &mut impl TelemetryProvider) -> TerminalAction {
+    pub fn execute_line(&mut self, raw_line: &str, commands: &mut impl Commands) -> TerminalAction {
         let clean = sanitize_inline(raw_line);
         let prefix = self.prompt();
         self.push_prompt_line(prefix, &clean, LineKind::Normal);
 
+        if self.busy {
+            let action = commands.execute(raw_line, self);
+            self.sync_grid();
+            return action;
+        }
         let trimmed = clean.trim();
         if trimmed.is_empty() {
             self.sync_grid();
@@ -1209,203 +1271,9 @@ impl TerminalState {
             self.history.push(String::from(trimmed));
         }
 
-        let mut parts = trimmed.split_whitespace();
-        let cmd = parts.next().unwrap_or("");
-        let arg1 = parts.next().unwrap_or("");
-
-        match cmd {
-            "ls" | "cd" | "cat" | "cp" | "mv" | "rm" | "open" => {
-                let base = silica_rt::slots::FIRST_GRANT;
-                let output =
-                    self.shell.submit(trimmed, self.cols, self.rows, base + silica_sdk::SLOT_HOME, base + silica_sdk::SLOT_SESSION);
-                if !output.is_empty() {
-                    self.push_line(output.strip_suffix('\n').unwrap_or(&output), LineKind::Normal);
-                }
-            }
-            "help" => {
-                self.push_line("  ls [folder] · cd [folder] · cat file · open file", LineKind::Normal);
-                self.push_line("  cp/mv source destination · rm file (move to Trash)", LineKind::Normal);
-                self.push_line("Built-in commands:", LineKind::Accent);
-                self.push_line("  help                     Show this command reference", LineKind::Normal);
-                self.push_line("  clear                    Clear terminal scrollback", LineKind::Normal);
-                self.push_line("  uname                    Display Silica OS kernel & runtime info", LineKind::Normal);
-                self.push_line("  uptime                   Display monotonic system uptime", LineKind::Normal);
-                self.push_line("  echo <text>              Print sanitized text", LineKind::Normal);
-                self.push_line("  status [--capabilities]  Live session, TPM2, grants & services", LineKind::Normal);
-                self.push_line("  services                 List services from silica.system.Manager", LineKind::Normal);
-                self.push_line("  grants                   List active grants from silica.session.Manager", LineKind::Normal);
-                self.push_line("  exit                     Close this Terminal window", LineKind::Normal);
-                self.push_line("Keys: Ctrl+Shift+C/V copy/paste · Ctrl+W/K/U/D edit · Shift+PgUp/Home/End scroll", LineKind::Muted);
-            }
-            "clear" => {
-                self.scrollback.clear();
-                self.scroll_offset = 0;
-            }
-            "uname" => {
-                self.push_line(&alloc::format!("Silica OS ({}, capability-microkernel)", silica_rt::ARCH), LineKind::Normal);
-            }
-            "uptime" => {
-                let secs = provider.uptime_secs();
-                let days = secs / 86_400;
-                let hours = (secs / 3_600) % 24;
-                let mins = (secs / 60) % 60;
-                let rem = secs % 60;
-                self.push_line(&format!("up {days}d {hours:02}h {mins:02}m {rem:02}s ({secs} s)"), LineKind::Normal);
-            }
-            "echo" => {
-                let rest = trimmed.strip_prefix("echo").unwrap_or("").trim_start();
-                self.push_line(rest, LineKind::Normal);
-            }
-            "status" => {
-                let show_all_caps = arg1 == "--capabilities" || arg1 == "-c";
-                self.cmd_status(provider, show_all_caps);
-            }
-            "services" => {
-                self.cmd_services(provider);
-            }
-            "grants" => {
-                self.cmd_grants(provider);
-            }
-            "exit" => {
-                self.push_line("Closing terminal session.", LineKind::Muted);
-                self.sync_grid();
-                return TerminalAction::RequestClose;
-            }
-            _ => {
-                self.push_line(&format!("{cmd}: command not found (type 'help')"), LineKind::Warn);
-            }
-        }
-
+        let action = commands.execute(trimmed, self);
         self.sync_grid();
-        TerminalAction::Redraw
-    }
-
-    fn cmd_status(&mut self, provider: &mut impl TelemetryProvider, detailed_caps: bool) {
-        match provider.session_status() {
-            Ok(st) => {
-                self.set_user(&st.user);
-                let tpm = if st.tpm_verified { "TPM2 Verified" } else { "Unverified (no TPM2)" };
-                let theme_name = if st.dark_theme { "Dark" } else { "Light" };
-                self.push_line(
-                    &format!("  session      {} ({}) | theme {} | comp restarts {}", st.user, st.state, theme_name, st.compositor_restarts),
-                    LineKind::Normal,
-                );
-                self.push_line(&format!("  attestation  {tpm}"), if st.tpm_verified { LineKind::Ok } else { LineKind::Warn });
-            }
-            Err(TelemetryError::Revoked) => {
-                self.push_line("  session      capability revoked", LineKind::Danger);
-            }
-            Err(TelemetryError::Unavailable) => {
-                self.push_line("  session      service unavailable", LineKind::Warn);
-            }
-        }
-
-        match provider.list_grants() {
-            Ok(grants) => {
-                let active_count = grants.iter().filter(|g| g.active).count();
-                self.push_line(&format!("  capabilities {active_count} active grant(s)"), LineKind::Ok);
-                if detailed_caps || active_count <= 8 {
-                    for g in grants.iter().filter(|g| g.active) {
-                        self.push_line(
-                            &format!("    #{:<3} {:<10} {}", g.grant_id, sanitize_inline(&g.app_name), sanitize_inline(&g.scope_label)),
-                            LineKind::Normal,
-                        );
-                    }
-                }
-            }
-            Err(TelemetryError::Revoked) => {
-                self.push_line("  capabilities capability revoked", LineKind::Danger);
-            }
-            Err(TelemetryError::Unavailable) => {
-                self.push_line("  capabilities service unavailable", LineKind::Warn);
-            }
-        }
-
-        match provider.list_services() {
-            Ok(svcs) => {
-                let running = svcs.iter().filter(|s| s.state == "running").count();
-                let failed = svcs.iter().filter(|s| s.state == "failed").count();
-                let summary_kind = if failed == 0 { LineKind::Ok } else { LineKind::Warn };
-                self.push_line(&format!("  services     {running}/{} running, {failed} failed", svcs.len()), summary_kind);
-                if !detailed_caps {
-                    for s in svcs.iter().take(6) {
-                        self.push_line(
-                            &format!(
-                                "    {:<12} {:<8} failures {:<2} {}",
-                                sanitize_inline(&s.name),
-                                s.state,
-                                s.failures,
-                                sanitize_inline(&s.provides)
-                            ),
-                            LineKind::Muted,
-                        );
-                    }
-                    if svcs.len() > 6 {
-                        self.push_line(&format!("    ... and {} more (run 'services')", svcs.len() - 6), LineKind::Muted);
-                    }
-                }
-            }
-            Err(TelemetryError::Revoked) => {
-                self.push_line("  services     capability revoked", LineKind::Danger);
-            }
-            Err(TelemetryError::Unavailable) => {
-                self.push_line("  services     service unavailable", LineKind::Warn);
-            }
-        }
-    }
-
-    fn cmd_services(&mut self, provider: &mut impl TelemetryProvider) {
-        match provider.list_services() {
-            Ok(svcs) => {
-                if svcs.is_empty() {
-                    self.push_line("services: none reported", LineKind::Muted);
-                    return;
-                }
-                self.push_line("  SERVICE      STATE    FAILS  PROVIDES", LineKind::Accent);
-                for s in svcs {
-                    let kind = match s.state {
-                        "running" => LineKind::Normal,
-                        "failed" => LineKind::Danger,
-                        _ => LineKind::Muted,
-                    };
-                    self.push_line(
-                        &format!("  {:<12} {:<8} {:<6} {}", sanitize_inline(&s.name), s.state, s.failures, sanitize_inline(&s.provides)),
-                        kind,
-                    );
-                }
-            }
-            Err(TelemetryError::Revoked) => {
-                self.push_line("services: capability revoked", LineKind::Danger);
-            }
-            Err(TelemetryError::Unavailable) => {
-                self.push_line("services: service unavailable", LineKind::Warn);
-            }
-        }
-    }
-
-    fn cmd_grants(&mut self, provider: &mut impl TelemetryProvider) {
-        match provider.list_grants() {
-            Ok(grants) => {
-                let active: Vec<&GrantRow> = grants.iter().filter(|g| g.active).collect();
-                if active.is_empty() {
-                    self.push_line("grants: no active grants", LineKind::Muted);
-                    return;
-                }
-                self.push_line("  ID   APP        SCOPE", LineKind::Accent);
-                for g in active {
-                    self.push_line(
-                        &format!("  #{:<3} {:<10} {}", g.grant_id, sanitize_inline(&g.app_name), sanitize_inline(&g.scope_label)),
-                        LineKind::Normal,
-                    );
-                }
-            }
-            Err(TelemetryError::Revoked) => {
-                self.push_line("grants: capability revoked", LineKind::Danger);
-            }
-            Err(TelemetryError::Unavailable) => {
-                self.push_line("grants: service unavailable", LineKind::Warn);
-            }
-        }
+        action
     }
 
     fn build_visual_rows(&self) -> (Vec<VisualRow>, usize, usize) {
@@ -1413,11 +1281,7 @@ impl TerminalState {
         let mut out = Vec::new();
 
         for entry in &self.scrollback {
-            let prefix_chars = entry.prefix.chars().count();
-            let mut combined = Vec::with_capacity(prefix_chars + entry.text.len());
-            combined.extend(entry.prefix.chars());
-            combined.extend(entry.text.chars());
-            push_wrapped_chars(&mut out, &combined, cols, entry.kind, prefix_chars);
+            wrap_entry(&mut out, entry, self.cols);
         }
 
         let prompt = self.prompt();
@@ -1446,6 +1310,7 @@ impl TerminalState {
     }
 
     fn sync_grid(&mut self) {
+        self.trim_scrollback();
         let (all_rows, cursor_abs_row, cursor_col) = self.build_visual_rows();
         let vis_rows = (self.rows as usize).max(1);
         let max_off = all_rows.len().saturating_sub(vis_rows);
@@ -1791,6 +1656,14 @@ fn compute_grid_dims(width: u32, height: u32, cell_w: u32) -> (u32, u32) {
     (cols, rows)
 }
 
+fn wrap_entry(out: &mut Vec<VisualRow>, entry: &TerminalLine, cols: u32) {
+    let prefix_chars = entry.prefix.chars().count();
+    let mut combined = Vec::with_capacity(prefix_chars + entry.text.len());
+    combined.extend(entry.prefix.chars());
+    combined.extend(entry.text.chars());
+    push_wrapped_chars(out, &combined, (cols as usize).max(1), entry.kind, prefix_chars);
+}
+
 fn push_wrapped_chars(out: &mut Vec<VisualRow>, chars: &[char], cols: usize, kind: LineKind, prefix_chars: usize) {
     if chars.is_empty() {
         out.push(VisualRow { text: String::new(), kind, prefix_chars: 0 });
@@ -1812,6 +1685,7 @@ fn push_wrapped_chars(out: &mut Vec<VisualRow>, chars: &[char], cols: usize, kin
 mod tests {
     extern crate std;
 
+    use super::system::*;
     use super::*;
     use alloc::vec;
     use silica_ui::a11y::{verify_no_sibling_overlap, verify_within_bounds};
@@ -1826,8 +1700,8 @@ mod tests {
     }
 
     impl MockTelemetry {
-        fn healthy() -> Self {
-            Self {
+        fn healthy() -> SystemCommands<Self> {
+            SystemCommands::new(Self {
                 uptime: 90_061,
                 session: Ok(SessionSnapshot {
                     user: String::from("silica"),
@@ -1855,7 +1729,7 @@ mod tests {
                         provides: String::from("silica.session.Manager"),
                     },
                 ]),
-            }
+            })
         }
     }
 
@@ -1884,7 +1758,7 @@ mod tests {
         s
     }
 
-    fn type_str(term: &mut TerminalState, text: &str, prov: &mut MockTelemetry) {
+    fn type_str(term: &mut TerminalState, text: &str, prov: &mut SystemCommands<MockTelemetry>) {
         for c in text.chars() {
             assert_eq!(term.handle_key(0, 0, c as u32, prov), TerminalAction::Redraw);
         }
@@ -2066,12 +1940,12 @@ mod tests {
 
     #[test]
     fn revoked_capabilities_report_gracefully_without_panicking() {
-        let mut prov = MockTelemetry {
+        let mut prov = SystemCommands::new(MockTelemetry {
             uptime: 42,
             session: Err(TelemetryError::Revoked),
             grants: Err(TelemetryError::Revoked),
             services: Err(TelemetryError::Revoked),
-        };
+        });
         let mut term = TerminalState::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
 
         assert_eq!(term.execute_line("status --capabilities", &mut prov), TerminalAction::Redraw);
@@ -2158,6 +2032,7 @@ mod tests {
         for i in 0..(MAX_SCROLLBACK_LINES + 50) {
             term.push_line(&format!("row-{i}"), LineKind::Normal);
         }
+        term.show();
         assert_eq!(term.scrollback().len(), MAX_SCROLLBACK_LINES);
     }
 
@@ -2178,7 +2053,7 @@ mod tests {
         assert!(text.contains("?[31mred?[0m"));
         assert!(text.contains("real?forged"));
 
-        prov.services = Ok(vec![ServiceRow {
+        prov.telemetry.services = Ok(vec![ServiceRow {
             name: String::from("evil\x1b[2Jsvc"),
             state: "running",
             failures: 0,
@@ -2297,7 +2172,8 @@ mod tests {
 
     #[test]
     fn live_accent_change_updates_terminal_pixels_and_new_tabs() {
-        let mut win = TerminalWindow::new(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        let mut prov = MockTelemetry::healthy();
+        let mut win = TerminalWindow::new(DEFAULT_WIDTH, DEFAULT_HEIGHT, &mut prov);
         let mut atlas = GlyphAtlas::new();
         let mut a11y = A11yTree::new();
 
@@ -2315,7 +2191,6 @@ mod tests {
         }
         assert_ne!(teal, amber, "Terminal must repaint with the live system accent color");
 
-        let mut prov = MockTelemetry::healthy();
         let _ = win.handle_ui_event(
             UiEvent::Key { usage: 0x17, pressed: true, repeat: false, mods: MOD_CTRL, ch: 0 },
             &WindowHeaderHits::default(),

@@ -1009,6 +1009,12 @@ caps = ["ui", "downloads:rw", "system:pressure", "power:observe", "power:wakeloc
     }
 
     #[test]
+    fn the_workbench_asks_for_nothing_that_only_the_system_has() {
+        let app = AppManifest::parse(include_str!("../../../hosted/programs/workbench/silica-app.toml")).expect("workbench");
+        assert_eq!(app.bin, "bin/workbench");
+    }
+
+    #[test]
     fn minimal_manifest_uses_safe_defaults() {
         let minimal = "id = \"hello\"\nname = \"Hello\"\nversion = \"1.0\"\nbin = \"hello\"\n";
         let m = AppManifest::parse(minimal).expect("minimal manifest");

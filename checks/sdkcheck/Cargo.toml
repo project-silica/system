@@ -1,0 +1,22 @@
+[package]
+name = "sdkcheck"
+description = "Starts hosted programs on two bundles of the package store, the compilers that run on Silica and a source tree, each with a directory to build in."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sdkcheck"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+silica-rt = { workspace = true }
+silica-proc = { workspace = true }
+silica-idl-rt = { workspace = true }
+silica-protocols = { workspace = true }
+
+[lints]
+workspace = true

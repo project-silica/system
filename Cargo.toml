@@ -51,9 +51,11 @@ members = [
     "hostedcheck",
     "wasicheck",
     "checks/pkgcheck",
+    "checks/sdkcheck",
     "checks/tpmcheck",
     "checks/devcheck",
     "checks/desktopcheck",
+    "checks/workbenchcheck",
     "checks/browsercheck",
     "checks/netcheck",
     "netd",
@@ -101,6 +103,7 @@ members = [
     "desktop/apps/files",
     "desktop/apps/text",
     "desktop/apps/settings",
+    "desktop/apps/workbench",
 ]
 default-members = [
     "rt",
@@ -153,6 +156,7 @@ default-members = [
     "desktop/apps/files",
     "desktop/apps/text",
     "desktop/apps/settings",
+    "desktop/apps/workbench",
 ]
 
 [workspace.package]

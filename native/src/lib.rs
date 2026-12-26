@@ -18,6 +18,8 @@ pub mod slots {
     pub const EVENTS: u64 = 10;
 }
 
+pub const END: u64 = 1 << 31;
+
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectType {
@@ -1333,6 +1335,7 @@ mod tests {
     #[test]
     fn start_up_slots_match_the_native_runtime() {
         assert_eq!(super::slots::EVENTS, silica_rt::slots::EVENTS.0);
+        assert_eq!(super::END, silica_rt::END);
         assert_eq!(super::first_grant(), 0, "host stub");
     }
 }
