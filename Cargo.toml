@@ -116,6 +116,8 @@ default-members = [
     "storage/fsd",
     "storage/partitions",
     "slots",
+    "logd",
+    "httpd",
     "storage/interop",
     "net",
     "inet",
