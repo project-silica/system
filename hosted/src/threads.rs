@@ -13,6 +13,7 @@ pub struct Record {
     note: Object,
     woken: AtomicBool,
     done: AtomicU32,
+    left: AtomicBool,
     entry: Option<extern "C" fn(usize)>,
     arg: usize,
     thread: Option<Thread>,
@@ -80,7 +81,17 @@ fn area_layout(t: &Tls, stack: usize) -> Option<Layout> {
 
 fn record(tid: u32, entry: Option<extern "C" fn(usize)>, arg: usize) -> Option<Box<Record>> {
     let note = Object::new(ObjectType::Notification, 0).ok()?;
-    Some(Box::new(Record { tid, note, woken: AtomicBool::new(false), done: AtomicU32::new(0), entry, arg, thread: None, area: None }))
+    Some(Box::new(Record {
+        tid,
+        note,
+        woken: AtomicBool::new(false),
+        done: AtomicU32::new(0),
+        left: AtomicBool::new(false),
+        entry,
+        arg,
+        thread: None,
+        area: None,
+    }))
 }
 
 pub fn start_main() {
@@ -105,6 +116,7 @@ extern "C" fn begin(rec: usize) -> ! {
     }
     r.done.store(1, Ordering::Release);
     futex_wake(&r.done as *const AtomicU32 as usize, i32::MAX);
+    r.left.store(true, Ordering::Release);
     loop {
         let _ = sys::recv(r.note.cap(), Wait::Forever);
     }
@@ -162,6 +174,9 @@ pub fn join(tid: u32) -> i32 {
     let r = unsafe { &*rec };
     while r.done.load(Ordering::Acquire) == 0 {
         futex_wait(&r.done as *const AtomicU32 as usize, 0, None);
+    }
+    while !r.left.load(Ordering::Acquire) {
+        sys::yield_now();
     }
     THREADS.lock().retain(|p| p.0 != rec);
     free(unsafe { Box::from_raw(rec as *mut Record) });
