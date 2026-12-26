@@ -3322,7 +3322,7 @@ mod tests {
             let mut state = FilesState::new();
             state.set_entries(sample_entries(), true, false, "Silica CoW");
             if editor_mode {
-                state.open_editor("notes.txt", "Silica OS M6\nDurable CoW document\n");
+                state.open_editor("notes.txt", "Silica OS\nDurable CoW document\n");
             }
             let mut buf = vec![0u32; (DEFAULT_WIDTH * DEFAULT_HEIGHT) as usize];
             let mut a11y = A11yTree::new();

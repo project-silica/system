@@ -1,6 +1,6 @@
 [package]
 name = "silica-ui"
-description = "Silica OS M6 optical design system, TrueType typography, glass chrome, accessibility tree, and software renderer."
+description = "Silica OS optical design system, TrueType typography, glass chrome, accessibility tree, and software renderer."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
