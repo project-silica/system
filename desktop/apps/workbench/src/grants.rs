@@ -15,6 +15,7 @@ pub enum Access {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Grants {
+    pub start_in: PathBuf,
     pub dirs: Vec<(PathBuf, Access)>,
     pub network: bool,
 }
@@ -23,16 +24,18 @@ pub fn of(program: &Path, cwd: &Path) -> Grants {
     let cargo = program == Path::new(SDK).join("bin/cargo");
     let network = cargo || !program.starts_with(SDK);
     let mut dirs = vec![(PathBuf::from(SDK), Access::Run)];
-    if [HOME, DOWNLOADS].iter().any(|own| cwd.starts_with(own)) {
+    let own = [HOME, DOWNLOADS].iter().any(|own| cwd.starts_with(own));
+    if own {
         dirs.push((cwd.to_path_buf(), Access::Change));
     }
+    let start_in = if own || cwd.starts_with(SDK) { cwd } else { Path::new(SDK) };
     if cargo && !Path::new(CARGO_HOME).starts_with(cwd) {
         dirs.push((PathBuf::from(CARGO_HOME), Access::Change));
     }
     if network {
         dirs.push((PathBuf::from(CERTS), Access::Read));
     }
-    Grants { dirs, network }
+    Grants { start_in: start_in.to_path_buf(), dirs, network }
 }
 
 #[cfg(test)]
@@ -58,6 +61,17 @@ mod tests {
         assert_eq!(dirs("/bundle/bin/cargo", "/projects/a"), (cargo, true));
         let download = are(&[("/bundle", Run), ("/downloads/x", Change)]);
         assert_eq!(dirs("/bundle/bin/clang", "/downloads/x"), (download, false));
+    }
+
+    #[test]
+    fn a_program_starts_where_the_person_is_if_it_has_that_folder() {
+        let start = |cwd: &str| of(Path::new("/bundle/bin/clang"), Path::new(cwd)).start_in.display().to_string();
+        for cwd in ["/projects", "/projects/a", "/downloads", "/downloads/x", "/bundle/lib"] {
+            assert_eq!(start(cwd), cwd);
+        }
+        for cwd in ["/", "/certs", "/projects-of-another"] {
+            assert_eq!(start(cwd), "/bundle");
+        }
     }
 
     #[test]

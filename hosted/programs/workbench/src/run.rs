@@ -1,6 +1,8 @@
 use silica_native::{CapHandle, rights, signal_notification, slots};
 use silica_sdk::app_signal_bit;
 use silica_workbench::grants::{self, Access, Grants, HOME};
+use silica_workbench::memory;
+use silica_workbench::scratch::Scratch;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -15,8 +17,6 @@ pub const OUTPUT: u64 = match app_signal_bit(0) {
     Some(bit) => bit,
     None => panic!("no bit for output"),
 };
-const KEEP: u64 = 64 << 20;
-const LEAST: u64 = 4 << 20;
 const PIECE: usize = 16 << 10;
 const PIECES: usize = 64;
 
@@ -34,6 +34,8 @@ pub struct Inbox {
     to: SyncSender<Message>,
     from: Receiver<Message>,
     next: u64,
+    own: u64,
+    scratch: Option<Scratch>,
 }
 
 #[derive(Clone)]
@@ -56,7 +58,7 @@ fn note() -> io::Result<CapHandle> {
 impl Inbox {
     pub fn new() -> Self {
         let (to, from) = sync_channel(PIECES);
-        Self { to, from, next: 0 }
+        Self { to, from, next: 0, own: memory::own(silica_native::memory_available()), scratch: None }
     }
 
     pub fn next(&self) -> Option<Message> {
@@ -76,12 +78,14 @@ impl Inbox {
         let id = self.next;
         self.next += 1;
         let given = grants::of(program, cwd);
-        let tmp = Path::new(HOME).join(format!(".cache/workbench/{}-{id}", std::process::id()));
-        fs::create_dir_all(&tmp)?;
-        let tmp = Tmp(tmp);
+        let scratch = match &mut self.scratch {
+            Some(scratch) => scratch,
+            none => none.insert(Scratch::take(&Path::new(HOME).join(".cache/workbench"))?),
+        };
+        let tmp = scratch.fresh()?;
         let image = Image::open(program)?;
         let start = Instant::now();
-        let mut child = spawn(&image, args, env, cwd, &given, &tmp)?;
+        let mut child = spawn(&image, args, env, &given, tmp.path(), self.own)?;
 
         let out = Outbox { job: id, to: self.to.clone() };
         let stopper = child.stopper()?;
@@ -118,26 +122,18 @@ fn pass(mut from: impl Read, stream: usize, out: &Outbox, note: &CapHandle) {
     }
 }
 
-struct Tmp(std::path::PathBuf);
-
-impl Drop for Tmp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn spawn(
     image: &Image,
     args: &[String],
     env: &BTreeMap<String, String>,
-    cwd: &Path,
     given: &Grants,
-    tmp: &Tmp,
+    tmp: &Path,
+    own: u64,
 ) -> io::Result<std::process::Child> {
     let mut command = Command::new(&args[0]);
     command.args(&args[1..]).env_clear().envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    command.current_dir(if cwd.starts_with(HOME) { cwd } else { Path::new(grants::SDK) });
-    command.grant_dir("tmp", &tmp.0, DirAccess::ReadWrite);
+    command.current_dir(&given.start_in);
+    command.grant_dir("tmp", tmp, DirAccess::ReadWrite);
     for (dir, access) in &given.dirs {
         let access = match access {
             Access::Read => DirAccess::Read,
@@ -154,15 +150,12 @@ fn spawn(
     if given.network {
         command.grant_network();
     }
-    let free = silica_native::memory_available().saturating_sub(KEEP);
-    let mut memory = free;
+    let mut free = silica_native::memory_available();
     loop {
-        if memory < LEAST {
-            return Err(ErrorKind::OutOfMemory.into());
-        }
+        let memory = memory::of_a_program(own, free).ok_or(ErrorKind::OutOfMemory)?;
         command.image(image, memory);
         match command.spawn() {
-            Err(e) if e.kind() == ErrorKind::OutOfMemory => memory -= memory / 8,
+            Err(e) if e.kind() == ErrorKind::OutOfMemory => free -= free / 8,
             started => return started,
         }
     }

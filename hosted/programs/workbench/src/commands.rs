@@ -1,15 +1,15 @@
 use crate::run::{Inbox, Job, What};
 use silica_workbench::grants::{CARGO_HOME, CERTS, HOME, SDK};
 use silica_workbench::line::{assignment, resolve, words};
+use silica_workbench::output::Output;
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::{fs, mem};
 use terminal::{Commands, LineKind, TerminalAction, TerminalState, TerminalWindow};
 
 const SCROLLBACK: usize = 4000;
 const AT_ONCE: usize = 256;
-const LINE: usize = 4096;
 const SHOWN: u64 = 1 << 20;
 
 const HELP: &str = "\
@@ -27,7 +27,7 @@ struct Session {
     cwd: PathBuf,
     env: BTreeMap<String, String>,
     job: Option<Job>,
-    said: [Vec<u8>; 2],
+    output: Output,
 }
 
 pub struct Workbench {
@@ -153,22 +153,12 @@ impl Session {
     }
 
     fn said(&mut self, stream: usize, piece: &[u8], term: &mut TerminalState) {
-        let said = &mut self.said[stream];
-        for part in piece.split_inclusive(|&b| b == b'\n') {
-            said.extend_from_slice(part);
-            if said.ends_with(b"\n") || said.len() > LINE {
-                show(said, stream, term);
-            }
-        }
-        let rest = self.said.iter().rfind(|said| !said.is_empty());
-        term.set_unfinished(&rest.map_or("".into(), |said| String::from_utf8_lossy(said)));
+        self.output.take(stream, piece, |line| show(stream, line, term));
+        term.set_unfinished(&self.output.unfinished());
     }
 }
 
-fn show(said: &mut Vec<u8>, stream: usize, term: &mut TerminalState) {
-    let bytes = mem::take(said);
-    let line = String::from_utf8_lossy(&bytes);
-    let line = line.strip_suffix('\n').unwrap_or(&line);
+fn show(stream: usize, line: &str, term: &mut TerminalState) {
     term.push_line(line, if stream == 1 { kind(line) } else { LineKind::Normal });
 }
 
@@ -190,11 +180,7 @@ impl Workbench {
                     What::Ended(status, took) => {
                         session.job = None;
                         term.set_unfinished("");
-                        for stream in 0..2 {
-                            if !session.said[stream].is_empty() {
-                                show(&mut session.said[stream], stream, term);
-                            }
-                        }
+                        session.output.end(|stream, line| show(stream, line, term));
                         match status {
                             Ok(status) if status.success() && took.as_secs() == 0 => {}
                             Ok(status) if status.success() => term.push_line(&format!("({:.1} s)", took.as_secs_f32()), LineKind::Muted),
@@ -224,7 +210,7 @@ impl Commands for Workbench {
     fn opened(&mut self, term: &mut TerminalState) {
         term.set_scrollback_limit(SCROLLBACK);
         term.push_line("Rust, Cargo, C and C++ for this machine. 'help' says what there is.", LineKind::Accent);
-        let session = Session { cwd: HOME.into(), env: environment(), job: None, said: Default::default() };
+        let session = Session { cwd: HOME.into(), env: environment(), job: None, output: Output::default() };
         self.sessions.insert(term.id(), session);
     }
 
@@ -235,8 +221,8 @@ impl Commands for Workbench {
     fn execute(&mut self, line: &str, term: &mut TerminalState) -> TerminalAction {
         let Some(session) = self.sessions.get_mut(&term.id()) else { return TerminalAction::None };
         if let Some(job) = &session.job {
-            session.said = Default::default();
-            term.set_unfinished("");
+            session.output.answered();
+            term.set_unfinished(&session.output.unfinished());
             job.write(line);
             return TerminalAction::Redraw;
         }

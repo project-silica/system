@@ -28,7 +28,7 @@ const CTRL: u32 = 0xe0;
 const D: u32 = 0x07;
 const C: u32 = 0x06;
 
-const STEPS: [(&str, &str, &str); 7] = [
+const STEPS: [(&str, &str, &str); 8] = [
     ("new", "cargo new hello", "Cargo.toml"),
     ("folder", "cd hello", "~/hello$ "),
     ("build", "cargo build", "~/hello$ "),
@@ -36,6 +36,7 @@ const STEPS: [(&str, &str, &str); 7] = [
     ("test", "cargo test", "~/hello$ "),
     ("app", "silica-sdk new window window", "Created Silica app 'window'"),
     ("not_there", "cat /apps", "cat: "),
+    ("downloads", "cd /downloads", "/downloads$ "),
 ];
 const PROGRAM: &str = "int puts(const char *); int main(void) { return puts(\"said by C\") < 0; }";
 
@@ -142,7 +143,7 @@ fn run() -> Result<(), String> {
     check.start("clang -x c - -o said")?;
     check.line(PROGRAM)?;
     check.key(Some(CTRL), D)?;
-    check.done("typed_to_a_program", 120, "~/hello$ ")?;
+    check.done("typed_to_a_program", 120, "/downloads$ ")?;
     check.line("./said")?;
     check.done("c", 30, "said by C | ")?;
     check.start("clang -x c - -o never")?;
