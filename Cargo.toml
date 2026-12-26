@@ -203,6 +203,7 @@ silica-fs = { path = "storage/fs" }
 silica-interop = { path = "storage/interop" }
 silica-fs-serve = { path = "storage/serve" }
 silica-pkg = { path = "storage/pkg" }
+silica-devtools = { path = "../devtools" }
 
 [profile.dev]
 panic = "abort"

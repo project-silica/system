@@ -1,6 +1,6 @@
 # system
 
-Silica's userspace runtime, core services, modular drivers, storage/networking stacks, and in-OS test workloads. Depends only on `idl` and `kernel/{libsys,silica-formats,silica-accel}`.
+Silica's userspace runtime, core services, modular drivers, storage/networking stacks, and in-OS test workloads. Depends only on `idl` and `kernel/{libsys,silica-formats,silica-accel}`; its tests also use `devtools`.
 
 ## Workspace Crates
 
@@ -89,7 +89,8 @@ provider’s Untyped pool only.
 
 ```sh
 ./tools/boot.sh --system                                          # boot system image in QEMU
-./tools/test.sh --guest <name>                                    # run one system guest test (e.g. net, remote, partitions)
+dev test --guest <name>                                           # boot a guest test that a crate declares (../devtools/README.md)
+./tools/test.sh --guest <name>                                    # any guest test, also one that no crate declares yet
 ./tools/test.sh --fast --repo system                              # host tests, clippy, builds, fast system guests
 ./tools/fuzz.sh --repo system                                     # fuzz rt, proc, devmgr, inet, net
 ```
