@@ -16,6 +16,10 @@ keeps = true
 sets_time = true
 files = ["net.config"]
 
+[lib]
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "netd"
 path = "src/main.rs"
