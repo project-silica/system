@@ -12,6 +12,10 @@ memory = 24
 prefer_contiguous = true
 start = "check:http"
 
+[lib]
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "httpd"
 path = "src/main.rs"
