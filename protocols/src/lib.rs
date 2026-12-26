@@ -248,6 +248,11 @@ pub mod scope {
         has(badge, TCP_CONNECT) || (of(badge) & TCP_PORT_IS_PEER != 0 && matches!(tcp_port(badge), Some(p) if p == port))
     }
 
+    pub const fn tcp_lends(badge: u64, want: u64) -> bool {
+        let port = 0xffff << TCP_PORT_SHIFT | TCP_PORT_IS_PEER;
+        want != 0 && want & !of(badge) == 0 && (want & port == 0 || want & port == of(badge) & port)
+    }
+
     pub fn names(protocol: &str) -> Option<&'static [(&'static str, u64)]> {
         Some(match protocol {
             "silica.system.Manager" => &[
@@ -380,6 +385,36 @@ pub mod scope {
             {
                 assert!(parse("silica.net.Tcp", bad).is_err(), "{bad}");
             }
+        }
+
+        #[test]
+        fn what_is_lent_reaches_nothing_the_lender_does_not() {
+            let b = |spec| parse("silica.net.Tcp", spec).map(|s| s << SHIFT);
+            let (port, peer) = (443 << TCP_PORT_SHIFT, TCP_PORT_IS_PEER);
+            for held in ["connect=443", "listen=443", "loopback-listen", "connect+listen=443", "connect+udp+dns", "connect=443+udp"] {
+                let badge = b(held).unwrap();
+                let all = of(badge);
+                assert!(tcp_lends(badge, all) && !tcp_lends(badge, 0), "{held}");
+                let mut want = all;
+                while want != 0 {
+                    if tcp_lends(badge, want) {
+                        let lent = want << SHIFT;
+                        assert!(
+                            tcp_listen(lent).is_none() || tcp_listen(lent) == tcp_listen(badge),
+                            "{held} lends a port to listen on: {want:x}"
+                        );
+                        assert!(!tcp_loopback_listen(lent) || tcp_loopback_listen(badge), "{held} lends any loopback port: {want:x}");
+                        for to in [1, 80, 443] {
+                            assert!(!tcp_connect(lent, to) || tcp_connect(badge, to), "{held} lends a way to port {to}: {want:x}");
+                        }
+                        assert_eq!(want & !all, 0);
+                    }
+                    want = (want - 1) & all;
+                }
+                assert!(!tcp_lends(badge, all | TCP_CONTROL) && !tcp_lends(badge, all ^ port ^ peer | TCP_OBSERVE), "{held}");
+            }
+            assert!(tcp_lends(b("connect=443+udp").unwrap(), TCP_UDP));
+            assert!(tcp_lends(b("connect+listen=443").unwrap(), TCP_CONNECT));
         }
 
         #[test]

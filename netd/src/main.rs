@@ -279,13 +279,7 @@ impl Delegations {
     }
 
     fn delegate(&mut self, caller_badge: u64, requested_scopes: u64, watch: Handle) -> Result<proto::DelegateReply<Handle>, proto::Error> {
-        let held = scope::of(caller_badge);
-        if requested_scopes == 0 || (requested_scopes & !held) != 0 {
-            return Err(proto::Error::NotGranted);
-        }
-        if scope::tcp_port(requested_scopes << scope::SHIFT).is_some()
-            && scope::tcp_port(requested_scopes << scope::SHIFT) != scope::tcp_port(caller_badge)
-        {
+        if !scope::tcp_lends(caller_badge, requested_scopes) {
             return Err(proto::Error::NotGranted);
         }
         let by = tcp::owner_id(caller_badge);
